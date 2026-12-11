@@ -51,18 +51,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(windows, test))]
 use super::dpb::Dpb;
 use super::dpb::{DpbError, RefFrame};
-#[cfg(any(windows, test))]
-use super::types::Codec;
 use super::types::{
-    Av1FrameInfo, Av1FrameType, Av1PictureInfo, Av1SeqParams, CodecParams, HevcParams,
+    Av1FrameInfo, Av1FrameType, Av1PictureInfo, Av1SeqParams, Codec, CodecParams, HevcParams,
     HevcPictureInfo, HevcScalingLists, ParseError, PictureInfo, SliceKind,
 };
 use super::vk_decode_av1::Av1SlotMirror;
 #[cfg(any(windows, test))]
 use super::vk_decode_av1::VkAv1DecodeError;
+#[cfg(windows)]
+use super::vk_decode_hevc::HevcPocDpb;
+use super::vk_decode_hevc::PocRef;
 #[cfg(any(windows, test))]
 use super::vk_decode_hevc::VkHevcDecodeError;
-use super::vk_decode_hevc::{HevcPocDpb, PocRef};
 
 /// Why a D3D12VA session could not be opened or a picture could not be decoded. The `Windows`
 /// variant stores the formatted `windows_core::Error` text, keeping this type usable from the
