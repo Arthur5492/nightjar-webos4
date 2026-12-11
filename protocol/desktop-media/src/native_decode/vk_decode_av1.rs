@@ -78,10 +78,11 @@ use vk::native::{
 use super::types::{Av1FrameInfo, Av1FrameType, Av1PictureInfo, Av1SeqParams};
 use super::vk_decode::{
     DecodedPicture, DeviceGuard, DeviceOwnership, FreeList, OpenSource, OutputLease, OutputMode,
-    PictureSlot, Probe, SemaphoreGuard, SharedDevice, SlotPool, VkDecodeError, WAIT, color_range,
-    copy_queue_family, find_memory_type, make_bitstream_buffer, next_session_generation,
-    plane0_bytes_per_sample, plane0_staging_format, probe_device_general,
-    probe_formats_for_profile,
+    PictureSlot, Probe, SemaphoreGuard, SharedDevice, SlotPool, ValidationDiagnostic,
+    VkDecodeError, WAIT, begin_reference_slots, color_range, copy_queue_family,
+    destroy_instance_with_validation, find_memory_type, make_bitstream_buffer,
+    next_session_generation, plane0_bytes_per_sample, plane0_staging_format, probe_device_general,
+    probe_formats_for_profile, vk_validation_extension_listed,
 };
 
 /// Device extensions an owned AV1 session is created with.
@@ -1205,6 +1206,7 @@ impl Session {
                 copy_family_hint,
                 queue_lock,
                 shared_get_instance_proc_addr,
+                mut validation,
             ) = match source {
                 OpenSource::Owned => {
                     let entry = ash::Entry::load().map_err(|e| {
@@ -1224,25 +1226,30 @@ impl Session {
                             vk::api_version_minor(version)
                         ));
                     }
+                    // Env-gated diagnostic (owned opens only, see `vk_decode`).
+                    let validation_wanted = vk_validation_extension_listed(&entry);
                     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-                    let instance = entry
-                        .create_instance(
-                            &vk::InstanceCreateInfo::default().application_info(&app),
-                            None,
-                        )
-                        .map_err(|e| {
-                            VkAv1DecodeError::Unsupported(format!(
-                                "cannot create a Vulkan instance ({e})"
-                            ))
-                        })?;
+                    let mut create_info = vk::InstanceCreateInfo::default().application_info(&app);
+                    let validation_names = [ash::ext::debug_utils::NAME.as_ptr()];
+                    if validation_wanted {
+                        create_info = create_info.enabled_extension_names(&validation_names);
+                    }
+                    let instance = entry.create_instance(&create_info, None).map_err(|e| {
+                        VkAv1DecodeError::Unsupported(format!(
+                            "cannot create a Vulkan instance ({e})"
+                        ))
+                    })?;
+                    let mut validation = validation_wanted
+                        .then(|| ValidationDiagnostic::install(&entry, &instance))
+                        .flatten();
                     let physical_devices = match instance.enumerate_physical_devices() {
                         Ok(devices) if !devices.is_empty() => devices,
                         Ok(_) => {
-                            instance.destroy_instance(None);
+                            destroy_instance_with_validation(&instance, &mut validation);
                             return unsupported("the Vulkan loader lists no physical devices");
                         }
                         Err(e) => {
-                            instance.destroy_instance(None);
+                            destroy_instance_with_validation(&instance, &mut validation);
                             return Err(VkAv1DecodeError::Vulkan(e));
                         }
                     };
@@ -1255,6 +1262,7 @@ impl Session {
                         None,
                         ptr::null_mut(),
                         None,
+                        validation,
                     )
                 }
                 OpenSource::Shared(shared) => (
@@ -1266,6 +1274,7 @@ impl Session {
                     shared.copy_queue_family,
                     shared.queue_lock,
                     Some(shared.get_instance_proc_addr),
+                    None,
                 ),
             };
             let get_instance_proc_addr = entry.as_ref().map_or_else(
@@ -1342,7 +1351,7 @@ impl Session {
             let Some((physical, probe, dpb_props, output_props, mode, queue_family)) = chosen
             else {
                 if owned {
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return match first_refusal {
                     Some(why) => unsupported(why),
@@ -1357,7 +1366,7 @@ impl Session {
                 && wanted != queue_family
             {
                 if owned {
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return unsupported(format!(
                     "the shared device's video queue family {wanted} does not decode AV1 \
@@ -1375,7 +1384,7 @@ impl Session {
                     probe.device_name
                 );
                 if owned {
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return unsupported(
                     "the device offers only DPB-and-output coincide; leased presentation \
@@ -1412,7 +1421,7 @@ impl Session {
                 let device = match instance.create_device(physical, &create, None) {
                     Ok(device) => device,
                     Err(e) => {
-                        instance.destroy_instance(None);
+                        destroy_instance_with_validation(&instance, &mut validation);
                         return unsupported(format!(
                             "cannot create the video decode device on {:?} ({e}); \
                              caps were: {}",
@@ -1517,7 +1526,7 @@ impl Session {
                 if result != vk::Result::SUCCESS {
                     if owned {
                         device.destroy_device(None);
-                        instance.destroy_instance(None);
+                        destroy_instance_with_validation(&instance, &mut validation);
                     }
                     return unsupported(format!(
                         "vkCreateVideoSessionKHR refused ({result}); caps were: {}",
@@ -1547,7 +1556,7 @@ impl Session {
                     );
                     if owned {
                         device.destroy_device(None);
-                        instance.destroy_instance(None);
+                        destroy_instance_with_validation(&instance, &mut validation);
                     }
                     return Err(VkAv1DecodeError::Vulkan(result));
                 }
@@ -1575,7 +1584,7 @@ impl Session {
                 );
                 if owned {
                     device.destroy_device(None);
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return Err(VkAv1DecodeError::Vulkan(result));
             }
@@ -1600,7 +1609,7 @@ impl Session {
                 );
                 if owned {
                     device.destroy_device(None);
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return Err(VkAv1DecodeError::Vulkan(result));
             }
@@ -1683,7 +1692,7 @@ impl Session {
                 );
                 if owned {
                     device.destroy_device(None);
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return Err(VkAv1DecodeError::Vulkan(result));
             }
@@ -1738,6 +1747,7 @@ impl Session {
                 } else {
                     DeviceOwnership::Shared
                 },
+                validation,
             ));
             let semaphore_guard =
                 Arc::new(SemaphoreGuard::new(semaphore, Arc::clone(&device_guard)));
@@ -2195,15 +2205,7 @@ impl Session {
         // Bind the reconstructed picture's resource in the coding scope as an
         // inactive reference (slotIndex -1) unless already active (see the H.264
         // session); the decode activates the DPB slot inside the scope.
-        let mut begin_reference_slots = reference_slots.clone();
-        if !begin_reference_slots
-            .iter()
-            .any(|slot| slot.slot_index == setup_dpb as i32)
-        {
-            let mut inactive = setup_slot;
-            inactive.slot_index = -1;
-            begin_reference_slots.push(inactive);
-        }
+        let begin_reference_slots = begin_reference_slots(&reference_slots, setup_slot);
         let output_resource = self.picture_resource(&output_slot);
         let output_image = lease.image();
         let tile_count =

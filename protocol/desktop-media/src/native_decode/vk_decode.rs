@@ -303,6 +303,9 @@ pub(super) struct DeviceGuard {
     instance: Option<ash::Instance>,
     device: ash::Device,
     ownership: DeviceOwnership,
+    /// The owned open's validation messenger, when `NIGHTJAR_VK_VALIDATION=1`
+    /// installed one; destroyed in the `Drop` body before the instance.
+    validation: Option<ValidationDiagnostic>,
 }
 
 impl DeviceGuard {
@@ -311,12 +314,14 @@ impl DeviceGuard {
         instance: Option<ash::Instance>,
         device: ash::Device,
         ownership: DeviceOwnership,
+        validation: Option<ValidationDiagnostic>,
     ) -> Self {
         Self {
             entry,
             instance,
             device,
             ownership,
+            validation,
         }
     }
 
@@ -327,6 +332,14 @@ impl DeviceGuard {
 
 impl Drop for DeviceGuard {
     fn drop(&mut self) {
+        // The messenger must die before its instance (and before the device
+        // destroy below); a shared guard never carries one.
+        if let Some(mut diagnostic) = self.validation.take() {
+            // SAFETY: the instance is still alive in this body.
+            unsafe {
+                diagnostic.destroy();
+            }
+        }
         if self.ownership.destroys_instance_device() {
             // SAFETY: this guard is the device's last owner (every slot/semaphore
             // destructor that needs the device holds an `Arc` clone and has already
@@ -605,6 +618,164 @@ fn listed_replaced_by_current(info: &PictureInfo, lists: &RefLists, slot_index: 
         reference.slot == slot_index
             && (reference.frame_num != info.frame_num || reference.poc != info.poc)
     })
+}
+
+/// The reference slots bound at `vkCmdBeginVideoCodingKHR`: the decode's active
+/// references plus, unless the reconstructed picture's DPB slot is already active,
+/// that slot bound inactive (`slotIndex` -1) so its resource is in the coding scope
+/// before the decode activates it inside the scope (FFmpeg's `vulkan_decode.c`
+/// binds the reconstructed picture the same way). The active list itself is
+/// unchanged: an already-active setup slot is not duplicated.
+pub(super) fn begin_reference_slots<'a>(
+    reference_slots: &[vk::VideoReferenceSlotInfoKHR<'a>],
+    setup_slot: vk::VideoReferenceSlotInfoKHR<'a>,
+) -> Vec<vk::VideoReferenceSlotInfoKHR<'a>> {
+    let mut slots = reference_slots.to_vec();
+    if !slots
+        .iter()
+        .any(|slot| slot.slot_index == setup_slot.slot_index)
+    {
+        let mut inactive = setup_slot;
+        inactive.slot_index = -1;
+        slots.push(inactive);
+    }
+    slots
+}
+
+/// Whether the owned-open validation diagnostic is requested:
+/// `NIGHTJAR_VK_VALIDATION=1` only, so the default path is unchanged.
+fn vk_validation_requested() -> bool {
+    std::env::var("NIGHTJAR_VK_VALIDATION").as_deref() == Ok("1")
+}
+
+/// Whether `VK_EXT_debug_utils` is both requested and listed by the loader, so an
+/// owned open may enable it on its instance.
+pub(super) fn vk_validation_extension_listed(entry: &ash::Entry) -> bool {
+    // SAFETY: plain loader enumeration on a loaded entry.
+    unsafe {
+        vk_validation_requested()
+            && entry
+                .enumerate_instance_extension_properties(None)
+                .unwrap_or_default()
+                .iter()
+                .any(|ext| ext.extension_name_as_c_str() == Ok(ash::ext::debug_utils::NAME))
+    }
+}
+
+/// Prints one validation message to stderr (flushed, so a host crash keeps the
+/// trail in a redirected log) and lets validation continue.
+unsafe extern "system" fn vk_validation_callback(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    types: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _user_data: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    // SAFETY: `data`/`p_message` are valid for the callback's duration per the
+    // `VK_EXT_debug_utils` contract; nulls degrade to a placeholder message.
+    unsafe {
+        let message = if data.is_null() || (*data).p_message.is_null() {
+            "<null validation message>".to_string()
+        } else {
+            CStr::from_ptr((*data).p_message)
+                .to_string_lossy()
+                .into_owned()
+        };
+        eprintln!(
+            "nightjar vk_decode validation: severity=0x{:x} types=0x{:x} {message}",
+            severity.as_raw(),
+            types.as_raw()
+        );
+        use std::io::Write as _;
+        let _ = std::io::stderr().flush();
+    }
+    vk::FALSE
+}
+
+/// An owned instance's validation debug messenger, installed only when
+/// `NIGHTJAR_VK_VALIDATION=1` and the loader lists `VK_EXT_debug_utils`.
+/// Destroyed (in `Drop`, or explicitly via `destroy_instance_with_validation`)
+/// before its instance; shared opens never create one.
+pub(super) struct ValidationDiagnostic {
+    utils: ash::ext::debug_utils::Instance,
+    messenger: vk::DebugUtilsMessengerEXT,
+}
+
+impl ValidationDiagnostic {
+    /// # Safety
+    /// `entry`/`instance` must be a live instance created from `entry` with
+    /// `VK_EXT_debug_utils` enabled.
+    pub(super) unsafe fn install(entry: &ash::Entry, instance: &ash::Instance) -> Option<Self> {
+        // SAFETY: Caller guarantees the live enabled instance.
+        unsafe {
+            let utils = ash::ext::debug_utils::Instance::new(entry, instance);
+            let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                )
+                .message_type(
+                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                )
+                .pfn_user_callback(Some(vk_validation_callback));
+            match utils.create_debug_utils_messenger(&info, None) {
+                Ok(messenger) => Some(Self { utils, messenger }),
+                Err(e) => {
+                    eprintln!(
+                        "nightjar vk_decode validation: cannot install the debug messenger \
+                         ({e}); continuing without it"
+                    );
+                    None
+                }
+            }
+        }
+    }
+
+    /// Destroys the messenger exactly once; a no-op after the first call.
+    ///
+    /// # Safety
+    /// The owning instance must still be alive.
+    pub(super) unsafe fn destroy(&mut self) {
+        if self.messenger != vk::DebugUtilsMessengerEXT::null() {
+            // SAFETY: Caller guarantees the instance is alive.
+            unsafe {
+                self.utils
+                    .destroy_debug_utils_messenger(self.messenger, None);
+            }
+            self.messenger = vk::DebugUtilsMessengerEXT::null();
+        }
+    }
+}
+
+impl Drop for ValidationDiagnostic {
+    fn drop(&mut self) {
+        // SAFETY: every owned-open teardown destroys the instance only after
+        // taking (and explicitly destroying) this diagnostic, so a diagnostic
+        // reaching `Drop` still has a live instance; after an explicit destroy
+        // this is a no-op.
+        unsafe {
+            self.destroy();
+        }
+    }
+}
+
+/// Destroys an owned instance after its validation diagnostic, when one is
+/// installed, so the messenger never outlives its instance.
+pub(super) fn destroy_instance_with_validation(
+    instance: &ash::Instance,
+    validation: &mut Option<ValidationDiagnostic>,
+) {
+    if let Some(mut diagnostic) = validation.take() {
+        // SAFETY: the instance is still alive here.
+        unsafe {
+            diagnostic.destroy();
+        }
+    }
+    // SAFETY: plain Vulkan call on a live instance made by the caller.
+    unsafe {
+        instance.destroy_instance(None);
+    }
 }
 
 /// One decoded picture: its DPB `slot` (reference bookkeeping) and the leased output image
@@ -1069,6 +1240,7 @@ impl Session {
                 copy_family_hint,
                 queue_lock,
                 shared_get_instance_proc_addr,
+                mut validation,
             ) = match source {
                 OpenSource::Owned => {
                     let entry = ash::Entry::load().map_err(|e| {
@@ -1088,25 +1260,30 @@ impl Session {
                             vk::api_version_minor(version)
                         ));
                     }
+                    // Env-gated diagnostic (owned opens only): enable
+                    // VK_EXT_debug_utils when requested and listed, then install
+                    // the messenger below; the default path creates neither.
+                    let validation_wanted = vk_validation_extension_listed(&entry);
                     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-                    let instance = entry
-                        .create_instance(
-                            &vk::InstanceCreateInfo::default().application_info(&app),
-                            None,
-                        )
-                        .map_err(|e| {
-                            VkDecodeError::Unsupported(format!(
-                                "cannot create a Vulkan instance ({e})"
-                            ))
-                        })?;
+                    let mut create_info = vk::InstanceCreateInfo::default().application_info(&app);
+                    let validation_names = [ash::ext::debug_utils::NAME.as_ptr()];
+                    if validation_wanted {
+                        create_info = create_info.enabled_extension_names(&validation_names);
+                    }
+                    let instance = entry.create_instance(&create_info, None).map_err(|e| {
+                        VkDecodeError::Unsupported(format!("cannot create a Vulkan instance ({e})"))
+                    })?;
+                    let mut validation = validation_wanted
+                        .then(|| ValidationDiagnostic::install(&entry, &instance))
+                        .flatten();
                     let physical_devices = match instance.enumerate_physical_devices() {
                         Ok(devices) if !devices.is_empty() => devices,
                         Ok(_) => {
-                            instance.destroy_instance(None);
+                            destroy_instance_with_validation(&instance, &mut validation);
                             return unsupported("the Vulkan loader lists no physical devices");
                         }
                         Err(e) => {
-                            instance.destroy_instance(None);
+                            destroy_instance_with_validation(&instance, &mut validation);
                             return Err(VkDecodeError::Vulkan(e));
                         }
                     };
@@ -1119,6 +1296,7 @@ impl Session {
                         None,
                         ptr::null_mut(),
                         None,
+                        validation,
                     )
                 }
                 OpenSource::Shared(shared) => (
@@ -1130,6 +1308,7 @@ impl Session {
                     shared.copy_queue_family,
                     shared.queue_lock,
                     Some(shared.get_instance_proc_addr),
+                    None,
                 ),
             };
             let get_instance_proc_addr = entry.as_ref().map_or_else(
@@ -1194,7 +1373,7 @@ impl Session {
             let Some((physical, probe, dpb_props, output_props, mode, queue_family)) = chosen
             else {
                 if owned {
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return match first_refusal {
                     Some(why) => unsupported(why),
@@ -1211,7 +1390,7 @@ impl Session {
                 && wanted != queue_family
             {
                 if owned {
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return unsupported(format!(
                     "the shared device's video queue family {wanted} does not decode H.264 \
@@ -1230,7 +1409,7 @@ impl Session {
                     probe.device_name
                 );
                 if owned {
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return unsupported(
                     "the device offers only DPB-and-output coincide; leased presentation \
@@ -1272,7 +1451,7 @@ impl Session {
                 let device = match instance.create_device(physical, &create, None) {
                     Ok(device) => device,
                     Err(e) => {
-                        instance.destroy_instance(None);
+                        destroy_instance_with_validation(&instance, &mut validation);
                         return unsupported(format!(
                             "cannot create the video decode device on {:?} ({e}); \
                              caps were: {}",
@@ -1381,7 +1560,7 @@ impl Session {
                 if result != vk::Result::SUCCESS {
                     if owned {
                         device.destroy_device(None);
-                        instance.destroy_instance(None);
+                        destroy_instance_with_validation(&instance, &mut validation);
                     }
                     return unsupported(format!(
                         "vkCreateVideoSessionKHR refused ({result}); caps were: {}",
@@ -1416,7 +1595,7 @@ impl Session {
                     );
                     if owned {
                         device.destroy_device(None);
-                        instance.destroy_instance(None);
+                        destroy_instance_with_validation(&instance, &mut validation);
                     }
                     return Err(VkDecodeError::Vulkan(result));
                 }
@@ -1443,7 +1622,7 @@ impl Session {
                 );
                 if owned {
                     device.destroy_device(None);
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return Err(VkDecodeError::Vulkan(result));
             }
@@ -1468,7 +1647,7 @@ impl Session {
                 );
                 if owned {
                     device.destroy_device(None);
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return Err(VkDecodeError::Vulkan(result));
             }
@@ -1551,7 +1730,7 @@ impl Session {
                 );
                 if owned {
                     device.destroy_device(None);
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return Err(VkDecodeError::Vulkan(result));
             }
@@ -1608,6 +1787,7 @@ impl Session {
                 } else {
                     DeviceOwnership::Shared
                 },
+                validation,
             ));
             let semaphore_guard =
                 Arc::new(SemaphoreGuard::new(semaphore, Arc::clone(&device_guard)));
@@ -2086,15 +2266,7 @@ impl Session {
         // the decode activates its DPB slot: add it as an inactive reference
         // (slotIndex -1) unless that slot is already bound active, exactly as working
         // Vulkan decode stacks do. The decode's own active list stays `reference_slots`.
-        let mut begin_reference_slots = reference_slots.clone();
-        if !begin_reference_slots
-            .iter()
-            .any(|slot| slot.slot_index == slot_index as i32)
-        {
-            let mut inactive = setup_slot;
-            inactive.slot_index = -1;
-            begin_reference_slots.push(inactive);
-        }
+        let begin_reference_slots = begin_reference_slots(&reference_slots, setup_slot);
         let output_image = lease.image();
         let mut pic_flags = unsafe { std::mem::zeroed::<StdVideoDecodeH264PictureInfoFlags>() };
         pic_flags.set_is_intra(u32::from(matches!(
@@ -3214,6 +3386,52 @@ mod tests {
     }
 
     #[test]
+    fn begin_reference_slots_append_the_setup_slot_inactive_unless_active() {
+        use ash::vk::Handle as _;
+        let resource = |view| vk::VideoPictureResourceInfoKHR::default().image_view_binding(view);
+        let (view_a, view_b, view_setup) = (
+            vk::ImageView::from_raw(0xA),
+            vk::ImageView::from_raw(0xB),
+            vk::ImageView::from_raw(0xC),
+        );
+        fn slot<'a>(
+            index: i32,
+            resource: &'a vk::VideoPictureResourceInfoKHR<'a>,
+        ) -> vk::VideoReferenceSlotInfoKHR<'a> {
+            vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(index)
+                .picture_resource(resource)
+        }
+        let resources = [resource(view_a), resource(view_b), resource(view_setup)];
+        let active = [slot(1, &resources[0]), slot(2, &resources[1])];
+        let setup = slot(3, &resources[2]);
+        // Not active yet: appended last, inactive (-1), same resource.
+        let appended = begin_reference_slots(&active, setup);
+        assert_eq!(
+            appended.iter().map(|s| s.slot_index).collect::<Vec<_>>(),
+            [1, 2, -1],
+            "the setup slot joins the coding scope inactive"
+        );
+        assert!(
+            ptr::eq(appended[2].p_picture_resource, &resources[2]),
+            "the appended slot keeps the setup picture's resource"
+        );
+        assert_eq!(resources[2].image_view_binding, view_setup);
+        // Already active: no duplicate, active list unchanged.
+        let already = [slot(1, &resources[0]), setup];
+        let unchanged = begin_reference_slots(&already, setup);
+        assert_eq!(
+            unchanged.iter().map(|s| s.slot_index).collect::<Vec<_>>(),
+            [1, 3],
+            "an active setup slot is not duplicated"
+        );
+        // Empty active list: the setup slot alone, inactive.
+        let alone = begin_reference_slots(&[], setup);
+        assert_eq!(alone.len(), 1);
+        assert_eq!(alone[0].slot_index, -1);
+    }
+
+    #[test]
     fn a_profiles_depths_pick_the_two_plane_format_of_that_depth() {
         let profile = |luma, chroma| {
             vk::VideoProfileInfoKHR::default()
@@ -3339,6 +3557,7 @@ mod tests {
             // guard is ever called (destroys is false and its handles are null).
             device: unsafe { ash::Device::load_with(|_| ptr::null(), vk::Device::from_raw(raw)) },
             ownership: DeviceOwnership::Shared,
+            validation: None,
         })
     }
 
@@ -3508,6 +3727,13 @@ mod tests {
             let info = parser
                 .parse_access_unit(Codec::H264, au)
                 .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+            // Flushed progress trail: if the host dies inside the submit below,
+            // a redirected log still names the AU that was in flight.
+            eprintln!("vk_decode gate AU {index}: submitting");
+            {
+                use std::io::Write as _;
+                let _ = std::io::stderr().flush();
+            }
             let decoded = session
                 .decode_picture(au, &info)
                 .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
