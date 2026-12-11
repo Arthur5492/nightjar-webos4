@@ -1709,10 +1709,19 @@ fn reference_only_required(configuration_flags: i32) -> bool {
 }
 
 /// Why a poisoned session must refuse this picture: poisoned and not an IDR
-/// (an IDR clears the DPB in `apply_picture`, so it reopens the session). Pure.
+/// (an IDR is allowed through to attempt recovery). Pure.
 #[cfg(any(windows, test))]
 fn poisoned_blocks(poisoned: bool, is_idr: bool) -> bool {
     poisoned && !is_idr
+}
+
+/// The poison flag after a decode attempt: a recovery picture (IDR/key frame)
+/// clears the poison only when its submit succeeded, so a refusal on the way
+/// (pack, parameter build, submit error) leaves the session poisoned for the
+/// next non-recovery picture instead of believing recovery happened. Pure.
+#[cfg(any(windows, test))]
+fn poison_after_decode(poisoned: bool, is_recovery: bool, submitted: bool) -> bool {
+    poisoned && !(is_recovery && submitted)
 }
 
 /// Maps the shared HEVC POC-table failures onto this session's typed refusals:
@@ -2966,11 +2975,6 @@ mod session_impl {
             if poisoned_blocks(self.state.poisoned(), info.is_idr) {
                 return Err(D3d12DecodeError::Poisoned);
             }
-            if info.is_idr {
-                // An IDR clears the DPB in `apply_picture`; a PipelineFull below
-                // re-poisons before anything is marked.
-                self.state.set_poisoned(false);
-            }
             if !h264.frame_mbs_only_flag {
                 return Err(D3d12DecodeError::BadParams(
                     "field pictures are not supported in Phase 3",
@@ -3083,8 +3087,19 @@ mod session_impl {
                 reference_slots,
                 transient_index: Some(transient_index),
             };
-            self.submit_prepared(prepared)?
-                .ok_or_else(|| D3d12DecodeError::Windows("H.264 submit produced no lease".into()))
+            let submitted = self.submit_prepared(prepared).and_then(|lease| {
+                lease.ok_or_else(|| {
+                    D3d12DecodeError::Windows("H.264 submit produced no lease".into())
+                })
+            });
+            // An IDR clears the poison only once its decode actually submitted;
+            // any refusal above leaves the session poisoned.
+            self.state.set_poisoned(poison_after_decode(
+                self.state.poisoned(),
+                info.is_idr,
+                submitted.is_ok(),
+            ));
+            submitted
         }
 
         /// Decodes one HEVC access unit (`au` + its Phase-1 `info`) and submits it,
@@ -3119,11 +3134,6 @@ mod session_impl {
             }
             if poisoned_blocks(*poisoned, info.is_idr) {
                 return Err(D3d12DecodeError::Poisoned);
-            }
-            if info.is_idr {
-                // An IDR clears the POC table in `apply`; a PipelineFull below
-                // re-poisons before anything is marked.
-                self.state.set_poisoned(false);
             }
             let (packed, ranges) = pack_hevc_slices(au, info)?;
             let padded = packed.len().div_ceil(256) * 256;
@@ -3196,7 +3206,15 @@ mod session_impl {
                 reference_slots,
                 transient_index,
             };
-            self.submit_prepared(prepared)
+            let submitted = self.submit_prepared(prepared);
+            // An IDR clears the poison only once its decode actually submitted;
+            // any refusal above leaves the session poisoned.
+            self.state.set_poisoned(poison_after_decode(
+                self.state.poisoned(),
+                info.is_idr,
+                submitted.is_ok(),
+            ));
+            submitted
         }
 
         /// Decodes one AV1 access unit (`au` + its Phase-1 `info`) and submits it,
@@ -3232,9 +3250,6 @@ mod session_impl {
             let key_frame = av1_is_key_frame(&info.frame);
             if poisoned_blocks(*poisoned, key_frame) {
                 return Err(D3d12DecodeError::Poisoned);
-            }
-            if key_frame {
-                self.state.set_poisoned(false);
             }
             if info.frame.show_existing_frame {
                 return Err(D3d12DecodeError::BadParams(
@@ -3307,7 +3322,15 @@ mod session_impl {
                 reference_slots: reference_dpbs,
                 transient_index,
             };
-            let lease = self.submit_prepared(prepared)?;
+            let submitted = self.submit_prepared(prepared);
+            // A key frame clears the poison only once its decode actually
+            // submitted; any refusal above leaves the session poisoned.
+            self.state.set_poisoned(poison_after_decode(
+                self.state.poisoned(),
+                key_frame,
+                submitted.is_ok(),
+            ));
+            let lease = submitted?;
             match &mut self.state {
                 SessionState::Av1 {
                     mirror, ref_sizes, ..
@@ -4681,6 +4704,26 @@ mod tests {
         );
         assert!(!poisoned_blocks(false, false));
         assert!(!poisoned_blocks(false, true));
+    }
+
+    #[test]
+    fn poison_clears_only_when_a_recovery_picture_submits() {
+        // A recovery picture that submitted clears the poison...
+        assert!(!poison_after_decode(true, true, true));
+        // ...but a recovery picture refused on the way (pack, parameter
+        // build or submit error) leaves the session poisoned, so the next
+        // non-recovery picture is still refused instead of decoding against
+        // the holed DPB.
+        assert!(poison_after_decode(true, true, false));
+        // A successful non-recovery picture never clears poison (the entry
+        // gate refuses it while poisoned; the flag is conservative anyway).
+        assert!(poison_after_decode(true, false, true));
+        assert!(poison_after_decode(true, false, false));
+        // An unpoisoned session stays unpoisoned whatever happens.
+        assert!(!poison_after_decode(false, true, true));
+        assert!(!poison_after_decode(false, true, false));
+        assert!(!poison_after_decode(false, false, true));
+        assert!(!poison_after_decode(false, false, false));
     }
 
     #[test]
