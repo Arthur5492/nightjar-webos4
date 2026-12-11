@@ -508,29 +508,200 @@ impl VideoTexture {
         false
     }
 
-    /// Shows a native Vulkan Video picture. Not wired yet, visibly: the decode session owns
-    /// its Vulkan device, and its output images/semaphores are bound to that device, while
-    /// this presenter wraps images on the renderer's device (`vulkan_video` sampling takes
-    /// FFmpeg `VkFrame`s on the renderer's device). Sampling across devices is invalid, and
-    /// copying pixels out would silently substitute a readback for the zero-copy path — so
-    /// the picture fails loudly here, which the decoder takes as `present_refused` and
-    /// falls back from stickily. The rung also refuses at setup (`vk_direct::presenter_wired`)
-    /// so no GPU decode runs in this state.
+    /// Shows a native Vulkan Video picture: on Linux the presenter samples the session's
+    /// leased output image in place on the renderer's Vulkan device (the session decodes
+    /// on that same device, `Session::open_on_device`) and the plane shader draws it,
+    /// like a Vulkan-video picture (`upload_vulkan`). A picture whose device, shape or
+    /// sampling the presenter cannot take fails loudly here, which the decoder takes as
+    /// `present_refused` and falls back from stickily — copying pixels out would silently
+    /// substitute a readback for the zero-copy path. The rung also refuses at setup
+    /// (`vk_direct::presenter_wired`) on platforms without this presenter path, so no
+    /// GPU decode runs where nothing could show its pictures.
     fn upload_vk(
         &mut self,
-        _renderer: *mut SDL_Renderer,
+        renderer: *mut SDL_Renderer,
         lease: &std::sync::Arc<crate::native_decode::vk_decode::OutputLease>,
         meta: media::VkMeta,
     ) -> bool {
-        let detail = format!(
-            "native vulkan video present not yet wired: the {}x{} picture ({}-bit, session generation {}) is on the decode session's own Vulkan device, which the presenter cannot sample; falling back to FFmpeg",
-            meta.width,
-            meta.height,
-            if meta.ten_bit { 10 } else { 8 },
-            lease.generation(),
-        );
-        self.fail(detail.clone(), detail);
-        false
+        #[cfg(target_os = "linux")]
+        {
+            return self.upload_vk_linux(renderer, lease, meta);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (renderer, lease);
+            let detail = format!(
+                "native vulkan video present not wired on this platform: the {}x{} picture ({}-bit, session generation {}) cannot be sampled by this presenter; falling back to FFmpeg",
+                meta.width,
+                meta.height,
+                if meta.ten_bit { 10 } else { 8 },
+                lease.generation(),
+            );
+            self.fail(detail.clone(), detail);
+            false
+        }
+    }
+
+    /// The Linux native Vulkan picture: sampled in place by the presenter's planes
+    /// (`Planes::sample_vk_image`, which refuses a picture on another device or of
+    /// another shape) and drawn by the plane pass over the RGBA64F texture, with the
+    /// colour constants the picture's metadata gives (8-bit 4:2:0, so no 10-bit or
+    /// packed-chroma flags; the vulkan flag 256 as for Vulkan-video pictures).
+    #[cfg(target_os = "linux")]
+    fn upload_vk_linux(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        lease: &std::sync::Arc<crate::native_decode::vk_decode::OutputLease>,
+        meta: media::VkMeta,
+    ) -> bool {
+        let coded = u32::try_from(meta.coded_width)
+            .ok()
+            .filter(|width| *width > 0)
+            .zip(
+                u32::try_from(meta.coded_height)
+                    .ok()
+                    .filter(|height| *height > 0),
+            );
+        let Some((coded_width, coded_height)) = coded else {
+            let detail = format!(
+                "native Vulkan picture has no usable coded size ({}x{})",
+                meta.coded_width, meta.coded_height
+            );
+            self.fail(detail.clone(), detail);
+            return false;
+        };
+        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, 0);
+        if hdr && !crate::sdl::hdr_available(renderer) {
+            self.destroy();
+            self.fail(
+                format!(
+                    "an HDR {coded_width}x{coded_height} native Vulkan picture needs HDR output, which the renderer {} does not offer",
+                    crate::sdl::renderer_name(renderer)
+                ),
+                "the display has no HDR output".into(),
+            );
+            return false;
+        }
+        // SAFETY: The live renderer belongs to the presenting thread.
+        let white_level = if hdr {
+            unsafe { hdr_white_level(renderer) }
+        } else {
+            1.0
+        };
+        let matrix = match meta.color_space {
+            5 | 6 => 0,
+            9 | 10 => 2,
+            _ => 1,
+        };
+        let flags = u32::from(meta.color_range == 2) | (u32::from(hdr) << 1) | (matrix << 2) | 256;
+        let parameters = [
+            coded_width,
+            coded_height,
+            coded_width,
+            coded_height,
+            0,
+            3,
+            flags,
+            white_level.to_bits(),
+        ];
+        if self
+            .pyrowave_format
+            .is_some_and(|previous| previous != parameters)
+        {
+            self.destroy();
+        }
+        if !self.ensure_with(
+            renderer,
+            SDL_PIXELFORMAT_RGBA64_FLOAT,
+            coded_width as i32,
+            coded_height as i32,
+            SDL_COLORSPACE_SRGB_LINEAR,
+            white_level,
+            None,
+            std::ptr::null_mut(),
+        ) {
+            return false;
+        }
+        if planes_mode_mismatch(self.planes_mode, PlanesMode::Vulkan) {
+            self.planes = None;
+            self.planes_mode = None;
+            self.planes_invalidated = true;
+        }
+        if self.vulkan.is_none() {
+            let device =
+                crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER);
+            // SAFETY: The renderer's live GPU device, which outlives the texture.
+            match unsafe {
+                crate::vulkan_video::Planes::new(
+                    device.cast(),
+                    coded_width,
+                    coded_height,
+                    false,
+                    false,
+                )
+            } {
+                Ok(planes) => self.vulkan = Some(planes),
+                Err(error) => {
+                    self.fail(
+                        format!("the planes of a native Vulkan picture cannot be made: {error}"),
+                        error,
+                    );
+                    return false;
+                }
+            }
+        }
+        if self.planes.is_none() {
+            let textures = self
+                .vulkan
+                .as_ref()
+                .map_or([std::ptr::null_mut(); 2], |planes| planes.textures());
+            // SAFETY: The live renderer of the presenting thread; the textures live in `vulkan`,
+            // which is dropped after the pass.
+            match unsafe { super::super::planes_gpu::PlanesPass::for_vulkan(renderer, textures) } {
+                Ok(pass) => {
+                    self.planes = Some(pass);
+                    self.planes_mode = Some(PlanesMode::Vulkan);
+                    self.pyrowave_format = Some(parameters);
+                }
+                Err(error) => {
+                    self.fail(
+                        format!("the plane shader pass cannot be made: {error}"),
+                        format!("the plane shader pass cannot be made: {error}"),
+                    );
+                    return false;
+                }
+            }
+        }
+        let texture = self.planes_target();
+        let (Some(planes), Some(pass)) = (self.vulkan.as_mut(), self.planes.as_mut()) else {
+            return false;
+        };
+        let had_sampled = pass.is_sampling();
+        // SAFETY: The lease is a live picture of a session on this renderer's device
+        // (the rung opens it there); `sample_vk_image` itself refuses any picture whose
+        // device or shape is not this planes'.
+        let sampled = unsafe { planes.sample_vk_image(renderer, lease, coded_width, coded_height) };
+        let sampled_hit = sampled.is_ok();
+        let drawn = sampled.and_then(|textures| unsafe {
+            pass.draw_sampled_textures(renderer, texture, textures, &parameters)
+        });
+        match drawn {
+            Ok(()) => {
+                self.planes_drawn(texture, parameters);
+                true
+            }
+            Err(error) => {
+                if had_sampled || sampled_hit {
+                    self.planes_invalidated = true;
+                    pass.use_copy();
+                }
+                self.fail(
+                    format!("drawing a native Vulkan picture failed: {error}"),
+                    error,
+                );
+                false
+            }
+        }
     }
 
     fn upload_frame(

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ash::vk;
 
-use crate::media::ffi::{av_frame_free, AVFrame};
+use crate::media::ffi::{AVFrame, av_frame_free};
 
 /// How long the presenter waits for its copy of the picture before last to finish.
 pub(super) const COPY_WAIT: Duration = Duration::from_secs(1);
@@ -83,7 +83,11 @@ impl Drop for HeldFrame {
 /// `VaapiMap`) is acquired from outside Vulkan by the renderer's `family`, from GENERAL when it
 /// was left UNDEFINED (whose contents a transition may drop), and released back after the copy
 /// (`release`); FFmpeg's own images are shared and need no transfer.
-pub(super) fn acquire(owner: u32, layout: vk::ImageLayout, family: u32) -> (vk::ImageLayout, u32, u32) {
+pub(super) fn acquire(
+    owner: u32,
+    layout: vk::ImageLayout,
+    family: u32,
+) -> (vk::ImageLayout, u32, u32) {
     if owner == vk::QUEUE_FAMILY_EXTERNAL {
         let layout = if layout == vk::ImageLayout::UNDEFINED {
             vk::ImageLayout::GENERAL
@@ -188,14 +192,20 @@ pub const SAMPLED_HELD: i32 = MAPPED_HELD + 1;
 /// The surfaces a VAAPI pool that maps keeps beyond the decoder's: `SAMPLED_HELD` when pictures are
 /// sampled in place (`SAMPLE_ENVIRONMENT`), else `MAPPED_HELD`.
 pub fn mapped_held() -> i32 {
-    if sample_switched_on(std::env::var_os(SAMPLE_ENVIRONMENT).as_deref()) { SAMPLED_HELD } else { MAPPED_HELD }
+    if sample_switched_on(std::env::var_os(SAMPLE_ENVIRONMENT).as_deref()) {
+        SAMPLED_HELD
+    } else {
+        MAPPED_HELD
+    }
 }
 
 /// How the log says the route.
 pub fn describe_route(route: Route) -> String {
     match route {
         Route::Sample => "VA-API and Vulkan video pictures are sampled in place".into(),
-        Route::Copy(why) => format!("VA-API and Vulkan video pictures are copied into the presenter's planes: {why}"),
+        Route::Copy(why) => format!(
+            "VA-API and Vulkan video pictures are copied into the presenter's planes: {why}"
+        ),
     }
 }
 
@@ -236,7 +246,12 @@ pub struct Sampled<P> {
 
 impl<P> Sampled<P> {
     pub fn new(slots: usize) -> Self {
-        Self { slots, next: 0, shown: None, returning: Vec::new() }
+        Self {
+            slots,
+            next: 0,
+            shown: None,
+            returning: Vec::new(),
+        }
     }
 
     /// Pictures held: the shown one and those not yet given back.
@@ -289,7 +304,8 @@ impl<P> Sampled<P> {
 
     /// Drops released pictures whose fence has finished in place without allocating.
     fn collect(&mut self, gpu: &impl SampleGpu) {
-        self.returning.retain_mut(|&mut (_, slot)| !gpu.finished(slot));
+        self.returning
+            .retain_mut(|&mut (_, slot)| !gpu.finished(slot));
     }
 }
 
@@ -330,6 +346,54 @@ pub(super) fn vk_video_sources(separate: bool) -> usize {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn vk_video_family_sampleable(owner: u32, family: u32) -> bool {
     owner == vk::QUEUE_FAMILY_IGNORED || owner == family
+}
+
+/// Whether a native Vulkan Video picture (a `native_decode::vk_decode::OutputLease`: one
+/// multi-planar 8-bit 4:2:0 output image) may be sampled in place by a presenter whose own
+/// plane images are `planes_width` x `planes_height` of `ten_bit`/`chroma444` shape — the
+/// presenter-side checks of `Planes::sample_vk_image`, pure so the matrix is testable
+/// without a GPU. `Err` says why not; the caller fails the picture visibly (there is no
+/// copy fallback for a native picture). The queue family is not a condition: the sampled
+/// acquire queues the ownership transfer when the decode family differs from the
+/// presenter's (`native_vk_barrier_families`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_vk_sampleable(
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    planes_width: u32,
+    planes_height: u32,
+    ten_bit: bool,
+    chroma444: bool,
+) -> Result<(), &'static str> {
+    if ten_bit || chroma444 {
+        Err("native Vulkan pictures are 8-bit 4:2:0, which these planes do not draw")
+    } else if format != vk::Format::G8_B8R8_2PLANE_420_UNORM {
+        Err("the native Vulkan picture is not the one 8-bit 4:2:0 two-plane image")
+    } else if (width, height) != (planes_width, planes_height) {
+        Err("the native Vulkan picture is not the size of the presenter's planes")
+    } else {
+        Ok(())
+    }
+}
+
+/// The queue-family pairs of a native Vulkan picture's sampled acquire and release: the
+/// image is exclusive to its decode family (`decode_family`), so when that is not the
+/// presenter's family the acquire transfers ownership to the presenter and the release
+/// transfers it back; on one family both barriers stay inside it (`IGNORED`).
+/// `[acquire_src, acquire_dst, release_src, release_dst]`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_vk_barrier_families(decode_family: u32, presenter_family: u32) -> [u32; 4] {
+    if decode_family == presenter_family {
+        [vk::QUEUE_FAMILY_IGNORED; 4]
+    } else {
+        [
+            decode_family,
+            presenter_family,
+            presenter_family,
+            decode_family,
+        ]
+    }
 }
 
 /// Whether a cached VA-API import with `lent` active `Lent` frames can safely be mutated by

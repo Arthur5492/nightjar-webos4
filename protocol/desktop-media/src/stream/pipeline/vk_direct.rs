@@ -6,24 +6,28 @@
 //! every failure — parse, open, decode, parameter-set change, stall — is an `Err` the
 //! caller turns into the sticky FFmpeg fallback, never a silent decoder switch.
 //!
-//! The rung opens only when the presenter can sample the session's images. It cannot yet:
-//! `vk_decode::Session` owns its Vulkan instance/device, and images/semaphores are bound to
-//! that device, while the presenter wraps images on the SDL renderer's device. Until the
-//! session decodes on (or exports to) the renderer's device, [`presenter_wired`] is false,
-//! the rung refuses visibly at setup, and no GPU decode runs.
+//! The rung opens only when the presenter can sample the session's images: the session
+//! decodes on the SDL renderer's own Vulkan device (the GPU device the pipeline was
+//! built with, `Session::open_on_device`), and the presenter samples its leased output
+//! images in place on that device (`Planes::sample_vk_image`). That presenter path
+//! exists on Linux (the GPU renderer with the patched SDL's shared Vulkan device);
+//! elsewhere [`presenter_wired`] stays false, the rung refuses visibly at setup, and no
+//! GPU decode runs.
 
-use std::ffi::OsStr;
-use std::sync::atomic::Ordering;
+use std::ffi::{OsStr, c_void};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use nightjar_core::sdp::COLOR_RANGE_FULL;
 use nightjar_core::session::{self, DecodeStatus, VideoSetup};
 use nightjar_core::video::{Frame, FrameType};
+use sdl3_sys::everything::*;
 
 use super::{Decoded, Shared, lock};
 use crate::media::{Picture, VkMeta};
-use crate::native_decode::vk_decode::{Session, VkDecodeError};
+use crate::native_decode::vk_decode::{Session, SharedDevice, VkDecodeError};
 use crate::native_decode::{Codec, Parser};
+use crate::stream::pyrowave_sdk::zero_copy::{self, SdlVulkan};
 
 /// The environment switch for the native rung: exact value `"1"` only.
 pub(super) const ENVIRONMENT: &str = "NIGHTJAR_NATIVE_DECODER";
@@ -42,11 +46,70 @@ pub(super) fn env_on() -> bool {
     env_enabled(std::env::var_os(ENVIRONMENT).as_deref())
 }
 
-/// Whether the presenter can sample native Vulkan pictures. False until the decode session
-/// shares the renderer's Vulkan device (or exports images/semaphores to it): the session's
-/// images live on its own device, which the presenter's texture wrapping cannot name.
+/// Whether the presenter can sample native Vulkan pictures: the decode session opens on
+/// the renderer's Vulkan device ([`Session::open_on_device`] on the pipeline's GPU
+/// device) and the presenter samples its leased images in place on that device
+/// (`Planes::sample_vk_image`). Both halves exist only on Linux — the sampling entry is
+/// in the Linux-only presenter module, and the GPU renderer's shared Vulkan device is
+/// the Linux Vulkan-video path — so the rung stays refused, visibly, everywhere else.
 pub(super) fn presenter_wired() -> bool {
-    false
+    cfg!(target_os = "linux")
+}
+
+/// The renderer's Vulkan device (`gpu`, the SDL GPU device the pipeline was built with)
+/// as a [`SharedDevice`] for [`Session::open_on_device`]: refused, naming why, when the
+/// renderer is not the GPU renderer, when its device was not made with the video
+/// features or the video decode extensions, or when SDL does not share its device.
+///
+/// # Safety
+/// `gpu` must be a live SDL GPU device that outlives the session made from it (the
+/// renderer keeps its device alive while streams run on the decoder thread).
+unsafe fn shared_device(gpu: *mut c_void) -> Result<SharedDevice, String> {
+    // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device.
+    unsafe {
+        let sdl = SdlVulkan::of_device(gpu.cast::<SDL_GPUDevice>())?;
+        sdl.require(zero_copy::Features::video())?;
+        // The extensions the device was actually made with (marked at renderer creation),
+        // as `device_context` checks them for FFmpeg's Vulkan video: the three the
+        // session submits with must be among them, or its entry points do not exist.
+        let props = SDL_GetGPUDeviceProperties(gpu.cast::<SDL_GPUDevice>());
+        let made_with = crate::vulkan_video::Extensions(SDL_GetNumberProperty(
+            props,
+            crate::vulkan_video::EXTENSIONS_PROPERTY.as_ptr(),
+            0,
+        ) as u32)
+        .usable();
+        let needed = crate::vulkan_video::Extensions::among([
+            c"VK_KHR_video_queue",
+            c"VK_KHR_video_decode_queue",
+            c"VK_KHR_video_decode_h264",
+        ]);
+        if made_with.and(needed) != needed {
+            return Err(
+                "the renderer's Vulkan device was created without the Vulkan video decode \
+                 extensions (VK_KHR_video_queue, VK_KHR_video_decode_queue, \
+                 VK_KHR_video_decode_h264)"
+                    .into(),
+            );
+        }
+        let get_instance_proc_addr = zero_copy::get_instance_proc_addr()?;
+        let instance = ash::Instance::load(
+            &ash::StaticFn {
+                get_instance_proc_addr,
+            },
+            sdl.instance,
+        );
+        let device = ash::Device::load(instance.fp_v1_0(), sdl.device);
+        Ok(SharedDevice {
+            instance,
+            device,
+            physical_device: sdl.physical_device,
+            video_queue_family: None,
+            copy_queue_family: None,
+            queue_lock: sdl.lock.cast(),
+            get_instance_proc_addr,
+        })
+    }
 }
 
 /// The native rung's pure gate: env on, H.264, 8-bit, not 4:4:4, unpacked, not refused
@@ -78,6 +141,10 @@ unsafe impl Send for SendParser {}
 pub(super) struct VkDirect {
     setup: VideoSetup,
     shared: Arc<Shared>,
+    /// The renderer's SDL GPU device to decode on (the pipeline's `Hardware` device),
+    /// as a raw address so this state stays `Send` like the decoder it rides on; 0 when
+    /// the renderer has none, which refuses the rung at the first frame.
+    gpu: usize,
     parser: SendParser,
     session: Option<Session>,
     last_decoded_count: u64,
@@ -86,11 +153,12 @@ pub(super) struct VkDirect {
 }
 
 impl VkDirect {
-    pub(super) fn new(setup: VideoSetup, shared: Arc<Shared>) -> Self {
+    pub(super) fn new(setup: VideoSetup, shared: Arc<Shared>, gpu: *mut c_void) -> Self {
         let last_decoded_count = shared.counters.decoded.load(Ordering::Relaxed);
         Self {
             setup,
             shared,
+            gpu: gpu as usize,
             parser: SendParser(Parser::new()),
             session: None,
             last_decoded_count,
@@ -145,16 +213,28 @@ impl VkDirect {
                 .counters
                 .decode_errors
                 .fetch_add(1, Ordering::Relaxed);
-            return Err(
-                "native Vulkan video only decodes 8-bit 4:2:0 H.264".to_owned(),
-            );
+            return Err("native Vulkan video only decodes 8-bit 4:2:0 H.264".to_owned());
         }
 
         if self.session.is_none() {
             // Sized for this stream's access units (the packed slices of one AU), clamped
             // so a small stream does not allocate the verification path's 8 MiB blindly.
             let capacity = (frame.data().len() * 2).clamp(1 << 20, 64 << 20);
-            let session = Session::open(params, capacity)
+            // The session decodes on the renderer's own Vulkan device, so the presenter
+            // can sample its pictures there; without that device there is nothing to
+            // present on, and the rung refuses visibly (sticky FFmpeg fallback).
+            if self.gpu == 0 {
+                return Err(
+                    "native Vulkan video needs the GPU renderer's Vulkan device, which this \
+                     renderer does not have"
+                        .into(),
+                );
+            }
+            // SAFETY: `gpu` is the renderer's live SDL GPU device, kept alive by the
+            // renderer for the stream's life (see `shared_device`).
+            let shared = unsafe { shared_device(self.gpu as *mut c_void) }
+                .map_err(|error| format!("native Vulkan video session refused: {error}"))?;
+            let session = Session::open_on_device(params, capacity, shared)
                 .map_err(|error| format!("native Vulkan video session refused: {error}"))?;
             eprintln!(
                 "nightjar: video decoder h264 native vulkan (direct, {})",
@@ -172,7 +252,10 @@ impl VkDirect {
             Err(VkDecodeError::PipelineFull) => {
                 // Every output image is shown already: drop this AU (counted), next one
                 // retries. The DPB was not touched (the reservation precedes marking).
-                self.shared.counters.replaced.fetch_add(1, Ordering::Relaxed);
+                self.shared
+                    .counters
+                    .replaced
+                    .fetch_add(1, Ordering::Relaxed);
                 if !self.said_full {
                     self.said_full = true;
                     eprintln!(
@@ -219,8 +302,8 @@ impl VkDirect {
             i32::try_from(params.coded_width).unwrap_or(width),
             i32::try_from(params.coded_height).unwrap_or(height),
         );
-        let visible = (width < coded_width || height < coded_height)
-            .then_some((width.max(0), height.max(0)));
+        let visible =
+            (width < coded_width || height < coded_height).then_some((width.max(0), height.max(0)));
         let meta = VkMeta {
             width,
             height,
@@ -272,7 +355,15 @@ mod tests {
     #[test]
     fn env_switch_is_exactly_one() {
         assert!(env_enabled(Some(OsStr::new("1"))));
-        for value in [None, Some(OsStr::new("")), Some(OsStr::new("0")), Some(OsStr::new("true")), Some(OsStr::new("01")), Some(OsStr::new("1 ")), Some(OsStr::new(" 1"))] {
+        for value in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("true")),
+            Some(OsStr::new("01")),
+            Some(OsStr::new("1 ")),
+            Some(OsStr::new(" 1")),
+        ] {
             assert!(!env_enabled(value), "{value:?} must not switch the rung on");
         }
     }
@@ -285,17 +376,46 @@ mod tests {
             gate(base.0, base.1, base.2, base.3, base.4, base.5, base.6)
         };
         assert!(run(&rung_eligible), "all conditions met opens the rung");
-        assert!(!rung_eligible(false, base.1, base.2, base.3, base.4, base.5, base.6), "env off");
-        assert!(!rung_eligible(base.0, false, base.2, base.3, base.4, base.5, base.6), "not H.264");
-        assert!(!rung_eligible(base.0, base.1, true, base.3, base.4, base.5, base.6), "10-bit");
-        assert!(!rung_eligible(base.0, base.1, base.2, true, base.4, base.5, base.6), "4:4:4");
-        assert!(!rung_eligible(base.0, base.1, base.2, base.3, 1, base.5, base.6), "packed");
-        assert!(!rung_eligible(base.0, base.1, base.2, base.3, base.4, true, base.6), "refused");
-        assert!(!rung_eligible(base.0, base.1, base.2, base.3, base.4, base.5, false), "presenter cannot sample yet");
+        assert!(
+            !rung_eligible(false, base.1, base.2, base.3, base.4, base.5, base.6),
+            "env off"
+        );
+        assert!(
+            !rung_eligible(base.0, false, base.2, base.3, base.4, base.5, base.6),
+            "not H.264"
+        );
+        assert!(
+            !rung_eligible(base.0, base.1, true, base.3, base.4, base.5, base.6),
+            "10-bit"
+        );
+        assert!(
+            !rung_eligible(base.0, base.1, base.2, true, base.4, base.5, base.6),
+            "4:4:4"
+        );
+        assert!(
+            !rung_eligible(base.0, base.1, base.2, base.3, 1, base.5, base.6),
+            "packed"
+        );
+        assert!(
+            !rung_eligible(base.0, base.1, base.2, base.3, base.4, true, base.6),
+            "refused"
+        );
+        assert!(
+            !rung_eligible(base.0, base.1, base.2, base.3, base.4, base.5, false),
+            "presenter cannot sample yet"
+        );
     }
 
     #[test]
-    fn presenter_is_not_wired_until_the_session_shares_the_renderer_device() {
-        assert!(!presenter_wired(), "cross-device sampling must stay refused and visible");
+    fn presenter_is_wired_exactly_where_the_sampling_entry_exists() {
+        // The shared-device session and the presenter's sampling entry are both in, on
+        // Linux — the only platform whose presenter module samples Vulkan pictures in
+        // place. Everywhere else the rung must stay refused (and visible), so no GPU
+        // decode runs where nothing could show its pictures.
+        assert_eq!(
+            presenter_wired(),
+            cfg!(target_os = "linux"),
+            "presenter wiring must match the Linux sampling entry's platform"
+        );
     }
 }

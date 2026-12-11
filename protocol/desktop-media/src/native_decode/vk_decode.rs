@@ -6,9 +6,10 @@
 //! later through [`Session::plane_views`] — and decodes the bundled clip's access units through
 //! timeline-semaphore submits on the video queue.
 //!
-//! Nothing here is wired into the pipeline yet: the session, the probe that logs the driver's
-//! exact capabilities, and the submit path are the deliverable, exercised by the `#[ignore]`
-//! GPU test at the bottom of this file. WARNING: that test crashed the HOMEPC (7900 XT,
+//! The pipeline rung (`stream::pipeline::vk_direct`) opens sessions on the renderer's own
+//! device through [`Session::open_on_device`] (the presenter samples the leased images
+//! there); [`Session::open`] (a session-owned device) remains for the `#[ignore]` GPU
+//! verification test at the bottom of this file. WARNING: that test crashed the HOMEPC (7900 XT,
 //! Windows Vulkan) host repeatedly on 2026-12-11 (machine restarts during the run) — do not
 //! run it there until the driver is fixed; prefer a Linux RADV host (NUC) for the first run.
 //! Unsupported extensions/capabilities are typed
@@ -115,6 +116,34 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T> {
     Err(VkDecodeError::Unsupported(why.into()))
 }
 
+/// The session parameters every open checks first: H.264, 8-bit 4:2:0, the SPS/PPS ids the
+/// session parameters carry, the coded extent the picture pools are made at, and the
+/// frame-number width the software DPB is sized with.
+fn open_params(params: &CodecParams) -> Result<(u8, u8, vk::Extent2D, u32)> {
+    if params.codec != super::types::Codec::H264 {
+        return Err(VkDecodeError::BadParams(
+            "only H.264 sessions open in Phase 2",
+        ));
+    }
+    if params.chroma_format_idc != 1 || params.bit_depth_luma != 8 || params.bit_depth_chroma != 8 {
+        return Err(VkDecodeError::BadParams(
+            "only 8-bit 4:2:0 H.264 opens in Phase 2",
+        ));
+    }
+    let h264 = params.h264.as_ref().ok_or(VkDecodeError::BadParams(
+        "H.264 session parameters are missing",
+    ))?;
+    Ok((
+        h264.sps_id,
+        h264.pps_id,
+        vk::Extent2D {
+            width: params.coded_width,
+            height: params.coded_height,
+        },
+        u32::from(h264.log2_max_frame_num_minus4),
+    ))
+}
+
 /// Whether decoded pictures land in their own images (`Distinct`) or in their DPB slot image
 /// (`Coincide`, `VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +161,56 @@ impl fmt::Display for OutputMode {
             Self::Coincide => write!(f, "DPB-and-output coincide"),
         }
     }
+}
+
+/// Who owns the Vulkan instance and logical device a [`Session`] decodes on: its own
+/// (created by [`Session::open`], destroyed in `Drop`) or the caller's renderer device
+/// (shared via [`Session::open_on_device`], never destroyed by the session).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceOwnership {
+    /// The session created the instance and device and destroys both in `Drop`.
+    Owned,
+    /// The caller lent its instance and device; the session destroys neither.
+    Shared,
+}
+
+impl DeviceOwnership {
+    /// Whether dropping a session destroys the instance and logical device.
+    fn destroys_instance_device(self) -> bool {
+        matches!(self, Self::Owned)
+    }
+}
+
+/// A Vulkan instance/device pair lent to [`Session::open_on_device`] — the SDL renderer's
+/// device, so the session's pictures can be sampled by the presenter on that same device.
+/// The handles are clones of the caller's wrappers (both are handle wrappers whose clone
+/// does not take ownership); the caller keeps the originals alive for the session's life.
+/// The device must have been created with the video extensions in [`EXTENSIONS`] plus the
+/// timeline-semaphore and synchronization2 features the session submits with, and with a
+/// queue in its H.264 decode family; `open_on_device` refuses visibly otherwise. Submits
+/// on a shared device take `queue_lock` (the renderer's SDL queue mutex, null for none),
+/// as every other submitter on that device does.
+#[derive(Clone)]
+pub struct SharedDevice {
+    /// The instance the physical device belongs to.
+    pub instance: ash::Instance,
+    /// The logical device to create the video session and picture images on.
+    pub device: ash::Device,
+    /// The physical device of `instance`/`device`.
+    pub physical_device: vk::PhysicalDevice,
+    /// The decode queue family to use, when the caller already knows it; the session
+    /// probes the family itself and refuses when this disagrees with the probe.
+    pub video_queue_family: Option<u32>,
+    /// The copy queue family to use, when the caller has a preference; otherwise the
+    /// session picks the first graphics/transfer family (or the decode family).
+    pub copy_queue_family: Option<u32>,
+    /// The SDL mutex held around every queue submit on the shared device, as a raw
+    /// `*mut SDL_Mutex`; null when the device has no such lock (an owned session).
+    pub queue_lock: *mut std::ffi::c_void,
+    /// The `vkGetInstanceProcAddr` the lender's instance was loaded with (SDL's, for a
+    /// renderer device): the session loads its instance-level video entry points
+    /// through it, as an owned open loads them through its entry's static fn.
+    pub get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
 }
 
 /// Monotonic session generation: bumped per [`Session::open`], stamped on every
@@ -154,6 +233,9 @@ pub struct OutputLease {
     queue_family: u32,
     format: vk::Format,
     generation: u64,
+    /// The logical device the image and semaphore belong to: a presenter may sample the
+    /// picture only when this is its own device (images cannot cross devices).
+    device: vk::Device,
     outstanding: Arc<AtomicUsize>,
 }
 
@@ -188,6 +270,11 @@ impl OutputLease {
         self.generation
     }
 
+    /// The logical device the leased image and semaphore belong to.
+    pub fn device(&self) -> vk::Device {
+        self.device
+    }
+
     /// Leases currently outstanding on this image (this one included while it lives).
     pub fn outstanding(&self) -> usize {
         self.outstanding.load(Ordering::Acquire)
@@ -202,6 +289,7 @@ impl fmt::Debug for OutputLease {
             .field("queue_family", &self.queue_family)
             .field("format", &self.format.as_raw())
             .field("generation", &self.generation)
+            .field("device", &self.device)
             .field("outstanding", &self.outstanding())
             .finish()
     }
@@ -481,10 +569,16 @@ fn pack_slice_ranges(au: &[u8], info: &PictureInfo, out: &mut Vec<u8>) -> Result
 /// timeline semaphore signalled per picture. Not thread-safe; one session per stream,
 /// in-order submits (the verification path waits for each picture before the next).
 pub struct Session {
-    /// Kept alive for the session: dropping it unloads the Vulkan loader under the device.
+    /// Kept alive for an owned session: dropping it unloads the Vulkan loader under the
+    /// device. `None` for a shared session — the lender (the SDL renderer) owns the loader.
     #[allow(dead_code)]
-    entry: ash::Entry,
+    entry: Option<ash::Entry>,
     instance: ash::Instance,
+    /// Whether this session destroys `instance`/`device` in `Drop` (see [`DeviceOwnership`]).
+    ownership: DeviceOwnership,
+    /// The shared device's queue lock (`*mut SDL_Mutex`), taken around every submit on a
+    /// shared device; null for an owned session, whose queues nobody else submits on.
+    queue_lock: *mut std::ffi::c_void,
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     queue: vk::Queue,
@@ -593,73 +687,129 @@ impl Probe {
     }
 }
 
+/// Where an open gets its instance and logical device: made here, or lent by the caller.
+enum OpenSource {
+    /// [`Session::open`] creates the instance and device; the session destroys both.
+    Owned,
+    /// [`Session::open_on_device`] decodes on the caller's device and destroys neither.
+    Shared(SharedDevice),
+}
+
 impl Session {
     /// Probes the loader's devices for H.264 Vulkan Video decode of `params`' profile and
     /// opens a session on the first device that offers it. The capability answers are logged
     /// (`eprintln!`) before any unsupported return, so a refusing driver still leaves its
     /// exact caps on record. `bitstream_capacity` bounds one access unit's packed slices.
     pub fn open(params: &CodecParams, bitstream_capacity: usize) -> Result<Self> {
-        if params.codec != super::types::Codec::H264 {
-            return Err(VkDecodeError::BadParams(
-                "only H.264 sessions open in Phase 2",
-            ));
-        }
-        if params.chroma_format_idc != 1
-            || params.bit_depth_luma != 8
-            || params.bit_depth_chroma != 8
-        {
-            return Err(VkDecodeError::BadParams(
-                "only 8-bit 4:2:0 H.264 opens in Phase 2",
-            ));
-        }
-        let h264 = params.h264.as_ref().ok_or(VkDecodeError::BadParams(
-            "H.264 session parameters are missing",
-        ))?;
-        let sps_id = h264.sps_id;
-        let pps_id = h264.pps_id;
-        let coded = vk::Extent2D {
-            width: params.coded_width,
-            height: params.coded_height,
-        };
-        // SAFETY: plain Vulkan calls on handles made and destroyed inside this function,
-        // except the returned Session, whose Drop frees everything in creation order.
+        Self::open_inner(params, bitstream_capacity, OpenSource::Owned)
+    }
+
+    /// Opens a session on the caller's shared device (`shared`): the probe, formats and
+    /// capability checks run against that one physical device, the video session and
+    /// picture pools are created on that logical device, and every submit takes
+    /// `shared.queue_lock` when it has one — so a presenter on the same device can sample
+    /// the leased output images in place. The session never destroys the shared instance
+    /// or device ([`DeviceOwnership::Shared`]); the caller keeps them alive for the
+    /// session's life. A device made without the video extensions or without a queue in
+    /// its H.264 decode family is an [`VkDecodeError::Unsupported`] naming what is missing.
+    pub fn open_on_device(
+        params: &CodecParams,
+        bitstream_capacity: usize,
+        shared: SharedDevice,
+    ) -> Result<Self> {
+        Self::open_inner(params, bitstream_capacity, OpenSource::Shared(shared))
+    }
+
+    fn open_inner(
+        params: &CodecParams,
+        bitstream_capacity: usize,
+        source: OpenSource,
+    ) -> Result<Self> {
+        let (sps_id, pps_id, coded, log2_max_frame_num_minus4) = open_params(params)?;
+        // SAFETY: plain Vulkan calls on handles made here (an owned open) or lent by the
+        // caller (a shared open, whose instance/device this function never destroys);
+        // the returned Session's Drop frees everything it created, in creation order.
         unsafe {
-            let entry = ash::Entry::load().map_err(|e| {
-                VkDecodeError::Unsupported(format!("the Vulkan loader cannot be loaded ({e})"))
-            })?;
-            let version = entry
-                .try_enumerate_instance_version()
-                .ok()
-                .flatten()
-                .unwrap_or(vk::API_VERSION_1_0);
-            if version < vk::API_VERSION_1_3 {
-                return unsupported(format!(
-                    "the Vulkan loader supports API {}.{}, video decode submits need 1.3",
-                    vk::api_version_major(version),
-                    vk::api_version_minor(version)
-                ));
-            }
-            let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-            let instance = entry
-                .create_instance(
-                    &vk::InstanceCreateInfo::default().application_info(&app),
+            let owned = matches!(source, OpenSource::Owned);
+            let (
+                entry,
+                instance,
+                physical_devices,
+                shared_device,
+                video_family_hint,
+                copy_family_hint,
+                queue_lock,
+                shared_get_instance_proc_addr,
+            ) = match source {
+                OpenSource::Owned => {
+                    let entry = ash::Entry::load().map_err(|e| {
+                        VkDecodeError::Unsupported(format!(
+                            "the Vulkan loader cannot be loaded ({e})"
+                        ))
+                    })?;
+                    let version = entry
+                        .try_enumerate_instance_version()
+                        .ok()
+                        .flatten()
+                        .unwrap_or(vk::API_VERSION_1_0);
+                    if version < vk::API_VERSION_1_3 {
+                        return unsupported(format!(
+                            "the Vulkan loader supports API {}.{}, video decode submits need 1.3",
+                            vk::api_version_major(version),
+                            vk::api_version_minor(version)
+                        ));
+                    }
+                    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+                    let instance = entry
+                        .create_instance(
+                            &vk::InstanceCreateInfo::default().application_info(&app),
+                            None,
+                        )
+                        .map_err(|e| {
+                            VkDecodeError::Unsupported(format!(
+                                "cannot create a Vulkan instance ({e})"
+                            ))
+                        })?;
+                    let physical_devices = match instance.enumerate_physical_devices() {
+                        Ok(devices) if !devices.is_empty() => devices,
+                        Ok(_) => {
+                            instance.destroy_instance(None);
+                            return unsupported("the Vulkan loader lists no physical devices");
+                        }
+                        Err(e) => {
+                            instance.destroy_instance(None);
+                            return Err(VkDecodeError::Vulkan(e));
+                        }
+                    };
+                    (
+                        Some(entry),
+                        instance,
+                        physical_devices,
+                        None,
+                        None,
+                        None,
+                        ptr::null_mut(),
+                        None,
+                    )
+                }
+                OpenSource::Shared(shared) => (
                     None,
-                )
-                .map_err(|e| {
-                    VkDecodeError::Unsupported(format!("cannot create a Vulkan instance ({e})"))
-                })?;
-            let physical_devices = match instance.enumerate_physical_devices() {
-                Ok(devices) if !devices.is_empty() => devices,
-                Ok(_) => {
-                    instance.destroy_instance(None);
-                    return unsupported("the Vulkan loader lists no physical devices");
-                }
-                Err(e) => {
-                    instance.destroy_instance(None);
-                    return Err(VkDecodeError::Vulkan(e));
-                }
+                    shared.instance.clone(),
+                    vec![shared.physical_device],
+                    Some(shared.device.clone()),
+                    shared.video_queue_family,
+                    shared.copy_queue_family,
+                    shared.queue_lock,
+                    Some(shared.get_instance_proc_addr),
+                ),
             };
-            let get_instance_proc_addr = entry.static_fn().get_instance_proc_addr;
+            let get_instance_proc_addr = entry.as_ref().map_or_else(
+                || {
+                    shared_get_instance_proc_addr
+                        .expect("a shared open carries its instance loader")
+                },
+                |entry| entry.static_fn().get_instance_proc_addr,
+            );
             let instance_fns = ash::khr::video_queue::InstanceFn::load(|name| {
                 std::mem::transmute(get_instance_proc_addr(instance.handle(), name.as_ptr()))
             });
@@ -714,7 +864,9 @@ impl Session {
             }
             let Some((physical, probe, dpb_props, output_props, mode, queue_family)) = chosen
             else {
-                instance.destroy_instance(None);
+                if owned {
+                    instance.destroy_instance(None);
+                }
                 return match first_refusal {
                     Some(why) => unsupported(why),
                     None => unsupported(
@@ -724,6 +876,20 @@ impl Session {
                     ),
                 };
             };
+            // A shared open that named a video queue family must agree with the probe:
+            // decoding on a family the probe did not approve would submit blind.
+            if let Some(wanted) = video_family_hint
+                && wanted != queue_family
+            {
+                if owned {
+                    instance.destroy_instance(None);
+                }
+                return unsupported(format!(
+                    "the shared device's video queue family {wanted} does not decode H.264 \
+                     (the probe found family {queue_family} on {:?})",
+                    probe.device_name
+                ));
+            }
             // Leased output needs the presenter's picture to outlive its decode without
             // blocking the DPB: `Dpb::apply_picture` owns slot choice and cannot skip a
             // leased slot, so `Coincide` (output == DPB image) is refused here, visibly,
@@ -734,60 +900,120 @@ impl Session {
                      which leased output cannot use (see the probe line above)",
                     probe.device_name
                 );
-                instance.destroy_instance(None);
+                if owned {
+                    instance.destroy_instance(None);
+                }
                 return unsupported(
                     "the device offers only DPB-and-output coincide; leased presentation \
                      needs distinct output images",
                 );
             }
-            let copy_family = copy_queue_family(&instance, physical, queue_family);
-            // Logical device on the decode family (and the copy family when it differs).
-            let priority = [1.0f32];
-            let mut queues: Vec<vk::DeviceQueueCreateInfo> = vec![
-                vk::DeviceQueueCreateInfo::default()
-                    .queue_family_index(queue_family)
-                    .queue_priorities(&priority),
-            ];
-            if copy_family != queue_family {
-                queues.push(
+            let copy_family = copy_family_hint
+                .unwrap_or_else(|| copy_queue_family(&instance, physical, queue_family));
+            // The logical device: created here on the decode family (and the copy family
+            // when it differs) for an owned session, or the caller's shared device, whose
+            // queues already exist (the renderer's device made its decode queues beside
+            // its own). Either way the DeviceFn tables load from this instance's
+            // get_device_proc_addr, and the queues come from the decode/copy families.
+            let (device, video_queue, decode_queue, queue, copy_queue) = if owned {
+                let priority = [1.0f32];
+                let mut queues: Vec<vk::DeviceQueueCreateInfo> = vec![
                     vk::DeviceQueueCreateInfo::default()
-                        .queue_family_index(copy_family)
+                        .queue_family_index(queue_family)
                         .queue_priorities(&priority),
-                );
-            }
-            let mut features12 =
-                vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
-            let mut features13 =
-                vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
-            let extension_names: Vec<*const std::ffi::c_char> =
-                EXTENSIONS.iter().map(|name| name.as_ptr()).collect();
-            let create = vk::DeviceCreateInfo::default()
-                .queue_create_infos(&queues)
-                .enabled_extension_names(&extension_names)
-                .push_next(&mut features12)
-                .push_next(&mut features13);
-            let device = match instance.create_device(physical, &create, None) {
-                Ok(device) => device,
-                Err(e) => {
-                    instance.destroy_instance(None);
+                ];
+                if copy_family != queue_family {
+                    queues.push(
+                        vk::DeviceQueueCreateInfo::default()
+                            .queue_family_index(copy_family)
+                            .queue_priorities(&priority),
+                    );
+                }
+                let mut features12 =
+                    vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+                let mut features13 =
+                    vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+                let extension_names: Vec<*const std::ffi::c_char> =
+                    EXTENSIONS.iter().map(|name| name.as_ptr()).collect();
+                let create = vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&queues)
+                    .enabled_extension_names(&extension_names)
+                    .push_next(&mut features12)
+                    .push_next(&mut features13);
+                let device = match instance.create_device(physical, &create, None) {
+                    Ok(device) => device,
+                    Err(e) => {
+                        instance.destroy_instance(None);
+                        return unsupported(format!(
+                            "cannot create the video decode device on {:?} ({e}); \
+                             caps were: {}",
+                            probe.device_name,
+                            probe.describe()
+                        ));
+                    }
+                };
+                let load_device_fn = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let video_queue = ash::khr::video_queue::DeviceFn::load(load_device_fn);
+                let decode_load = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let decode_queue = ash::khr::video_decode_queue::DeviceFn::load(decode_load);
+                let queue = device.get_device_queue(queue_family, 0);
+                let copy_queue = device.get_device_queue(copy_family, 0);
+                (device, video_queue, decode_queue, queue, copy_queue)
+            } else {
+                let device = shared_device.expect("a shared open carries its device");
+                let load = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let video_queue = ash::khr::video_queue::DeviceFn::load(load);
+                let decode_load = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let decode_queue = ash::khr::video_decode_queue::DeviceFn::load(decode_load);
+                // A loader answering null for an entry point means the shared device was
+                // not created with the video decode extensions: refuse here, visibly,
+                // never call through null into the driver.
+                let missing = [
+                    (
+                        "vkCreateVideoSessionKHR",
+                        std::mem::transmute::<_, usize>(video_queue.create_video_session_khr),
+                    ),
+                    (
+                        "vkCreateVideoSessionParametersKHR",
+                        std::mem::transmute::<_, usize>(
+                            video_queue.create_video_session_parameters_khr,
+                        ),
+                    ),
+                    (
+                        "vkCmdDecodeVideoKHR",
+                        std::mem::transmute::<_, usize>(decode_queue.cmd_decode_video_khr),
+                    ),
+                ]
+                .iter()
+                .find(|(_, address)| *address == 0)
+                .map(|(name, _)| *name);
+                if let Some(name) = missing {
                     return unsupported(format!(
-                        "cannot create the video decode device on {:?} ({e}); \
-                         caps were: {}",
-                        probe.device_name,
+                        "the shared Vulkan device was not created with the video decode \
+                         extensions ({name} has no entry point); caps were: {}",
                         probe.describe()
                     ));
                 }
+                let queue = device.get_device_queue(queue_family, 0);
+                let copy_queue = device.get_device_queue(copy_family, 0);
+                (device, video_queue, decode_queue, queue, copy_queue)
             };
-            let load_device_fn = |name: &CStr| {
-                std::mem::transmute(instance.get_device_proc_addr(device.handle(), name.as_ptr()))
-            };
-            let video_queue = ash::khr::video_queue::DeviceFn::load(load_device_fn);
-            let decode_load = |name: &CStr| {
-                std::mem::transmute(instance.get_device_proc_addr(device.handle(), name.as_ptr()))
-            };
-            let decode_queue = ash::khr::video_decode_queue::DeviceFn::load(decode_load);
-            let queue = device.get_device_queue(queue_family, 0);
-            let copy_queue = device.get_device_queue(copy_family, 0);
             let mem_props = instance.get_physical_device_memory_properties(physical);
             // Session parameters first: the memory requirements below are queried against
             // the session that carries them.
@@ -816,8 +1042,10 @@ impl Session {
                     &mut session,
                 );
                 if result != vk::Result::SUCCESS {
-                    device.destroy_device(None);
-                    instance.destroy_instance(None);
+                    if owned {
+                        device.destroy_device(None);
+                        instance.destroy_instance(None);
+                    }
                     return unsupported(format!(
                         "vkCreateVideoSessionKHR refused ({result}); caps were: {}",
                         probe.describe()
@@ -849,8 +1077,10 @@ impl Session {
                         video_session,
                         ptr::null(),
                     );
-                    device.destroy_device(None);
-                    instance.destroy_instance(None);
+                    if owned {
+                        device.destroy_device(None);
+                        instance.destroy_instance(None);
+                    }
                     return Err(VkDecodeError::Vulkan(result));
                 }
                 parameters
@@ -874,8 +1104,10 @@ impl Session {
                     video_session,
                     ptr::null(),
                 );
-                device.destroy_device(None);
-                instance.destroy_instance(None);
+                if owned {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
                 return Err(VkDecodeError::Vulkan(result));
             }
             let mut requirements =
@@ -897,8 +1129,10 @@ impl Session {
                     video_session,
                     ptr::null(),
                 );
-                device.destroy_device(None);
-                instance.destroy_instance(None);
+                if owned {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
                 return Err(VkDecodeError::Vulkan(result));
             }
             requirements.truncate(memory_count as usize);
@@ -978,8 +1212,10 @@ impl Session {
                     video_session,
                     ptr::null(),
                 );
-                device.destroy_device(None);
-                instance.destroy_instance(None);
+                if owned {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
                 return Err(VkDecodeError::Vulkan(result));
             }
             // Timeline semaphore, command pools, fence.
@@ -1024,6 +1260,12 @@ impl Session {
             let mut session = Self {
                 entry,
                 instance,
+                ownership: if owned {
+                    DeviceOwnership::Owned
+                } else {
+                    DeviceOwnership::Shared
+                },
+                queue_lock,
                 physical_device: physical,
                 device,
                 queue,
@@ -1077,7 +1319,7 @@ impl Session {
                 // Capacity is the session slot count, so software-DPB slots and
                 // image-pool slots always agree (a driver advertising fewer
                 // slots than max_num_ref_frames must not index past the pools).
-                dpb: Dpb::new(slots, 1u32 << (h264.log2_max_frame_num_minus4 + 4)),
+                dpb: Dpb::new(slots, 1u32 << (log2_max_frame_num_minus4 + 4)),
                 std_params,
                 sps_id,
                 pps_id,
@@ -1182,8 +1424,7 @@ impl Session {
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
                 self.device.reset_fences(&[self.fence])?;
-                self.device
-                    .queue_submit2(self.queue, &[submit], self.fence)?;
+                self.submit2(self.queue, &[submit], self.fence)?;
                 self.wait_fence()?;
             }
             Ok(())
@@ -1272,6 +1513,11 @@ impl Session {
     /// The session timeline semaphore every decode submit signals.
     pub fn semaphore(&self) -> vk::Semaphore {
         self.semaphore
+    }
+
+    /// The logical device this session decodes on (its own, or the shared lender's).
+    pub fn device_handle(&self) -> vk::Device {
+        self.device.handle()
     }
 
     /// The decode queue family submits run on.
@@ -1380,6 +1626,7 @@ impl Session {
             queue_family: self.queue_family,
             format: self.output_format,
             generation: self.generation,
+            device: self.device.handle(),
             outstanding: counter,
         });
         let lists = self.dpb.default_ref_lists(
@@ -1521,9 +1768,39 @@ impl Session {
                 .command_buffer_infos(&buffers)
                 .signal_semaphore_infos(&signals);
             self.device.reset_fences(&[self.fence])?;
-            self.device
-                .queue_submit2(self.queue, &[submit], self.fence)?;
+            self.submit2(self.queue, &[submit], self.fence)?;
             self.wait_fence()?;
+            Ok(())
+        }
+    }
+
+    /// Submits on `queue` of this session's device, taking the shared device's queue lock
+    /// around the submit when there is one: on a shared (the renderer's) device every
+    /// submitter holds that mutex, because the renderer waits for the whole device under
+    /// it and wants every queue left alone for that wait. An owned session's queues are
+    /// submitted on by this session alone, so its lock is null and nothing is taken.
+    ///
+    /// # Safety
+    /// `queue` and `fence` must belong to this session's device, and `submits` must be
+    /// submittable on `queue`.
+    unsafe fn submit2(
+        &self,
+        queue: vk::Queue,
+        submits: &[vk::SubmitInfo2<'_>],
+        fence: vk::Fence,
+    ) -> Result<()> {
+        // SAFETY: Caller guarantees `queue`/`fence` belong to `self.device`; `queue_lock`
+        // is the lender's SDL mutex (recursive) or null for an owned session.
+        unsafe {
+            if self.queue_lock.is_null() {
+                self.device.queue_submit2(queue, submits, fence)?;
+            } else {
+                let lock = self.queue_lock.cast::<sdl3_sys::everything::SDL_Mutex>();
+                sdl3_sys::everything::SDL_LockMutex(lock);
+                let submitted = self.device.queue_submit2(queue, submits, fence);
+                sdl3_sys::everything::SDL_UnlockMutex(lock);
+                submitted?;
+            }
             Ok(())
         }
     }
@@ -1693,7 +1970,7 @@ impl Session {
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
                 device.reset_fences(&[self.fence])?;
-                device.queue_submit2(queue, &[submit], self.fence)?;
+                self.submit2(queue, &[submit], self.fence)?;
                 self.wait_fence()
             };
             let copy = vk::ImageCopy {
@@ -2282,8 +2559,11 @@ impl Drop for Session {
             for memory in &self.session_memory {
                 let _ = self.device.free_memory(*memory, None);
             }
-            self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
+            // A shared session destroys neither: the lender owns its instance and device.
+            if self.ownership.destroys_instance_device() {
+                self.device.destroy_device(None);
+                self.instance.destroy_instance(None);
+            }
         }
     }
 }
@@ -2309,6 +2589,39 @@ mod tests {
         assert_eq!(std_level_idc(60), Some(16));
         assert_eq!(std_level_idc(99), None);
         assert_eq!(std_level_idc(0), None);
+    }
+
+    #[test]
+    fn only_an_owned_session_destroys_its_instance_and_device() {
+        assert!(DeviceOwnership::Owned.destroys_instance_device());
+        assert!(
+            !DeviceOwnership::Shared.destroys_instance_device(),
+            "a shared session must leave the lender's instance and device alive"
+        );
+    }
+
+    #[test]
+    fn a_lease_stamps_its_device_and_frees_the_image_on_drop() {
+        use ash::vk::Handle;
+        let counter = Arc::new(AtomicUsize::new(1));
+        let lease = OutputLease {
+            image: vk::Image::null(),
+            semaphore: vk::Semaphore::null(),
+            semaphore_value: 7,
+            queue_family: 2,
+            format: PREFERRED_FORMAT,
+            generation: 3,
+            device: vk::Device::from_raw(0x1234),
+            outstanding: counter.clone(),
+        };
+        assert_eq!(lease.device(), vk::Device::from_raw(0x1234));
+        assert_eq!(lease.outstanding(), 1);
+        drop(lease);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "dropping the lease frees its output image for the ring"
+        );
     }
 
     #[test]
@@ -2512,6 +2825,7 @@ mod tests {
             queue_family: 2,
             format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
             generation: 3,
+            device: vk::Device::from_raw(0x3000),
             outstanding: counter.clone(),
         };
         assert_eq!(lease.outstanding(), 1);

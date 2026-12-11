@@ -19,10 +19,16 @@
 //! the import's own drop runs on FFmpeg's thread, whenever the last picture of its surface goes.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::native_decode::vk_decode::OutputLease;
 
 use super::device::plane_format;
-use super::imports::{import_of, ImportRef};
-use super::sample_state::{plane_view_aspects, vk_video_family_sampleable, vk_video_sources};
+use super::imports::{ImportRef, import_of};
+use super::sample_state::{
+    native_vk_barrier_families, native_vk_sampleable, plane_view_aspects,
+    vk_video_family_sampleable, vk_video_sources,
+};
 use super::*;
 
 /// Surfaces whose images are wrapped at most; a stream's pool has a few dozen at the most.
@@ -44,6 +50,27 @@ struct VkWrapped {
     textures: [*mut SDL_GPUTexture; 2],
 }
 
+/// A native Vulkan Video picture's one output image as the presenter's two plane textures,
+/// made on first use. Nothing is held with them: the picture's `OutputLease` lives in the
+/// sampled slot state (`NativeQueue`), and a wrapped image the session decodes into again
+/// is re-acquired by barrier before it is sampled again.
+struct NativeWrapped {
+    textures: [*mut SDL_GPUTexture; 2],
+}
+
+/// The primitives of a native Vulkan picture the sampler needs — everything
+/// `sample_vulkan_video` reads out of an FFmpeg `VkFrame`, supplied directly by the
+/// decode session's lease instead: the image, its timeline semaphore and value (the
+/// decode submit's signal, already waited on by the session), and the decode queue
+/// family that owns the image.
+#[derive(Clone, Copy)]
+struct NativePicture {
+    image: vk::Image,
+    semaphore: vk::Semaphore,
+    value: u64,
+    queue_family: u32,
+}
+
 /// One of the queue's turns: the barriers that acquire a picture, those that release one (with the
 /// fence that tells when its release is done) and the picture the slot's turn is about.
 struct Slot {
@@ -51,6 +78,10 @@ struct Slot {
     release: vk::CommandBuffer,
     fence: vk::Fence,
     frame: *mut VkFrame,
+    /// The native Vulkan picture this slot sampled (`NativeQueue` only): held until the
+    /// slot's release fence has finished (cleared by `wait`), so the picture's output
+    /// image cannot be decoded into again while the presenter may still read it.
+    lease: Option<Arc<OutputLease>>,
 }
 
 /// What `Planes` keeps to sample pictures in place.
@@ -85,6 +116,18 @@ pub(super) struct Sampling {
     vk_off: bool,
     said_vk_sample: bool,
     said_vk_copy: bool,
+    /// Native Vulkan Video pictures sampled where the session wrote them
+    /// (`sample_vk_image`): their own slots and state, holding each picture's
+    /// `OutputLease` until its release fence has finished.
+    native_slots: Vec<Slot>,
+    native_state: Sampled<Arc<OutputLease>>,
+    /// Native output images by handle: the plane textures wrapping them, made once.
+    native_wrapped: HashMap<usize, NativeWrapped>,
+    /// Sampling a native Vulkan picture failed on the device (or was refused): native
+    /// pictures fail visibly from now on (there is no copy fallback for them).
+    native_off: bool,
+    said_native_sample: bool,
+    said_native_copy: bool,
 }
 
 impl Sampling {
@@ -109,12 +152,22 @@ impl Sampling {
             vk_off: false,
             said_vk_sample: false,
             said_vk_copy: false,
+            native_slots: Vec::new(),
+            native_state: Sampled::new(SLOTS),
+            native_wrapped: HashMap::new(),
+            native_off: false,
+            said_native_sample: false,
+            said_native_copy: false,
         }
     }
 }
 
 /// The barrier that hands `image` of a kept import to the renderer for sampling.
-fn sampled_acquire(source: &FrameNow, index: usize, family: u32) -> vk::ImageMemoryBarrier2<'static> {
+fn sampled_acquire(
+    source: &FrameNow,
+    index: usize,
+    family: u32,
+) -> vk::ImageMemoryBarrier2<'static> {
     let (old_layout, from, to) = acquire(source.queue_family[index], source.layout[index], family);
     let src_stage = if source.access[index].is_empty() {
         vk::PipelineStageFlags2::FRAGMENT_SHADER
@@ -150,7 +203,13 @@ fn sampled_release(image: vk::Image, family: u32) -> vk::ImageMemoryBarrier2<'st
 }
 
 fn color_range() -> vk::ImageSubresourceRange {
-    vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }
+    vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    }
 }
 
 /// The renderer's queue as `Sampled` uses it.
@@ -187,16 +246,32 @@ unsafe fn submit_barriers(
 ) -> Result<(), String> {
     // SAFETY: Caller guarantees `commands`, `barriers`, `waits`, `signals`, and `fence` belong to `device`.
     unsafe {
-        device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("a barrier's command buffer cannot be reset ({e})"))?;
         device
-            .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+            .reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())
+            .map_err(|e| format!("a barrier's command buffer cannot be reset ({e})"))?;
+        device
+            .begin_command_buffer(
+                commands,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
             .map_err(|e| format!("a barrier cannot be recorded ({e})"))?;
-        device.cmd_pipeline_barrier2(commands, &vk::DependencyInfo::default().image_memory_barriers(barriers));
-        device.end_command_buffer(commands).map_err(|e| format!("a barrier cannot be recorded ({e})"))?;
+        device.cmd_pipeline_barrier2(
+            commands,
+            &vk::DependencyInfo::default().image_memory_barriers(barriers),
+        );
+        device
+            .end_command_buffer(commands)
+            .map_err(|e| format!("a barrier cannot be recorded ({e})"))?;
         let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
-        let submit = vk::SubmitInfo2::default().wait_semaphore_infos(waits).command_buffer_infos(&buffers).signal_semaphore_infos(signals);
+        let submit = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(waits)
+            .command_buffer_infos(&buffers)
+            .signal_semaphore_infos(signals);
         if fence != vk::Fence::null() {
-            device.reset_fences(&[fence]).map_err(|e| format!("a fence cannot be reset ({e})"))?;
+            device
+                .reset_fences(&[fence])
+                .map_err(|e| format!("a fence cannot be reset ({e})"))?;
         }
         SDL_LockMutex(lock);
         let submitted = device.queue_submit2(queue, &[submit], fence);
@@ -215,24 +290,59 @@ unsafe fn submit_barriers(
 }
 
 impl Queue<'_> {
-    unsafe fn submit(&self, commands: vk::CommandBuffer, barriers: &[vk::ImageMemoryBarrier2], waits: &[vk::SemaphoreSubmitInfo], signals: &[vk::SemaphoreSubmitInfo], fence: vk::Fence) -> Result<(), String> {
+    unsafe fn submit(
+        &self,
+        commands: vk::CommandBuffer,
+        barriers: &[vk::ImageMemoryBarrier2],
+        waits: &[vk::SemaphoreSubmitInfo],
+        signals: &[vk::SemaphoreSubmitInfo],
+        fence: vk::Fence,
+    ) -> Result<(), String> {
         // SAFETY: Caller guarantees `commands`, `barriers`, `waits`, `signals`, and `fence` belong to `self.device`.
-        unsafe { submit_barriers(self.device, self.queue, self.lock, commands, barriers, waits, signals, fence) }
+        unsafe {
+            submit_barriers(
+                self.device,
+                self.queue,
+                self.lock,
+                commands,
+                barriers,
+                waits,
+                signals,
+                fence,
+            )
+        }
     }
 }
 
 impl SampleGpu for Queue<'_> {
     fn flush(&mut self) -> Result<(), String> {
         // SAFETY: The presenter's live renderer, on its thread.
-        if unsafe { SDL_FlushRenderer(self.renderer) } { Ok(()) } else { Err(format!("the renderer cannot flush: {}", crate::sdl::error())) }
+        if unsafe { SDL_FlushRenderer(self.renderer) } {
+            Ok(())
+        } else {
+            Err(format!(
+                "the renderer cannot flush: {}",
+                crate::sdl::error()
+            ))
+        }
     }
 
     fn wait(&mut self, slot: usize) -> Result<(), String> {
         // SAFETY: A fence of this device.
-        match unsafe { self.device.wait_for_fences(&[self.slots[slot].fence], true, COPY_WAIT.as_nanos() as u64) } {
+        match unsafe {
+            self.device.wait_for_fences(
+                &[self.slots[slot].fence],
+                true,
+                COPY_WAIT.as_nanos() as u64,
+            )
+        } {
             Ok(()) => Ok(()),
-            Err(vk::Result::TIMEOUT) => Err(format!("an earlier picture's release did not finish within {COPY_WAIT:?}: the Vulkan device may be hung or lost")),
-            Err(e) => Err(format!("waiting for an earlier picture's release failed ({e})")),
+            Err(vk::Result::TIMEOUT) => Err(format!(
+                "an earlier picture's release did not finish within {COPY_WAIT:?}: the Vulkan device may be hung or lost"
+            )),
+            Err(e) => Err(format!(
+                "waiting for an earlier picture's release failed ({e})"
+            )),
         }
     }
 
@@ -246,11 +356,21 @@ impl SampleGpu for Queue<'_> {
         unsafe {
             (self.lock_frame)(self.frames, self.incoming);
             let source = &frame_now(self.incoming);
-            let barriers: [_; 2] = std::array::from_fn(|index| sampled_acquire(source, index, self.family));
+            let barriers: [_; 2] =
+                std::array::from_fn(|index| sampled_acquire(source, index, self.family));
             let waits: [_; 2] = std::array::from_fn(|index| {
-                vk::SemaphoreSubmitInfo::default().semaphore(source.sem[index]).value(source.sem_value[index]).stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(source.sem[index])
+                    .value(source.sem_value[index])
+                    .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
             });
-            let result = self.submit(self.slots[slot].acquire, &barriers, &waits, &[], vk::Fence::null());
+            let result = self.submit(
+                self.slots[slot].acquire,
+                &barriers,
+                &waits,
+                &[],
+                vk::Fence::null(),
+            );
             (self.unlock_frame)(self.frames, self.incoming);
             if result.is_ok() {
                 self.slots[slot].frame = self.incoming;
@@ -268,13 +388,23 @@ impl SampleGpu for Queue<'_> {
         unsafe {
             (self.lock_frame)(self.frames, frame);
             let mut source = frame_fields(frame);
-            let barriers: [_; 2] = std::array::from_fn(|index| sampled_release(source.img[index], self.family));
+            let barriers: [_; 2] =
+                std::array::from_fn(|index| sampled_release(source.img[index], self.family));
             let signals: [_; 2] = std::array::from_fn(|index| {
                 // `sampled_release` uses `dst_stage_mask = NONE` for the QFOT/layout release;
                 // signal at `ALL_COMMANDS` so the release transition finishes before VA-API unblocks.
-                vk::SemaphoreSubmitInfo::default().semaphore(source.sem[index]).value(source.sem_value[index] + 1).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(source.sem[index])
+                    .value(source.sem_value[index] + 1)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             });
-            let result = self.submit(self.slots[slot].release, &barriers, &[], &signals, self.slots[slot].fence);
+            let result = self.submit(
+                self.slots[slot].release,
+                &barriers,
+                &[],
+                &signals,
+                self.slots[slot].fence,
+            );
             if result.is_ok() {
                 for index in 0..2 {
                     source.sem_value[index] += 1;
@@ -316,14 +446,26 @@ impl SampleGpu for Queue<'_> {
                 sampled_release(old.img[1], self.family),
             ];
             let waits: [_; 2] = std::array::from_fn(|index| {
-                vk::SemaphoreSubmitInfo::default().semaphore(incoming.sem[index]).value(incoming.sem_value[index]).stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(incoming.sem[index])
+                    .value(incoming.sem_value[index])
+                    .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
             });
             let signals: [_; 2] = std::array::from_fn(|index| {
                 // `sampled_release` uses `dst_stage_mask = NONE` for the QFOT/layout release;
                 // signal at `ALL_COMMANDS` so the release transition finishes before VA-API unblocks.
-                vk::SemaphoreSubmitInfo::default().semaphore(old.sem[index]).value(old.sem_value[index] + 1).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(old.sem[index])
+                    .value(old.sem_value[index] + 1)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             });
-            let result = self.submit(self.slots[release_slot].release, &barriers, &waits, &signals, self.slots[release_slot].fence);
+            let result = self.submit(
+                self.slots[release_slot].release,
+                &barriers,
+                &waits,
+                &signals,
+                self.slots[release_slot].fence,
+            );
             if result.is_ok() {
                 for index in 0..2 {
                     old.sem_value[index] += 1;
@@ -345,7 +487,11 @@ impl SampleGpu for Queue<'_> {
 /// copy's acquire (`Planes::copy`'s `before`, to `TRANSFER_SRC_OPTIMAL`) with the presentation
 /// destination instead, over the whole image — the `COLOR` range covers every plane of the one
 /// multi-planar image, as it does for the copy.
-fn vk_sampled_acquire(source: &FrameNow, index: usize, family: u32) -> vk::ImageMemoryBarrier2<'static> {
+fn vk_sampled_acquire(
+    source: &FrameNow,
+    index: usize,
+    family: u32,
+) -> vk::ImageMemoryBarrier2<'static> {
     let (old_layout, from, to) = acquire(source.queue_family[index], source.layout[index], family);
     let src_stage = if source.access[index].is_empty() {
         vk::PipelineStageFlags2::FRAGMENT_SHADER
@@ -404,15 +550,32 @@ struct VkQueue<'a> {
 impl SampleGpu for VkQueue<'_> {
     fn flush(&mut self) -> Result<(), String> {
         // SAFETY: The presenter's live renderer, on its thread.
-        if unsafe { SDL_FlushRenderer(self.renderer) } { Ok(()) } else { Err(format!("the renderer cannot flush: {}", crate::sdl::error())) }
+        if unsafe { SDL_FlushRenderer(self.renderer) } {
+            Ok(())
+        } else {
+            Err(format!(
+                "the renderer cannot flush: {}",
+                crate::sdl::error()
+            ))
+        }
     }
 
     fn wait(&mut self, slot: usize) -> Result<(), String> {
         // SAFETY: A fence of this device.
-        match unsafe { self.device.wait_for_fences(&[self.slots[slot].fence], true, COPY_WAIT.as_nanos() as u64) } {
+        match unsafe {
+            self.device.wait_for_fences(
+                &[self.slots[slot].fence],
+                true,
+                COPY_WAIT.as_nanos() as u64,
+            )
+        } {
             Ok(()) => Ok(()),
-            Err(vk::Result::TIMEOUT) => Err(format!("an earlier picture's release did not finish within {COPY_WAIT:?}: the Vulkan device may be hung or lost")),
-            Err(e) => Err(format!("waiting for an earlier picture's release failed ({e})")),
+            Err(vk::Result::TIMEOUT) => Err(format!(
+                "an earlier picture's release did not finish within {COPY_WAIT:?}: the Vulkan device may be hung or lost"
+            )),
+            Err(e) => Err(format!(
+                "waiting for an earlier picture's release failed ({e})"
+            )),
         }
     }
 
@@ -427,15 +590,29 @@ impl SampleGpu for VkQueue<'_> {
             (self.lock_frame)(self.frames, self.incoming);
             let source = frame_now(self.incoming);
             let sources = vk_video_sources(source.img[1] != vk::Image::null());
-            let barriers: Vec<_> = (0..sources).map(|index| vk_sampled_acquire(&source, index, self.family)).collect();
+            let barriers: Vec<_> = (0..sources)
+                .map(|index| vk_sampled_acquire(&source, index, self.family))
+                .collect();
             let waits: Vec<_> = (0..sources)
                 .map(|index| {
-                    vk::SemaphoreSubmitInfo::default().semaphore(source.sem[index]).value(source.sem_value[index]).stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(source.sem[index])
+                        .value(source.sem_value[index])
+                        .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
                 })
                 .collect();
             // No signal: the release signals one higher, as the copy does, and the decoder's
             // next use waits on that value.
-            let result = submit_barriers(self.device, self.queue, self.lock, self.slots[slot].acquire, &barriers, &waits, &[], vk::Fence::null());
+            let result = submit_barriers(
+                self.device,
+                self.queue,
+                self.lock,
+                self.slots[slot].acquire,
+                &barriers,
+                &waits,
+                &[],
+                vk::Fence::null(),
+            );
             (self.unlock_frame)(self.frames, self.incoming);
             if result.is_ok() {
                 self.slots[slot].frame = self.incoming;
@@ -455,15 +632,29 @@ impl SampleGpu for VkQueue<'_> {
             let now = frame_now(frame);
             let sources = vk_video_sources(now.img[1] != vk::Image::null());
             let mut source = frame_fields(frame);
-            let barriers: Vec<_> = (0..sources).map(|index| vk_sampled_release(now.img[index])).collect();
+            let barriers: Vec<_> = (0..sources)
+                .map(|index| vk_sampled_release(now.img[index]))
+                .collect();
             let signals: Vec<_> = (0..sources)
                 .map(|index| {
                     // `vk_sampled_release` uses `dst_stage_mask = NONE`; signal at `ALL_COMMANDS`
                     // so the layout release finishes before the decoder unblocks.
-                    vk::SemaphoreSubmitInfo::default().semaphore(now.sem[index]).value(now.sem_value[index] + 1).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(now.sem[index])
+                        .value(now.sem_value[index] + 1)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 })
                 .collect();
-            let result = submit_barriers(self.device, self.queue, self.lock, self.slots[slot].release, &barriers, &[], &signals, self.slots[slot].fence);
+            let result = submit_barriers(
+                self.device,
+                self.queue,
+                self.lock,
+                self.slots[slot].release,
+                &barriers,
+                &[],
+                &signals,
+                self.slots[slot].fence,
+            );
             if result.is_ok() {
                 for index in 0..sources {
                     source.sem_value[index] += 1;
@@ -474,6 +665,166 @@ impl SampleGpu for VkQueue<'_> {
             (self.unlock_frame)(self.frames, frame);
             self.slots[slot].frame = ptr::null_mut();
             result
+        }
+    }
+}
+
+/// The barrier that hands a native Vulkan picture's output image to the renderer for
+/// sampling: from the layout the decode submit leaves it in (`VIDEO_DECODE_DST_KHR`, its
+/// decode family's ownership when that differs) to the layout the plane draws read it in.
+fn native_sampled_acquire(
+    picture: NativePicture,
+    acquire: [u32; 2],
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+        .src_access_mask(vk::AccessFlags2::VIDEO_DECODE_READ_KHR)
+        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+        .old_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(acquire[0])
+        .dst_queue_family_index(acquire[1])
+        .image(picture.image)
+        .subresource_range(color_range())
+}
+
+/// The barrier that gives a sampled native output image back to its decode session,
+/// behind the draws that read it, in the layout the next decode into it expects
+/// (`VIDEO_DECODE_DST_KHR`) and its decode family's ownership again. No semaphore is
+/// signalled: the session owns its timeline semaphore and signals it once per decode;
+/// the slot fence plus the lease count are what gate the image's reuse instead.
+fn native_sampled_release(
+    picture: NativePicture,
+    release: [u32; 2],
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+        .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+        .dst_access_mask(vk::AccessFlags2::NONE)
+        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .src_queue_family_index(release[0])
+        .dst_queue_family_index(release[1])
+        .image(picture.image)
+        .subresource_range(color_range())
+}
+
+/// The renderer's queue as a sampled native Vulkan picture uses it (`NativeQueue` mirrors
+/// `VkQueue`: the same flush, slot waits and fences, with the acquire and release above
+/// in place of the FFmpeg frame's, and the picture's lease kept in its slot until the
+/// wait for its release fence drops it).
+struct NativeQueue<'a> {
+    device: &'a ash::Device,
+    queue: vk::Queue,
+    family: u32,
+    lock: *mut SDL_Mutex,
+    renderer: *mut SDL_Renderer,
+    slots: &'a mut Vec<Slot>,
+    /// The picture about to be shown, for `acquire`; `None` when only releasing.
+    incoming: Option<NativePicture>,
+    /// The incoming picture's lease, kept in its slot on a successful acquire.
+    incoming_lease: Option<Arc<OutputLease>>,
+}
+
+impl SampleGpu for NativeQueue<'_> {
+    fn flush(&mut self) -> Result<(), String> {
+        // SAFETY: The presenter's live renderer, on its thread.
+        if unsafe { SDL_FlushRenderer(self.renderer) } {
+            Ok(())
+        } else {
+            Err(format!(
+                "the renderer cannot flush: {}",
+                crate::sdl::error()
+            ))
+        }
+    }
+
+    fn wait(&mut self, slot: usize) -> Result<(), String> {
+        // SAFETY: A fence of this device.
+        match unsafe {
+            self.device.wait_for_fences(
+                &[self.slots[slot].fence],
+                true,
+                COPY_WAIT.as_nanos() as u64,
+            )
+        } {
+            Ok(()) => {
+                // The release is done: the slot's lease may go, freeing the output
+                // image for the session's ring.
+                self.slots[slot].lease = None;
+                Ok(())
+            }
+            Err(vk::Result::TIMEOUT) => Err(format!(
+                "an earlier picture's release did not finish within {COPY_WAIT:?}: the Vulkan device may be hung or lost"
+            )),
+            Err(e) => Err(format!(
+                "waiting for an earlier picture's release failed ({e})"
+            )),
+        }
+    }
+
+    fn finished(&self, slot: usize) -> bool {
+        // SAFETY: A fence of this device.
+        unsafe { self.device.get_fence_status(self.slots[slot].fence) == Ok(true) }
+    }
+
+    fn acquire(&mut self, slot: usize) -> Result<(), String> {
+        let Some(incoming) = self.incoming else {
+            return Err("the native picture to acquire was not given".into());
+        };
+        let families = native_vk_barrier_families(incoming.queue_family, self.family);
+        let barrier = native_sampled_acquire(incoming, [families[0], families[1]]);
+        let waits = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(incoming.semaphore)
+            .value(incoming.value)
+            .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)];
+        // SAFETY: `incoming` is the live leased picture of a session on this device; the
+        // presenter holds its `OutputLease` (in `incoming_lease`, then in the slot).
+        let result = unsafe {
+            submit_barriers(
+                self.device,
+                self.queue,
+                self.lock,
+                self.slots[slot].acquire,
+                &[barrier],
+                &waits,
+                &[],
+                vk::Fence::null(),
+            )
+        };
+        if result.is_ok() {
+            self.slots[slot].lease = self.incoming_lease.clone();
+        }
+        result
+    }
+
+    fn release(&mut self, slot: usize) -> Result<(), String> {
+        let Some(lease) = self.slots[slot].lease.clone() else {
+            return Err("the picture to release was never acquired".into());
+        };
+        let picture = NativePicture {
+            image: lease.image(),
+            semaphore: lease.semaphore(),
+            value: lease.semaphore_value(),
+            queue_family: lease.queue_family(),
+        };
+        let families = native_vk_barrier_families(picture.queue_family, self.family);
+        let barrier = native_sampled_release(picture, [families[2], families[3]]);
+        // SAFETY: The picture of a lease the presenter still holds in this slot; its
+        // release fence is waited before the lease (in the slot) is dropped.
+        unsafe {
+            submit_barriers(
+                self.device,
+                self.queue,
+                self.lock,
+                self.slots[slot].release,
+                &[barrier],
+                &[],
+                &[],
+                self.slots[slot].fence,
+            )
         }
     }
 }
@@ -491,7 +842,11 @@ impl Planes {
     /// # Safety
     /// `frame` must be a live Vulkan AVFrame made with `device_context` on this device, and
     /// `renderer` the live renderer of the planes' device, on its thread.
-    pub unsafe fn sample(&mut self, renderer: *mut SDL_Renderer, frame: *const AVFrame) -> Result<Option<[*mut SDL_GPUTexture; 2]>, String> {
+    pub unsafe fn sample(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        frame: *const AVFrame,
+    ) -> Result<Option<[*mut SDL_GPUTexture; 2]>, String> {
         // SAFETY: Caller guarantees `frame` is a live Vulkan AVFrame and `renderer` is the live renderer on its thread.
         unsafe {
             if self.interleaved {
@@ -516,7 +871,9 @@ impl Planes {
                 stable_copy: false,
             };
             let why = match route(eligibility) {
-                Route::Copy(_) if import.is_none() && sampling.switched_on => Route::Copy("the picture is not a kept VA-API import"),
+                Route::Copy(_) if import.is_none() && sampling.switched_on => {
+                    Route::Copy("the picture is not a kept VA-API import")
+                }
                 route => route,
             };
             // The VA-API route, as before. A 4:4:4 picture is never a sampled VA-API import
@@ -528,7 +885,8 @@ impl Planes {
                 // wrote it, when its images can be viewed directly; mapped pictures stay with
                 // the copy that releases them to VA-API.
                 if !mapped
-                    && let Some(textures) = self.sample_vulkan_video(renderer, frame, frames, source)
+                    && let Some(textures) =
+                        self.sample_vulkan_video(renderer, frame, frames, source)
                 {
                     return Ok(Some(textures));
                 }
@@ -540,14 +898,21 @@ impl Planes {
                 return Ok(None);
             }
             let import = import.expect("the VA-API route has its import");
-            if import.size() != (self.width, self.height) || sw_format(frame) != picture_sw_format(self.ten_bit, false) {
+            if import.size() != (self.width, self.height)
+                || sw_format(frame) != picture_sw_format(self.ten_bit, false)
+            {
                 return Ok(None);
             }
             let vulkan_frames = &*(*frames).hwctx.cast::<FramesContext>();
-            let (Some(lock_frame), Some(unlock_frame)) = (vulkan_frames.lock_frame, vulkan_frames.unlock_frame) else {
+            let (Some(lock_frame), Some(unlock_frame)) =
+                (vulkan_frames.lock_frame, vulkan_frames.unlock_frame)
+            else {
                 return Ok(None);
             };
-            if self.sampling.as_ref().is_some_and(|s| should_evict_pool(s.pool_id, import.pool_id()))
+            if self
+                .sampling
+                .as_ref()
+                .is_some_and(|s| should_evict_pool(s.pool_id, import.pool_id()))
                 && !self.evict_wrapped(import.pool_id())
             {
                 return Ok(None);
@@ -567,10 +932,23 @@ impl Planes {
             let held = HeldFrame(held);
             // A sampled Vulkan-video picture shown so far goes back to its decoder first; the
             // swap below would otherwise release only the VA-API one.
-            if self.sampling.as_ref().is_some_and(|s| s.vk_state.held() > 0) && !self.end_sampling() {
+            if self
+                .sampling
+                .as_ref()
+                .is_some_and(|s| s.vk_state.held() > 0)
+                && !self.end_sampling()
+            {
                 return Ok(None);
             }
-            let Planes { device, queue, family, lock, sampling, pool, .. } = self;
+            let Planes {
+                device,
+                queue,
+                family,
+                lock,
+                sampling,
+                pool,
+                ..
+            } = self;
             let sampling = sampling.as_mut().expect("made above");
             if sampling.slots.is_empty()
                 && let Err(error) = Self::make_slots(device, *pool, &mut sampling.slots)
@@ -604,7 +982,9 @@ impl Planes {
                 Err((_, error)) => {
                     // The picture is not shown: it is copied instead. A device that fails here is not
                     // sampled on again.
-                    note(&format!("VA-API pictures are copied from now on: sampling failed ({error})"));
+                    note(&format!(
+                        "VA-API pictures are copied from now on: sampling failed ({error})"
+                    ));
                     sampling.off = true;
                     Ok(None)
                 }
@@ -639,7 +1019,9 @@ impl Planes {
             if sw_format(frame) != picture_sw_format(self.ten_bit, self.chroma444) {
                 return None;
             }
-            if u32::try_from((*frame).width).ok() != Some(self.width) || u32::try_from((*frame).height).ok() != Some(self.height) {
+            if u32::try_from((*frame).width).ok() != Some(self.width)
+                || u32::try_from((*frame).height).ok() != Some(self.height)
+            {
                 return None;
             }
             let now = frame_now(source);
@@ -647,12 +1029,15 @@ impl Planes {
             let sources = vk_video_sources(separate);
             if now.img[0] == vk::Image::null()
                 || (0..sources).any(|index| now.sem[index] == vk::Semaphore::null())
-                || (0..sources).any(|index| !vk_video_family_sampleable(now.queue_family[index], self.family))
+                || (0..sources)
+                    .any(|index| !vk_video_family_sampleable(now.queue_family[index], self.family))
             {
                 return None;
             }
             let vulkan_frames = &*(*frames).hwctx.cast::<FramesContext>();
-            let (Some(lock_frame), Some(unlock_frame)) = (vulkan_frames.lock_frame, vulkan_frames.unlock_frame) else {
+            let (Some(lock_frame), Some(unlock_frame)) =
+                (vulkan_frames.lock_frame, vulkan_frames.unlock_frame)
+            else {
                 return None;
             };
             let images = [now.img[0], now.img[1]];
@@ -671,7 +1056,15 @@ impl Planes {
             if self.sampling.as_ref().is_some_and(|s| s.state.held() > 0) && !self.end_sampling() {
                 return None;
             }
-            let Planes { device, queue, family, lock, sampling, pool, .. } = self;
+            let Planes {
+                device,
+                queue,
+                family,
+                lock,
+                sampling,
+                pool,
+                ..
+            } = self;
             let sampling = sampling.as_mut().expect("made above");
             if sampling.vk_slots.is_empty()
                 && let Err(error) = Self::make_slots(device, *pool, &mut sampling.vk_slots)
@@ -705,11 +1098,216 @@ impl Planes {
                 Err((_, error)) => {
                     // The picture is not shown: it is copied instead. A device that fails here is
                     // not sampled on again.
-                    note(&format!("Vulkan-video pictures are copied from now on: sampling failed ({error})"));
+                    note(&format!(
+                        "Vulkan-video pictures are copied from now on: sampling failed ({error})"
+                    ));
                     sampling.vk_off = true;
                     None
                 }
             }
+        }
+    }
+
+    /// Hands a native Vulkan Video picture (a decode session's leased output image,
+    /// `width` x `height` coded) to the renderer for sampling where the session wrote it,
+    /// and returns the textures of its two planes. The primitives entry for sessions
+    /// that decode on this device without FFmpeg: everything `sample_vulkan_video`
+    /// reads from an `AVVkFrame` (images, semaphore, value, queue family, layout) is
+    /// supplied by the lease instead, with the layout fixed by the decode submit that
+    /// left the image in `VIDEO_DECODE_DST_KHR`. Unlike the FFmpeg entry there is no
+    /// copy fallback — a native picture on another device, of another shape, or on a
+    /// device that fails sampling is an `Err` the presenter fails visibly on. The
+    /// picture's lease is held in its sampled slot until its release fence has finished
+    /// (`NativeQueue`), so the session cannot decode into the image under the presenter.
+    ///
+    /// # Safety
+    /// `lease` must be a live lease of a session on this device, `width`/`height` its
+    /// coded extent, and `renderer` the live renderer of the planes' device, on its thread.
+    pub unsafe fn sample_vk_image(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        lease: &Arc<OutputLease>,
+        width: u32,
+        height: u32,
+    ) -> Result<[*mut SDL_GPUTexture; 2], String> {
+        // SAFETY: Caller guarantees `lease` is a live native picture on this device and
+        // `renderer` is the live renderer on its thread.
+        unsafe {
+            if self.interleaved {
+                return Err(
+                    "native Vulkan pictures need the two-plane presenter, not the interleaved 4:4:4 planes"
+                        .into(),
+                );
+            }
+            let sampling = self.sampling.get_or_insert_with(Sampling::new);
+            if sampling.native_off {
+                return Err(
+                    "native Vulkan video sampling failed on this device; falling back to FFmpeg"
+                        .into(),
+                );
+            }
+            if !sampling.switched_on {
+                return Err(format!(
+                    "in-place sampling is off ({SAMPLE_ENVIRONMENT}=0); a native Vulkan picture cannot be copied instead"
+                ));
+            }
+            native_vk_sampleable(
+                lease.format(),
+                width,
+                height,
+                self.width,
+                self.height,
+                self.ten_bit,
+                self.chroma444,
+            )
+            .map_err(|why| why.to_owned())?;
+            if lease.device() != self.device.handle() {
+                return Err(
+                    "the native Vulkan picture is on a different Vulkan device than the renderer's; sampling it would be invalid"
+                        .into(),
+                );
+            }
+            if lease.image() == vk::Image::null() || lease.semaphore() == vk::Semaphore::null() {
+                return Err("the native Vulkan picture has no image or semaphore".into());
+            }
+            if !self.probe_vk_video([lease.image(), vk::Image::null()], false) {
+                return Err(
+                    "a native Vulkan decode picture's planes cannot be viewed directly (its image was not created mutable and sampled); falling back to FFmpeg"
+                        .into(),
+                );
+            }
+            let Some(textures) = self.wrap_native(lease.image()) else {
+                return Err(
+                    "a native Vulkan decode picture cannot be wrapped as textures; falling back to FFmpeg"
+                        .into(),
+                );
+            };
+            // A sampled VA-API picture shown so far goes back to VA-API first.
+            if self.sampling.as_ref().is_some_and(|s| s.state.held() > 0) && !self.end_sampling() {
+                return Err("an earlier sampled picture could not be given back".into());
+            }
+            let Planes {
+                device,
+                queue,
+                family,
+                lock,
+                sampling,
+                pool,
+                ..
+            } = self;
+            let sampling = sampling.as_mut().expect("made above");
+            if sampling.native_slots.is_empty()
+                && let Err(error) = Self::make_slots(device, *pool, &mut sampling.native_slots)
+            {
+                note(&format!(
+                    "native Vulkan pictures cannot be sampled: {error}"
+                ));
+                sampling.native_off = true;
+                return Err(error);
+            }
+            sampling.renderer = renderer;
+            let mut gpu = NativeQueue {
+                device,
+                queue: *queue,
+                family: *family,
+                lock: *lock,
+                renderer,
+                slots: &mut sampling.native_slots,
+                incoming: Some(NativePicture {
+                    image: lease.image(),
+                    semaphore: lease.semaphore(),
+                    value: lease.semaphore_value(),
+                    queue_family: lease.queue_family(),
+                }),
+                incoming_lease: Some(Arc::clone(lease)),
+            };
+            match sampling.native_state.show(&mut gpu, Arc::clone(lease)) {
+                Ok(()) => {
+                    if !sampling.said_native_sample {
+                        sampling.said_native_sample = true;
+                        note(
+                            "native Vulkan pictures are sampled in place on the renderer's device",
+                        );
+                    }
+                    Ok(textures)
+                }
+                Err((_, error)) => {
+                    // The picture is not shown: a device that fails here is not sampled on again.
+                    note(&format!(
+                        "native Vulkan pictures cannot be sampled from now on: sampling failed ({error})"
+                    ));
+                    sampling.native_off = true;
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// The textures wrapping a native session's one multi-planar output image (viewed by
+    /// SDL with each plane's format), made on first use and kept by image handle; none
+    /// (with the reason noted once) when the textures cannot be made or too many images
+    /// are wrapped.
+    unsafe fn wrap_native(&mut self, image: vk::Image) -> Option<[*mut SDL_GPUTexture; 2]> {
+        let key = image.as_raw() as usize;
+        let sampling = self.sampling.as_mut()?;
+        if let Some(wrapped) = sampling.native_wrapped.get(&key) {
+            return Some(wrapped.textures);
+        }
+        if sampling.native_wrapped.len() >= WRAPPED_LIMIT {
+            if !sampling.said_native_copy {
+                sampling.said_native_copy = true;
+                note(
+                    "native Vulkan pictures cannot be sampled: too many decoder pictures are wrapped",
+                );
+            }
+            return None;
+        }
+        // SAFETY: Caller guarantees `self.gpu` is live and `image` belongs to `self.gpu`'s Vulkan device.
+        unsafe {
+            let mut textures = [ptr::null_mut(); 2];
+            for plane in 0..2 {
+                let (width, height) = self.plane_size(plane);
+                let props = SDL_CreateProperties();
+                SDL_SetNumberProperty(
+                    props,
+                    TEXTURE_IMAGE_PROPERTY.as_ptr(),
+                    image.as_raw() as i64,
+                );
+                textures[plane] = SDL_CreateGPUTexture(
+                    self.gpu,
+                    &SDL_GPUTextureCreateInfo {
+                        r#type: SDL_GPU_TEXTURETYPE_2D,
+                        format: self.sdl_format(plane),
+                        usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                        width,
+                        height,
+                        layer_count_or_depth: 1,
+                        num_levels: 1,
+                        sample_count: SDL_GPU_SAMPLECOUNT_1,
+                        props,
+                    },
+                );
+                SDL_DestroyProperties(props);
+            }
+            if textures.iter().any(|texture| texture.is_null()) {
+                let error = crate::sdl::error();
+                for texture in textures.into_iter().filter(|texture| !texture.is_null()) {
+                    SDL_ReleaseGPUTexture(self.gpu, texture);
+                }
+                let sampling = self.sampling.as_mut()?;
+                if !sampling.said_native_copy {
+                    sampling.said_native_copy = true;
+                    note(&format!(
+                        "native Vulkan pictures cannot be sampled: a decode picture cannot be wrapped as textures: {error}"
+                    ));
+                }
+                return None;
+            }
+            self.sampling
+                .as_mut()?
+                .native_wrapped
+                .insert(key, NativeWrapped { textures });
+            Some(textures)
         }
     }
 
@@ -754,7 +1352,10 @@ impl Planes {
                     }
                 }
             }
-            for view in views.into_iter().filter(|view| *view != vk::ImageView::null()) {
+            for view in views
+                .into_iter()
+                .filter(|view| *view != vk::ImageView::null())
+            {
                 self.device.destroy_image_view(view, None);
             }
             failed
@@ -776,7 +1377,12 @@ impl Planes {
     /// image for both planes, as SDL views it with each plane's format), made on first use and
     /// kept with a reference to the picture; none (with the reason logged once, and the image
     /// pair remembered as unviewable) when the textures cannot be made or too many are wrapped.
-    unsafe fn wrap_vk_video(&mut self, frame: *const AVFrame, images: [vk::Image; 2], separate: bool) -> Option<[*mut SDL_GPUTexture; 2]> {
+    unsafe fn wrap_vk_video(
+        &mut self,
+        frame: *const AVFrame,
+        images: [vk::Image; 2],
+        separate: bool,
+    ) -> Option<[*mut SDL_GPUTexture; 2]> {
         let key = (images[0].as_raw() as usize, images[1].as_raw() as usize);
         let sampling = self.sampling.as_mut()?;
         if let Some(wrapped) = sampling.vk_wrapped.get(&key) {
@@ -785,7 +1391,9 @@ impl Planes {
         if sampling.vk_wrapped.len() >= WRAPPED_LIMIT {
             if !sampling.said_vk_copy {
                 sampling.said_vk_copy = true;
-                note("Vulkan-video pictures are copied into the presenter's planes: too many decoder pictures are wrapped");
+                note(
+                    "Vulkan-video pictures are copied into the presenter's planes: too many decoder pictures are wrapped",
+                );
             }
             return None;
         }
@@ -801,7 +1409,11 @@ impl Planes {
                 let (width, height) = self.plane_size(plane);
                 let image = if separate { images[plane] } else { images[0] };
                 let props = SDL_CreateProperties();
-                SDL_SetNumberProperty(props, TEXTURE_IMAGE_PROPERTY.as_ptr(), image.as_raw() as i64);
+                SDL_SetNumberProperty(
+                    props,
+                    TEXTURE_IMAGE_PROPERTY.as_ptr(),
+                    image.as_raw() as i64,
+                );
                 textures[plane] = SDL_CreateGPUTexture(
                     self.gpu,
                     &SDL_GPUTextureCreateInfo {
@@ -828,28 +1440,52 @@ impl Planes {
                 sampling.vk_probe.insert(key, false);
                 if !sampling.said_vk_copy {
                     sampling.said_vk_copy = true;
-                    note(&format!("Vulkan-video pictures are copied into the presenter's planes: a decode picture cannot be wrapped as textures: {error}"));
+                    note(&format!(
+                        "Vulkan-video pictures are copied into the presenter's planes: a decode picture cannot be wrapped as textures: {error}"
+                    ));
                 }
                 return None;
             }
-            self.sampling.as_mut()?.vk_wrapped.insert(key, VkWrapped { _held: held, textures });
+            self.sampling.as_mut()?.vk_wrapped.insert(
+                key,
+                VkWrapped {
+                    _held: held,
+                    textures,
+                },
+            );
             Some(textures)
         }
     }
 
-    unsafe fn make_slots(device: &ash::Device, pool: vk::CommandPool, slots: &mut Vec<Slot>) -> Result<(), String> {
+    unsafe fn make_slots(
+        device: &ash::Device,
+        pool: vk::CommandPool,
+        slots: &mut Vec<Slot>,
+    ) -> Result<(), String> {
         // SAFETY: Caller guarantees `device` and `pool` are live Vulkan handles.
         unsafe {
             let buffers = device
                 .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(2 * SLOTS as u32),
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(2 * SLOTS as u32),
                 )
                 .map_err(|e| format!("command buffers cannot be allocated ({e})"))?;
             for pair in buffers.chunks(2) {
                 let fence = device
-                    .create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)
+                    .create_fence(
+                        &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                        None,
+                    )
                     .map_err(|e| format!("a fence cannot be created ({e})"))?;
-                slots.push(Slot { acquire: pair[0], release: pair[1], fence, frame: ptr::null_mut() });
+                slots.push(Slot {
+                    acquire: pair[0],
+                    release: pair[1],
+                    fence,
+                    frame: ptr::null_mut(),
+                    lease: None,
+                });
             }
             Ok(())
         }
@@ -866,7 +1502,9 @@ impl Planes {
         if sampling.wrapped.len() >= WRAPPED_LIMIT {
             if !sampling.said_copy {
                 sampling.said_copy = true;
-                note("VA-API pictures are copied into the presenter's planes: too many decoder surfaces are wrapped");
+                note(
+                    "VA-API pictures are copied into the presenter's planes: too many decoder surfaces are wrapped",
+                );
             }
             return None;
         }
@@ -877,7 +1515,11 @@ impl Planes {
             for (plane, texture) in textures.iter_mut().enumerate() {
                 let (width, height) = layer_extent(plane, import.size().0, import.size().1);
                 let props = SDL_CreateProperties();
-                SDL_SetNumberProperty(props, TEXTURE_IMAGE_PROPERTY.as_ptr(), images[plane].as_raw() as i64);
+                SDL_SetNumberProperty(
+                    props,
+                    TEXTURE_IMAGE_PROPERTY.as_ptr(),
+                    images[plane].as_raw() as i64,
+                );
                 *texture = SDL_CreateGPUTexture(
                     self.gpu,
                     &SDL_GPUTextureCreateInfo {
@@ -902,19 +1544,29 @@ impl Planes {
                 let sampling = self.sampling.as_mut()?;
                 if !sampling.said_copy {
                     sampling.said_copy = true;
-                    note(&format!("VA-API pictures are copied into the presenter's planes: a decoder surface cannot be wrapped as textures: {error}"));
+                    note(&format!(
+                        "VA-API pictures are copied into the presenter's planes: a decoder surface cannot be wrapped as textures: {error}"
+                    ));
                 }
                 return None;
             }
         }
-        self.sampling.as_mut()?.wrapped.insert(key, Wrapped { _import: import.clone(), textures });
+        self.sampling.as_mut()?.wrapped.insert(
+            key,
+            Wrapped {
+                _import: import.clone(),
+                textures,
+            },
+        );
         Some(textures)
     }
 
     /// Whether `sample()` evicted an earlier VA-API pool's wrapped textures, so `PlanesPass` must
     /// destroy its cached `sampled_states`. Cleared when read.
     pub fn take_wrapped_evicted(&mut self) -> bool {
-        self.sampling.as_mut().is_some_and(|s| std::mem::take(&mut s.wrapped_evicted))
+        self.sampling
+            .as_mut()
+            .is_some_and(|s| std::mem::take(&mut s.wrapped_evicted))
     }
 
     /// Evicts wrapped textures belonging to a retired VA-API surface pool after releasing any
@@ -946,7 +1598,9 @@ impl Planes {
                 }
             }
             if !idle {
-                note("the GPU did not go idle while retiring VA-API wrapped textures; keeping their imports allocated");
+                note(
+                    "the GPU did not go idle while retiring VA-API wrapped textures; keeping their imports allocated",
+                );
                 std::mem::forget(old);
                 return false;
             }
@@ -960,14 +1614,28 @@ impl Planes {
     /// overwrites what a sampled picture's draws may still need) and before they are dropped.
     /// False when a release failed (the device may be lost).
     pub(super) unsafe fn end_sampling(&mut self) -> bool {
-        let Planes { device, queue, family, lock, sampling, .. } = self;
-        let Some(sampling) = sampling.as_mut() else { return true };
-        if sampling.state.held() == 0 && sampling.vk_state.held() == 0 {
+        let Planes {
+            device,
+            queue,
+            family,
+            lock,
+            sampling,
+            ..
+        } = self;
+        let Some(sampling) = sampling.as_mut() else {
+            return true;
+        };
+        if sampling.state.held() == 0
+            && sampling.vk_state.held() == 0
+            && sampling.native_state.held() == 0
+        {
             return true;
         }
         let mut done = true;
         if sampling.state.held() > 0 {
-            let Some((frames, lock_frame, unlock_frame)) = sampling.locks else { return false };
+            let Some((frames, lock_frame, unlock_frame)) = sampling.locks else {
+                return false;
+            };
             if sampling.slots.is_empty() || sampling.renderer.is_null() {
                 return false;
             }
@@ -986,13 +1654,17 @@ impl Planes {
             match sampling.state.finish(&mut gpu) {
                 Ok(()) => {}
                 Err(error) => {
-                    note(&format!("the sampled VA-API pictures could not be given back: {error}"));
+                    note(&format!(
+                        "the sampled VA-API pictures could not be given back: {error}"
+                    ));
                     done = false;
                 }
             }
         }
         if sampling.vk_state.held() > 0 {
-            let Some((frames, lock_frame, unlock_frame)) = sampling.vk_locks else { return false };
+            let Some((frames, lock_frame, unlock_frame)) = sampling.vk_locks else {
+                return false;
+            };
             if sampling.vk_slots.is_empty() || sampling.renderer.is_null() {
                 return false;
             }
@@ -1011,7 +1683,33 @@ impl Planes {
             match sampling.vk_state.finish(&mut gpu) {
                 Ok(()) => {}
                 Err(error) => {
-                    note(&format!("the sampled Vulkan-video pictures could not be given back: {error}"));
+                    note(&format!(
+                        "the sampled Vulkan-video pictures could not be given back: {error}"
+                    ));
+                    done = false;
+                }
+            }
+        }
+        if sampling.native_state.held() > 0 {
+            if sampling.native_slots.is_empty() || sampling.renderer.is_null() {
+                return false;
+            }
+            let mut gpu = NativeQueue {
+                device,
+                queue: *queue,
+                family: *family,
+                lock: *lock,
+                renderer: sampling.renderer,
+                slots: &mut sampling.native_slots,
+                incoming: None,
+                incoming_lease: None,
+            };
+            match sampling.native_state.finish(&mut gpu) {
+                Ok(()) => {}
+                Err(error) => {
+                    note(&format!(
+                        "the sampled native Vulkan pictures could not be given back: {error}"
+                    ));
                     done = false;
                 }
             }
@@ -1036,6 +1734,11 @@ impl Planes {
                         SDL_ReleaseGPUTexture(self.gpu, texture);
                     }
                 }
+                for wrapped in sampling.native_wrapped.values() {
+                    for texture in wrapped.textures {
+                        SDL_ReleaseGPUTexture(self.gpu, texture);
+                    }
+                }
             }
         }
     }
@@ -1043,22 +1746,43 @@ impl Planes {
     /// What `Drop` does for sampling once the device is idle (`idle`): lets the imports go; with
     /// the device not idle their images stay allocated.
     pub(super) unsafe fn drop_wrapped(&mut self, idle: bool) {
-        let Some(sampling) = self.sampling.take() else { return };
-        let Sampling { slots, wrapped, state, vk_slots, vk_wrapped, vk_state, .. } = sampling;
+        let Some(sampling) = self.sampling.take() else {
+            return;
+        };
+        let Sampling {
+            slots,
+            wrapped,
+            state,
+            vk_slots,
+            vk_wrapped,
+            vk_state,
+            native_slots,
+            native_wrapped,
+            native_state,
+            ..
+        } = sampling;
         drop(state);
         drop(vk_state);
+        drop(native_state);
         if !idle {
             // The views may still be in use: keep the imports (and their images) rather than free them.
             std::mem::forget(wrapped);
             std::mem::forget(vk_wrapped);
+            std::mem::forget(native_wrapped);
             return;
         }
-        let waits: Vec<vk::Fence> = slots.iter().chain(vk_slots.iter()).map(|slot| slot.fence).collect();
+        let waits: Vec<vk::Fence> = slots
+            .iter()
+            .chain(vk_slots.iter())
+            .chain(native_slots.iter())
+            .map(|slot| slot.fence)
+            .collect();
         for fence in waits {
             // SAFETY: Caller guarantees `self.device` is idle and owns these fences.
             unsafe { self.device.destroy_fence(fence, None) };
         }
         drop(wrapped);
         drop(vk_wrapped);
+        drop(native_wrapped);
     }
 }

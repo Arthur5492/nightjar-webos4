@@ -74,15 +74,26 @@ fn a_picture_is_released_only_after_the_next_draw_is_flushed() {
     let mut gpu = Mock::default();
     let mut sampled = Sampled::new(3);
     sampled.show(&mut gpu, 0u32).unwrap();
-    assert_eq!(gpu.log, ["flush", "wait 0", "acquire 0"], "nothing is released with one picture");
+    assert_eq!(
+        gpu.log,
+        ["flush", "wait 0", "acquire 0"],
+        "nothing is released with one picture"
+    );
     sampled.show(&mut gpu, 1).unwrap();
-    assert_eq!(gpu.log[3..], ["flush", "wait 1", "acquire 1", "release 0"], "picture 0's release follows the flush that submits its draws");
+    assert_eq!(
+        gpu.log[3..],
+        ["flush", "wait 1", "acquire 1", "release 0"],
+        "picture 0's release follows the flush that submits its draws"
+    );
     assert_eq!(sampled.held(), 2);
 }
 
 #[test]
 fn replacing_a_shown_picture_uses_combined_swap() {
-    let mut gpu = Mock { combine_swap: true, ..Mock::default() };
+    let mut gpu = Mock {
+        combine_swap: true,
+        ..Mock::default()
+    };
     let mut sampled = Sampled::new(3);
     sampled.show(&mut gpu, 0u32).unwrap();
     assert_eq!(gpu.log, ["flush", "wait 0", "acquire 0"]);
@@ -115,7 +126,11 @@ fn held_pictures_stay_within_the_slots() {
     let mut sampled = Sampled::new(3);
     for picture in 0..10u32 {
         sampled.show(&mut gpu, picture).unwrap();
-        assert!(sampled.held() <= 3, "held {} after picture {picture}", sampled.held());
+        assert!(
+            sampled.held() <= 3,
+            "held {} after picture {picture}",
+            sampled.held()
+        );
     }
 }
 
@@ -134,11 +149,21 @@ fn a_picture_that_cannot_be_released_comes_back_with_the_error() {
 fn a_flush_failure_hands_the_picture_back_unshown() {
     struct Refusing;
     impl SampleGpu for Refusing {
-        fn flush(&mut self) -> Result<(), String> { Err("no flush".into()) }
-        fn wait(&mut self, _: usize) -> Result<(), String> { Ok(()) }
-        fn finished(&self, _: usize) -> bool { true }
-        fn acquire(&mut self, _: usize) -> Result<(), String> { Ok(()) }
-        fn release(&mut self, _: usize) -> Result<(), String> { Ok(()) }
+        fn flush(&mut self) -> Result<(), String> {
+            Err("no flush".into())
+        }
+        fn wait(&mut self, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn finished(&self, _: usize) -> bool {
+            true
+        }
+        fn acquire(&mut self, _: usize) -> Result<(), String> {
+            Ok(())
+        }
+        fn release(&mut self, _: usize) -> Result<(), String> {
+            Ok(())
+        }
     }
     let mut sampled = Sampled::new(3);
     let (picture, error) = sampled.show(&mut Refusing, 7u32).unwrap_err();
@@ -157,7 +182,10 @@ fn finishing_gives_every_picture_back_after_its_release() {
     assert_eq!(*dropped.borrow(), vec![0, 1]);
     assert_eq!(gpu.log.last().map(String::as_str), Some("wait 1"));
     assert_eq!(sampled.held(), 0);
-    assert!(gpu.log.contains(&"release 1".to_string()), "the shown picture is released, not dropped");
+    assert!(
+        gpu.log.contains(&"release 1".to_string()),
+        "the shown picture is released, not dropped"
+    );
 }
 
 #[test]
@@ -178,16 +206,32 @@ fn held_drop_finished_drops_only_done_slots_in_place() {
 #[test]
 fn interleaved_444_single_layer_imports_accept_ayuv_xyuv_y410_xv30() {
     let make = |drm_format: u32| {
-        let mut desc = crate::dmabuf::Descriptor { num_objects: 1, num_layers: 1, ..Default::default() };
+        let mut desc = crate::dmabuf::Descriptor {
+            num_objects: 1,
+            num_layers: 1,
+            ..Default::default()
+        };
         desc.layers[0].drm_format = drm_format;
         desc.layers[0].num_planes = 1;
         desc.layers[0].object_index[0] = 0;
         desc
     };
-    assert!(import_interleaved_layer(&make(fourcc(b"AYUV")), false).unwrap() == vk::Format::R8G8B8A8_UNORM);
-    assert!(import_interleaved_layer(&make(fourcc(b"XYUV")), false).unwrap() == vk::Format::R8G8B8A8_UNORM);
-    assert!(import_interleaved_layer(&make(fourcc(b"Y410")), true).unwrap() == vk::Format::A2R10G10B10_UNORM_PACK32);
-    assert!(import_interleaved_layer(&make(fourcc(b"XV30")), true).unwrap() == vk::Format::A2R10G10B10_UNORM_PACK32);
+    assert!(
+        import_interleaved_layer(&make(fourcc(b"AYUV")), false).unwrap()
+            == vk::Format::R8G8B8A8_UNORM
+    );
+    assert!(
+        import_interleaved_layer(&make(fourcc(b"XYUV")), false).unwrap()
+            == vk::Format::R8G8B8A8_UNORM
+    );
+    assert!(
+        import_interleaved_layer(&make(fourcc(b"Y410")), true).unwrap()
+            == vk::Format::A2R10G10B10_UNORM_PACK32
+    );
+    assert!(
+        import_interleaved_layer(&make(fourcc(b"XV30")), true).unwrap()
+            == vk::Format::A2R10G10B10_UNORM_PACK32
+    );
     assert!(import_interleaved_layer(&make(fourcc(b"XYUV")), true).is_err());
     assert!(import_interleaved_layer(&make(fourcc(b"XV30")), false).is_err());
 }
@@ -202,18 +246,42 @@ fn sampling_is_on_unless_the_environment_says_0() {
 
 #[test]
 fn the_first_reason_against_sampling_is_the_one_given() {
-    let all = Eligibility { switched_on: true, sampleable: true, spare_surface: true, stable_copy: false };
+    let all = Eligibility {
+        switched_on: true,
+        sampleable: true,
+        spare_surface: true,
+        stable_copy: false,
+    };
     assert_eq!(route(all), Route::Sample);
-    assert_eq!(route(Eligibility { switched_on: false, ..all }), Route::Copy("NIGHTJAR_VIDEO_SAMPLE_PICTURES=0"));
-    assert!(matches!(route(Eligibility { stable_copy: true, sampleable: false, ..all }), Route::Copy(why) if why.contains("copy that outlives")));
-    assert!(matches!(route(Eligibility { sampleable: false, spare_surface: false, ..all }), Route::Copy(why) if why.contains("DMA-BUF")));
-    assert!(matches!(route(Eligibility { spare_surface: false, ..all }), Route::Copy(why) if why.contains("no surface")));
+    assert_eq!(
+        route(Eligibility {
+            switched_on: false,
+            ..all
+        }),
+        Route::Copy("NIGHTJAR_VIDEO_SAMPLE_PICTURES=0")
+    );
+    assert!(
+        matches!(route(Eligibility { stable_copy: true, sampleable: false, ..all }), Route::Copy(why) if why.contains("copy that outlives"))
+    );
+    assert!(
+        matches!(route(Eligibility { sampleable: false, spare_surface: false, ..all }), Route::Copy(why) if why.contains("DMA-BUF"))
+    );
+    assert!(
+        matches!(route(Eligibility { spare_surface: false, ..all }), Route::Copy(why) if why.contains("no surface"))
+    );
 }
 
 #[test]
 fn a_pool_that_maps_keeps_a_surface_more_when_pictures_are_sampled() {
     let held = mapped_held();
-    assert_eq!(held, if sample_switched_on(std::env::var_os(SAMPLE_ENVIRONMENT).as_deref()) { SAMPLED_HELD } else { MAPPED_HELD });
+    assert_eq!(
+        held,
+        if sample_switched_on(std::env::var_os(SAMPLE_ENVIRONMENT).as_deref()) {
+            SAMPLED_HELD
+        } else {
+            MAPPED_HELD
+        }
+    );
 }
 
 #[test]
@@ -226,11 +294,18 @@ fn the_log_says_which_path_is_taken() {
 fn swapping_the_same_frame_releases_before_acquiring() {
     let mut gpu = Mock::default();
     swap_same_frame(&mut gpu, 1, 0).unwrap();
-    assert_eq!(gpu.log, ["release 0", "acquire 1"], "release must run before acquire so the incoming frame ends in SHADER_READ_ONLY_OPTIMAL");
+    assert_eq!(
+        gpu.log,
+        ["release 0", "acquire 1"],
+        "release must run before acquire so the incoming frame ends in SHADER_READ_ONLY_OPTIMAL"
+    );
     gpu.refuse_release = true;
     gpu.log.clear();
     assert!(swap_same_frame(&mut gpu, 2, 1).is_err());
-    assert!(gpu.log.is_empty(), "acquire does not run when release fails");
+    assert!(
+        gpu.log.is_empty(),
+        "acquire does not run when release fails"
+    );
 }
 
 #[test]
@@ -251,7 +326,9 @@ fn wrapped_textures_evict_when_vaapi_pool_generation_changes() {
 fn vulkan_video_probe_views_use_plane_aspects_of_the_one_image() {
     // The common FFmpeg decode image is one multi-planar image: its planes are viewed with the
     // plane aspects, and it is one source (one semaphore) for the sampled acquire and release.
-    assert!(plane_view_aspects(false) == [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1]);
+    assert!(
+        plane_view_aspects(false) == [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1]
+    );
     assert_eq!(vk_video_sources(false), 1);
     // One image per plane (`DISABLE_MULTIPLANE`): each is a plain color image of its own.
     assert!(plane_view_aspects(true) == [vk::ImageAspectFlags::COLOR; 2]);
@@ -266,6 +343,59 @@ fn vulkan_video_plane_views_use_the_copy_paths_plane_formats() {
     assert!(plane_format(1, false, false).0 == vk::Format::R8G8_UNORM);
     assert!(plane_format(0, true, false).0 == vk::Format::R16_UNORM);
     assert!(plane_format(1, true, false).0 == vk::Format::R16G16_UNORM);
+}
+
+#[test]
+fn native_vulkan_sampling_needs_the_8bit_420_image_at_the_planes_size() {
+    use super::sample_state::native_vk_sampleable;
+    let format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+    // (format, width, height, planes_w, planes_h, ten_bit, chroma444) -> sampleable
+    let ok = native_vk_sampleable(format, 1920, 1080, 1920, 1080, false, false);
+    assert_eq!(ok, Ok(()));
+    // A 10-bit or 4:4:4 presenter never takes an 8-bit 4:2:0 native picture.
+    for (ten_bit, chroma444) in [(true, false), (false, true), (true, true)] {
+        let refused = native_vk_sampleable(format, 1920, 1080, 1920, 1080, ten_bit, chroma444);
+        assert!(
+            refused.is_err_and(|why| why.contains("8-bit 4:2:0")),
+            "{ten_bit}/{chroma444}: {refused:?}"
+        );
+    }
+    // Any other whole-picture format (a 10-bit two-plane one here) is refused.
+    let refused = native_vk_sampleable(
+        vk::Format::R8G8B8A8_UNORM,
+        1920,
+        1080,
+        1920,
+        1080,
+        false,
+        false,
+    );
+    assert!(
+        refused.is_err_and(|why| why.contains("two-plane")),
+        "{refused:?}"
+    );
+    // The coded size must be the planes' size, in both dimensions.
+    for (width, height) in [(1280, 1080), (1920, 720), (0, 0)] {
+        let refused = native_vk_sampleable(format, width, height, 1920, 1080, false, false);
+        assert!(
+            refused.is_err_and(|why| why.contains("size")),
+            "{width}x{height}: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn native_vulkan_barriers_transfer_ownership_only_between_different_families() {
+    use super::sample_state::native_vk_barrier_families;
+    // One family (decode on the presenter's queue): no ownership moves.
+    assert_eq!(
+        native_vk_barrier_families(3, 3),
+        [vk::QUEUE_FAMILY_IGNORED; 4]
+    );
+    // Decode family 7, presenter family 3: acquire 7 -> 3, release 3 -> 7.
+    assert_eq!(native_vk_barrier_families(7, 3), [7, 3, 3, 7]);
+    // And the reverse pairing transfers the other way.
+    assert_eq!(native_vk_barrier_families(3, 7), [3, 7, 7, 3]);
 }
 
 #[test]
