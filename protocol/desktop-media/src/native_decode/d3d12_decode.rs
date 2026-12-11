@@ -2139,9 +2139,12 @@ mod session_impl {
         }
     }
 
-    /// Tracked D3D12 state of one pool resource (video states only; barriers are recorded on
-    /// the video-decode list around each `DecodeFrame`).
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    /// Tracked D3D12 state of one pool resource. Every pool resource rests in `Common`
+    /// between submits (the FFmpeg `d3d12va` invariant: its frame textures are created in
+    /// COMMON and every video barrier is swapped back to COMMON within the same decode
+    /// list), so the `Decode*` states appear only in barriers recorded on the video-decode
+    /// list around `DecodeFrame`, and the direct copy list names only `Common`/`Copy*`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ResourceState {
         DecodeWrite,
         DecodeRead,
@@ -2161,6 +2164,17 @@ mod session_impl {
             }
         }
     }
+
+    /// Pre-copy transitions on the DIRECT copy list, `(before, after)` for the DPB-slot
+    /// source then the transient destination; the post-copy barriers swap each pair. A
+    /// direct list may name only the COMMON/COPY_* layouts: `VIDEO_DECODE_READ`/`WRITE`
+    /// are video-decode-list layouts (DirectX-Specs enhanced-barriers table), and
+    /// recording `DecodeRead -> CopySource` there deferred-validated to
+    /// `copy command list Close: E_INVALIDARG` on every laptop D3D12 gate (2026-12-11).
+    const COPY_PRE_TRANSITIONS: [(ResourceState, ResourceState); 2] = [
+        (ResourceState::Common, ResourceState::CopySource),
+        (ResourceState::Common, ResourceState::CopyDest),
+    ];
 
     /// The codec-specific state one open session carries: the H.264 DPB (plus the
     /// bottom-field POC map `RefFrame` lacks), the HEVC POC DPB, and the open-time
@@ -2355,6 +2369,8 @@ mod session_impl {
         /// DPB slot resources first (`state.capacity()`), then the transient ring
         /// (`transient_count` entries, [`transient_output_count`]).
         resources: Vec<ID3D12Resource>,
+        /// Tracked state of each `resources` entry; every entry rests in `Common`
+        /// between submits.
         states: Vec<ResourceState>,
         /// Whether the probed configuration requires reference-only allocations
         /// (flag `0x4`): reference surfaces are the `ref_only` shadows below, never
@@ -2691,10 +2707,11 @@ mod session_impl {
                 },
                 "CreateVideoDecoderHeap",
             )?;
-            // Resource pools: DPB slots first (created in VIDEO_DECODE_WRITE, the output
-            // state `DecodeFrame` writes), then the transient ring (created in COMMON,
-            // moved to COPY_DEST only around its copy-in). Heap-flag SHARED on both so
-            // leases can export NT handles for the presenter.
+            // Resource pools: DPB slots first, then the transient ring — both created in
+            // COMMON, the resting state between submits (the video-decode list converts
+            // to/from the VIDEO_DECODE_* states around each `DecodeFrame`, and the direct
+            // copy list to/from COPY_SOURCE/COPY_DEST around the copy-in). Heap-flag
+            // SHARED on both so leases can export NT handles for the presenter.
             let transient_count = transient_output_count(capacity);
             let count = capacity + transient_count;
             let mut resources = Vec::with_capacity(count);
@@ -2706,7 +2723,7 @@ mod session_impl {
                             &default_heap(),
                             D3D12_HEAP_FLAG_SHARED,
                             &texture_desc(width, height, format),
-                            D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE,
+                            D3D12_RESOURCE_STATE_COMMON,
                             None,
                             &mut resource,
                         )
@@ -2839,8 +2856,7 @@ mod session_impl {
                     "CreateFence(presenter)",
                 )?);
             }
-            let mut states = vec![ResourceState::DecodeWrite; capacity];
-            states.resize(count, ResourceState::Common);
+            let states = vec![ResourceState::Common; count];
             Ok(Self {
                 video_device,
                 device,
@@ -3531,17 +3547,33 @@ mod session_impl {
                 ConversionArguments: conversion_arguments,
             };
             unsafe { list.DecodeFrame(&self.decoder, &output, &input) };
-            // Post-decode barrier: the DPB slot becomes VIDEO_DECODE_READ — readable as a
-            // reference by later decodes, and the state the copy below transitions it from
-            // (COPY_SOURCE) and back to, reference picture or not (a non-reference slot is
-            // DPB-transient occupant bookkeeping; no reference list ever names it).
-            let after = ResourceState::DecodeRead;
+            // Post-decode barriers: every pool resource returns to COMMON, the resting
+            // state between submits (FFmpeg's `d3d12va` swaps its pre-decode barriers
+            // back to COMMON in the same list). The VIDEO_DECODE_* states therefore
+            // appear only on this video-decode list, and the direct copy list below
+            // transitions the slot Common -> COPY_SOURCE -> Common — naming
+            // VIDEO_DECODE_READ there failed that list's Close (see
+            // [`COPY_PRE_TRANSITIONS`]). Each referenced slot at most once, and never
+            // the output slot (its own barrier follows).
             let mut after_barriers = Vec::new();
+            let mut returned: Vec<usize> = Vec::new();
+            for &slot in &reference_slots {
+                if slot == output_index || returned.contains(&slot) {
+                    continue;
+                }
+                returned.push(slot);
+                Self::transition(
+                    &mut after_barriers,
+                    &self.resources[slot],
+                    ResourceState::DecodeRead,
+                    ResourceState::Common,
+                );
+            }
             Self::transition(
                 &mut after_barriers,
                 &self.resources[output_index],
                 ResourceState::DecodeWrite,
-                after,
+                ResourceState::Common,
             );
             // Reference-only shadows return to COMMON in the same batch:
             // referenced shadows from VIDEO_DECODE_READ, the output shadow
@@ -3623,9 +3655,9 @@ mod session_impl {
             signal?;
             self.last_fence.record(decode_fence_value);
             for &slot in &reference_slots {
-                self.states[slot] = ResourceState::DecodeRead;
+                self.states[slot] = ResourceState::Common;
             }
-            self.states[output_index] = after;
+            self.states[output_index] = ResourceState::Common;
             if self.reference_only {
                 for &slot in &reference_slots {
                     if slot != output_index {
@@ -3645,16 +3677,15 @@ mod session_impl {
             // next allocation that evicts this slot would overwrite a picture still being
             // shown. The copy cannot ride the video-decode list (its vtable has no texture
             // copy — see the module header), so it is submitted on the direct queue after
-            // a bounded CPU wait for the decode fence. Barrier states are the ones this
-            // module already records for pool resources: the slot leaves decode in
-            // VIDEO_DECODE_READ (above) and re-enters it after the copy; the transient
-            // rests in COMMON and visits COPY_DEST only around the copy-in — the GPU
-            // test's readback list transitions a decoded resource the same way
-            // (DecodeRead -> COMMON -> COPY_SOURCE there; a single DecodeRead ->
-            // COPY_SOURCE transition here, the direct pair). Because the copy is
-            // submitted only once the decode fence completed, no later decode can reuse
-            // the slot before the copy has read it, and the slot is then free for DPB
-            // reuse regardless of the transient's lease.
+            // a bounded CPU wait for the decode fence. Both resources rest in COMMON
+            // here (the decode list's post-barriers returned the slot above; the
+            // transient rests there between leases) and visit COPY_SOURCE/COPY_DEST
+            // only around the copy itself ([`COPY_PRE_TRANSITIONS`]) — a direct list
+            // must not name the VIDEO_DECODE_* layouts, which is what failed this
+            // list's Close on the laptop gates. Because the copy is submitted only once
+            // the decode fence completed, no later decode can reuse the slot before
+            // the copy has read it, and the slot is then free for DPB reuse regardless
+            // of the transient's lease.
             // Transient reuse waits the presenter's D3D11 copy of the previous
             // lease on this transient (its Signal is queued behind that copy):
             // without it the copy-in below could overwrite the transient while
@@ -3689,14 +3720,14 @@ mod session_impl {
             Self::transition(
                 &mut copy_barriers,
                 &self.resources[output_index],
-                ResourceState::DecodeRead,
-                ResourceState::CopySource,
+                COPY_PRE_TRANSITIONS[0].0,
+                COPY_PRE_TRANSITIONS[0].1,
             );
             Self::transition(
                 &mut copy_barriers,
                 &self.resources[transient_index],
-                ResourceState::Common,
-                ResourceState::CopyDest,
+                COPY_PRE_TRANSITIONS[1].0,
+                COPY_PRE_TRANSITIONS[1].1,
             );
             unsafe { copy_list.ResourceBarrier(&copy_barriers) };
             let mut src = D3D12_TEXTURE_COPY_LOCATION {
@@ -3720,14 +3751,14 @@ mod session_impl {
             Self::transition(
                 &mut copy_after_barriers,
                 &self.resources[output_index],
-                ResourceState::CopySource,
-                ResourceState::DecodeRead,
+                COPY_PRE_TRANSITIONS[0].1,
+                COPY_PRE_TRANSITIONS[0].0,
             );
             Self::transition(
                 &mut copy_after_barriers,
                 &self.resources[transient_index],
-                ResourceState::CopyDest,
-                ResourceState::Common,
+                COPY_PRE_TRANSITIONS[1].1,
+                COPY_PRE_TRANSITIONS[1].0,
             );
             unsafe { copy_list.ResourceBarrier(&copy_after_barriers) };
             // Same Close discipline as the decode list: capture, drop the ManuallyDrop
@@ -3770,7 +3801,7 @@ mod session_impl {
                 .push((copy_allocator, copy_command_list, fence_value));
             signal?;
             self.last_fence.record(fence_value);
-            // The slot is restored to DecodeRead by the copy's after-barriers (already the
+            // The slot is restored to COMMON by the copy's after-barriers (already the
             // tracked state); the transient rests in COMMON for the presenter's open.
             self.states[transient_index] = ResourceState::Common;
             self.counters[transient_index].fetch_add(1, Ordering::AcqRel);
@@ -3823,6 +3854,38 @@ mod session_impl {
         use super::*;
         use crate::latency_bench::H264_CLIP;
         use crate::native_decode::Parser;
+
+        /// Regression (laptop gates, 2026-12-11): the direct copy list recorded
+        /// `DecodeRead -> CopySource -> DecodeRead` on the DPB slot and its `Close`
+        /// failed with E_INVALIDARG on all three codecs — a direct list may not name
+        /// the VIDEO_DECODE_* layouts. The copy's pre-transitions must stay
+        /// COMMON -> COPY_* (the post-copy barriers swap each pair back to COMMON).
+        #[test]
+        fn direct_copy_barriers_never_name_video_decode_states() {
+            assert_eq!(
+                COPY_PRE_TRANSITIONS,
+                [
+                    (ResourceState::Common, ResourceState::CopySource),
+                    (ResourceState::Common, ResourceState::CopyDest),
+                ]
+            );
+            for &(before, after) in &COPY_PRE_TRANSITIONS {
+                assert!(
+                    !matches!(
+                        before,
+                        ResourceState::DecodeRead | ResourceState::DecodeWrite
+                    ),
+                    "direct copy barrier names a video-decode state before the copy"
+                );
+                assert!(
+                    !matches!(
+                        after,
+                        ResourceState::DecodeRead | ResourceState::DecodeWrite
+                    ),
+                    "direct copy barrier names a video-decode state after the copy"
+                );
+            }
+        }
 
         /// NEVER RUN on this host (AMD Windows driver crashes on new decode paths; see the
         /// module header). On a known-good host: opens adapter 0, decodes the clip's first AU
