@@ -417,14 +417,31 @@ mod tests {
     }
 
     #[test]
-    fn presenter_is_wired_exactly_where_the_upload_entry_exists() {
-        // The shared-handle copy entry (`upload_d3d12`) and this driver are both
-        // Windows-only — the only platform whose presenter opens D3D12VA pictures — so
-        // the rung's wiring flag must match. This module compiles only there.
-        assert_eq!(
+    fn presenter_wiring_gates_the_rung_on_its_lease_contract() {
+        // `upload_d3d12` is private to `present::upload`, so pin what this
+        // module can from here: a compile-time reference to the lease contract
+        // the presenter waits on, plus the wiring flag actually gating the rung.
+        let _lease_wait = crate::native_decode::d3d12_decode::OutputLease::wait;
+        let _lease_format = crate::native_decode::d3d12_decode::OutputLease::format;
+        assert!(
             d3d12_presenter_wired(),
-            cfg!(windows),
-            "presenter wiring must match the Windows upload entry's platform"
+            "this module compiles only where upload_d3d12 exists (Windows)"
+        );
+        assert!(
+            rung_eligible(
+                true,
+                Codec::H264,
+                false,
+                false,
+                0,
+                false,
+                d3d12_presenter_wired()
+            ),
+            "a wired presenter opens the rung (a D3D11 device is required at the call site)"
+        );
+        assert!(
+            !rung_eligible(true, Codec::H264, false, false, 0, false, false),
+            "an unwired presenter refuses the rung"
         );
     }
 
@@ -439,7 +456,11 @@ mod tests {
         // a second drop must not restart it, or a wedged presenter would defer the
         // 1.5 s FFmpeg fallback indefinitely.
         assert_eq!(arm_stall(None, 1_000), Some(1_000));
-        assert_eq!(arm_stall(Some(1_000), 2_500), Some(1_000), "already armed: keep");
+        assert_eq!(
+            arm_stall(Some(1_000), 2_500),
+            Some(1_000),
+            "already armed: keep"
+        );
         assert_eq!(arm_stall(Some(1_000), 9_999), Some(1_000));
     }
 }

@@ -749,13 +749,39 @@ mod tests {
     }
 
     #[test]
-    fn presenter_is_wired_exactly_where_the_import_entry_exists() {
-        // The import entry (`upload_v4l2` -> EGL DMA-BUF importer) and this driver
-        // are both Linux-only, so the wiring flag must match.
+    fn presenter_wiring_gates_the_rung_on_its_lease_contract() {
+        // `upload_v4l2` is private to `present::upload`, so pin what this
+        // module can from here: a compile-time reference to the lease contract
+        // the presenter consumes (capture fourcc + coded size), plus the
+        // wiring flag actually gating the rung.
+        #[cfg(target_os = "linux")]
+        {
+            let _capture_fourcc = crate::native_decode::V4l2OutputLease::capture_fourcc;
+            let _coded_size = crate::native_decode::V4l2OutputLease::coded_size;
+            assert!(
+                presenter_wired(),
+                "the Linux presenter imports native V4L2 pictures (upload_v4l2)"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            !presenter_wired(),
+            "no DMA-BUF import entry off Linux: the rung stays refused"
+        );
         assert_eq!(
+            rung_eligible(
+                true,
+                Codec::H264,
+                false,
+                false,
+                0,
+                false,
+                presenter_wired(),
+                true,
+                true
+            ),
             presenter_wired(),
-            cfg!(target_os = "linux"),
-            "presenter wiring must match the Linux import entry's platform"
+            "with every other condition met the rung opens exactly where the presenter can import"
         );
     }
 

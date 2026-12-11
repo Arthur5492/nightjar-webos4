@@ -754,15 +754,23 @@ mod tests {
     }
 
     #[test]
-    fn presenter_is_wired_exactly_where_the_sampling_entry_exists() {
-        // The shared-device session and the presenter's sampling entry are both in, on
-        // Linux — the only platform whose presenter module samples Vulkan pictures in
-        // place. Everywhere else the rung must stay refused (and visible), so no GPU
-        // decode runs where nothing could show its pictures.
-        assert_eq!(
-            presenter_wired(),
-            cfg!(target_os = "linux"),
-            "presenter wiring must match the Linux sampling entry's platform"
+    fn presenter_wiring_matches_the_sampling_entry() {
+        // Real compile-time dependence, not a restatement of the flag: the
+        // presenter's in-place sampling entry exists only in the Linux
+        // presenter module, so referencing it fails the build if the entry
+        // this rung relies on goes away.
+        #[cfg(target_os = "linux")]
+        {
+            let _sampling_entry = crate::vulkan_video::Planes::sample_vk_image;
+            assert!(
+                presenter_wired(),
+                "the Linux presenter samples native Vulkan pictures in place"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            !presenter_wired(),
+            "no sampling entry off Linux: the rung stays refused"
         );
     }
 }
