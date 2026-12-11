@@ -419,24 +419,24 @@ impl VkDirect {
             Parsed::Av1(info) => info.sei.clone(),
         };
 
+        // HLG pictures cannot be presented correctly on this rung: `VkMeta`
+        // carries no transfer characteristic, so an HLG picture would be drawn
+        // as SDR/PQ. Refuse visibly (sticky FFmpeg fallback) on every access
+        // unit, not only while no session exists: a mid-stream VUI switch to
+        // HLG must not be silently presented after the session opened
+        // (mirroring the D3D12/V4L2 rungs).
+        if is_hlg_transfer(parsed_transfer_characteristics(&parsed)) {
+            eprintln!("nightjar: HLG native Vulkan pictures are not yet presented; falling back");
+            self.shared
+                .counters
+                .decode_errors
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(
+                "HLG native Vulkan pictures are not yet presented; falling back to FFmpeg".into(),
+            );
+        }
+
         if self.session.is_none() {
-            // HLG pictures cannot be presented correctly on this rung: `VkMeta`
-            // carries no transfer characteristic, so an HLG picture would be drawn
-            // as SDR/PQ. Refuse visibly (sticky FFmpeg fallback) at session open,
-            // where the first parsed picture's parameters are already in hand.
-            if is_hlg_transfer(parsed_transfer_characteristics(&parsed)) {
-                eprintln!(
-                    "nightjar: HLG native Vulkan pictures are not yet presented; falling back"
-                );
-                self.shared
-                    .counters
-                    .decode_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(
-                    "HLG native Vulkan pictures are not yet presented; falling back to FFmpeg"
-                        .into(),
-                );
-            }
             // Sized for this stream's access units (the packed slices of one AU), clamped
             // so a small stream does not allocate the verification path's 8 MiB blindly.
             let capacity = (frame.data().len() * 2).clamp(1 << 20, 64 << 20);
