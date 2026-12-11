@@ -788,6 +788,105 @@ pub struct Av1SeqParams {
     pub bit_depth: u32,
 }
 
+/// AV1 `loop_filter( )` for one frame (`StdVideoAV1LoopFilter` mirror plus the
+/// `delta_lf_*` picture flags/coded resolutions `StdVideoDecodeAV1PictureInfo`
+/// carries beside it).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Av1LoopFilterInfo {
+    pub loop_filter_level: [u8; 4],
+    pub loop_filter_sharpness: u8,
+    pub loop_filter_delta_enabled: bool,
+    pub loop_filter_delta_update: bool,
+    pub loop_filter_ref_deltas: [i8; 8],
+    pub loop_filter_mode_deltas: [i8; 2],
+    pub delta_lf_present: bool,
+    pub delta_lf_res: u8,
+    pub delta_lf_multi: bool,
+}
+
+/// AV1 `segmentation( )` for one frame (`StdVideoAV1Segmentation` mirror plus
+/// the four picture flags). `seg_id_pre_skip`/`last_active_seg_id` stay in the
+/// parser: the std struct has no field for them (the driver derives them from
+/// the bitstream).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Av1SegmentationInfo {
+    pub segmentation_enabled: bool,
+    pub segmentation_update_map: bool,
+    pub segmentation_temporal_update: bool,
+    pub segmentation_update_data: bool,
+    pub feature_enabled: [[bool; 8]; 8],
+    pub feature_data: [[i16; 8]; 8],
+}
+
+/// AV1 `cdef( )` for one frame (`StdVideoAV1CDEF` mirror; `cdef_damping` keeps
+/// the parser's already-offset value — the std struct carries it minus 3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Av1CdefInfo {
+    pub cdef_damping: u32,
+    pub cdef_bits: u32,
+    pub cdef_y_pri_strength: [u32; 8],
+    pub cdef_y_sec_strength: [u32; 8],
+    pub cdef_uv_pri_strength: [u32; 8],
+    pub cdef_uv_sec_strength: [u32; 8],
+}
+
+/// AV1 `loop_restoration( )` for one frame (`StdVideoAV1LoopRestoration`
+/// mirror plus the `UsesLr`/`usesChromaLr` picture flags; restoration types
+/// are raw AV1 discriminants). The shift sizes stay in the parser (no std
+/// fields).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Av1LoopRestorationInfo {
+    pub frame_restoration_type: [u32; 3],
+    pub loop_restoration_size: [u16; 3],
+    pub uses_lr: bool,
+    pub uses_chroma_lr: bool,
+}
+
+/// AV1 global motion for one frame (`StdVideoAV1GlobalMotion` mirror, indexed
+/// by reference slot as the parser stores it; `is_global`/`warp_valid` and
+/// friends stay in the parser — no std fields).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Av1GlobalMotionInfo {
+    pub gm_type: [u32; 8],
+    pub gm_params: [[i32; 6]; 8],
+}
+
+/// AV1 film grain for one frame (`StdVideoAV1FilmGrain` mirror; point/coeff
+/// arrays keep the parser's widths — the builder copies the std widths and
+/// refuses counts beyond them).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Av1FilmGrainInfo {
+    pub apply_grain: bool,
+    pub update_grain: bool,
+    pub chroma_scaling_from_luma: bool,
+    pub overlap_flag: bool,
+    pub clip_to_restricted_range: bool,
+    pub grain_scaling_minus_8: u8,
+    pub ar_coeff_lag: u8,
+    pub ar_coeff_shift_minus_6: u8,
+    pub grain_scale_shift: u8,
+    pub grain_seed: u16,
+    pub film_grain_params_ref_idx: u8,
+    pub num_y_points: u8,
+    pub point_y_value: [u8; 16],
+    pub point_y_scaling: [u8; 16],
+    pub num_cb_points: u8,
+    pub point_cb_value: [u8; 16],
+    pub point_cb_scaling: [u8; 16],
+    pub num_cr_points: u8,
+    pub point_cr_value: [u8; 16],
+    pub point_cr_scaling: [u8; 16],
+    pub ar_coeffs_y_plus_128: [u8; 25],
+    pub ar_coeffs_cb_plus_128: [u8; 25],
+    pub ar_coeffs_cr_plus_128: [u8; 25],
+    pub cb_mult: u8,
+    pub cb_luma_mult: u8,
+    pub cb_offset: u16,
+    pub cr_mult: u8,
+    pub cr_luma_mult: u8,
+    pub cr_offset: u16,
+}
+
 /// AV1 `tile_info( )` for one frame (`StdVideoDecodeAV1TileInfo` mirror):
 /// per-tile superblock extents and MI starts, trimmed to the signalled tile
 /// grid (`mi_*_starts` keep the parser's sentinel entry at index
@@ -900,6 +999,53 @@ pub struct Av1FrameInfo {
     /// Header size in bytes inside the frame/frame-header OBU payload (where
     /// tile data starts, for a frame OBU).
     pub header_bytes: usize,
+    /// The whole frame-header OBU (header + size + payload) in AU coordinates:
+    /// type 3 for split header/tile-group pictures, the frame OBU (type 6)
+    /// otherwise. A Vulkan submit points `frame_header_offset` at it.
+    pub header_obu_range: Range<usize>,
+    pub use_superres: bool,
+    pub is_filter_switchable: bool,
+    pub allow_high_precision_mv: bool,
+    pub is_motion_mode_switchable: bool,
+    pub use_ref_frame_mvs: bool,
+    pub disable_frame_end_update_cdf: bool,
+    pub allow_warped_motion: bool,
+    pub reduced_tx_set: bool,
+    pub reference_select: bool,
+    pub skip_mode_present: bool,
+    /// Mirrored so the std flag can be set faithfully; the removal-time
+    /// values themselves have no std-picture-info field (decoder-model
+    /// sequences are rejected by the parser guard upstream anyway).
+    pub buffer_removal_time_present_flag: bool,
+    /// Raw `interpolation_filter` discriminant (std order).
+    pub interpolation_filter: u32,
+    /// Raw resolved `TxMode` discriminant.
+    pub tx_mode: u32,
+    /// `skip_mode_frame[0..2]` as resolved (ref-type discriminants).
+    pub skip_mode_frame: [u8; 2],
+    /// Parser's `superres_denom` (coded denominator + 8; 8 when unused).
+    pub superres_denom: u32,
+    /// `ref_frame_sign_bias[0..7]` per reference *name* (current-vs-ref
+    /// relation, as the parser computes it).
+    pub ref_frame_sign_bias: [bool; 8],
+    pub delta_q_present: bool,
+    pub delta_q_res: u32,
+    pub diff_uv_delta: bool,
+    pub using_qmatrix: bool,
+    pub qm_y: u32,
+    pub qm_u: u32,
+    pub qm_v: u32,
+    pub delta_q_y_dc: i32,
+    pub delta_q_u_dc: i32,
+    pub delta_q_u_ac: i32,
+    pub delta_q_v_dc: i32,
+    pub delta_q_v_ac: i32,
+    pub loop_filter: Av1LoopFilterInfo,
+    pub segmentation: Av1SegmentationInfo,
+    pub cdef: Av1CdefInfo,
+    pub loop_restoration: Av1LoopRestorationInfo,
+    pub global_motion: Av1GlobalMotionInfo,
+    pub film_grain: Av1FilmGrainInfo,
 }
 
 /// Everything parsed from one AV1 coded picture: the sequence parameters in

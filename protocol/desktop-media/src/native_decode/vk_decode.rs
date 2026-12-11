@@ -2263,12 +2263,18 @@ pub(super) unsafe fn probe_device_general(
         };
         let family = family as u32;
         let is_h265 = operation == vk::VideoCodecOperationFlagsKHR::DECODE_H265;
+        // AV1 (the `vk_decode_av1` rung): its own caps struct, chained exactly
+        // like the H.265 one; H.264/H.265 queries are unchanged.
+        let is_av1 = operation == vk::VideoCodecOperationFlagsKHR::DECODE_AV1;
         let mut decode_caps = vk::VideoDecodeCapabilitiesKHR::default();
         let mut h264_caps = vk::VideoDecodeH264CapabilitiesKHR::default();
         let mut h265_caps = vk::VideoDecodeH265CapabilitiesKHR::default();
+        let mut av1_caps = vk::VideoDecodeAV1CapabilitiesKHR::default();
         let mut caps = vk::VideoCapabilitiesKHR::default().push_next(&mut decode_caps);
         caps = if is_h265 {
             caps.push_next(&mut h265_caps)
+        } else if is_av1 {
+            caps.push_next(&mut av1_caps)
         } else {
             caps.push_next(&mut h264_caps)
         };
@@ -2297,10 +2303,12 @@ pub(super) unsafe fn probe_device_general(
         let decode_flags = decode_caps.flags;
         let codec_max_level_idc = if is_h265 {
             h265_caps.max_level_idc
+        } else if is_av1 {
+            av1_caps.max_level
         } else {
             h264_caps.max_level_idc
         };
-        let field_offset_granularity = if is_h265 {
+        let field_offset_granularity = if is_h265 || is_av1 {
             vk::Offset2D { x: 0, y: 0 }
         } else {
             h264_caps.field_offset_granularity

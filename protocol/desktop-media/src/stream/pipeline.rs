@@ -824,7 +824,7 @@ impl Decoder {
             return Ok(());
         }
         // Native Vulkan Video (default off): only `NIGHTJAR_NATIVE_DECODER=1`, only
-        // 8-bit 4:2:0 unpacked H.264/HEVC (HEVC 10-bit Main10 stays excluded until the
+        // 8-bit 4:2:0 unpacked H.264/HEVC/AV1 (HEVC 10-bit Main10 and AV1 10-bit stay excluded until the
         // presenter can sample 10-bit pictures), and only once the presenter can sample
         // the session's images on the renderer's Vulkan device
         // (`vk_direct::presenter_wired`, and this pipeline built with that device —
@@ -840,7 +840,10 @@ impl Decoder {
                 media::Codec::Hevc => NativeCodec::Hevc,
                 media::Codec::Av1 => NativeCodec::Av1,
             };
-            let supported = matches!(native_codec, NativeCodec::H264 | NativeCodec::Hevc);
+            let supported = matches!(
+                native_codec,
+                NativeCodec::H264 | NativeCodec::Hevc | NativeCodec::Av1
+            );
             let ten_bit = setup.format & VIDEO_FORMAT_MASK_10BIT != 0;
             let chroma444 = setup.format & VIDEO_FORMAT_MASK_YUV444 != 0;
             let gpu = match self.hardware {
@@ -860,6 +863,7 @@ impl Decoder {
                 // `vk_direct`; the name is already the native decoder's.
                 let name = match native_codec {
                     NativeCodec::Hevc => "hevc native vulkan (direct)".to_owned(),
+                    NativeCodec::Av1 => "av1 native vulkan (direct)".to_owned(),
                     _ => "h264 native vulkan (direct)".to_owned(),
                 };
                 eprintln!("nightjar: video decoder {name}");

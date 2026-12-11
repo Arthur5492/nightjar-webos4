@@ -91,11 +91,18 @@
 //! - `buffer_removal_time` values and decoder-model sequences (guard 2 above).
 //! - Operating-point selection other than 0: cros always chooses operating point 0, and
 //!   its `read_obu` silently drops extension-header OBUs outside that point's layers.
-//! - Entropy-side frame-header state cros parses but `StdVideoDecodeAV1PictureInfo` does
-//!   not consume (global motion, film grain *parameters* — only the sequence-level
-//!   present flag is mirrored — segmentation, loop filter / CDEF / restoration params,
-//!   `frame_presentation_time`, `display_frame_id`): a hardware session derives these
-//!   from the submitted bitstream itself.
+//! - Entropy-side frame-header state with no `StdVideoDecodeAV1*` field is not
+//!   mirrored (`frame_presentation_time`, `display_frame_id`, segmentation
+//!   `seg_id_pre_skip`/`last_active_seg_id`, global-motion validity flags,
+//!   loop-restoration shifts): a hardware session derives these from the
+//!   submitted bitstream itself. Everything the std structs *do* carry is now
+//!   mirrored (loop filter, quantization deltas, segmentation features, CDEF,
+//!   loop restoration, global motion, film grain parameters, interpolation
+//!   filter/TxMode/skip-mode and the misc picture flags) for `vk_decode_av1`.
+//!   The one std field cros computes but does not expose is
+//!   `expectedFrameId[8]` (a local in its frame-id check): sequences signalling
+//!   frame-id numbers are refused by the Vulkan session builder, which names
+//!   the field, rather than guessing the values.
 //! - AV1 HDR metadata OBUs: cros discards metadata payloads (`ParsedObu::Metadata` carries
 //!   nothing), and `hdr.rs` has no OBU walker, so `Av1PictureInfo::sei` is always the
 //!   default. The follow-up is an OBU walk for metadata type ITU-T T.35 (HDR10+ provider
@@ -122,8 +129,10 @@ use cros_codecs::codec::av1::parser::{
 };
 
 use super::types::{
-    Av1DecoderModelInfo, Av1FrameInfo, Av1FrameType, Av1OperatingPoint, Av1PictureInfo,
-    Av1SeqParams, Av1TileGroupInfo, Av1TileInfo, Av1TileRange, Av1TimingInfo, Codec, ParseError,
+    Av1CdefInfo, Av1DecoderModelInfo, Av1FilmGrainInfo, Av1FrameInfo, Av1FrameType,
+    Av1GlobalMotionInfo, Av1LoopFilterInfo, Av1LoopRestorationInfo, Av1OperatingPoint,
+    Av1PictureInfo, Av1SegmentationInfo, Av1SeqParams, Av1TileGroupInfo, Av1TileInfo, Av1TileRange,
+    Av1TimingInfo, Codec, ParseError,
 };
 
 /// `PRIMARY_REF_NONE`: no primary reference frame is selected.
@@ -204,6 +213,7 @@ impl Av1Parser {
 
     fn parse_inner(&mut self, au: &[u8], obus: &[WalkedObu]) -> Result<Av1PictureInfo, ParseError> {
         let mut pending: Option<CrosFrameHeader> = None;
+        let mut pending_header_range: Option<Range<usize>> = None;
         let mut pending_snapshot: [Option<u32>; NUM_REF_FRAMES] = [None; NUM_REF_FRAMES];
         let mut picture: Option<Av1FrameInfo> = None;
         let mut tile_groups: Vec<Av1TileGroupInfo> = Vec::new();
@@ -281,8 +291,10 @@ impl Av1Parser {
                             .ref_frame_update(&fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
-                        picture = Some(map_frame_info(&fh, &pending_snapshot));
+                        picture =
+                            Some(map_frame_info(&fh, &pending_snapshot, walked.range.clone()));
                     } else {
+                        pending_header_range = Some(walked.range.clone());
                         pending = Some(fh);
                     }
                 }
@@ -331,8 +343,9 @@ impl Av1Parser {
                             .ref_frame_update(&fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
-                        picture = Some(map_frame_info(&fh, &snapshot));
+                        picture = Some(map_frame_info(&fh, &snapshot, walked.range.clone()));
                     } else {
+                        pending_header_range = Some(walked.range.clone());
                         pending = Some(fh);
                         pending_snapshot = snapshot;
                     }
@@ -369,11 +382,14 @@ impl Av1Parser {
                     ));
                     if walk.tg_end + 1 == total_tiles {
                         let fh = pending.take().expect("checked above");
+                        let header_range = pending_header_range
+                            .take()
+                            .expect("pending carries its range");
                         self.cros
                             .ref_frame_update(&fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
-                        picture = Some(map_frame_info(&fh, &pending_snapshot));
+                        picture = Some(map_frame_info(&fh, &pending_snapshot, header_range));
                     }
                 }
                 _ => {
@@ -879,6 +895,7 @@ fn map_seq_params(seq: &CrosSequence) -> Av1SeqParams {
 fn map_frame_info(
     fh: &CrosFrameHeader,
     slot_snapshot: &[Option<u32>; NUM_REF_FRAMES],
+    header_obu_range: Range<usize>,
 ) -> Av1FrameInfo {
     let primary_ref_slot = if fh.primary_ref_frame != PRIMARY_REF_NONE {
         Some(fh.ref_frame_idx[fh.primary_ref_frame as usize])
@@ -962,6 +979,110 @@ fn map_frame_info(
         current_frame_id: fh.current_frame_id,
         base_q_idx: fh.quantization_params.base_q_idx,
         header_bytes: fh.header_bytes,
+        header_obu_range,
+        use_superres: fh.use_superres,
+        is_filter_switchable: fh.is_filter_switchable,
+        allow_high_precision_mv: fh.allow_high_precision_mv,
+        is_motion_mode_switchable: fh.is_motion_mode_switchable,
+        use_ref_frame_mvs: fh.use_ref_frame_mvs,
+        disable_frame_end_update_cdf: fh.disable_frame_end_update_cdf,
+        allow_warped_motion: fh.allow_warped_motion,
+        reduced_tx_set: fh.reduced_tx_set,
+        reference_select: fh.reference_select,
+        skip_mode_present: fh.skip_mode_present,
+        buffer_removal_time_present_flag: fh.buffer_removal_time_present_flag,
+        interpolation_filter: fh.interpolation_filter as u32,
+        tx_mode: fh.tx_mode as u32,
+        skip_mode_frame: [
+            u8::try_from(fh.skip_mode_frame[0]).unwrap_or(u8::MAX),
+            u8::try_from(fh.skip_mode_frame[1]).unwrap_or(u8::MAX),
+        ],
+        superres_denom: fh.superres_denom,
+        ref_frame_sign_bias: fh.ref_frame_sign_bias,
+        delta_q_present: fh.quantization_params.delta_q_present,
+        delta_q_res: fh.quantization_params.delta_q_res,
+        diff_uv_delta: fh.quantization_params.diff_uv_delta,
+        using_qmatrix: fh.quantization_params.using_qmatrix,
+        qm_y: fh.quantization_params.qm_y,
+        qm_u: fh.quantization_params.qm_u,
+        qm_v: fh.quantization_params.qm_v,
+        delta_q_y_dc: fh.quantization_params.delta_q_y_dc,
+        delta_q_u_dc: fh.quantization_params.delta_q_u_dc,
+        delta_q_u_ac: fh.quantization_params.delta_q_u_ac,
+        delta_q_v_dc: fh.quantization_params.delta_q_v_dc,
+        delta_q_v_ac: fh.quantization_params.delta_q_v_ac,
+        loop_filter: Av1LoopFilterInfo {
+            loop_filter_level: fh.loop_filter_params.loop_filter_level,
+            loop_filter_sharpness: fh.loop_filter_params.loop_filter_sharpness,
+            loop_filter_delta_enabled: fh.loop_filter_params.loop_filter_delta_enabled,
+            loop_filter_delta_update: fh.loop_filter_params.loop_filter_delta_update,
+            loop_filter_ref_deltas: fh.loop_filter_params.loop_filter_ref_deltas,
+            loop_filter_mode_deltas: fh.loop_filter_params.loop_filter_mode_deltas,
+            delta_lf_present: fh.loop_filter_params.delta_lf_present,
+            delta_lf_res: fh.loop_filter_params.delta_lf_res,
+            delta_lf_multi: fh.loop_filter_params.delta_lf_multi,
+        },
+        segmentation: Av1SegmentationInfo {
+            segmentation_enabled: fh.segmentation_params.segmentation_enabled,
+            segmentation_update_map: fh.segmentation_params.segmentation_update_map,
+            segmentation_temporal_update: fh.segmentation_params.segmentation_temporal_update,
+            segmentation_update_data: fh.segmentation_params.segmentation_update_data,
+            feature_enabled: fh.segmentation_params.feature_enabled,
+            feature_data: fh.segmentation_params.feature_data,
+        },
+        cdef: Av1CdefInfo {
+            cdef_damping: fh.cdef_params.cdef_damping,
+            cdef_bits: fh.cdef_params.cdef_bits,
+            cdef_y_pri_strength: fh.cdef_params.cdef_y_pri_strength,
+            cdef_y_sec_strength: fh.cdef_params.cdef_y_sec_strength,
+            cdef_uv_pri_strength: fh.cdef_params.cdef_uv_pri_strength,
+            cdef_uv_sec_strength: fh.cdef_params.cdef_uv_sec_strength,
+        },
+        loop_restoration: Av1LoopRestorationInfo {
+            frame_restoration_type: [
+                fh.loop_restoration_params.frame_restoration_type[0] as u32,
+                fh.loop_restoration_params.frame_restoration_type[1] as u32,
+                fh.loop_restoration_params.frame_restoration_type[2] as u32,
+            ],
+            loop_restoration_size: fh.loop_restoration_params.loop_restoration_size,
+            uses_lr: fh.loop_restoration_params.uses_lr,
+            uses_chroma_lr: fh.loop_restoration_params.uses_chroma_lr,
+        },
+        global_motion: Av1GlobalMotionInfo {
+            gm_type: std::array::from_fn(|index| fh.global_motion_params.gm_type[index] as u32),
+            gm_params: fh.global_motion_params.gm_params,
+        },
+        film_grain: Av1FilmGrainInfo {
+            apply_grain: fh.film_grain_params.apply_grain,
+            update_grain: fh.film_grain_params.update_grain,
+            chroma_scaling_from_luma: fh.film_grain_params.chroma_scaling_from_luma,
+            overlap_flag: fh.film_grain_params.overlap_flag,
+            clip_to_restricted_range: fh.film_grain_params.clip_to_restricted_range,
+            grain_scaling_minus_8: fh.film_grain_params.grain_scaling_minus_8,
+            ar_coeff_lag: fh.film_grain_params.ar_coeff_lag as u8,
+            ar_coeff_shift_minus_6: fh.film_grain_params.ar_coeff_shift_minus_6,
+            grain_scale_shift: fh.film_grain_params.grain_scale_shift,
+            grain_seed: fh.film_grain_params.grain_seed,
+            film_grain_params_ref_idx: fh.film_grain_params.film_grain_params_ref_idx,
+            num_y_points: fh.film_grain_params.num_y_points,
+            point_y_value: fh.film_grain_params.point_y_value,
+            point_y_scaling: fh.film_grain_params.point_y_scaling,
+            num_cb_points: fh.film_grain_params.num_cb_points,
+            point_cb_value: fh.film_grain_params.point_cb_value,
+            point_cb_scaling: fh.film_grain_params.point_cb_scaling,
+            num_cr_points: fh.film_grain_params.num_cr_points,
+            point_cr_value: fh.film_grain_params.point_cr_value,
+            point_cr_scaling: fh.film_grain_params.point_cr_scaling,
+            ar_coeffs_y_plus_128: fh.film_grain_params.ar_coeffs_y_plus_128,
+            ar_coeffs_cb_plus_128: fh.film_grain_params.ar_coeffs_cb_plus_128,
+            ar_coeffs_cr_plus_128: fh.film_grain_params.ar_coeffs_cr_plus_128,
+            cb_mult: fh.film_grain_params.cb_mult,
+            cb_luma_mult: fh.film_grain_params.cb_luma_mult,
+            cb_offset: fh.film_grain_params.cb_offset,
+            cr_mult: fh.film_grain_params.cr_mult,
+            cr_luma_mult: fh.film_grain_params.cr_luma_mult,
+            cr_offset: fh.film_grain_params.cr_offset,
+        },
     }
 }
 

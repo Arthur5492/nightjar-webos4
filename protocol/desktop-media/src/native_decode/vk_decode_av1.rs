@@ -1,0 +1,2958 @@
+//! Phase 2 AV1 of the native FFmpeg-free desktop decoders: a standalone native AV1
+//! Vulkan Video decode session (`VK_KHR_video_decode_queue` + `VK_KHR_video_decode_av1`)
+//! fed by Phase 1's `av1::Av1Parser` (`Av1PictureInfo`). It mirrors `vk_decode`'s
+//! H.264 / `vk_decode_hevc`'s HEVC session shape — probe, DPB/output pools,
+//! distinct-output leasing, timeline submits — and hands out the same
+//! `vk_decode::OutputLease`/`DecodedPicture` types, so the presenter's in-place
+//! sampling (`Planes::sample_vk_image`, Linux) works unchanged.
+//!
+//! Supported subset (everything else refuses visibly, never silently): 8-bit
+//! 4:2:0 (the presenter samples the one two-plane `G8_B8R8_2PLANE_420_UNORM`
+//! image — 10-bit streams are refused here and at the rung predicate, not
+//! copied), one sequence per session (a sequence change is `BadParams`),
+//! distinct output images only, and no `show_existing_frame` pictures (the std
+//! picture info carries no show flag and there is no tile data to submit).
+//!
+//! # Ash 0.38 `StdVideoDecodeAV1*` audit (field-by-field against the mirrors)
+//!
+//! `StdVideoAV1SequenceHeader` is fully covered by `Av1SeqParams` as-is —
+//! flags, profile, size bits, `max_frame_*_minus_1` (mirror stores +1),
+//! frame-id lengths, order-hint bits, forced-tools fields, `pColorConfig`
+//! (all fields) and `pTimingInfo`. It carries **no operating-point array and
+//! no decoder-model fields** in ash 0.38, so operating points (cros always
+//! selects point 0) and decoder-model/buffer-removal values need no mirror;
+//! decoder-model sequences are already rejected by `av1.rs`'s panic guard.
+//!
+//! `StdVideoDecodeAV1PictureInfo` needed the Phase-1 mirror widened (all from
+//! cros fields the parser already parses — see `types.rs`/`av1.rs`): the misc
+//! picture flags (`use_superres`, filter/motion switchables, `reference_select`,
+//! `skip_mode_present`, `delta_q/lf_*`, segmentation and loop-restoration
+//! flags, `buffer_removal_time_present_flag` — the std struct carries only the
+//! flag), `interpolation_filter`/`TxMode`/`SkipModeFrame`/`coded_denom`,
+//! `ref_frame_sign_bias` per reference name, the whole `pQuantization` deltas,
+//! and the `pLoopFilter`/`pSegmentation`/`pCDEF`/`pLoopRestoration`/
+//! `pGlobalMotion`/`pFilmGrain` sub-structs. `pTileInfo` was already mirrored.
+//! `OrderHints[8]` comes from the parser's pre-refresh slot snapshot.
+//!
+//! The one std field cros computes but does not expose is `expectedFrameId[8]`
+//! (a local in cros's frame-id check, never stored on its frame header).
+//! Sequences signalling `frame_id_numbers_present_flag` therefore refuse
+//! `BadParams` at open naming `expectedFrameId` — never zero-guessed. With
+//! frame ids absent the spec value is all-zero, which is what is sent.
+//!
+//! `StdVideoDecodeAV1ReferenceInfo` per DPB slot comes from this module's
+//! slot mirror: the reference frame's `frame_type`, order hint and saved
+//! order hints plus its `disable_frame_end_update_cdf`/`segmentation_enabled`
+//! flags are recorded when the reference was refreshed; `RefFrameSignBias` is
+//! the *current* frame's per-name relation (as cros computes it).
+//!
+//! Bitstream packing: the frame-header OBU is packed first at offset 0
+//! (`frame_header_offset`), then each standalone tile-group OBU verbatim in
+//! AU order; for a frame OBU the whole OBU is the packed prefix and tile
+//! groups are not packed twice. `tile_offsets`/`tile_sizes` address tile
+//! *data* inside the packed buffer, in raster order.
+//!
+//! The `#[ignore]` GPU test at the bottom mirrors the H.264/HEVC gates and
+//! must not be run on this host either — Vulkan decode execution here is
+//! banned for this work (see `vk_decode.rs`'s header).
+
+use std::ffi::CStr;
+use std::fmt;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
+use ash::vk;
+use vk::native::{
+    StdVideoAV1CDEF, StdVideoAV1ColorConfig, StdVideoAV1ColorConfigFlags, StdVideoAV1FilmGrain,
+    StdVideoAV1GlobalMotion, StdVideoAV1LoopFilter, StdVideoAV1LoopFilterFlags,
+    StdVideoAV1LoopRestoration, StdVideoAV1Quantization, StdVideoAV1QuantizationFlags,
+    StdVideoAV1Segmentation, StdVideoAV1SequenceHeader, StdVideoAV1SequenceHeaderFlags,
+    StdVideoAV1TileInfo, StdVideoAV1TileInfoFlags, StdVideoAV1TimingInfo,
+    StdVideoAV1TimingInfoFlags, StdVideoDecodeAV1PictureInfo, StdVideoDecodeAV1PictureInfoFlags,
+    StdVideoDecodeAV1ReferenceInfo, StdVideoDecodeAV1ReferenceInfoFlags,
+};
+
+use super::types::{Av1FrameInfo, Av1FrameType, Av1PictureInfo, Av1SeqParams};
+use super::vk_decode::{
+    DecodedPicture, DeviceOwnership, OpenSource, OutputLease, OutputMode, PictureSlot, Probe,
+    SharedDevice, VkDecodeError, WAIT, color_range, copy_queue_family, find_memory_type,
+    make_bitstream_buffer, next_session_generation, pick_free_output, probe_device_general,
+    probe_formats_for_profile,
+};
+
+/// Device extensions an owned AV1 session is created with.
+const EXTENSIONS_AV1: [&CStr; 3] = [
+    c"VK_KHR_video_queue",
+    c"VK_KHR_video_decode_queue",
+    c"VK_KHR_video_decode_av1",
+];
+
+/// AV1 reference slots (`NUM_REF_FRAMES`): the sequence header signals no
+/// `max_dpb`, so the DPB need is the fixed 8 reference slots, clamped to the
+/// probed device limits at open (the HEVC session's clamp shape).
+const NUM_REF_SLOTS: u32 = 8;
+
+/// Why an AV1 Vulkan Video session could not be opened or a picture could not
+/// be decoded. Mirrors `vk_decode_hevc::VkHevcDecodeError`'s shape.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VkAv1DecodeError {
+    /// The loader, device, extension set or capability flags do not offer this session.
+    Unsupported(String),
+    /// A Vulkan call failed.
+    Vulkan(vk::Result),
+    /// Session parameters this phase refuses (non-8-bit/non-4:2:0, unmirrored
+    /// fields a struct needs, sequence change, show-existing pictures).
+    BadParams(&'static str),
+    /// Every output image is leased to a presenter-held picture: the caller
+    /// drops this access unit (counted) and retries with the next one.
+    /// Nothing was decoded or marked in the slot mirror.
+    PipelineFull,
+    /// The timeline semaphore did not reach the picture's value within [`WAIT`].
+    Timeout,
+    /// The submission fence did not signal within [`WAIT`].
+    FenceTimeout,
+    /// A size computation overflowed.
+    Overflow,
+    /// Every DPB image is still referenced by a non-refreshed AV1 slot:
+    /// nothing may be allocated for the current picture's refresh.
+    DpbExhausted,
+}
+
+impl fmt::Display for VkAv1DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(why) => write!(f, "unsupported: {why}"),
+            Self::Vulkan(result) => write!(f, "Vulkan call failed: {result}"),
+            Self::BadParams(why) => write!(f, "session parameters refused: {why}"),
+            Self::PipelineFull => write!(f, "every output image is leased to a shown picture"),
+            Self::Timeout => write!(f, "timeline semaphore wait timed out after {WAIT:?}"),
+            Self::FenceTimeout => write!(f, "submission fence wait timed out after {WAIT:?}"),
+            Self::Overflow => write!(f, "size computation overflowed"),
+            Self::DpbExhausted => {
+                write!(
+                    f,
+                    "AV1 DPB exhausted: every image is held by a non-refreshed reference slot"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for VkAv1DecodeError {}
+
+impl From<vk::Result> for VkAv1DecodeError {
+    fn from(result: vk::Result) -> Self {
+        Self::Vulkan(result)
+    }
+}
+
+impl From<VkDecodeError> for VkAv1DecodeError {
+    fn from(error: VkDecodeError) -> Self {
+        match error {
+            VkDecodeError::Unsupported(why) => Self::Unsupported(why),
+            VkDecodeError::Vulkan(result) => Self::Vulkan(result),
+            VkDecodeError::Parse(error) => Self::Unsupported(error.to_string()),
+            VkDecodeError::Dpb(_) => Self::DpbExhausted,
+            VkDecodeError::BadParams(why) => Self::BadParams(why),
+            VkDecodeError::PipelineFull => Self::PipelineFull,
+            VkDecodeError::Timeout => Self::Timeout,
+            VkDecodeError::FenceTimeout => Self::FenceTimeout,
+            VkDecodeError::Overflow => Self::Overflow,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, VkAv1DecodeError>;
+
+fn bad<T>(why: &'static str) -> Result<T> {
+    Err(VkAv1DecodeError::BadParams(why))
+}
+
+fn unsupported<T>(why: impl Into<String>) -> Result<T> {
+    Err(VkAv1DecodeError::Unsupported(why.into()))
+}
+
+/// The session-parameter checks every open runs first: 8-bit 4:2:0 only (the
+/// presenter samples one 8-bit two-plane image; 10-bit is refused, never
+/// copied), a usable coded extent, a std-mappable profile, and no frame-id
+/// numbers (`expectedFrameId` is not exposed by cros — module header).
+fn open_params(params: &Av1SeqParams) -> Result<(vk::Extent2D, u32)> {
+    if params.bit_depth != 8
+        || params.mono_chrome
+        || !params.chroma_subsampling_x
+        || !params.chroma_subsampling_y
+    {
+        return bad("only 8-bit 4:2:0 AV1 opens in the native Vulkan session \
+             (10-bit and non-420 chroma have no presenter sampling path yet and are refused here)");
+    }
+    if params.seq_profile > 2 {
+        return bad("AV1 seq_profile has no StdVideoAV1Profile equivalent in this phase");
+    }
+    if params.max_frame_width == 0
+        || params.max_frame_height == 0
+        || params.max_frame_width > 0x1_0000
+        || params.max_frame_height > 0x1_0000
+    {
+        return bad("AV1 max_frame_width_minus_1/max_frame_height_minus_1 out of u16 range");
+    }
+    if params.frame_id_numbers_present_flag {
+        return bad(
+            "AV1 frame_id_numbers_present_flag: expectedFrameId[8] is computed locally \
+             by cros-codecs and not exposed on its frame header, so frame-id streams \
+             are refused rather than zero-guessed",
+        );
+    }
+    Ok((
+        vk::Extent2D {
+            width: params.max_frame_width,
+            height: params.max_frame_height,
+        },
+        NUM_REF_SLOTS,
+    ))
+}
+
+/// Narrowing conversions into the std structs' field widths; values the
+/// syntax can signal fit, anything wider refuses by name instead of wrapping.
+fn u8_of(value: u32, why: &'static str) -> Result<u8> {
+    u8::try_from(value).map_err(|_| VkAv1DecodeError::BadParams(why))
+}
+
+fn u16_of(value: u32, why: &'static str) -> Result<u16> {
+    u16::try_from(value).map_err(|_| VkAv1DecodeError::BadParams(why))
+}
+
+fn i8_of(value: i32, why: &'static str) -> Result<i8> {
+    i8::try_from(value).map_err(|_| VkAv1DecodeError::BadParams(why))
+}
+
+/// Raw AV1 frame-type discriminant (std order matches the mirror's).
+fn frame_type_raw(frame_type: Av1FrameType) -> u8 {
+    match frame_type {
+        Av1FrameType::KeyFrame => 0,
+        Av1FrameType::InterFrame => 1,
+        Av1FrameType::IntraOnlyFrame => 2,
+        Av1FrameType::SwitchFrame => 3,
+    }
+}
+
+/// The std `OrderHints[8]`: the low byte of each tracked slot hint in the
+/// pre-refresh snapshot (`None` — never refreshed — reads 0).
+fn order_hints_u8(frame: &Av1FrameInfo) -> [u8; 8] {
+    std::array::from_fn(|slot| frame.slot_order_hints[slot].map_or(0, |hint| hint as u8))
+}
+
+/// The sequence header in std shape, owned stably behind a `Box` so the
+/// `pColorConfig`/`pTimingInfo` pointers stay valid for the session's life.
+/// Pointers are fixed up once by [`OwnedStdAv1Params::fixup`].
+struct OwnedStdAv1Params {
+    seq: StdVideoAV1SequenceHeader,
+    color_config: StdVideoAV1ColorConfig,
+    timing_info: Option<StdVideoAV1TimingInfo>,
+}
+
+impl OwnedStdAv1Params {
+    /// Mirrors `params` into the std structs. Every field ash 0.38 carries is
+    /// filled from the mirror (module header audit); the timing pointer stays
+    /// null exactly when timing info is absent, and a flag/data mismatch
+    /// refuses instead of guessing which side is right.
+    fn build(params: &Av1SeqParams) -> Result<Box<Self>> {
+        if params.timing_info_present_flag != params.timing_info.is_some() {
+            return bad(
+                "AV1 timing_info_present_flag and timing_info disagree in the mirrored \
+                 sequence parameters (cannot build StdVideoAV1TimingInfo)",
+            );
+        }
+        let mut seq_flags = unsafe { std::mem::zeroed::<StdVideoAV1SequenceHeaderFlags>() };
+        seq_flags.set_still_picture(u32::from(params.still_picture));
+        seq_flags.set_reduced_still_picture_header(u32::from(params.reduced_still_picture_header));
+        seq_flags.set_use_128x128_superblock(u32::from(params.use_128x128_superblock));
+        seq_flags.set_enable_filter_intra(u32::from(params.enable_filter_intra));
+        seq_flags.set_enable_intra_edge_filter(u32::from(params.enable_intra_edge_filter));
+        seq_flags.set_enable_interintra_compound(u32::from(params.enable_interintra_compound));
+        seq_flags.set_enable_masked_compound(u32::from(params.enable_masked_compound));
+        seq_flags.set_enable_warped_motion(u32::from(params.enable_warped_motion));
+        seq_flags.set_enable_dual_filter(u32::from(params.enable_dual_filter));
+        seq_flags.set_enable_order_hint(u32::from(params.enable_order_hint));
+        seq_flags.set_enable_jnt_comp(u32::from(params.enable_jnt_comp));
+        seq_flags.set_enable_ref_frame_mvs(u32::from(params.enable_ref_frame_mvs));
+        seq_flags
+            .set_frame_id_numbers_present_flag(u32::from(params.frame_id_numbers_present_flag));
+        seq_flags.set_enable_superres(u32::from(params.enable_superres));
+        seq_flags.set_enable_cdef(u32::from(params.enable_cdef));
+        seq_flags.set_enable_restoration(u32::from(params.enable_restoration));
+        seq_flags.set_film_grain_params_present(u32::from(params.film_grain_params_present));
+        seq_flags.set_timing_info_present_flag(u32::from(params.timing_info_present_flag));
+        seq_flags.set_initial_display_delay_present_flag(u32::from(
+            params.initial_display_delay_present_flag,
+        ));
+        // With order hints disabled the bitstream signals no width; the std
+        // field is then unused and reads 0 (the enable flag above says so).
+        let order_hint_bits_minus_1 = if params.order_hint_bits > 0 {
+            u8_of(
+                u32::try_from(params.order_hint_bits - 1).map_err(|_| {
+                    VkAv1DecodeError::BadParams("AV1 order_hint_bits_minus_1 out of u8 range")
+                })?,
+                "AV1 order_hint_bits_minus_1 out of u8 range",
+            )?
+        } else if params.enable_order_hint {
+            return bad("AV1 enable_order_hint set with zero order_hint_bits");
+        } else {
+            0
+        };
+        let mut color_flags = unsafe { std::mem::zeroed::<StdVideoAV1ColorConfigFlags>() };
+        color_flags.set_mono_chrome(u32::from(params.mono_chrome));
+        color_flags.set_color_range(u32::from(params.color_range));
+        color_flags.set_separate_uv_delta_q(u32::from(params.separate_uv_delta_q));
+        color_flags
+            .set_color_description_present_flag(u32::from(params.color_description_present_flag));
+        let timing_info = params.timing_info.as_ref().map(|timing| {
+            let mut flags = unsafe { std::mem::zeroed::<StdVideoAV1TimingInfoFlags>() };
+            flags.set_equal_picture_interval(u32::from(timing.equal_picture_interval));
+            StdVideoAV1TimingInfo {
+                flags,
+                num_units_in_display_tick: timing.num_units_in_display_tick,
+                time_scale: timing.time_scale,
+                num_ticks_per_picture_minus_1: timing.num_ticks_per_picture_minus_1,
+            }
+        });
+        let owned = Self {
+            seq: StdVideoAV1SequenceHeader {
+                flags: seq_flags,
+                seq_profile: u32::from(params.seq_profile),
+                frame_width_bits_minus_1: params.frame_width_bits_minus_1,
+                frame_height_bits_minus_1: params.frame_height_bits_minus_1,
+                max_frame_width_minus_1: u16_of(
+                    params.max_frame_width - 1,
+                    "AV1 max_frame_width_minus_1 out of u16 range",
+                )?,
+                max_frame_height_minus_1: u16_of(
+                    params.max_frame_height - 1,
+                    "AV1 max_frame_height_minus_1 out of u16 range",
+                )?,
+                delta_frame_id_length_minus_2: u8_of(
+                    params.delta_frame_id_length_minus_2,
+                    "AV1 delta_frame_id_length_minus_2 out of u8 range",
+                )?,
+                additional_frame_id_length_minus_1: u8_of(
+                    params.additional_frame_id_length_minus_1,
+                    "AV1 additional_frame_id_length_minus_1 out of u8 range",
+                )?,
+                order_hint_bits_minus_1,
+                seq_force_integer_mv: u8_of(
+                    params.seq_force_integer_mv,
+                    "AV1 seq_force_integer_mv out of u8 range",
+                )?,
+                seq_force_screen_content_tools: u8_of(
+                    params.seq_force_screen_content_tools,
+                    "AV1 seq_force_screen_content_tools out of u8 range",
+                )?,
+                reserved1: [0; 5],
+                pColorConfig: ptr::null(),
+                pTimingInfo: ptr::null(),
+            },
+            color_config: StdVideoAV1ColorConfig {
+                flags: color_flags,
+                BitDepth: u8_of(params.bit_depth, "AV1 bit_depth out of u8 range")?,
+                subsampling_x: u8::from(params.chroma_subsampling_x),
+                subsampling_y: u8::from(params.chroma_subsampling_y),
+                reserved1: 0,
+                color_primaries: u32::from(params.color_primaries),
+                transfer_characteristics: u32::from(params.transfer_characteristics),
+                matrix_coefficients: u32::from(params.matrix_coefficients),
+                chroma_sample_position: u32::from(params.chroma_sample_position),
+            },
+            timing_info,
+        };
+        // Box first, fix up second: the internal pointers must address the
+        // boxed allocation, never the stack local they were built in.
+        let mut boxed = Box::new(owned);
+        boxed.fixup();
+        Ok(boxed)
+    }
+
+    /// Points `pColorConfig`/`pTimingInfo` at this struct's own fields. Call
+    /// once the struct is behind its final `Box`.
+    fn fixup(&mut self) {
+        self.seq.pColorConfig = ptr::from_ref(&self.color_config);
+        self.seq.pTimingInfo = self.timing_info.as_ref().map_or(ptr::null(), ptr::from_ref);
+    }
+}
+
+/// One picture's std decode structs, owned behind a `Box` for the submit:
+/// the tile-info arrays live in heap vectors, the sub-structs inline, and
+/// [`OwnedStdAv1Picture::fixup`] wires the pointers once boxed. The three
+/// `link_*` bools record which optional pointers the picture wants (CDEF and
+/// loop restoration follow their sequence enables; film grain follows
+/// `apply_grain || update_grain`).
+struct OwnedStdAv1Picture {
+    picture: StdVideoDecodeAV1PictureInfo,
+    tile_info: StdVideoAV1TileInfo,
+    mi_col_starts: Vec<u16>,
+    mi_row_starts: Vec<u16>,
+    width_in_sbs_minus_1: Vec<u16>,
+    height_in_sbs_minus_1: Vec<u16>,
+    quantization: StdVideoAV1Quantization,
+    segmentation: StdVideoAV1Segmentation,
+    loop_filter: StdVideoAV1LoopFilter,
+    cdef: StdVideoAV1CDEF,
+    loop_restoration: StdVideoAV1LoopRestoration,
+    global_motion: StdVideoAV1GlobalMotion,
+    film_grain: StdVideoAV1FilmGrain,
+    link_cdef: bool,
+    link_restoration: bool,
+    link_film_grain: bool,
+}
+
+impl OwnedStdAv1Picture {
+    /// Mirrors `info` into the std structs (module header audit). Refusals
+    /// name the exact field that cannot be represented.
+    fn build(info: &Av1PictureInfo) -> Result<Box<Self>> {
+        let frame = &info.frame;
+        let params = &info.params;
+        if params.frame_id_numbers_present_flag {
+            return bad(
+                "AV1 frame_id_numbers_present_flag: expectedFrameId[8] is not exposed \
+                 by cros-codecs (refused here too, not just at open)",
+            );
+        }
+        let tile = &frame.tile_info;
+        let u16_array = |values: &[u32], why: &'static str| -> Result<Vec<u16>> {
+            values.iter().map(|&value| u16_of(value, why)).collect()
+        };
+        let mi_col_starts = u16_array(&tile.mi_col_starts, "AV1 tile mi_col_starts exceed u16")?;
+        let mi_row_starts = u16_array(&tile.mi_row_starts, "AV1 tile mi_row_starts exceed u16")?;
+        let width_in_sbs_minus_1 = u16_array(
+            &tile.width_in_sbs_minus_1,
+            "AV1 tile width_in_sbs_minus_1 exceeds u16",
+        )?;
+        let height_in_sbs_minus_1 = u16_array(
+            &tile.height_in_sbs_minus_1,
+            "AV1 tile height_in_sbs_minus_1 exceeds u16",
+        )?;
+        let mut tile_flags = unsafe { std::mem::zeroed::<StdVideoAV1TileInfoFlags>() };
+        tile_flags.set_uniform_tile_spacing_flag(u32::from(tile.uniform_tile_spacing_flag));
+        let tile_info = StdVideoAV1TileInfo {
+            flags: tile_flags,
+            TileCols: u8_of(
+                tile.tile_cols,
+                "AV1 tile_cols exceeds StdVideoAV1TileInfo u8",
+            )?,
+            TileRows: u8_of(
+                tile.tile_rows,
+                "AV1 tile_rows exceeds StdVideoAV1TileInfo u8",
+            )?,
+            context_update_tile_id: u16_of(
+                tile.context_update_tile_id,
+                "AV1 context_update_tile_id exceeds u16",
+            )?,
+            // Std carries bytes-1; a zero byte count (single tile, no size
+            // fields) reads 0.
+            tile_size_bytes_minus_1: if tile.tile_size_bytes == 0 {
+                0
+            } else {
+                u8_of(
+                    tile.tile_size_bytes - 1,
+                    "AV1 tile_size_bytes_minus_1 exceeds u8",
+                )?
+            },
+            reserved1: [0; 7],
+            pMiColStarts: ptr::null(),
+            pMiRowStarts: ptr::null(),
+            pWidthInSbsMinus1: ptr::null(),
+            pHeightInSbsMinus1: ptr::null(),
+        };
+        let mut quant_flags = unsafe { std::mem::zeroed::<StdVideoAV1QuantizationFlags>() };
+        quant_flags.set_using_qmatrix(u32::from(frame.using_qmatrix));
+        quant_flags.set_diff_uv_delta(u32::from(frame.diff_uv_delta));
+        let quantization = StdVideoAV1Quantization {
+            flags: quant_flags,
+            base_q_idx: u8_of(frame.base_q_idx, "AV1 base_q_idx exceeds u8")?,
+            DeltaQYDc: i8_of(frame.delta_q_y_dc, "AV1 delta_q_y_dc out of i8 range")?,
+            DeltaQUDc: i8_of(frame.delta_q_u_dc, "AV1 delta_q_u_dc out of i8 range")?,
+            DeltaQUAc: i8_of(frame.delta_q_u_ac, "AV1 delta_q_u_ac out of i8 range")?,
+            DeltaQVDc: i8_of(frame.delta_q_v_dc, "AV1 delta_q_v_dc out of i8 range")?,
+            DeltaQVAc: i8_of(frame.delta_q_v_ac, "AV1 delta_q_v_ac out of i8 range")?,
+            qm_y: u8_of(frame.qm_y, "AV1 qm_y exceeds u8")?,
+            qm_u: u8_of(frame.qm_u, "AV1 qm_u exceeds u8")?,
+            qm_v: u8_of(frame.qm_v, "AV1 qm_v exceeds u8")?,
+        };
+        // FeatureEnabled packs one bitmask byte per segment (bit f = feature f).
+        let mut feature_enabled = [0u8; 8];
+        let mut feature_data = [[0i16; 8]; 8];
+        for segment in 0..8 {
+            for feature in 0..8 {
+                if frame.segmentation.feature_enabled[segment][feature] {
+                    feature_enabled[segment] |= 1 << feature;
+                }
+                feature_data[segment][feature] = frame.segmentation.feature_data[segment][feature];
+            }
+        }
+        let segmentation = StdVideoAV1Segmentation {
+            FeatureEnabled: feature_enabled,
+            FeatureData: feature_data,
+        };
+        let mut loop_flags = unsafe { std::mem::zeroed::<StdVideoAV1LoopFilterFlags>() };
+        loop_flags
+            .set_loop_filter_delta_enabled(u32::from(frame.loop_filter.loop_filter_delta_enabled));
+        loop_flags
+            .set_loop_filter_delta_update(u32::from(frame.loop_filter.loop_filter_delta_update));
+        let loop_filter = StdVideoAV1LoopFilter {
+            flags: loop_flags,
+            loop_filter_level: frame.loop_filter.loop_filter_level,
+            loop_filter_sharpness: frame.loop_filter.loop_filter_sharpness,
+            update_ref_delta: u8::from(frame.loop_filter.loop_filter_delta_enabled),
+            loop_filter_ref_deltas: frame.loop_filter.loop_filter_ref_deltas,
+            update_mode_delta: u8::from(frame.loop_filter.loop_filter_delta_update),
+            loop_filter_mode_deltas: frame.loop_filter.loop_filter_mode_deltas,
+        };
+        let link_cdef = params.enable_cdef;
+        let cdef = if link_cdef {
+            let damping_minus_3 =
+                frame
+                    .cdef
+                    .cdef_damping
+                    .checked_sub(3)
+                    .ok_or(VkAv1DecodeError::BadParams(
+                        "AV1 cdef_damping below 3 (the parser stores damping+3; \
+                     cdef_damping_minus_3 cannot be built)",
+                    ))?;
+            let to_u8s = |values: &[u32; 8], why: &'static str| -> Result<[u8; 8]> {
+                let mut out = [0u8; 8];
+                for (slot, &value) in out.iter_mut().zip(values.iter()) {
+                    *slot = u8_of(value, why)?;
+                }
+                Ok(out)
+            };
+            StdVideoAV1CDEF {
+                cdef_damping_minus_3: u8_of(
+                    damping_minus_3,
+                    "AV1 cdef_damping_minus_3 exceeds u8",
+                )?,
+                cdef_bits: u8_of(frame.cdef.cdef_bits, "AV1 cdef_bits exceeds u8")?,
+                cdef_y_pri_strength: to_u8s(
+                    &frame.cdef.cdef_y_pri_strength,
+                    "AV1 cdef_y_pri_strength exceeds u8",
+                )?,
+                cdef_y_sec_strength: to_u8s(
+                    &frame.cdef.cdef_y_sec_strength,
+                    "AV1 cdef_y_sec_strength exceeds u8",
+                )?,
+                cdef_uv_pri_strength: to_u8s(
+                    &frame.cdef.cdef_uv_pri_strength,
+                    "AV1 cdef_uv_pri_strength exceeds u8",
+                )?,
+                cdef_uv_sec_strength: to_u8s(
+                    &frame.cdef.cdef_uv_sec_strength,
+                    "AV1 cdef_uv_sec_strength exceeds u8",
+                )?,
+            }
+        } else {
+            StdVideoAV1CDEF {
+                cdef_damping_minus_3: 0,
+                cdef_bits: 0,
+                cdef_y_pri_strength: [0; 8],
+                cdef_y_sec_strength: [0; 8],
+                cdef_uv_pri_strength: [0; 8],
+                cdef_uv_sec_strength: [0; 8],
+            }
+        };
+        let link_restoration = params.enable_restoration;
+        let loop_restoration = StdVideoAV1LoopRestoration {
+            FrameRestorationType: frame.loop_restoration.frame_restoration_type,
+            LoopRestorationSize: frame.loop_restoration.loop_restoration_size,
+        };
+        let mut gm_type = [0u8; 8];
+        for (slot, &value) in gm_type.iter_mut().zip(frame.global_motion.gm_type.iter()) {
+            *slot = u8_of(value, "AV1 gm_type exceeds u8")?;
+        }
+        let global_motion = StdVideoAV1GlobalMotion {
+            GmType: gm_type,
+            gm_params: frame.global_motion.gm_params,
+        };
+        let grain = &frame.film_grain;
+        let link_film_grain = grain.apply_grain || grain.update_grain;
+        let film_grain = if link_film_grain {
+            if usize::from(grain.num_y_points) > 14
+                || usize::from(grain.num_cb_points) > 10
+                || usize::from(grain.num_cr_points) > 10
+            {
+                return bad(
+                    "AV1 film grain point counts exceed the StdVideoAV1FilmGrain arrays \
+                     (num_y_points>14 or num_cb/cr_points>10) and cannot be built",
+                );
+            }
+            let mut flags = unsafe { std::mem::zeroed::<vk::native::StdVideoAV1FilmGrainFlags>() };
+            flags.set_chroma_scaling_from_luma(u32::from(grain.chroma_scaling_from_luma));
+            flags.set_overlap_flag(u32::from(grain.overlap_flag));
+            flags.set_clip_to_restricted_range(u32::from(grain.clip_to_restricted_range));
+            flags.set_update_grain(u32::from(grain.update_grain));
+            let mut point_y_value = [0u8; 14];
+            let mut point_y_scaling = [0u8; 14];
+            point_y_value[..usize::from(grain.num_y_points)]
+                .copy_from_slice(&grain.point_y_value[..usize::from(grain.num_y_points)]);
+            point_y_scaling[..usize::from(grain.num_y_points)]
+                .copy_from_slice(&grain.point_y_scaling[..usize::from(grain.num_y_points)]);
+            let mut point_cb_value = [0u8; 10];
+            let mut point_cb_scaling = [0u8; 10];
+            point_cb_value[..usize::from(grain.num_cb_points)]
+                .copy_from_slice(&grain.point_cb_value[..usize::from(grain.num_cb_points)]);
+            point_cb_scaling[..usize::from(grain.num_cb_points)]
+                .copy_from_slice(&grain.point_cb_scaling[..usize::from(grain.num_cb_points)]);
+            let mut point_cr_value = [0u8; 10];
+            let mut point_cr_scaling = [0u8; 10];
+            point_cr_value[..usize::from(grain.num_cr_points)]
+                .copy_from_slice(&grain.point_cr_value[..usize::from(grain.num_cr_points)]);
+            point_cr_scaling[..usize::from(grain.num_cr_points)]
+                .copy_from_slice(&grain.point_cr_scaling[..usize::from(grain.num_cr_points)]);
+            let mut ar_y = [0i8; 24];
+            for (slot, &value) in ar_y.iter_mut().zip(grain.ar_coeffs_y_plus_128.iter()) {
+                *slot = value as i8;
+            }
+            let mut ar_cb = [0i8; 25];
+            for (slot, &value) in ar_cb.iter_mut().zip(grain.ar_coeffs_cb_plus_128.iter()) {
+                *slot = value as i8;
+            }
+            let mut ar_cr = [0i8; 25];
+            for (slot, &value) in ar_cr.iter_mut().zip(grain.ar_coeffs_cr_plus_128.iter()) {
+                *slot = value as i8;
+            }
+            StdVideoAV1FilmGrain {
+                flags,
+                grain_scaling_minus_8: grain.grain_scaling_minus_8,
+                ar_coeff_lag: grain.ar_coeff_lag,
+                ar_coeff_shift_minus_6: grain.ar_coeff_shift_minus_6,
+                grain_scale_shift: grain.grain_scale_shift,
+                grain_seed: grain.grain_seed,
+                film_grain_params_ref_idx: grain.film_grain_params_ref_idx,
+                num_y_points: grain.num_y_points,
+                point_y_value,
+                point_y_scaling,
+                num_cb_points: grain.num_cb_points,
+                point_cb_value,
+                point_cb_scaling,
+                num_cr_points: grain.num_cr_points,
+                point_cr_value,
+                point_cr_scaling,
+                ar_coeffs_y_plus_128: ar_y,
+                ar_coeffs_cb_plus_128: ar_cb,
+                ar_coeffs_cr_plus_128: ar_cr,
+                cb_mult: grain.cb_mult,
+                cb_luma_mult: grain.cb_luma_mult,
+                cb_offset: grain.cb_offset,
+                cr_mult: grain.cr_mult,
+                cr_luma_mult: grain.cr_luma_mult,
+                cr_offset: grain.cr_offset,
+            }
+        } else {
+            unsafe { std::mem::zeroed::<StdVideoAV1FilmGrain>() }
+        };
+        let coded_denom = if frame.use_superres {
+            u8_of(
+                frame
+                    .superres_denom
+                    .checked_sub(8)
+                    .ok_or(VkAv1DecodeError::BadParams(
+                        "AV1 superres_denom below 8 (coded_denom cannot be built)",
+                    ))?,
+                "AV1 coded_denom exceeds u8",
+            )?
+        } else {
+            0
+        };
+        let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeAV1PictureInfoFlags>() };
+        flags.set_error_resilient_mode(u32::from(frame.error_resilient_mode));
+        flags.set_disable_cdf_update(u32::from(frame.disable_cdf_update));
+        flags.set_use_superres(u32::from(frame.use_superres));
+        flags.set_render_and_frame_size_different(u32::from(frame.render_and_frame_size_different));
+        flags.set_allow_screen_content_tools(frame.allow_screen_content_tools);
+        flags.set_is_filter_switchable(u32::from(frame.is_filter_switchable));
+        flags.set_force_integer_mv(frame.force_integer_mv);
+        flags.set_frame_size_override_flag(u32::from(frame.frame_size_override_flag));
+        flags.set_buffer_removal_time_present_flag(u32::from(
+            frame.buffer_removal_time_present_flag,
+        ));
+        flags.set_allow_intrabc(u32::from(frame.allow_intrabc));
+        flags.set_frame_refs_short_signaling(u32::from(frame.frame_refs_short_signaling));
+        flags.set_allow_high_precision_mv(u32::from(frame.allow_high_precision_mv));
+        flags.set_is_motion_mode_switchable(u32::from(frame.is_motion_mode_switchable));
+        flags.set_use_ref_frame_mvs(u32::from(frame.use_ref_frame_mvs));
+        flags.set_disable_frame_end_update_cdf(u32::from(frame.disable_frame_end_update_cdf));
+        flags.set_allow_warped_motion(u32::from(frame.allow_warped_motion));
+        flags.set_reduced_tx_set(u32::from(frame.reduced_tx_set));
+        flags.set_reference_select(u32::from(frame.reference_select));
+        flags.set_skip_mode_present(u32::from(frame.skip_mode_present));
+        flags.set_delta_q_present(u32::from(frame.delta_q_present));
+        flags.set_delta_lf_present(u32::from(frame.loop_filter.delta_lf_present));
+        flags.set_delta_lf_multi(u32::from(frame.loop_filter.delta_lf_multi));
+        flags.set_segmentation_enabled(u32::from(frame.segmentation.segmentation_enabled));
+        flags.set_segmentation_update_map(u32::from(frame.segmentation.segmentation_update_map));
+        flags.set_segmentation_temporal_update(u32::from(
+            frame.segmentation.segmentation_temporal_update,
+        ));
+        flags.set_segmentation_update_data(u32::from(frame.segmentation.segmentation_update_data));
+        flags.set_UsesLr(u32::from(frame.loop_restoration.uses_lr));
+        flags.set_usesChromaLr(u32::from(frame.loop_restoration.uses_chroma_lr));
+        flags.set_apply_grain(u32::from(grain.apply_grain));
+        let owned = Self {
+            picture: StdVideoDecodeAV1PictureInfo {
+                flags,
+                frame_type: u32::from(frame_type_raw(frame.frame_type)),
+                current_frame_id: frame.current_frame_id,
+                OrderHint: frame.order_hint as u8,
+                primary_ref_frame: u8_of(
+                    frame.primary_ref_frame,
+                    "AV1 primary_ref_frame exceeds u8",
+                )?,
+                refresh_frame_flags: u8_of(
+                    frame.refresh_frame_flags,
+                    "AV1 refresh_frame_flags exceeds u8",
+                )?,
+                reserved1: 0,
+                interpolation_filter: frame.interpolation_filter,
+                TxMode: frame.tx_mode,
+                delta_q_res: u8_of(frame.delta_q_res, "AV1 delta_q_res exceeds u8")?,
+                delta_lf_res: frame.loop_filter.delta_lf_res,
+                SkipModeFrame: frame.skip_mode_frame,
+                coded_denom,
+                reserved2: [0; 3],
+                OrderHints: order_hints_u8(frame),
+                // Frame-id sequences refused above; without them the spec
+                // value is all-zero.
+                expectedFrameId: [0; 8],
+                pTileInfo: ptr::null(),
+                pQuantization: ptr::null(),
+                pSegmentation: ptr::null(),
+                pLoopFilter: ptr::null(),
+                pCDEF: ptr::null(),
+                pLoopRestoration: ptr::null(),
+                pGlobalMotion: ptr::null(),
+                pFilmGrain: ptr::null(),
+            },
+            tile_info,
+            mi_col_starts,
+            mi_row_starts,
+            width_in_sbs_minus_1,
+            height_in_sbs_minus_1,
+            quantization,
+            segmentation,
+            loop_filter,
+            cdef,
+            loop_restoration,
+            global_motion,
+            film_grain,
+            link_cdef,
+            link_restoration,
+            link_film_grain,
+        };
+        let mut boxed = Box::new(owned);
+        boxed.fixup();
+        Ok(boxed)
+    }
+
+    /// Wires the picture-info pointers at this struct's own fields (tile
+    /// arrays at their heap vectors). Call once boxed.
+    fn fixup(&mut self) {
+        self.tile_info.pMiColStarts = self.mi_col_starts.as_ptr();
+        self.tile_info.pMiRowStarts = self.mi_row_starts.as_ptr();
+        self.tile_info.pWidthInSbsMinus1 = self.width_in_sbs_minus_1.as_ptr();
+        self.tile_info.pHeightInSbsMinus1 = self.height_in_sbs_minus_1.as_ptr();
+        self.picture.pTileInfo = ptr::from_ref(&self.tile_info);
+        self.picture.pQuantization = ptr::from_ref(&self.quantization);
+        self.picture.pSegmentation = ptr::from_ref(&self.segmentation);
+        self.picture.pLoopFilter = ptr::from_ref(&self.loop_filter);
+        self.picture.pCDEF = if self.link_cdef {
+            ptr::from_ref(&self.cdef)
+        } else {
+            ptr::null()
+        };
+        self.picture.pLoopRestoration = if self.link_restoration {
+            ptr::from_ref(&self.loop_restoration)
+        } else {
+            ptr::null()
+        };
+        self.picture.pGlobalMotion = ptr::from_ref(&self.global_motion);
+        self.picture.pFilmGrain = if self.link_film_grain {
+            ptr::from_ref(&self.film_grain)
+        } else {
+            ptr::null()
+        };
+    }
+}
+
+/// The `VkVideoProfileInfoKHR` (+ AV1 chain) for `params`: 4:2:0, 8-bit
+/// depths, the sequence profile. `film_grain_support` follows the sequence
+/// flag (the probe then refuses devices that cannot apply grain).
+fn video_profile_av1(
+    params: &Av1SeqParams,
+) -> Result<(
+    vk::VideoProfileInfoKHR<'static>,
+    vk::VideoDecodeAV1ProfileInfoKHR<'static>,
+)> {
+    let std_profile = match params.seq_profile {
+        0 => vk::native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN,
+        1 => vk::native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_HIGH,
+        2 => vk::native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
+        _ => {
+            return bad("AV1 seq_profile has no StdVideoAV1Profile equivalent in this phase");
+        }
+    };
+    Ok((
+        vk::VideoProfileInfoKHR::default()
+            .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_AV1)
+            .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+            .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
+            .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8),
+        vk::VideoDecodeAV1ProfileInfoKHR::default()
+            .std_profile(std_profile)
+            .film_grain_support(params.film_grain_params_present),
+    ))
+}
+
+/// Pure per-picture submit gates that need no session: show-existing
+/// pictures carry no tile data and the std struct has no show flag, so they
+/// refuse visibly; the tile grid must agree with the walked tile ranges.
+fn check_picture_submittable(info: &Av1PictureInfo, au_len: usize) -> Result<()> {
+    if info.frame.show_existing_frame {
+        return bad(
+            "AV1 show_existing_frame pictures are not submitted to the Vulkan decode \
+             queue (StdVideoDecodeAV1PictureInfo carries no show flag and there is no \
+             tile data) — refused visibly",
+        );
+    }
+    let range = &info.frame.header_obu_range;
+    if range.start >= range.end || range.end > au_len {
+        return bad("AV1 frame header OBU range is empty or outside the access unit");
+    }
+    let tiles: u32 = info
+        .frame
+        .tile_info
+        .tile_cols
+        .checked_mul(info.frame.tile_info.tile_rows)
+        .ok_or(VkAv1DecodeError::BadParams(
+            "AV1 tile grid overflows (tile_cols*tile_rows)",
+        ))?;
+    let walked: usize = info.tile_groups.iter().map(|group| group.tiles.len()).sum();
+    if walked as u32 != tiles {
+        return bad("AV1 tile groups do not cover the frame tile grid \
+             (tile_offsets would not address every tile)");
+    }
+    Ok(())
+}
+
+/// The packed bitstream for one submit: header OBU first (offset 0), then
+/// tile-group OBUs verbatim in AU order (a frame OBU is packed once, whole),
+/// with per-tile data offsets/sizes in raster order.
+struct PackedAv1 {
+    tile_offsets: Vec<u32>,
+    tile_sizes: Vec<u32>,
+    frame_header_offset: u32,
+}
+
+fn pack_av1_bitstream(au: &[u8], info: &Av1PictureInfo, out: &mut Vec<u8>) -> Result<PackedAv1> {
+    let header_range = info.frame.header_obu_range.clone();
+    let header_bytes = au
+        .get(header_range.clone())
+        .ok_or(VkAv1DecodeError::Overflow)?;
+    let frame_header_offset = u32::try_from(out.len()).map_err(|_| VkAv1DecodeError::Overflow)?;
+    out.extend_from_slice(header_bytes);
+    // Frame-OBU form: the single tile group's range sits inside the header
+    // OBU, so nothing more is packed — tile offsets address the OBU itself.
+    let embedded = info.tile_groups.len() == 1
+        && info.tile_groups[0].obu_range.start >= header_range.start
+        && info.tile_groups[0].obu_range.end <= header_range.end;
+    let mut tile_offsets = Vec::new();
+    let mut tile_sizes = Vec::new();
+    let mut expect_index: u32 = 0;
+    for group in &info.tile_groups {
+        // Where this group's bytes sit in the packed buffer and in the AU:
+        // for the embedded frame-OBU form the group is inside the already
+        // packed header OBU; otherwise the group OBU is appended whole here.
+        let (packed_base, au_base) = if embedded {
+            (frame_header_offset as usize, header_range.start)
+        } else {
+            let base = out.len();
+            out.extend_from_slice(
+                au.get(group.obu_range.clone())
+                    .ok_or(VkAv1DecodeError::Overflow)?,
+            );
+            (base, group.obu_range.start)
+        };
+        for tile in &group.tiles {
+            if tile.tile_index != expect_index {
+                return bad("AV1 tile groups are not in raster order \
+                     (tile_offsets would not address tiles sequentially)");
+            }
+            expect_index += 1;
+            let within = tile
+                .range
+                .start
+                .checked_sub(au_base)
+                .ok_or(VkAv1DecodeError::Overflow)?;
+            let offset =
+                u32::try_from(packed_base + within).map_err(|_| VkAv1DecodeError::Overflow)?;
+            tile_offsets.push(offset);
+            tile_sizes.push(
+                u32::try_from(tile.range.end - tile.range.start)
+                    .map_err(|_| VkAv1DecodeError::Overflow)?,
+            );
+        }
+    }
+    Ok(PackedAv1 {
+        tile_offsets,
+        tile_sizes,
+        frame_header_offset,
+    })
+}
+
+/// One AV1 reference slot's tracked state (the session-side mirror of the
+/// parser's slot order hints, plus what `StdVideoDecodeAV1ReferenceInfo`
+/// needs for the slot).
+#[derive(Clone, Copy, Debug)]
+struct Av1SlotEntry {
+    dpb: usize,
+    order_hint: u32,
+    frame_type: u8,
+    saved_order_hints: [u8; 8],
+    disable_frame_end_update_cdf: bool,
+    segmentation_enabled: bool,
+}
+
+/// The AV1 reference-slot mirror: AV1 slots 0..8 (several may name the same
+/// DPB image after a keyframe-style refresh) onto the session's DPB pool.
+/// Pure data; `resolve`/`allocate` never mutate, `apply_refresh` is the only
+/// write and runs after a successful submit.
+#[derive(Clone, Debug)]
+pub struct Av1SlotMirror {
+    slots: [Option<Av1SlotEntry>; 8],
+    capacity: usize,
+}
+
+impl Av1SlotMirror {
+    /// A mirror over a DPB pool of `capacity` images (clamped to at least one).
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            slots: [None; 8],
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Pool size this mirror allocates from.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// The DPB image AV1 slot `slot` currently names, if refreshed.
+    pub fn dpb_of(&self, slot: usize) -> Option<usize> {
+        self.slots
+            .get(slot)
+            .and_then(|entry| entry.as_ref())
+            .map(|entry| entry.dpb)
+    }
+
+    /// The tracked order hint of AV1 slot `slot`, if refreshed.
+    pub fn order_hint_of(&self, slot: usize) -> Option<u32> {
+        self.slots
+            .get(slot)
+            .and_then(|entry| entry.as_ref())
+            .map(|entry| entry.order_hint)
+    }
+
+    /// `reference_name_slot_indices` for `frame`: reference name 0..7
+    /// (LAST..ALTREF) → DPB image, or -1 when that name's AV1 slot was never
+    /// refreshed. Read-only.
+    pub fn resolve_ref_names(&self, frame: &Av1FrameInfo) -> [i32; 7] {
+        std::array::from_fn(|name| {
+            self.dpb_of(frame.ref_frame_indices[name] as usize)
+                .map_or(-1, |dpb| dpb as i32)
+        })
+    }
+
+    /// Distinct DPB images the frame's reference names resolve to, in name
+    /// order (the `reference_slots` a submit chains reference infos onto).
+    pub fn reference_dpbs(&self, frame: &Av1FrameInfo) -> Vec<usize> {
+        let mut dpbs: Vec<usize> = Vec::new();
+        for dpb in self.resolve_ref_names(frame) {
+            if dpb >= 0 && !dpbs.contains(&(dpb as usize)) {
+                dpbs.push(dpb as usize);
+            }
+        }
+        dpbs
+    }
+
+    /// The DPB image the current picture should be set up into: `None` when
+    /// the picture refreshes nothing, else the lowest image that is neither
+    /// a current reference nor held by a non-refreshed slot (an image only
+    /// refreshed slots name is reused). `Err(DpbExhausted)` when every image
+    /// is still a live reference. Read-only.
+    pub fn allocate(&self, frame: &Av1FrameInfo, refs: &[usize]) -> Result<Option<usize>> {
+        if frame.refresh_frame_flags == 0 {
+            return Ok(None);
+        }
+        let refresh = frame.refresh_frame_flags;
+        let holders = |dpb: usize| -> Vec<usize> {
+            self.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| {
+                    entry
+                        .as_ref()
+                        .is_some_and(|held| held.dpb == dpb)
+                        .then_some(slot)
+                })
+                .collect()
+        };
+        let free = (0..self.capacity).find(|&dpb| !refs.contains(&dpb) && holders(dpb).is_empty());
+        let refreshed_only = (0..self.capacity).find(|&dpb| {
+            !refs.contains(&dpb)
+                && !holders(dpb).is_empty()
+                && holders(dpb).iter().all(|&slot| (refresh >> slot) & 1 == 1)
+        });
+        free.or(refreshed_only)
+            .map(Some)
+            .ok_or(VkAv1DecodeError::DpbExhausted)
+    }
+
+    /// Applies `frame`'s refresh to the mirror with the picture now living in
+    /// DPB image `dpb`: every refreshed slot names it with the frame's order
+    /// hint, type, saved (pre-refresh) order hints and reference flags.
+    pub fn apply_refresh(&mut self, frame: &Av1FrameInfo, dpb: usize) {
+        let saved = order_hints_u8(frame);
+        for slot in 0..8 {
+            if (frame.refresh_frame_flags >> slot) & 1 == 1 {
+                self.slots[slot] = Some(Av1SlotEntry {
+                    dpb,
+                    order_hint: frame.order_hint,
+                    frame_type: frame_type_raw(frame.frame_type),
+                    saved_order_hints: saved,
+                    disable_frame_end_update_cdf: frame.disable_frame_end_update_cdf,
+                    segmentation_enabled: frame.segmentation.segmentation_enabled,
+                });
+            }
+        }
+    }
+
+    /// The tracked entry behind AV1 slot `slot` (reference-info building).
+    fn entry(&self, slot: usize) -> Option<&Av1SlotEntry> {
+        self.slots.get(slot).and_then(|entry| entry.as_ref())
+    }
+}
+
+/// A live native AV1 Vulkan Video decode session: the probe's chosen
+/// device/queue, the video session + parameters, the DPB/output image pools,
+/// one bitstream staging buffer and one timeline semaphore signalled per
+/// picture. Mirrors the H.264/HEVC sessions' shape and contracts (distinct
+/// output only, leased images never reused while outstanding). Not
+/// thread-safe; in-order submits.
+pub struct Session {
+    /// Kept alive for an owned session: dropping it unloads the Vulkan loader
+    /// under the device. `None` for a shared session — the lender
+    /// (the SDL renderer) owns the loader.
+    #[allow(dead_code)]
+    entry: Option<ash::Entry>,
+    instance: ash::Instance,
+    /// Whether this session destroys `instance`/`device` in `Drop`.
+    ownership: DeviceOwnership,
+    /// The shared device's queue lock (`*mut SDL_Mutex`); null for an owned session.
+    queue_lock: *mut std::ffi::c_void,
+    physical_device: vk::PhysicalDevice,
+    device: ash::Device,
+    queue: vk::Queue,
+    queue_family: u32,
+    /// Kept for shape parity with the H.264 session (whose verify copy
+    /// submits here); the AV1 verify copy submits on the decode queue.
+    #[allow(dead_code)]
+    copy_queue: vk::Queue,
+    #[allow(dead_code)]
+    copy_family: u32,
+    video_queue: ash::khr::video_queue::DeviceFn,
+    decode_queue: ash::khr::video_decode_queue::DeviceFn,
+    video_session: vk::VideoSessionKHR,
+    session_parameters: vk::VideoSessionParametersKHR,
+    session_memory: Vec<vk::DeviceMemory>,
+    semaphore: vk::Semaphore,
+    signalled: u64,
+    pool: vk::CommandPool,
+    commands: vk::CommandBuffer,
+    copy_pool: vk::CommandPool,
+    copy_commands: vk::CommandBuffer,
+    fence: vk::Fence,
+    dpb_images: Vec<PictureSlot>,
+    output_images: Vec<PictureSlot>,
+    /// Per-output-image outstanding lease counts, parallel to `output_images`.
+    output_counters: Vec<Arc<AtomicUsize>>,
+    /// Round-robin cursor for the next free-output scan.
+    next_output: usize,
+    /// This session's generation stamp (shared with the H.264 sessions' counter).
+    generation: u64,
+    mode: OutputMode,
+    format: vk::Format,
+    output_format: vk::Format,
+    /// The format properties' must-include create flags plus mutable/extended usage.
+    dpb_create_flags: vk::ImageCreateFlags,
+    output_create_flags: vk::ImageCreateFlags,
+    /// The mode's usage intersected with what the chosen formats actually support.
+    dpb_usage_flags: vk::ImageUsageFlags,
+    output_usage_flags: vk::ImageUsageFlags,
+    coded: vk::Extent2D,
+    display: (u32, u32),
+    slot_mirror: Av1SlotMirror,
+    /// Kept alive for the session: the sequence header inside the video
+    /// session points here.
+    #[allow(dead_code)]
+    std_params: Box<OwnedStdAv1Params>,
+    /// The sequence this session was opened for (change = new session).
+    seq_params: Av1SeqParams,
+    bitstream_buffer: vk::Buffer,
+    bitstream_memory: vk::DeviceMemory,
+    bitstream_mapped: *mut u8,
+    bitstream_capacity: usize,
+    min_bitstream_size_alignment: u64,
+}
+
+// SAFETY: a session is owned outright by one decoder at a time and moved only
+// by ownership (never shared); its methods take `&mut self` for every submit,
+// and the raw staging pointer is touched only by that owner. Moving it
+// between threads therefore cannot race itself.
+unsafe impl Send for Session {}
+
+impl Session {
+    /// Probes the loader's devices for AV1 Vulkan Video decode of `params`
+    /// and opens a session on the first device that offers it (see
+    /// `vk_decode::Session::open`).
+    pub fn open(params: &Av1SeqParams, bitstream_capacity: usize) -> Result<Self> {
+        Self::open_inner(params, bitstream_capacity, OpenSource::Owned)
+    }
+
+    /// Opens a session on the caller's shared device (see
+    /// `vk_decode::Session::open_on_device`): the presenter on that device
+    /// samples the leased output images in place.
+    pub fn open_on_device(
+        params: &Av1SeqParams,
+        bitstream_capacity: usize,
+        shared: SharedDevice,
+    ) -> Result<Self> {
+        Self::open_inner(params, bitstream_capacity, OpenSource::Shared(shared))
+    }
+
+    fn open_inner(
+        params: &Av1SeqParams,
+        bitstream_capacity: usize,
+        source: OpenSource,
+    ) -> Result<Self> {
+        let (coded, needed_dpb) = open_params(params)?;
+        // SAFETY: plain Vulkan calls on handles made here (an owned open) or
+        // lent by the caller (a shared open, whose instance/device this
+        // function never destroys); the returned Session's Drop frees
+        // everything it created, in creation order.
+        unsafe {
+            let owned = matches!(source, OpenSource::Owned);
+            let (
+                entry,
+                instance,
+                physical_devices,
+                shared_device,
+                video_family_hint,
+                copy_family_hint,
+                queue_lock,
+                shared_get_instance_proc_addr,
+            ) = match source {
+                OpenSource::Owned => {
+                    let entry = ash::Entry::load().map_err(|e| {
+                        VkAv1DecodeError::Unsupported(format!(
+                            "the Vulkan loader cannot be loaded ({e})"
+                        ))
+                    })?;
+                    let version = entry
+                        .try_enumerate_instance_version()
+                        .ok()
+                        .flatten()
+                        .unwrap_or(vk::API_VERSION_1_0);
+                    if version < vk::API_VERSION_1_3 {
+                        return unsupported(format!(
+                            "the Vulkan loader supports API {}.{}, video decode submits need 1.3",
+                            vk::api_version_major(version),
+                            vk::api_version_minor(version)
+                        ));
+                    }
+                    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+                    let instance = entry
+                        .create_instance(
+                            &vk::InstanceCreateInfo::default().application_info(&app),
+                            None,
+                        )
+                        .map_err(|e| {
+                            VkAv1DecodeError::Unsupported(format!(
+                                "cannot create a Vulkan instance ({e})"
+                            ))
+                        })?;
+                    let physical_devices = match instance.enumerate_physical_devices() {
+                        Ok(devices) if !devices.is_empty() => devices,
+                        Ok(_) => {
+                            instance.destroy_instance(None);
+                            return unsupported("the Vulkan loader lists no physical devices");
+                        }
+                        Err(e) => {
+                            instance.destroy_instance(None);
+                            return Err(VkAv1DecodeError::Vulkan(e));
+                        }
+                    };
+                    (
+                        Some(entry),
+                        instance,
+                        physical_devices,
+                        None,
+                        None,
+                        None,
+                        ptr::null_mut(),
+                        None,
+                    )
+                }
+                OpenSource::Shared(shared) => (
+                    None,
+                    shared.instance.clone(),
+                    vec![shared.physical_device],
+                    Some(shared.device.clone()),
+                    shared.video_queue_family,
+                    shared.copy_queue_family,
+                    shared.queue_lock,
+                    Some(shared.get_instance_proc_addr),
+                ),
+            };
+            let get_instance_proc_addr = entry.as_ref().map_or_else(
+                || {
+                    shared_get_instance_proc_addr
+                        .expect("a shared open carries its instance loader")
+                },
+                |entry| entry.static_fn().get_instance_proc_addr,
+            );
+            let instance_fns = ash::khr::video_queue::InstanceFn::load(|name| {
+                std::mem::transmute(get_instance_proc_addr(instance.handle(), name.as_ptr()))
+            });
+            // The probe: extensions, then an AV1 decode queue family, then caps.
+            let (profile, mut av1_profile) = video_profile_av1(params)?;
+            let profile = profile.push_next(&mut av1_profile);
+            let mut chosen: Option<(
+                vk::PhysicalDevice,
+                Probe,
+                vk::VideoFormatPropertiesKHR<'static>,
+                vk::VideoFormatPropertiesKHR<'static>,
+                OutputMode,
+                u32,
+            )> = None;
+            let mut first_refusal: Option<String> = None;
+            for physical in physical_devices {
+                let probed = match probe_device_general(
+                    &instance,
+                    &instance_fns,
+                    physical,
+                    &profile,
+                    vk::VideoCodecOperationFlagsKHR::DECODE_AV1,
+                    c"VK_KHR_video_decode_av1",
+                    &coded,
+                ) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!("nightjar vk_decode_av1 probe: {e}");
+                        if first_refusal.is_none() {
+                            first_refusal = Some(e.to_string());
+                        }
+                        continue;
+                    }
+                };
+                let (family, probe) = probed;
+                eprintln!("nightjar vk_decode_av1 probe: {}", probe.describe());
+                let found = match probe_formats_for_profile(
+                    &instance_fns,
+                    physical,
+                    &profile,
+                    probe.decode_flags,
+                ) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => {
+                        eprintln!(
+                            "nightjar vk_decode_av1 probe: no picture format for {} on {:?}",
+                            probe.describe(),
+                            probe.device_name
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("nightjar vk_decode_av1 probe: format query failed: {e}");
+                        if first_refusal.is_none() {
+                            first_refusal = Some(e.to_string());
+                        }
+                        continue;
+                    }
+                };
+                let (dpb_props, output_props, mode) = found;
+                chosen = Some((physical, probe, dpb_props, output_props, mode, family));
+                break;
+            }
+            let Some((physical, probe, dpb_props, output_props, mode, queue_family)) = chosen
+            else {
+                if owned {
+                    instance.destroy_instance(None);
+                }
+                return match first_refusal {
+                    Some(why) => unsupported(why),
+                    None => unsupported(
+                        "no Vulkan device offers VK_KHR_video_decode_queue + \
+                         VK_KHR_video_decode_av1 with an AV1 decode queue family \
+                         (see the probe lines above for each device's caps)",
+                    ),
+                };
+            };
+            if let Some(wanted) = video_family_hint
+                && wanted != queue_family
+            {
+                if owned {
+                    instance.destroy_instance(None);
+                }
+                return unsupported(format!(
+                    "the shared device's video queue family {wanted} does not decode AV1 \
+                     (the probe found family {queue_family} on {:?})",
+                    probe.device_name
+                ));
+            }
+            // Distinct output only, exactly as the H.264/HEVC sessions:
+            // coincident DPB output cannot be leased without overwriting a
+            // shown picture.
+            if mode == OutputMode::Coincide {
+                eprintln!(
+                    "nightjar vk_decode_av1 probe: {} offers only DPB-and-output coincide, \
+                     which leased output cannot use (see the probe line above)",
+                    probe.device_name
+                );
+                if owned {
+                    instance.destroy_instance(None);
+                }
+                return unsupported(
+                    "the device offers only DPB-and-output coincide; leased presentation \
+                     needs distinct output images",
+                );
+            }
+            let copy_family = copy_family_hint
+                .unwrap_or_else(|| copy_queue_family(&instance, physical, queue_family));
+            let (device, video_queue, decode_queue, queue, copy_queue) = if owned {
+                let priority = [1.0f32];
+                let mut queues: Vec<vk::DeviceQueueCreateInfo> = vec![
+                    vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(queue_family)
+                        .queue_priorities(&priority),
+                ];
+                if copy_family != queue_family {
+                    queues.push(
+                        vk::DeviceQueueCreateInfo::default()
+                            .queue_family_index(copy_family)
+                            .queue_priorities(&priority),
+                    );
+                }
+                let mut features12 =
+                    vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+                let mut features13 =
+                    vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+                let extension_names: Vec<*const std::ffi::c_char> =
+                    EXTENSIONS_AV1.iter().map(|name| name.as_ptr()).collect();
+                let create = vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&queues)
+                    .enabled_extension_names(&extension_names)
+                    .push_next(&mut features12)
+                    .push_next(&mut features13);
+                let device = match instance.create_device(physical, &create, None) {
+                    Ok(device) => device,
+                    Err(e) => {
+                        instance.destroy_instance(None);
+                        return unsupported(format!(
+                            "cannot create the video decode device on {:?} ({e}); \
+                             caps were: {}",
+                            probe.device_name,
+                            probe.describe()
+                        ));
+                    }
+                };
+                let load_device_fn = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let video_queue = ash::khr::video_queue::DeviceFn::load(load_device_fn);
+                let decode_load = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let decode_queue = ash::khr::video_decode_queue::DeviceFn::load(decode_load);
+                let queue = device.get_device_queue(queue_family, 0);
+                let copy_queue = device.get_device_queue(copy_family, 0);
+                (device, video_queue, decode_queue, queue, copy_queue)
+            } else {
+                let device = shared_device.expect("a shared open carries its device");
+                let load = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let video_queue = ash::khr::video_queue::DeviceFn::load(load);
+                let decode_load = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let decode_queue = ash::khr::video_decode_queue::DeviceFn::load(decode_load);
+                // A null entry point means the shared device lacks the video
+                // extensions.
+                let missing = [
+                    (
+                        "vkCreateVideoSessionKHR",
+                        std::mem::transmute::<_, usize>(video_queue.create_video_session_khr),
+                    ),
+                    (
+                        "vkCreateVideoSessionParametersKHR",
+                        std::mem::transmute::<_, usize>(
+                            video_queue.create_video_session_parameters_khr,
+                        ),
+                    ),
+                    (
+                        "vkCmdDecodeVideoKHR",
+                        std::mem::transmute::<_, usize>(decode_queue.cmd_decode_video_khr),
+                    ),
+                ]
+                .iter()
+                .find(|(_, address)| *address == 0)
+                .map(|(name, _)| *name);
+                if let Some(name) = missing {
+                    return unsupported(format!(
+                        "the shared Vulkan device was not created with the video decode \
+                         extensions ({name} has no entry point); caps were: {}",
+                        probe.describe()
+                    ));
+                }
+                let queue = device.get_device_queue(queue_family, 0);
+                let copy_queue = device.get_device_queue(copy_family, 0);
+                (device, video_queue, decode_queue, queue, copy_queue)
+            };
+            let mem_props = instance.get_physical_device_memory_properties(physical);
+            let std_params = OwnedStdAv1Params::build(params)?;
+            // AV1 signals no max DPB: the need is the fixed 8 reference
+            // slots (module header), clamped to what the device offers.
+            let slots = needed_dpb.clamp(1, probe.max_dpb_slots.max(1));
+            let active = needed_dpb
+                .clamp(1, probe.max_active_reference_pictures.max(1))
+                .min(slots);
+            let video_session = {
+                let (profile, mut av1_profile) = video_profile_av1(params)?;
+                let profile = profile.push_next(&mut av1_profile);
+                let create = vk::VideoSessionCreateInfoKHR::default()
+                    .queue_family_index(queue_family)
+                    .video_profile(&profile)
+                    .picture_format(output_props.format)
+                    .max_coded_extent(coded)
+                    .reference_picture_format(dpb_props.format)
+                    .max_dpb_slots(slots)
+                    .max_active_reference_pictures(active);
+                let mut session = vk::VideoSessionKHR::null();
+                let result = (video_queue.create_video_session_khr)(
+                    device.handle(),
+                    &create,
+                    ptr::null(),
+                    &mut session,
+                );
+                if result != vk::Result::SUCCESS {
+                    if owned {
+                        device.destroy_device(None);
+                        instance.destroy_instance(None);
+                    }
+                    return unsupported(format!(
+                        "vkCreateVideoSessionKHR refused ({result}); caps were: {}",
+                        probe.describe()
+                    ));
+                }
+                session
+            };
+            let session_parameters = {
+                let mut av1_params = vk::VideoDecodeAV1SessionParametersCreateInfoKHR::default()
+                    .std_sequence_header(&std_params.seq);
+                let create = vk::VideoSessionParametersCreateInfoKHR::default()
+                    .video_session(video_session)
+                    .push_next(&mut av1_params);
+                let mut parameters = vk::VideoSessionParametersKHR::null();
+                let result = (video_queue.create_video_session_parameters_khr)(
+                    device.handle(),
+                    &create,
+                    ptr::null(),
+                    &mut parameters,
+                );
+                if result != vk::Result::SUCCESS {
+                    (video_queue.destroy_video_session_khr)(
+                        device.handle(),
+                        video_session,
+                        ptr::null(),
+                    );
+                    if owned {
+                        device.destroy_device(None);
+                        instance.destroy_instance(None);
+                    }
+                    return Err(VkAv1DecodeError::Vulkan(result));
+                }
+                parameters
+            };
+            // Session memory: query, allocate HOST or DEVICE_LOCAL per
+            // requirement, bind.
+            let mut memory_count = 0u32;
+            let result = (video_queue.get_video_session_memory_requirements_khr)(
+                device.handle(),
+                video_session,
+                &mut memory_count,
+                ptr::null_mut(),
+            );
+            if result != vk::Result::SUCCESS {
+                (video_queue.destroy_video_session_parameters_khr)(
+                    device.handle(),
+                    session_parameters,
+                    ptr::null(),
+                );
+                (video_queue.destroy_video_session_khr)(
+                    device.handle(),
+                    video_session,
+                    ptr::null(),
+                );
+                if owned {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(VkAv1DecodeError::Vulkan(result));
+            }
+            let mut requirements =
+                vec![vk::VideoSessionMemoryRequirementsKHR::default(); memory_count as usize];
+            let result = (video_queue.get_video_session_memory_requirements_khr)(
+                device.handle(),
+                video_session,
+                &mut memory_count,
+                requirements.as_mut_ptr(),
+            );
+            if result != vk::Result::SUCCESS {
+                (video_queue.destroy_video_session_parameters_khr)(
+                    device.handle(),
+                    session_parameters,
+                    ptr::null(),
+                );
+                (video_queue.destroy_video_session_khr)(
+                    device.handle(),
+                    video_session,
+                    ptr::null(),
+                );
+                if owned {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(VkAv1DecodeError::Vulkan(result));
+            }
+            requirements.truncate(memory_count as usize);
+            eprintln!(
+                "nightjar vk_decode_av1: {} video-session memory requirements (bind indices {:?}, sizes {:?})",
+                requirements.len(),
+                requirements
+                    .iter()
+                    .map(|r| r.memory_bind_index)
+                    .collect::<Vec<_>>(),
+                requirements
+                    .iter()
+                    .map(|r| r.memory_requirements.size)
+                    .collect::<Vec<_>>()
+            );
+            let mut session_memory = Vec::new();
+            let mut bind_failed: Option<vk::Result> = None;
+            for requirement in &requirements {
+                let memreq = requirement.memory_requirements;
+                let Some(memory_type) = find_memory_type(
+                    &mem_props,
+                    memreq.memory_type_bits,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+                .or_else(|| {
+                    find_memory_type(
+                        &mem_props,
+                        memreq.memory_type_bits,
+                        vk::MemoryPropertyFlags::empty(),
+                    )
+                }) else {
+                    bind_failed = Some(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+                    break;
+                };
+                let allocated = device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(memreq.size)
+                        .memory_type_index(memory_type),
+                    None,
+                );
+                let memory = match allocated {
+                    Ok(memory) => memory,
+                    Err(e) => {
+                        bind_failed = Some(e);
+                        break;
+                    }
+                };
+                let bind = vk::BindVideoSessionMemoryInfoKHR::default()
+                    .memory_bind_index(requirement.memory_bind_index)
+                    .memory(memory)
+                    .memory_offset(0)
+                    .memory_size(memreq.size);
+                let result = (video_queue.bind_video_session_memory_khr)(
+                    device.handle(),
+                    video_session,
+                    1,
+                    &bind,
+                );
+                if result != vk::Result::SUCCESS {
+                    bind_failed = Some(result);
+                    let _ = device.free_memory(memory, None);
+                    break;
+                }
+                session_memory.push(memory);
+            }
+            if let Some(result) = bind_failed {
+                for memory in session_memory {
+                    let _ = device.free_memory(memory, None);
+                }
+                (video_queue.destroy_video_session_parameters_khr)(
+                    device.handle(),
+                    session_parameters,
+                    ptr::null(),
+                );
+                (video_queue.destroy_video_session_khr)(
+                    device.handle(),
+                    video_session,
+                    ptr::null(),
+                );
+                if owned {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(VkAv1DecodeError::Vulkan(result));
+            }
+            // Timeline semaphore, command pools, fence.
+            let mut type_info =
+                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let semaphore = device.create_semaphore(
+                &vk::SemaphoreCreateInfo::default().push_next(&mut type_info),
+                None,
+            )?;
+            let pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?;
+            let commands = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            let copy_pool = if copy_family == queue_family {
+                pool
+            } else {
+                device.create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(copy_family)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )?
+            };
+            let copy_commands = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(copy_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            // Bitstream staging buffer (host-visible; packed AU tiles land here).
+            let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
+                make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
+            let mut session = Self {
+                entry,
+                instance,
+                ownership: if owned {
+                    DeviceOwnership::Owned
+                } else {
+                    DeviceOwnership::Shared
+                },
+                queue_lock,
+                physical_device: physical,
+                device,
+                queue,
+                queue_family,
+                copy_queue,
+                copy_family,
+                video_queue,
+                decode_queue,
+                video_session,
+                session_parameters,
+                session_memory,
+                semaphore,
+                signalled: 0,
+                pool,
+                commands,
+                copy_pool,
+                copy_commands,
+                fence,
+                dpb_images: Vec::new(),
+                output_images: Vec::new(),
+                output_counters: Vec::new(),
+                next_output: 0,
+                generation: next_session_generation(),
+                mode,
+                format: dpb_props.format,
+                output_format: output_props.format,
+                dpb_create_flags: dpb_props.image_create_flags
+                    | vk::ImageCreateFlags::MUTABLE_FORMAT
+                    | vk::ImageCreateFlags::EXTENDED_USAGE,
+                output_create_flags: output_props.image_create_flags
+                    | vk::ImageCreateFlags::MUTABLE_FORMAT
+                    | vk::ImageCreateFlags::EXTENDED_USAGE,
+                dpb_usage_flags: dpb_props.image_usage_flags
+                    & match mode {
+                        OutputMode::Distinct => {
+                            vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                        }
+                        OutputMode::Coincide => {
+                            vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::SAMPLED
+                        }
+                    },
+                output_usage_flags: output_props.image_usage_flags
+                    & (vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::SAMPLED),
+                coded,
+                // No render size is known until the first frame; the
+                // sequence maximum stands in and `decode_picture` updates it.
+                display: (params.max_frame_width, params.max_frame_height),
+                // Capacity is the session slot count, so mirror slots and
+                // image-pool slots always agree.
+                slot_mirror: Av1SlotMirror::new(slots as usize),
+                std_params,
+                seq_params: params.clone(),
+                bitstream_buffer,
+                bitstream_memory,
+                bitstream_mapped,
+                bitstream_capacity,
+                min_bitstream_size_alignment: probe.min_bitstream_size_alignment.max(1),
+            };
+            session.make_picture_pools(slots, &mem_props, &probe)?;
+            Ok(session)
+        }
+    }
+
+    /// Allocates the DPB image pool (and the distinct output pool),
+    /// transitions every image to the decode-destination layout, and logs
+    /// the mode taken.
+    fn make_picture_pools(
+        &mut self,
+        slots: u32,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        probe: &Probe,
+    ) -> Result<()> {
+        // SAFETY: handles made by this session; the transition is fenced and
+        // waited here.
+        unsafe {
+            let mut dpb_images = Vec::new();
+            for _ in 0..slots {
+                dpb_images.push(self.make_picture_image(
+                    self.format,
+                    self.dpb_create_flags,
+                    self.dpb_usage_flags,
+                    mem_props,
+                )?);
+            }
+            self.dpb_images = dpb_images;
+            if self.mode == OutputMode::Distinct {
+                // Slots + 2: the presenter holds the shown frame while the
+                // next decodes.
+                let outputs = slots + 2;
+                let mut output_images = Vec::new();
+                for _ in 0..outputs {
+                    output_images.push(self.make_picture_image(
+                        self.output_format,
+                        self.output_create_flags,
+                        self.output_usage_flags,
+                        mem_props,
+                    )?);
+                }
+                self.output_images = output_images;
+                self.output_counters = (0..outputs)
+                    .map(|_| Arc::new(AtomicUsize::new(0)))
+                    .collect();
+            }
+            eprintln!(
+                "nightjar vk_decode_av1: session open on {:?}: mode={} dpb_format={} \
+                 output_format={} slots={} coded={}x{} caps: {}",
+                probe.device_name,
+                self.mode,
+                self.format.as_raw(),
+                self.output_format.as_raw(),
+                slots,
+                self.coded.width,
+                self.coded.height,
+                probe.describe()
+            );
+            let images: Vec<vk::Image> = self
+                .dpb_images
+                .iter()
+                .chain(self.output_images.iter())
+                .map(|slot| slot.image)
+                .collect();
+            if !images.is_empty() {
+                let barriers: Vec<_> = images
+                    .iter()
+                    .map(|&image| {
+                        vk::ImageMemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .src_access_mask(vk::AccessFlags2::empty())
+                            .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+                            .dst_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(image)
+                            .subresource_range(color_range())
+                    })
+                    .collect();
+                let commands = self.commands;
+                self.device
+                    .reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    commands,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                self.device.cmd_pipeline_barrier2(
+                    commands,
+                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+                );
+                self.device.end_command_buffer(commands)?;
+                let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+                let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
+                self.device.reset_fences(&[self.fence])?;
+                self.submit2(self.queue, &[submit], self.fence)?;
+                self.wait_fence()?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Creates one coded-size picture image (+ memory + whole-picture view)
+    /// at `format`.
+    fn make_picture_image(
+        &self,
+        format: vk::Format,
+        create_flags: vk::ImageCreateFlags,
+        usage: vk::ImageUsageFlags,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+    ) -> Result<PictureSlot> {
+        // SAFETY: plain Vulkan calls on this session's device.
+        unsafe {
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width: self.coded.width,
+                    height: self.coded.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .flags(create_flags);
+            let image = self.device.create_image(&info, None)?;
+            let requirements = self.device.get_image_memory_requirements(image);
+            let Some(memory_type) = find_memory_type(
+                mem_props,
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            ) else {
+                self.device.destroy_image(image, None);
+                return unsupported("no DEVICE_LOCAL memory type for a picture image");
+            };
+            let memory = match self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type),
+                None,
+            ) {
+                Ok(memory) => memory,
+                Err(e) => {
+                    self.device.destroy_image(image, None);
+                    return Err(VkAv1DecodeError::Vulkan(e));
+                }
+            };
+            if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
+                self.device.free_memory(memory, None);
+                self.device.destroy_image(image, None);
+                return Err(VkAv1DecodeError::Vulkan(e));
+            }
+            let view = self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(color_range()),
+                None,
+            )?;
+            Ok(PictureSlot {
+                image,
+                memory,
+                view,
+            })
+        }
+    }
+
+    /// The mode this session decodes with, as decided by the probe.
+    pub fn mode(&self) -> OutputMode {
+        self.mode
+    }
+
+    /// This session's generation stamp, carried by every lease it hands out.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The session timeline semaphore every decode submit signals.
+    pub fn semaphore(&self) -> vk::Semaphore {
+        self.semaphore
+    }
+
+    /// The logical device this session decodes on (its own, or the shared
+    /// lender's).
+    pub fn device_handle(&self) -> vk::Device {
+        self.device.handle()
+    }
+
+    /// The decode queue family submits run on.
+    pub fn queue_family(&self) -> u32 {
+        self.queue_family
+    }
+
+    /// The whole-picture format DPB (and, in `Distinct` mode, output) images
+    /// carry.
+    pub fn picture_format(&self) -> vk::Format {
+        self.format
+    }
+
+    /// The picture resource binding one pooled slot image for a decode submit.
+    fn picture_resource(&self, slot: &PictureSlot) -> vk::VideoPictureResourceInfoKHR<'static> {
+        vk::VideoPictureResourceInfoKHR::default()
+            .coded_offset(vk::Offset2D { x: 0, y: 0 })
+            .coded_extent(self.coded)
+            .base_array_layer(0)
+            .image_view_binding(slot.view)
+    }
+
+    /// Decodes one access unit (`au` + its Phase-1 `info`) and waits for its
+    /// timeline value. Every refusing derivation (std structs, packing,
+    /// submittability) is built before the slot mirror mutates, and the
+    /// output image is reserved before the refresh is applied, so
+    /// `PipelineFull` leaves no trace; the mirror updates only after a
+    /// successful submit.
+    pub fn decode_picture(&mut self, au: &[u8], info: &Av1PictureInfo) -> Result<DecodedPicture> {
+        if info.params != self.seq_params {
+            return bad("sequence parameter change needs a new video session \
+                 (this phase opens one per AV1 sequence)");
+        }
+        check_picture_submittable(info, au.len())?;
+        let std_picture = OwnedStdAv1Picture::build(info)?;
+        // Pack the header/tile data into the staging buffer and copy it out.
+        let mut packed: Vec<u8> = Vec::with_capacity(self.bitstream_capacity.min(1 << 20));
+        let packed_pic = pack_av1_bitstream(au, info, &mut packed)?;
+        let alignment = self.min_bitstream_size_alignment;
+        let padded = packed.len().div_ceil(alignment as usize) * alignment as usize;
+        if padded > self.bitstream_capacity {
+            return unsupported(format!(
+                "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
+                self.bitstream_capacity
+            ));
+        }
+        // SAFETY: the staging buffer is ours, host-visible and coherent, and
+        // this call is the only writer; the copy finishes before the submit
+        // below.
+        unsafe {
+            ptr::copy_nonoverlapping(packed.as_ptr(), self.bitstream_mapped, packed.len());
+            if padded > packed.len() {
+                ptr::write_bytes(
+                    self.bitstream_mapped.add(packed.len()),
+                    0,
+                    padded - packed.len(),
+                );
+            }
+        }
+        if self.mode != OutputMode::Distinct {
+            return unsupported(
+                "coincident DPB output cannot be leased; distinct output images are required",
+            );
+        }
+        let output_index = pick_free_output(&self.output_counters, self.next_output)
+            .ok_or(VkAv1DecodeError::PipelineFull)?;
+        self.next_output = output_index + 1;
+        let counter = self.output_counters[output_index].clone();
+        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let lease = Arc::new(OutputLease::new(
+            self.output_images[output_index].image,
+            self.semaphore,
+            self.signalled + 1,
+            self.queue_family,
+            self.output_format,
+            self.generation,
+            self.device.handle(),
+            counter,
+        ));
+        // References resolve against the mirror as it stands before this
+        // picture's refresh; allocation likewise (both read-only here).
+        let ref_names = self.slot_mirror.resolve_ref_names(&info.frame);
+        let ref_dpbs = self.slot_mirror.reference_dpbs(&info.frame);
+        let setup_dpb = self.slot_mirror.allocate(&info.frame, &ref_dpbs)?;
+        // Reference infos, one per distinct DPB image, in name order. The
+        // sign bias is this frame's relation to that slot (first name naming
+        // the image); the rest is the reference's tracked state.
+        let mut std_references: Vec<StdVideoDecodeAV1ReferenceInfo> = Vec::new();
+        let mut dpb_slot_infos: Vec<vk::VideoDecodeAV1DpbSlotInfoKHR> = Vec::new();
+        let mut resources: Vec<vk::VideoPictureResourceInfoKHR<'static>> = Vec::new();
+        for &dpb in &ref_dpbs {
+            resources.push(self.picture_resource(&self.dpb_images[dpb]));
+        }
+        for &dpb in &ref_dpbs {
+            let name = ref_names
+                .iter()
+                .position(|&mapped| mapped == dpb as i32)
+                .expect("reference_dpbs came from resolve_ref_names");
+            let av1_slot = info.frame.ref_frame_indices[name] as usize;
+            let entry = self
+                .slot_mirror
+                .entry(av1_slot)
+                .expect("a resolved reference slot is tracked");
+            let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeAV1ReferenceInfoFlags>() };
+            flags.set_disable_frame_end_update_cdf(u32::from(entry.disable_frame_end_update_cdf));
+            flags.set_segmentation_enabled(u32::from(entry.segmentation_enabled));
+            std_references.push(StdVideoDecodeAV1ReferenceInfo {
+                flags,
+                frame_type: entry.frame_type,
+                RefFrameSignBias: u8::from(info.frame.ref_frame_sign_bias[name]),
+                OrderHint: entry.order_hint as u8,
+                SavedOrderHints: entry.saved_order_hints,
+            });
+            dpb_slot_infos.push(vk::VideoDecodeAV1DpbSlotInfoKHR::default());
+        }
+        let mut slots: Vec<vk::VideoReferenceSlotInfoKHR> = Vec::new();
+        for (index, &dpb) in ref_dpbs.iter().enumerate() {
+            slots.push(
+                vk::VideoReferenceSlotInfoKHR::default()
+                    .slot_index(dpb as i32)
+                    .picture_resource(&resources[index]),
+            );
+        }
+        for (index, std_reference) in std_references.iter().enumerate() {
+            dpb_slot_infos[index] =
+                vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(std_reference);
+        }
+        let mut reference_slots = Vec::new();
+        for (index, slot) in slots.iter().enumerate() {
+            let mut chained = *slot;
+            chained.p_next = ptr::from_ref(&dpb_slot_infos[index]).cast_mut().cast();
+            reference_slots.push(chained);
+        }
+        let setup_resource = setup_dpb.map(|dpb| self.picture_resource(&self.dpb_images[dpb]));
+        let setup_slot = setup_dpb.map(|dpb| {
+            vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(dpb as i32)
+                .picture_resource(setup_resource.as_ref().expect("mapped above"))
+        });
+        let output_resource = self.picture_resource(&self.output_images[output_index]);
+        let output_image = lease.image();
+        let tile_count =
+            u32::try_from(packed_pic.tile_offsets.len()).map_err(|_| VkAv1DecodeError::Overflow)?;
+        let mut av1_picture = vk::VideoDecodeAV1PictureInfoKHR::default()
+            .std_picture_info(&std_picture.picture)
+            .reference_name_slot_indices(ref_names)
+            .frame_header_offset(packed_pic.frame_header_offset)
+            .tile_offsets(&packed_pic.tile_offsets)
+            .tile_sizes(&packed_pic.tile_sizes);
+        av1_picture.tile_count = tile_count;
+        let mut decode_info = vk::VideoDecodeInfoKHR::default()
+            .src_buffer(self.bitstream_buffer)
+            .src_buffer_offset(0)
+            .src_buffer_range(padded as u64)
+            .reference_slots(&reference_slots)
+            .push_next(&mut av1_picture);
+        decode_info.dst_picture_resource = output_resource;
+        decode_info.p_setup_reference_slot = setup_slot.as_ref().map_or(ptr::null(), ptr::from_ref);
+        self.submit_decode(&decode_info, &reference_slots)?;
+        let value = self.signalled + 1;
+        self.signalled = value;
+        self.wait_timeline(value)?;
+        // The driver now holds the picture in the setup slot: apply the
+        // refresh to the mirror (and learn the render size for readback).
+        if let Some(dpb) = setup_dpb {
+            self.slot_mirror.apply_refresh(&info.frame, dpb);
+        }
+        self.display = (info.frame.render_width, info.frame.render_height);
+        Ok(DecodedPicture {
+            // Non-refreshing pictures report slot 0 (unused by the pipeline,
+            // which presents through the lease).
+            slot: setup_dpb.unwrap_or(0),
+            output_image,
+            semaphore_value: value,
+            lease,
+        })
+    }
+
+    /// Records begin/decode/end on the session command buffer and submits
+    /// it, signalling the timeline semaphore one past [`Session::signalled`].
+    fn submit_decode(
+        &mut self,
+        decode_info: &vk::VideoDecodeInfoKHR<'_>,
+        reference_slots: &[vk::VideoReferenceSlotInfoKHR<'_>],
+    ) -> Result<()> {
+        // SAFETY: plain Vulkan calls on this session's handles; the command
+        // buffer is reset and re-recorded only after the previous submit's
+        // fence completed.
+        unsafe {
+            let commands = self.commands;
+            self.device
+                .reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+            self.device.begin_command_buffer(
+                commands,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            let begin = vk::VideoBeginCodingInfoKHR::default()
+                .video_session(self.video_session)
+                .video_session_parameters(self.session_parameters)
+                .reference_slots(reference_slots);
+            (self.video_queue.cmd_begin_video_coding_khr)(commands, &begin);
+            (self.decode_queue.cmd_decode_video_khr)(commands, decode_info);
+            let end = vk::VideoEndCodingInfoKHR::default();
+            (self.video_queue.cmd_end_video_coding_khr)(commands, &end);
+            self.device.end_command_buffer(commands)?;
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.semaphore)
+                .value(self.signalled + 1)
+                .stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)];
+            let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+            let submit = vk::SubmitInfo2::default()
+                .command_buffer_infos(&buffers)
+                .signal_semaphore_infos(&signals);
+            self.device.reset_fences(&[self.fence])?;
+            self.submit2(self.queue, &[submit], self.fence)?;
+            self.wait_fence()?;
+            Ok(())
+        }
+    }
+
+    /// Submits on `queue` of this session's device, taking the shared
+    /// device's queue lock around the submit when there is one (see
+    /// `vk_decode::Session::submit2`).
+    ///
+    /// # Safety
+    /// `queue` and `fence` must belong to this session's device, and
+    /// `submits` must be submittable on `queue`.
+    unsafe fn submit2(
+        &self,
+        queue: vk::Queue,
+        submits: &[vk::SubmitInfo2<'_>],
+        fence: vk::Fence,
+    ) -> Result<()> {
+        // SAFETY: Caller guarantees `queue`/`fence` belong to `self.device`;
+        // `queue_lock` is the lender's SDL mutex (recursive) or null for an
+        // owned session.
+        unsafe {
+            if self.queue_lock.is_null() {
+                self.device.queue_submit2(queue, submits, fence)?;
+            } else {
+                let lock = self.queue_lock.cast::<sdl3_sys::everything::SDL_Mutex>();
+                sdl3_sys::everything::SDL_LockMutex(lock);
+                let submitted = self.device.queue_submit2(queue, submits, fence);
+                sdl3_sys::everything::SDL_UnlockMutex(lock);
+                submitted?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Waits for the submission fence (per-submit completion).
+    fn wait_fence(&self) -> Result<()> {
+        // SAFETY: plain Vulkan call on this session's fence.
+        unsafe {
+            match self
+                .device
+                .wait_for_fences(&[self.fence], true, WAIT.as_nanos() as u64)
+            {
+                Ok(()) => Ok(()),
+                Err(vk::Result::TIMEOUT) => Err(VkAv1DecodeError::FenceTimeout),
+                Err(e) => Err(VkAv1DecodeError::Vulkan(e)),
+            }
+        }
+    }
+
+    /// Waits until the timeline semaphore reaches `value`.
+    fn wait_timeline(&self, value: u64) -> Result<()> {
+        // SAFETY: plain Vulkan call on this session's semaphore.
+        unsafe {
+            let semaphores = [self.semaphore];
+            let values = [value];
+            let wait = vk::SemaphoreWaitInfo::default()
+                .semaphores(&semaphores)
+                .values(&values);
+            match self.device.wait_semaphores(&wait, WAIT.as_nanos() as u64) {
+                Ok(()) => Ok(()),
+                Err(vk::Result::TIMEOUT) => Err(VkAv1DecodeError::Timeout),
+                Err(e) => Err(VkAv1DecodeError::Vulkan(e)),
+            }
+        }
+    }
+
+    /// Verification-only readback (the `#[ignore]` gate): copies plane 0 of
+    /// `image` into a host-visible linear image and returns its display rows
+    /// tightly packed. Mirrors the HEVC session's copy (decode-queue submits).
+    pub fn copy_plane0_to_host(&mut self, image: vk::Image) -> Result<Vec<u8>> {
+        let (width, height) = (self.coded.width, self.coded.height);
+        let (display_width, display_height) = (self.display.0 as usize, self.display.1 as usize);
+        // SAFETY: plain Vulkan calls on this session's device; every submit
+        // is fenced.
+        unsafe {
+            let staging = self.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R8_UNORM)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::LINEAR)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?;
+            let cleanup =
+                |device: &ash::Device, staging: vk::Image, memory: Option<vk::DeviceMemory>| {
+                    if let Some(memory) = memory {
+                        let _ = device.free_memory(memory, None);
+                    }
+                    device.destroy_image(staging, None);
+                };
+            let requirements = self.device.get_image_memory_requirements(staging);
+            let mem_props = self
+                .instance
+                .get_physical_device_memory_properties(self.physical_device);
+            let Some(memory_type) = find_memory_type(
+                &mem_props,
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .or_else(|| {
+                find_memory_type(
+                    &mem_props,
+                    requirements.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE,
+                )
+            }) else {
+                cleanup(&self.device, staging, None);
+                return unsupported("no host-visible memory type for the verify staging image");
+            };
+            let memory = match self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type),
+                None,
+            ) {
+                Ok(memory) => memory,
+                Err(e) => {
+                    cleanup(&self.device, staging, None);
+                    return Err(VkAv1DecodeError::Vulkan(e));
+                }
+            };
+            if let Err(e) = self.device.bind_image_memory(staging, memory, 0) {
+                cleanup(&self.device, staging, Some(memory));
+                return Err(VkAv1DecodeError::Vulkan(e));
+            }
+            let plane0 = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let ignored = vk::QUEUE_FAMILY_IGNORED;
+            let barrier = |img: vk::Image,
+                           range: vk::ImageSubresourceRange,
+                           src_stage: vk::PipelineStageFlags2,
+                           src_access: vk::AccessFlags2,
+                           dst_stage: vk::PipelineStageFlags2,
+                           dst_access: vk::AccessFlags2,
+                           old_layout: vk::ImageLayout,
+                           new_layout: vk::ImageLayout| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(dst_stage)
+                    .dst_access_mask(dst_access)
+                    .old_layout(old_layout)
+                    .new_layout(new_layout)
+                    .src_queue_family_index(ignored)
+                    .dst_queue_family_index(ignored)
+                    .image(img)
+                    .subresource_range(range)
+            };
+            let run = |commands: vk::CommandBuffer,
+                       barriers: &[vk::ImageMemoryBarrier2<'_>],
+                       copy: Option<vk::ImageCopy>| {
+                let device = &self.device;
+                device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+                device.begin_command_buffer(
+                    commands,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                if !barriers.is_empty() {
+                    device.cmd_pipeline_barrier2(
+                        commands,
+                        &vk::DependencyInfo::default().image_memory_barriers(barriers),
+                    );
+                }
+                if let Some(copy) = copy {
+                    device.cmd_copy_image(
+                        commands,
+                        image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        staging,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[copy],
+                    );
+                }
+                device.end_command_buffer(commands)?;
+                let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+                let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
+                device.reset_fences(&[self.fence])?;
+                self.submit2(self.queue, &[submit], self.fence)?;
+                self.wait_fence()
+            };
+            let copy = vk::ImageCopy {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                extent: vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            };
+            let result = (|| -> Result<()> {
+                let barriers = [
+                    barrier(
+                        image,
+                        plane0,
+                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                        vk::AccessFlags2::VIDEO_DECODE_READ_KHR,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_READ,
+                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    ),
+                    barrier(
+                        staging,
+                        color_range(),
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        vk::AccessFlags2::empty(),
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    ),
+                ];
+                run(self.commands, &barriers, Some(copy))?;
+                let barriers = [barrier(
+                    image,
+                    plane0,
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                )];
+                run(self.commands, &barriers, None)
+            })();
+            if let Err(e) = result {
+                cleanup(&self.device, staging, Some(memory));
+                return Err(e);
+            }
+            let layout = self.device.get_image_subresource_layout(
+                staging,
+                vk::ImageSubresource {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    array_layer: 0,
+                },
+            );
+            let mapped =
+                self.device
+                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
+            let base = mapped.cast::<u8>();
+            let mut plane = Vec::with_capacity(display_width * display_height);
+            for y in 0..display_height {
+                let start = layout.offset as usize + y * layout.row_pitch as usize;
+                // SAFETY: the staging image is HOST_COHERENT (or the fence
+                // above made the copy visible) and
+                // `start + display_width` is inside its allocation.
+                let row = std::slice::from_raw_parts(base.add(start), display_width);
+                plane.extend_from_slice(row);
+            }
+            let _ = self.device.unmap_memory(memory);
+            cleanup(&self.device, staging, Some(memory));
+            Ok(plane)
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: every handle below was made by this session and is freed
+        // exactly once, in reverse creation order (the HEVC session's Drop,
+        // adapted).
+        let _ = self.wait_timeline(self.signalled);
+        let _ = self.wait_fence();
+        unsafe {
+            let _ = self.device.unmap_memory(self.bitstream_memory);
+            self.device.destroy_buffer(self.bitstream_buffer, None);
+            let _ = self.device.free_memory(self.bitstream_memory, None);
+            for slot in self.output_images.iter().chain(self.dpb_images.iter()) {
+                self.device.destroy_image_view(slot.view, None);
+                self.device.destroy_image(slot.image, None);
+                let _ = self.device.free_memory(slot.memory, None);
+            }
+            self.device.destroy_fence(self.fence, None);
+            if self.copy_pool != self.pool {
+                self.device
+                    .free_command_buffers(self.copy_pool, &[self.copy_commands]);
+                self.device.destroy_command_pool(self.copy_pool, None);
+            } else {
+                self.device
+                    .free_command_buffers(self.copy_pool, &[self.copy_commands]);
+            }
+            self.device
+                .free_command_buffers(self.pool, &[self.commands]);
+            self.device.destroy_command_pool(self.pool, None);
+            self.device.destroy_semaphore(self.semaphore, None);
+            (self.video_queue.destroy_video_session_parameters_khr)(
+                self.device.handle(),
+                self.session_parameters,
+                ptr::null(),
+            );
+            (self.video_queue.destroy_video_session_khr)(
+                self.device.handle(),
+                self.video_session,
+                ptr::null(),
+            );
+            for memory in &self.session_memory {
+                let _ = self.device.free_memory(*memory, None);
+            }
+            if self.ownership.destroys_instance_device() {
+                self.device.destroy_device(None);
+                self.instance.destroy_instance(None);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::latency_bench::AV1_CLIP;
+    use crate::native_decode::Av1Parser;
+
+    fn clip_samples() -> Vec<Vec<u8>> {
+        crate::mp4::read(AV1_CLIP).unwrap().samples
+    }
+
+    fn first_picture() -> (Vec<u8>, Av1PictureInfo) {
+        let samples = clip_samples();
+        let au = samples[0].clone();
+        let mut parser = Av1Parser::new();
+        let info = parser.parse_access_unit(&au).unwrap();
+        (au, info)
+    }
+
+    /// Parses AUs 0..=index in order and returns AU `index`'s info (slot
+    /// snapshots are sequential, as a live parser would see them).
+    fn picture_at(index: usize) -> (Vec<u8>, Av1PictureInfo) {
+        let samples = clip_samples();
+        let mut parser = Av1Parser::new();
+        let mut info = None;
+        for au in &samples[..=index] {
+            info = Some(parser.parse_access_unit(au).unwrap());
+        }
+        (samples[index].clone(), info.expect("index in range"))
+    }
+
+    #[test]
+    fn std_params_mirror_the_clip_sequence_header() {
+        let (_au, info) = first_picture();
+        let params = &info.params;
+        let owned = OwnedStdAv1Params::build(params).unwrap();
+        eprintln!(
+            "vk_decode_av1 clip params: profile={} level={} max={}x{} bit_depth={} \
+             order_hint_bits={} timing={} film_grain={}",
+            params.seq_profile,
+            params.operating_points[0].seq_level_idx,
+            params.max_frame_width,
+            params.max_frame_height,
+            params.bit_depth,
+            params.order_hint_bits,
+            params.timing_info_present_flag,
+            params.film_grain_params_present,
+        );
+        assert_eq!(
+            owned.seq.seq_profile,
+            vk::native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN
+        );
+        assert_eq!(owned.seq.max_frame_width_minus_1, 1919);
+        assert_eq!(owned.seq.max_frame_height_minus_1, 1079);
+        assert_eq!(
+            owned.seq.frame_width_bits_minus_1,
+            params.frame_width_bits_minus_1
+        );
+        assert_eq!(
+            owned.seq.order_hint_bits_minus_1, 6,
+            "7 order-hint bits in the clip"
+        );
+        assert_eq!(owned.color_config.BitDepth, 8);
+        assert_eq!(owned.color_config.subsampling_x, 1, "4:2:0");
+        assert_eq!(owned.color_config.subsampling_y, 1, "4:2:0");
+        assert_eq!(
+            owned.color_config.color_primaries,
+            u32::from(params.color_primaries)
+        );
+        assert_eq!(
+            owned.seq.pTimingInfo.is_null(),
+            params.timing_info.is_none(),
+            "timing pointer follows the mirrored data"
+        );
+        assert!(!owned.seq.pColorConfig.is_null(), "color config fixed up");
+    }
+
+    #[test]
+    fn std_picture_mirrors_the_clip_frame_header() {
+        let (_au, info) = first_picture();
+        let owned = OwnedStdAv1Picture::build(&info).unwrap();
+        let frame = &info.frame;
+        eprintln!(
+            "vk_decode_av1 AU0 std pic: type={} order_hint={} refresh={:#x} primary={} \
+             tiles={}x{} base_q={} apply_grain={} update_grain={} seg_enabled={} \
+             film_ptr_null={}",
+            owned.picture.frame_type,
+            owned.picture.OrderHint,
+            owned.picture.refresh_frame_flags,
+            owned.picture.primary_ref_frame,
+            owned.tile_info.TileCols,
+            owned.tile_info.TileRows,
+            owned.quantization.base_q_idx,
+            frame.film_grain.apply_grain,
+            frame.film_grain.update_grain,
+            frame.segmentation.segmentation_enabled,
+            owned.picture.pFilmGrain.is_null(),
+        );
+        assert_eq!(
+            owned.picture.frame_type,
+            vk::native::StdVideoAV1FrameType_STD_VIDEO_AV1_FRAME_TYPE_KEY
+        );
+        assert_eq!(owned.picture.OrderHint, frame.order_hint as u8);
+        assert_eq!(
+            owned.picture.refresh_frame_flags, 0xFF,
+            "key frame refreshes all"
+        );
+        assert_eq!(owned.picture.primary_ref_frame, 7, "PRIMARY_REF_NONE");
+        assert_eq!(owned.picture.OrderHints, order_hints_u8(frame));
+        assert_eq!(
+            owned.picture.expectedFrameId, [0; 8],
+            "no frame ids in the clip"
+        );
+        assert_eq!(owned.tile_info.TileCols, 1);
+        assert_eq!(owned.tile_info.TileRows, 1);
+        assert_eq!(owned.mi_col_starts.len(), 2, "cols + sentinel");
+        assert_eq!(owned.mi_row_starts.len(), 2, "rows + sentinel");
+        assert!(
+            !owned.tile_info.pMiColStarts.is_null(),
+            "tile arrays fixed up"
+        );
+        assert_eq!(
+            owned.quantization.base_q_idx,
+            u8::try_from(frame.base_q_idx).unwrap()
+        );
+        assert_eq!(
+            owned.loop_filter.loop_filter_level,
+            frame.loop_filter.loop_filter_level
+        );
+        assert_eq!(
+            owned.segmentation.FeatureData,
+            frame.segmentation.feature_data
+        );
+        assert_eq!(
+            owned.picture.pFilmGrain.is_null(),
+            !(frame.film_grain.apply_grain || frame.film_grain.update_grain),
+            "film grain pointer follows apply/update"
+        );
+        assert!(!owned.picture.pTileInfo.is_null());
+        assert!(!owned.picture.pQuantization.is_null());
+        assert!(!owned.picture.pSegmentation.is_null());
+        assert!(!owned.picture.pLoopFilter.is_null());
+        assert!(!owned.picture.pGlobalMotion.is_null());
+    }
+
+    #[test]
+    fn tile_packing_addresses_tile_data_in_the_packed_buffer() {
+        let (au, info) = first_picture();
+        let mut packed = Vec::new();
+        let result = pack_av1_bitstream(&au, &info, &mut packed).unwrap();
+        assert_eq!(result.frame_header_offset, 0, "header OBU packed first");
+        assert_eq!(
+            packed.len(),
+            info.frame.header_obu_range.end - info.frame.header_obu_range.start,
+            "frame-OBU form packs the whole OBU once"
+        );
+        assert_eq!(result.tile_offsets.len(), 1, "clip AU0 is one tile");
+        let tile = &info.tile_groups[0].tiles[0];
+        let expect_offset = (tile.range.start - info.frame.header_obu_range.start) as u32;
+        assert_eq!(result.tile_offsets[0], expect_offset);
+        assert_eq!(
+            result.tile_sizes[0] as usize,
+            tile.range.end - tile.range.start
+        );
+        let at = result.tile_offsets[0] as usize;
+        let size = result.tile_sizes[0] as usize;
+        assert_eq!(
+            &packed[at..at + size],
+            &au[tile.range.clone()],
+            "packed bytes are the Phase-1 tile range verbatim"
+        );
+        // AU1 (inter) packs the same way.
+        let (au1, info1) = picture_at(1);
+        let mut packed1 = Vec::new();
+        let result1 = pack_av1_bitstream(&au1, &info1, &mut packed1).unwrap();
+        assert_eq!(result1.tile_offsets.len(), 1);
+        let tile1 = &info1.tile_groups[0].tiles[0];
+        let at1 = result1.tile_offsets[0] as usize;
+        assert_eq!(
+            &packed1[at1..at1 + result1.tile_sizes[0] as usize],
+            &au1[tile1.range.clone()]
+        );
+    }
+
+    #[test]
+    fn slot_mirror_refresh_and_resolution_follow_the_parser_snapshots() {
+        let (_au0, key) = first_picture();
+        let (_au1, mut inter) = picture_at(1);
+        let mut mirror = Av1SlotMirror::new(8);
+
+        // Keyframe: nothing resolves yet; refresh-all allocates one image and
+        // every slot names it with hint 0.
+        assert_eq!(mirror.resolve_ref_names(&key.frame), [-1; 7]);
+        let dpb0 = mirror
+            .allocate(&key.frame, &[])
+            .unwrap()
+            .expect("keyframe refreshes");
+        mirror.apply_refresh(&key.frame, dpb0);
+        for slot in 0..8 {
+            assert_eq!(mirror.dpb_of(slot), Some(dpb0), "slot {slot}");
+            assert_eq!(mirror.order_hint_of(slot), Some(0), "slot {slot}");
+        }
+        assert_eq!(mirror.resolve_ref_names(&key.frame), [dpb0 as i32; 7]);
+
+        // Inter (clip AU1): every name resolves to the keyframe image; the
+        // clip refreshes a subset — tweak to refresh slot 0 only and check
+        // only that slot moves, with the pre-refresh snapshot saved.
+        inter.frame.refresh_frame_flags = 0b1;
+        inter.frame.order_hint = 1;
+        assert_eq!(mirror.reference_dpbs(&inter.frame), vec![dpb0]);
+        let dpb1 = mirror
+            .allocate(&inter.frame, &mirror.reference_dpbs(&inter.frame))
+            .unwrap()
+            .expect("slot-0 refresh allocates");
+        assert_ne!(
+            dpb1, dpb0,
+            "a free image is preferred over a referenced one"
+        );
+        let saved_before = order_hints_u8(&inter.frame);
+        mirror.apply_refresh(&inter.frame, dpb1);
+        assert_eq!(mirror.dpb_of(0), Some(dpb1));
+        assert_eq!(mirror.order_hint_of(0), Some(1));
+        for slot in 1..8 {
+            assert_eq!(mirror.dpb_of(slot), Some(dpb0), "slot {slot} untouched");
+        }
+        let entry = mirror.entry(0).expect("slot 0 tracked");
+        assert_eq!(entry.frame_type, frame_type_raw(Av1FrameType::InterFrame));
+        assert_eq!(entry.saved_order_hints, saved_before);
+        assert_eq!(
+            entry.segmentation_enabled,
+            inter.frame.segmentation.segmentation_enabled
+        );
+    }
+
+    #[test]
+    fn slot_mirror_allocation_reuses_refreshed_only_then_exhausts() {
+        let (_au0, key) = first_picture();
+        let (_au1, mut inter) = picture_at(1);
+        // One-image pool: after the keyframe every slot holds the only image.
+        // An inter picture referencing it (as all names do) and refreshing
+        // slot 0 cannot allocate: the setup slot may not alias a reference.
+        let mut mirror = Av1SlotMirror::new(1);
+        let dpb0 = mirror.allocate(&key.frame, &[]).unwrap().unwrap();
+        mirror.apply_refresh(&key.frame, dpb0);
+        inter.frame.refresh_frame_flags = 0b1;
+        let refs = mirror.reference_dpbs(&inter.frame);
+        assert_eq!(refs, vec![dpb0]);
+        assert_eq!(
+            mirror.allocate(&inter.frame, &refs),
+            Err(VkAv1DecodeError::DpbExhausted)
+        );
+        // Refreshing nothing needs no allocation and never exhausts.
+        inter.frame.refresh_frame_flags = 0;
+        assert_eq!(mirror.allocate(&inter.frame, &refs), Ok(None));
+        // A two-image pool reuses the refreshed-only image when no image is
+        // free: slot 0 -> dpb1 refreshed, everything else -> dpb0, then a
+        // picture refreshing only slot 0's holders can take dpb1 only if it
+        // is not a current reference — with names pointing at slot 1 (dpb0)
+        // dpb1 is refreshed-only and is reused.
+        let mut mirror = Av1SlotMirror::new(2);
+        let dpb0 = mirror.allocate(&key.frame, &[]).unwrap().unwrap();
+        mirror.apply_refresh(&key.frame, dpb0);
+        inter.frame.refresh_frame_flags = 0b1;
+        let dpb1 = mirror
+            .allocate(&inter.frame, &mirror.reference_dpbs(&inter.frame))
+            .unwrap()
+            .unwrap();
+        mirror.apply_refresh(&inter.frame, dpb1);
+        // Names now resolve via slot 1 (dpb0) for LAST if we point it there.
+        inter.frame.ref_frame_indices = [1; 7];
+        let refs = mirror.reference_dpbs(&inter.frame);
+        assert_eq!(refs, vec![dpb0]);
+        let reused = mirror.allocate(&inter.frame, &refs).unwrap().unwrap();
+        assert_eq!(reused, dpb1, "refreshed-only image is reused");
+    }
+
+    #[test]
+    fn refusals_name_the_unmirrored_or_unrepresentable_field() {
+        let (_au, info) = first_picture();
+
+        // 10-bit / frame-id sequences refuse at open, naming the reason.
+        let mut ten_bit = info.params.clone();
+        ten_bit.bit_depth = 10;
+        assert!(matches!(
+            open_params(&ten_bit),
+            Err(VkAv1DecodeError::BadParams(why)) if why.contains("10-bit")
+        ));
+        let mut frame_ids = info.params.clone();
+        frame_ids.frame_id_numbers_present_flag = true;
+        assert!(matches!(
+            open_params(&frame_ids),
+            Err(VkAv1DecodeError::BadParams(why)) if why.contains("expectedFrameId")
+        ));
+
+        // Timing flag/data mismatch refuses at params build.
+        let mut timing = info.params.clone();
+        timing.timing_info_present_flag = true;
+        timing.timing_info = None;
+        assert!(matches!(
+            OwnedStdAv1Params::build(&timing),
+            Err(VkAv1DecodeError::BadParams(why)) if why.contains("timing_info")
+        ));
+
+        // Show-existing pictures refuse before any submit state exists.
+        let mut show_existing = info.clone();
+        show_existing.frame.show_existing_frame = true;
+        assert!(matches!(
+            check_picture_submittable(&show_existing, 1 << 20),
+            Err(VkAv1DecodeError::BadParams(why)) if why.contains("show_existing_frame")
+        ));
+
+        // Film-grain point counts beyond the std arrays refuse (only when
+        // the grain is actually linked, i.e. applied/updated).
+        let mut grain = info.clone();
+        grain.frame.film_grain.apply_grain = true;
+        grain.frame.film_grain.num_y_points = 15;
+        assert!(matches!(
+            OwnedStdAv1Picture::build(&grain),
+            Err(VkAv1DecodeError::BadParams(why)) if why.contains("film grain")
+        ));
+    }
+
+    /// The Phase 2 gate: decode the clip's first 30 access units natively
+    /// and compare the luma hash of the first complete pictures against the
+    /// software FFmpeg path (`media::VideoDecoder` with no hardware,
+    /// `Codec::Av1`). A device without video decode reports its caps and
+    /// returns — that is a probe result, not a pass. NEVER RUN HERE: this
+    /// host is banned from Vulkan decode execution.
+    #[test]
+    #[ignore = "needs a GPU with VK_KHR_video_decode_queue + VK_KHR_video_decode_av1; \
+                run with --ignored --nocapture on a suitable host (never the banned one)"]
+    fn vk_decode_av1_clip_luma_matches_ffmpeg() {
+        use sha2::{Digest, Sha256};
+        let samples = clip_samples();
+        let mut parser = Av1Parser::new();
+        let first = parser
+            .parse_access_unit(&samples[0])
+            .expect("first AU parses");
+        let params = first.params.clone();
+        eprintln!(
+            "vk_decode_av1 gate: profile={} level={} max={}x{} bit_depth={}",
+            params.seq_profile,
+            params.operating_points[0].seq_level_idx,
+            params.max_frame_width,
+            params.max_frame_height,
+            params.bit_depth,
+        );
+        let mut session = match Session::open(&params, 8 << 20) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("vk_decode_av1 gate: UNSUPPORTED here: {error}");
+                return;
+            }
+        };
+        eprintln!(
+            "vk_decode_av1 gate: mode={} dpb_format={} output_format={}",
+            session.mode(),
+            session.format.as_raw(),
+            session.output_format.as_raw()
+        );
+        const HASHED: usize = 5;
+        let mut vk_hashes: Vec<String> = Vec::new();
+        let mut parser = Av1Parser::new();
+        for (index, au) in samples.iter().take(30).enumerate() {
+            let info = parser
+                .parse_access_unit(au)
+                .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+            let decoded = session
+                .decode_picture(au, &info)
+                .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
+            if vk_hashes.len() < HASHED {
+                let plane = session
+                    .copy_plane0_to_host(decoded.output_image)
+                    .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
+                assert_eq!(
+                    plane.len(),
+                    (params.max_frame_width * params.max_frame_height) as usize,
+                    "tight display luma"
+                );
+                vk_hashes.push(format!("{:x}", Sha256::digest(&plane)));
+            }
+        }
+        assert_eq!(
+            vk_hashes.len(),
+            HASHED,
+            "first pictures hashed: {vk_hashes:?}"
+        );
+        match ffmpeg_luma_hashes(
+            &samples,
+            HASHED,
+            params.max_frame_width,
+            params.max_frame_height,
+        ) {
+            Some(ffmpeg_hashes) => {
+                eprintln!("vk_decode_av1 gate: native hashes  {vk_hashes:?}");
+                eprintln!("vk_decode_av1 gate: ffmpeg hashes  {ffmpeg_hashes:?}");
+                assert_eq!(vk_hashes, ffmpeg_hashes, "luma must match FFmpeg exactly");
+            }
+            None => {
+                eprintln!(
+                    "vk_decode_av1 gate: no FFmpeg luma reference available here; \
+                     native hashes (stability across runs not compared): {vk_hashes:?}"
+                );
+            }
+        }
+    }
+
+    /// Luma hashes (SHA-256 over tight display rows) of the first `count`
+    /// software-decoded AV1 pictures, or `None` when the software decoder
+    /// cannot run here.
+    fn ffmpeg_luma_hashes(
+        samples: &[Vec<u8>],
+        count: usize,
+        display_width: u32,
+        display_height: u32,
+    ) -> Option<Vec<String>> {
+        use sha2::{Digest, Sha256};
+        let mut decoder = crate::media::VideoDecoder::open(
+            crate::media::Codec::Av1,
+            crate::media::Hardware::None,
+            2,
+            false,
+        )
+        .ok()?;
+        let mut hashes = Vec::new();
+        let mut pts = 0i64;
+        for sample in samples {
+            if hashes.len() >= count {
+                break;
+            }
+            let mut status = decoder.send(sample, pts);
+            if status == crate::media::AGAIN {
+                while matches!(decoder.receive(), crate::media::Received::Frame(_)) {}
+                status = decoder.send(sample, pts);
+            }
+            pts += 1;
+            if status < 0 {
+                return None;
+            }
+            loop {
+                match decoder.receive() {
+                    crate::media::Received::Frame(frame) => {
+                        if hashes.len() < count {
+                            let info = frame.info();
+                            if info.data[0].is_null() || info.linesize[0] <= 0 {
+                                return None;
+                            }
+                            let rows = (info.height.max(0) as usize).min(display_height as usize);
+                            let width = (display_width as usize).min(info.linesize[0] as usize);
+                            let mut digest = Sha256::new();
+                            // SAFETY: the software frame's plane 0 is host
+                            // memory of linesize[0] x height, live while
+                            // `frame` is.
+                            unsafe {
+                                for y in 0..rows {
+                                    let start = info.data[0].add(y * info.linesize[0] as usize);
+                                    digest.update(std::slice::from_raw_parts(start, width));
+                                }
+                            }
+                            hashes.push(format!("{:x}", digest.finalize()));
+                        }
+                    }
+                    crate::media::Received::None => break,
+                    crate::media::Received::Error => return None,
+                }
+            }
+        }
+        (hashes.len() == count).then_some(hashes)
+    }
+}

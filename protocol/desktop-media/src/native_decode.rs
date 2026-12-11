@@ -39,6 +39,7 @@ pub mod hevc;
 pub mod poc;
 pub mod types;
 pub mod vk_decode;
+pub mod vk_decode_av1;
 pub mod vk_decode_hevc;
 
 pub use av1::Av1Parser;
@@ -48,15 +49,18 @@ pub use hdr::{DolbyVisionRaw, SeiMetadata};
 pub use hevc::HevcParser;
 pub use poc::{HevcPocState, Poc, PocState};
 pub use types::{
-    Av1DecoderModelInfo, Av1FrameInfo, Av1FrameType, Av1OperatingPoint, Av1PictureInfo,
-    Av1SeqParams, Av1TileGroupInfo, Av1TileInfo, Av1TileRange, Av1TimingInfo, Codec, CodecParams,
-    H264Params, H264VuiParams, HevcParams, HevcPictureInfo, HevcPpsRangeExtension,
-    HevcPpsSccExtension, HevcPredWeightTable, HevcProfileTierLevel, HevcRefPicListModification,
-    HevcScalingLists, HevcShortTermRefPicSet, HevcSliceInfo, HevcSpsRangeExtension,
-    HevcSpsSccExtension, HevcVpsParams, HevcVuiParams, MmcoOp, ParseError, PictureInfo, RefMarking,
-    RefPicListModification, SliceInfo, SliceKind,
+    Av1CdefInfo, Av1DecoderModelInfo, Av1FilmGrainInfo, Av1FrameInfo, Av1FrameType,
+    Av1GlobalMotionInfo, Av1LoopFilterInfo, Av1LoopRestorationInfo, Av1OperatingPoint,
+    Av1PictureInfo, Av1SegmentationInfo, Av1SeqParams, Av1TileGroupInfo, Av1TileInfo, Av1TileRange,
+    Av1TimingInfo, Codec, CodecParams, H264Params, H264VuiParams, HevcParams, HevcPictureInfo,
+    HevcPpsRangeExtension, HevcPpsSccExtension, HevcPredWeightTable, HevcProfileTierLevel,
+    HevcRefPicListModification, HevcScalingLists, HevcShortTermRefPicSet, HevcSliceInfo,
+    HevcSpsRangeExtension, HevcSpsSccExtension, HevcVpsParams, HevcVuiParams, MmcoOp, ParseError,
+    PictureInfo, RefMarking, RefPicListModification, SliceInfo, SliceKind,
 };
+#[cfg(target_os = "linux")]
 pub use vk_decode::{OutputLease, Session as VkVideoSession, VkDecodeError};
+pub use vk_decode_av1::{Av1SlotMirror, Session as VkAv1VideoSession, VkAv1DecodeError};
 pub use vk_decode_hevc::{HevcPocDpb, PocRef, Session as VkHevcVideoSession, VkHevcDecodeError};
 
 /// Stateful access-unit parser for the native decoders. One instance per stream; H.264
