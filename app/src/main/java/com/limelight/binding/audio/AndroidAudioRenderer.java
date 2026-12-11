@@ -564,16 +564,19 @@ public class AndroidAudioRenderer implements AudioRenderer {
     }
 
     /**
-     * Pushes the Bluetooth A/V-sync offset for this route to the video presentation seam: the routed
-     * kind decides Bluetooth, the AAudio stream's measured latency (0 = unavailable, every route
-     * today) decides how much. Wired and unmeasured routes push 0, which is the unchanged path.
+     * Pushes the Bluetooth A/V-sync candidate offset for this route to the video presentation seam:
+     * the routed kind decides Bluetooth, the AAudio stream's measured latency (0 = unavailable, every
+     * route today) decides how much. Wired and unmeasured routes push 0, which is the unchanged path.
+     * The seam latches what it applies at the first presented frame (AvSyncOffset), so a mid-stream
+     * route change only changes the candidate for the next stream; this logs that applied offset.
      */
     private void updateAvSyncOffset(int routedType) {
         int measuredMs = measuredLatencyMillis();
-        int previous = AvSyncOffset.currentOffsetMs();
-        int offset = AvSyncOffset.updateAvOffset(AudioDiagnostics.isBluetoothType(routedType), measuredMs);
-        if (offset != previous) {
-            LimeLog.info("Bluetooth A/V sync: video presentation offset " + offset +
+        int previousApplied = AvSyncOffset.appliedOffsetMs();
+        AvSyncOffset.updateAvOffset(AudioDiagnostics.isBluetoothType(routedType), measuredMs);
+        int applied = AvSyncOffset.appliedOffsetMs();
+        if (applied != previousApplied) {
+            LimeLog.info("Bluetooth A/V sync: video presentation offset " + applied +
                     " ms (measured output latency " + measuredMs + " ms, route " + routes + ")");
         }
     }
@@ -710,6 +713,8 @@ public class AndroidAudioRenderer implements AudioRenderer {
     public synchronized int setupEncoded(MoonBridge.AudioConfiguration audioConfiguration, int codec) {
         stopped = false;
         stopRequested = false;
+        // A fresh stream re-derives the offset in refreshRoute(); never carry a prior route's delay in.
+        AvSyncOffset.clearAvOffset();
         return encodedOutput.setup(audioConfiguration, codec);
     }
 

@@ -63,6 +63,38 @@ public class AvSyncOffsetTest {
         assertEquals(0L, AvSyncOffset.shiftedPresentationNs(0L));
     }
 
+    @Test public void theAppliedOffsetLatchesAtTheFirstPresentedFrame() {
+        AvSyncOffset.updateAvOffset(true, 150);
+        assertEquals(231_000_000L, AvSyncOffset.shiftedPresentationNs(101_000_000L));
+        // A mid-stream route change moves only the candidate: shown frames keep the latched
+        // shift, so timestamps stay in order (no 130 -> 0 release) and never jump (no 0 -> 130).
+        assertEquals(0, AvSyncOffset.updateAvOffset(false, 200));
+        assertEquals(130, AvSyncOffset.appliedOffsetMs());
+        assertEquals(232_000_000L, AvSyncOffset.shiftedPresentationNs(102_000_000L));
+        assertEquals(130, AvSyncOffset.updateAvOffset(true, 150));
+        assertEquals(233_000_000L, AvSyncOffset.shiftedPresentationNs(103_000_000L));
+        // The next stream (setup/teardown clears) re-derives from scratch.
+        AvSyncOffset.clearAvOffset();
+        assertEquals(0, AvSyncOffset.appliedOffsetMs());
+        assertEquals(104_000_000L, AvSyncOffset.shiftedPresentationNs(104_000_000L));
+    }
+
+    @Test public void theCandidateCanStillSettleBeforeTheFirstPresentedFrame() {
+        // Route resolution retries run before it is known: they may still move the applied offset.
+        AvSyncOffset.updateAvOffset(false, 200);
+        assertEquals(0, AvSyncOffset.appliedOffsetMs());
+        AvSyncOffset.updateAvOffset(true, 150);
+        assertEquals(130, AvSyncOffset.appliedOffsetMs());
+        assertEquals(231_000_000L, AvSyncOffset.shiftedPresentationNs(101_000_000L));
+    }
+
+    @Test public void anEpochZeroFrameDoesNotLatchTheAppliedOffset() {
+        AvSyncOffset.updateAvOffset(true, 150);
+        assertEquals(0L, AvSyncOffset.shiftedPresentationNs(0L));
+        AvSyncOffset.updateAvOffset(false, 200);
+        assertEquals(101_000_000L, AvSyncOffset.shiftedPresentationNs(101_000_000L));
+    }
+
     @Test public void bluetoothDeviceKindsAreDetectedForOutputRoutes() {
         assertTrue(AudioDiagnostics.isBluetoothType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP));
         assertTrue(AudioDiagnostics.isBluetoothType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO));
