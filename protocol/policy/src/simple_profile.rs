@@ -389,6 +389,8 @@ pub fn values(choices: Choices, capabilities: &Capabilities) -> Values {
         codec,
         hdr,
         adaptive_bitrate: choices.picture == Picture::SaveData,
+        // Adaptive quality belongs to the Picture row, not Smoothness: Save data alone turns the
+        // quality ladder on, including under Lowest delay, whose own keys are pacing and syncs.
         adaptive_quality: if choices.picture == Picture::SaveData {
             AdaptiveQuality::SavePower
         } else {

@@ -74,6 +74,49 @@ fn smoother_choices_pace_and_use_vrr_where_the_screen_has_it() {
 }
 
 #[test]
+fn lowest_delay_is_immediate_presentation_for_every_picture_and_hdr_choice() {
+    // The client half of the ultra-low pairing with the host's `lowest_latency` stream preset:
+    // latency pacing with VRR, V-Sync and fractional V-Sync off, on every Picture and HDR choice.
+    // Adaptive quality is the Picture row's own key, not Smoothness's: it stays off except when
+    // the player explicitly chose Save data, whose bitrate and quality lowering is that choice's
+    // whole meaning (the shared Android/desktop contract pins lowest-delay + save-data).
+    for capabilities in [plain_device(), hdr_device()] {
+        for picture in Picture::ALL {
+            for hdr in Hdr::ALL {
+                let choices = Choices { smoothness: Smoothness::LowestDelay, picture, hdr };
+                let wanted = values(choices, &capabilities);
+                assert_eq!(wanted.pacing, Pacing::Latency, "{choices:?}");
+                assert!(!wanted.vrr && !wanted.vsync && !wanted.fractional_vsync, "{choices:?}");
+                assert!(wanted.native_resolution && wanted.fps.is_none(), "{choices:?}");
+                assert!(
+                    wanted.latency_switches && wanted.drop_late_frames && !wanted.host_frame_times,
+                    "{choices:?}"
+                );
+                assert_eq!(wanted.real_vrr, None, "{choices:?}");
+                assert!(!wanted.reduce_refresh && !wanted.content_rate, "{choices:?}");
+                assert_eq!(wanted.codec, Codec::Auto, "{choices:?}");
+                let (bitrate, adaptive_bitrate, adaptive_quality) = match picture {
+                    Picture::Auto => (Bitrate::Default, false, AdaptiveQuality::Off),
+                    Picture::Best => (Bitrate::Factor(1500), false, AdaptiveQuality::Off),
+                    Picture::SaveData => (Bitrate::Factor(600), true, AdaptiveQuality::SavePower),
+                };
+                assert_eq!(wanted.bitrate, bitrate, "{choices:?}");
+                assert_eq!(wanted.adaptive_bitrate, adaptive_bitrate, "{choices:?}");
+                assert_eq!(wanted.adaptive_quality, adaptive_quality, "{choices:?}");
+            }
+        }
+    }
+    // The other smoothness choices keep Save data's quality ladder: only the Picture row owns it.
+    for smoothness in [Smoothness::Auto, Smoothness::Balanced, Smoothness::Smoothest] {
+        let save = values(Choices { smoothness, picture: Picture::SaveData, ..Choices::default() }, &hdr_device());
+        assert_eq!(save.adaptive_quality, AdaptiveQuality::SavePower, "{smoothness:?}");
+    }
+    // HDR still follows the HDR row and the chain, never the smoothness row.
+    assert!(values(Choices { smoothness: Smoothness::LowestDelay, ..Choices::default() }, &hdr_device()).hdr);
+    assert!(!values(Choices { smoothness: Smoothness::LowestDelay, hdr: Hdr::Off, ..Choices::default() }, &hdr_device()).hdr);
+}
+
+#[test]
 fn picture_quality_sets_the_bitrate_and_whether_it_falls() {
     let auto = values(Choices { picture: Picture::Auto, ..Choices::default() }, &hdr_device());
     assert_eq!(auto.bitrate, Bitrate::Default);
@@ -315,6 +358,15 @@ fn json_answers_the_apps_requests() {
     assert_eq!(lowest["ok"]["vrr"], false);
     assert_eq!(lowest["ok"]["vsync"], false);
     assert_eq!(lowest["ok"]["fractional_vsync"], false);
+
+    // Save data is the Picture row's explicit choice, so its quality ladder survives Lowest delay.
+    let lowest_save_data = ask(&json!({
+        "op": "values", "smoothness": "lowest-delay", "picture": "save-data", "hdr": "off",
+        "display": caps["display"], "decoder": caps["decoder"], "host": caps["host"]
+    }).to_string());
+    assert_eq!(lowest_save_data["ok"]["adaptive_quality"], "save-power");
+    assert_eq!(lowest_save_data["ok"]["adaptive_bitrate"], true);
+    assert_eq!(lowest_save_data["ok"]["bitrate"], json!({"mode": "factor", "milli": 600}));
 
     let recommended = ask(&json!({"op": "recommended", "display": caps["display"], "decoder": caps["decoder"], "host": caps["host"]}).to_string());
     assert_eq!(recommended["ok"], json!({"smoothness": "auto", "picture": "auto", "hdr": "auto"}));
