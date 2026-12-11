@@ -256,7 +256,7 @@ impl OwnedStdParams {
         pps_flags.set_entropy_coding_mode_flag(u32::from(h264.entropy_coding_mode_flag));
         pps_flags
             .set_pic_scaling_matrix_present_flag(u32::from(h264.pic_scaling_matrix_present_flag));
-        let mut owned = Self {
+        let owned = Self {
             sps: StdVideoH264SequenceParameterSet {
                 flags: sps_flags,
                 profile_idc: params.profile_idc,
