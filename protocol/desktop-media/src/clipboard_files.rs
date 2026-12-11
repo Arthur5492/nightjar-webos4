@@ -184,6 +184,13 @@ pub fn configure_wayland_data_control() {
     }
 }
 
+/// One pipe reader's outcome: the buffer it fills and the receiver its completion signals on.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type PipeReader = Option<(
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    std::sync::mpsc::Receiver<()>,
+)>;
+
 /// Runs `cmd` to completion or kills it after `timeout`, draining both pipes on reader
 /// threads (1 MiB kept each) so a hung `osascript`/`wl-paste` never blocks the caller or a
 /// full pipe. `None` on spawn failure or timeout. Run from the clipboard paths' own callers;
@@ -264,7 +271,7 @@ fn run_with_timeout(
         }
     };
     let deadline = started + timeout;
-    let collect = |reader: Option<(Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>)>| {
+    let collect = |reader: PipeReader| {
         match reader {
             Some((kept, reader)) => {
                 match reader

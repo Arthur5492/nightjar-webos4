@@ -440,7 +440,7 @@ impl Launcher {
             }
             // Portrait art: its baked blurred wash masked in the art rect, never a full-bleed
             // slice of the cover; with no wash registered the page's ambient carries it.
-            Some(art::Source::Hero(texture, size)) => {
+            Some(art::Source::Hero(texture, _size)) => {
                 let ambient_id = host.and_then(|h| h.ambient.get(&app_i32)).map(|t| t.id());
                 match crate::ambient::hero_wash_texture(
                     ctx,
