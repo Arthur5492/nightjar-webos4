@@ -504,15 +504,13 @@ pub unsafe fn frames_context(
             None
         };
         let mut status = av_hwframe_ctx_init(context.hw_frames_ctx);
-        if status < 0 {
-            if let Some(allocated) = allocated {
-                // The driver refused the mutable/sampled ask: restore FFmpeg's own values and
-                // make the context once more, so such a driver keeps decoding through the copy
-                // path exactly as before. A second failure falls through to the error below.
-                restore_default_frames(vulkan, allocated);
-                note(&format!("vulkan video: mutable/sampled frames unavailable (error {status}); using default allocation"));
-                status = av_hwframe_ctx_init(context.hw_frames_ctx);
-            }
+        if status < 0 && let Some(allocated) = allocated {
+            // The driver refused the mutable/sampled ask: restore FFmpeg's own values and
+            // make the context once more, so such a driver keeps decoding through the copy
+            // path exactly as before. A second failure falls through to the error below.
+            restore_default_frames(vulkan, allocated);
+            note(&format!("vulkan video: mutable/sampled frames unavailable (error {status}); using default allocation"));
+            status = av_hwframe_ctx_init(context.hw_frames_ctx);
         }
         if status < 0 {
             av_buffer_unref(&mut context.hw_frames_ctx);
