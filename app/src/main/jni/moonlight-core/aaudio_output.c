@@ -87,6 +87,9 @@ typedef struct {
     aaudio_result_t (*AAudioStream_requestStop)(AAudioStream*);
     aaudio_result_t (*AAudioStream_close)(AAudioStream*);
     aaudio_result_t (*AAudioStream_waitForStateChange)(AAudioStream*, aaudio_stream_state_t, aaudio_stream_state_t*, int64_t);
+    // Optional like waitForStateChange, and absent from libaaudio.so on current Android (no such
+    // symbol in the NDK 27/29 <aaudio/AAudio.h>): dlsym yields NULL and the query answers 0.
+    int32_t (*AAudioStream_getLatencyMillis)(AAudioStream*);
     AudioQueue queue;
     atomic_bool stopped;
     uint32_t rate;
@@ -285,6 +288,7 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeOpenAudio(JNIEnv* en
     AUDIO_FUNCTIONS(AUDIO_LOAD)
 #undef AUDIO_LOAD
     output->AAudioStream_waitForStateChange = dlsym(output->library, "AAudioStream_waitForStateChange");
+    output->AAudioStream_getLatencyMillis = dlsym(output->library, "AAudioStream_getLatencyMillis");
     // API 32: without it AAudio cannot place surround channels, and AudioTrack plays the stream.
     void (*setChannelMask)(AAudioStreamBuilder*, int32_t) = dlsym(output->library, "AAudioStreamBuilder_setChannelMask");
     if (channels != 2 && (!setChannelMask || channelMask <= 0)) goto failed;
@@ -458,6 +462,19 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(JNIEnv* e
     jintArray result = (*env)->NewIntArray(env, 13);
     if (result) (*env)->SetIntArrayRegion(env, result, 0, 13, stats);
     return result;
+}
+
+// The stream's measured output latency in milliseconds, for the Java side's Bluetooth A/V-sync
+// offset. 0 whenever it is unavailable (no such symbol in libaaudio, no stream, or a non-positive
+// answer): the caller treats 0 as unknown and delays video by nothing.
+JNIEXPORT jint JNICALL
+Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioLatencyMillis(JNIEnv* env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
+    AudioOutput* output = (AudioOutput*)(intptr_t)handle;
+    if (!output || !output->stream || !output->AAudioStream_getLatencyMillis) return 0;
+    int32_t latency = output->AAudioStream_getLatencyMillis(output->stream);
+    return latency > 0 ? latency : 0;
 }
 
 // The device buffer, sized for hardware xruns only: the callback keeps it full, with silence if it must,

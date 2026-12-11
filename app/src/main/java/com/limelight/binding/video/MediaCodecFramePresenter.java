@@ -8,6 +8,7 @@ import android.os.SystemClock;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.binding.audio.AvSyncOffset;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -576,9 +577,15 @@ final class MediaCodecFramePresenter {
             // suppresses OnFrameRenderedListener and pacing on Qualcomm C2 (Rubylight #176).
             r.videoDecoder.releaseOutputBuffer(index, true);
         } else {
-            r.videoDecoder.releaseOutputBuffer(index, current == null ? presentationTimeNs :
-                    current.drawsFrameWarp() ? current.releaseFrame(presentationTimeNs, r.vulkanHelper.frameWarpPtsUs(index)) :
-                            current.releaseFrame(presentationTimeNs));
+            // Bluetooth A/V sync: a constant shift of the shown frame's presentation timestamp (0 on
+            // wired routes and whenever no latency is measured, so the timestamp is unchanged then).
+            // Every pacing mode's planned time, and the latency/in-flight accounting of it, stays as
+            // computed; only SurfaceFlinger presentation moves, by the same amount for every frame.
+            // The epoch-0 branch above is reached before this, so that fallback is never shifted.
+            long shiftedNs = AvSyncOffset.shiftedPresentationNs(presentationTimeNs);
+            r.videoDecoder.releaseOutputBuffer(index, current == null ? shiftedNs :
+                    current.drawsFrameWarp() ? current.releaseFrame(shiftedNs, r.vulkanHelper.frameWarpPtsUs(index)) :
+                            current.releaseFrame(shiftedNs));
         }
     }
 }
