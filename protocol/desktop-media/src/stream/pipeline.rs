@@ -1050,11 +1050,13 @@ impl Decoder {
                 }
             }
         }
-        // Native Vulkan Video (default off): only `NIGHTJAR_NATIVE_DECODER=1`, only
-        // 8-bit 4:2:0 unpacked H.264/HEVC/AV1 (HEVC 10-bit Main10 and AV1 10-bit stay excluded until the
-        // presenter can sample 10-bit pictures), and only once the presenter can sample
-        // the session's images on the renderer's Vulkan device
-        // (`vk_direct::presenter_wired`, and this pipeline built with that device —
+        // Native Vulkan Video (default off): only `NIGHTJAR_NATIVE_DECODER=1`, unpacked
+        // 4:2:0 H.264/HEVC/AV1 at 8 or 10 bits — 10-bit is admitted wherever the presenter
+        // matrix accepts the session's two-plane depth (`vk_direct::rung_eligible` no
+        // longer gates on depth; the session probe refuses visibly where the driver does
+        // not offer the format), and HLG pictures refuse visibly in the rung — and only
+        // once the presenter can sample the session's images on the renderer's Vulkan
+        // device (`vk_direct::presenter_wired`, and this pipeline built with that device —
         // `Hardware::Auto`/`Vulkan` carry the SDL GPU device on Linux). An
         // otherwise-eligible stream that cannot run refuses here, visibly, and takes
         // the FFmpeg ladder below; nothing decodes on the GPU then.
@@ -1109,7 +1111,6 @@ impl Decoder {
             }
             if env_on
                 && supported
-                && !ten_bit
                 && !chroma444
                 && setup.chroma_packing == 0
                 && !self.vk_refused
@@ -1373,6 +1374,10 @@ impl VideoDecoder for Decoder {
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             self.vk_direct = None;
+        }
+        #[cfg(windows)]
+        {
+            self.d3d12_direct = None;
         }
         #[cfg(target_os = "linux")]
         {

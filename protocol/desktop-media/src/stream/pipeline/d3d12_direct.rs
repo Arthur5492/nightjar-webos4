@@ -33,6 +33,14 @@ use crate::native_decode::{Codec, Parser};
 /// declaring the native session stalled and falling back to FFmpeg (the VT/Vulkan bound).
 const SILENT_STALL_US: u64 = 1_500_000;
 
+/// Arms the silent-stall clock for a submit that produced no picture (here: a
+/// `PipelineFull` drop) unless it is already running: the 1.5 s bound runs from the
+/// first picture-less submit, and repeated drops must not restart it or the stall
+/// would never fire. Pure so the predicate is testable without a session.
+fn arm_stall(since: Option<u64>, started_us: u64) -> Option<u64> {
+    since.or(Some(started_us))
+}
+
 /// Whether the presenter can show native D3D12VA pictures: `upload_d3d12` in the
 /// presenter waits the lease's fence, opens its shared handle on the presenter D3D11
 /// device and copies slice 0 into the video texture. That branch exists on Windows
@@ -233,6 +241,11 @@ impl D3d12Direct {
             Err(DecodeFail::Full) => {
                 // Every output resource is shown already: drop this AU (counted), next one
                 // retries. The DPB was not touched (the reservation precedes marking).
+                // This submit produced no picture, so it arms the silent-stall clock
+                // (mirroring the Vulkan rung): if every output stays shown — the
+                // presenter wedged — the 1.5 s bound falls back to FFmpeg instead of
+                // dropping frames forever.
+                self.stall_since_us = arm_stall(self.stall_since_us, started);
                 self.shared
                     .counters
                     .replaced
@@ -398,5 +411,15 @@ mod tests {
     #[test]
     fn stall_bound_is_the_shared_one_and_a_half_seconds() {
         assert_eq!(SILENT_STALL_US, 1_500_000);
+    }
+
+    #[test]
+    fn a_picture_less_submit_arms_the_stall_clock_once() {
+        // A PipelineFull drop (or any no-picture submit) arms the clock at its start;
+        // a second drop must not restart it, or a wedged presenter would defer the
+        // 1.5 s FFmpeg fallback indefinitely.
+        assert_eq!(arm_stall(None, 1_000), Some(1_000));
+        assert_eq!(arm_stall(Some(1_000), 2_500), Some(1_000), "already armed: keep");
+        assert_eq!(arm_stall(Some(1_000), 9_999), Some(1_000));
     }
 }

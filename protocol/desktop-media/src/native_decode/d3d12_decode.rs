@@ -24,11 +24,20 @@
 //! `media::Picture::D3d12Video`; the presenter waits the lease's fence ([`OutputLease::wait`]),
 //! opens [`OutputLease::shared_handle`] as an `ID3D11Texture2D` on the presenter device (same
 //! adapter) and copies slice 0 into its video texture, feeding the same copied-D3D11VA
-//! downstream (the held-direct branch stays `SharedFrame`/`media::Frame`-only). The one
-//! Phase-3 limitation carried over: a reference picture's lease shares its DPB slot resource, so
-//! DPB eviction can reuse a still-leased slot (see [`OutputLease`]).
+//! downstream (the held-direct branch stays `SharedFrame`/`media::Frame`-only). Every
+//! picture — reference or not — decodes into its DPB slot and is then copied into a
+//! distinct leased transient output (see [`OutputLease`]), so DPB eviction can never
+//! overwrite a picture the presenter still shows: the copy runs only after the decode
+//! fence completes, and the slot is reusable the moment that copy has been submitted.
+//! The copy cannot ride the video-decode command list (the windows crate's
+//! `ID3D12VideoDecodeCommandList` vtable offers `DecodeFrame`/`ResourceBarrier` but no
+//! texture copy), so it runs on a separate direct list after a bounded CPU fence wait
+//! for the decode — the staging-reuse wait below already serializes submits on fence
+//! completion, so this adds no queue-jump a Vulkan-style session does not also pay.
 
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use super::dpb::{Dpb, DpbError, RefLists};
 use super::types::{Codec, CodecParams, ParseError, PictureInfo, SliceKind};
@@ -387,8 +396,52 @@ fn open_params(params: &CodecParams) -> Result<(u8, u8, u32, u32, u32, u32)> {
     ))
 }
 
-/// Number of transient (non-reference) output resources in the ring behind the DPB slots.
-const TRANSIENT_OUTPUTS: usize = 4;
+/// Tracks the session fence value most recently signalled, so staging-buffer reuse can
+/// wait the previous submit before overwriting it (the single mapped upload buffer is
+/// read asynchronously by the GPU until its fence completes). Pure, so the wait-or-not
+/// decision is testable without a GPU; `None` until the first submit, when the wait is
+/// zero-cost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SubmittedFence(Option<u64>);
+
+impl SubmittedFence {
+    /// The fence value a reusing submit must wait first, or `None` if nothing is
+    /// outstanding (no submit yet).
+    fn wait_target(self) -> Option<u64> {
+        self.0
+    }
+
+    /// Records a just-signalled fence value as the outstanding submit.
+    fn record(&mut self, value: u64) {
+        self.0 = Some(value);
+    }
+}
+
+/// Number of transient output resources behind the DPB slots: one per slot plus two, so
+/// every shown picture can lease a distinct transient while decoding continues into the
+/// DPB (see the module header's presenter bridge). Pure.
+fn transient_output_count(dpb_slots: usize) -> usize {
+    dpb_slots + 2
+}
+
+/// First unleased transient-ring entry at or after `next` (lease counters live beside the
+/// DPB resources in `counters[base..base + count]`), or `None` when every transient is
+/// leased — the `PipelineFull` decision, made before any DPB state is touched. Pure
+/// apart from the counters themselves.
+fn pick_transient_from(
+    counters: &[Arc<AtomicUsize>],
+    base: usize,
+    count: usize,
+    next: usize,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    (0..count).find_map(|step| {
+        let index = base + (next + step) % count;
+        (counters[index].load(Ordering::Acquire) == 0).then_some(index)
+    })
+}
 /// Bitstream upload-buffer capacity; one access unit's packed slices must fit.
 const BITSTREAM_CAPACITY: u64 = 16 << 20;
 /// Bounded fence wait for [`Session::wait`] (mirrors `vk_decode`'s gate).
@@ -475,12 +528,12 @@ mod session_impl {
         })
     }
 
-    /// A presenter's lease on one decoded output resource: while any lease of a resource is
-    /// alive the transient ring never reuses it. `fence_value` is the session fence value the
-    /// decode submit signalled (the caller waits via [`Session::wait`]); pixels are final at
-    /// that value. Reference pictures lease their DPB slot resource (see the module header's
-    /// presenter-gap note — DPB eviction of a leased slot is a documented Phase-3 limitation
-    /// until the presenter leases distinct outputs).
+    /// A presenter's lease on one decoded output resource: while any lease of a transient
+    /// is alive the transient ring never reuses it. `fence_value` is the session fence value
+    /// the transient-copy submit signalled — pixels in the transient are final at that
+    /// value (the decode fence completed before the copy was even submitted; see the
+    /// module header). The lease never aliases a DPB slot, so eviction/reuse of the slot
+    /// the picture decoded into cannot overwrite a shown picture.
     pub struct OutputLease {
         resource: ID3D12Resource,
         device: ID3D12Device,
@@ -530,8 +583,10 @@ mod session_impl {
             }
         }
 
-        /// The decoded picture's resource (NV12/P010, coded extent). Its state after the decode
-        /// submit is `VIDEO_DECODE_READ` for reference pictures, `COMMON` for transient ones.
+        /// The decoded picture's transient resource (NV12/P010, coded extent), copied from
+        /// the DPB slot after decode. Its state after the copy submit is `COMMON` — the
+        /// state the pre-transient-copy design left transient outputs in, unchanged for the
+        /// presenter's shared-handle open.
         pub fn resource(&self) -> &ID3D12Resource {
             &self.resource
         }
@@ -569,6 +624,8 @@ mod session_impl {
         DecodeWrite,
         DecodeRead,
         Common,
+        CopySource,
+        CopyDest,
     }
 
     impl ResourceState {
@@ -577,32 +634,41 @@ mod session_impl {
                 Self::DecodeWrite => D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE,
                 Self::DecodeRead => D3D12_RESOURCE_STATE_VIDEO_DECODE_READ,
                 Self::Common => D3D12_RESOURCE_STATE_COMMON,
+                Self::CopySource => D3D12_RESOURCE_STATE_COPY_SOURCE,
+                Self::CopyDest => D3D12_RESOURCE_STATE_COPY_DEST,
             }
         }
     }
 
-    /// A live D3D12VA H.264 session: device + video device, video-decode queue, decoder +
-    /// decoder heap (DPB), slot/transient resource pools, one upload bitstream buffer and one
-    /// fence signalled per picture. Not thread-safe; one session per stream, in-order submits.
-    /// Creating the session touches the GPU driver (device/decoder creation); decoding through
-    /// it is the ignored-test path only in this wave.
+    /// A live D3D12VA H.264 session: device + video device, video-decode queue (plus the
+    /// direct queue the DPB-to-transient copy runs on), decoder + decoder heap (DPB),
+    /// slot/transient resource pools, one upload bitstream buffer and one fence signalled
+    /// per submit. Not thread-safe; one session per stream, in-order submits. Creating the
+    /// session touches the GPU driver (device/decoder creation); decoding through it is
+    /// the ignored-test path only in this wave.
     pub struct Session {
         #[allow(dead_code)]
         video_device: mf::ID3D12VideoDevice,
         device: ID3D12Device,
         queue: ID3D12CommandQueue,
+        copy_queue: ID3D12CommandQueue,
         decoder: mf::ID3D12VideoDecoder,
         decoder_heap: mf::ID3D12VideoDecoderHeap,
         fence: ID3D12Fence,
         fence_next: u64,
+        /// Last signalled fence value: the staging buffer (and, during the copy, the DPB
+        /// slot) may not be overwritten until the GPU passes it.
+        last_fence: SubmittedFence,
         feedback: u32,
         #[allow(dead_code)]
         configuration: mf::D3D12_VIDEO_DECODE_CONFIGURATION,
         dpb: Dpb,
-        /// DPB slot resources first (`dpb.capacity()`), then [`TRANSIENT_OUTPUTS`] ring entries.
+        /// DPB slot resources first (`dpb.capacity()`), then the transient ring
+        /// (`transient_count` entries, [`transient_output_count`]).
         resources: Vec<ID3D12Resource>,
         states: Vec<ResourceState>,
         counters: Vec<Arc<AtomicUsize>>,
+        transient_count: usize,
         next_transient: usize,
         bitstream: ID3D12Resource,
         bitstream_mapped: *mut u8,
@@ -704,6 +770,20 @@ mod session_impl {
                 },
                 "CreateCommandQueue(VIDEO_DECODE)",
             )?;
+            // The DPB-to-transient copy runs here: a video-decode list cannot record a
+            // texture copy, and this session's copy is submitted only after the decode
+            // fence has completed on the CPU (see `decode_picture`).
+            let copy_queue: ID3D12CommandQueue = win(
+                unsafe {
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        Priority: 0,
+                        Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                        NodeMask: 0,
+                    })
+                },
+                "CreateCommandQueue(DIRECT)",
+            )?;
             let decoder: mf::ID3D12VideoDecoder = win(
                 unsafe {
                     video_device.CreateVideoDecoder(&mf::D3D12_VIDEO_DECODER_DESC {
@@ -732,11 +812,14 @@ mod session_impl {
                 },
                 "CreateVideoDecoderHeap",
             )?;
-            // Resource pools: DPB slots (references + coincident reference output), then the
-            // transient ring. Heap-flag SHARED so leases can export NT handles (presenter gap).
-            let count = dpb.capacity() + TRANSIENT_OUTPUTS;
+            // Resource pools: DPB slots first (created in VIDEO_DECODE_WRITE, the output
+            // state `DecodeFrame` writes), then the transient ring (created in COMMON,
+            // moved to COPY_DEST only around its copy-in). Heap-flag SHARED on both so
+            // leases can export NT handles for the presenter.
+            let transient_count = transient_output_count(dpb.capacity());
+            let count = dpb.capacity() + transient_count;
             let mut resources = Vec::with_capacity(count);
-            for _ in 0..count {
+            for _ in 0..dpb.capacity() {
                 let mut resource: Option<ID3D12Resource> = None;
                 win(
                     unsafe {
@@ -749,10 +832,31 @@ mod session_impl {
                             &mut resource,
                         )
                     },
-                    "CreateCommittedResource(pool texture)",
+                    "CreateCommittedResource(DPB slot texture)",
                 )?;
                 resources.push(resource.ok_or_else(|| {
-                    D3d12DecodeError::Windows("pool texture creation returned no resource".into())
+                    D3d12DecodeError::Windows("DPB slot creation returned no resource".into())
+                })?);
+            }
+            for _ in 0..transient_count {
+                let mut resource: Option<ID3D12Resource> = None;
+                win(
+                    unsafe {
+                        device.CreateCommittedResource(
+                            &default_heap(),
+                            D3D12_HEAP_FLAG_SHARED,
+                            &texture_desc(width, height, format),
+                            D3D12_RESOURCE_STATE_COMMON,
+                            None,
+                            &mut resource,
+                        )
+                    },
+                    "CreateCommittedResource(transient texture)",
+                )?;
+                resources.push(resource.ok_or_else(|| {
+                    D3d12DecodeError::Windows(
+                        "transient texture creation returned no resource".into(),
+                    )
                 })?);
             }
             let mut bitstream: Option<ID3D12Resource> = None;
@@ -803,20 +907,25 @@ mod session_impl {
                 unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) },
                 "CreateFence",
             )?;
+            let mut states = vec![ResourceState::DecodeWrite; dpb.capacity()];
+            states.resize(count, ResourceState::Common);
             Ok(Self {
                 video_device,
                 device,
                 queue,
+                copy_queue,
                 decoder,
                 decoder_heap,
                 fence,
                 fence_next: 0,
+                last_fence: SubmittedFence::default(),
                 feedback: 0,
                 configuration,
-                states: vec![ResourceState::DecodeWrite; count],
+                states,
                 counters: (0..count).map(|_| Arc::new(AtomicUsize::new(0))).collect(),
                 resources,
                 dpb,
+                transient_count,
                 next_transient: 0,
                 bitstream,
                 bitstream_mapped: mapped.cast::<u8>(),
@@ -828,11 +937,12 @@ mod session_impl {
         }
 
         fn pick_transient(&self) -> Option<usize> {
-            let base = self.dpb.capacity();
-            (0..TRANSIENT_OUTPUTS).find_map(|step| {
-                let index = base + (self.next_transient + step) % TRANSIENT_OUTPUTS;
-                (self.counters[index].load(Ordering::Acquire) == 0).then_some(index)
-            })
+            pick_transient_from(
+                &self.counters,
+                self.dpb.capacity(),
+                self.transient_count,
+                self.next_transient,
+            )
         }
 
         fn prune_retired(&mut self) {
@@ -863,11 +973,18 @@ mod session_impl {
             });
         }
 
-        /// Decodes one access unit (`au` + its Phase-1 `info`) and returns its lease. Reference
-        /// lists are Phase 1's DPB defaults (minus the current slot, which DPB allocation may
-        /// have evicted); the picture is placed in the DPB after its lists are taken, matching
-        /// the stateless contract. No wait happens here — the caller waits via
-        /// [`Session::wait`] if it needs the pixels (the GPU-test path does).
+        /// Decodes one access unit (`au` + its Phase-1 `info`) and returns its lease on a
+        /// transient output copied from the picture's DPB slot. Reference lists are Phase
+        /// 1's DPB defaults (minus the current slot, which DPB allocation may have evicted);
+        /// the picture is placed in the DPB after its lists are taken, matching the
+        /// stateless contract. Two bounded fence waits happen here, both inside the
+        /// session so callers never race its staging/slot reuse: before the new AU is
+        /// staged into the single upload buffer, the previous submit's fence is waited
+        /// (zero-cost when nothing is outstanding); after the decode submit, its fence is
+        /// waited before the DPB-to-transient copy is submitted (the copy cannot ride the
+        /// video-decode list — see the module header). The caller waits the returned
+        /// lease's fence via [`OutputLease::wait`] (the presenter does; [`Session::wait`]
+        /// stays available for fence values the session signalled).
         pub fn decode_picture(&mut self, au: &[u8], info: &PictureInfo) -> Result<OutputLease> {
             let h264 = info
                 .params
@@ -894,12 +1011,18 @@ mod session_impl {
                     "access unit packs to {padded} bytes, over the {BITSTREAM_CAPACITY}-byte bitstream buffer"
                 ));
             }
-            // Reserve the output before the DPB mutates: a PipelineFull return leaves no trace.
-            let transient_index = (!info.is_reference)
-                .then(|| self.pick_transient())
-                .flatten();
-            if !info.is_reference && transient_index.is_none() {
-                return Err(D3d12DecodeError::PipelineFull);
+            // Reserve the transient output before anything mutates: a PipelineFull return
+            // leaves no trace (DPB untouched, no fence waited on, staging untouched) —
+            // every picture now leases a transient, reference ones included.
+            let transient_index = self
+                .pick_transient()
+                .ok_or(D3d12DecodeError::PipelineFull)?;
+            // Serialize staging reuse on GPU completion: the previous submit may still be
+            // reading the single mapped upload buffer, so wait its fence (bounded,
+            // [`Session::wait`]) before overwriting it below. Zero-cost when no submit is
+            // outstanding (first picture).
+            if let Some(previous) = self.last_fence.wait_target() {
+                self.wait(previous)?;
             }
             let lists = self.dpb.default_ref_lists(
                 info.frame_num,
@@ -907,14 +1030,11 @@ mod session_impl {
                 u32::from(info.num_ref_idx_l1_active),
             );
             let slot_index = self.dpb.apply_picture(info)?;
-            if let Some(index) = transient_index {
-                self.next_transient = (index - self.dpb.capacity() + 1) % TRANSIENT_OUTPUTS;
-            }
-            let output_index = if info.is_reference {
-                slot_index
-            } else {
-                transient_index.expect("reserved above")
-            };
+            self.next_transient =
+                (transient_index - self.dpb.capacity() + 1) % self.transient_count;
+            // Every picture decodes into its DPB slot (the `CurrPic` surface in the pic
+            // params); the lease below is the transient copied from it after decode.
+            let output_index = slot_index;
             // SAFETY: staging buffer is ours, upload-heap, mapped for the session's life; this
             // call is the only writer.
             unsafe {
@@ -1043,13 +1163,11 @@ mod session_impl {
                 ConversionArguments: mf::D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS::default(),
             };
             unsafe { list.DecodeFrame(&self.decoder, &output, &input) };
-            // Post-decode barrier: reference outputs become readable references; transient
-            // outputs return to COMMON for sampling/sharing.
-            let after = if info.is_reference {
-                ResourceState::DecodeRead
-            } else {
-                ResourceState::Common
-            };
+            // Post-decode barrier: the DPB slot becomes VIDEO_DECODE_READ — readable as a
+            // reference by later decodes, and the state the copy below transitions it from
+            // (COPY_SOURCE) and back to, reference picture or not (a non-reference slot is
+            // DPB-transient occupant bookkeeping; no reference list ever names it).
+            let after = ResourceState::DecodeRead;
             let mut after_barriers = Vec::new();
             Self::transition(
                 &mut after_barriers,
@@ -1060,14 +1178,13 @@ mod session_impl {
             if !after_barriers.is_empty() {
                 unsafe { list.ResourceBarrier(&after_barriers) };
             }
-            win(unsafe { list.Close() }, "video command list Close")?;
-            let command_list: ID3D12CommandList = win(list.cast(), "cast to ID3D12CommandList")?;
-            unsafe {
-                self.queue
-                    .ExecuteCommandLists(&[Some(command_list.clone())])
-            };
-            // Release the ManuallyDrop clones taken for the argument structs (DecodeFrame has
-            // copied them into the recording; the execute above owns the list's references).
+            // Capture the Close result, release every ManuallyDrop clone unconditionally,
+            // then propagate: an early `?` on Close leaked one clone per argument/barrier.
+            let close = win(unsafe { list.Close() }, "video command list Close");
+            // Release the ManuallyDrop clones taken for the argument structs (DecodeFrame
+            // has copied them into the recording, and ResourceBarrier likewise; dropping
+            // the recording clones here releases exactly those, once, whether or not the
+            // list is executed).
             // SAFETY: each ManuallyDrop below holds the single clone taken for argument
             // recording; dropping it releases exactly that clone, once.
             unsafe {
@@ -1084,25 +1201,152 @@ mod session_impl {
                 // SAFETY: as above — one clone per barrier, dropped once.
                 unsafe { std::mem::ManuallyDrop::drop(&mut transition.pResource) };
             }
+            close?;
+            let command_list: ID3D12CommandList = win(list.cast(), "cast to ID3D12CommandList")?;
+            unsafe {
+                self.queue
+                    .ExecuteCommandLists(&[Some(command_list.clone())])
+            };
             self.fence_next += 1;
-            let fence_value = self.fence_next;
+            let decode_fence_value = self.fence_next;
             win(
-                unsafe { self.queue.Signal(&self.fence, fence_value) },
+                unsafe { self.queue.Signal(&self.fence, decode_fence_value) },
                 "queue Signal",
             )?;
-            self.retired.push((allocator, command_list, fence_value));
+            self.last_fence.record(decode_fence_value);
+            self.retired
+                .push((allocator, command_list, decode_fence_value));
             for &slot in &reference_slots {
                 self.states[slot] = ResourceState::DecodeRead;
             }
             self.states[output_index] = after;
-            self.counters[output_index].fetch_add(1, Ordering::AcqRel);
-            // SAFETY: the pool resource is live on this device; GetDesc is a plain read.
-            let desc = unsafe { self.resources[output_index].GetDesc() };
+
+            // Transient copy (HIGH-3): the lease must never alias the DPB slot, or the
+            // next allocation that evicts this slot would overwrite a picture still being
+            // shown. The copy cannot ride the video-decode list (its vtable has no texture
+            // copy — see the module header), so it is submitted on the direct queue after
+            // a bounded CPU wait for the decode fence. Barrier states are the ones this
+            // module already records for pool resources: the slot leaves decode in
+            // VIDEO_DECODE_READ (above) and re-enters it after the copy; the transient
+            // rests in COMMON and visits COPY_DEST only around the copy-in — the GPU
+            // test's readback list transitions a decoded resource the same way
+            // (DecodeRead -> COMMON -> COPY_SOURCE there; a single DecodeRead ->
+            // COPY_SOURCE transition here, the direct pair). Because the copy is
+            // submitted only once the decode fence completed, no later decode can reuse
+            // the slot before the copy has read it, and the slot is then free for DPB
+            // reuse regardless of the transient's lease.
+            self.wait(decode_fence_value)?;
+            let copy_allocator: ID3D12CommandAllocator = win(
+                unsafe {
+                    self.device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                },
+                "CreateCommandAllocator(DIRECT)",
+            )?;
+            let copy_list: ID3D12GraphicsCommandList = win(
+                unsafe {
+                    self.device.CreateCommandList(
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &copy_allocator,
+                        None::<&ID3D12PipelineState>,
+                    )
+                },
+                "CreateCommandList(DIRECT)",
+            )?;
+            let mut copy_barriers = Vec::new();
+            Self::transition(
+                &mut copy_barriers,
+                &self.resources[output_index],
+                ResourceState::DecodeRead,
+                ResourceState::CopySource,
+            );
+            Self::transition(
+                &mut copy_barriers,
+                &self.resources[transient_index],
+                ResourceState::Common,
+                ResourceState::CopyDest,
+            );
+            unsafe { copy_list.ResourceBarrier(&copy_barriers) };
+            let mut src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(self.resources[output_index].clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            let mut dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(
+                    self.resources[transient_index].clone(),
+                )),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            unsafe { copy_list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+            let mut copy_after_barriers = Vec::new();
+            Self::transition(
+                &mut copy_after_barriers,
+                &self.resources[output_index],
+                ResourceState::CopySource,
+                ResourceState::DecodeRead,
+            );
+            Self::transition(
+                &mut copy_after_barriers,
+                &self.resources[transient_index],
+                ResourceState::CopyDest,
+                ResourceState::Common,
+            );
+            unsafe { copy_list.ResourceBarrier(&copy_after_barriers) };
+            // Same Close discipline as the decode list: capture, drop the ManuallyDrop
+            // clones (copy locations and barriers — CopyTextureRegion/ResourceBarrier
+            // copied them into the recording), then propagate.
+            let copy_close = win(unsafe { copy_list.Close() }, "copy command list Close");
+            // SAFETY: each holds the single clone taken above for recording, dropped once.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut src.pResource);
+                std::mem::ManuallyDrop::drop(&mut dst.pResource);
+            }
+            for barrier in copy_barriers
+                .iter_mut()
+                .chain(copy_after_barriers.iter_mut())
+            {
+                // SAFETY: `barrier` is one we built above; its Transition union arm is live.
+                let transition = unsafe {
+                    &mut *ptr::addr_of_mut!(barrier.Anonymous.Transition)
+                        .cast::<D3D12_RESOURCE_TRANSITION_BARRIER>()
+                };
+                // SAFETY: as above — one clone per barrier, dropped once.
+                unsafe { std::mem::ManuallyDrop::drop(&mut transition.pResource) };
+            }
+            copy_close?;
+            let copy_command_list: ID3D12CommandList =
+                win(copy_list.cast(), "cast copy list to ID3D12CommandList")?;
+            unsafe {
+                self.copy_queue
+                    .ExecuteCommandLists(&[Some(copy_command_list.clone())])
+            };
+            self.fence_next += 1;
+            let fence_value = self.fence_next;
+            win(
+                unsafe { self.copy_queue.Signal(&self.fence, fence_value) },
+                "copy queue Signal",
+            )?;
+            self.last_fence.record(fence_value);
+            self.retired
+                .push((copy_allocator, copy_command_list, fence_value));
+            // The slot is restored to DecodeRead by the copy's after-barriers (already the
+            // tracked state); the transient rests in COMMON for the presenter's open.
+            self.states[transient_index] = ResourceState::Common;
+            self.counters[transient_index].fetch_add(1, Ordering::AcqRel);
+            // SAFETY: the transient resource is live on this device; GetDesc is a plain read.
+            let desc = unsafe { self.resources[transient_index].GetDesc() };
             Ok(OutputLease {
-                resource: self.resources[output_index].clone(),
+                resource: self.resources[transient_index].clone(),
                 device: self.device.clone(),
                 fence: self.fence.clone(),
-                counters: self.counters[output_index].clone(),
+                counters: self.counters[transient_index].clone(),
                 fence_value,
                 width: desc.Width.min(u64::from(u32::MAX)) as u32,
                 height: desc.Height,
@@ -1235,12 +1479,8 @@ mod session_impl {
             )
             .expect("copy list");
             let mut barriers = Vec::new();
-            Session::transition(
-                &mut barriers,
-                &lease.resource,
-                ResourceState::DecodeRead,
-                ResourceState::Common,
-            );
+            // The lease resource is the session's transient output, resting in COMMON
+            // after its copy-in — no DecodeRead transition applies to it any more.
             // COMMON -> COPY_SOURCE for the copy source.
             let mut copy_barrier = D3D12_RESOURCE_BARRIER::default();
             copy_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1308,6 +1548,52 @@ mod tests {
         // Session::wait and OutputLease::wait share this bound (the presenter's fence wait
         // must never block the presenting thread indefinitely on a wedged decode device).
         assert_eq!(WAIT, std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn staging_reuse_waits_nothing_until_a_submit_is_outstanding() {
+        // HIGH-2: the first submit stages with no wait at all; every later submit waits
+        // exactly the most recently signalled fence before overwriting the staging buffer.
+        let mut last = SubmittedFence::default();
+        assert_eq!(last.wait_target(), None, "no outstanding submit, no wait");
+        last.record(1);
+        assert_eq!(last.wait_target(), Some(1));
+        last.record(2);
+        assert_eq!(last.wait_target(), Some(2), "tracks the latest submit only");
+    }
+
+    #[test]
+    fn transient_ring_is_sized_slots_plus_two() {
+        assert_eq!(transient_output_count(1), 3);
+        assert_eq!(transient_output_count(4), 6);
+        assert_eq!(transient_output_count(16), 18);
+    }
+
+    #[test]
+    fn transient_pick_skips_leased_takes_returned_and_reports_full() {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+        // Two DPB-slot counters in front of a 3-entry transient ring (base 2).
+        let counters: Vec<Arc<AtomicUsize>> =
+            (0..5).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let pick = |next: usize| pick_transient_from(&counters, 2, 3, next);
+        assert_eq!(pick(0), Some(2), "first free transient");
+        assert_eq!(pick(1), Some(3), "round-robin hint honoured");
+        counters[2].fetch_add(1, AtomicOrdering::AcqRel);
+        assert_eq!(pick(0), Some(3), "leased transient is skipped");
+        counters[3].fetch_add(1, AtomicOrdering::AcqRel);
+        counters[4].fetch_add(1, AtomicOrdering::AcqRel);
+        assert_eq!(pick(0), None, "every transient leased: PipelineFull");
+        counters[3].fetch_sub(1, AtomicOrdering::AcqRel);
+        assert_eq!(
+            pick(0),
+            Some(3),
+            "a returned (dropped lease) transient is taken"
+        );
+        assert_eq!(
+            pick_transient_from(&counters, 2, 0, 0),
+            None,
+            "empty ring is full"
+        );
     }
 
     #[test]
