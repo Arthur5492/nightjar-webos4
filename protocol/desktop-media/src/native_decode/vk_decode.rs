@@ -42,6 +42,47 @@ const EXTENSIONS: [&CStr; 3] = [
 ];
 /// The two-plane 8-bit 4:2:0 format FFmpeg's Vulkan pictures use and the presenter samples.
 pub(super) const PREFERRED_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+/// The two-plane 10-bit 4:2:0 format of the parameters' depth: the same constant FFmpeg's
+/// Vulkan pictures use (`vulkan_video::device::picture_format(true, false)`) and the
+/// presenter samples as `R16`/`R16G16` planes.
+pub(super) const PREFERRED_FORMAT_10BIT: vk::Format =
+    vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+
+/// The two-plane 4:2:0 format a session of `ten_bit` depth must offer and produce: the
+/// probed output format must be exactly this (see [`pick_preferred_format`]).
+pub(super) fn preferred_format(ten_bit: bool) -> vk::Format {
+    if ten_bit {
+        PREFERRED_FORMAT_10BIT
+    } else {
+        PREFERRED_FORMAT
+    }
+}
+
+/// Whether `format` is the 10-bit two-plane 4:2:0 format ([`PREFERRED_FORMAT_10BIT`]).
+pub(super) fn ten_bit_two_plane_format(format: vk::Format) -> bool {
+    format == PREFERRED_FORMAT_10BIT
+}
+
+/// Bytes per luma sample of a two-plane 4:2:0 picture of `format`'s depth (16-bit words,
+/// samples in the high bits, for the 10-bit format; bytes for the 8-bit one).
+pub(super) fn plane0_bytes_per_sample(format: vk::Format) -> usize {
+    if ten_bit_two_plane_format(format) {
+        2
+    } else {
+        1
+    }
+}
+
+/// The single-plane staging format a copy of plane 0 of a picture of `format`'s depth
+/// lands in: `R16_UNORM` for 10-bit, `R8_UNORM` for 8-bit (the plane formats the copy
+/// path and the presenter's probe use).
+pub(super) fn plane0_staging_format(format: vk::Format) -> vk::Format {
+    if ten_bit_two_plane_format(format) {
+        vk::Format::R16_UNORM
+    } else {
+        vk::Format::R8_UNORM
+    }
+}
 /// Per-picture timeline wait, matching the verification gate's bound.
 pub(super) const WAIT: Duration = Duration::from_secs(5);
 
@@ -57,7 +98,7 @@ pub enum VkDecodeError {
     Parse(ParseError),
     /// The software DPB could not place the picture.
     Dpb(DpbError),
-    /// Session parameters this phase refuses (non-H.264, not 8-bit 4:2:0, parameter-set change).
+    /// Session parameters this phase refuses (non-H.264, not 8-/10-bit 4:2:0, parameter-set change).
     BadParams(&'static str),
     /// Every output image is leased to a presenter-held picture: decoding this access unit
     /// would overwrite a picture still on screen, so the caller drops it and retries with the
@@ -116,18 +157,23 @@ pub(super) fn unsupported<T>(why: impl Into<String>) -> Result<T> {
     Err(VkDecodeError::Unsupported(why.into()))
 }
 
-/// The session parameters every open checks first: H.264, 8-bit 4:2:0, the SPS/PPS ids the
-/// session parameters carry, the coded extent the picture pools are made at, and the
-/// frame-number width the software DPB is sized with.
+/// The session parameters every open checks first: H.264, 8- or 10-bit 4:2:0 at one depth
+/// for luma and chroma, the SPS/PPS ids the session parameters carry, the coded extent the
+/// picture pools are made at, and the frame-number width the software DPB is sized with.
 fn open_params(params: &CodecParams) -> Result<(u8, u8, vk::Extent2D, u32)> {
     if params.codec != super::types::Codec::H264 {
         return Err(VkDecodeError::BadParams(
             "only H.264 sessions open in Phase 2",
         ));
     }
-    if params.chroma_format_idc != 1 || params.bit_depth_luma != 8 || params.bit_depth_chroma != 8 {
+    let depth_ok = matches!(
+        (params.bit_depth_luma, params.bit_depth_chroma),
+        (8, 8) | (10, 10)
+    );
+    if params.chroma_format_idc != 1 || !depth_ok {
         return Err(VkDecodeError::BadParams(
-            "only 8-bit 4:2:0 H.264 opens in Phase 2",
+            "only 8- or 10-bit 4:2:0 H.264 opens in Phase 2 \
+             (one depth for luma and chroma; other depths and chroma are refused here)",
         ));
     }
     let h264 = params.h264.as_ref().ok_or(VkDecodeError::BadParams(
@@ -1559,9 +1605,10 @@ impl Session {
     }
 
     /// Per-plane views of a decode picture image: plane 0 as `R8`, plane 1 as `R8G8`
-    /// (8-bit 4:2:0). This is the zero-copy sampling endpoint a future presenter binds
-    /// directly — no copy between decode and draw. The caller owns the views and destroys
-    /// them with the device.
+    /// (8-bit 4:2:0), or `R16`/`R16G16` for a 10-bit session (its output format's depth,
+    /// the plane formats the copy path uses). This is the zero-copy sampling endpoint a
+    /// future presenter binds directly — no copy between decode and draw. The caller owns
+    /// the views and destroys them with the device.
     pub fn plane_views(&self, image: vk::Image) -> Result<[vk::ImageView; 2]> {
         // SAFETY: plain Vulkan calls on this session's device.
         unsafe {
@@ -1581,9 +1628,14 @@ impl Session {
                     None,
                 )
             };
+            let (plane0, plane1) = if ten_bit_two_plane_format(self.output_format) {
+                (vk::Format::R16_UNORM, vk::Format::R16G16_UNORM)
+            } else {
+                (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM)
+            };
             Ok([
-                plane(vk::Format::R8_UNORM, vk::ImageAspectFlags::PLANE_0)?,
-                plane(vk::Format::R8G8_UNORM, vk::ImageAspectFlags::PLANE_1)?,
+                plane(plane0, vk::ImageAspectFlags::PLANE_0)?,
+                plane(plane1, vk::ImageAspectFlags::PLANE_1)?,
             ])
         }
     }
@@ -1870,17 +1922,21 @@ impl Session {
     /// host-visible linear image and returns its display rows tightly packed. The image is
     /// returned to the decode-destination layout before returning. When the copy queue is a
     /// different family than the decode queue, the release/acquire barrier pair runs around
-    /// the copy (each half on its own queue, fenced in between).
+    /// the copy (each half on its own queue, fenced in between). Rows are
+    /// `display_width * plane0_bytes_per_sample(output_format)` bytes: 1-byte samples for
+    /// 8-bit, 2-byte (16-bit, samples in the high bits) for 10-bit — the layout an FFmpeg
+    /// P010 software plane 0 has in memory, rows tight here, linesize-padded there.
     pub fn copy_plane0_to_host(&mut self, image: vk::Image) -> Result<Vec<u8>> {
         let (width, height) = (self.coded.width, self.coded.height);
         let (display_width, display_height) = (self.display.0 as usize, self.display.1 as usize);
+        let sample_bytes = plane0_bytes_per_sample(self.output_format);
         let same_family = self.copy_family == self.queue_family;
         // SAFETY: plain Vulkan calls on this session's device; every submit is fenced.
         unsafe {
             let staging = self.device.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(vk::Format::R8_UNORM)
+                    .format(plane0_staging_format(self.output_format))
                     .extent(vk::Extent3D {
                         width,
                         height,
@@ -2147,12 +2203,13 @@ impl Session {
                 self.device
                     .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
             let base = mapped.cast::<u8>();
-            let mut plane = Vec::with_capacity(display_width * display_height);
+            let row_bytes = display_width * sample_bytes;
+            let mut plane = Vec::with_capacity(row_bytes * display_height);
             for y in 0..display_height {
                 let start = layout.offset as usize + y * layout.row_pitch as usize;
                 // SAFETY: the staging image is HOST_COHERENT (or the fence above made the
-                // copy visible) and `start + display_width` is inside its allocation.
-                let row = std::slice::from_raw_parts(base.add(start), display_width);
+                // copy visible) and `start + row_bytes` is inside its allocation.
+                let row = std::slice::from_raw_parts(base.add(start), row_bytes);
                 plane.extend_from_slice(row);
             }
             let _ = self.device.unmap_memory(memory);
@@ -2483,7 +2540,54 @@ unsafe fn probe_formats(
     }
 }
 
-/// [`probe_formats`] for an already-built `profile` (the HEVC session's open).
+/// The two-plane 4:2:0 format a probed `profile`'s depths require: both components at
+/// 8 bits take [`PREFERRED_FORMAT`], both at 10 bits [`PREFERRED_FORMAT_10BIT`]; any other
+/// pairing (including an empty depth flags word) has no sampler-visible format, so the
+/// probe refuses it as unsupported rather than picking a format the presenter cannot draw.
+fn preferred_format_for_profile(profile: &vk::VideoProfileInfoKHR<'_>) -> Option<vk::Format> {
+    let depth8 = vk::VideoComponentBitDepthFlagsKHR::TYPE_8;
+    let depth10 = vk::VideoComponentBitDepthFlagsKHR::TYPE_10;
+    if profile.luma_bit_depth == depth8 && profile.chroma_bit_depth == depth8 {
+        Some(PREFERRED_FORMAT)
+    } else if profile.luma_bit_depth == depth10 && profile.chroma_bit_depth == depth10 {
+        Some(PREFERRED_FORMAT_10BIT)
+    } else {
+        None
+    }
+}
+
+/// An owned copy of a probed format's properties: the full record rides along because
+/// `image_create_flags` is a must-include set for images of the format (dropping them
+/// faults some drivers).
+fn owned_format_properties(
+    format: &vk::VideoFormatPropertiesKHR<'_>,
+) -> vk::VideoFormatPropertiesKHR<'static> {
+    let mut owned = vk::VideoFormatPropertiesKHR::default();
+    owned.format = format.format;
+    owned.component_mapping = format.component_mapping;
+    owned.image_create_flags = format.image_create_flags;
+    owned.image_type = format.image_type;
+    owned.image_tiling = format.image_tiling;
+    owned.image_usage_flags = format.image_usage_flags;
+    owned
+}
+
+/// The probed format that is exactly `preferred` carrying `required` usage, or `None`:
+/// the sampled output (and a coincident DPB/output image) must be the two-plane format
+/// of the profile's depth, so a driver whose caps list lacks it is refused as
+/// unsupported here instead of producing a picture the presenter cannot sample.
+fn pick_preferred_format(
+    formats: &[vk::VideoFormatPropertiesKHR<'_>],
+    required: vk::ImageUsageFlags,
+    preferred: vk::Format,
+) -> Option<vk::VideoFormatPropertiesKHR<'static>> {
+    formats
+        .iter()
+        .find(|format| format.format == preferred && format.image_usage_flags.contains(required))
+        .map(owned_format_properties)
+}
+
+/// [`probe_formats`] for an already-built `profile` (the HEVC/AV1 sessions' open).
 ///
 /// # Safety
 /// `physical` must belong to the instance behind `instance_fns`.
@@ -2503,30 +2607,30 @@ pub(super) unsafe fn probe_formats_for_profile(
     unsafe {
         let dst = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::TRANSFER_SRC;
         let sampled = dst | vk::ImageUsageFlags::SAMPLED;
-        // The preferred two-plane format first, then any format carrying the required
-        // usage; the full properties ride along because their image_create_flags are a
-        // must-include set for images of the format (dropping them faults some drivers).
+        // The DPB pick prefers the two-plane format of the profile's depth, then any
+        // format carrying the required usage (a DPB image is never presented, so its
+        // format may differ) — the full properties ride along (see
+        // `owned_format_properties`). The output picks are strict instead
+        // (`pick_preferred_format`): a leased output, or a coincident image serving as
+        // one, must be exactly that format or the presenter cannot sample it, so a caps
+        // list without it ends here as unsupported (`Ok(None)` below).
+        let preferred = preferred_format_for_profile(profile);
         let pick = |formats: &[vk::VideoFormatPropertiesKHR], required: vk::ImageUsageFlags| {
             formats
                 .iter()
                 .find(|format| {
-                    format.format == PREFERRED_FORMAT && format.image_usage_flags.contains(required)
+                    preferred == Some(format.format) && format.image_usage_flags.contains(required)
                 })
                 .or_else(|| {
                     formats
                         .iter()
                         .find(|format| format.image_usage_flags.contains(required))
                 })
-                .map(|format| {
-                    let mut owned = vk::VideoFormatPropertiesKHR::default();
-                    owned.format = format.format;
-                    owned.component_mapping = format.component_mapping;
-                    owned.image_create_flags = format.image_create_flags;
-                    owned.image_type = format.image_type;
-                    owned.image_tiling = format.image_tiling;
-                    owned.image_usage_flags = format.image_usage_flags;
-                    owned
-                })
+                .map(owned_format_properties)
+        };
+        let pick_output = |formats: &[vk::VideoFormatPropertiesKHR],
+                           required: vk::ImageUsageFlags| {
+            preferred.and_then(|want| pick_preferred_format(formats, required, want))
         };
         let distinct_cap =
             decode_flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT);
@@ -2535,7 +2639,9 @@ pub(super) unsafe fn probe_formats_for_profile(
         if distinct_cap {
             let dpb = video_formats_for_profile(instance_fns, physical, profile, dst)?;
             let out = video_formats_for_profile(instance_fns, physical, profile, sampled)?;
-            if let (Some(dpb_props), Some(out_props)) = (pick(&dpb, dst), pick(&out, sampled)) {
+            if let (Some(dpb_props), Some(out_props)) =
+                (pick(&dpb, dst), pick_output(&out, sampled))
+            {
                 return Ok(Some((dpb_props, out_props, OutputMode::Distinct)));
             }
             eprintln!(
@@ -2548,7 +2654,7 @@ pub(super) unsafe fn probe_formats_for_profile(
         if coincide_cap {
             let sampled_formats =
                 video_formats_for_profile(instance_fns, physical, profile, sampled)?;
-            if let Some(props) = pick(&sampled_formats, sampled) {
+            if let Some(props) = pick_output(&sampled_formats, sampled) {
                 return Ok(Some((props, props, OutputMode::Coincide)));
             }
             eprintln!(
@@ -2695,6 +2801,108 @@ mod tests {
         assert_eq!(std_level_idc(60), Some(16));
         assert_eq!(std_level_idc(99), None);
         assert_eq!(std_level_idc(0), None);
+    }
+
+    #[test]
+    fn a_profiles_depths_pick_the_two_plane_format_of_that_depth() {
+        let profile = |luma, chroma| {
+            vk::VideoProfileInfoKHR::default()
+                .luma_bit_depth(luma)
+                .chroma_bit_depth(chroma)
+        };
+        let (d8, d10) = (
+            vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
+            vk::VideoComponentBitDepthFlagsKHR::TYPE_10,
+        );
+        assert!(
+            preferred_format_for_profile(&profile(d8, d8)) == Some(PREFERRED_FORMAT),
+            "8-bit profile -> 8-bit two-plane"
+        );
+        assert!(
+            preferred_format_for_profile(&profile(d10, d10)) == Some(PREFERRED_FORMAT_10BIT),
+            "10-bit profile -> 10-bit two-plane"
+        );
+        assert!(preferred_format(false) == PREFERRED_FORMAT);
+        assert!(preferred_format(true) == PREFERRED_FORMAT_10BIT);
+        assert!(ten_bit_two_plane_format(PREFERRED_FORMAT_10BIT));
+        assert!(!ten_bit_two_plane_format(PREFERRED_FORMAT));
+        assert_eq!(plane0_bytes_per_sample(PREFERRED_FORMAT), 1);
+        assert_eq!(plane0_bytes_per_sample(PREFERRED_FORMAT_10BIT), 2);
+        assert!(plane0_staging_format(PREFERRED_FORMAT) == vk::Format::R8_UNORM);
+        assert!(plane0_staging_format(PREFERRED_FORMAT_10BIT) == vk::Format::R16_UNORM);
+        // Mixed or absent depths have no presenter-visible format.
+        let empty = vk::VideoComponentBitDepthFlagsKHR::empty();
+        for (luma, chroma) in [(d8, d10), (d10, d8), (empty, empty), (d10, empty)] {
+            assert!(
+                preferred_format_for_profile(&profile(luma, chroma)).is_none(),
+                "mixed or absent depths pick no format"
+            );
+        }
+    }
+
+    #[test]
+    fn the_output_pick_requires_the_preferred_format_with_the_usage() {
+        let props = |format, usage| {
+            let mut p = vk::VideoFormatPropertiesKHR::default();
+            p.format = format;
+            p.image_usage_flags = usage;
+            p
+        };
+        let sampled = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::SAMPLED;
+        let dst_only = sampled & !vk::ImageUsageFlags::SAMPLED;
+        let formats = vec![
+            props(PREFERRED_FORMAT, sampled),
+            props(PREFERRED_FORMAT_10BIT, dst_only),
+            props(PREFERRED_FORMAT_10BIT, sampled),
+        ];
+        assert!(
+            pick_preferred_format(&formats, sampled, PREFERRED_FORMAT_10BIT).map(|p| p.format)
+                == Some(PREFERRED_FORMAT_10BIT),
+            "the 10-bit format carrying the sampled usage, not the dst-only one"
+        );
+        assert!(
+            pick_preferred_format(&formats, sampled, PREFERRED_FORMAT).map(|p| p.format)
+                == Some(PREFERRED_FORMAT)
+        );
+        // A caps list without the preferred format (usage-carrying or not) refuses.
+        let lacking = vec![props(PREFERRED_FORMAT, sampled)];
+        assert!(
+            pick_preferred_format(&lacking, sampled, PREFERRED_FORMAT_10BIT).is_none(),
+            "no 10-bit two-plane format offered -> unsupported, never a substitute"
+        );
+        assert!(
+            pick_preferred_format(&formats[..2], sampled, PREFERRED_FORMAT_10BIT).is_none(),
+            "preferred format without the required usage does not count"
+        );
+    }
+
+    #[test]
+    fn open_params_accept_equal_8_and_10_bit_depths_only() {
+        let (_au, info) = first_picture();
+        let at_depth = |luma: u8, chroma: u8| {
+            let mut params = info.params.clone();
+            params.bit_depth_luma = luma;
+            params.bit_depth_chroma = chroma;
+            open_params(&params)
+        };
+        assert!(at_depth(8, 8).is_ok(), "8-bit opens");
+        assert!(at_depth(10, 10).is_ok(), "10-bit opens at the same depths");
+        for (luma, chroma) in [(10, 8), (8, 10), (12, 12), (0, 0)] {
+            assert!(
+                matches!(at_depth(luma, chroma), Err(VkDecodeError::BadParams(_))),
+                "{luma}/{chroma}-bit refuses"
+            );
+        }
+        let mut not420 = info.params.clone();
+        not420.chroma_format_idc = 3;
+        not420.bit_depth_luma = 10;
+        not420.bit_depth_chroma = 10;
+        assert!(
+            matches!(open_params(&not420), Err(VkDecodeError::BadParams(_))),
+            "10-bit non-4:2:0 refuses"
+        );
     }
 
     #[test]
@@ -2867,8 +3075,9 @@ mod tests {
                     .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
                 assert_eq!(
                     plane.len(),
-                    (params.display_width * params.display_height) as usize,
-                    "tight display luma"
+                    (params.display_width * params.display_height) as usize
+                        * plane0_bytes_per_sample(session.output_format),
+                    "tight display luma rows (2 bytes/sample at 10-bit)"
                 );
                 vk_hashes.push(format!("{:x}", Sha256::digest(&plane)));
             }
@@ -2953,7 +3162,11 @@ mod tests {
     }
 
     /// Luma hashes (SHA-256 over tight display rows) of the first `count` software-decoded
-    /// pictures, or `None` when the software decoder cannot run in this environment.
+    /// pictures, or `None` when the software decoder cannot run in this environment. The
+    /// bundled clip is 8-bit, so the hash compare this feeds is exercised 8-bit only; for
+    /// a 10-bit software frame the rows below are still read tight at 2 bytes/sample (the
+    /// frame's stored plane-0 layout), but equality with the Vulkan `R16` copy is not
+    /// claimed — the `G10X6` to `R16` UNORM conversion may differ in the low bits.
     fn ffmpeg_luma_hashes(
         samples: &[Vec<u8>],
         count: usize,
@@ -2992,7 +3205,9 @@ mod tests {
                                 return None;
                             }
                             let rows = (info.height.max(0) as usize).min(display_height as usize);
-                            let width = (display_width as usize).min(info.linesize[0] as usize);
+                            let sample_bytes = if info.ten_bit != 0 { 2 } else { 1 };
+                            let width = (display_width as usize * sample_bytes)
+                                .min(info.linesize[0] as usize);
                             let mut digest = Sha256::new();
                             // SAFETY: the software frame's plane 0 is host memory of
                             // linesize[0] x height, live while `frame` is.

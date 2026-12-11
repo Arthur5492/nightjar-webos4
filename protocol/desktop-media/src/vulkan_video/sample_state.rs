@@ -7,6 +7,8 @@ use ash::vk;
 
 use crate::media::ffi::{AVFrame, av_frame_free};
 
+use super::device::picture_format;
+
 /// How long the presenter waits for its copy of the picture before last to finish.
 pub(super) const COPY_WAIT: Duration = Duration::from_secs(1);
 /// Command buffers the copies take turns with.
@@ -349,13 +351,18 @@ pub(super) fn vk_video_family_sampleable(owner: u32, family: u32) -> bool {
 }
 
 /// Whether a native Vulkan Video picture (a `native_decode::vk_decode::OutputLease`: one
-/// multi-planar 8-bit 4:2:0 output image) may be sampled in place by a presenter whose own
-/// plane images are `planes_width` x `planes_height` of `ten_bit`/`chroma444` shape — the
-/// presenter-side checks of `Planes::sample_vk_image`, pure so the matrix is testable
-/// without a GPU. `Err` says why not; the caller fails the picture visibly (there is no
-/// copy fallback for a native picture). The queue family is not a condition: the sampled
-/// acquire queues the ownership transfer when the decode family differs from the
-/// presenter's (`native_vk_barrier_families`).
+/// multi-planar 4:2:0 output image, 8-bit or 10-bit) may be sampled in place by a presenter
+/// whose own plane images are `planes_width` x `planes_height` of `ten_bit`/`chroma444`
+/// shape — the presenter-side checks of `Planes::sample_vk_image`, pure so the matrix is
+/// testable without a GPU. The whole-picture format must be exactly the two-plane 4:2:0
+/// format of the planes' depth (`picture_format`, the same constant the FFmpeg Vulkan path
+/// produces and copies: `G8_B8R8_2PLANE_420_UNORM` or
+/// `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`, viewed by the probe and the wrap through
+/// `plane_format` as `R8`/`R8G8` or `R16`/`R16G16`); a 4:4:4 presenter never takes a native
+/// picture (the native sessions decode 4:2:0 only). `Err` says why not; the caller fails
+/// the picture visibly (there is no copy fallback for a native picture). The queue family
+/// is not a condition: the sampled acquire queues the ownership transfer when the decode
+/// family differs from the presenter's (`native_vk_barrier_families`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn native_vk_sampleable(
     format: vk::Format,
@@ -366,10 +373,14 @@ pub(super) fn native_vk_sampleable(
     ten_bit: bool,
     chroma444: bool,
 ) -> Result<(), &'static str> {
-    if ten_bit || chroma444 {
-        Err("native Vulkan pictures are 8-bit 4:2:0, which these planes do not draw")
-    } else if format != vk::Format::G8_B8R8_2PLANE_420_UNORM {
-        Err("the native Vulkan picture is not the one 8-bit 4:2:0 two-plane image")
+    if chroma444 {
+        Err("native Vulkan pictures are 4:2:0 two-plane, which these 4:4:4 planes do not draw")
+    } else if format != picture_format(ten_bit, false) {
+        Err(if ten_bit {
+            "the native Vulkan picture is not the 10-bit 4:2:0 two-plane image"
+        } else {
+            "the native Vulkan picture is not the 8-bit 4:2:0 two-plane image"
+        })
     } else if (width, height) != (planes_width, planes_height) {
         Err("the native Vulkan picture is not the size of the presenter's planes")
     } else {

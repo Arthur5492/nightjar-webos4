@@ -346,41 +346,66 @@ fn vulkan_video_plane_views_use_the_copy_paths_plane_formats() {
 }
 
 #[test]
-fn native_vulkan_sampling_needs_the_8bit_420_image_at_the_planes_size() {
+fn native_vulkan_sampling_needs_the_420_image_of_the_planes_depth_at_the_planes_size() {
     use super::sample_state::native_vk_sampleable;
-    let format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+    // The exact two-plane 4:2:0 formats of each depth (`device::picture_format`), viewed as
+    // R8/R8G8 or R16/R16G16 by the probe and the wrap (`plane_format`).
+    let eight = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+    let ten = vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
     // (format, width, height, planes_w, planes_h, ten_bit, chroma444) -> sampleable
-    let ok = native_vk_sampleable(format, 1920, 1080, 1920, 1080, false, false);
-    assert_eq!(ok, Ok(()));
-    // A 10-bit or 4:4:4 presenter never takes an 8-bit 4:2:0 native picture.
-    for (ten_bit, chroma444) in [(true, false), (false, true), (true, true)] {
-        let refused = native_vk_sampleable(format, 1920, 1080, 1920, 1080, ten_bit, chroma444);
+    assert_eq!(
+        native_vk_sampleable(eight, 1920, 1080, 1920, 1080, false, false),
+        Ok(())
+    );
+    assert_eq!(
+        native_vk_sampleable(ten, 1920, 1080, 1920, 1080, true, false),
+        Ok(())
+    );
+    // The depth must match: neither depth takes the other's two-plane format.
+    for (format, ten_bit, depth) in [(eight, true, "10-bit"), (ten, false, "8-bit")] {
+        let refused = native_vk_sampleable(format, 1920, 1080, 1920, 1080, ten_bit, false);
         assert!(
-            refused.is_err_and(|why| why.contains("8-bit 4:2:0")),
-            "{ten_bit}/{chroma444}: {refused:?}"
+            refused.is_err_and(|why| why.contains("two-plane") && why.contains(depth)),
+            "{depth} planes: {refused:?}"
         );
     }
-    // Any other whole-picture format (a 10-bit two-plane one here) is refused.
-    let refused = native_vk_sampleable(
-        vk::Format::R8G8B8A8_UNORM,
-        1920,
-        1080,
-        1920,
-        1080,
-        false,
-        false,
-    );
-    assert!(
-        refused.is_err_and(|why| why.contains("two-plane")),
-        "{refused:?}"
-    );
-    // The coded size must be the planes' size, in both dimensions.
-    for (width, height) in [(1280, 1080), (1920, 720), (0, 0)] {
-        let refused = native_vk_sampleable(format, width, height, 1920, 1080, false, false);
+    // A 4:4:4 presenter never takes a native 4:2:0 picture, at either depth, and a 4:4:4
+    // two-plane format is refused at the 4:2:0 planes too.
+    for (format, ten_bit) in [
+        (eight, false),
+        (ten, true),
+        (vk::Format::G8_B8R8_2PLANE_444_UNORM, false),
+        (vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16, true),
+    ] {
+        let refused = native_vk_sampleable(format, 1920, 1080, 1920, 1080, ten_bit, true);
         assert!(
-            refused.is_err_and(|why| why.contains("size")),
-            "{width}x{height}: {refused:?}"
+            refused.is_err_and(|why| why.contains("4:4:4")),
+            "444 planes, format {}: {refused:?}",
+            format.as_raw()
         );
+    }
+    for (format, ten_bit) in [
+        (vk::Format::G8_B8R8_2PLANE_444_UNORM, false),
+        (vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16, true),
+        (vk::Format::R8G8B8A8_UNORM, false),
+        (vk::Format::A2B10G10R10_UNORM_PACK32, true),
+    ] {
+        let refused = native_vk_sampleable(format, 1920, 1080, 1920, 1080, ten_bit, false);
+        assert!(
+            refused.is_err_and(|why| why.contains("two-plane")),
+            "format {}: {refused:?}",
+            format.as_raw()
+        );
+    }
+    // The coded size must be the planes' size, in both dimensions, at either depth.
+    for (format, ten_bit) in [(eight, false), (ten, true)] {
+        for (width, height) in [(1280, 1080), (1920, 720), (0, 0)] {
+            let refused = native_vk_sampleable(format, width, height, 1920, 1080, ten_bit, false);
+            assert!(
+                refused.is_err_and(|why| why.contains("size")),
+                "{width}x{height}: {refused:?}"
+            );
+        }
     }
 }
 

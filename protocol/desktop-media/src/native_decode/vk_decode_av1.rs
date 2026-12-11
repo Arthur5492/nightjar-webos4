@@ -8,8 +8,11 @@
 //!
 //! Supported subset (everything else refuses visibly, never silently): 8-bit
 //! 4:2:0 (the presenter samples the one two-plane `G8_B8R8_2PLANE_420_UNORM`
-//! image — 10-bit streams are refused here and at the rung predicate, not
-//! copied), one sequence per session (a sequence change is `BadParams`),
+//! image) and 10-bit 4:2:0 (the two-plane
+//! `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16` image, sampled as `R16`/`R16G16`
+//! planes; 12-bit and non-4:2:0 chroma are refused here and at the rung
+//! predicate, not copied), one sequence per session (a sequence change is
+//! `BadParams`),
 //! distinct output images only, and no `show_existing_frame` pictures (the std
 //! picture info carries no show flag and there is no tile data to submit).
 //!
@@ -77,8 +80,8 @@ use super::types::{Av1FrameInfo, Av1FrameType, Av1PictureInfo, Av1SeqParams};
 use super::vk_decode::{
     DecodedPicture, DeviceOwnership, OpenSource, OutputLease, OutputMode, PictureSlot, Probe,
     SharedDevice, VkDecodeError, WAIT, color_range, copy_queue_family, find_memory_type,
-    make_bitstream_buffer, next_session_generation, pick_free_output, probe_device_general,
-    probe_formats_for_profile,
+    make_bitstream_buffer, next_session_generation, pick_free_output, plane0_bytes_per_sample,
+    plane0_staging_format, probe_device_general, probe_formats_for_profile,
 };
 
 /// Device extensions an owned AV1 session is created with.
@@ -101,7 +104,7 @@ pub enum VkAv1DecodeError {
     Unsupported(String),
     /// A Vulkan call failed.
     Vulkan(vk::Result),
-    /// Session parameters this phase refuses (non-8-bit/non-4:2:0, unmirrored
+    /// Session parameters this phase refuses (not 8-/10-bit 4:2:0, unmirrored
     /// fields a struct needs, sequence change, show-existing pictures).
     BadParams(&'static str),
     /// Every output image is leased to a presenter-held picture: the caller
@@ -173,18 +176,21 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T> {
     Err(VkAv1DecodeError::Unsupported(why.into()))
 }
 
-/// The session-parameter checks every open runs first: 8-bit 4:2:0 only (the
-/// presenter samples one 8-bit two-plane image; 10-bit is refused, never
-/// copied), a usable coded extent, a std-mappable profile, and no frame-id
-/// numbers (`expectedFrameId` is not exposed by cros — module header).
+/// The session-parameter checks every open runs first: 8- or 10-bit 4:2:0 (the
+/// presenter samples the two-plane image of that depth; 12-bit and non-420
+/// chroma are refused, never copied), a usable coded extent, a std-mappable
+/// profile, and no frame-id numbers (`expectedFrameId` is not exposed by cros —
+/// module header).
 fn open_params(params: &Av1SeqParams) -> Result<(vk::Extent2D, u32)> {
-    if params.bit_depth != 8
+    if !matches!(params.bit_depth, 8 | 10)
         || params.mono_chrome
         || !params.chroma_subsampling_x
         || !params.chroma_subsampling_y
     {
-        return bad("only 8-bit 4:2:0 AV1 opens in the native Vulkan session \
-             (10-bit and non-420 chroma have no presenter sampling path yet and are refused here)");
+        return bad(
+            "only 8- or 10-bit 4:2:0 AV1 opens in the native Vulkan session \
+             (12-bit and non-420 chroma are refused here)",
+        );
     }
     if params.seq_profile > 2 {
         return bad("AV1 seq_profile has no StdVideoAV1Profile equivalent in this phase");
@@ -780,9 +786,9 @@ impl OwnedStdAv1Picture {
     }
 }
 
-/// The `VkVideoProfileInfoKHR` (+ AV1 chain) for `params`: 4:2:0, 8-bit
-/// depths, the sequence profile. `film_grain_support` follows the sequence
-/// flag (the probe then refuses devices that cannot apply grain).
+/// The `VkVideoProfileInfoKHR` (+ AV1 chain) for `params`: 4:2:0, the sequence
+/// depths (8 or 10 bits), the sequence profile. `film_grain_support` follows the
+/// sequence flag (the probe then refuses devices that cannot apply grain).
 fn video_profile_av1(
     params: &Av1SeqParams,
 ) -> Result<(
@@ -797,12 +803,19 @@ fn video_profile_av1(
             return bad("AV1 seq_profile has no StdVideoAV1Profile equivalent in this phase");
         }
     };
+    let depth = match params.bit_depth {
+        8 => vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
+        10 => vk::VideoComponentBitDepthFlagsKHR::TYPE_10,
+        _ => {
+            return bad("only 8- or 10-bit 4:2:0 AV1 opens in the native Vulkan session");
+        }
+    };
     Ok((
         vk::VideoProfileInfoKHR::default()
             .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_AV1)
             .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
-            .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
-            .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8),
+            .luma_bit_depth(depth)
+            .chroma_bit_depth(depth),
         vk::VideoDecodeAV1ProfileInfoKHR::default()
             .std_profile(std_profile)
             .film_grain_support(params.film_grain_params_present),
@@ -2220,17 +2233,20 @@ impl Session {
 
     /// Verification-only readback (the `#[ignore]` gate): copies plane 0 of
     /// `image` into a host-visible linear image and returns its display rows
-    /// tightly packed. Mirrors the HEVC session's copy (decode-queue submits).
+    /// tightly packed (`display_width` samples per row, 1 byte each at 8-bit,
+    /// 2 at 10-bit — see the H.264 session's copy). Mirrors the HEVC session's
+    /// copy (decode-queue submits).
     pub fn copy_plane0_to_host(&mut self, image: vk::Image) -> Result<Vec<u8>> {
         let (width, height) = (self.coded.width, self.coded.height);
         let (display_width, display_height) = (self.display.0 as usize, self.display.1 as usize);
+        let sample_bytes = plane0_bytes_per_sample(self.output_format);
         // SAFETY: plain Vulkan calls on this session's device; every submit
         // is fenced.
         unsafe {
             let staging = self.device.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(vk::Format::R8_UNORM)
+                    .format(plane0_staging_format(self.output_format))
                     .extent(vk::Extent3D {
                         width,
                         height,
@@ -2421,13 +2437,14 @@ impl Session {
                 self.device
                     .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
             let base = mapped.cast::<u8>();
-            let mut plane = Vec::with_capacity(display_width * display_height);
+            let row_bytes = display_width * sample_bytes;
+            let mut plane = Vec::with_capacity(row_bytes * display_height);
             for y in 0..display_height {
                 let start = layout.offset as usize + y * layout.row_pitch as usize;
                 // SAFETY: the staging image is HOST_COHERENT (or the fence
                 // above made the copy visible) and
-                // `start + display_width` is inside its allocation.
-                let row = std::slice::from_raw_parts(base.add(start), display_width);
+                // `start + row_bytes` is inside its allocation.
+                let row = std::slice::from_raw_parts(base.add(start), row_bytes);
                 plane.extend_from_slice(row);
             }
             let _ = self.device.unmap_memory(memory);
@@ -2766,13 +2783,27 @@ mod tests {
     fn refusals_name_the_unmirrored_or_unrepresentable_field() {
         let (_au, info) = first_picture();
 
-        // 10-bit / frame-id sequences refuse at open, naming the reason.
+        // 10-bit sequences open (the probed profile carries the depth, so the
+        // format pick requires the 10-bit two-plane format); 12-bit and
+        // frame-id sequences refuse at open, naming the reason.
         let mut ten_bit = info.params.clone();
         ten_bit.bit_depth = 10;
+        assert!(open_params(&ten_bit).is_ok(), "10-bit 4:2:0 opens");
+        let (profile10, _) = video_profile_av1(&ten_bit).unwrap();
+        assert!(
+            profile10.luma_bit_depth == vk::VideoComponentBitDepthFlagsKHR::TYPE_10
+                && profile10.chroma_bit_depth == vk::VideoComponentBitDepthFlagsKHR::TYPE_10
+        );
+        let mut twelve_bit = info.params.clone();
+        twelve_bit.bit_depth = 12;
         assert!(matches!(
-            open_params(&ten_bit),
-            Err(VkAv1DecodeError::BadParams(why)) if why.contains("10-bit")
+            open_params(&twelve_bit),
+            Err(VkAv1DecodeError::BadParams(why)) if why.contains("12-bit")
         ));
+        assert!(
+            video_profile_av1(&twelve_bit).is_err(),
+            "12-bit has no profile depth here"
+        );
         let mut frame_ids = info.params.clone();
         frame_ids.frame_id_numbers_present_flag = true;
         assert!(matches!(
@@ -2862,8 +2893,9 @@ mod tests {
                     .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
                 assert_eq!(
                     plane.len(),
-                    (params.max_frame_width * params.max_frame_height) as usize,
-                    "tight display luma"
+                    (params.max_frame_width * params.max_frame_height) as usize
+                        * plane0_bytes_per_sample(session.output_format),
+                    "tight display luma rows (2 bytes/sample at 10-bit)"
                 );
                 vk_hashes.push(format!("{:x}", Sha256::digest(&plane)));
             }
@@ -2895,7 +2927,10 @@ mod tests {
 
     /// Luma hashes (SHA-256 over tight display rows) of the first `count`
     /// software-decoded AV1 pictures, or `None` when the software decoder
-    /// cannot run here.
+    /// cannot run here. The bundled clip is 8-bit, so the hash compare this
+    /// feeds is exercised 8-bit only; a 10-bit software frame's rows are read
+    /// tight at 2 bytes/sample here, but equality with the Vulkan `R16` copy
+    /// is not claimed (see the H.264 gate's helper).
     fn ffmpeg_luma_hashes(
         samples: &[Vec<u8>],
         count: usize,
@@ -2934,7 +2969,9 @@ mod tests {
                                 return None;
                             }
                             let rows = (info.height.max(0) as usize).min(display_height as usize);
-                            let width = (display_width as usize).min(info.linesize[0] as usize);
+                            let sample_bytes = if info.ten_bit != 0 { 2 } else { 1 };
+                            let width = (display_width as usize * sample_bytes)
+                                .min(info.linesize[0] as usize);
                             let mut digest = Sha256::new();
                             // SAFETY: the software frame's plane 0 is host
                             // memory of linesize[0] x height, live while

@@ -8,8 +8,10 @@
 //! presenter's in-place sampling (`Planes::sample_vk_image`, Linux) works unchanged.
 //!
 //! Supported subset (everything else refuses visibly, never silently): 8-bit 4:2:0
-//! (the presenter samples the one two-plane `G8_B8R8_2PLANE_420_UNORM` image — 10-bit
-//! Main10 streams are refused here and at the rung, not copied), one SPS/PPS/VPS set
+//! (the presenter samples the one two-plane `G8_B8R8_2PLANE_420_UNORM` image) and
+//! 10-bit 4:2:0 Main10 (the two-plane `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`
+//! image, sampled as `R16`/`R16G16` planes; other depths and chroma are refused here
+//! and at the rung, not copied), one SPS/PPS/VPS set
 //! per session (a parameter-set change is `BadParams`, as in the H.264 path), and
 //! distinct output images only (coincident DPB output cannot be leased).
 //!
@@ -72,8 +74,8 @@ use super::types::{
 use super::vk_decode::{
     DecodedPicture, DeviceOwnership, OpenSource, OutputLease, OutputMode, PictureSlot, Probe,
     SharedDevice, VkDecodeError, WAIT, color_range, copy_queue_family, find_memory_type,
-    make_bitstream_buffer, next_session_generation, pick_free_output, probe_device_general,
-    probe_formats_for_profile,
+    make_bitstream_buffer, next_session_generation, pick_free_output, plane0_bytes_per_sample,
+    plane0_staging_format, probe_device_general, probe_formats_for_profile,
 };
 
 /// Device extensions an owned HEVC session is created with.
@@ -92,7 +94,7 @@ pub enum VkHevcDecodeError {
     Unsupported(String),
     /// A Vulkan call failed.
     Vulkan(vk::Result),
-    /// Session parameters this phase refuses (non-8-bit/non-4:2:0, unmirrored fields a
+    /// Session parameters this phase refuses (not 8-/10-bit 4:2:0, unmirrored fields a
     /// struct needs, parameter-set change).
     BadParams(&'static str),
     /// Every output image is leased to a presenter-held picture: the caller drops this
@@ -173,16 +175,20 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T> {
     Err(VkHevcDecodeError::Unsupported(why.into()))
 }
 
-/// The session-parameter checks every open runs first: 8-bit 4:2:0 only (the presenter
-/// samples one 8-bit two-plane image; 10-bit is refused, never copied) and a usable
-/// DPB size (the largest `max_dec_pic_buffering` over the signalled sub-layers).
+/// The session-parameter checks every open runs first: 8- or 10-bit 4:2:0 at one depth
+/// for luma and chroma (the presenter samples the two-plane image of that depth; other
+/// depths and chroma are refused, never copied) and a usable DPB size (the largest
+/// `max_dec_pic_buffering` over the signalled sub-layers).
 fn open_params(params: &HevcParams) -> Result<(vk::Extent2D, u32)> {
-    if params.chroma_format_idc != 1
-        || params.bit_depth_luma_minus8 != 0
-        || params.bit_depth_chroma_minus8 != 0
-    {
-        return bad("only 8-bit 4:2:0 HEVC opens in the native Vulkan session \
-             (10-bit Main10 has no presenter sampling path yet and is refused here)");
+    let depth_ok = matches!(
+        (params.bit_depth_luma_minus8, params.bit_depth_chroma_minus8),
+        (0, 0) | (2, 2)
+    );
+    if params.chroma_format_idc != 1 || !depth_ok {
+        return bad(
+            "only 8- or 10-bit 4:2:0 HEVC opens in the native Vulkan session \
+             (one depth for luma and chroma; other depths and chroma are refused here)",
+        );
     }
     if params.coded_width == 0 || params.coded_height == 0 {
         return bad("HEVC SPS coded size is zero");
@@ -929,8 +935,8 @@ impl OwnedStdHevcParams {
     }
 }
 
-/// The `VkVideoProfileInfoKHR` (+ H.265 chain) for `params`: 4:2:0, 8-bit depths,
-/// the PTL's general profile.
+/// The `VkVideoProfileInfoKHR` (+ H.265 chain) for `params`: 4:2:0, the SPS depths
+/// (8 or 10 bits), the PTL's general profile.
 fn video_profile_hevc(
     params: &HevcParams,
 ) -> Result<(
@@ -942,12 +948,17 @@ fn video_profile_hevc(
             "HEVC general_profile_idc has no StdVideoH265 equivalent in this phase",
         ),
     )?;
+    let depth = |minus8: u8| match minus8 {
+        0 => Ok(vk::VideoComponentBitDepthFlagsKHR::TYPE_8),
+        2 => Ok(vk::VideoComponentBitDepthFlagsKHR::TYPE_10),
+        _ => bad("only 8- or 10-bit 4:2:0 HEVC opens in the native Vulkan session"),
+    };
     Ok((
         vk::VideoProfileInfoKHR::default()
             .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
             .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
-            .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
-            .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8),
+            .luma_bit_depth(depth(params.bit_depth_luma_minus8)?)
+            .chroma_bit_depth(depth(params.bit_depth_chroma_minus8)?),
         vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(profile_idc),
     ))
 }
@@ -2413,20 +2424,22 @@ impl Session {
     }
 
     /// Verification-only readback (the `#[ignore]` gate): copies plane 0 of `image`
-    /// into a host-visible linear image and returns its display rows tightly packed.
-    /// Unlike the H.264 session's copy this submits on the decode queue itself
-    /// (same-family barriers only) — sufficient for the owned-session gate, where the
-    /// copy queue may still differ; a device refusing a transfer on its video queue
-    /// fails the gate visibly rather than silently.
+    /// into a host-visible linear image and returns its display rows tightly packed
+    /// (`display_width` samples per row, 1 byte each at 8-bit, 2 at 10-bit — see the
+    /// H.264 session's copy). Unlike the H.264 session's copy this submits on the
+    /// decode queue itself (same-family barriers only) — sufficient for the
+    /// owned-session gate, where the copy queue may still differ; a device refusing a
+    /// transfer on its video queue fails the gate visibly rather than silently.
     pub fn copy_plane0_to_host(&mut self, image: vk::Image) -> Result<Vec<u8>> {
         let (width, height) = (self.coded.width, self.coded.height);
         let (display_width, display_height) = (self.display.0 as usize, self.display.1 as usize);
+        let sample_bytes = plane0_bytes_per_sample(self.output_format);
         // SAFETY: plain Vulkan calls on this session's device; every submit is fenced.
         unsafe {
             let staging = self.device.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(vk::Format::R8_UNORM)
+                    .format(plane0_staging_format(self.output_format))
                     .extent(vk::Extent3D {
                         width,
                         height,
@@ -2617,12 +2630,13 @@ impl Session {
                 self.device
                     .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
             let base = mapped.cast::<u8>();
-            let mut plane = Vec::with_capacity(display_width * display_height);
+            let row_bytes = display_width * sample_bytes;
+            let mut plane = Vec::with_capacity(row_bytes * display_height);
             for y in 0..display_height {
                 let start = layout.offset as usize + y * layout.row_pitch as usize;
                 // SAFETY: the staging image is HOST_COHERENT (or the fence above made the
-                // copy visible) and `start + display_width` is inside its allocation.
-                let row = std::slice::from_raw_parts(base.add(start), display_width);
+                // copy visible) and `start + row_bytes` is inside its allocation.
+                let row = std::slice::from_raw_parts(base.add(start), row_bytes);
                 plane.extend_from_slice(row);
             }
             let _ = self.device.unmap_memory(memory);
@@ -2787,6 +2801,49 @@ mod tests {
             assert!(!vps.pDecPicBufMgr.is_null(), "VPS DecPicBufMgr fixed up");
             assert!(!vps.pProfileTierLevel.is_null(), "VPS PTL fixed up");
         }
+    }
+
+    #[test]
+    fn open_params_and_profile_accept_equal_8_and_10_bit_depths_only() {
+        let (_au, info) = first_picture();
+        let at_depth = |luma_minus8: u8, chroma_minus8: u8| {
+            let mut params = info.params.clone();
+            params.bit_depth_luma_minus8 = luma_minus8;
+            params.bit_depth_chroma_minus8 = chroma_minus8;
+            params
+        };
+        assert!(open_params(&at_depth(0, 0)).is_ok(), "8-bit opens");
+        assert!(open_params(&at_depth(2, 2)).is_ok(), "10-bit Main10 opens");
+        for (luma, chroma) in [(2, 0), (0, 2), (4, 4), (1, 1)] {
+            assert!(
+                matches!(
+                    open_params(&at_depth(luma, chroma)),
+                    Err(VkHevcDecodeError::BadParams(_))
+                ),
+                "minus8 {luma}/{chroma} refuses"
+            );
+        }
+        let mut not420 = at_depth(2, 2);
+        not420.chroma_format_idc = 3;
+        assert!(
+            matches!(open_params(&not420), Err(VkHevcDecodeError::BadParams(_))),
+            "10-bit non-4:2:0 refuses"
+        );
+        // The probed profile carries the SPS depths, so the format pick follows them.
+        let (profile8, _) = video_profile_hevc(&at_depth(0, 0)).unwrap();
+        assert!(
+            profile8.luma_bit_depth == vk::VideoComponentBitDepthFlagsKHR::TYPE_8
+                && profile8.chroma_bit_depth == vk::VideoComponentBitDepthFlagsKHR::TYPE_8
+        );
+        let (profile10, _) = video_profile_hevc(&at_depth(2, 2)).unwrap();
+        assert!(
+            profile10.luma_bit_depth == vk::VideoComponentBitDepthFlagsKHR::TYPE_10
+                && profile10.chroma_bit_depth == vk::VideoComponentBitDepthFlagsKHR::TYPE_10
+        );
+        assert!(
+            video_profile_hevc(&at_depth(4, 4)).is_err(),
+            "12-bit has no profile depth here"
+        );
     }
 
     #[test]
@@ -3179,8 +3236,9 @@ mod tests {
                     .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
                 assert_eq!(
                     plane.len(),
-                    (params.display_width * params.display_height) as usize,
-                    "tight display luma"
+                    (params.display_width * params.display_height) as usize
+                        * plane0_bytes_per_sample(session.output_format),
+                    "tight display luma rows (2 bytes/sample at 10-bit)"
                 );
                 vk_hashes.push(format!("{:x}", Sha256::digest(&plane)));
             }
@@ -3211,7 +3269,10 @@ mod tests {
     }
 
     /// Luma hashes (SHA-256 over tight display rows) of the first `count` software-decoded
-    /// HEVC pictures, or `None` when the software decoder cannot run here.
+    /// HEVC pictures, or `None` when the software decoder cannot run here. The bundled
+    /// clip is 8-bit, so the hash compare this feeds is exercised 8-bit only; a 10-bit
+    /// software frame's rows are read tight at 2 bytes/sample here, but equality with
+    /// the Vulkan `R16` copy is not claimed (see the H.264 gate's helper).
     fn ffmpeg_luma_hashes(
         samples: &[Vec<u8>],
         count: usize,
@@ -3250,7 +3311,9 @@ mod tests {
                                 return None;
                             }
                             let rows = (info.height.max(0) as usize).min(display_height as usize);
-                            let width = (display_width as usize).min(info.linesize[0] as usize);
+                            let sample_bytes = if info.ten_bit != 0 { 2 } else { 1 };
+                            let width = (display_width as usize * sample_bytes)
+                                .min(info.linesize[0] as usize);
                             let mut digest = Sha256::new();
                             // SAFETY: the software frame's plane 0 is host memory of
                             // linesize[0] x height, live while `frame` is.
