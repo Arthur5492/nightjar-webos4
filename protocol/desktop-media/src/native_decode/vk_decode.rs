@@ -159,7 +159,7 @@ impl OwnedStdParams {
     /// pointers stay null and the driver applies its defaults, which is what an SPS/PPS
     /// without scaling matrices means. VUI HRD data is not mirrored, so the HRD present
     /// flags stay clear (their values remain in `H264VuiParams` for a later phase).
-    fn build(params: &CodecParams) -> Result<Self> {
+    fn build(params: &CodecParams) -> Result<Box<Self>> {
         let h264 = params.h264.as_ref().ok_or(VkDecodeError::BadParams(
             "H.264 session parameters are missing",
         ))?;
@@ -302,8 +302,11 @@ impl OwnedStdParams {
             poc_offsets: h264.offset_for_ref_frame.clone(),
             vui,
         };
-        owned.fixup();
-        Ok(owned)
+        // Box first, fix up second: the internal pointers must address the
+        // boxed allocation, never the stack local they were built in.
+        let mut boxed = Box::new(owned);
+        boxed.fixup();
+        Ok(boxed)
     }
 
     /// Points the SPS/PPS pointers at this struct's own fields. Call once the struct is
@@ -609,16 +612,17 @@ impl Session {
             };
             let copy_family = copy_queue_family(&instance, physical, queue_family);
             // Logical device on the decode family (and the copy family when it differs).
+            let priority = [1.0f32];
             let mut queues: Vec<vk::DeviceQueueCreateInfo> = vec![
                 vk::DeviceQueueCreateInfo::default()
                     .queue_family_index(queue_family)
-                    .queue_priorities(&[1.0f32]),
+                    .queue_priorities(&priority),
             ];
             if copy_family != queue_family {
                 queues.push(
                     vk::DeviceQueueCreateInfo::default()
                         .queue_family_index(copy_family)
-                        .queue_priorities(&[1.0f32]),
+                        .queue_priorities(&priority),
                 );
             }
             let mut features12 =
@@ -648,17 +652,16 @@ impl Session {
                 std::mem::transmute(instance.get_device_proc_addr(device.handle(), name.as_ptr()))
             };
             let video_queue = ash::khr::video_queue::DeviceFn::load(load_device_fn);
-            let mut decode_load = |name: &CStr| {
+            let decode_load = |name: &CStr| {
                 std::mem::transmute(instance.get_device_proc_addr(device.handle(), name.as_ptr()))
             };
-            let decode_queue = ash::khr::video_decode_queue::DeviceFn::load(&mut decode_load);
+            let decode_queue = ash::khr::video_decode_queue::DeviceFn::load(decode_load);
             let queue = device.get_device_queue(queue_family, 0);
             let copy_queue = device.get_device_queue(copy_family, 0);
             let mem_props = instance.get_physical_device_memory_properties(physical);
             // Session parameters first: the memory requirements below are queried against
             // the session that carries them.
-            let mut std_params = Box::new(OwnedStdParams::build(params)?);
-            std_params.fixup();
+            let std_params = OwnedStdParams::build(params)?;
             let slots = (params.max_num_ref_frames + 2).clamp(1, probe.max_dpb_slots.max(1));
             let active = params
                 .max_num_ref_frames
@@ -938,10 +941,10 @@ impl Session {
                         | vk::ImageUsageFlags::SAMPLED),
                 coded,
                 display: (params.display_width, params.display_height),
-                dpb: Dpb::new(
-                    params.max_num_ref_frames,
-                    1u32 << (h264.log2_max_frame_num_minus4 + 4),
-                ),
+                // Capacity is the session slot count, so software-DPB slots and
+                // image-pool slots always agree (a driver advertising fewer
+                // slots than max_num_ref_frames must not index past the pools).
+                dpb: Dpb::new(slots, 1u32 << (h264.log2_max_frame_num_minus4 + 4)),
                 std_params,
                 sps_id,
                 pps_id,
@@ -2065,9 +2068,13 @@ unsafe fn make_bitstream_buffer(
 impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: every handle below was made by this session and is freed exactly once,
-        // after a device-idle wait, in reverse creation order.
+        // in reverse creation order. Quiescence uses the same bounded waits as the
+        // submit path: an unbounded device_wait_idle here would hang Drop forever on
+        // a wedged GPU (the failure mode this module exists next to) — on timeout we
+        // proceed and destroy anyway; a wedged device is lost either way.
+        let _ = self.wait_timeline(self.signalled);
+        let _ = self.wait_fence();
         unsafe {
-            let _ = self.device.device_wait_idle();
             let _ = self.device.unmap_memory(self.bitstream_memory);
             self.device.destroy_buffer(self.bitstream_buffer, None);
             let _ = self.device.free_memory(self.bitstream_memory, None);
