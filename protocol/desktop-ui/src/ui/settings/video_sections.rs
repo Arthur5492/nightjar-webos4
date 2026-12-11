@@ -389,6 +389,7 @@ pub(super) fn draw_video_sections(
     rows.when(!s.hdr);
     setting_row(ui, s, rows, &["sdr_10bit"], "10-bit SDR color", "Streams SDR video in 10-bit to reduce color banding in skies and gradients. Requires HEVC or AV1 and PC support.", |ui, s| toggle(ui, &mut s.sdr_10bit));
     rows.always();
+    setting_row(ui, s, rows, &["native_decoders"], "Native decoders", "Uses the built-in hardware decoders instead of FFmpeg where available, and falls back to FFmpeg automatically for a stream they cannot decode. Leave it off unless you want to try them; the change applies from the next stream.", |ui, s| toggle(ui, &mut s.native_decoders));
     setting_row(ui, s, rows, &["frame_warp"], "Frame Warp",
         "Shifts the latest frame during mouse or right-stick camera turns for instant visual response. Requires PC support.",
         |ui, s| toggle(ui, &mut s.frame_warp));

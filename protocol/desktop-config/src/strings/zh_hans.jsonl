@@ -2155,3 +2155,5 @@
 ["Windows or Linux keeps this combination.", "此组合由 Windows 或 Linux 保留。"]
 ["pmset could not put this Mac to sleep.", "pmset 无法让此 Mac 睡眠。"]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "在此网络中看不到？请检查两台设备是否在同一网络上，或按地址添加电脑。"]
+["Native decoders", "原生解码器"]
+["Uses the built-in hardware decoders instead of FFmpeg where available, and falls back to FFmpeg automatically for a stream they cannot decode. Leave it off unless you want to try them; the change applies from the next stream.", "在可用的情况下使用内置硬件解码器代替 FFmpeg，无法解码的流会自动回退到 FFmpeg。除非想尝试，否则请保持关闭；更改将从下一个流开始生效。"]

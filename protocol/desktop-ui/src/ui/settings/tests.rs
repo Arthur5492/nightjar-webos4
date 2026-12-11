@@ -55,6 +55,8 @@ fn every_listed_row_names_a_setting_and_says_its_value() {
     assert_eq!(value(Settings { console_home: false, ..Settings::default() }, "open_on_start"), "Show my PCs");
     assert_eq!(value(Settings::default(), "prefer_yuv444"), "Off");
     assert_eq!(value(Settings { prefer_yuv444: true, ..Settings::default() }, "prefer_yuv444"), "On");
+    assert_eq!(value(Settings::default(), "native_decoders"), "Off");
+    assert_eq!(value(Settings { native_decoders: true, ..Settings::default() }, "native_decoders"), "On");
     assert_eq!(value(Settings::default(), "network_grace_ms"), "Off", "the desktop's 3 s default is within the connection's own timeout");
     assert_eq!(value(Settings { network_grace_ms: 30_000, ..Settings::default() }, "network_grace_ms"), "30 s");
     assert_eq!(value(Settings::default(), "align_video_top"), "Center");

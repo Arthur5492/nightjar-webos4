@@ -2155,3 +2155,5 @@
 ["Windows or Linux keeps this combination.", "Windows o Linux se reserva esta combinación."]
 ["pmset could not put this Mac to sleep.", "pmset no pudo suspender este Mac."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "¿No aparece en esta red? Comprueba que ambos dispositivos están en la misma red, o añade el PC por su dirección."]
+["Native decoders", "Decodificadores nativos"]
+["Uses the built-in hardware decoders instead of FFmpeg where available, and falls back to FFmpeg automatically for a stream they cannot decode. Leave it off unless you want to try them; the change applies from the next stream.", "Usa los decodificadores de hardware integrados en lugar de FFmpeg cuando están disponibles y recurre automáticamente a FFmpeg en una transmisión que no puedan decodificar. Déjalo desactivado salvo que quieras probarlos; el cambio se aplica desde la próxima transmisión."]

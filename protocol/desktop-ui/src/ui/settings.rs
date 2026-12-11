@@ -59,7 +59,7 @@ pub(super) fn debug_listed(s: &Settings, layer: Option<&Overrides>) -> bool {
 pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     &[&["simple_smoothness"], &["simple_picture"], &["simple_hdr"]],
     &[&["width", "height", "native_scale"], &["fps"], &["bitrate_kbps"], &["hdr"], &["hdr_max_brightness"], &["lower_bitrate"], &["mobile_bitrate_kbps"], &["codec"], &["hdr_format"],
-        &["prefer_yuv444"], &["sdr_10bit"], &["frame_warp"], &["adaptive_quality"], &["quality_min_short_edge"], &["quality_min_fps"],
+        &["prefer_yuv444"], &["sdr_10bit"], &["native_decoders"], &["frame_warp"], &["adaptive_quality"], &["quality_min_short_edge"], &["quality_min_fps"],
         &["hdr_desktop_brightness"], &["rtx_hdr"], &["rtx_video"]],
     &[&["window_mode"], &["video_scaling"], &["stream_orientation"], &["safe_area_fit"], &["flip_screen"], &["vrr"],
         &["frame_pacing"], &["vsync"], &["fractional_vsync"],

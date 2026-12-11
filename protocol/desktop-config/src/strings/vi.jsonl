@@ -2155,3 +2155,5 @@
 ["Windows or Linux keeps this combination.", "Windows hoặc Linux giữ tổ hợp này."]
 ["pmset could not put this Mac to sleep.", "pmset không thể cho máy Mac này ngủ."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "Không thấy trên mạng này? Kiểm tra xem cả hai thiết bị có ở cùng một mạng không, hoặc thêm PC bằng địa chỉ."]
+["Native decoders", "Bộ giải mã gốc"]
+["Uses the built-in hardware decoders instead of FFmpeg where available, and falls back to FFmpeg automatically for a stream they cannot decode. Leave it off unless you want to try them; the change applies from the next stream.", "Sử dụng các bộ giải mã phần cứng tích hợp sẵn thay vì FFmpeg khi có sẵn, và tự động quay lại FFmpeg đối với luồng mà chúng không giải mã được. Để tắt trừ khi bạn muốn dùng thử; thay đổi áp dụng từ luồng tiếp theo."]

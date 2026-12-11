@@ -2155,3 +2155,5 @@
 ["Windows or Linux keeps this combination.", "Bu kombinasyon Windows veya Linux’a ayrılmıştır."]
 ["pmset could not put this Mac to sleep.", "pmset bu Mac’i uyku moduna geçiremedi."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "Bu ağda görünmüyor mu? İki cihazın da aynı ağda olduğunu kontrol edin veya bilgisayarı adresiyle ekleyin."]
+["Native decoders", "Yerel çözücüler"]
+["Uses the built-in hardware decoders instead of FFmpeg where available, and falls back to FFmpeg automatically for a stream they cannot decode. Leave it off unless you want to try them; the change applies from the next stream.", "Kullanılabildikleri yerde FFmpeg yerine yerleşik donanım çözücülerini kullanır ve çözemedikleri bir akışta otomatik olarak FFmpeg'e geri döner. Denemek istemiyorsanız kapalı bırakın; değişiklik bir sonraki akıştan itibaren geçerlidir."]

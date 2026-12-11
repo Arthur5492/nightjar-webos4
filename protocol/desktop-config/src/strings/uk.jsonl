@@ -2155,3 +2155,5 @@
 ["Windows or Linux keeps this combination.", "Це сполучення зайняте Windows або Linux."]
 ["pmset could not put this Mac to sleep.", "pmset не зміг перевести цей Mac у режим сну."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "Не видно в цій мережі? Перевірте, що обидва пристрої перебувають в одній мережі, або додайте ПК за адресою."]
+["Native decoders", "Нативні декодери"]
+["Uses the built-in hardware decoders instead of FFmpeg where available, and falls back to FFmpeg automatically for a stream they cannot decode. Leave it off unless you want to try them; the change applies from the next stream.", "Використовує вбудовані апаратні декодери замість FFmpeg, де вони доступні, і автоматично повертається до FFmpeg для потоку, який вони не можуть декодувати. Залиште вимкненим, якщо не хочете їх пробувати; зміна застосовується з наступного потоку."]

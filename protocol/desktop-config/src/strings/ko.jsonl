@@ -2155,3 +2155,5 @@
 ["Windows or Linux keeps this combination.", "이 조합은 Windows 또는 Linux가 사용합니다."]
 ["pmset could not put this Mac to sleep.", "pmset이 이 Mac을 잠자기 모드로 전환할 수 없습니다."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "이 네트워크에서 보이지 않나요? 두 기기가 같은 네트워크에 있는지 확인하거나 주소를 입력해 PC를 추가하세요."]
+["Native decoders", "네이티브 디코더"]
+["Uses the built-in hardware decoders instead of FFmpeg where available, and falls back to FFmpeg automatically for a stream they cannot decode. Leave it off unless you want to try them; the change applies from the next stream.", "사용 가능한 경우 FFmpeg 대신 내장 하드웨어 디코더를 사용하며, 디코딩할 수 없는 스트림에서는 자동으로 FFmpeg로 전환합니다. 사용해 보고 싶지 않다면 꺼 두세요. 변경 사항은 다음 스트림부터 적용됩니다."]
