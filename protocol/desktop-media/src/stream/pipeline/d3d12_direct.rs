@@ -1,10 +1,11 @@
-//! Native D3D12VA (H.264 only) pipeline driver (`NIGHTJAR_NATIVE_DECODER=1` only, Windows):
-//! the synchronous counterpart of `vk_direct` — access units go through Phase 1's parser
-//! into the Phase 3 `d3d12_decode` session, and each decoded picture is queued as
-//! [`Picture::D3d12Video`] with its output lease. The session opens lazily on the first
-//! parseable access unit (the SPS/PPS it needs live there, as the VT session's do), and
-//! every failure — parse, open, decode, parameter-set change, stall — is an `Err` the
-//! caller turns into the sticky FFmpeg fallback, never a silent decoder switch.
+//! Native D3D12VA (H.264/HEVC/AV1) pipeline driver (`NIGHTJAR_NATIVE_DECODER=1` only,
+//! Windows): the synchronous counterpart of `vk_direct` — access units go through Phase
+//! 1's parser into the Phase 3 `d3d12_decode` session, and each decoded picture is queued
+//! as [`Picture::D3d12Video`] with its output lease. The session opens lazily on the
+//! first parseable access unit (the SPS/PPS it needs live there, as the VT session's
+//! do), and every failure — parse, open, decode, parameter-set change, stall — is an
+//! `Err` the caller turns into the sticky FFmpeg fallback, never a silent decoder
+//! switch.
 //!
 //! The rung opens only when the presenter can show the session's pictures: the session
 //! decodes on a D3D12 device created on the presenter (D3D11) device's own DXGI adapter
@@ -12,6 +13,13 @@
 //! leased resource's shared handle as an `ID3D11Texture2D` on that presenter device and
 //! copies slice 0 into the video texture (`upload_d3d12`). Both halves exist on Windows;
 //! elsewhere this module is not compiled and no GPU decode runs.
+//!
+//! Depths: H.264 is 8-bit 4:2:0 only; HEVC and AV1 admit 8-bit (NV12) and 10-bit
+//! (P010) 4:2:0, both presented by `upload_d3d12` as matched format pairs (12-bit
+//! refuses at session open, taking the sticky FFmpeg fallback — never a downconvert).
+//! AV1 additionally refuses its unrepresentable shapes visibly in `d3d12_decode`
+//! (show-existing, film grain, frame ids). HEVC pictures with `pic_output_flag` clear
+//! are decoded and kept as references but never queued, exactly like the Vulkan rung.
 //!
 //! Opening a session creates D3D12 video objects on the adapter: that is real GPU work
 //! the opt-in switch asks for, never a side effect of merely building the pipeline.
@@ -26,12 +34,16 @@ use nightjar_core::video::{Frame, FrameType};
 
 use super::{Decoded, Shared, lock};
 use crate::media::{D3d12Meta, Picture};
-use crate::native_decode::d3d12_decode::{D3d12DecodeError, Session};
-use crate::native_decode::{Codec, Parser};
+use crate::native_decode::d3d12_decode::{D3d12DecodeError, OutputLease, Session};
+use crate::native_decode::{Av1Parser, Codec, HevcParser, ParseError, Parser};
 
 /// Maximum time without any decoded output while frames are being submitted before
 /// declaring the native session stalled and falling back to FFmpeg (the VT/Vulkan bound).
 const SILENT_STALL_US: u64 = 1_500_000;
+
+/// `transfer_characteristics` value for HLG (ARIB STD-B67), the same constant the
+/// presenter's `shows_hdr` treats as HDR from the frame's `color_trc`.
+const TRANSFER_HLG: u32 = 18;
 
 /// Arms the silent-stall clock for a submit that produced no picture (here: a
 /// `PipelineFull` drop) unless it is already running: the 1.5 s bound runs from the
@@ -52,10 +64,12 @@ pub(super) fn d3d12_presenter_wired() -> bool {
 }
 
 /// The native rung's pure gate: env on (the shared `NIGHTJAR_NATIVE_DECODER` switch,
-/// `vk_direct::env_on`), H.264 only (the D3D12VA session opens no other codec), 8-bit
-/// (the session refuses every other depth at open), not 4:4:4, unpacked, not refused
-/// this stream, and a presenter that can show the session's pictures on a presenter
-/// D3D11 device.
+/// `vk_direct::env_on`), one of the codecs the session opens, a depth the session
+/// presents (8-bit for every codec; 10-bit only for HEVC/AV1, whose P010 pictures the
+/// presenter shows — 10-bit H.264 and any 12-bit stream the setup flags as 10-bit are
+/// refused at the session open below and fall back stickily), not 4:4:4, unpacked, not
+/// refused this stream, and a presenter that can show the session's pictures on a
+/// presenter D3D11 device.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rung_eligible(
     env_on: bool,
@@ -67,12 +81,68 @@ pub(super) fn rung_eligible(
     presenter_ready: bool,
 ) -> bool {
     env_on
-        && codec == Codec::H264
-        && !ten_bit
+        && matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1)
+        && (!ten_bit || matches!(codec, Codec::Hevc | Codec::Av1))
         && !chroma444
         && chroma_packing == 0
         && !refused
         && presenter_ready
+}
+
+/// The stream's codec as the native parsers see it (the FFmpeg ladder's `codec_of`).
+fn native_codec_of(setup: &VideoSetup) -> Codec {
+    match super::ffmpeg::codec_of(setup) {
+        crate::media::Codec::H264 => Codec::H264,
+        crate::media::Codec::Hevc => Codec::Hevc,
+        crate::media::Codec::Av1 => Codec::Av1,
+    }
+}
+
+fn codec_label(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 => "H.264",
+        Codec::Hevc => "HEVC",
+        Codec::Av1 => "AV1",
+    }
+}
+
+/// One parsed access unit, codec-shaped as its parser produced it. Variants are boxed
+/// because the info types are large and only one codec is live per stream.
+enum Parsed {
+    H264(Box<crate::native_decode::PictureInfo>),
+    Hevc(Box<crate::native_decode::HevcPictureInfo>),
+    Av1(Box<crate::native_decode::Av1PictureInfo>),
+}
+
+/// The parsed picture's signalled transfer characteristics, when its colour
+/// description is present: H.264/HEVC from the SPS VUI, AV1 from the sequence colour
+/// config. `VideoSetup` carries no transfer (only the negotiated format mask,
+/// `color_space` = matrix, and `color_range`), so the bitstream is the rung's only HLG
+/// source — and it is authoritative: the presenter shows HDR from transfer 18 alone.
+fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
+    match parsed {
+        Parsed::H264(info) => info
+            .params
+            .h264
+            .as_ref()
+            .and_then(|h264| h264.vui.as_ref())
+            .filter(|vui| vui.colour_description_present_flag)
+            .map(|vui| u32::from(vui.transfer_characteristics)),
+        Parsed::Hevc(info) => info
+            .params
+            .vui
+            .as_ref()
+            .filter(|vui| vui.colour_description_present_flag)
+            .map(|vui| vui.transfer_characteristics),
+        Parsed::Av1(info) => info
+            .params
+            .color_description_present_flag
+            .then_some(u32::from(info.params.transfer_characteristics)),
+    }
+}
+
+fn is_hlg_transfer(transfer: Option<u32>) -> bool {
+    transfer == Some(TRANSFER_HLG)
 }
 
 /// The Phase 1 parser behind a sole-owner move: its cros-codecs SPS/PPS cache is `Rc`, so
@@ -82,6 +152,18 @@ struct SendParser(Parser);
 
 // SAFETY: see the type doc; no `Rc` clone is ever shared across threads.
 unsafe impl Send for SendParser {}
+
+/// The HEVC parser behind the same sole-owner move.
+struct SendHevcParser(HevcParser);
+
+// SAFETY: see `SendParser`; no `Rc` clone is ever shared across threads.
+unsafe impl Send for SendHevcParser {}
+
+/// The AV1 parser behind the same sole-owner move.
+struct SendAv1Parser(Av1Parser);
+
+// SAFETY: see `SendParser`; no `Rc` clone is ever shared across threads.
+unsafe impl Send for SendAv1Parser {}
 
 /// A D3D12 device on the presenter D3D11 device's adapter, for
 /// [`Session::open_on_device`]: the presenter's device read through its DXGI adapter
@@ -129,7 +211,10 @@ pub(super) struct D3d12Direct {
     /// beside, as a raw address so this state stays `Send` like the decoder it rides on;
     /// 0 when the renderer has none, which refuses the rung at the first frame.
     d3d11: usize,
+    codec: Codec,
     parser: SendParser,
+    hevc_parser: SendHevcParser,
+    av1_parser: SendAv1Parser,
     session: Option<Session>,
     last_decoded_count: u64,
     stall_since_us: Option<u64>,
@@ -139,11 +224,15 @@ pub(super) struct D3d12Direct {
 impl D3d12Direct {
     pub(super) fn new(setup: VideoSetup, shared: Arc<Shared>, d3d11: *mut c_void) -> Self {
         let last_decoded_count = shared.counters.decoded.load(Ordering::Relaxed);
+        let codec = native_codec_of(&setup);
         Self {
             setup,
             shared,
             d3d11: d3d11 as usize,
+            codec,
             parser: SendParser(Parser::new()),
+            hevc_parser: SendHevcParser(HevcParser::new()),
+            av1_parser: SendAv1Parser(Av1Parser::new()),
             session: None,
             last_decoded_count,
             stall_since_us: None,
@@ -170,14 +259,29 @@ impl D3d12Direct {
         }
 
         let started = session::now_us();
-        let parsed = match self.parser.0.parse_access_unit(Codec::H264, frame.data()) {
+        let parsed_result: Result<Parsed, ParseError> = match self.codec {
+            Codec::H264 => self
+                .parser
+                .0
+                .parse_access_unit(Codec::H264, frame.data())
+                .map(|info| Parsed::H264(Box::new(info))),
+            Codec::Hevc => self
+                .hevc_parser
+                .0
+                .parse_access_unit(frame.data())
+                .map(|info| Parsed::Hevc(Box::new(info))),
+            Codec::Av1 => self
+                .av1_parser
+                .0
+                .parse_access_unit(frame.data())
+                .map(|info| Parsed::Av1(Box::new(info))),
+        };
+        let parsed = match parsed_result {
             Ok(parsed) => parsed,
             Err(error) => {
                 if self.session.is_none() && frame.frame_type != FrameType::Idr {
                     // No session yet and this is not the key frame that would open one.
-                    if self.stall_since_us.is_none() {
-                        self.stall_since_us = Some(started);
-                    }
+                    self.stall_since_us = arm_stall(self.stall_since_us, started);
                     return Ok(DecodeStatus::NeedIdr);
                 }
                 self.shared
@@ -185,35 +289,77 @@ impl D3d12Direct {
                     .decode_errors
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(format!(
-                    "native D3D12VA H.264 could not parse the access unit: {error}"
+                    "native D3D12VA {} could not parse the access unit: {error}",
+                    codec_label(self.codec)
                 ));
             }
         };
-        // 8-bit 4:2:0 only: the session opens nothing else (it refuses at open), so a
-        // stream outside that shape is refused here, visibly, and never copied through
-        // another path.
-        let eight_bit_420 = parsed.params.chroma_format_idc == 1
-            && parsed.params.bit_depth_luma == 8
-            && parsed.params.bit_depth_chroma == 8;
-        if !eight_bit_420 {
+        // Shape gate per access unit: 4:2:0 with a session-presented depth. H.264 is
+        // 8-bit only (a 10-bit H.264 AU refuses here); HEVC/AV1 admit 8 and 10 bits
+        // here and let the session open refuse 12-bit visibly (sticky FFmpeg fallback,
+        // never a downconvert). `ten_bit` is truthful from the parsed depth (exactly
+        // 10 bits) and is carried into `D3d12Meta` below.
+        let (display_w, display_h, coded_w, coded_h, supported_shape, ten_bit) = match &parsed {
+            Parsed::H264(info) => (
+                info.params.display_width,
+                info.params.display_height,
+                info.params.coded_width,
+                info.params.coded_height,
+                info.params.chroma_format_idc == 1
+                    && info.params.bit_depth_luma == 8
+                    && info.params.bit_depth_chroma == 8,
+                info.params.bit_depth_luma == 10,
+            ),
+            Parsed::Hevc(info) => (
+                info.params.display_width,
+                info.params.display_height,
+                info.params.coded_width,
+                info.params.coded_height,
+                info.params.chroma_format_idc == 1
+                    && !info.params.separate_colour_plane_flag
+                    && info.params.bit_depth_luma_minus8 == info.params.bit_depth_chroma_minus8,
+                info.params.bit_depth_luma_minus8 == 2,
+            ),
+            Parsed::Av1(info) => (
+                info.frame.render_width,
+                info.frame.render_height,
+                info.frame.frame_width,
+                info.frame.frame_height,
+                !info.params.mono_chrome
+                    && info.params.chroma_subsampling_x
+                    && info.params.chroma_subsampling_y,
+                info.params.bit_depth == 10,
+            ),
+        };
+        if !supported_shape {
             self.shared
                 .counters
                 .decode_errors
                 .fetch_add(1, Ordering::Relaxed);
-            return Err("native D3D12VA only decodes 8-bit 4:2:0 H.264".to_owned());
+            return Err(match self.codec {
+                Codec::Hevc => "native D3D12VA only decodes 4:2:0 HEVC with equal \
+                     luma/chroma depths this wave (12-bit refuses at session open; \
+                     other chroma is refused here, not copied)"
+                    .to_owned(),
+                Codec::Av1 => "native D3D12VA only decodes 4:2:0 AV1 this wave \
+                     (12-bit refuses at session open; mono/other chroma is refused \
+                     here, not copied)"
+                    .to_owned(),
+                _ => "native D3D12VA only decodes 8-bit 4:2:0 H.264".to_owned(),
+            });
         }
+        let sei = match &parsed {
+            Parsed::H264(info) => info.sei,
+            Parsed::Hevc(info) => info.sei,
+            Parsed::Av1(info) => info.sei,
+        };
         // HLG: the parsed VUI transfer is authoritative (the presenter shows HDR
         // from transfer 18 alone) and this rung's presenter treats pictures as
         // PQ/SDR — refuse HLG visibly (sticky FFmpeg fallback) instead of
-        // silently tone-mapping it as PQ, mirroring the Vulkan/V4L2 rungs.
-        let transfer = parsed
-            .params
-            .h264
-            .as_ref()
-            .and_then(|h264| h264.vui.as_ref())
-            .filter(|vui| vui.colour_description_present_flag)
-            .map(|vui| u32::from(vui.transfer_characteristics));
-        if transfer == Some(18) {
+        // silently tone-mapping it as PQ, on every access unit (a mid-stream
+        // colour-description switch included), mirroring the Vulkan/V4L2 rungs.
+        let transfer = parsed_transfer_characteristics(&parsed);
+        if is_hlg_transfer(transfer) {
             self.shared
                 .counters
                 .decode_errors
@@ -222,7 +368,6 @@ impl D3d12Direct {
                 "HLG native D3D12VA pictures are not yet presented; falling back".to_owned(),
             );
         }
-        let sei = parsed.sei;
 
         if self.session.is_none() {
             // The session decodes beside the presenter device, so the presenter can open
@@ -239,26 +384,79 @@ impl D3d12Direct {
             // renderer for the stream's life (see `d3d12_device_for_presenter`).
             let device = unsafe { d3d12_device_for_presenter(self.d3d11 as *mut c_void) }
                 .map_err(|error| format!("native D3D12VA session refused: {error}"))?;
-            let session = Session::open_on_device(device, &parsed.params)
-                .map_err(|error| format!("native D3D12VA session refused: {error}"))?;
-            eprintln!("nightjar: video decoder h264 d3d12va (direct)");
+            let (session, label) = match (&self.codec, &parsed) {
+                (Codec::H264, Parsed::H264(info)) => (
+                    Session::open_on_device(device, &info.params),
+                    "h264 d3d12va (direct)",
+                ),
+                (Codec::Hevc, Parsed::Hevc(info)) => (
+                    Session::open_on_device_hevc(device, &info.params),
+                    "hevc d3d12va (direct)",
+                ),
+                (Codec::Av1, Parsed::Av1(info)) => (
+                    Session::open_on_device_av1(device, &info.params),
+                    "av1 d3d12va (direct)",
+                ),
+                _ => return Err("native D3D12VA parsed codec mismatch".to_owned()),
+            };
+            let session =
+                session.map_err(|error| format!("native D3D12VA session refused: {error}"))?;
+            eprintln!("nightjar: video decoder {label}");
+            *lock(&self.shared.decoder_name) = label.to_owned();
             if self.stall_since_us.is_none() {
                 self.stall_since_us = Some(started);
             }
             self.session = Some(session);
         }
 
-        let attempted = self
-            .session
-            .as_mut()
-            .expect("opened above")
-            .decode_picture(frame.data(), &parsed)
-            .map_err(|error| match error {
-                D3d12DecodeError::PipelineFull => DecodeFail::Full,
-                other => DecodeFail::Fatal(format!("native D3D12VA decode failed: {other}")),
-            });
+        // `Ok(None)` is HEVC-only: decoded as a reference, marked not-for-output
+        // by the bitstream (see the `Ok(None)` arm below).
+        let attempted: Result<Option<OutputLease>, DecodeFail> =
+            match (self.session.as_mut().expect("opened above"), &parsed) {
+                (session, Parsed::H264(info)) => session
+                    .decode_picture_h264(frame.data(), info)
+                    .map(Some)
+                    .map_err(|error| match error {
+                        D3d12DecodeError::PipelineFull => DecodeFail::Full,
+                        other => {
+                            DecodeFail::Fatal(format!("native D3D12VA decode failed: {other}"))
+                        }
+                    }),
+                (session, Parsed::Hevc(info)) => session
+                    .decode_picture_hevc(frame.data(), info)
+                    .map_err(|error| match error {
+                        D3d12DecodeError::PipelineFull => DecodeFail::Full,
+                        other => {
+                            DecodeFail::Fatal(format!("native D3D12VA decode failed: {other}"))
+                        }
+                    }),
+                (session, Parsed::Av1(info)) => session
+                    .decode_picture_av1(frame.data(), info)
+                    .map(Some)
+                    .map_err(|error| match error {
+                        D3d12DecodeError::PipelineFull => DecodeFail::Full,
+                        other => {
+                            DecodeFail::Fatal(format!("native D3D12VA decode failed: {other}"))
+                        }
+                    }),
+            };
         let lease = match attempted {
-            Ok(lease) => lease,
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                // HEVC decoded-but-not-for-output: submitted as a reference, counted
+                // decoded here, but nothing is queued or leased for presentation and no
+                // IDR is asked (this is a successful submit, so the stall clock clears
+                // like a presented decode; the pacing window samples only presented
+                // pictures, so it is untouched).
+                let ready = session::now_us();
+                self.shared.counters.decoded.fetch_add(1, Ordering::Relaxed);
+                self.shared
+                    .counters
+                    .decode_us_total
+                    .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
+                self.stall_since_us = None;
+                return Ok(DecodeStatus::Ok);
+            }
             Err(DecodeFail::Full) => {
                 // Every output resource is shown already: drop this AU (counted), next one
                 // retries. The DPB was not touched (the reservation precedes marking), but
@@ -313,12 +511,12 @@ impl D3d12Direct {
         let setup = self.setup;
         let pts = (i64::from(frame.number) << 32) | i64::from(frame.rtp_timestamp);
         let (width, height) = (
-            i32::try_from(parsed.params.display_width).unwrap_or(setup.width),
-            i32::try_from(parsed.params.display_height).unwrap_or(setup.height),
+            i32::try_from(display_w).unwrap_or(setup.width),
+            i32::try_from(display_h).unwrap_or(setup.height),
         );
         let (coded_width, coded_height) = (
-            i32::try_from(parsed.params.coded_width).unwrap_or(width),
-            i32::try_from(parsed.params.coded_height).unwrap_or(height),
+            i32::try_from(coded_w).unwrap_or(width),
+            i32::try_from(coded_h).unwrap_or(height),
         );
         let visible =
             (width < coded_width || height < coded_height).then_some((width.max(0), height.max(0)));
@@ -327,8 +525,8 @@ impl D3d12Direct {
             height,
             coded_width,
             coded_height,
-            ten_bit: false,
-            format_name: "nv12",
+            ten_bit,
+            format_name: if ten_bit { "p010" } else { "nv12" },
             pts,
             color_space: match setup.color_space {
                 nightjar_core::sdp::COLORSPACE_REC_601 => 5,
@@ -390,17 +588,22 @@ mod tests {
             !rung_eligible(false, base.1, base.2, base.3, base.4, base.5, base.6),
             "env off"
         );
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            assert!(
+                rung_eligible(base.0, codec, base.2, base.3, base.4, base.5, base.6),
+                "{codec:?} 8-bit opens the rung"
+            );
+        }
+        // 10-bit: HEVC/AV1 open (P010 presented); H.264 refuses (8-bit only).
+        for codec in [Codec::Hevc, Codec::Av1] {
+            assert!(
+                rung_eligible(base.0, codec, true, base.3, base.4, base.5, base.6),
+                "{codec:?} 10-bit opens the rung (P010)"
+            );
+        }
         assert!(
-            !rung_eligible(base.0, Codec::Hevc, base.2, base.3, base.4, base.5, base.6),
-            "HEVC stays refused: the D3D12VA session is H.264-only this wave"
-        );
-        assert!(
-            !rung_eligible(base.0, Codec::Av1, base.2, base.3, base.4, base.5, base.6),
-            "AV1 stays refused"
-        );
-        assert!(
-            !rung_eligible(base.0, base.1, true, base.3, base.4, base.5, base.6),
-            "10-bit: the session opens 8-bit only"
+            !rung_eligible(true, Codec::H264, true, false, 0, false, true),
+            "H.264 10-bit stays refused (8-bit only, never downconverted)"
         );
         assert!(
             !rung_eligible(base.0, base.1, base.2, true, base.4, base.5, base.6),
