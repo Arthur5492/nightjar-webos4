@@ -282,10 +282,26 @@ fn hlg_refused(transfer: Option<u32>, _session_open: bool) -> bool {
 
 /// A decode attempt's failure, normalized across the codec sessions so the
 /// submit tail (counted drop on a full ring, sticky fallback otherwise) is one path.
+#[derive(Debug)]
 enum DecodeFail {
     /// Every output image is shown already: drop this AU (counted), next one retries.
     Full,
     Fatal(String),
+}
+
+/// Maps an HEVC session result onto the shared submit tail: `Ok(None)` is a
+/// decoded-but-not-for-output reference picture (counted decoded by the
+/// caller, never queued), `PipelineFull` is the counted drop, anything else
+/// is the sticky fallback. Pure over the payload type so the mapping is
+/// unit-testable without a live session.
+fn hevc_attempt<T>(result: Result<Option<T>, VkHevcDecodeError>) -> Result<Option<T>, DecodeFail> {
+    match result {
+        Ok(picture) => Ok(picture),
+        Err(VkHevcDecodeError::PipelineFull) => Err(DecodeFail::Full),
+        Err(other) => Err(DecodeFail::Fatal(format!(
+            "native Vulkan video decode failed: {other}"
+        ))),
+    }
 }
 
 /// Live native Vulkan Video decoder state owned by [`super::Decoder`]. The first access
@@ -519,7 +535,9 @@ impl VkDirect {
             self.session = Some(session);
         }
 
-        let attempted: Result<DecodedPicture, DecodeFail> =
+        // `Ok(None)` is HEVC-only: decoded as a reference, marked
+        // not-for-output by the bitstream (see the `Ok(None)` arm below).
+        let attempted: Result<Option<DecodedPicture>, DecodeFail> =
             match (self.session.as_mut().expect("opened above"), &parsed) {
                 (NativeSession::H264(session), Parsed::H264(info)) => session
                     .decode_picture(frame.data(), info)
@@ -528,15 +546,11 @@ impl VkDirect {
                         other => {
                             DecodeFail::Fatal(format!("native Vulkan video decode failed: {other}"))
                         }
-                    }),
-                (NativeSession::Hevc(session), Parsed::Hevc(info)) => session
-                    .decode_picture(frame.data(), info)
-                    .map_err(|error| match error {
-                        VkHevcDecodeError::PipelineFull => DecodeFail::Full,
-                        other => {
-                            DecodeFail::Fatal(format!("native Vulkan video decode failed: {other}"))
-                        }
-                    }),
+                    })
+                    .map(Some),
+                (NativeSession::Hevc(session), Parsed::Hevc(info)) => {
+                    hevc_attempt(session.decode_picture(frame.data(), info))
+                }
                 (NativeSession::Av1(session), Parsed::Av1(info)) => session
                     .decode_picture(frame.data(), info)
                     .map_err(|error| match error {
@@ -544,13 +558,30 @@ impl VkDirect {
                         other => {
                             DecodeFail::Fatal(format!("native Vulkan video decode failed: {other}"))
                         }
-                    }),
+                    })
+                    .map(Some),
                 _ => Err(DecodeFail::Fatal(
                     "native Vulkan parsed codec mismatch".to_owned(),
                 )),
             };
         let decoded = match attempted {
-            Ok(decoded) => decoded,
+            Ok(Some(decoded)) => decoded,
+            Ok(None) => {
+                // HEVC decoded-but-not-for-output: submitted as a reference
+                // by the session, counted decoded here, but nothing is
+                // queued or leased for presentation and no IDR is asked
+                // (this is a successful submit, so the stall clock clears
+                // like a presented decode; the pacing window samples only
+                // presented pictures, so it is untouched).
+                let ready = session::now_us();
+                self.shared.counters.decoded.fetch_add(1, Ordering::Relaxed);
+                self.shared
+                    .counters
+                    .decode_us_total
+                    .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
+                self.stall_since_us = None;
+                return Ok(DecodeStatus::Ok);
+            }
             Err(DecodeFail::Full) => {
                 // Every output image is shown already: drop this AU (counted), next one
                 // retries. The DPB was not touched (the reservation precedes marking).
@@ -766,6 +797,29 @@ mod tests {
             Some(9_000),
             "a decoded picture cleared it; next arms fresh"
         );
+    }
+
+    #[test]
+    fn hevc_not_for_output_attempt_queues_nothing_and_never_asks_idr() {
+        // A not-for-output reference picture maps to Ok(None): the submit
+        // tail counts it decoded and queues no picture (only Some reaches
+        // the presenter queue), and it is neither Full (counted replaced)
+        // nor Fatal (sticky fallback / IDR request). The next output
+        // picture still presents as Some.
+        let outcomes: Vec<Option<()>> = [hevc_attempt(Ok(None::<()>)), hevc_attempt(Ok(Some(())))]
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("neither attempt fails");
+        assert_eq!(outcomes, vec![None, Some(())]);
+
+        assert!(matches!(
+            hevc_attempt(Err::<Option<()>, _>(VkHevcDecodeError::PipelineFull)),
+            Err(DecodeFail::Full)
+        ));
+        assert!(matches!(
+            hevc_attempt(Err::<Option<()>, _>(VkHevcDecodeError::BadParams("x"))),
+            Err(DecodeFail::Fatal(_))
+        ));
     }
 
     #[test]

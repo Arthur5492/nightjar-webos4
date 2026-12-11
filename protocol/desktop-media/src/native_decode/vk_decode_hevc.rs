@@ -55,12 +55,11 @@
 //!   than reaching the driver in a shape it would derive differently.
 //!   Mirroring the bits properly needs a `use_delta_flag` field on
 //!   `HevcShortTermRefPicSet` (`types.rs`) threaded through `hevc.rs`.
-//! - `pic_output_flag` clear pictures are decoded (they may be references)
-//!   and counted, but their lease is still returned: `DecodedPicture`
-//!   (`vk_decode.rs`) always carries one, so decoded-but-not-presented
-//!   cannot be expressed until that shared type (and its presenter caller)
-//!   gains a not-for-output signal. Deferred, not silent: see the counter
-//!   log line in `decode_picture`.
+//! - `pic_output_flag` clear pictures are decoded and submitted as
+//!   references exactly like presented ones, but `decode_picture` returns
+//!   `Ok(None)` for them (no lease): the output slot returns to the pool
+//!   after the timeline wait, the picture is counted, and the caller must
+//!   not queue/present it or ask for an IDR on its account.
 //!
 //! The `#[ignore]` GPU test at the bottom mirrors the H.264 gate and must not be run
 //! on this host either — Vulkan decode execution here is banned for this work (the
@@ -445,12 +444,12 @@ struct HevcSessionFingerprint {
     conf_win_right_offset: u32,
     conf_win_top_offset: u32,
     conf_win_bottom_offset: u32,
-    general_profile_space: u8,
-    general_profile_idc: u8,
-    general_level_idc: u32,
-    general_tier_flag: bool,
-    vps_general_level_idc: Option<u32>,
-    vps_general_tier_flag: Option<bool>,
+    /// Full SPS PTL as mirrored: every field `to_std_ptl` writes (profile
+    /// space/idc, tier, progressive/interlaced/non-packed/frame-only flags,
+    /// level) — storing the whole mirror also catches sub-layer changes the
+    /// std build does not freeze, which refuse visibly rather than silently.
+    profile_tier_level: HevcProfileTierLevel,
+    vps_profile_tier_level: Option<HevcProfileTierLevel>,
     log2_max_pic_order_cnt_lsb_minus4: u8,
     max_sub_layers_minus1: u8,
     sub_layer_ordering_info_present_flag: bool,
@@ -496,8 +495,7 @@ impl HevcSessionFingerprint {
     /// can only differ inside one set's frozen contents).
     fn refusal(&self, other: &Self) -> &'static str {
         if self.vps_id != other.vps_id
-            || self.vps_general_level_idc != other.vps_general_level_idc
-            || self.vps_general_tier_flag != other.vps_general_tier_flag
+            || self.vps_profile_tier_level != other.vps_profile_tier_level
         {
             "VPS parameter-set redefinition needs a new video session \
              (the VPS frozen into this session differs)"
@@ -533,18 +531,11 @@ fn session_fingerprint(params: &HevcParams) -> HevcSessionFingerprint {
         conf_win_right_offset: params.conf_win_right_offset,
         conf_win_top_offset: params.conf_win_top_offset,
         conf_win_bottom_offset: params.conf_win_bottom_offset,
-        general_profile_space: ptl.general_profile_space,
-        general_profile_idc: ptl.general_profile_idc,
-        general_level_idc: ptl.general_level_idc,
-        general_tier_flag: ptl.general_tier_flag,
-        vps_general_level_idc: params
+        profile_tier_level: ptl.clone(),
+        vps_profile_tier_level: params
             .vps
             .as_ref()
-            .map(|vps| vps.profile_tier_level.general_level_idc),
-        vps_general_tier_flag: params
-            .vps
-            .as_ref()
-            .map(|vps| vps.profile_tier_level.general_tier_flag),
+            .map(|vps| vps.profile_tier_level.clone()),
         log2_max_pic_order_cnt_lsb_minus4: params.log2_max_pic_order_cnt_lsb_minus4,
         max_sub_layers_minus1: params.max_sub_layers_minus1,
         sub_layer_ordering_info_present_flag: params.sub_layer_ordering_info_present_flag,
@@ -1476,6 +1467,23 @@ fn build_std_picture_info(info: &HevcPictureInfo) -> Result<StdVideoDecodeH265Pi
         RefPicSetStCurrAfter: after.to_le_bytes(),
         RefPicSetLtCurr: lt_curr.to_le_bytes(),
     })
+}
+
+/// Whether a decoded picture may be presented: `pic_output_flag` clear
+/// pictures decode (and may serve as references) but must never be queued
+/// for output. Pure so the policy is unit-testable without a live session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputDisposition {
+    Present,
+    DecodeOnly,
+}
+
+fn output_disposition(info: &HevcPictureInfo) -> OutputDisposition {
+    if info.pic_output_flag {
+        OutputDisposition::Present
+    } else {
+        OutputDisposition::DecodeOnly
+    }
 }
 
 /// One resolved reference for a submit: the POC-table slot, its POC, and whether the
@@ -2957,7 +2965,17 @@ impl Session {
     /// derived quantity that can refuse (std picture info, reference resolution,
     /// packing) is built before the POC table mutates, and the output image is
     /// reserved before marking, so `PipelineFull`/`MissingReference` leave no trace.
-    pub fn decode_picture(&mut self, au: &[u8], info: &HevcPictureInfo) -> Result<DecodedPicture> {
+    ///
+    /// Returns `Ok(None)` for a picture the bitstream marks not-for-output
+    /// (`pic_output_flag` clear): it was decoded and submitted as a
+    /// reference exactly like a presented picture, but no lease is handed
+    /// out (the output slot returns to the pool after the timeline wait)
+    /// and the caller must not queue it for presentation.
+    pub fn decode_picture(
+        &mut self,
+        au: &[u8],
+        info: &HevcPictureInfo,
+    ) -> Result<Option<DecodedPicture>> {
         // The fingerprint covers the ids and every field the session/images
         // were built from, so a same-id redefinition refuses too (see
         // `HevcSessionFingerprint`); the refusal names the set that changed.
@@ -3098,25 +3116,25 @@ impl Session {
         let value = self.signalled + 1;
         self.signalled = value;
         self.wait_timeline(value)?;
-        if !info.pic_output_flag {
-            // The picture is decoded (it may still be a reference) but the
-            // bitstream marks it not-for-output. `DecodedPicture` — defined
-            // in `vk_decode.rs` — always carries a lease, so this session
-            // cannot yet express decoded-but-not-presented: count the
-            // picture visibly and return its lease (module header).
+        if output_disposition(info) == OutputDisposition::DecodeOnly {
+            // Decoded and submitted above (it may serve as a reference),
+            // but the bitstream marks it not-for-output: count it, drop
+            // the lease (returning the output slot to the pool now that
+            // the timeline wait has passed), and hand back no picture.
             self.not_for_output += 1;
             eprintln!(
                 "nightjar vk_decode_hevc: POC {} decoded with pic_output_flag \
                  clear (not-for-output #{})",
                 info.poc, self.not_for_output
             );
+            return Ok(None);
         }
-        Ok(DecodedPicture {
+        Ok(Some(DecodedPicture {
             slot: slot_index,
             output_image,
             semaphore_value: value,
             lease,
-        })
+        }))
     }
 
     /// Records begin/decode/end on the session command buffer and submits it, signalling
@@ -3807,6 +3825,42 @@ mod tests {
             .profile_tier_level
             .general_level_idc = if current == 120 { 123 } else { 120 };
         assert_ne!(base, session_fingerprint(&vps_level), "VPS PTL level");
+        // PTL fields `to_std_ptl` froze beyond level/tier/profile (the
+        // constraint/source flags, both PTLs) must refuse too, naming the
+        // set whose PTL changed.
+        let mut sps_flag = info.params.clone();
+        sps_flag.profile_tier_level.general_progressive_source_flag =
+            !sps_flag.profile_tier_level.general_progressive_source_flag;
+        let mutated = session_fingerprint(&sps_flag);
+        assert_ne!(base, mutated, "SPS PTL progressive flag only");
+        assert!(base.refusal(&mutated).starts_with("SPS parameter-set"));
+
+        let mut vps_flag = info.params.clone();
+        {
+            let vps = vps_flag.vps.as_mut().expect("clip carries a VPS");
+            vps.profile_tier_level.general_frame_only_constraint_flag =
+                !vps.profile_tier_level.general_frame_only_constraint_flag;
+        }
+        let mutated = session_fingerprint(&vps_flag);
+        assert_ne!(base, mutated, "VPS PTL frame-only flag only");
+        assert!(
+            base.refusal(&mutated).starts_with("VPS parameter-set"),
+            "refusal names the VPS: {}",
+            base.refusal(&mutated)
+        );
+    }
+
+    #[test]
+    fn output_disposition_follows_pic_output_flag() {
+        let mut info = poc_info(2, false, &[-2], &[]);
+        info.pic_output_flag = true;
+        assert_eq!(output_disposition(&info), OutputDisposition::Present);
+        info.pic_output_flag = false;
+        assert_eq!(
+            output_disposition(&info),
+            OutputDisposition::DecodeOnly,
+            "not-for-output pictures decode as references but yield no lease"
+        );
     }
 
     /// The reviewer's three same-id mutations: only an RPS delta value, only
@@ -4415,7 +4469,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("AU {index}: {e}"));
             let decoded = session
                 .decode_picture(au, &info)
-                .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
+                .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"))
+                .expect("clip pictures are for output");
             if vk_hashes.len() < HASHED {
                 let plane = session
                     .copy_plane0_to_host(decoded.output_image)
