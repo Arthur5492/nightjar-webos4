@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use super::types::{MmcoOp, PictureInfo};
+use super::types::{MmcoOp, PictureInfo, SliceKind};
 
 /// Hard ceiling on DPB slots. H.264 itself caps references at 16 (`max_num_ref_frames` is a
 /// 4-bit-scale value in practice); the pool never grows past the SPS bound either way.
@@ -231,54 +231,139 @@ impl Dpb {
         Ok(index)
     }
 
-    /// Default reference lists for the next picture, per §8.2.4.1: list 0 is short-term
-    /// pictures by descending PicNum then long-term by ascending index; list 1 mirrors it by
-    /// ascending POC. Invalidated and transient slots never appear. Counts are the slice
-    /// header's active-minus-one values + 1, already applied by the caller.
+    /// Short-term reference slots as list entries, in slot order.
+    fn short_term_refs(&self) -> Vec<RefFrame> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state == SlotState::ShortTerm)
+            .map(|(slot, s)| RefFrame {
+                slot,
+                frame_num: s.frame_num,
+                poc: s.poc,
+                long_term_frame_idx: None,
+            })
+            .collect()
+    }
+
+    /// Long-term reference slots as list entries, by ascending LongTermPicNum (the
+    /// long-term frame index for frame pictures, §8.2.4.2.1/.3).
+    fn long_term_refs(&self) -> Vec<RefFrame> {
+        let mut refs: Vec<RefFrame> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state == SlotState::LongTerm)
+            .map(|(slot, s)| RefFrame {
+                slot,
+                frame_num: s.frame_num,
+                poc: s.poc,
+                long_term_frame_idx: Some(s.long_term_frame_idx),
+            })
+            .collect();
+        refs.sort_by_key(|r| r.long_term_frame_idx);
+        refs
+    }
+
+    /// The P/SP path (§8.2.4.2.1): list 0 is short-term pictures by descending PicNum
+    /// (wrap-adjusted against `current_frame_num`) then long-term pictures by ascending
+    /// LongTermPicNum. The returned list 1 keeps the legacy ascending-POC order for the
+    /// deprecated `default_ref_lists` shim; `default_ref_lists_for` discards it.
+    fn p_ref_lists(&self, current_frame_num: u32, l0_active: u32, l1_active: u32) -> RefLists {
+        let mut short_term = self.short_term_refs();
+        let long_term = self.long_term_refs();
+        short_term
+            .sort_by_key(|r| std::cmp::Reverse(self.pic_num_f(r.frame_num, current_frame_num)));
+        let l0: Vec<RefFrame> = short_term
+            .iter()
+            .chain(long_term.iter())
+            .take(l0_active as usize)
+            .copied()
+            .collect();
+        short_term.sort_by_key(|r| r.poc);
+        let l1: Vec<RefFrame> = short_term
+            .iter()
+            .chain(long_term.iter())
+            .take(l1_active as usize)
+            .copied()
+            .collect();
+        RefLists { l0, l1 }
+    }
+
+    /// Default reference lists for `info` (frame pictures): P/SP per §8.2.4.2.1 (list 0
+    /// only, short-term by descending PicNum, then long-term by ascending
+    /// LongTermPicNum) and B per §8.2.4.2.3 — list 0 is short-term past pictures by
+    /// descending POC, then short-term future pictures (POC >= current) by ascending
+    /// POC, then long-term ascending; list 1 mirrors it (future ascending, then past
+    /// descending POC <= current, then long-term ascending), with the first two list-1
+    /// entries swapped when both lists are identical. I/SI pictures have no inter
+    /// lists. Invalidated and transient slots never appear. Each list is truncated to
+    /// the slice header's active count carried by `info`.
+    pub fn default_ref_lists_for(&self, info: &PictureInfo) -> RefLists {
+        let l0_active = u32::from(info.num_ref_idx_l0_active) as usize;
+        let l1_active = u32::from(info.num_ref_idx_l1_active) as usize;
+        match info.slice_type {
+            SliceKind::P | SliceKind::Sp => RefLists {
+                l0: self.p_ref_lists(info.frame_num, l0_active as u32, 0).l0,
+                l1: Vec::new(),
+            },
+            SliceKind::B => {
+                let short_term = self.short_term_refs();
+                let long_term = self.long_term_refs();
+                let mut l0: Vec<RefFrame> = short_term
+                    .iter()
+                    .filter(|r| r.poc < info.poc)
+                    .copied()
+                    .collect();
+                l0.sort_by_key(|r| std::cmp::Reverse(r.poc));
+                let mut future: Vec<RefFrame> = short_term
+                    .iter()
+                    .filter(|r| r.poc >= info.poc)
+                    .copied()
+                    .collect();
+                future.sort_by_key(|r| r.poc);
+                l0.extend(future);
+                l0.extend(long_term.iter().copied());
+
+                let mut l1: Vec<RefFrame> = short_term
+                    .iter()
+                    .filter(|r| r.poc > info.poc)
+                    .copied()
+                    .collect();
+                l1.sort_by_key(|r| r.poc);
+                let mut past: Vec<RefFrame> = short_term
+                    .iter()
+                    .filter(|r| r.poc <= info.poc)
+                    .copied()
+                    .collect();
+                past.sort_by_key(|r| std::cmp::Reverse(r.poc));
+                l1.extend(past);
+                l1.extend(long_term);
+
+                if l1.len() > 1 && l0 == l1 {
+                    l1.swap(0, 1);
+                }
+                l0.truncate(l0_active);
+                l1.truncate(l1_active);
+                RefLists { l0, l1 }
+            }
+            SliceKind::I | SliceKind::Si => RefLists::default(),
+        }
+    }
+
+    /// Deprecated: legacy default lists retained for existing callers until they switch
+    /// to `default_ref_lists_for`. Delegates to the P path (§8.2.4.2.1 list 0:
+    /// short-term by descending PicNum, then long-term by ascending LongTermPicNum), so
+    /// list-0 behaviour is unchanged; list 1 keeps its legacy ascending-POC order (the
+    /// spec defines no list 1 for P/SP slices). Invalidated and transient slots never
+    /// appear.
     pub fn default_ref_lists(
         &self,
         current_frame_num: u32,
         l0_active: u32,
         l1_active: u32,
     ) -> RefLists {
-        let mut short_term: Vec<(usize, &Slot)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.state == SlotState::ShortTerm)
-            .collect();
-        let mut long_term: Vec<(usize, &Slot)> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.state == SlotState::LongTerm)
-            .collect();
-        long_term.sort_by_key(|(_, s)| s.long_term_frame_idx);
-
-        let to_ref = |entry: &(usize, &Slot)| RefFrame {
-            slot: entry.0,
-            frame_num: entry.1.frame_num,
-            poc: entry.1.poc,
-            long_term_frame_idx: (entry.1.state == SlotState::LongTerm)
-                .then_some(entry.1.long_term_frame_idx),
-        };
-        short_term.sort_by_key(|(_, s)| {
-            std::cmp::Reverse(self.pic_num_f(s.frame_num, current_frame_num))
-        });
-        let l0: Vec<RefFrame> = short_term
-            .iter()
-            .chain(long_term.iter())
-            .take(l0_active as usize)
-            .map(to_ref)
-            .collect();
-        short_term.sort_by_key(|(_, s)| s.poc);
-        let l1: Vec<RefFrame> = short_term
-            .iter()
-            .chain(long_term.iter())
-            .take(l1_active as usize)
-            .map(to_ref)
-            .collect();
-        RefLists { l0, l1 }
+        self.p_ref_lists(current_frame_num, l0_active, l1_active)
     }
 
     /// `max_long_term_frame_idx_plus1` as last signalled by MMCO ops 4/5 (0 = none allowed).
@@ -436,6 +521,7 @@ impl Dpb {
 mod tests {
     use super::*;
     use crate::native_decode::types::{Codec, CodecParams, RefMarking};
+    use crate::native_decode::SliceKind;
 
     fn info(frame_num: u32, poc: i32) -> PictureInfo {
         info_marked(
@@ -556,12 +642,10 @@ mod tests {
         );
         // Invalidated slots drop out of reference lists.
         let lists = dpb.default_ref_lists(5, 8, 8);
-        assert!(
-            lists
-                .l0
-                .iter()
-                .all(|r| r.frame_num == 0 || r.frame_num == 4)
-        );
+        assert!(lists
+            .l0
+            .iter()
+            .all(|r| r.frame_num == 0 || r.frame_num == 4));
     }
 
     #[test]
@@ -697,11 +781,135 @@ mod tests {
         transient.is_reference = false;
         transient.nal_ref_idc = 0;
         dpb.apply_picture(&transient).unwrap();
+        assert!(dpb
+            .default_ref_lists(10, 8, 8)
+            .l0
+            .iter()
+            .all(|r| r.frame_num != 9));
+    }
+
+    fn b_info(frame_num: u32, poc: i32, l0_active: u8, l1_active: u8) -> PictureInfo {
+        let mut current = info(frame_num, poc);
+        current.slice_type = SliceKind::B;
+        current.num_ref_idx_l0_active = l0_active;
+        current.num_ref_idx_l1_active = l1_active;
+        current
+    }
+
+    fn frames(list: &[RefFrame]) -> Vec<u32> {
+        list.iter().map(|r| r.frame_num).collect()
+    }
+
+    #[test]
+    fn p_lists_order_by_picnum_then_long_term_index() {
+        let mut dpb = Dpb::new(8, 16);
+        // POC order is scrambled against frame_num so PicNum order is observable.
+        for (frame_num, poc) in [(0, 100), (1, 0), (2, 50), (3, 10), (4, 20)] {
+            dpb.apply_picture(&info(frame_num, poc)).unwrap();
+        }
+        assert!(dpb.mark_long_term(1, 2));
+        assert!(dpb.mark_long_term(3, 0));
+        let mut current = info(5, 30);
+        current.num_ref_idx_l0_active = 8;
+        current.num_ref_idx_l1_active = 8;
+        let lists = dpb.default_ref_lists_for(&current);
+        // Short-term by descending PicNum (4, 2, 0), then long-term by ascending index.
+        assert_eq!(frames(&lists.l0), [4, 2, 0, 3, 1]);
+        assert_eq!(lists.l0[3].long_term_frame_idx, Some(0));
+        assert_eq!(lists.l0[4].long_term_frame_idx, Some(2));
+        assert!(lists.l1.is_empty(), "P slices have no list 1 (§8.2.4.2.1)");
+        // The deprecated shim keeps the same list 0 via the P path.
+        assert_eq!(frames(&dpb.default_ref_lists(5, 8, 8).l0), [4, 2, 0, 3, 1]);
+        // Truncation to the active count.
+        current.num_ref_idx_l0_active = 1;
+        assert_eq!(frames(&dpb.default_ref_lists_for(&current).l0), [4]);
+    }
+
+    #[test]
+    fn b_lists_with_all_past_references_descend_by_poc() {
+        let mut dpb = Dpb::new(8, 16);
+        for (frame_num, poc) in [(0, 0), (1, 4), (2, 8)] {
+            dpb.apply_picture(&info(frame_num, poc)).unwrap();
+        }
+        let lists = dpb.default_ref_lists_for(&b_info(3, 20, 8, 8));
+        assert_eq!(frames(&lists.l0), [2, 1, 0], "past segment: descending POC");
+        // List 1 derives identically for all-past references, then swaps (§8.2.4.2.3).
+        assert_eq!(frames(&lists.l1), [1, 2, 0]);
+    }
+
+    #[test]
+    fn b_lists_segment_past_then_future_and_mirror_l1() {
+        let mut dpb = Dpb::new(8, 16);
+        for (frame_num, poc) in [(0, 0), (1, 12), (2, 16), (3, 4)] {
+            dpb.apply_picture(&info(frame_num, poc)).unwrap();
+        }
+        let lists = dpb.default_ref_lists_for(&b_info(4, 10, 8, 8));
+        // L0: past descending POC (4, 0), then future ascending POC (12, 16).
+        assert_eq!(frames(&lists.l0), [3, 0, 1, 2]);
+        // L1: future ascending POC (12, 16), then past descending POC (4, 0).
+        assert_eq!(frames(&lists.l1), [1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn b_identical_lists_swap_the_first_two_l1_entries() {
+        let mut dpb = Dpb::new(8, 16);
+        dpb.apply_picture(&info(0, 0)).unwrap();
+        dpb.apply_picture(&info(1, 4)).unwrap();
+        let lists = dpb.default_ref_lists_for(&b_info(2, 10, 8, 8));
+        assert_eq!(frames(&lists.l0), [1, 0]);
+        assert_eq!(
+            frames(&lists.l1),
+            [0, 1],
+            "identical lists: L1[0] and L1[1] are switched"
+        );
+        // A single identical entry cannot swap and must not panic.
+        let mut single = Dpb::new(8, 16);
+        single.apply_picture(&info(0, 0)).unwrap();
+        let lists = single.default_ref_lists_for(&b_info(1, 10, 8, 8));
+        assert_eq!(frames(&lists.l0), [0]);
+        assert_eq!(frames(&lists.l1), [0]);
+    }
+
+    #[test]
+    fn b_lists_append_long_term_references_ascending_after_short_term() {
+        let mut dpb = Dpb::new(8, 16);
+        for (frame_num, poc) in [(0, 0), (1, 4), (2, 2), (3, 6)] {
+            dpb.apply_picture(&info(frame_num, poc)).unwrap();
+        }
+        assert!(dpb.mark_long_term(2, 1));
+        assert!(dpb.mark_long_term(3, 0));
+        let lists = dpb.default_ref_lists_for(&b_info(4, 10, 8, 8));
+        // Short-term past descending, then long-term ascending index (trailing segment),
+        // even though frame 3's POC (6) sits between the short-term POCs.
+        assert_eq!(frames(&lists.l0), [1, 0, 3, 2]);
+        assert_eq!(lists.l0[2].long_term_frame_idx, Some(0));
+        assert_eq!(lists.l0[3].long_term_frame_idx, Some(1));
+        // L1 derives identically here, so its first two entries swap.
+        assert_eq!(frames(&lists.l1), [0, 1, 3, 2]);
+    }
+
+    #[test]
+    fn b_lists_exclude_transient_and_invalidated_and_truncate() {
+        let mut dpb = Dpb::new(8, 16);
+        for (frame_num, poc) in [(0, 0), (1, 4), (2, 8)] {
+            dpb.apply_picture(&info(frame_num, poc)).unwrap();
+        }
+        let mut transient = info(3, 100);
+        transient.is_reference = false;
+        transient.nal_ref_idc = 0;
+        dpb.apply_picture(&transient).unwrap();
+        let invalidated_slot = dpb.slot_of(2).unwrap();
+        assert_eq!(dpb.invalidate_range(2, 2), vec![invalidated_slot]);
+        let lists = dpb.default_ref_lists_for(&b_info(4, 10, 1, 8));
+        assert_eq!(frames(&lists.l0), [1], "truncated to the active count");
+        assert_eq!(frames(&lists.l1), [0, 1]);
         assert!(
-            dpb.default_ref_lists(10, 8, 8)
+            lists
                 .l0
                 .iter()
-                .all(|r| r.frame_num != 9)
+                .chain(lists.l1.iter())
+                .all(|r| r.frame_num != 2 && r.frame_num != 3),
+            "invalidated and transient slots never appear"
         );
     }
 }
