@@ -13,8 +13,12 @@
 //! planes; 12-bit and non-4:2:0 chroma are refused here and at the rung
 //! predicate, not copied), one sequence per session (a sequence change is
 //! `BadParams`),
-//! distinct output images only, and no `show_existing_frame` pictures (the std
-//! picture info carries no show flag and there is no tile data to submit).
+//! distinct output images only. `show_existing_frame` pictures carry no tile
+//! data and the std picture info has no show flag, so they are not submitted:
+//! the session resolves `frame_to_show_map_idx` through the slot mirror and
+//! copies that DPB slot into a pooled output image (see
+//! `Session::decode_show_existing`), presenting the referenced frame again
+//! without touching DPB/mirror state.
 //!
 //! # Ash 0.38 `StdVideoDecodeAV1*` audit (field-by-field against the mirrors)
 //!
@@ -143,8 +147,14 @@ pub enum VkAv1DecodeError {
     /// A Vulkan call failed.
     Vulkan(vk::Result),
     /// Session parameters this phase refuses (not 8-/10-bit 4:2:0, unmirrored
-    /// fields a struct needs, sequence change, show-existing pictures).
+    /// fields a struct needs, sequence change).
     BadParams(&'static str),
+    /// A picture (a reference name, or a `show_existing_frame`'s
+    /// `frame_to_show_map_idx`) names an AV1 slot this session never
+    /// refreshed: the access unit carrying it was dropped or never decoded.
+    /// Fatal to the session (the pipeline falls back visibly); nothing was
+    /// submitted and no mirror/DPB state changed.
+    MissingReference,
     /// Every output image is leased to a presenter-held picture: the caller
     /// drops this access unit (counted) and retries with the next one.
     /// Nothing was decoded or marked in the slot mirror.
@@ -166,6 +176,11 @@ impl fmt::Display for VkAv1DecodeError {
             Self::Unsupported(why) => write!(f, "unsupported: {why}"),
             Self::Vulkan(result) => write!(f, "Vulkan call failed: {result}"),
             Self::BadParams(why) => write!(f, "session parameters refused: {why}"),
+            Self::MissingReference => write!(
+                f,
+                "a referenced AV1 slot was never refreshed in this session \
+                 (the access unit carrying it was dropped or never decoded)"
+            ),
             Self::PipelineFull => write!(f, "every output image is leased to a shown picture"),
             Self::Timeout => write!(f, "timeline semaphore wait timed out after {WAIT:?}"),
             Self::FenceTimeout => write!(f, "submission fence wait timed out after {WAIT:?}"),
@@ -982,9 +997,48 @@ fn video_profile_av1(
     ))
 }
 
+/// Whether a show-existing copy (referenced DPB slot into a pooled output
+/// image) can run on this session's picked formats: `vkCmdCopyImage` needs
+/// identical source/destination formats and `TRANSFER_SRC` on the DPB format
+/// plus `TRANSFER_DST` on the output format (both granted at pool creation
+/// only when the probed format features carry them, so ordinary decode never
+/// regresses on a driver lacking them). A refusal names the exact missing
+/// piece. Pure.
+fn show_existing_copy_gate(
+    dpb_format: vk::Format,
+    output_format: vk::Format,
+    dpb_transfer_src: bool,
+    output_transfer_dst: bool,
+) -> Result<()> {
+    if dpb_format != output_format {
+        return unsupported(format!(
+            "AV1 show_existing_frame cannot copy the referenced DPB slot into the \
+             output pool: DPB format {} differs from output format {} \
+             (vkCmdCopyImage needs one format)",
+            dpb_format.as_raw(),
+            output_format.as_raw()
+        ));
+    }
+    if !dpb_transfer_src {
+        return unsupported(
+            "AV1 show_existing_frame cannot copy the referenced DPB slot: the DPB \
+             format features lack TRANSFER_SRC",
+        );
+    }
+    if !output_transfer_dst {
+        return unsupported(
+            "AV1 show_existing_frame cannot copy the referenced DPB slot: the output \
+             format features lack TRANSFER_DST",
+        );
+    }
+    Ok(())
+}
+
 /// Pure per-picture submit gates that need no session: show-existing
 /// pictures carry no tile data and the std struct has no show flag, so they
-/// refuse visibly; the tile grid must agree with the walked tile ranges.
+/// refuse visibly here (the decode submit path); `Session::decode_picture`
+/// routes them to the show-existing copy before this gate. The tile grid
+/// must agree with the walked tile ranges.
 fn check_picture_submittable(info: &Av1PictureInfo, au_len: usize) -> Result<()> {
     if info.frame.show_existing_frame {
         return bad(
@@ -1139,6 +1193,19 @@ impl Av1SlotMirror {
     /// `reference_name_slot_indices` for `frame`: reference name 0..7
     /// (LAST..ALTREF) â†’ DPB image, or -1 when that name's AV1 slot was never
     /// refreshed. Read-only.
+    /// The DPB image a `show_existing_frame` picture presents again: the
+    /// image behind AV1 slot `frame.frame_to_show_map_idx`. Read-only --
+    /// resolving a show-existing picture never mutates the mirror, so the
+    /// referenced slot keeps naming the same image for later references.
+    /// `MissingReference` when that slot was never refreshed (or names no
+    /// slot at all): the caller refuses visibly instead of presenting an
+    /// empty or stale image. Shared with the D3D12VA session, which copies
+    /// the same slot into its transient output.
+    pub fn resolve_show_existing(&self, frame: &Av1FrameInfo) -> Result<usize> {
+        self.dpb_of(frame.frame_to_show_map_idx as usize)
+            .ok_or(VkAv1DecodeError::MissingReference)
+    }
+
     pub fn resolve_ref_names(&self, frame: &Av1FrameInfo) -> [i32; 7] {
         std::array::from_fn(|name| {
             self.dpb_of(frame.ref_frame_indices[name] as usize)
@@ -1286,6 +1353,11 @@ pub struct Session {
     /// The mode's usage intersected with what the chosen formats actually support.
     dpb_usage_flags: vk::ImageUsageFlags,
     output_usage_flags: vk::ImageUsageFlags,
+    /// Whether the show-existing DPB->output copy can run (each pool was
+    /// created with the matching transfer usage only when the probed format
+    /// features carried it; see `show_existing_copy_gate`).
+    dpb_transfer_src: bool,
+    output_transfer_dst: bool,
     coded: vk::Extent2D,
     display: (u32, u32),
     /// The `maxActiveReferencePictures` this session was created with: a
@@ -2068,6 +2140,14 @@ impl Session {
             ));
             let semaphore_guard =
                 Arc::new(SemaphoreGuard::new(semaphore, Arc::clone(&device_guard)));
+            // Show-existing copies read the DPB pool and write the output pool
+            // (`Session::decode_show_existing`): grant each pool its transfer
+            // usage only when the probed optimal-tiling features carry it, so
+            // pool creation never regresses on a driver lacking them (the
+            // show-existing copy then refuses visibly instead).
+            let dpb_transfer_src = dpb_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC);
+            let output_transfer_dst =
+                output_features.contains(vk::FormatFeatureFlags::TRANSFER_DST);
             let mut session = Self {
                 instance,
                 device_guard,
@@ -2115,8 +2195,12 @@ impl Session {
                 // see `vk_decode::probe_formats_for_profile`).
                 dpb_usage_flags: match mode {
                     OutputMode::Distinct => {
-                        vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-                            | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                        let mut usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+                            | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
+                        if dpb_transfer_src {
+                            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+                        }
+                        usage
                     }
                     // Coincide images are also the output and presented picture.
                     OutputMode::Coincide => {
@@ -2127,13 +2211,21 @@ impl Session {
                                 | vk::ImageUsageFlags::SAMPLED)
                     }
                 },
-                output_usage_flags: output_usage_with_storage(
-                    output_props.image_usage_flags
-                        & (vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
-                            | vk::ImageUsageFlags::TRANSFER_SRC
-                            | vk::ImageUsageFlags::SAMPLED),
-                    output_features,
-                ),
+                output_usage_flags: {
+                    let mut usage = output_usage_with_storage(
+                        output_props.image_usage_flags
+                            & (vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::SAMPLED),
+                        output_features,
+                    );
+                    if output_transfer_dst {
+                        usage |= vk::ImageUsageFlags::TRANSFER_DST;
+                    }
+                    usage
+                },
+                dpb_transfer_src,
+                output_transfer_dst,
                 coded,
                 // No render size is known until the first frame; the
                 // sequence maximum stands in and `decode_picture` updates it.
@@ -2546,6 +2638,12 @@ impl Session {
             return bad("sequence parameter change needs a new video session \
                  (this phase opens one per AV1 sequence)");
         }
+        // Show-existing pictures are never submitted (no tile data, no std
+        // show flag): present the referenced DPB slot again through the
+        // output pool instead (see `decode_show_existing`).
+        if info.frame.show_existing_frame {
+            return self.decode_show_existing(info);
+        }
         check_picture_submittable(info, au.len())?;
         let std_picture = OwnedStdAv1Picture::build(info)?;
         // Pack the header/tile data into the staging buffer and copy it out.
@@ -2707,6 +2805,552 @@ impl Session {
             semaphore_value: value,
             lease,
         })
+    }
+
+    /// Presents a `show_existing_frame` picture again: resolves
+    /// `frame_to_show_map_idx` through the slot mirror (visible
+    /// `MissingReference` when that slot was never refreshed), copies the
+    /// referenced DPB slot into a pooled output image on the copy queue and
+    /// leases that output exactly like a decoded picture (new timeline
+    /// value, waited before return). No decode is submitted, the mirror and
+    /// DPB assignments never change, and no refresh is applied, so a later
+    /// picture still resolves the same slot to the same image. The copy
+    /// (rather than leasing the DPB image itself) keeps the presenter's
+    /// contract: pooled outputs are mutable/sampled images resting in
+    /// `VIDEO_DECODE_DST_KHR`, are never overwritten while leased, and the
+    /// DPB slot stays available as a reference/setup slot.
+    fn decode_show_existing(&mut self, info: &Av1PictureInfo) -> Result<DecodedPicture> {
+        let dpb = self.slot_mirror.resolve_show_existing(&info.frame)?;
+        show_existing_copy_gate(
+            self.format,
+            self.output_format,
+            self.dpb_transfer_src,
+            self.output_transfer_dst,
+        )?;
+        if self.mode != OutputMode::Distinct {
+            return unsupported(
+                "coincident DPB output cannot be leased; distinct output images are required",
+            );
+        }
+        let Some(output_slot) = self.output_pool.take() else {
+            return Err(VkAv1DecodeError::PipelineFull);
+        };
+        let value = self.signalled + 1;
+        let lease = Arc::new(OutputLease::new(
+            Arc::clone(&output_slot),
+            value,
+            self.queue_family,
+            self.output_format,
+            self.generation,
+            Arc::clone(&self.output_pool),
+        ));
+        let output_image = output_slot.image;
+        // Any error below drops `lease` (and with it the output slot back to
+        // the pool); the copy helper best-effort restores pool layouts and
+        // has already advanced `signalled` if its timeline signal landed.
+        self.copy_dpb_slot_to_output(dpb, output_image, value)?;
+        debug_assert_eq!(self.signalled, value, "the copy signalled the timeline");
+        self.wait_timeline(value)?;
+        if info.frame.render_width > 0 && info.frame.render_height > 0 {
+            self.display = (info.frame.render_width, info.frame.render_height);
+        }
+        Ok(DecodedPicture {
+            slot: dpb,
+            output_image,
+            semaphore_value: value,
+            lease,
+        })
+    }
+
+    /// One fenced copy-queue/decode-queue submit for the show-existing copy:
+    /// pre-copy barriers, the optional `vkCmdCopyImage`, post-copy barriers,
+    /// end, submit (signalling the session timeline at `signal` when given,
+    /// at the COPY stage), fence wait. Every submit in this session is
+    /// synchronous, so the shared fence is free once the previous run waited.
+    // Every parameter is a distinct submit input (command buffer, queue,
+    // images, both barrier batches, the copy, the signal); bundling them
+    // would hide the submit shape callers must stage by hand.
+    #[allow(clippy::too_many_arguments)]
+    fn run_copy_submit(
+        &self,
+        commands: vk::CommandBuffer,
+        queue: vk::Queue,
+        src_image: vk::Image,
+        dst_image: vk::Image,
+        pre: &[vk::ImageMemoryBarrier2<'_>],
+        copy: Option<vk::ImageCopy>,
+        post: &[vk::ImageMemoryBarrier2<'_>],
+        signal: Option<u64>,
+    ) -> Result<()> {
+        // SAFETY: plain Vulkan calls on this session's handles; see
+        // `copy_plane0_to_host`'s identical run shape.
+        unsafe {
+            let device = &self.device;
+            device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+            device.begin_command_buffer(
+                commands,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            if !pre.is_empty() {
+                device.cmd_pipeline_barrier2(
+                    commands,
+                    &vk::DependencyInfo::default().image_memory_barriers(pre),
+                );
+            }
+            if let Some(copy) = copy {
+                device.cmd_copy_image(
+                    commands,
+                    src_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[copy],
+                );
+            }
+            if !post.is_empty() {
+                device.cmd_pipeline_barrier2(
+                    commands,
+                    &vk::DependencyInfo::default().image_memory_barriers(post),
+                );
+            }
+            device.end_command_buffer(commands)?;
+            let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.semaphore)
+                .value(signal.unwrap_or(0))
+                .stage_mask(vk::PipelineStageFlags2::COPY)];
+            let mut submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
+            if signal.is_some() {
+                submit = submit.signal_semaphore_infos(&signals);
+            }
+            device.reset_fences(&[self.fence])?;
+            self.submit2(queue, &[submit], self.fence)?;
+            self.wait_fence()
+        }
+    }
+
+    /// Copies DPB slot `dpb` into pooled output `dst_image` and signals the
+    /// session timeline at `value` from the copying submit. Both pools rest
+    /// in their decode layouts (`VIDEO_DECODE_DPB_KHR` / `VIDEO_DECODE_DST_KHR`,
+    /// decode-family owned) and are returned there: on the copy queue when it
+    /// shares the decode family, otherwise behind the same release/acquire
+    /// family hand-off `copy_plane0_to_host` runs (each submit fenced, so the
+    /// hand-off stages are exact). `self.signalled` advances the moment the
+    /// signalling submit completes, so a later hand-off failure cannot make
+    /// the next submit re-signal the same timeline value. A failure after
+    /// the images left their pool layouts gets one best-effort restore
+    /// toward them (secondary errors ignored): the caller treats any error
+    /// here as fatal to the session, which is then dropped.
+    fn copy_dpb_slot_to_output(
+        &mut self,
+        dpb: usize,
+        dst_image: vk::Image,
+        value: u64,
+    ) -> Result<()> {
+        let (src_image, layer_count) = self.dpb_image_and_layers(dpb);
+        let (_, src_layer) = self.dpb_view_and_layer(dpb);
+        let src_range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count,
+        };
+        let dst_range = color_range();
+        let copy = vk::ImageCopy {
+            src_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: src_layer,
+                layer_count: 1,
+            },
+            dst_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            extent: vk::Extent3D {
+                width: self.coded.width,
+                height: self.coded.height,
+                depth: 1,
+            },
+        };
+        let barrier = |img: vk::Image,
+                       range: vk::ImageSubresourceRange,
+                       src_stage: vk::PipelineStageFlags2,
+                       src_access: vk::AccessFlags2,
+                       dst_stage: vk::PipelineStageFlags2,
+                       dst_access: vk::AccessFlags2,
+                       old_layout: vk::ImageLayout,
+                       new_layout: vk::ImageLayout,
+                       src_family: u32,
+                       dst_family: u32| {
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(src_stage)
+                .src_access_mask(src_access)
+                .dst_stage_mask(dst_stage)
+                .dst_access_mask(dst_access)
+                .old_layout(old_layout)
+                .new_layout(new_layout)
+                .src_queue_family_index(src_family)
+                .dst_queue_family_index(dst_family)
+                .image(img)
+                .subresource_range(range)
+        };
+        const DECODE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::VIDEO_DECODE_KHR;
+        let read_write =
+            vk::AccessFlags2::VIDEO_DECODE_READ_KHR | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR;
+        const WRITE: vk::AccessFlags2 = vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR;
+        const COPY_STAGE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::COPY;
+        const TREAD: vk::AccessFlags2 = vk::AccessFlags2::TRANSFER_READ;
+        const TWRITE: vk::AccessFlags2 = vk::AccessFlags2::TRANSFER_WRITE;
+        let dpb_layout = pool_initial_layout(true);
+        let dst_layout = pool_initial_layout(false);
+        let ignored = vk::QUEUE_FAMILY_IGNORED;
+        // Hand-off progress for the best-effort restore: 0 = pool layouts,
+        // 1 = released to the copy family, 2 = copied and released back,
+        // 3 = acquired back on the decode family (done).
+        let mut stage = 0u8;
+        let result = if self.copy_family == self.queue_family {
+            let pre = [
+                barrier(
+                    src_image,
+                    src_range,
+                    DECODE,
+                    read_write,
+                    COPY_STAGE,
+                    TREAD,
+                    dpb_layout,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    ignored,
+                    ignored,
+                ),
+                barrier(
+                    dst_image,
+                    dst_range,
+                    DECODE,
+                    WRITE,
+                    COPY_STAGE,
+                    TWRITE,
+                    dst_layout,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    ignored,
+                    ignored,
+                ),
+            ];
+            let post = [
+                barrier(
+                    src_image,
+                    src_range,
+                    COPY_STAGE,
+                    TREAD,
+                    DECODE,
+                    read_write,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dpb_layout,
+                    ignored,
+                    ignored,
+                ),
+                barrier(
+                    dst_image,
+                    dst_range,
+                    COPY_STAGE,
+                    TWRITE,
+                    DECODE,
+                    WRITE,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    dst_layout,
+                    ignored,
+                    ignored,
+                ),
+            ];
+            let done = self.run_copy_submit(
+                self.copy_commands,
+                self.copy_queue,
+                src_image,
+                dst_image,
+                &pre,
+                Some(copy),
+                &post,
+                Some(value),
+            );
+            if done.is_ok() {
+                stage = 3;
+                self.signalled = value;
+            }
+            done
+        } else {
+            let release = [
+                barrier(
+                    src_image,
+                    src_range,
+                    DECODE,
+                    read_write,
+                    COPY_STAGE,
+                    TREAD,
+                    dpb_layout,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.queue_family,
+                    self.copy_family,
+                ),
+                barrier(
+                    dst_image,
+                    dst_range,
+                    DECODE,
+                    WRITE,
+                    COPY_STAGE,
+                    TWRITE,
+                    dst_layout,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    self.queue_family,
+                    self.copy_family,
+                ),
+            ];
+            let mut done = self.run_copy_submit(
+                self.commands,
+                self.queue,
+                src_image,
+                dst_image,
+                &release,
+                None,
+                &[],
+                None,
+            );
+            if done.is_ok() {
+                stage = 1;
+                let acquire = [
+                    barrier(
+                        src_image,
+                        src_range,
+                        COPY_STAGE,
+                        TREAD,
+                        COPY_STAGE,
+                        TREAD,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        self.queue_family,
+                        self.copy_family,
+                    ),
+                    barrier(
+                        dst_image,
+                        dst_range,
+                        COPY_STAGE,
+                        TWRITE,
+                        COPY_STAGE,
+                        TWRITE,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        self.queue_family,
+                        self.copy_family,
+                    ),
+                ];
+                let release_back = [
+                    barrier(
+                        src_image,
+                        src_range,
+                        COPY_STAGE,
+                        TREAD,
+                        DECODE,
+                        read_write,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dpb_layout,
+                        self.copy_family,
+                        self.queue_family,
+                    ),
+                    barrier(
+                        dst_image,
+                        dst_range,
+                        COPY_STAGE,
+                        TWRITE,
+                        DECODE,
+                        WRITE,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        dst_layout,
+                        self.copy_family,
+                        self.queue_family,
+                    ),
+                ];
+                done = self.run_copy_submit(
+                    self.copy_commands,
+                    self.copy_queue,
+                    src_image,
+                    dst_image,
+                    &acquire,
+                    Some(copy),
+                    &release_back,
+                    Some(value),
+                );
+                if done.is_ok() {
+                    stage = 2;
+                    self.signalled = value;
+                }
+            }
+            if done.is_ok() {
+                let acquire_back = [
+                    barrier(
+                        src_image,
+                        src_range,
+                        DECODE,
+                        read_write,
+                        DECODE,
+                        read_write,
+                        dpb_layout,
+                        dpb_layout,
+                        self.copy_family,
+                        self.queue_family,
+                    ),
+                    barrier(
+                        dst_image,
+                        dst_range,
+                        DECODE,
+                        WRITE,
+                        DECODE,
+                        WRITE,
+                        dst_layout,
+                        dst_layout,
+                        self.copy_family,
+                        self.queue_family,
+                    ),
+                ];
+                done = self.run_copy_submit(
+                    self.commands,
+                    self.queue,
+                    src_image,
+                    dst_image,
+                    &acquire_back,
+                    None,
+                    &[],
+                    None,
+                );
+                if done.is_ok() {
+                    stage = 3;
+                }
+            }
+            done
+        };
+        if result.is_err() && stage == 1 {
+            // Best-effort: release both images back toward their pool layouts
+            // on the copy queue, then acquire on the decode queue. Secondary
+            // errors are ignored; the session is fatal either way.
+            let release_back = [
+                barrier(
+                    src_image,
+                    src_range,
+                    COPY_STAGE,
+                    TREAD,
+                    DECODE,
+                    read_write,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dpb_layout,
+                    self.copy_family,
+                    self.queue_family,
+                ),
+                barrier(
+                    dst_image,
+                    dst_range,
+                    COPY_STAGE,
+                    TWRITE,
+                    DECODE,
+                    WRITE,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    dst_layout,
+                    self.copy_family,
+                    self.queue_family,
+                ),
+            ];
+            if self
+                .run_copy_submit(
+                    self.copy_commands,
+                    self.copy_queue,
+                    src_image,
+                    dst_image,
+                    &release_back,
+                    None,
+                    &[],
+                    None,
+                )
+                .is_ok()
+            {
+                let acquire_back = [
+                    barrier(
+                        src_image,
+                        src_range,
+                        DECODE,
+                        read_write,
+                        DECODE,
+                        read_write,
+                        dpb_layout,
+                        dpb_layout,
+                        self.copy_family,
+                        self.queue_family,
+                    ),
+                    barrier(
+                        dst_image,
+                        dst_range,
+                        DECODE,
+                        WRITE,
+                        DECODE,
+                        WRITE,
+                        dst_layout,
+                        dst_layout,
+                        self.copy_family,
+                        self.queue_family,
+                    ),
+                ];
+                let _ = self.run_copy_submit(
+                    self.commands,
+                    self.queue,
+                    src_image,
+                    dst_image,
+                    &acquire_back,
+                    None,
+                    &[],
+                    None,
+                );
+            }
+        } else if result.is_err() && stage == 2 {
+            let acquire_back = [
+                barrier(
+                    src_image,
+                    src_range,
+                    DECODE,
+                    read_write,
+                    DECODE,
+                    read_write,
+                    dpb_layout,
+                    dpb_layout,
+                    self.copy_family,
+                    self.queue_family,
+                ),
+                barrier(
+                    dst_image,
+                    dst_range,
+                    DECODE,
+                    WRITE,
+                    DECODE,
+                    WRITE,
+                    dst_layout,
+                    dst_layout,
+                    self.copy_family,
+                    self.queue_family,
+                ),
+            ];
+            let _ = self.run_copy_submit(
+                self.commands,
+                self.queue,
+                src_image,
+                dst_image,
+                &acquire_back,
+                None,
+                &[],
+                None,
+            );
+        }
+        result
     }
 
     /// First-use reset (FFmpeg `decode_reset`,
@@ -3841,6 +4485,79 @@ mod tests {
     }
 
     #[test]
+    fn show_existing_resolution_names_the_shown_slot_and_never_mutates() {
+        let (_au0, key) = first_picture();
+        let (_au1, mut inter) = picture_at(1);
+        let mut mirror = Av1SlotMirror::new(9);
+        // Nothing refreshed yet: any show-existing slot is a visible miss.
+        let mut show_existing = inter.clone();
+        show_existing.frame.show_existing_frame = true;
+        show_existing.frame.frame_to_show_map_idx = 0;
+        assert!(matches!(
+            mirror.resolve_show_existing(&show_existing.frame),
+            Err(VkAv1DecodeError::MissingReference)
+        ));
+        // Keyframe refreshes every slot into one image; an inter refreshing
+        // slot 0 only moves that slot (the clip-shape from the mirror test).
+        let dpb0 = mirror.allocate(&key.frame, &[]).unwrap();
+        mirror.apply_refresh(&key.frame, dpb0);
+        inter.frame.refresh_frame_flags = 0b1;
+        inter.frame.order_hint = 1;
+        let dpb1 = mirror
+            .allocate(&inter.frame, &mirror.reference_dpbs(&inter.frame))
+            .unwrap();
+        mirror.apply_refresh(&inter.frame, dpb1);
+        let snapshot: Vec<(Option<usize>, Option<u32>)> = (0..8)
+            .map(|slot| (mirror.dpb_of(slot), mirror.order_hint_of(slot)))
+            .collect();
+        // Slot 0 shows the inter image, every other slot still the keyframe.
+        assert_eq!(
+            mirror.resolve_show_existing(&show_existing.frame),
+            Ok(dpb1),
+            "frame_to_show_map_idx names the refreshed slot's image"
+        );
+        show_existing.frame.frame_to_show_map_idx = 3;
+        assert_eq!(
+            mirror.resolve_show_existing(&show_existing.frame),
+            Ok(dpb0),
+            "an unrefreshed-by-inter slot still names the keyframe image"
+        );
+        // Out-of-range slot indices miss visibly too.
+        show_existing.frame.frame_to_show_map_idx = 8;
+        assert!(matches!(
+            mirror.resolve_show_existing(&show_existing.frame),
+            Err(VkAv1DecodeError::MissingReference)
+        ));
+        // Resolution is read-only: mirror state is exactly as before.
+        let after: Vec<(Option<usize>, Option<u32>)> = (0..8)
+            .map(|slot| (mirror.dpb_of(slot), mirror.order_hint_of(slot)))
+            .collect();
+        assert_eq!(after, snapshot, "show-existing resolution never mutates");
+    }
+
+    #[test]
+    fn show_existing_copy_gate_names_the_exact_missing_piece() {
+        let fmt = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+        let other = vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+        assert!(
+            show_existing_copy_gate(fmt, fmt, true, true).is_ok(),
+            "matching formats with both transfer usages copy"
+        );
+        assert!(matches!(
+            show_existing_copy_gate(fmt, other, true, true),
+            Err(VkAv1DecodeError::Unsupported(why)) if why.contains("format")
+        ));
+        assert!(matches!(
+            show_existing_copy_gate(fmt, fmt, false, true),
+            Err(VkAv1DecodeError::Unsupported(why)) if why.contains("TRANSFER_SRC")
+        ));
+        assert!(matches!(
+            show_existing_copy_gate(fmt, fmt, true, false),
+            Err(VkAv1DecodeError::Unsupported(why)) if why.contains("TRANSFER_DST")
+        ));
+    }
+
+    #[test]
     fn refusals_name_the_unmirrored_or_unrepresentable_field() {
         let (_au, info) = first_picture();
 
@@ -3881,7 +4598,8 @@ mod tests {
             Err(VkAv1DecodeError::BadParams(why)) if why.contains("timing_info")
         ));
 
-        // Show-existing pictures refuse before any submit state exists.
+        // Show-existing pictures refuse at the decode-submit gate (they never
+        // reach it: `decode_picture` routes them to the copy bypass first).
         let mut show_existing = info.clone();
         show_existing.frame.show_existing_frame = true;
         assert!(matches!(

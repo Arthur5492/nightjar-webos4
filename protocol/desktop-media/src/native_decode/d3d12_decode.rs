@@ -51,12 +51,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(windows, test))]
 use super::dpb::Dpb;
 use super::dpb::{DpbError, RefFrame};
+use super::types::{
+    Av1FilmGrainInfo, Av1FrameType, Av1PictureInfo, Codec, CodecParams, HevcParams,
+    HevcPictureInfo, HevcScalingLists, ParseError, PictureInfo, SliceKind,
+};
 #[cfg(any(windows, test))]
 use super::types::{Av1FrameInfo, Av1SeqParams};
-use super::types::{
-    Av1FrameType, Av1PictureInfo, Codec, CodecParams, HevcParams, HevcPictureInfo,
-    HevcScalingLists, ParseError, PictureInfo, SliceKind,
-};
 use super::vk_decode_av1::Av1SlotMirror;
 #[cfg(windows)]
 use super::vk_decode_av1::VkAv1DecodeError;
@@ -1064,10 +1064,14 @@ pub struct SegmentationAv1 {
     pub feature_data: [[i16; 8]; 8],
 }
 
-/// `DXVA_PicParams_AV1` film-grain block (SDK `dxva.h`, packed-1, 158 bytes). This
-/// wave refuses `apply_grain` pictures before building the parameters, so the block is
-/// always submitted zeroed; the field layout is kept so the struct size/offsets are the
-/// SDK's and a later grain wave has the mirror in place.
+/// `DXVA_PicParams_AV1` film-grain block (SDK `dxva.h`, packed-1, 158 bytes),
+/// filled by `build_av1_film_grain` whenever the frame applies (or updates)
+/// grain: `ControlFlags` packs apply, the scaling/coefficient shifts,
+/// chroma-scaling, overlap, clip and identity bits in header order. The DXVA
+/// block has no `update_grain`/`film_grain_params_ref_idx` fields (the parser
+/// has already resolved referenced grain parameters into the frame fields);
+/// `matrix_coeff_is_identity` is the one DXVA-only bit, derived from the
+/// sequence colour config there.
 #[repr(C, packed(1))]
 #[derive(Clone, Copy, Default)]
 pub struct FilmGrainAv1 {
@@ -1229,6 +1233,114 @@ fn av1_capacity(params: &Av1SeqParams) -> Result<usize> {
     Ok(9)
 }
 
+/// The DXVA film-grain block for one frame, mirroring FFmpeg's
+/// `dxva2_av1.c` field mapping (and the Vulkan session's
+/// `StdVideoAV1FilmGrain` build): filled when the frame applies or updates
+/// grain, zeroed otherwise. `matrix_coefficients` is the sequence colour
+/// config's raw value (0 = identity/RGB, FFmpeg's `AVCOL_SPC_RGB` test).
+/// `update_grain` and `film_grain_params_ref_idx` have no DXVA fields: the
+/// parser resolves referenced parameters into these fields before the
+/// builder sees them, and an update always accompanies an apply in the
+/// syntax, so the DXVA apply bit alone carries the presentation decision.
+/// Values that leave their DXVA field (point counts past the 14/10/10
+/// arrays, the 2-bit shift/lag fields, offsets past `i16`) refuse visibly
+/// naming the field. Pure.
+fn build_av1_film_grain(grain: &Av1FilmGrainInfo, matrix_coefficients: u8) -> Result<FilmGrainAv1> {
+    if !(grain.apply_grain || grain.update_grain) {
+        return Ok(FilmGrainAv1::default());
+    }
+    if grain.num_y_points > 14 || grain.num_cb_points > 10 || grain.num_cr_points > 10 {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 film grain point counts exceed the DXVA arrays \
+             (num_y_points>14 or num_cb/cr_points>10)",
+        ));
+    }
+    let scaling_shift = u16::from(grain.grain_scaling_minus_8);
+    if scaling_shift > 0b11 {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 grain_scaling_minus_8 exceeds the DXVA 2-bit field",
+        ));
+    }
+    if grain.ar_coeff_lag > 0b11 {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 ar_coeff_lag exceeds the DXVA 2-bit field",
+        ));
+    }
+    if grain.ar_coeff_shift_minus_6 > 0b11 {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 ar_coeff_shift_minus_6 exceeds the DXVA 2-bit field",
+        ));
+    }
+    if grain.grain_scale_shift > 0b11 {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 grain_scale_shift exceeds the DXVA 2-bit field",
+        ));
+    }
+    // ControlFlags bits in `dxva.h` order: apply_grain, scaling_shift_minus8
+    // (2), chroma_scaling_from_luma, ar_coeff_lag (2), ar_coeff_shift_minus6
+    // (2), grain_scale_shift (2), overlap_flag, clip_to_restricted_range,
+    // matrix_coeff_is_identity.
+    let mut control_flags: u16 = u16::from(grain.apply_grain);
+    control_flags |= scaling_shift << 1;
+    control_flags |= u16::from(grain.chroma_scaling_from_luma) << 3;
+    control_flags |= u16::from(grain.ar_coeff_lag) << 4;
+    control_flags |= u16::from(grain.ar_coeff_shift_minus_6) << 6;
+    control_flags |= u16::from(grain.grain_scale_shift) << 8;
+    control_flags |= u16::from(grain.overlap_flag) << 10;
+    control_flags |= u16::from(grain.clip_to_restricted_range) << 11;
+    control_flags |= u16::from(matrix_coefficients == 0) << 12;
+    let mut scaling_points_y = [[0u8; 2]; 14];
+    for (point, pair) in scaling_points_y
+        .iter_mut()
+        .take(usize::from(grain.num_y_points))
+        .enumerate()
+    {
+        *pair = [grain.point_y_value[point], grain.point_y_scaling[point]];
+    }
+    let mut scaling_points_cb = [[0u8; 2]; 10];
+    for (point, pair) in scaling_points_cb
+        .iter_mut()
+        .take(usize::from(grain.num_cb_points))
+        .enumerate()
+    {
+        *pair = [grain.point_cb_value[point], grain.point_cb_scaling[point]];
+    }
+    let mut scaling_points_cr = [[0u8; 2]; 10];
+    for (point, pair) in scaling_points_cr
+        .iter_mut()
+        .take(usize::from(grain.num_cr_points))
+        .enumerate()
+    {
+        *pair = [grain.point_cr_value[point], grain.point_cr_scaling[point]];
+    }
+    let mut ar_coeffs_y = [0u8; 24];
+    ar_coeffs_y.copy_from_slice(&grain.ar_coeffs_y_plus_128[..24]);
+    Ok(FilmGrainAv1 {
+        control_flags,
+        grain_seed: grain.grain_seed,
+        scaling_points_y,
+        num_y_points: grain.num_y_points,
+        scaling_points_cb,
+        num_cb_points: grain.num_cb_points,
+        scaling_points_cr,
+        num_cr_points: grain.num_cr_points,
+        ar_coeffs_y,
+        ar_coeffs_cb: grain.ar_coeffs_cb_plus_128,
+        ar_coeffs_cr: grain.ar_coeffs_cr_plus_128,
+        cb_mult: grain.cb_mult,
+        cb_luma_mult: grain.cb_luma_mult,
+        cr_mult: grain.cr_mult,
+        cr_luma_mult: grain.cr_luma_mult,
+        reserved8_bits: 0,
+        cb_offset: i16::try_from(grain.cb_offset).map_err(|_| {
+            D3d12DecodeError::BadParams("AV1 film grain cb_offset exceeds the DXVA i16 field")
+        })?,
+        cr_offset: i16::try_from(grain.cr_offset).map_err(|_| {
+            D3d12DecodeError::BadParams("AV1 film grain cr_offset exceeds the DXVA i16 field")
+        })?,
+    })
+}
+
 /// Pure `DXVA_PicParams_AV1` builder, mirroring FFmpeg's `dxva2_av1.c` field mapping:
 /// `mirror` maps AV1 slots to DPB images (the `RefFrameMapTextureIndex` table and each
 /// name's surface index), `ref_sizes` keeps each DPB image's coded extent so a
@@ -1248,15 +1360,12 @@ pub fn build_av1_pic_params(
     let frame = &info.frame;
     let params = &info.params;
     if frame.show_existing_frame {
+        // Never built: the session routes show-existing pictures to its
+        // no-decode transient copy before any pic-params exist. Kept as the
+        // builder's own guard so a stray call refuses visibly.
         return Err(D3d12DecodeError::BadParams(
             "AV1 show_existing_frame pictures carry no tile data for D3D12VA and are \
-             refused visibly",
-        ));
-    }
-    if frame.film_grain.apply_grain {
-        return Err(D3d12DecodeError::BadParams(
-            "AV1 film-grain application is not presented by this wave; the picture is \
-             refused rather than decoded without its grain",
+             not submitted (the session presents the referenced slot instead)",
         ));
     }
     if params.frame_id_numbers_present_flag {
@@ -1558,7 +1667,7 @@ pub fn build_av1_pic_params(
             "AV1 interpolation_filter exceeds u8",
         )?,
         segmentation,
-        film_grain: FilmGrainAv1::default(),
+        film_grain: build_av1_film_grain(&frame.film_grain, params.matrix_coefficients)?,
         reserved32_bits: 0,
         status_report_feedback_number: 0,
     })
@@ -1799,6 +1908,7 @@ fn hevc_apply_committed<T>(
 fn av1_error(error: VkAv1DecodeError) -> D3d12DecodeError {
     match error {
         VkAv1DecodeError::DpbExhausted => D3d12DecodeError::ReferenceEvicted,
+        VkAv1DecodeError::MissingReference => D3d12DecodeError::MissingReference,
         VkAv1DecodeError::BadParams(why) => D3d12DecodeError::BadParams(why),
         other => D3d12DecodeError::Unsupported(other.to_string()),
     }
@@ -3260,10 +3370,13 @@ mod session_impl {
         /// resolves the reference names before the
         /// setup image is allocated (both read-only), every derived argument is built
         /// before the submit, and the mirror/refresh and reference sizes update only
-        /// after the decode fence completed. Shapes this wave cannot represent refuse
-        /// visibly: `show_existing_frame` (no tile data/`show` field), `apply_grain`
-        /// (no grain block is filled) and frame-id sequences (`expectedFrameId` is not
-        /// exposed).
+        /// after the decode fence completed. `show_existing_frame` pictures are
+        /// never submitted (no tile data/`show` field): they present the
+        /// referenced slot again through the transient copy
+        /// (`show_existing_av1`), leaving mirror, refresh and poison untouched.
+        /// Film-grain pictures carry their grain block in the pic params
+        /// ([`build_av1_film_grain`]); frame-id sequences refuse (`expectedFrameId`
+        /// is not exposed).
         pub fn decode_picture_av1(
             &mut self,
             au: &[u8],
@@ -3282,19 +3395,15 @@ mod session_impl {
                     "AV1 sequence parameter change needs a new D3D12VA session",
                 ));
             }
+            // Show-existing bypasses the decode entirely (and the poison
+            // gate: presenting an already-decoded slot is safe against a
+            // holed DPB, and it must neither clear nor set poison).
+            if info.frame.show_existing_frame {
+                return self.show_existing_av1(info);
+            }
             let key_frame = av1_is_key_frame(&info.frame);
             if poisoned_blocks(*poisoned, key_frame) {
                 return Err(D3d12DecodeError::Poisoned);
-            }
-            if info.frame.show_existing_frame {
-                return Err(D3d12DecodeError::BadParams(
-                    "AV1 show_existing_frame pictures carry no tile data for D3D12VA",
-                ));
-            }
-            if info.frame.film_grain.apply_grain {
-                return Err(D3d12DecodeError::BadParams(
-                    "AV1 film-grain pictures are not presented by this wave",
-                ));
             }
             let packed_tiles = pack_av1_tiles(au, info)?;
             let packed = packed_tiles.packed;
@@ -3376,6 +3485,35 @@ mod session_impl {
                 _ => unreachable!("state matched AV1 above"),
             }
             Ok(lease)
+        }
+
+        /// Presents a `show_existing_frame` picture again without any decode:
+        /// resolves `frame_to_show_map_idx` through the slot mirror (visible
+        /// `MissingReference` when that slot was never refreshed), waits the
+        /// previous submit, then copies the referenced DPB slot into a leased
+        /// transient through the same fence/copy tail a decoded picture takes
+        /// (`copy_slot_to_transient`). The mirror, reference sizes and poison
+        /// are untouched (a full transient ring is a counted `PipelineFull`
+        /// drop, never a poison: nothing was decoded or lost), and the lease
+        /// returns exactly like a shown decoded picture.
+        fn show_existing_av1(&mut self, info: &Av1PictureInfo) -> Result<Option<OutputLease>> {
+            let referenced = match &self.state {
+                SessionState::Av1 { mirror, .. } => mirror
+                    .resolve_show_existing(&info.frame)
+                    .map_err(av1_error)?,
+                _ => unreachable!("state matched AV1 by the caller"),
+            };
+            let transient_index = match self.pick_transient() {
+                Some(index) => index,
+                None => return Err(D3d12DecodeError::PipelineFull),
+            };
+            if let Some(previous) = self.last_fence.wait_target() {
+                self.wait(previous)?;
+            }
+            let capacity = self.state.capacity();
+            self.next_transient = (transient_index - capacity + 1) % self.transient_count;
+            self.copy_slot_to_transient(referenced, transient_index)
+                .map(Some)
         }
 
         /// The shared submit tail: stages the packed access unit, records one
@@ -3732,6 +3870,20 @@ mod session_impl {
             let Some(transient_index) = transient_index else {
                 return Ok(None);
             };
+            self.copy_slot_to_transient(output_index, transient_index)
+                .map(Some)
+        }
+
+        /// Copies DPB slot `output_index` into transient `transient_index` on
+        /// the direct queue (after the caller's fence wait for that slot's
+        /// last decode) and leases the transient. Shared by the decode submit
+        /// tail above and the show-existing bypass.
+        fn copy_slot_to_transient(
+            &mut self,
+            output_index: usize,
+            transient_index: usize,
+        ) -> Result<OutputLease> {
+            let capacity = self.state.capacity();
 
             // Transient copy (HIGH-3): the lease must never alias the DPB slot, or the
             // next allocation that evicts this slot would overwrite a picture still being
@@ -3873,7 +4025,7 @@ mod session_impl {
             self.presenter_copied[transient_slot] = presenter_copied.clone();
             // SAFETY: the transient resource is live on this device; GetDesc is a plain read.
             let desc = unsafe { self.resources[transient_index].GetDesc() };
-            Ok(Some(OutputLease {
+            Ok(OutputLease {
                 resource: self.resources[transient_index].clone(),
                 device: self.device.clone(),
                 fence: self.fence.clone(),
@@ -3885,7 +4037,7 @@ mod session_impl {
                 width: desc.Width.min(u64::from(u32::MAX)) as u32,
                 height: desc.Height,
                 format: self.format,
-            }))
+            })
         }
 
         /// Waits (bounded, [`WAIT`]) until `fence` reaches `value`.
@@ -5563,16 +5715,194 @@ mod tests {
             build_av1_pic_params(&show_existing, &mirror, &sizes, slot),
             Err(D3d12DecodeError::BadParams(reason)) if reason.contains("show_existing_frame")
         ));
+        // Film-grain pictures build (their block is filled and pinned in
+        // `av1_film_grain_block_mirrors_the_frame_fields` below).
         let mut grain = info.clone();
         grain.frame.film_grain.apply_grain = true;
-        assert!(matches!(
-            build_av1_pic_params(&grain, &mirror, &sizes, slot),
-            Err(D3d12DecodeError::BadParams(reason)) if reason.contains("film-grain")
-        ));
+        assert!(
+            build_av1_pic_params(&grain, &mirror, &sizes, slot).is_ok(),
+            "an apply_grain picture builds its DXVA film-grain block"
+        );
         assert!(matches!(
             build_av1_pic_params(info, &mirror, &sizes, 9),
             Err(D3d12DecodeError::BadParams(reason)) if reason.contains("current DPB slot")
         ));
+    }
+
+    #[test]
+    fn av1_film_grain_block_mirrors_the_frame_fields() {
+        let pictures = av1_clip_pictures();
+        let (_, info) = &pictures[0];
+        let mirror = Av1SlotMirror::new(9);
+        let sizes = vec![(0u32, 0u32); 9];
+        let slot = mirror.allocate(&info.frame, &[]).unwrap();
+
+        // No grain: the block stays zeroed (the clip's AU0 shape).
+        let pp = build_av1_pic_params(info, &mirror, &sizes, slot).unwrap();
+        let plain = pp.film_grain;
+        let (plain_flags, plain_seed, plain_num_y) =
+            (plain.control_flags, plain.grain_seed, plain.num_y_points);
+        assert_eq!(plain_flags, 0, "no grain, no flags");
+        assert_eq!(plain_seed, 0);
+        assert_eq!(plain_num_y, 0);
+
+        // Full grain: every DXVA field mirrors the frame fields (FFmpeg's
+        // dxva2_av1.c mapping), packed `dxva.h` bit order in ControlFlags.
+        let mut grain = info.clone();
+        grain.params.matrix_coefficients = 0; // identity (RGB)
+        let g = &mut grain.frame.film_grain;
+        g.apply_grain = true;
+        g.update_grain = true;
+        g.chroma_scaling_from_luma = true;
+        g.overlap_flag = true;
+        g.clip_to_restricted_range = false;
+        g.grain_scaling_minus_8 = 2;
+        g.ar_coeff_lag = 3;
+        g.ar_coeff_shift_minus_6 = 1;
+        g.grain_scale_shift = 2;
+        g.grain_seed = 0x1234;
+        g.num_y_points = 2;
+        g.point_y_value[0] = 10;
+        g.point_y_scaling[0] = 20;
+        g.point_y_value[1] = 30;
+        g.point_y_scaling[1] = 40;
+        g.num_cb_points = 1;
+        g.point_cb_value[0] = 50;
+        g.point_cb_scaling[0] = 60;
+        g.num_cr_points = 0;
+        for (index, value) in g.ar_coeffs_y_plus_128.iter_mut().enumerate() {
+            *value = index as u8;
+        }
+        for (index, value) in g.ar_coeffs_cb_plus_128.iter_mut().enumerate() {
+            *value = 100 + index as u8;
+        }
+        for (index, value) in g.ar_coeffs_cr_plus_128.iter_mut().enumerate() {
+            *value = 200 - index as u8;
+        }
+        g.cb_mult = 7;
+        g.cb_luma_mult = 8;
+        g.cr_mult = 9;
+        g.cr_luma_mult = 10;
+        g.cb_offset = 200;
+        g.cr_offset = 255;
+        let pp = build_av1_pic_params(&grain, &mirror, &sizes, slot).unwrap();
+        let fg = pp.film_grain;
+        // Packed-struct fields are copied to locals before asserting.
+        let (
+            flags,
+            seed,
+            num_y,
+            num_cb,
+            num_cr,
+            points_y,
+            points_cb,
+            ar_y,
+            ar_cb,
+            ar_cr,
+            mults,
+            offsets,
+            reserved,
+        ) = (
+            fg.control_flags,
+            fg.grain_seed,
+            fg.num_y_points,
+            fg.num_cb_points,
+            fg.num_cr_points,
+            fg.scaling_points_y,
+            fg.scaling_points_cb,
+            fg.ar_coeffs_y,
+            fg.ar_coeffs_cb,
+            fg.ar_coeffs_cr,
+            (fg.cb_mult, fg.cb_luma_mult, fg.cr_mult, fg.cr_luma_mult),
+            (fg.cb_offset, fg.cr_offset),
+            fg.reserved8_bits,
+        );
+        assert_eq!(flags & 1, 1, "apply_grain bit 0");
+        assert_eq!((flags >> 1) & 0b11, 2, "scaling_shift_minus8 bits 1..2");
+        assert_eq!((flags >> 3) & 1, 1, "chroma_scaling_from_luma bit 3");
+        assert_eq!((flags >> 4) & 0b11, 3, "ar_coeff_lag bits 4..5");
+        assert_eq!((flags >> 6) & 0b11, 1, "ar_coeff_shift_minus6 bits 6..7");
+        assert_eq!((flags >> 8) & 0b11, 2, "grain_scale_shift bits 8..9");
+        assert_eq!((flags >> 10) & 1, 1, "overlap_flag bit 10");
+        assert_eq!((flags >> 11) & 1, 0, "clip_to_restricted_range bit 11");
+        assert_eq!(
+            (flags >> 12) & 1,
+            1,
+            "matrix_coeff_is_identity bit 12 (matrix_coefficients == 0)"
+        );
+        assert_eq!(flags >> 13, 0, "reserved bits stay zero");
+        assert_eq!(seed, 0x1234);
+        assert_eq!((num_y, num_cb, num_cr), (2, 1, 0));
+        assert_eq!(points_y[0], [10, 20], "value/scaling pairs in raster order");
+        assert_eq!(points_y[1], [30, 40]);
+        assert_eq!(points_y[2], [0, 0], "unused points stay zeroed");
+        assert_eq!(points_cb[0], [50, 60]);
+        assert_eq!(
+            ar_y,
+            (0..24u8).collect::<Vec<_>>().as_slice(),
+            "y coeffs are the +128 bytes verbatim"
+        );
+        assert_eq!(ar_cb[0], 100);
+        assert_eq!(ar_cb[24], 124);
+        assert_eq!(ar_cr[0], 200);
+        assert_eq!(ar_cr[24], 176);
+        assert_eq!(mults, (7, 8, 9, 10));
+        assert_eq!(offsets, (200, 255));
+        assert_eq!(reserved, 0);
+
+        // Non-identity matrix coefficients clear the identity bit.
+        let mut non_rgb = grain.clone();
+        non_rgb.params.matrix_coefficients = 9; // Bt2020Ncl
+        let pp = build_av1_pic_params(&non_rgb, &mirror, &sizes, slot).unwrap();
+        assert_eq!(
+            (pp.film_grain.control_flags >> 12) & 1,
+            0,
+            "matrix_coefficients != 0 clears matrix_coeff_is_identity"
+        );
+
+        // Values past their DXVA fields refuse naming the field.
+        let mut too_many = grain.clone();
+        too_many.frame.film_grain.num_y_points = 15;
+        assert!(matches!(
+            build_av1_pic_params(&too_many, &mirror, &sizes, slot),
+            Err(D3d12DecodeError::BadParams(reason)) if reason.contains("num_y_points>14")
+        ));
+        let mut wide_shift = grain.clone();
+        wide_shift.frame.film_grain.grain_scaling_minus_8 = 4;
+        assert!(matches!(
+            build_av1_pic_params(&wide_shift, &mirror, &sizes, slot),
+            Err(D3d12DecodeError::BadParams(reason))
+                if reason.contains("grain_scaling_minus_8")
+        ));
+    }
+
+    #[test]
+    fn av1_show_existing_resolution_names_the_shown_slot_and_never_mutates() {
+        let pictures = av1_clip_pictures();
+        let (_, key) = &pictures[0];
+        let mut mirror = Av1SlotMirror::new(9);
+        let mut show_existing = pictures[1].1.clone();
+        show_existing.frame.show_existing_frame = true;
+        show_existing.frame.frame_to_show_map_idx = 0;
+        assert!(matches!(
+            mirror.resolve_show_existing(&show_existing.frame),
+            Err(crate::native_decode::vk_decode_av1::VkAv1DecodeError::MissingReference)
+        ));
+        let dpb0 = mirror.allocate(&key.frame, &[]).unwrap();
+        mirror.apply_refresh(&key.frame, dpb0);
+        let before: Vec<Option<usize>> = (0..8).map(|slot| mirror.dpb_of(slot)).collect();
+        assert_eq!(
+            mirror.resolve_show_existing(&show_existing.frame),
+            Ok(dpb0),
+            "the shown slot resolves to its refreshed DPB image"
+        );
+        show_existing.frame.frame_to_show_map_idx = 8;
+        assert!(matches!(
+            mirror.resolve_show_existing(&show_existing.frame),
+            Err(crate::native_decode::vk_decode_av1::VkAv1DecodeError::MissingReference)
+        ));
+        let after: Vec<Option<usize>> = (0..8).map(|slot| mirror.dpb_of(slot)).collect();
+        assert_eq!(after, before, "resolution never mutates the mirror");
     }
 
     #[test]
@@ -5731,6 +6061,10 @@ mod tests {
         assert!(matches!(
             av1_error(VkAv1DecodeError::DpbExhausted),
             D3d12DecodeError::ReferenceEvicted
+        ));
+        assert!(matches!(
+            av1_error(VkAv1DecodeError::MissingReference),
+            D3d12DecodeError::MissingReference
         ));
         assert!(matches!(
             av1_error(VkAv1DecodeError::BadParams("why")),
