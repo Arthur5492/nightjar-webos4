@@ -572,6 +572,32 @@ impl CaptureLedger {
     }
 }
 
+/// What a dequeue does after [`CaptureLedger::mark_leased`] refuses the buffer it just
+/// DQBUF'd: requeue it, or leave it out of the driver and fail visibly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkLeasedFailureAction {
+    /// The buffer is `Free` — no lease owns it — so QBUF it back (which marks it queued)
+    /// instead of permanently shrinking the driver's ring.
+    Requeue,
+    /// The buffer stays out of the driver: a `Leased` buffer belongs to a live lease
+    /// (releasing/requeueing it would hand a still-displayed picture back to be
+    /// overwritten), an `InDriver` refusal is an unreachable desync `mark_leased` should
+    /// have accepted from, and `None` is out of range (already refused earlier).
+    KeepOutOfDriver,
+}
+
+/// The [`MarkLeasedFailureAction`] for a buffer whose `mark_leased` just failed, given the
+/// ledger state it is still in. Pure so the never-requeue-a-leased-buffer decision tests on
+/// any host at the ledger level.
+pub fn mark_leased_failure_action(state: Option<BufferState>) -> MarkLeasedFailureAction {
+    match state {
+        Some(BufferState::Free) => MarkLeasedFailureAction::Requeue,
+        Some(BufferState::Leased | BufferState::InDriver) | None => {
+            MarkLeasedFailureAction::KeepOutOfDriver
+        }
+    }
+}
+
 /// Lease-count transition when one [`OutputLease`] of a capture buffer drops: the count of
 /// live leases for that buffer decrements (saturating), and the buffer is requeued to the
 /// driver only when this was the last lease (`true`). A presenter that retains a dup lease
@@ -2057,10 +2083,16 @@ mod linux {
             }
             if state.ledger.mark_leased(index).is_err() {
                 // The buffer was DQBUF'd out of the driver but the ledger refused the
-                // lease: requeue it best-effort (like the error-flag path above) so the
-                // driver's ring does not shrink, then fail visibly.
-                let _ = state.ledger.release(index);
-                let _ = self.inner.qbuf_capture(&mut state, index);
+                // lease. Only a `Free` buffer (no live lease owns it) is requeued
+                // best-effort so the driver's ring does not shrink. A `Leased` buffer is
+                // never released or requeued here: its live lease keeps owning the
+                // picture, and handing it back would let the driver overwrite a frame
+                // still on screen. Either way the failure is visible to the caller.
+                if mark_leased_failure_action(state.ledger.state(index))
+                    == MarkLeasedFailureAction::Requeue
+                {
+                    let _ = self.inner.qbuf_capture(&mut state, index);
+                }
                 return Err(V4l2DecodeError::Io(-1, "capture ledger"));
             }
 
@@ -2351,6 +2383,52 @@ mod tests {
         );
         assert_eq!(ledger.state(9), None);
         assert_eq!(ledger.mark_queued(9), Err(BufferState::Free));
+    }
+
+    #[test]
+    fn mark_leased_failure_never_requeues_a_leased_buffer() {
+        let mut ledger = CaptureLedger::new(2);
+        // Driver/desync hands back an already-leased index: the second lease fails and
+        // changes nothing, and the caller must not release/requeue under the live lease.
+        assert!(ledger.mark_queued(0).is_ok());
+        assert!(ledger.mark_leased(0).is_ok());
+        assert_eq!(ledger.mark_leased(0), Err(BufferState::Leased));
+        assert_eq!(
+            ledger.state(0),
+            Some(BufferState::Leased),
+            "a failed second lease changes no state"
+        );
+        assert_eq!(
+            mark_leased_failure_action(ledger.state(0)),
+            MarkLeasedFailureAction::KeepOutOfDriver,
+            "a leased buffer is never requeued on this path"
+        );
+        assert_eq!(ledger.leased_count(), 1);
+
+        // A `Free` buffer (never queued) fails the lease the other way: no lease owns
+        // it, so the caller requeues it and the ledger half of that QBUF marks it queued.
+        assert_eq!(ledger.mark_leased(1), Err(BufferState::Free));
+        assert_eq!(ledger.state(1), Some(BufferState::Free));
+        assert_eq!(
+            mark_leased_failure_action(ledger.state(1)),
+            MarkLeasedFailureAction::Requeue,
+            "a free buffer still requeues so the ring does not shrink"
+        );
+        assert!(
+            ledger.mark_queued(1).is_ok(),
+            "the requeued free buffer queues again"
+        );
+
+        // Every other state is handled explicitly by keeping the buffer out of the driver.
+        assert_eq!(
+            mark_leased_failure_action(Some(BufferState::InDriver)),
+            MarkLeasedFailureAction::KeepOutOfDriver
+        );
+        assert_eq!(
+            mark_leased_failure_action(ledger.state(9)),
+            MarkLeasedFailureAction::KeepOutOfDriver,
+            "out of range keeps out (already refused earlier in dequeue)"
+        );
     }
 
     #[test]
