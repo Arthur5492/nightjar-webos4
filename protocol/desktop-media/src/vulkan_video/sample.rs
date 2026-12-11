@@ -695,13 +695,16 @@ impl SampleGpu for VkQueue<'_> {
 /// The barrier that hands a native Vulkan picture's output image to the renderer for
 /// sampling: from the layout the decode submit leaves it in (`VIDEO_DECODE_DST_KHR`, its
 /// decode family's ownership when that differs) to the layout the plane draws read it in.
+/// The decode submit wrote the image, so the source scope is its decode write (the same
+/// `VIDEO_DECODE_WRITE_KHR` the copy path's return barrier states as its destination),
+/// at the video-decode stage that performed the write.
 fn native_sampled_acquire(
     picture: NativePicture,
     acquire: [u32; 2],
 ) -> vk::ImageMemoryBarrier2<'static> {
     vk::ImageMemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
-        .src_access_mask(vk::AccessFlags2::VIDEO_DECODE_READ_KHR)
+        .src_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
         .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
         .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
         .old_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
