@@ -145,12 +145,20 @@ public class MediaCodecFramePresenterAvSyncTest {
                 policy.fail(UpscalingPolicy.Reason.DISABLED);
                 ReflectionHelpers.setField(renderer, "upscalingPolicy", policy);
 
-                AvSyncOffset.updateAvOffset(true, 150);
+                AvSyncOffset.updateAvOffset(true, 150); // route A: candidate 130 ms
                 renderer.framePresenter.releaseOutputFrame(8, 101_000_000L);
 
                 assertEquals(java.util.Collections.singletonList(8), CapturingCodec.droppedWithoutTimestamp);
                 assertEquals(0L, queue.oldestReleaseNs());
-                assertEquals(130, AvSyncOffset.appliedOffsetMs()); // candidate untouched, nothing latched
+
+                // The declined frame must not have latched route A: presenting the next frame under
+                // route B (170 ms -> 150 ms candidate) applies B, not the dropped frame's 130 ms.
+                AvSyncOffset.updateAvOffset(true, 170);
+                ReflectionHelpers.setField(renderer, "upscaler", null);
+                renderer.framePresenter.releaseOutputFrame(9, 102_000_000L);
+
+                assertEquals(Long.valueOf(252_000_000L), CapturingCodec.timestamped.get(9));
+                assertEquals(150, AvSyncOffset.appliedOffsetMs());
             } finally {
                 stop(renderer, codec);
             }
