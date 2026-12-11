@@ -803,12 +803,14 @@ mod tests {
 
     #[test]
     fn presenter_wiring_gates_the_rung_on_its_lease_contract() {
-        // `upload_v4l2` is private to `present::upload`, so pin what this
-        // module can from here: a compile-time reference to the lease contract
-        // the presenter consumes (capture fourcc + coded size), plus the
-        // wiring flag actually gating the rung.
+        // Pin the presenter entry itself (via the `VideoTexture` type path: the
+        // `upload` module is private to `present`, the method is `pub(crate)`), so
+        // deleting `upload_v4l2` fails to compile here; also pin the lease contract
+        // the presenter consumes (capture fourcc + coded size), plus the wiring flag
+        // actually gating the rung.
         #[cfg(target_os = "linux")]
         {
+            let _upload_entry = crate::stream::present::VideoTexture::upload_v4l2;
             let _capture_fourcc = crate::native_decode::V4l2OutputLease::capture_fourcc;
             let _coded_size = crate::native_decode::V4l2OutputLease::coded_size;
             assert!(

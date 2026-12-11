@@ -483,6 +483,18 @@ fn native_wrapped_cache_evicts_a_dead_sessions_entries_and_stays_bounded() {
 }
 
 #[test]
+fn an_eviction_clears_sampled_pass_states_and_invalidates_a_failed_draw() {
+    // (evicted, had_sampled, sampled_hit) -> (clear before draw, invalidate on failure):
+    // eviction alone clears (states keyed by recycled texture pointers) and invalidates;
+    // a sampled frame shown or replaced invalidates only; nothing sampled is a no-op.
+    assert_eq!(sampled_pass_actions(false, false, false), (false, false));
+    assert_eq!(sampled_pass_actions(true, false, false), (true, true));
+    assert_eq!(sampled_pass_actions(false, true, false), (false, true));
+    assert_eq!(sampled_pass_actions(false, false, true), (false, true));
+    assert_eq!(sampled_pass_actions(true, true, true), (true, true));
+}
+
+#[test]
 fn vulkan_video_sampling_needs_a_shared_or_renderer_owned_image() {
     // Sampled in place only where no ownership transfer is queued: shared with every family, or
     // already the renderer's. An image owned by a decode family or imported from outside Vulkan

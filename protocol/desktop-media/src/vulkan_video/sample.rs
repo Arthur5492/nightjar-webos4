@@ -65,7 +65,9 @@ struct VkWrapped {
 /// accumulate past `WRAPPED_LIMIT` or pin recycled handles across sessions.
 struct NativeWrapped {
     textures: [*mut SDL_GPUTexture; 2],
-    slot: Option<Arc<PictureSlot>>,
+    /// Non-optional by construction: `wrap_native` refuses a lease without a slot handle
+    /// before making any texture, so an entry without this keep-alive cannot exist.
+    slot: Arc<PictureSlot>,
     generation: u64,
 }
 
@@ -1216,6 +1218,14 @@ impl Planes {
                         .into(),
                 );
             }
+            // Stamp the generation on a successful probe too: a session whose wraps all
+            // fail must still trigger probe-answer eviction when its pictures die and a
+            // new session's image recycles a probed handle (`evict_native_wrapped`).
+            if let Some(sampling) = self.sampling.as_mut()
+                && sampling.native_generation.is_none()
+            {
+                sampling.native_generation = Some(lease.generation());
+            }
             let Some(textures) = self.wrap_native(lease) else {
                 return Err(
                     "a native Vulkan decode picture cannot be wrapped as textures; falling back to FFmpeg"
@@ -1379,7 +1389,7 @@ impl Planes {
                 key,
                 NativeWrapped {
                     textures,
-                    slot: Some(slot),
+                    slot,
                     generation: lease.generation(),
                 },
             );
@@ -1713,6 +1723,13 @@ impl Planes {
             let Some(sampling) = self.sampling.as_mut() else {
                 return false;
             };
+            // Single-image probe answers (native pictures, and multi-planar FFmpeg
+            // ones) of the dead session cannot outlive a generation change: their
+            // handles — cached textures' images and images only ever probed — may be
+            // recycled by the new session's images. This runs even when no entry is
+            // stale (a session whose wraps all failed still probed its images).
+            // Dropping a multi-planar FFmpeg answer costs one reprobe of that pair.
+            sampling.vk_probe.retain(|&(_, second), _| second != 0);
             let stale_keys = native_eviction_keys(
                 sampling
                     .native_wrapped
@@ -1730,12 +1747,6 @@ impl Planes {
                     stale.insert(*key, wrapped);
                 }
             }
-            // Single-image probe answers (native pictures, and multi-planar FFmpeg
-            // ones) of the dead session cannot outlive eviction: their handles —
-            // cached textures' images and images only ever probed — may be recycled
-            // by the new session's images. Dropping a multi-planar FFmpeg answer
-            // costs one reprobe of that image pair.
-            sampling.vk_probe.retain(|&(_, second), _| second != 0);
             drop(sampling);
             for wrapped in stale.values() {
                 for texture in wrapped.textures {

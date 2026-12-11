@@ -422,9 +422,11 @@ mod tests {
 
     #[test]
     fn presenter_wiring_gates_the_rung_on_its_lease_contract() {
-        // `upload_d3d12` is private to `present::upload`, so pin what this
-        // module can from here: a compile-time reference to the lease contract
+        // Pin the presenter entry itself (via the `VideoTexture` type path: the
+        // `upload` module is private to `present`, the method is `pub(crate)`), so
+        // deleting `upload_d3d12` fails to compile here; also pin the lease contract
         // the presenter waits on, plus the wiring flag actually gating the rung.
+        let _upload_entry = crate::stream::present::VideoTexture::upload_d3d12;
         let _lease_wait = crate::native_decode::d3d12_decode::OutputLease::wait;
         let _lease_format = crate::native_decode::d3d12_decode::OutputLease::format;
         assert!(

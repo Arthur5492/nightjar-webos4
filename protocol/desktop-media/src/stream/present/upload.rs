@@ -764,6 +764,20 @@ impl VideoTexture {
         // device or shape is not this planes'.
         let sampled = unsafe { planes.sample_vk_image(renderer, lease, coded_width, coded_height) };
         let sampled_hit = sampled.is_ok();
+        // A new decode session's picture evicted the dead session's wrapped textures inside
+        // `sample_vk_image` (which waited for the GPU idle before returning, so clearing the
+        // pass's states here, before the draw of the new textures, is safe — the cached
+        // states are keyed by the destroyed textures' pointers, which SDL may have recycled).
+        // The flag is taken on every path out of `sample_vk_image`, success or error, so it
+        // is never left set after this draw; mirror the VA-API route in `planes.rs`.
+        let evicted = planes.take_wrapped_evicted();
+        let (clear_states, invalidate) =
+            crate::vulkan_video::sampled_pass_actions(evicted, had_sampled, sampled_hit);
+        if clear_states {
+            // SAFETY: Eviction inside `sample_vk_image` already waited for the GPU to go
+            // idle (or failed visibly); the states were made on this renderer.
+            unsafe { pass.clear_sampled_states() };
+        }
         let drawn = sampled.and_then(|textures| unsafe {
             pass.draw_sampled_textures(renderer, texture, textures, &parameters)
         });
@@ -773,7 +787,7 @@ impl VideoTexture {
                 true
             }
             Err(error) => {
-                if had_sampled || sampled_hit {
+                if invalidate {
                     self.planes_invalidated = true;
                     pass.use_copy();
                 }
@@ -800,8 +814,11 @@ impl VideoTexture {
     /// timeout, a refused shared open, a shape mismatch — fails visibly here, which the
     /// decoder takes as `present_refused` and falls back from stickily; pixels are never
     /// read back through the CPU as a substitute.
+    // `pub(crate)` (not `pub(super)`, which stops at `present`): the pipeline rung
+    // tests pin this entry by name through `VideoTexture` so deleting it fails to
+    // compile there. The `upload` module itself stays private to `present`.
     #[cfg(windows)]
-    fn upload_d3d12(
+    pub(crate) fn upload_d3d12(
         &mut self,
         renderer: *mut SDL_Renderer,
         lease: &crate::native_decode::d3d12_decode::OutputLease,
@@ -940,8 +957,11 @@ impl VideoTexture {
     /// import error — fails visibly here, which the decoder takes as
     /// `present_refused` and falls back from stickily; pixels are never mapped
     /// through the CPU as a substitute.
+    // `pub(crate)` (not `pub(super)`, which stops at `present`): the pipeline rung
+    // tests pin this entry by name through `VideoTexture` so deleting it fails to
+    // compile there. The `upload` module itself stays private to `present`.
     #[cfg(target_os = "linux")]
-    fn upload_v4l2(
+    pub(crate) fn upload_v4l2(
         &mut self,
         renderer: *mut SDL_Renderer,
         lease: &crate::native_decode::V4l2OutputLease,
@@ -1676,6 +1696,19 @@ impl VideoTexture {
     pub fn copy_held(&mut self) {}
 }
 
+/// Whether `copy_d3d12_lease` must mark the lease copy-signalled: exactly once the
+/// copy is queued (`copy_queued`), whatever the `Signal` that follows it did
+/// (`signal_queued`). Before the copy is queued a failure leaves nothing reading
+/// the transient, so reuse needs no wait; after it, marking is what makes the
+/// session wait (bounded) on the presenter fence instead of overwriting the
+/// transient under the queued copy. Pure, so the ordering invariant is testable
+/// without D3D12 execution.
+#[cfg(windows)]
+fn d3d12_presenter_must_mark(copy_queued: bool, signal_queued: bool) -> bool {
+    let _ = signal_queued;
+    copy_queued
+}
+
 /// Opens `lease`'s shared resource as an `ID3D11Texture2D` on the presenter device and
 /// copies slice 0 into the video texture at `target_raw`, the same copy
 /// `SharedFrame::copy_to_renderer_texture` makes for a bridged D3D11VA picture (region
@@ -1691,6 +1724,14 @@ impl VideoTexture {
 /// so its D3D12 copy-in can never overwrite this texture while the D3D11 copy
 /// still reads it. The lease is only released (by the caller dropping the picture)
 /// after this returns, with the signal already queued.
+///
+/// Ordering invariant: every fallible setup step (casts, both fence exports and
+/// opens) runs before anything is queued, so a setup failure leaves nothing
+/// queued and the lease's reuse state unambiguous (no copy, no mark). Once the
+/// copy is queued the lease is always marked (`d3d12_presenter_must_mark`): if
+/// the `Signal` itself then fails, the session's bounded reuse wait on the
+/// presenter fence times out and its decode fails visibly instead of
+/// overwriting the transient under the queued copy.
 ///
 /// The open is `ID3D11Device1::OpenSharedResource1` — the NT-handle open the windows
 /// crate (0.62) exposes for a `CreateSharedHandle` handle (the SDK's older
@@ -1778,8 +1819,9 @@ fn copy_d3d12_lease(
         bottom: (meta.coded_height as u32 & !1).min(desc.Height),
         back: 1,
     };
-    // Shared-fence handshake (see the doc above): queue the copy behind the
-    // decode fence, then queue the per-transient signal behind the copy.
+    // Shared-fence handshake (see the doc above), in two phases: first every
+    // fallible setup step — casts, both fence exports and opens — with nothing
+    // queued yet, so a failure here cannot leave a copy queued behind no signal.
     let device5 = device.cast::<ID3D11Device5>().map_err(|e| {
         format!(
             "the presenter device has no ID3D11Device5 to open the native D3D12VA fences with: {e}"
@@ -1802,15 +1844,6 @@ fn copy_d3d12_lease(
     )?;
     let session_fence11 =
         session_fence11.ok_or("opening the native D3D12VA session fence returned no fence")?;
-    // SAFETY: both fences are live on the presenter device for this call.
-    unsafe { context4.Wait(&session_fence11, lease.fence_value()) }.map_err(|e| {
-        format!("waiting the native D3D12VA decode fence on the presenter context: {e}")
-    })?;
-    // SAFETY: Both textures live on the presenter device, the source is its slice 0, the
-    // region fits both (shape-checked above), and the caller waited the decode fence.
-    unsafe {
-        context.CopySubresourceRegion(target, 0, 0, 0, 0, &opened, 0, Some(&region));
-    }
     let presenter_fence_handle = OwnedSharedHandle(
         lease
             .presenter_fence_shared_handle()
@@ -1823,13 +1856,28 @@ fn copy_d3d12_lease(
     )?;
     let presenter_fence11 =
         presenter_fence11.ok_or("opening the native D3D12VA presenter fence returned no fence")?;
+    // Second phase: queue Wait, copy, Signal. A failed Wait queued nothing (the
+    // copy is not queued yet); once the copy is queued the lease is marked below
+    // whatever the Signal does, so the session can never reuse the transient
+    // under the copy (see the doc above).
+    // SAFETY: both fences are live on the presenter device for this call.
+    unsafe { context4.Wait(&session_fence11, lease.fence_value()) }.map_err(|e| {
+        format!("waiting the native D3D12VA decode fence on the presenter context: {e}")
+    })?;
+    // SAFETY: Both textures live on the presenter device, the source is its slice 0, the
+    // region fits both (shape-checked above), and the caller waited the decode fence.
+    unsafe {
+        context.CopySubresourceRegion(target, 0, 0, 0, 0, &opened, 0, Some(&region));
+    }
     // SAFETY: `presenter_fence11` is live on the presenter device; the signal queues
     // on the immediate context behind the copy above.
-    unsafe { context4.Signal(&presenter_fence11, lease.presenter_fence_value()) }
-        .map_err(|e| format!("signalling the native D3D12VA presenter fence: {e}"))?;
+    let signalled = unsafe { context4.Signal(&presenter_fence11, lease.presenter_fence_value()) };
     // SAFETY: `context` is the live presenter immediate context on this thread.
     unsafe { context.Flush() };
-    lease.mark_presenter_copy_signalled();
+    if d3d12_presenter_must_mark(true, signalled.is_ok()) {
+        lease.mark_presenter_copy_signalled();
+    }
+    signalled.map_err(|e| format!("signalling the native D3D12VA presenter fence: {e}"))?;
     Ok(())
 }
 
@@ -1890,5 +1938,18 @@ mod d3d12_tests {
             !ok((1920, 1088), (0, 0), false, nv12, (1920, 1088)),
             "no display size"
         );
+    }
+
+    #[test]
+    fn a_queued_d3d12_copy_always_marks_the_lease_for_reuse_waiting() {
+        // Before the copy is queued (setup/Wait failure): nothing reads the
+        // transient, so no mark and the session's reuse waits nothing.
+        assert!(!d3d12_presenter_must_mark(false, false));
+        assert!(!d3d12_presenter_must_mark(false, true));
+        // Once queued: always mark, whatever the Signal did — a failed Signal
+        // then costs the session a bounded reuse-wait timeout (visible decode
+        // failure), never an overwrite of the transient under the queued copy.
+        assert!(d3d12_presenter_must_mark(true, true));
+        assert!(d3d12_presenter_must_mark(true, false));
     }
 }

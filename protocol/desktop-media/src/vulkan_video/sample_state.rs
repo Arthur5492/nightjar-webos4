@@ -464,6 +464,17 @@ pub(super) fn native_cache_has_room(entries: usize, limit: usize) -> bool {
     entries < limit
 }
 
+/// What a sampled draw does to its plane pass when wrapped textures were evicted: the pass's
+/// cached render states (keyed by the destroyed textures' pointers, which SDL may recycle for
+/// the new textures) must be cleared before the draw, and a failed draw invalidates the pass
+/// (back to copies) when the frame was evicted, sampled, or replaced a sampled frame. Returns
+/// `(clear_states_before_draw, invalidate_if_draw_fails)`. Pure, so both presenter routes (the
+/// VA-API draw in `stream::present::planes`, the native draw in `stream::present::upload`)
+/// share one decision and it is testable without SDL or a GPU.
+pub fn sampled_pass_actions(evicted: bool, had_sampled: bool, sampled_hit: bool) -> (bool, bool) {
+    (evicted, evicted || had_sampled || sampled_hit)
+}
+
 /// Output images a native session of `dpb_slots` DPB slots leases over its life: the DPB ring
 /// plus the session's output/display ring (`slots + 2`). With the session-side DPB cap of 60
 /// that is 62 output images, inside the presenter's `WRAPPED_LIMIT` of 64 for one session —

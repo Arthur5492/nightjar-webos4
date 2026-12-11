@@ -73,8 +73,8 @@ pub use device::{
 };
 pub use planes::Planes;
 pub use sample_state::{
-    describe_route, mapped_held, route, sample_switched_on, Eligibility, Route, SampleGpu, Sampled,
-    MAPPED_HELD, SAMPLED_HELD, SAMPLE_ENVIRONMENT,
+    describe_route, mapped_held, route, sample_switched_on, sampled_pass_actions, Eligibility,
+    Route, SampleGpu, Sampled, MAPPED_HELD, SAMPLED_HELD, SAMPLE_ENVIRONMENT,
 };
 pub use vaapi_cuda::{cuda_plan, same_gpu, CudaMap, VaapiMap};
 // Linux: `stream::vulkan_tests_unix` reads this test counter.
