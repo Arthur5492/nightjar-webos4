@@ -1454,7 +1454,8 @@ impl Session {
             let std_params = OwnedStdAv1Params::build(params)?;
             // AV1 signals no max DPB: the need is the fixed 8 reference
             // slots (module header), clamped to what the device offers.
-            let slots = needed_dpb.clamp(1, probe.max_dpb_slots.max(1));
+            // Cap at 62: presenter wrap cache holds at most 64 images (see vk_decode).
+            let slots = needed_dpb.clamp(1, probe.max_dpb_slots.max(1).min(62));
             let active = needed_dpb
                 .clamp(1, probe.max_active_reference_pictures.max(1))
                 .min(slots);

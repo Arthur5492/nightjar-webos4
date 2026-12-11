@@ -1673,7 +1673,8 @@ impl Session {
             };
             let mem_props = instance.get_physical_device_memory_properties(physical);
             let std_params = OwnedStdHevcParams::build(params)?;
-            let slots = needed_dpb.clamp(1, probe.max_dpb_slots.max(1));
+            // Cap at 62: presenter wrap cache holds at most 64 images (see vk_decode).
+            let slots = needed_dpb.clamp(1, probe.max_dpb_slots.max(1).min(62));
             let active = needed_dpb
                 .clamp(1, probe.max_active_reference_pictures.max(1))
                 .min(slots);

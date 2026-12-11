@@ -1323,11 +1323,21 @@ impl Planes {
                 }
                 return None;
             }
+            // The slot handle must exist for the cache entry to be safe (it is
+            // what keeps the image alive under its textures); it is `Some`
+            // whenever a lease is alive, which the caller guarantees — refuse
+            // the wrap rather than cache an entry without its keep-alive.
+            let Some(slot) = lease.slot_handle() else {
+                for texture in textures.into_iter().filter(|texture| !texture.is_null()) {
+                    SDL_ReleaseGPUTexture(self.gpu, texture);
+                }
+                return None;
+            };
             self.sampling.as_mut()?.native_wrapped.insert(
                 key,
                 NativeWrapped {
                     textures,
-                    slot: lease.slot_handle(),
+                    slot: Some(slot),
                 },
             );
             Some(textures)

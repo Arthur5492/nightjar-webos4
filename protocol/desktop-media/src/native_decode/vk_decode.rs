@@ -1334,7 +1334,10 @@ impl Session {
             // Session parameters first: the memory requirements below are queried against
             // the session that carries them.
             let std_params = OwnedStdParams::build(params)?;
-            let slots = (params.max_num_ref_frames + 2).clamp(1, probe.max_dpb_slots.max(1));
+            // Cap at 62: the presenter wraps at most 64 output images as textures
+            // (WRAPPED_LIMIT in vulkan_video/sample.rs), leaving headroom so a
+            // huge driver-advertised DPB cannot outgrow the wrap cache.
+            let slots = (params.max_num_ref_frames + 2).clamp(1, probe.max_dpb_slots.max(1).min(62));
             let active = params
                 .max_num_ref_frames
                 .clamp(1, probe.max_active_reference_pictures.max(1))
