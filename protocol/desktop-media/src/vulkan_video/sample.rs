@@ -255,9 +255,13 @@ struct Queue<'a> {
 }
 
 /// The semaphore waits, signals and fence of one barrier submission (`submit_barriers`).
-struct BarrierSubmit<'a> {
-    waits: &'a [vk::SemaphoreSubmitInfo],
-    signals: &'a [vk::SemaphoreSubmitInfo],
+/// Each slice carries its own lifetime, tied to its elements' (`SemaphoreSubmitInfo<'a>`
+/// cannot elide in a struct field): `waits` and `signals` are independent caller arrays
+/// (one is often the empty slice), and both borrows are only read synchronously inside
+/// the `queue_submit2` call, outliving it from the caller's stack frame.
+struct BarrierSubmit<'w, 's> {
+    waits: &'w [vk::SemaphoreSubmitInfo<'w>],
+    signals: &'s [vk::SemaphoreSubmitInfo<'s>],
     fence: vk::Fence,
 }
 
@@ -275,7 +279,7 @@ unsafe fn submit_barriers(
     lock: *mut SDL_Mutex,
     commands: vk::CommandBuffer,
     barriers: &[vk::ImageMemoryBarrier2],
-    submit: BarrierSubmit<'_>,
+    submit: BarrierSubmit<'_, '_>,
 ) -> Result<(), String> {
     let BarrierSubmit {
         waits,
