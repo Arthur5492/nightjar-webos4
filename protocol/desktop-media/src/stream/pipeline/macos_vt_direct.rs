@@ -245,7 +245,13 @@ impl VtDirect {
             }
             Ok(false) => {
                 // Parameter-set-only AU (or temporal delimiter only): remove the placeholder
-                // in-flight entry and continue cleanly without requesting an IDR.
+                // in-flight entry and continue cleanly without requesting an IDR. Arm the
+                // stall clock like the Ok(true) path, though: a stream that becomes
+                // parameter-set-only pictures must still trip the 1.5 s bound and fall
+                // back instead of freezing forever.
+                if self.stall_since_us.is_none() {
+                    self.stall_since_us = Some(started);
+                }
                 let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
                 if flight.back().is_some_and(|&(s, _)| s == seq) {
                     flight.pop_back();
