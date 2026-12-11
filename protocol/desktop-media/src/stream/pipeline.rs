@@ -1287,6 +1287,10 @@ impl VideoDecoder for Decoder {
         if self.vk_direct.is_some() {
             return false;
         }
+        #[cfg(windows)]
+        if self.d3d12_direct.is_some() {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         if self.v4l2_direct.is_some() {
             return false;
@@ -1571,6 +1575,25 @@ mod rung_frame_failed_tests {
             &shared,
             |decoder| decoder.vk_direct.is_some(),
             |decoder| decoder.vk_direct.is_none() && decoder.vk_refused,
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn active_d3d12_rung_does_not_recover_with_rfi() {
+        // With no FFmpeg decoder installed `recovers_with_rfi(None)` is true, so a
+        // false here can only come from the active-D3D12-rung branch (like vk/v4l2).
+        let shared = Shared::new(Arc::new(|| {}), 8);
+        let mut decoder = Decoder::new(shared.clone(), Hardware::None);
+        assert!(decoder.recovers_with_rfi());
+        decoder.d3d12_direct = Some(d3d12_direct::D3d12Direct::new(
+            rung_setup(),
+            shared.clone(),
+            std::ptr::null_mut(),
+        ));
+        assert!(
+            !decoder.recovers_with_rfi(),
+            "an active D3D12 rung requests IDR recovery, not RFI"
         );
     }
 
