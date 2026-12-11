@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::native_decode::vk_decode::OutputLease;
+use crate::native_decode::vk_decode::{OutputLease, PictureSlot};
 
 use super::device::plane_format;
 use super::imports::{ImportRef, import_of};
@@ -51,17 +51,19 @@ struct VkWrapped {
 }
 
 /// A native Vulkan Video picture's one output image as the presenter's two plane textures,
-/// made on first use. The entry also holds the picture's `OutputLease` (declared after
-/// `textures`, and dropped only after the textures wrapping it have been released — the
-/// textures are raw SDL pointers, so every teardown orders the explicit releases): while
-/// the entry is cached, the lease keeps the output image, its memory and its semaphore
-/// alive and its slot out of the session's reuse, so the image handle keying the cache
-/// cannot be destroyed and recycled under the SDL textures still wrapping it — not even
-/// when the session dies and the presenter drops its picture lease. The sampled slot
-/// state (`NativeQueue`) holds its own lease clone until the release fence finishes.
+/// made on first use. The entry also holds the picture slot behind its lease (declared
+/// after `textures`, and dropped only after the textures wrapping it have been released
+/// — the textures are raw SDL pointers, so every teardown orders the explicit releases):
+/// while the entry is cached, the slot keeps the output image, its memory and its
+/// semaphore alive, so the image handle keying the cache cannot be destroyed and
+/// recycled under the SDL textures still wrapping it — not even when the session dies.
+/// Holding the *slot* (not the lease) is what keeps this from starving the session's
+/// output pool: pool return stays driven by the picture lease's own drop, while the
+/// slot allocation lives until cache, pool and lease are all gone. The sampled slot
+/// state (`NativeQueue`) holds the picture lease until the release fence finishes.
 struct NativeWrapped {
     textures: [*mut SDL_GPUTexture; 2],
-    lease: Option<Arc<OutputLease>>,
+    slot: Option<Arc<PictureSlot>>,
 }
 
 /// The primitives of a native Vulkan picture the sampler needs — everything
@@ -128,10 +130,13 @@ pub(super) struct Sampling {
     native_slots: Vec<Slot>,
     native_state: Sampled<Arc<OutputLease>>,
     /// Native output images by handle: the plane textures wrapping them, made once. The
-    /// handle alone is a safe key only because each entry holds its picture's
-    /// `OutputLease`: the leased image stays alive (and unrecycled) for exactly as long
-    /// as its textures are cached, so no later session can alias this entry with a
-    /// different image that happens to reuse the handle value.
+    /// handle alone is a safe key only because each entry holds its picture's slot:
+    /// the leased image stays alive (never destroyed) for exactly as long as its
+    /// textures are cached, so no later session can alias this entry with a different
+    /// image that happens to reuse the handle value. (The slot may re-enter the
+    /// session's pool and be decoded into again once its picture lease drops — the
+    /// textures then wrap the newer picture in the same image, as the FFmpeg path's
+    /// per-surface textures do.)
     native_wrapped: HashMap<usize, NativeWrapped>,
     /// Sampling a native Vulkan picture failed on the device (or was refused): native
     /// pictures fail visibly from now on (there is no copy fallback for them).
@@ -1255,9 +1260,10 @@ impl Planes {
 
     /// The textures wrapping a native session's one multi-planar output image (viewed by
     /// SDL with each plane's format), made on first use and kept by image handle together
-    /// with a clone of `lease`, which keeps that image alive for as long as the textures
-    /// wrapping it are cached (see `NativeWrapped`); none (with the reason noted once)
-    /// when the textures cannot be made or too many images are wrapped.
+    /// with the lease's slot handle, which keeps that image allocation alive for as long
+    /// as the textures wrapping it are cached (see `NativeWrapped`) without holding the
+    /// slot out of the session's pool; none (with the reason noted once) when the
+    /// textures cannot be made or too many images are wrapped.
     unsafe fn wrap_native(&mut self, lease: &Arc<OutputLease>) -> Option<[*mut SDL_GPUTexture; 2]> {
         let image = lease.image();
         let key = image.as_raw() as usize;
@@ -1321,7 +1327,7 @@ impl Planes {
                 key,
                 NativeWrapped {
                     textures,
-                    lease: Some(Arc::clone(lease)),
+                    slot: lease.slot_handle(),
                 },
             );
             Some(textures)

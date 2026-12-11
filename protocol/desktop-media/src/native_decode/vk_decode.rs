@@ -3,7 +3,7 @@
 //! `VK_KHR_video_decode_h264`) fed by Phase 1's `native_decode` parser/DPB. It proves the
 //! zero-copy shape — DPB images plus distinct output images (or coincident DPB output) created
 //! `MUTABLE_FORMAT | EXTENDED_USAGE` with `VIDEO_DECODE_DST | SAMPLED` usage, sampled in place
-//! later through [`Session::plane_views`] — and decodes the bundled clip's access units through
+//! by the presenter's Vulkan sampling — and decodes the bundled clip's access units through
 //! timeline-semaphore submits on the video queue.
 //!
 //! The pipeline rung (`stream::pipeline::vk_direct`) opens sessions on the renderer's own
@@ -511,6 +511,14 @@ impl OutputLease {
             .as_ref()
             .map_or(vk::Device::null(), |slot| slot.device_guard.handle())
     }
+
+    /// The owned slot behind this lease, for presenters caching per-image resources
+    /// (SDL textures keyed by image): holding the slot keeps image/memory/semaphore
+    /// alive without holding the lease itself — pool return stays driven by this
+    /// lease's `Drop`, so a cached entry never starves the session's output pool.
+    pub fn slot_handle(&self) -> Option<Arc<PictureSlot>> {
+        self.slot.clone()
+    }
 }
 
 impl fmt::Debug for OutputLease {
@@ -609,7 +617,7 @@ pub struct DecodedPicture {
 /// output slots carry the session timeline semaphore's guard and are owned by the
 /// [`SlotPool`]/[`OutputLease`] chain, so an output image is destroyed only after its
 /// last lease — never by `Session::drop` under a presenter.
-pub(super) struct PictureSlot {
+pub(crate) struct PictureSlot {
     pub(super) image: vk::Image,
     pub(super) memory: vk::DeviceMemory,
     pub(super) view: vk::ImageView,
@@ -1856,42 +1864,6 @@ impl Session {
     /// The whole-picture format DPB (and, in `Distinct` mode, output) images carry.
     pub fn picture_format(&self) -> vk::Format {
         self.format
-    }
-
-    /// Per-plane views of a decode picture image: plane 0 as `R8`, plane 1 as `R8G8`
-    /// (8-bit 4:2:0), or `R16`/`R16G16` for a 10-bit session (its output format's depth,
-    /// the plane formats the copy path uses). This is the zero-copy sampling endpoint a
-    /// future presenter binds directly — no copy between decode and draw. The caller owns
-    /// the views and destroys them with the device.
-    pub fn plane_views(&self, image: vk::Image) -> Result<[vk::ImageView; 2]> {
-        // SAFETY: plain Vulkan calls on this session's device.
-        unsafe {
-            let plane = |format: vk::Format, aspect: vk::ImageAspectFlags| {
-                self.device.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(format)
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask: aspect,
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        }),
-                    None,
-                )
-            };
-            let (plane0, plane1) = if ten_bit_two_plane_format(self.output_format) {
-                (vk::Format::R16_UNORM, vk::Format::R16G16_UNORM)
-            } else {
-                (vk::Format::R8_UNORM, vk::Format::R8G8_UNORM)
-            };
-            Ok([
-                plane(plane0, vk::ImageAspectFlags::PLANE_0)?,
-                plane(plane1, vk::ImageAspectFlags::PLANE_1)?,
-            ])
-        }
     }
 
     /// The picture resource binding one pooled slot image for a decode submit.
