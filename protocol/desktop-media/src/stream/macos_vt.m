@@ -122,6 +122,14 @@ static void *nj_vt_finish_session(
         &s->session
     );
     if (status != noErr || s->session == NULL) {
+        // Release the ARC-owned session object instead of leaking it (and its
+        // formatDesc) for the process lifetime: nil-ing the strong local releases
+        // the [NJVTSession new] reference now, and its dealloc releases formatDesc
+        // and any partially created VT session. (The __bridge_retained transfer to
+        // Rust only happens on the success path below; ARC would also release a
+        // strong local left untouched at return, but releasing explicitly here
+        // keeps the failure path's ownership obvious and immediate.)
+        s = nil;
         return NULL;
     }
 
@@ -173,6 +181,7 @@ void *nj_vt_create_h264(
         free(ptrs);
         free(sizes);
         if (status != noErr || !formatDesc) {
+            if (formatDesc) CFRelease(formatDesc);
             return NULL;
         }
         return nj_vt_finish_session(formatDesc, pixel_format, require_hw, cb, cb_ctx);
@@ -232,6 +241,7 @@ void *nj_vt_create_hevc(
         free(ptrs);
         free(sizes);
         if (status != noErr || !formatDesc) {
+            if (formatDesc) CFRelease(formatDesc);
             return NULL;
         }
         return nj_vt_finish_session(formatDesc, pixel_format, require_hw, cb, cb_ctx);
@@ -267,6 +277,7 @@ void *nj_vt_create_av1(
             &formatDesc
         );
         if (status != noErr || !formatDesc) {
+            if (formatDesc) CFRelease(formatDesc);
             return NULL;
         }
         return nj_vt_finish_session(formatDesc, pixel_format, require_hw, cb, cb_ctx);
