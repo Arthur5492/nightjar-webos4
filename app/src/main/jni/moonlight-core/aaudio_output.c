@@ -466,7 +466,9 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(JNIEnv* e
 
 // The stream's measured output latency in milliseconds, for the Java side's Bluetooth A/V-sync
 // offset. 0 whenever it is unavailable (no such symbol in libaaudio, no stream, or a non-positive
-// answer): the caller treats 0 as unknown and delays video by nothing.
+// answer): the caller treats 0 as unknown and delays video by nothing. NOTE: this symbol does not
+// exist in public NDK 27/29 headers; the declared signature below is an unverified guess, loaded
+// optionally so a future libaaudio exporting a different ABI under this name is the only risk.
 JNIEXPORT jint JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioLatencyMillis(JNIEnv* env, jclass clazz, jlong handle) {
     (void)env;
