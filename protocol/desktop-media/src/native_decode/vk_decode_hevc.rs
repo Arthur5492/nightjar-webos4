@@ -90,10 +90,11 @@ use super::types::{
 };
 use super::vk_decode::{
     DecodedPicture, DeviceGuard, DeviceOwnership, FreeList, OpenSource, OutputLease, OutputMode,
-    PictureSlot, Probe, SemaphoreGuard, SharedDevice, SlotPool, VkDecodeError, WAIT, color_range,
-    copy_queue_family, find_memory_type, make_bitstream_buffer, next_session_generation,
-    plane0_bytes_per_sample, plane0_staging_format, probe_device_general,
-    probe_formats_for_profile,
+    PictureSlot, Probe, SemaphoreGuard, SharedDevice, SlotPool, ValidationDiagnostic,
+    VkDecodeError, WAIT, color_range, copy_queue_family, destroy_instance_with_validation,
+    find_memory_type, make_bitstream_buffer, next_session_generation, plane0_bytes_per_sample,
+    plane0_staging_format, probe_device_general, probe_formats_for_profile,
+    vk_validation_extension_listed,
 };
 
 /// Device extensions an owned HEVC session is created with.
@@ -1847,6 +1848,7 @@ impl Session {
                 copy_family_hint,
                 queue_lock,
                 shared_get_instance_proc_addr,
+                mut validation,
             ) = match source {
                 OpenSource::Owned => {
                     let entry = ash::Entry::load().map_err(|e| {
@@ -1866,25 +1868,34 @@ impl Session {
                             vk::api_version_minor(version)
                         ));
                     }
+                    // Env-gated diagnostic (owned opens only, as in
+                    // `vk_decode`/`vk_decode_av1`): enable VK_EXT_debug_utils
+                    // when `NIGHTJAR_VK_VALIDATION=1` and the loader lists it,
+                    // then install the shared messenger; the default path
+                    // creates neither.
+                    let validation_wanted = vk_validation_extension_listed(&entry);
                     let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-                    let instance = entry
-                        .create_instance(
-                            &vk::InstanceCreateInfo::default().application_info(&app),
-                            None,
-                        )
-                        .map_err(|e| {
-                            VkHevcDecodeError::Unsupported(format!(
-                                "cannot create a Vulkan instance ({e})"
-                            ))
-                        })?;
+                    let mut create_info = vk::InstanceCreateInfo::default().application_info(&app);
+                    let validation_names = [ash::ext::debug_utils::NAME.as_ptr()];
+                    if validation_wanted {
+                        create_info = create_info.enabled_extension_names(&validation_names);
+                    }
+                    let instance = entry.create_instance(&create_info, None).map_err(|e| {
+                        VkHevcDecodeError::Unsupported(format!(
+                            "cannot create a Vulkan instance ({e})"
+                        ))
+                    })?;
+                    let mut validation = validation_wanted
+                        .then(|| ValidationDiagnostic::install(&entry, &instance))
+                        .flatten();
                     let physical_devices = match instance.enumerate_physical_devices() {
                         Ok(devices) if !devices.is_empty() => devices,
                         Ok(_) => {
-                            instance.destroy_instance(None);
+                            destroy_instance_with_validation(&instance, &mut validation);
                             return unsupported("the Vulkan loader lists no physical devices");
                         }
                         Err(e) => {
-                            instance.destroy_instance(None);
+                            destroy_instance_with_validation(&instance, &mut validation);
                             return Err(VkHevcDecodeError::Vulkan(e));
                         }
                     };
@@ -1897,6 +1908,7 @@ impl Session {
                         None,
                         ptr::null_mut(),
                         None,
+                        validation,
                     )
                 }
                 OpenSource::Shared(shared) => (
@@ -1908,6 +1920,7 @@ impl Session {
                     shared.copy_queue_family,
                     shared.queue_lock,
                     Some(shared.get_instance_proc_addr),
+                    None,
                 ),
             };
             let get_instance_proc_addr = entry.as_ref().map_or_else(
@@ -2062,7 +2075,7 @@ impl Session {
                 chosen
             else {
                 if owned {
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return match first_refusal {
                     Some(why) => unsupported(why),
@@ -2077,7 +2090,7 @@ impl Session {
                 && wanted != queue_family
             {
                 if owned {
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return unsupported(format!(
                     "the shared device's video queue family {wanted} does not decode HEVC \
@@ -2094,7 +2107,7 @@ impl Session {
                     probe.device_name
                 );
                 if owned {
-                    instance.destroy_instance(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return unsupported(
                     "the device offers only DPB-and-output coincide; leased presentation \
@@ -2131,7 +2144,7 @@ impl Session {
                 let device = match instance.create_device(physical, &create, None) {
                     Ok(device) => device,
                     Err(e) => {
-                        instance.destroy_instance(None);
+                        destroy_instance_with_validation(&instance, &mut validation);
                         return unsupported(format!(
                             "cannot create the video decode device on {:?} ({e}); \
                              caps were: {}",
@@ -2205,7 +2218,9 @@ impl Session {
             // failure path below drops it last (after destroying anything
             // built on the device), so an owned instance/device can never
             // leak between device creation and session construction. A
-            // shared session's guard destroys nothing (the lender owns it).
+            // shared session's guard destroys nothing (the lender owns it);
+            // the guard also carries the env-gated validation diagnostic
+            // (owned opens only), destroyed before the instance.
             let device_guard = Arc::new(DeviceGuard::new(
                 entry,
                 owned.then(|| instance.clone()),
@@ -2215,7 +2230,7 @@ impl Session {
                 } else {
                     DeviceOwnership::Shared
                 },
-                None,
+                validation,
             ));
             // Cap at 60: output images are slots + 2, so at most 62 images
             // reach the presenter's 64-image native texture cache, with
