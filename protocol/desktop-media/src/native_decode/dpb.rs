@@ -225,6 +225,17 @@ impl Dpb {
             SlotState::ShortTerm
         };
         slot.long_term_frame_idx = 0;
+        if info.ref_marking.adaptive && info.ref_marking.ops.iter().any(|op| op.operation == 5) {
+            // MMCO op 5 rebases picture order counts by the current picture's
+            // PicOrderCnt (§8.2.5.3): subtract it from every occupied slot so the
+            // stored POCs share the new base (the current slot becomes 0) before
+            // marking runs; op 5 then clears every other slot.
+            for stored in &mut self.slots {
+                if stored.state != SlotState::Empty {
+                    stored.poc -= info.poc;
+                }
+            }
+        }
         if info.ref_marking.adaptive {
             let ops: Vec<MmcoOp> = info.ref_marking.ops.clone();
             for op in &ops {
@@ -834,6 +845,48 @@ mod tests {
             .filter(|s| s.state == SlotState::LongTerm && s.long_term_frame_idx == 0)
             .count();
         assert_eq!(holders, 1, "exactly one holder of LT0 remains");
+    }
+
+    #[test]
+    fn mmco5_rebases_stored_dpb_pocs_onto_the_current_pictures_base() {
+        let mut dpb = Dpb::new(8, 16);
+        // Two stored references on the pre-MMCO-5 POC base.
+        dpb.apply_picture(&info(0, 10)).unwrap();
+        dpb.apply_picture(&info(1, 12)).unwrap();
+        let marking = RefMarking {
+            adaptive: true,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            ops: vec![MmcoOp {
+                operation: 5,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 0,
+                max_long_term_frame_idx_plus1: 1,
+            }],
+        };
+        let slot = dpb.apply_picture(&info_marked(2, 20, marking)).unwrap();
+        assert_eq!(
+            dpb.slots[slot].poc, 0,
+            "current slot POC rebased by its own PicOrderCnt"
+        );
+        assert_eq!(
+            dpb.slot_of(0),
+            None,
+            "op 5 clears the pre-existing references"
+        );
+        assert_eq!(dpb.slot_of(1), None);
+        assert!(dpb.is_long_term_pinned(2));
+
+        // A later reference on the new base, then the next B lists: the rebased flush
+        // (LT, POC 0) trails the short-term future picture, and the identical lists
+        // swap their first two entries.
+        dpb.apply_picture(&info(3, 4)).unwrap();
+        let lists = dpb.default_ref_lists_for(&b_info(4, 2, 8, 8));
+        assert_eq!(frames(&lists.l0), [3, 2]);
+        assert_eq!(frames(&lists.l1), [2, 3]);
+        assert_eq!(lists.l0[1].poc, 0, "stored survivor POC stayed rebased");
+        assert_eq!(lists.l0[1].long_term_frame_idx, Some(0));
     }
 
     #[test]
