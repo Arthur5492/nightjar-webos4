@@ -60,8 +60,21 @@ pub enum D3d12DecodeError {
     /// parameter-set change).
     BadParams(&'static str),
     /// Every transient output resource is leased to a shown picture: decoding this access unit
-    /// would overwrite a picture still on screen, so the caller drops it. Nothing was marked.
+    /// would overwrite a picture still on screen, so the caller drops it. Nothing was marked
+    /// — but the dropped access unit may have been a reference picture the DPB never saw
+    /// (the parser's POC has advanced past it), so the session is poisoned: subsequent
+    /// non-IDR pictures are refused with [`D3d12DecodeError::Poisoned`] until an IDR
+    /// clears the DPB.
     PipelineFull,
+    /// The session was poisoned by a `PipelineFull` drop and this non-IDR picture would
+    /// decode against a DPB missing the dropped access unit. Fatal to the session (the
+    /// pipeline falls back visibly); an IDR clears the poison instead.
+    Poisoned,
+    /// `apply_picture` replaced a listed reference with the current picture: submitting
+    /// would decode against the wrong reference surface. The DPB mutation has already
+    /// happened, so this is fatal to the session (the pipeline falls back visibly) and
+    /// is returned before any GPU submit.
+    ReferenceEvicted,
     /// The fence did not reach the value within the bounded wait.
     Timeout,
     /// A size computation overflowed.
@@ -77,6 +90,16 @@ impl fmt::Display for D3d12DecodeError {
             Self::Dpb(error) => write!(f, "DPB placement failed: {error}"),
             Self::BadParams(why) => write!(f, "session parameters refused: {why}"),
             Self::PipelineFull => write!(f, "every output resource is leased to a shown picture"),
+            Self::Poisoned => write!(
+                f,
+                "session poisoned by a dropped access unit (PipelineFull): refusing \
+                 non-IDR pictures until an IDR clears the DPB"
+            ),
+            Self::ReferenceEvicted => write!(
+                f,
+                "DPB allocation replaced a listed reference picture with the current \
+                 picture (refusing to submit against the wrong reference)"
+            ),
             Self::Timeout => write!(f, "fence wait timed out"),
             Self::Overflow => write!(f, "size computation overflowed"),
         }
@@ -393,6 +416,77 @@ pub fn decode_profile_guid(codec: Codec, bit_depth_luma: u8) -> Option<windows_c
     }
 }
 
+/// The sizing parameters a session's pools/heaps/DPB are created with, stored at open:
+/// the SPS/PPS ids plus the coded extent, `max_num_ref_frames`, and the frame-number
+/// width. A later same-id SPS with different sizing would decode into old-sized
+/// textures/heap, so [`SessionSizing::check`] refuses any mismatch — ids alone are
+/// not the session identity. Pure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionSizing {
+    pub sps_id: u8,
+    pub pps_id: u8,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub max_num_ref_frames: u32,
+    pub log2_max_frame_num_minus4: u8,
+}
+
+impl SessionSizing {
+    pub fn from_params(params: &CodecParams) -> Result<Self> {
+        let h264 = params.h264.as_ref().ok_or(D3d12DecodeError::BadParams(
+            "H.264 session parameters are missing",
+        ))?;
+        Ok(Self {
+            sps_id: h264.sps_id,
+            pps_id: h264.pps_id,
+            coded_width: params.coded_width,
+            coded_height: params.coded_height,
+            max_num_ref_frames: params.max_num_ref_frames,
+            log2_max_frame_num_minus4: h264.log2_max_frame_num_minus4,
+        })
+    }
+
+    /// Refuses `params` when any sizing parameter differs from the open-time ones.
+    pub fn check(&self, params: &CodecParams) -> Result<()> {
+        if Self::from_params(params)? != *self {
+            return Err(D3d12DecodeError::BadParams(
+                "parameter-set sizing change needs a new D3D12VA session \
+                 (coded size / max_num_ref_frames / log2_max_frame_num changed)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED`'s value
+/// (verified against the pinned windows crate's constant in the tests).
+const REFERENCE_ONLY_ALLOCATIONS_REQUIRED: i32 = 4;
+
+/// Whether a probed configuration must be refused at open: decode tier below 2
+/// (tier 1 lacks the motion-vector/reference semantics this session submits), or
+/// reference-only allocations required (this session allocates output surfaces in
+/// the decoder heap). Capturing the probe without gating it would silently decode
+/// on a configuration the driver did not offer. Pure (`tier`/`flags` are the raw
+/// probe values).
+fn decode_tier_refusal(decode_tier: i32, configuration_flags: i32) -> Option<&'static str> {
+    if decode_tier < 2 {
+        Some("D3D12 video decode tier below 2 is not supported by this session")
+    } else if configuration_flags & REFERENCE_ONLY_ALLOCATIONS_REQUIRED != 0 {
+        Some(
+            "adapter requires reference-only allocations, which this session \
+             (output surfaces in the decoder heap) does not implement",
+        )
+    } else {
+        None
+    }
+}
+
+/// Whether a poisoned session must refuse this picture: poisoned and not an IDR
+/// (an IDR clears the DPB in `apply_picture`, so it reopens the session). Pure.
+fn poisoned_blocks(poisoned: bool, is_idr: bool) -> bool {
+    poisoned && !is_idr
+}
+
 /// The session parameters every open checks first: H.264, 8-bit 4:2:0, frame pictures only
 /// (field-picture POC/ref semantics are not mirrored for DXVA here), the SPS/PPS ids, the coded
 /// extent the pools are made at, and the frame-number width the DPB is sized with.
@@ -471,6 +565,61 @@ fn pick_transient_from(
         (counters[index].load(Ordering::Acquire) == 0).then_some(index)
     })
 }
+/// The distinct slot indices the default lists name, L0 first (deduplicated). Pure.
+fn listed_slots(lists: &RefLists) -> Vec<usize> {
+    let mut listed: Vec<usize> = Vec::new();
+    for reference in lists.l0.iter().chain(lists.l1.iter()) {
+        if !listed.contains(&reference.slot) {
+            listed.push(reference.slot);
+        }
+    }
+    listed
+}
+
+/// Makes room for `info`'s allocation without evicting a listed slot (the Vulkan
+/// guard): `Dpb::apply_picture` has no exclude-set, and its allocator evicts the
+/// lowest-POC transient, then the lowest-POC short-term picture — which may be a
+/// listed reference when the pool is full. When the pool is full, free the
+/// lowest-POC short-term slot the lists do not name first, so the insert takes
+/// the empty slot and every listed slot survives. Long-term slots are never
+/// freed here. Pure DPB bookkeeping; no-op unless the pool is full.
+fn make_room_for_listed(dpb: &mut Dpb, info: &PictureInfo, listed: &[usize]) {
+    if listed.is_empty() || info.is_idr || dpb.len() < dpb.capacity() {
+        return;
+    }
+    let all = dpb.default_ref_lists(info.frame_num, u32::MAX, 0);
+    let victim = all
+        .l0
+        .iter()
+        .filter(|reference| {
+            reference.long_term_frame_idx.is_none() && !listed.contains(&reference.slot)
+        })
+        .min_by_key(|reference| reference.poc);
+    if let Some(victim) = victim
+        && dpb.slot_of(victim.frame_num) == Some(victim.slot)
+    {
+        dpb.free(victim.frame_num);
+    }
+}
+
+/// Whether `apply_picture` replaced a listed reference with the current picture:
+/// the listed slot is now the current picture's slot while naming a different
+/// picture (frame number or POC). Pure.
+fn listed_replaced_by_current(info: &PictureInfo, lists: &RefLists, slot_index: usize) -> bool {
+    lists.l0.iter().chain(lists.l1.iter()).any(|reference| {
+        reference.slot == slot_index
+            && (reference.frame_num != info.frame_num || reference.poc != info.poc)
+    })
+}
+
+/// The `ReferenceFrames` texture array is indexed by DPB slot: entry `i` is slot
+/// `i`'s resource and `NumTexture2Ds` is the DPB capacity, because the DXVA
+/// `CurrPic`/`RefFrameList` indices the driver dereferences are slot numbers
+/// (including the current picture at its own slot). Pure.
+fn reference_texture_slots(capacity: usize) -> Vec<usize> {
+    (0..capacity).collect()
+}
+
 /// Bitstream upload-buffer capacity; one access unit's packed slices must fit.
 const BITSTREAM_CAPACITY: u64 = 16 << 20;
 /// Bounded fence wait for [`Session::wait`] (mirrors `vk_decode`'s gate).
@@ -692,6 +841,10 @@ mod session_impl {
         #[allow(dead_code)]
         configuration: mf::D3D12_VIDEO_DECODE_CONFIGURATION,
         dpb: Dpb,
+        /// Per-slot bottom-field POC recorded at `apply_picture` time (`RefFrame`
+        /// carries only the top POC; `dpb.rs` is owned elsewhere, so the map lives
+        /// here, indexed by slot and overwritten on slot reuse).
+        bottom_poc_by_slot: Vec<Option<i32>>,
         /// DPB slot resources first (`dpb.capacity()`), then the transient ring
         /// (`transient_count` entries, [`transient_output_count`]).
         resources: Vec<ID3D12Resource>,
@@ -701,8 +854,12 @@ mod session_impl {
         next_transient: usize,
         bitstream: ID3D12Resource,
         bitstream_mapped: *mut u8,
-        sps_id: u8,
-        pps_id: u8,
+        /// Open-time sizing identity; any later mismatch is refused (see
+        /// [`SessionSizing`]).
+        sizing: SessionSizing,
+        /// Set by a `PipelineFull` drop (the dropped AU may be a reference the
+        /// DPB never saw); cleared by the next IDR. See [`poisoned_blocks`].
+        poisoned: bool,
         format: DXGI_FORMAT,
         /// Allocators/lists of submitted-but-not-yet-pruned pictures, retired by fence value.
         retired: Vec<(ID3D12CommandAllocator, ID3D12CommandList, u64)>,
@@ -763,7 +920,9 @@ mod session_impl {
         /// `ID3D12VideoDevice`, probed, and given a video-decode queue/decoder/heap/pools).
         /// Refuses visibly when the configuration is unsupported.
         pub fn open_on_device(device: ID3D12Device, params: &CodecParams) -> Result<Self> {
-            let (sps_id, pps_id, width, height, max_refs, log2_frame_num) = open_params(params)?;
+            let (_sps_id, _pps_id, width, height, max_refs, log2_frame_num) =
+                open_params(params)?;
+            let sizing = SessionSizing::from_params(params)?;
             let format = if params.bit_depth_luma > 8 {
                 DXGI_FORMAT_P010
             } else {
@@ -786,6 +945,17 @@ mod session_impl {
                 return unsupported(format!(
                     "D3D12VA H.264 decode unsupported on this adapter (support_flags={flags:#x}, tier={tier}, configuration_flags={:?})",
                     probe.configuration_flags.0
+                ));
+            }
+            // Gate the probed tier/configuration: a supported-but-tier-1 or
+            // reference-only configuration is refused visibly (sticky FFmpeg
+            // fallback in the pipeline), never silently decoded against.
+            if let Some(why) =
+                decode_tier_refusal(probe.decode_tier.0, probe.configuration_flags.0)
+            {
+                return unsupported(format!(
+                    "D3D12VA H.264 decode refused on this adapter ({why}; tier={}, configuration_flags={:#x})",
+                    probe.decode_tier.0, probe.configuration_flags.0
                 ));
             }
             let queue: ID3D12CommandQueue = win(
@@ -938,6 +1108,7 @@ mod session_impl {
             )?;
             let mut states = vec![ResourceState::DecodeWrite; dpb.capacity()];
             states.resize(count, ResourceState::Common);
+            let bottom_poc_by_slot = vec![None; dpb.capacity()];
             Ok(Self {
                 video_device,
                 device,
@@ -953,13 +1124,14 @@ mod session_impl {
                 states,
                 counters: (0..count).map(|_| Arc::new(AtomicUsize::new(0))).collect(),
                 resources,
+                bottom_poc_by_slot,
                 dpb,
                 transient_count,
                 next_transient: 0,
                 bitstream,
                 bitstream_mapped: mapped.cast::<u8>(),
-                sps_id,
-                pps_id,
+                sizing,
+                poisoned: false,
                 format,
                 retired: Vec::new(),
             })
@@ -1003,10 +1175,12 @@ mod session_impl {
         }
 
         /// Decodes one access unit (`au` + its Phase-1 `info`) and returns its lease on a
-        /// transient output copied from the picture's DPB slot. Reference lists are Phase
-        /// 1's DPB defaults (minus the current slot, which DPB allocation may have evicted);
-        /// the picture is placed in the DPB after its lists are taken, matching the
-        /// stateless contract. Two bounded fence waits happen here, both inside the
+        /// transient output copied from the picture's DPB slot. The picture is placed
+        /// in the DPB after its default lists are taken (matching the stateless
+        /// contract), guarded so allocation cannot evict a listed reference
+        /// ([`D3d12DecodeError::ReferenceEvicted`] if it did); the submitted
+        /// `RefFrameList` then carries every post-allocation DPB reference. Two
+        /// bounded fence waits happen here, both inside the
         /// session so callers never race its staging/slot reuse: before the new AU is
         /// staged into the single upload buffer, the previous submit's fence is waited
         /// (zero-cost when nothing is outstanding); after the decode submit, its fence is
@@ -1022,10 +1196,16 @@ mod session_impl {
                 .ok_or(D3d12DecodeError::BadParams(
                     "picture carries no H.264 session parameters",
                 ))?;
-            if h264.sps_id != self.sps_id || h264.pps_id != self.pps_id {
-                return Err(D3d12DecodeError::BadParams(
-                    "parameter-set change needs a new D3D12VA session (Phase 3 opens one per SPS/PPS)",
-                ));
+            // Ids alone are not the session identity: a same-id SPS with different
+            // coded size / max refs / log2 would decode into old-sized pools.
+            self.sizing.check(&info.params)?;
+            if poisoned_blocks(self.poisoned, info.is_idr) {
+                return Err(D3d12DecodeError::Poisoned);
+            }
+            if info.is_idr {
+                // An IDR clears the DPB in `apply_picture`; a PipelineFull below
+                // re-poisons before anything is marked.
+                self.poisoned = false;
             }
             if !h264.frame_mbs_only_flag {
                 return Err(D3d12DecodeError::BadParams(
@@ -1040,12 +1220,20 @@ mod session_impl {
                     "access unit packs to {padded} bytes, over the {BITSTREAM_CAPACITY}-byte bitstream buffer"
                 ));
             }
-            // Reserve the transient output before anything mutates: a PipelineFull return
-            // leaves no trace (DPB untouched, no fence waited on, staging untouched) —
-            // every picture now leases a transient, reference ones included.
-            let transient_index = self
-                .pick_transient()
-                .ok_or(D3d12DecodeError::PipelineFull)?;
+            // Reserve the transient output before anything mutates: a PipelineFull
+            // return leaves the DPB untouched (no fence waited on, staging
+            // untouched) — every picture now leases a transient, reference ones
+            // included. But the dropped AU may be a reference the DPB never sees
+            // while the parser's POC advances past it, so the session is poisoned:
+            // the next non-IDR is refused fatally instead of decoding against a
+            // DPB with a hole in it (an IDR clears the poison).
+            let transient_index = match self.pick_transient() {
+                Some(index) => index,
+                None => {
+                    self.poisoned = true;
+                    return Err(D3d12DecodeError::PipelineFull);
+                }
+            };
             // Serialize staging reuse on GPU completion: the previous submit may still be
             // reading the single mapped upload buffer, so wait its fence (bounded,
             // [`Session::wait`]) before overwriting it below. Zero-cost when no submit is
@@ -1058,7 +1246,31 @@ mod session_impl {
                 u32::from(info.num_ref_idx_l0_active),
                 u32::from(info.num_ref_idx_l1_active),
             );
+            // `apply_picture` has no exclude-set: free an unlisted victim first when
+            // the pool is full so its allocator cannot evict a listed reference,
+            // then verify post-hoc that no listed slot was replaced by the current
+            // picture. The DPB mutation has already happened if the check fires, so
+            // it is fatal to the session (visible fallback), never a silent submit
+            // against a wrong reference — the Vulkan guard.
+            make_room_for_listed(&mut self.dpb, info, &listed_slots(&lists));
             let slot_index = self.dpb.apply_picture(info)?;
+            if listed_replaced_by_current(info, &lists, slot_index) {
+                return Err(D3d12DecodeError::ReferenceEvicted);
+            }
+            self.bottom_poc_by_slot[slot_index] =
+                Some(info.poc.saturating_add(info.delta_poc_bottom));
+            // `RefFrameList` carries every post-allocation DPB reference (any
+            // slice-header modification may select one), excluding the current
+            // slot; the builder also excludes it defensively.
+            let post_lists = self.dpb.default_ref_lists(info.frame_num, u32::MAX, u32::MAX);
+            let mut all_refs: Vec<RefFrame> = Vec::new();
+            for reference in post_lists.l0.iter().chain(post_lists.l1.iter()) {
+                if reference.slot != slot_index
+                    && !all_refs.iter().any(|seen| seen.slot == reference.slot)
+                {
+                    all_refs.push(*reference);
+                }
+            }
             self.next_transient =
                 (transient_index - self.dpb.capacity() + 1) % self.transient_count;
             // Every picture decodes into its DPB slot (the `CurrPic` surface in the pic
@@ -1076,35 +1288,15 @@ mod session_impl {
                     );
                 }
             }
-            // References actually submitted: DPB defaults minus the current slot (allocation
-            // may have evicted a listed slot to make room for this picture).
-            let refs_of =
-                |list: &[crate::native_decode::dpb::RefFrame]| -> Vec<crate::native_decode::dpb::RefFrame> {
-                list.iter().copied().filter(|r| r.slot != slot_index).collect()
-            };
-            let lists = RefLists {
-                l0: refs_of(&lists.l0),
-                l1: refs_of(&lists.l1),
-            };
-            let mut reference_slots: Vec<usize> = Vec::new();
-            for reference in lists.l0.iter().chain(lists.l1.iter()) {
-                if !reference_slots.contains(&reference.slot) {
-                    reference_slots.push(reference.slot);
-                }
-            }
+            // Barrier slots: every DPB reference surface read by this decode.
+            let reference_slots: Vec<usize> = all_refs.iter().map(|reference| reference.slot).collect();
             self.feedback = self.feedback.wrapping_add(1);
-            let mut union_refs: Vec<RefFrame> = Vec::new();
-            for reference in lists.l0.iter().chain(lists.l1.iter()) {
-                if !union_refs.iter().any(|seen| seen.slot == reference.slot) {
-                    union_refs.push(*reference);
-                }
-            }
             let mut pic_params = build_h264_pic_params(
                 info,
-                &union_refs,
+                &all_refs,
                 slot_index,
                 self.dpb.capacity(),
-                &[],
+                &self.bottom_poc_by_slot,
                 self.feedback,
             )?;
             let mut qmatrix = build_h264_qmatrix(info)?;
@@ -1147,13 +1339,18 @@ mod session_impl {
             if !barriers.is_empty() {
                 unsafe { list.ResourceBarrier(&barriers) };
             }
-            // ReferenceFrames arrays (slot-ordered pointers, valid through Execute below).
-            let mut ref_resources: Vec<Option<ID3D12Resource>> = reference_slots
+            // ReferenceFrames arrays are slot-indexed (entry `slot` = that slot's
+            // resource, the current picture included at its slot), because the
+            // driver dereferences `ppTexture2Ds` by the DXVA `CurrPic`/
+            // `RefFrameList` slot indices — a compacted list would swap or
+            // overrun references. Valid through Execute below.
+            let texture_slots = reference_texture_slots(self.dpb.capacity());
+            let mut ref_resources: Vec<Option<ID3D12Resource>> = texture_slots
                 .iter()
                 .map(|&s| Some(self.resources[s].clone()))
                 .collect();
-            let mut ref_subresources: Vec<u32> = vec![0; reference_slots.len()];
-            let mut ref_heaps: Vec<Option<mf::ID3D12VideoDecoderHeap>> = reference_slots
+            let mut ref_subresources: Vec<u32> = vec![0; texture_slots.len()];
+            let mut ref_heaps: Vec<Option<mf::ID3D12VideoDecoderHeap>> = texture_slots
                 .iter()
                 .map(|_| Some(self.decoder_heap.clone()))
                 .collect();
@@ -1165,7 +1362,7 @@ mod session_impl {
             };
             input.pHeap = std::mem::ManuallyDrop::new(Some(self.decoder_heap.clone()));
             input.ReferenceFrames = mf::D3D12_VIDEO_DECODE_REFERENCE_FRAMES {
-                NumTexture2Ds: reference_slots.len() as u32,
+                NumTexture2Ds: texture_slots.len() as u32,
                 ppTexture2Ds: ref_resources.as_mut_ptr(),
                 pSubresources: ref_subresources.as_mut_ptr(),
                 ppHeaps: ref_heaps.as_mut_ptr(),
@@ -1686,7 +1883,8 @@ mod tests {
             "num_ref_frames is the SPS bound clamped to the DPB capacity, even for an IDR"
         );
         assert_eq!(pp0.continuation_flag, 1, "post-flag fields are read");
-        assert_eq!(pp0.reserved16_bits, 3, "scaling lists present (zigzag order)");
+        let reserved0 = pp0.reserved16_bits;
+        assert_eq!(reserved0, 3, "scaling lists present (zigzag order)");
         assert_eq!(pp0.curr_pic, h264_pic_entry(slot0 as u32, false));
         assert_eq!(ref_list0[0], 0xFF, "unused entries are the 0xFF sentinel");
         assert_eq!(width_mbs0, 119, "1920/16-1");
@@ -1824,6 +2022,158 @@ mod tests {
         assert_eq!(pp_31.w_bit_fields & (1 << 14), 1 << 14);
     }
 
+    /// A synthetic reference picture cloned from the clip's shape for the DPB
+    /// eviction tests (identity and marking overridden; params are the clip's).
+    fn synthetic_picture(frame_num: u32, poc: i32) -> PictureInfo {
+        let clip = crate::mp4::read(H264_CLIP).unwrap();
+        let mut parser = Parser::new();
+        let mut info = parser
+            .parse_access_unit(Codec::H264, &clip.samples[0])
+            .unwrap();
+        info.frame_num = frame_num;
+        info.poc = poc;
+        info.poc_lsb = poc as u32;
+        info.poc_msb = 0;
+        info.delta_poc_bottom = 0;
+        info.is_idr = false;
+        info.is_reference = true;
+        info.nal_ref_idc = 1;
+        info.ref_marking = crate::native_decode::RefMarking {
+            adaptive: false,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            ops: Vec::new(),
+        };
+        info
+    }
+
+    #[test]
+    fn make_room_frees_an_unlisted_victim_so_listed_refs_survive() {
+        // Capacity-clamped pool (3 slots), full of frames 0..3; the current picture
+        // lists only frame 2. make_room must free the unlisted victim (frame 0)
+        // before the insert, leaving the listed frame 2 in place.
+        let mut dpb = Dpb::new(3, 16);
+        for frame_num in 0..3 {
+            dpb.apply_picture(&synthetic_picture(frame_num, frame_num as i32 * 2))
+                .unwrap();
+        }
+        let current = synthetic_picture(3, 6);
+        let lists = dpb.default_ref_lists(3, 1, 0);
+        assert_eq!(lists.l0.len(), 1);
+        assert_eq!(lists.l0[0].frame_num, 2, "only the newest is listed");
+        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists));
+        assert_eq!(dpb.slot_of(0), None, "the unlisted victim made room");
+        assert!(dpb.slot_of(2).is_some(), "the listed reference survived");
+        let slot = dpb.apply_picture(&current).unwrap();
+        assert!(
+            !listed_replaced_by_current(&current, &lists, slot),
+            "no listed slot was replaced by the current picture"
+        );
+        assert!(dpb.slot_of(2).is_some());
+    }
+
+    #[test]
+    fn listed_ref_replaced_by_current_is_caught_before_submit() {
+        // Capacity 2, full, and BOTH occupants are listed references: no victim can
+        // make room, so the allocator evicts the lowest-POC listed picture (frame 0)
+        // into the current picture's slot. The post-hoc check must flag it so the
+        // caller refuses (ReferenceEvicted) instead of submitting against the wrong
+        // reference surface.
+        let mut dpb = Dpb::new(2, 16);
+        dpb.apply_picture(&synthetic_picture(0, 0)).unwrap();
+        dpb.apply_picture(&synthetic_picture(1, 2)).unwrap();
+        let current = synthetic_picture(2, 4);
+        let lists = dpb.default_ref_lists(2, 2, 2);
+        assert_eq!(lists.l0.len(), 2, "both occupants listed");
+        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists));
+        let slot = dpb.apply_picture(&current).unwrap();
+        assert_eq!(
+            dpb.slot_of(0),
+            None,
+            "frame 0 was evicted into the current slot"
+        );
+        assert!(
+            listed_replaced_by_current(&current, &lists, slot),
+            "the evicted listed slot must be reported before any submit"
+        );
+    }
+
+    #[test]
+    fn reference_texture_array_is_indexed_by_dpb_slot() {
+        // Drivers dereference ppTexture2Ds by the DXVA PicEntry slot index, so
+        // entry i must be slot i's resource for every slot (current included),
+        // with NumTexture2Ds = capacity — never a compacted reference list.
+        let slots = reference_texture_slots(6);
+        assert_eq!(slots.len(), 6);
+        for slot in 0..6 {
+            assert_eq!(slots[slot], slot, "texture index {slot} is DPB slot {slot}");
+        }
+        assert!(reference_texture_slots(0).is_empty());
+    }
+
+    #[test]
+    fn tier_and_reference_only_configurations_are_refused_at_open() {
+        assert!(decode_tier_refusal(0, 0).is_some(), "tier NOT_SUPPORTED");
+        assert!(decode_tier_refusal(1, 0).is_some(), "tier 1 is below the gate");
+        assert!(
+            decode_tier_refusal(2, REFERENCE_ONLY_ALLOCATIONS_REQUIRED).is_some(),
+            "reference-only allocations are not implemented by this session"
+        );
+        assert!(decode_tier_refusal(3, REFERENCE_ONLY_ALLOCATIONS_REQUIRED).is_some());
+        assert_eq!(decode_tier_refusal(2, 0), None);
+        assert_eq!(
+            decode_tier_refusal(3, 1 | 2 | 8),
+            None,
+            "alignment/post-processing/resolution-change flags are accepted"
+        );
+    }
+
+    #[test]
+    fn same_id_sps_with_different_sizing_is_refused() {
+        let clip = crate::mp4::read(H264_CLIP).unwrap();
+        let mut parser = Parser::new();
+        let info = parser
+            .parse_access_unit(Codec::H264, &clip.samples[0])
+            .unwrap();
+        let sizing = SessionSizing::from_params(&info.params).unwrap();
+        assert!(sizing.check(&info.params).is_ok(), "open-time params pass");
+
+        let mut wider = info.clone();
+        wider.params.coded_width += 16;
+        assert!(
+            matches!(
+                sizing.check(&wider.params),
+                Err(D3d12DecodeError::BadParams(_))
+            ),
+            "same ids, wider coded size: refused"
+        );
+        let mut more_refs = info.clone();
+        more_refs.params.max_num_ref_frames += 1;
+        assert!(sizing.check(&more_refs.params).is_err(), "max refs changed");
+        let mut wider_frame_num = info.clone();
+        wider_frame_num
+            .params
+            .h264
+            .as_mut()
+            .unwrap()
+            .log2_max_frame_num_minus4 += 1;
+        assert!(
+            sizing.check(&wider_frame_num.params).is_err(),
+            "log2_max_frame_num changed"
+        );
+        let mut other_sps = info;
+        other_sps.params.h264.as_mut().unwrap().sps_id = 9;
+        assert!(sizing.check(&other_sps.params).is_err(), "sps id changed");
+    }
+
+    #[test]
+    fn poisoned_session_refuses_non_idr_until_an_idr_clears_it() {
+        assert!(poisoned_blocks(true, false), "non-IDR after a PipelineFull drop");
+        assert!(!poisoned_blocks(true, true), "an IDR clears the DPB and the poison");
+        assert!(!poisoned_blocks(false, false));
+        assert!(!poisoned_blocks(false, true));
+    }
+
     #[test]
     fn slice_packing_and_control_match_phase1_ranges() {
         let clip = crate::mp4::read(H264_CLIP).unwrap();
@@ -1899,5 +2249,10 @@ mod tests {
             "Phase 3 is 8-bit H.264 only"
         );
         assert_eq!(decode_profile_guid(Codec::Av1, 8), None);
+        assert_eq!(
+            mf::D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED.0,
+            REFERENCE_ONLY_ALLOCATIONS_REQUIRED,
+            "the pure gate's flag value is the pinned windows crate's"
+        );
     }
 }

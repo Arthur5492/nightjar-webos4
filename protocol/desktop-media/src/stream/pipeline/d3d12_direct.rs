@@ -153,8 +153,9 @@ impl D3d12Direct {
 
     /// Submits one access unit. `Err(reason)` means the native path cannot run for this
     /// stream and the caller falls back to FFmpeg stickily; a picture whose output ring is
-    /// fully leased is counted replaced and dropped (`Ok`), mirroring the queue it came
-    /// from.
+    /// fully leased is counted replaced and dropped (`Ok`, mirroring the queue it came
+    /// from) — but that drop poisons the session against later non-IDR pictures, which
+    /// then take the fatal path above until an IDR clears the DPB.
     pub(super) fn submit_frame(&mut self, frame: &Frame) -> Result<DecodeStatus, String> {
         let now_us = session::now_us();
         let decoded_now = self.shared.counters.decoded.load(Ordering::Relaxed);
@@ -260,7 +261,10 @@ impl D3d12Direct {
             Ok(lease) => lease,
             Err(DecodeFail::Full) => {
                 // Every output resource is shown already: drop this AU (counted), next one
-                // retries. The DPB was not touched (the reservation precedes marking).
+                // retries. The DPB was not touched (the reservation precedes marking), but
+                // the session is now poisoned — the dropped AU may be a reference the DPB
+                // never saw — so the next non-IDR AU is refused fatally (sticky FFmpeg
+                // fallback) and only an IDR reopens the session.
                 // This submit produced no picture, so it arms the silent-stall clock
                 // (mirroring the Vulkan rung): if every output stays shown — the
                 // presenter wedged — the 1.5 s bound falls back to FFmpeg instead of
