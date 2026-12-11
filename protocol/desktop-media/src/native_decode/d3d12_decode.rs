@@ -15,16 +15,18 @@
 //! absent as crate types; this wave is H.264-only (HEVC `HevcPictureInfo` + a HEVC DPB slot mapping
 //! are future work, and the HEVC-Vulkan worker owns that surface today).
 //!
-//! Presenter gap (sanctioned stopping point): the D3D11 presenter path consumes
+//! Presenter bridge: the D3D11 presenter path consumes
 //! `media::Frame::from_shared(d3d11::SharedFrame, …)`, and `SharedFrame` is D3D11VA-specific — it
 //! leases a slot of the FFmpeg `DecodeBridge` (decode/render D3D11 device pair, `AVFrame` export,
-//! bridge fences). A D3D12 decoded resource cannot be wrapped in it without editing
-//! `media/frame.rs` + `media/d3d11.rs` (out of this wave's scope; the HEVC-Vulkan worker is active
-//! there). The intended bridge is documented, not forced: pool resources here are created
-//! `D3D12_HEAP_FLAG_SHARED`, so a follow-up can open [`OutputLease::shared_handle`] as an
-//! `ID3D11Texture2D` on the presenter device (same adapter) behind a new `Picture`/`Frame` variant
-//! with its own lease type. Until that lands, [`Session::decode_picture`] returns an
-//! [`OutputLease`] (resource + fence value) for measurement/future wiring only.
+//! bridge fences). A D3D12 decoded resource is therefore not wrapped in it: pool resources here
+//! are created `D3D12_HEAP_FLAG_SHARED`, and the wired pipeline rung
+//! (`stream::pipeline::d3d12_direct`) hands the presenter an [`OutputLease`] behind
+//! `media::Picture::D3d12Video`; the presenter waits the lease's fence ([`OutputLease::wait`]),
+//! opens [`OutputLease::shared_handle`] as an `ID3D11Texture2D` on the presenter device (same
+//! adapter) and copies slice 0 into its video texture, feeding the same copied-D3D11VA
+//! downstream (the held-direct branch stays `SharedFrame`/`media::Frame`-only). The one
+//! Phase-3 limitation carried over: a reference picture's lease shares its DPB slot resource, so
+//! DPB eviction can reuse a still-leased slot (see [`OutputLease`]).
 
 use std::fmt;
 
@@ -482,14 +484,50 @@ mod session_impl {
     pub struct OutputLease {
         resource: ID3D12Resource,
         device: ID3D12Device,
+        fence: ID3D12Fence,
         counters: Arc<AtomicUsize>,
         fence_value: u64,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
     }
 
     impl OutputLease {
         /// The session fence value signalling this picture's decode.
         pub fn fence_value(&self) -> u64 {
             self.fence_value
+        }
+
+        /// The coded extent of the leased resource (the pool texture's size).
+        pub fn width(&self) -> u32 {
+            self.width
+        }
+
+        /// The coded height of the leased resource.
+        pub fn height(&self) -> u32 {
+            self.height
+        }
+
+        /// The leased resource's format (NV12 for the 8-bit sessions this phase opens).
+        pub fn format(&self) -> DXGI_FORMAT {
+            self.format
+        }
+
+        /// Waits (bounded, [`WAIT`]) until the session fence reaches this lease's value: the
+        /// caller's ordering point before it opens the shared handle on another device (the
+        /// presenter), mirroring [`Session::wait`] for a lease that outlives the session call.
+        pub fn wait(&self) -> Result<()> {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                if completed >= self.fence_value {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(D3d12DecodeError::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
 
         /// The decoded picture's resource (NV12/P010, coded extent). Its state after the decode
@@ -1058,11 +1096,17 @@ mod session_impl {
             }
             self.states[output_index] = after;
             self.counters[output_index].fetch_add(1, Ordering::AcqRel);
+            // SAFETY: the pool resource is live on this device; GetDesc is a plain read.
+            let desc = unsafe { self.resources[output_index].GetDesc() };
             Ok(OutputLease {
                 resource: self.resources[output_index].clone(),
                 device: self.device.clone(),
+                fence: self.fence.clone(),
                 counters: self.counters[output_index].clone(),
                 fence_value,
+                width: desc.Width.min(u64::from(u32::MAX)) as u32,
+                height: desc.Height,
+                format: self.format,
             })
         }
 
@@ -1258,6 +1302,13 @@ mod tests {
     use super::*;
     use crate::latency_bench::H264_CLIP;
     use crate::native_decode::Parser;
+
+    #[test]
+    fn fence_waits_are_bounded_at_five_seconds() {
+        // Session::wait and OutputLease::wait share this bound (the presenter's fence wait
+        // must never block the presenting thread indefinitely on a wedged decode device).
+        assert_eq!(WAIT, std::time::Duration::from_secs(5));
+    }
 
     #[test]
     fn dxva_struct_sizes_match_the_packed_sdk_layout() {

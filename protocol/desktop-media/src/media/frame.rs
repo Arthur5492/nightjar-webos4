@@ -713,8 +713,40 @@ impl std::fmt::Debug for VkMeta {
     }
 }
 
+/// Picture metadata for a native D3D12VA picture: sizes and colour facts the presenter
+/// needs. `ten_bit` is always false in the wired rung (the D3D12VA session opens 8-bit
+/// 4:2:0 only) and carried so the presenter branch is format-shaped like the others;
+/// `format_name` names the leased resource's format (`"nv12"`). The dynamic HDR facts come
+/// from the access unit's SEI/RPU (`native_decode::hdr`, as parsed), whose absent VUI
+/// transfer this phase does not mirror reads as colour transfer 0 (unspecified), as the
+/// Vulkan rung's presenter treats a picture of unknown transfer.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct D3d12Meta {
+    /// Display size (after SPS cropping): what is shown.
+    pub width: i32,
+    pub height: i32,
+    /// Coded size (the leased pool resource's extent, before cropping).
+    pub coded_width: i32,
+    pub coded_height: i32,
+    pub ten_bit: bool,
+    /// Whole-picture format of the leased resource (`"nv12"` here).
+    pub format_name: &'static str,
+    pub pts: i64,
+    /// FFmpeg colour description of the stream (`AVCOL_SPC_*` values, as `FrameInfo` carries).
+    pub color_space: i32,
+    pub color_range: i32,
+    pub color_trc: i32,
+    pub centred_chroma: bool,
+    /// HDR10+ first-window peak in nits, from the AU's SEI (`native_decode::hdr`).
+    pub hdr10_plus_peak: Option<f32>,
+    /// Dolby Vision RPU summary, from the AU's RPU (`native_decode::hdr`).
+    pub dolby_vision: Option<crate::native_decode::hdr::DolbyVisionRaw>,
+}
+
 /// What the decoder hands the presenter: an FFmpeg frame, a direct macOS VideoToolbox
-/// `CVPixelBufferRef`, a native Vulkan Video picture (leased session output image), or
+/// `CVPixelBufferRef`, a native Vulkan Video picture (leased session output image), a
+/// native D3D12VA picture (leased shared output resource), or
 /// (PyroWave decoded on the GPU) a set of planes with the decode
 /// timeline/fence value that says when they are final (0 when already final).
 pub enum Picture {
@@ -730,6 +762,16 @@ pub enum Picture {
     VkVideo {
         lease: std::sync::Arc<crate::native_decode::vk_decode::OutputLease>,
         meta: VkMeta,
+    },
+    /// A picture decoded by the native D3D12VA session into a leased shared output
+    /// resource: the presenter waits the lease's fence, opens its shared handle as an
+    /// `ID3D11Texture2D` on the presenter device and copies slice 0 into the video
+    /// texture (the copied-D3D11VA downstream); the lease keeps the resource from reuse
+    /// until the picture goes.
+    #[cfg(windows)]
+    D3d12Video {
+        lease: crate::native_decode::d3d12_decode::OutputLease,
+        meta: D3d12Meta,
     },
     GpuPlanes {
         lease: crate::stream::gpu_planes::Lease,
@@ -748,8 +790,8 @@ impl Picture {
         }
     }
 
-    /// Coded picture dimensions for plain video surfaces (FFmpeg, direct VideoToolbox, or
-    /// native Vulkan Video).
+    /// Coded picture dimensions for plain video surfaces (FFmpeg, direct VideoToolbox,
+    /// native Vulkan Video, or native D3D12VA).
     pub fn coded_size(&self) -> Option<(i32, i32)> {
         match self {
             Self::Frame(frame) => {
@@ -759,18 +801,22 @@ impl Picture {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Self::VtPixelBuffer { meta, .. } => Some((meta.width, meta.height)),
             Self::VkVideo { meta, .. } => Some((meta.coded_width, meta.coded_height)),
+            #[cfg(windows)]
+            Self::D3d12Video { meta, .. } => Some((meta.coded_width, meta.coded_height)),
             _ => None,
         }
     }
 
     /// Whether this picture is a plain H.264/HEVC/AV1 video surface (FFmpeg, direct
-    /// VideoToolbox, or native Vulkan Video).
+    /// VideoToolbox, native Vulkan Video, or native D3D12VA).
     pub fn is_plain_video(&self) -> bool {
         match self {
             Self::Frame(_) => true,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Self::VtPixelBuffer { .. } => true,
             Self::VkVideo { .. } => true,
+            #[cfg(windows)]
+            Self::D3d12Video { .. } => true,
             _ => false,
         }
     }
@@ -823,6 +869,28 @@ impl Picture {
         }
     }
 
+    /// Moves a native D3D12VA lease and its metadata out of `self`.
+    #[cfg(windows)]
+    pub fn take_d3d12(
+        &mut self,
+    ) -> Option<(crate::native_decode::d3d12_decode::OutputLease, D3d12Meta)> {
+        matches!(self, Self::D3d12Video { .. }).then(|| {
+            match std::mem::replace(self, Self::Taken) {
+                Self::D3d12Video { lease, meta } => (lease, meta),
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    /// The native D3D12VA lease, for a presenter that borrows the picture.
+    #[cfg(windows)]
+    pub fn d3d12_lease(&self) -> Option<&crate::native_decode::d3d12_decode::OutputLease> {
+        match self {
+            Self::D3d12Video { lease, .. } => Some(lease),
+            _ => None,
+        }
+    }
+
     pub fn is_taken(&self) -> bool {
         matches!(self, Self::Taken)
     }
@@ -833,6 +901,8 @@ impl Picture {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Self::VtPixelBuffer { .. } => "videotoolbox (direct)".into(),
             Self::VkVideo { .. } => "native vulkan video (direct)".into(),
+            #[cfg(windows)]
+            Self::D3d12Video { .. } => "d3d12va (direct)".into(),
             Self::GpuPlanes { .. } => "PyroWave GPU planes".into(),
             Self::Taken => "taken".into(),
         }

@@ -41,7 +41,7 @@ pub(crate) use d3d11::DecodeBridge;
 pub use decoder::v4l2_pts_round_trip;
 pub use decoder::{packet_timebase, D3d11Removal, Received, VideoDecoder, AGAIN};
 #[cfg(windows)]
-pub use frame::{D3d11Surface, DolbyVision};
+pub use frame::{D3d11Surface, D3d12Meta, DolbyVision};
 pub use frame::{Frame, Picture, VkMeta};
 #[cfg(target_os = "linux")]
 pub use hardware::vaapi_device;

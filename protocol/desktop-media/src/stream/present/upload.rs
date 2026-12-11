@@ -39,6 +39,53 @@ impl FrameSource<'_> {
     }
 }
 
+/// An NT shared handle returned by `CreateSharedHandle`, closed once here (the opened
+/// `ID3D11Texture2D` holds its own reference to the resource after the open).
+#[cfg(windows)]
+struct OwnedSharedHandle(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for OwnedSharedHandle {
+    fn drop(&mut self) {
+        // SAFETY: Owned handle created by `CreateSharedHandle` and closed once here.
+        if !self.0.is_invalid() {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+/// `DXGI_FORMAT_NV12`'s value (the only format the D3D12VA rung opens), compared as a
+/// number so the shape gate below stays pure.
+#[cfg(windows)]
+const D3D12_NV12_FORMAT: u32 = 103;
+
+/// The pure gate for presenting a native D3D12VA picture: 8-bit NV12 only, a positive
+/// display size inside the coded extent, and a leased/opened texture of exactly the coded
+/// size in NV12. Anything else fails visibly in `upload_d3d12`, never by a fallback copy.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn d3d12_texture_shape_ok(
+    coded_width: i32,
+    coded_height: i32,
+    display_width: i32,
+    display_height: i32,
+    ten_bit: bool,
+    format: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    !ten_bit
+        && format == D3D12_NV12_FORMAT
+        && coded_width > 0
+        && coded_height > 0
+        && display_width > 0
+        && display_height > 0
+        && display_width <= coded_width
+        && display_height <= coded_height
+        && width == coded_width as u32
+        && height == coded_height as u32
+}
+
 impl VideoTexture {
     pub(super) fn ensure(
         &mut self,
@@ -355,6 +402,8 @@ impl VideoTexture {
                 this.upload_vt(renderer, buffer.clone_ref(), *meta)
             }
             media::Picture::VkVideo { lease, meta } => this.upload_vk(renderer, lease, *meta),
+            #[cfg(windows)]
+            media::Picture::D3d12Video { lease, meta } => this.upload_d3d12(renderer, lease, *meta),
             media::Picture::Frame(frame) => {
                 this.upload_frame(renderer, setup, FrameSource::Ref(frame))
             }
@@ -378,6 +427,8 @@ impl VideoTexture {
                 .take_vt()
                 .is_some_and(|(buffer, meta)| this.upload_vt(renderer, buffer, meta)),
             media::Picture::VkVideo { lease, meta } => this.upload_vk(renderer, lease, *meta),
+            #[cfg(windows)]
+            media::Picture::D3d12Video { lease, meta } => this.upload_d3d12(renderer, lease, *meta),
             media::Picture::Frame(_) => {
                 this.upload_frame(renderer, setup, FrameSource::Owned(&mut decoded.picture))
             }
@@ -699,6 +750,147 @@ impl VideoTexture {
                     format!("drawing a native Vulkan picture failed: {error}"),
                     error,
                 );
+                false
+            }
+        }
+    }
+
+    /// Shows a native D3D12VA picture: waits the lease's decode fence (bounded), opens the
+    /// leased resource's shared handle as an `ID3D11Texture2D` on the presenter device
+    /// (the same adapter the session decoded on) and copies slice 0 into the video
+    /// texture — exactly the copy the shared D3D11VA branch makes (`copy_to_d3d11` from
+    /// `SharedFrame::copy_to_renderer_texture`), so everything after the copy is the same
+    /// downstream: `d3d11_picture` with `copied` set feeds `picture()` (direct pass over
+    /// the copied texture, or SDL drawing it), `sdl_texture`/`copy_held` (no-ops once
+    /// copied) and the texture-based enhancement source. The held zero-copy branch is the
+    /// part that cannot be shared here: it requires a `media::Frame` in `held`
+    /// (`d3d11_surface`/`wait_d3d11_ready`/`with_decoder_lock`, all `SharedFrame`-shaped),
+    /// so a D3D12VA picture always takes the copy downstream instead. Any failure — fence
+    /// timeout, a refused shared open, a shape mismatch — fails visibly here, which the
+    /// decoder takes as `present_refused` and falls back from stickily; pixels are never
+    /// read back through the CPU as a substitute.
+    #[cfg(windows)]
+    fn upload_d3d12(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        lease: &crate::native_decode::d3d12_decode::OutputLease,
+        meta: media::D3d12Meta,
+    ) -> bool {
+        self.d3d11_picture = false;
+        self.held = None;
+        self.converted_current = false;
+        if !d3d12_texture_shape_ok(
+            meta.coded_width,
+            meta.coded_height,
+            meta.width,
+            meta.height,
+            meta.ten_bit,
+            lease.format().0 as u32,
+            lease.width(),
+            lease.height(),
+        ) {
+            let detail = format!(
+                "native D3D12VA picture's lease does not match its metadata ({}x{} display, {}x{} coded, {}-bit, {}; lease {}x{} format {}): refusing to present it",
+                meta.width,
+                meta.height,
+                meta.coded_width,
+                meta.coded_height,
+                if meta.ten_bit { 10 } else { 8 },
+                meta.format_name,
+                lease.width(),
+                lease.height(),
+                lease.format().0,
+            );
+            self.fail(detail.clone(), detail);
+            return false;
+        }
+        let info = media::FrameInfo {
+            width: meta.coded_width,
+            height: meta.coded_height,
+            kind: media::FRAME_D3D11,
+            ten_bit: i32::from(meta.ten_bit),
+            pts: meta.pts,
+            data: [std::ptr::null_mut(); 3],
+            linesize: [0; 3],
+            color_space: meta.color_space,
+            color_range: meta.color_range,
+            color_trc: meta.color_trc,
+            centred_chroma: meta.centred_chroma,
+        };
+        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        // SAFETY: The live renderer belongs to the presenting thread.
+        let white_level = if hdr {
+            unsafe { hdr_white_level(renderer) }
+        } else {
+            1.0
+        };
+        let space = colorspace_for(&info, hdr);
+        self.hdr_frame = hdr_pq_frame(hdr, &info);
+        self.hlg_frame = hdr && info.color_trc == TRC_HLG;
+        self.centred_chroma = info.centred_chroma;
+        if !self.ensure(
+            renderer,
+            SDL_PIXELFORMAT_NV12,
+            meta.coded_width,
+            meta.coded_height,
+            space,
+            white_level,
+        ) {
+            return false;
+        }
+        self.d3d11_picture = true;
+        self.copied = false;
+        self.hdr10_plus = meta.hdr10_plus_peak;
+        self.dolby_vision = match meta.dolby_vision.map(|raw| {
+            media::DolbyVision::of(
+                raw.vdr_rpu_profile,
+                u8::from(raw.bl_video_full_range_flag),
+                raw.l1_max_pq,
+                raw.source_max_pq,
+            )
+        }) {
+            Some(rpu) if rpu.ipt => {
+                if !self.dolby_vision_ipt_said {
+                    eprintln!(
+                        "nightjar: the stream's Dolby Vision is profile 5 (IPT), which has no HDR10 base layer; its pictures are drawn as HDR10"
+                    );
+                    self.dolby_vision_ipt_said = true;
+                }
+                None
+            }
+            rpu => rpu.and_then(|rpu| rpu.peak),
+        };
+        if self.d3d11.is_null() {
+            self.fail(
+                format!(
+                    "the {} video texture has no Direct3D 11 texture to copy the native D3D12VA decoder's pictures into (renderer {})",
+                    pixel_format_name(SDL_PIXELFORMAT_NV12),
+                    crate::sdl::renderer_name(renderer),
+                ),
+                "the video texture is not a Direct3D 11 texture".into(),
+            );
+            return false;
+        }
+        // The decode fence, bounded at the session's wait (5 s), before the shared handle
+        // is opened on the presenter device: a timeout refuses visibly, never by copying
+        // a texture the decoder may still be writing.
+        if let Err(error) = lease.wait() {
+            let detail = format!(
+                "waiting for the native D3D12VA decode of the {}x{} picture ran out (fence {}): {error}",
+                meta.coded_width,
+                meta.coded_height,
+                lease.fence_value(),
+            );
+            self.fail(detail.clone(), detail);
+            return false;
+        }
+        match copy_d3d12_lease(renderer, lease, &meta, self.d3d11) {
+            Ok(()) => {
+                self.copied = true;
+                true
+            }
+            Err(detail) => {
+                self.fail(detail.clone(), detail);
                 false
             }
         }
@@ -1291,4 +1483,164 @@ impl VideoTexture {
 
     #[cfg(not(windows))]
     pub fn copy_held(&mut self) {}
+}
+
+/// Opens `lease`'s shared resource as an `ID3D11Texture2D` on the presenter device and
+/// copies slice 0 into the video texture at `target_raw`, the same copy
+/// `SharedFrame::copy_to_renderer_texture` makes for a bridged D3D11VA picture (region
+/// clamped to whole texels). The caller has already waited the lease's fence. Errors are
+/// the visible refusal `upload_d3d12` records; nothing here reads pixels back.
+///
+/// The open is `ID3D11Device1::OpenSharedResource1` — the NT-handle open the windows
+/// crate (0.62) exposes for a `CreateSharedHandle` handle (the SDK's older
+/// `ID3D11Device::OpenSharedHandle` name has no counterpart there) — with
+/// `ID3D11Device::OpenSharedResource` as the fallback when the presenter device has no
+/// `ID3D11Device1`.
+#[cfg(windows)]
+fn copy_d3d12_lease(
+    renderer: *mut SDL_Renderer,
+    lease: &crate::native_decode::d3d12_decode::OutputLease,
+    meta: &media::D3d12Meta,
+    target_raw: *mut c_void,
+) -> Result<(), String> {
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::core::Interface;
+
+    let raw_device = crate::render_device::live_renderer_pointer(
+        renderer,
+        SDL_PROP_RENDERER_D3D11_DEVICE_POINTER,
+    );
+    if raw_device.is_null() {
+        return Err(
+            "the renderer has no Direct3D 11 device to open the native D3D12VA picture on".into(),
+        );
+    }
+    // SAFETY: `raw_device` is the live renderer's device, read on the presenting thread.
+    let device = unsafe { ID3D11Device::from_raw_borrowed(&raw_device) }
+        .ok_or("the renderer has no Direct3D 11 device to open the native D3D12VA picture on")?;
+    let handle = OwnedSharedHandle(
+        lease
+            .shared_handle()
+            .map_err(|e| format!("exporting the native D3D12VA picture's shared handle: {e}"))?,
+    );
+    let opened: Result<ID3D11Texture2D, String> = match device.cast::<ID3D11Device1>() {
+        Ok(device1) => {
+            // SAFETY: `handle` is the NT handle just exported from the lease's resource.
+            unsafe { device1.OpenSharedResource1(handle.0) }.map_err(|e| {
+                format!("opening the native D3D12VA picture on the presenter device: {e}")
+            })
+        }
+        Err(_) => {
+            let mut opened: Option<ID3D11Texture2D> = None;
+            // SAFETY: `handle` as above; `opened` receives the texture or stays None.
+            match unsafe { device.OpenSharedResource(handle.0, &mut opened) } {
+                Ok(()) => opened.ok_or_else(|| {
+                    "opening the native D3D12VA picture returned no texture".to_owned()
+                }),
+                Err(e) => Err(format!(
+                    "opening the native D3D12VA picture on the presenter device: {e}"
+                )),
+            }
+        }
+    };
+    let opened = opened?;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `opened` is a live texture on the presenter device.
+    unsafe { opened.GetDesc(&mut desc) };
+    if !d3d12_texture_shape_ok(
+        meta.coded_width,
+        meta.coded_height,
+        meta.width,
+        meta.height,
+        meta.ten_bit,
+        desc.Format.0 as u32,
+        desc.Width,
+        desc.Height,
+    ) {
+        return Err(format!(
+            "the opened native D3D12VA picture is {}x{} format {}, not the {}x{} NV12 its metadata describes",
+            desc.Width, desc.Height, desc.Format.0, meta.coded_width, meta.coded_height,
+        ));
+    }
+    // SAFETY: `target_raw` is the live video texture's `ID3D11Texture2D` (`self.d3d11`).
+    let Some(target) = (unsafe { ID3D11Texture2D::from_raw_borrowed(&target_raw) }) else {
+        return Err("the video texture has no Direct3D 11 texture to copy into".into());
+    };
+    // SAFETY: `device` is the live presenter device on the presenting thread.
+    let context = unsafe { device.GetImmediateContext() }
+        .map_err(|e| format!("the presenter device's immediate context: {e}"))?;
+    let region = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: (meta.coded_width as u32 & !1).min(desc.Width),
+        bottom: (meta.coded_height as u32 & !1).min(desc.Height),
+        back: 1,
+    };
+    // SAFETY: Both textures live on the presenter device, the source is its slice 0, the
+    // region fits both (shape-checked above), and the caller waited the decode fence.
+    unsafe {
+        context.CopySubresourceRegion(target, 0, 0, 0, 0, &opened, 0, Some(&region));
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod d3d12_tests {
+    use super::*;
+
+    #[test]
+    fn d3d12_shape_gate_accepts_only_the_coded_nv12_lease() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+        assert_eq!(
+            D3D12_NV12_FORMAT, DXGI_FORMAT_NV12.0 as u32,
+            "the pure gate's NV12 value is DXGI_FORMAT_NV12's"
+        );
+        let ok = |coded: (i32, i32),
+                  display: (i32, i32),
+                  ten_bit: bool,
+                  format: u32,
+                  size: (u32, u32)| {
+            d3d12_texture_shape_ok(
+                coded.0, coded.1, display.0, display.1, ten_bit, format, size.0, size.1,
+            )
+        };
+        let nv12 = DXGI_FORMAT_NV12.0 as u32;
+        assert!(
+            ok((1920, 1088), (1920, 1080), false, nv12, (1920, 1088)),
+            "the coded NV12 lease"
+        );
+        assert!(
+            ok((1920, 1080), (1920, 1080), false, nv12, (1920, 1080)),
+            "uncropped is its own display"
+        );
+        assert!(
+            !ok((1920, 1088), (1920, 1080), true, nv12, (1920, 1088)),
+            "10-bit is refused"
+        );
+        assert!(
+            !ok((1920, 1088), (1920, 1080), false, 104, (1920, 1088)),
+            "P010 is not this rung's format"
+        );
+        assert!(
+            !ok((1920, 1088), (1920, 1080), false, nv12, (1280, 720)),
+            "a smaller lease is not this picture"
+        );
+        assert!(
+            !ok((1920, 1088), (1920, 1080), false, nv12, (1920, 1080)),
+            "display-sized lease is not the coded resource"
+        );
+        assert!(
+            !ok((1920, 1088), (2560, 1440), false, nv12, (1920, 1088)),
+            "display past the coded extent"
+        );
+        assert!(
+            !ok((0, 1088), (1920, 1080), false, nv12, (0, 1088)),
+            "no coded size"
+        );
+        assert!(
+            !ok((1920, 1088), (0, 0), false, nv12, (1920, 1088)),
+            "no display size"
+        );
+    }
 }

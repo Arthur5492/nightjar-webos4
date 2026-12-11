@@ -22,6 +22,8 @@ pub(crate) fn bump_decoder_generation() -> u64 {
 
 mod audio;
 mod audio_list;
+#[cfg(windows)]
+mod d3d12_direct;
 mod ffmpeg;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod macos_vt_direct;
@@ -149,6 +151,13 @@ pub struct Decoder {
     /// remainder of the stream (sticky, like `vt_direct_refused`).
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     vk_refused: bool,
+    /// Native D3D12VA H.264 decoder (bypasses FFmpeg; `NIGHTJAR_NATIVE_DECODER=1` only, Windows).
+    #[cfg(windows)]
+    d3d12_direct: Option<d3d12_direct::D3d12Direct>,
+    /// Native D3D12VA failed or was refused for this stream: fall back to FFmpeg for the
+    /// remainder of the stream (sticky, like `vk_refused`).
+    #[cfg(windows)]
+    d3d12_refused: bool,
     /// Test-only hook to trigger `fallback_from_vt_direct` inside `VideoDecoder::submit` on any OS.
     #[cfg(test)]
     vt_direct_test_fallback: Option<&'static str>,
@@ -203,6 +212,10 @@ impl Decoder {
             vk_direct: None,
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             vk_refused: false,
+            #[cfg(windows)]
+            d3d12_direct: None,
+            #[cfg(windows)]
+            d3d12_refused: false,
             #[cfg(test)]
             vt_direct_test_fallback: None,
         }
@@ -328,6 +341,23 @@ impl Decoder {
         eprintln!("nightjar: native Vulkan video unavailable ({reason}); falling back to FFmpeg");
         self.vk_direct = None;
         self.vk_refused = true;
+        self.failing = Failing::default();
+        self.skip_after_frame = true;
+        bump_decoder_generation();
+        if let Some(setup) = self.setup
+            && (self.setup_with_notice(&setup, true).is_err() || self.decoder.is_none())
+        {
+            self.failing.given_up = true;
+        }
+    }
+
+    /// Drops the native D3D12VA decoder for this stream and falls back to FFmpeg's
+    /// decoder chain, stickily (`d3d12_refused`), mirroring `fallback_from_vk_direct`.
+    #[cfg(windows)]
+    pub(super) fn fallback_from_d3d12_direct(&mut self, reason: &str) {
+        eprintln!("nightjar: native D3D12VA unavailable ({reason}); falling back to FFmpeg");
+        self.d3d12_direct = None;
+        self.d3d12_refused = true;
         self.failing = Failing::default();
         self.skip_after_frame = true;
         bump_decoder_generation();
@@ -559,6 +589,11 @@ impl Decoder {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.vt_direct.is_some() {
             self.fallback_from_vt_direct("its pictures cannot be shown");
+            return true;
+        }
+        #[cfg(windows)]
+        if self.d3d12_direct.is_some() {
+            self.fallback_from_d3d12_direct("its pictures cannot be shown");
             return true;
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -822,6 +857,78 @@ impl Decoder {
             self.pictured = false;
             self.installed_us = session::now_us();
             return Ok(());
+        }
+        // Native D3D12VA (default off, Windows): only `NIGHTJAR_NATIVE_DECODER=1` (the same
+        // switch as the Vulkan rung below), only 8-bit 4:2:0 unpacked H.264 the session
+        // opens, and only once the presenter can show its pictures — it waits each
+        // lease's fence, opens the shared handle on the presenter D3D11 device and
+        // copies slice 0 into the video texture (`upload_d3d12`;
+        // `d3d12_direct::d3d12_presenter_wired`, and this pipeline built with that
+        // device — on Windows `Hardware::D3d11` carries the presenter's `ID3D11Device`,
+        // whose DXGI adapter the session decodes on). An otherwise-eligible stream that
+        // cannot run refuses here, visibly, and takes the ladder below; nothing decodes
+        // on the GPU then. This rung precedes the Vulkan one because that rung's
+        // presenter is not wired on Windows, so it never opens here.
+        #[cfg(windows)]
+        {
+            use crate::native_decode::Codec as NativeCodec;
+            let env_on = vk_direct::env_on();
+            let native_codec = match codec_of(setup) {
+                media::Codec::H264 => NativeCodec::H264,
+                media::Codec::Hevc => NativeCodec::Hevc,
+                media::Codec::Av1 => NativeCodec::Av1,
+            };
+            let ten_bit = setup.format & VIDEO_FORMAT_MASK_10BIT != 0;
+            let chroma444 = setup.format & VIDEO_FORMAT_MASK_YUV444 != 0;
+            let d3d11 = match self.hardware {
+                Hardware::D3d11(raw) => raw,
+                _ => std::ptr::null_mut(),
+            };
+            if d3d12_direct::rung_eligible(
+                env_on,
+                native_codec,
+                ten_bit,
+                chroma444,
+                setup.chroma_packing,
+                self.d3d12_refused,
+                d3d12_direct::d3d12_presenter_wired() && !d3d11.is_null(),
+            ) {
+                // The session opens on the first access unit in `d3d12_direct`; the name
+                // is already the native decoder's.
+                let name = "h264 d3d12va (direct)".to_owned();
+                eprintln!("nightjar: video decoder {name}");
+                *lock(&self.shared.decoder_name) = name;
+                *lock(&self.shared.packed_from_memory) = None;
+                self.decoder = None;
+                self.d3d12_direct = Some(d3d12_direct::D3d12Direct::new(
+                    *setup,
+                    Arc::clone(&self.shared),
+                    d3d11,
+                ));
+                self.in_flight.clear();
+                self.pictured = false;
+                self.installed_us = session::now_us();
+                return Ok(());
+            }
+            if env_on
+                && native_codec == NativeCodec::H264
+                && !ten_bit
+                && !chroma444
+                && setup.chroma_packing == 0
+                && !self.d3d12_refused
+            {
+                if d3d12_direct::d3d12_presenter_wired() {
+                    eprintln!(
+                        "nightjar: native D3D12VA decoder requested ({}=1) but this renderer has no Direct3D 11 device to decode beside; falling back to FFmpeg",
+                        vk_direct::ENVIRONMENT
+                    );
+                } else {
+                    eprintln!(
+                        "nightjar: native D3D12VA decoder requested ({}=1) but the presenter cannot show native D3D12VA pictures on this platform; falling back to FFmpeg",
+                        vk_direct::ENVIRONMENT
+                    );
+                }
+            }
         }
         // Native Vulkan Video (default off): only `NIGHTJAR_NATIVE_DECODER=1`, only
         // 8-bit 4:2:0 unpacked H.264/HEVC/AV1 (HEVC 10-bit Main10 and AV1 10-bit stay excluded until the
