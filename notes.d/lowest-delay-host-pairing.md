@@ -1,2 +1,0 @@
-## en
-- **Lowest delay pairs with the host's Lowest latency preset.** Nightjar's Lowest delay simple choice presents frames immediately, with latency pacing and no V-Sync holds; paired with the PC-side Lowest latency stream preset (one-frame caps, NVENC two-pass and spatial AQ off) it is the lowest end-to-end delay. Fractional V-Sync off can judder on panels whose refresh is not a multiple of the stream's frame rate.

@@ -1,0 +1,1 @@
+Motion input now flushes at 250-1000 Hz instead of once per panel refresh, for snappier aiming on 60 Hz screens. Lowest delay pairs with the PC's Lowest latency preset for the lowest end-to-end delay; V-Sync off can judder on panels that are not a multiple of the stream rate.
