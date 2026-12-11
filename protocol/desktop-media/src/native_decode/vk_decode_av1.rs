@@ -82,9 +82,10 @@ use super::vk_decode::{
     DecodedPicture, DeviceGuard, DeviceOwnership, FreeList, OpenSource, OutputLease, OutputMode,
     PictureSlot, Probe, SemaphoreGuard, SessionOpenGuard, SessionOpenParts, SharedDevice, SlotPool,
     ValidationDiagnostic, VkDecodeError, WAIT, align_up_usize, begin_reference_slots, color_range,
-    copy_queue_family, describe_component_mapping, destroy_instance_with_validation, dpb_slot_cap,
-    find_memory_type, format_optimal_features, layered_dpb_required, make_bitstream_buffer,
-    next_session_generation, output_image_count, output_usage_with_storage,
+    copy_queue_family, describe_component_mapping, destroy_instance_with_validation,
+    dpb_format_features_ok, dpb_slot_cap, find_memory_type, format_optimal_features,
+    layered_dpb_required, make_bitstream_buffer, next_session_generation,
+    output_format_features_ok, output_image_count, output_usage_with_storage,
     plane0_bytes_per_sample, plane0_staging_format, probe_device_general,
     probe_formats_for_profile, vk_validation_extension_listed,
 };
@@ -344,6 +345,19 @@ fn pool_initial_layout(is_dpb: bool) -> vk::ImageLayout {
     } else {
         vk::ImageLayout::VIDEO_DECODE_DST_KHR
     }
+}
+
+/// Whether the picked formats must refuse the open: the H.264 session's
+/// optimal-tiling feature check (`vk_decode::Session::open_inner`), reused
+/// verbatim through the shared predicates — the DPB format must carry
+/// `VIDEO_DECODE_DPB|VIDEO_DECODE_OUTPUT` and the output format
+/// `VIDEO_DECODE_OUTPUT`, because the distinct DPB/output images are created
+/// with `VIDEO_DECODE_DPB|VIDEO_DECODE_DST` usage here.
+fn format_features_refused(
+    dpb_features: vk::FormatFeatureFlags,
+    output_features: vk::FormatFeatureFlags,
+) -> bool {
+    !dpb_format_features_ok(dpb_features) || !output_format_features_ok(output_features)
 }
 
 /// One active reference's std reference info from its tracked slot entry.
@@ -1674,11 +1688,29 @@ impl Session {
                 (device, video_queue, decode_queue, queue, copy_queue)
             };
             let mem_props = instance.get_physical_device_memory_properties(physical);
-            // Format features of the picked output format: STORAGE joins the
-            // output image usage only when the features allow it (FFmpeg sets
-            // it on its output usage; see `vk_decode::Session::open_inner`).
+            // Format features of the picked formats: the open refuses
+            // visibly when they lack the decode features the distinct
+            // DPB/output images are created with (the H.264 check in
+            // `vk_decode::Session::open_inner`, via the shared predicates);
+            // STORAGE joins the output image usage only when the features
+            // allow it (FFmpeg sets it on its output usage).
             // SAFETY: `physical` belongs to `instance`.
+            let dpb_features = format_optimal_features(&instance, physical, dpb_props.format);
             let output_features = format_optimal_features(&instance, physical, output_props.format);
+            if format_features_refused(dpb_features, output_features) {
+                if owned {
+                    device.destroy_device(None);
+                    destroy_instance_with_validation(&instance, &mut validation);
+                }
+                return unsupported(format!(
+                    "picked picture formats lack the required optimal-tiling decode features \
+                     (dpb 0x{:x} must carry VIDEO_DECODE_DPB|VIDEO_DECODE_OUTPUT, output 0x{:x} \
+                     must carry VIDEO_DECODE_OUTPUT); caps were: {}",
+                    dpb_features.as_raw(),
+                    output_features.as_raw(),
+                    probe.describe()
+                ));
+            }
             let std_params = match OwnedStdAv1Params::build(params) {
                 Ok(std_params) => std_params,
                 Err(e) => {
@@ -2884,7 +2916,11 @@ impl Session {
     /// host-visible linear image and returns its display rows tightly packed. The image is
     /// returned to the decode-destination layout before returning. When the copy queue is a
     /// different family than the decode queue, the release/acquire barrier pair runs around
-    /// the copy (each half on its own queue, fenced in between). Rows are
+    /// the copy (each half on its own queue, fenced in between). On a mid-sequence error
+    /// after the image has left `VIDEO_DECODE_DST_KHR`, the hand-off is best-effort
+    /// reversed from the last completed step before the original error propagates; a
+    /// failure after submit leaves whether its barrier executed ambiguous, so callers
+    /// must still treat a readback error as fatal for the session. Rows are
     /// `display_width * plane0_bytes_per_sample(output_format)` bytes: 1-byte samples for
     /// 8-bit, 2-byte (16-bit, samples in the high bits) for 10-bit — the layout an FFmpeg
     /// P010 software plane 0 has in memory, rows tight here, linesize-padded there.
@@ -3056,6 +3092,21 @@ impl Session {
                     ignored,
                 )
             };
+            // How far the layout/ownership hand-off got, so a mid-sequence
+            // error can best-effort put the image back where the pool expects
+            // it (`VIDEO_DECODE_DST_KHR`, decode-family owned — see
+            // `pool_initial_layout`): `handed_to_copy` means a completed run
+            // moved the image out of `VIDEO_DECODE_DST_KHR` to the copy side,
+            // `handed_back` means the copy-queue release back to
+            // `VIDEO_DECODE_DST_KHR` completed and only the decode-queue
+            // acquire is outstanding. A run that fails before submitting
+            // leaves the prior state intact, so restoring from the last
+            // completed step is exact for those; a failure after submit (a
+            // fence timeout) leaves whether its barrier executed ambiguous,
+            // so the restore there is purely best-effort — secondary errors
+            // are ignored and the original error propagates either way.
+            let mut handed_to_copy = false;
+            let mut handed_back = false;
             let result = if same_family {
                 let barriers = [
                     barrier(
@@ -3075,20 +3126,25 @@ impl Session {
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     ),
                 ];
-                run(self.copy_commands, self.copy_queue, &barriers, Some(copy))?;
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    ignored,
-                    ignored,
-                )];
-                run(self.copy_commands, self.copy_queue, &barriers, None)
+                match run(self.copy_commands, self.copy_queue, &barriers, Some(copy)) {
+                    Ok(()) => {
+                        handed_to_copy = true;
+                        let barriers = [barrier(
+                            image,
+                            plane0,
+                            vk::PipelineStageFlags2::COPY,
+                            vk::AccessFlags2::TRANSFER_READ,
+                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                            ignored,
+                            ignored,
+                        )];
+                        run(self.copy_commands, self.copy_queue, &barriers, None)
+                    }
+                    Err(e) => Err(e),
+                }
             } else {
                 // Release on the decode queue, acquire + copy + release on the copy queue,
                 // acquire back on the decode queue; each submit fenced in between.
@@ -3104,53 +3160,126 @@ impl Session {
                     self.queue_family,
                     self.copy_family,
                 )];
-                run(self.commands, self.queue, &barriers, None)?;
-                let barriers = [
-                    barrier(
+                let mut result = run(self.commands, self.queue, &barriers, None);
+                if result.is_ok() {
+                    handed_to_copy = true;
+                    let barriers = [
+                        barrier(
+                            image,
+                            plane0,
+                            vk::PipelineStageFlags2::COPY,
+                            vk::AccessFlags2::TRANSFER_READ,
+                            vk::PipelineStageFlags2::COPY,
+                            vk::AccessFlags2::TRANSFER_READ,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            self.queue_family,
+                            self.copy_family,
+                        ),
+                        staging_barrier(
+                            vk::ImageLayout::UNDEFINED,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        ),
+                    ];
+                    result = run(self.copy_commands, self.copy_queue, &barriers, Some(copy));
+                }
+                if result.is_ok() {
+                    let barriers = [barrier(
                         image,
                         plane0,
                         vk::PipelineStageFlags2::COPY,
                         vk::AccessFlags2::TRANSFER_READ,
+                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                        self.copy_family,
+                        self.queue_family,
+                    )];
+                    result = run(self.copy_commands, self.copy_queue, &barriers, None);
+                    handed_back = result.is_ok();
+                }
+                if result.is_ok() {
+                    let barriers = [barrier(
+                        image,
+                        plane0,
+                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                        self.copy_family,
+                        self.queue_family,
+                    )];
+                    result = run(self.commands, self.queue, &barriers, None);
+                }
+                result
+            };
+            if result.is_err() {
+                // Best-effort restore from the last completed step (see
+                // above): mirror the hand-off in reverse, ignore secondary
+                // errors, and let the original error propagate below.
+                if same_family {
+                    if handed_to_copy {
+                        let barriers = [barrier(
+                            image,
+                            plane0,
+                            vk::PipelineStageFlags2::COPY,
+                            vk::AccessFlags2::TRANSFER_READ,
+                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                            ignored,
+                            ignored,
+                        )];
+                        let _ = run(self.copy_commands, self.copy_queue, &barriers, None);
+                    }
+                } else if handed_back {
+                    let barriers = [barrier(
+                        image,
+                        plane0,
+                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                        self.copy_family,
+                        self.queue_family,
+                    )];
+                    let _ = run(self.commands, self.queue, &barriers, None);
+                } else if handed_to_copy {
+                    let barriers = [barrier(
+                        image,
+                        plane0,
                         vk::PipelineStageFlags2::COPY,
                         vk::AccessFlags2::TRANSFER_READ,
+                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        self.queue_family,
+                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
                         self.copy_family,
-                    ),
-                    staging_barrier(
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    ),
-                ];
-                run(self.copy_commands, self.copy_queue, &barriers, Some(copy))?;
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    self.copy_family,
-                    self.queue_family,
-                )];
-                run(self.copy_commands, self.copy_queue, &barriers, None)?;
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    self.copy_family,
-                    self.queue_family,
-                )];
-                run(self.commands, self.queue, &barriers, None)
-            };
+                        self.queue_family,
+                    )];
+                    if run(self.copy_commands, self.copy_queue, &barriers, None).is_ok() {
+                        let barriers = [barrier(
+                            image,
+                            plane0,
+                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                            self.copy_family,
+                            self.queue_family,
+                        )];
+                        let _ = run(self.commands, self.queue, &barriers, None);
+                    }
+                }
+            }
             if let Err(e) = result {
                 cleanup(&self.device, staging, Some(memory));
                 return Err(e);
@@ -3271,6 +3400,40 @@ mod tests {
         assert!(
             pool_initial_layout(false) == vk::ImageLayout::VIDEO_DECODE_DST_KHR,
             "distinct output images are decode destinations"
+        );
+    }
+
+    #[test]
+    fn open_refuses_formats_lacking_decode_features() {
+        let dpb = vk::FormatFeatureFlags::VIDEO_DECODE_DPB_KHR;
+        let dst = vk::FormatFeatureFlags::VIDEO_DECODE_OUTPUT_KHR;
+        let storage = vk::FormatFeatureFlags::STORAGE_IMAGE;
+        assert!(
+            format_features_refused(dpb, dst),
+            "DPB format without the OUTPUT feature refuses"
+        );
+        assert!(
+            format_features_refused(dst, dpb),
+            "DPB format without the DPB feature refuses"
+        );
+        assert!(
+            format_features_refused(dpb | dst, dpb),
+            "output format without the OUTPUT feature refuses"
+        );
+        assert!(
+            format_features_refused(
+                vk::FormatFeatureFlags::empty(),
+                vk::FormatFeatureFlags::empty()
+            ),
+            "featureless picked formats refuse"
+        );
+        assert!(
+            !format_features_refused(dpb | dst, dst),
+            "complete picked formats open"
+        );
+        assert!(
+            !format_features_refused(dpb | dst | storage, dst | storage),
+            "extra features (incl. STORAGE) do not refuse"
         );
     }
 
