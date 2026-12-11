@@ -4,9 +4,10 @@
 use crate::mac_display::{DisplayLatch, DisplayTiming, DisplayTracker};
 use crate::stream::macos_metal_present::PromotionPacer;
 use crate::stream::macos_vt::{
-    VtCodec, VtFrameMeta, VtPixelFormat, ZeroReorderQueue, annex_b_to_length_prefixed,
-    direct_eligible, extract_av1c_config, extract_h264_parameter_sets, extract_hevc_parameter_sets,
-    parameter_set_key, select_pixel_format, split_annex_b, vt_direct_wanted,
+    VtCodec, VtDolbyVision, VtFrameMeta, VtPixelFormat, ZeroReorderQueue,
+    annex_b_to_length_prefixed, direct_eligible, extract_av1c_config, extract_dynamic_metadata,
+    extract_h264_parameter_sets, extract_hevc_parameter_sets, parameter_set_key,
+    select_pixel_format, split_annex_b, vt_direct_wanted,
 };
 use crate::stream::phase::Phase;
 
@@ -357,14 +358,33 @@ fn direct_vt_eligibility_filters_codecs_and_chroma_modes() {
         Some(VtCodec::Av1)
     );
 
-    // Excluded modes: PyroWave, native 4:4:4, packed 4:4:4, software-only, env opt-out.
-    assert_eq!(direct_eligible(VIDEO_FORMAT_PYROWAVE, 0, false, true), None);
+    // Native 4:4:4 is eligible in every codec the format table covers (the session
+    // requests the 444 CVPixelBuffer format; a refusal there falls back visibly).
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_H264_HIGH8_444, 0, false, true),
+        Some(VtCodec::H264)
+    );
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_H265_REXT8_444, 0, false, true),
-        None
+        Some(VtCodec::Hevc)
     );
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_H265_REXT10_444, 0, false, true),
+        Some(VtCodec::Hevc)
+    );
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_AV1_HIGH8_444, 0, false, true),
+        Some(VtCodec::Av1)
+    );
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_AV1_HIGH10_444, 0, false, true),
+        Some(VtCodec::Av1)
+    );
+
+    // Excluded modes: PyroWave (444 included), packed 4:4:4, software-only, env opt-out.
+    assert_eq!(direct_eligible(VIDEO_FORMAT_PYROWAVE, 0, false, true), None);
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_PYROWAVE_MAIN10_444, 0, false, true),
         None
     );
     assert_eq!(direct_eligible(VIDEO_FORMAT_H265, 1, false, true), None);
@@ -414,7 +434,10 @@ fn vt_frame_meta_maps_sdr_and_hdr_setup_into_frame_info() {
     assert_eq!(info.ten_bit, 1);
     assert_eq!(info.color_space, 9);
     assert_eq!(info.color_range, 2);
-    assert_eq!(info.color_trc, 0, "BT.2020 10-bit setup alone does not prove PQ (10-bit SDR uses the same shape)");
+    assert_eq!(
+        info.color_trc, 0,
+        "BT.2020 10-bit setup alone does not prove PQ (10-bit SDR uses the same shape)"
+    );
     assert_eq!(info.pts, 42);
 
     let sdr_setup = VideoSetup {
@@ -447,7 +470,10 @@ fn vt_frame_meta_maps_sdr_and_hdr_setup_into_frame_info() {
         &hdr_setup,
         99,
     );
-    assert_eq!((hlg.color_space, hlg.color_range, hlg.color_trc, hlg.ten_bit), (9, 1, 18, 1));
+    assert_eq!(
+        (hlg.color_space, hlg.color_range, hlg.color_trc, hlg.ten_bit),
+        (9, 1, 18, 1)
+    );
     let sdr10 = VtFrameMeta::from_buffer_or_setup(
         2560,
         1440,
@@ -460,7 +486,10 @@ fn vt_frame_meta_maps_sdr_and_hdr_setup_into_frame_info() {
         &hdr_setup,
         100,
     );
-    assert_eq!(sdr10.color_trc, 1, "10-bit BT.2020 SDR keeps BT.709 transfer");
+    assert_eq!(
+        sdr10.color_trc, 1,
+        "10-bit BT.2020 SDR keeps BT.709 transfer"
+    );
     let sdr10_bt2020_trc = VtFrameMeta::from_buffer_or_setup(
         2560,
         1440,
@@ -505,12 +534,15 @@ fn vt_frame_meta_maps_sdr_and_hdr_setup_into_frame_info() {
         &hdr_setup,
         103,
     );
-    assert_eq!(unspecified.color_trc, 0, "no transfer anywhere stays unspecified, never fabricated PQ");
+    assert_eq!(
+        unspecified.color_trc, 0,
+        "no transfer anywhere stays unspecified, never fabricated PQ"
+    );
 
     // Trailing 0x00 padding trimmed in Annex-B, and param-set-only AU yields Ok(None).
     let param_only = [
-        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x2A, 0x00, 0x00,
-        0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEE,
+        0x3C, 0x80, 0x00,
     ];
     let units = split_annex_b(&param_only);
     assert_eq!(units.len(), 2);
@@ -527,4 +559,213 @@ fn vt_frame_meta_maps_sdr_and_hdr_setup_into_frame_info() {
         strip_av1_temporal_delimiters(&av1_with_td),
         vec![0x0A, 0x02, 0xAA, 0xBB]
     );
+}
+
+#[test]
+fn vt_frame_meta_carries_the_session_pixel_format_and_no_dynamic_metadata_by_default() {
+    use nightjar_core::sdp::*;
+    use nightjar_core::session::VideoSetup;
+    let base = VideoSetup {
+        format: VIDEO_FORMAT_H265_REXT10_444,
+        width: 3840,
+        height: 2160,
+        fps: 60,
+        chroma_packing: 0,
+        logical_width: 3840,
+        logical_height: 2160,
+        color_space: COLORSPACE_REC_709,
+        color_range: COLOR_RANGE_LIMITED,
+    };
+    // 10-bit native 4:4:4, limited range.
+    let meta = VtFrameMeta::from_setup(3840, 2160, &base, 1);
+    assert_eq!(meta.pixel_format, VtPixelFormat::Yuv444_10Video.fourcc());
+    assert_eq!(meta.ten_bit, 1);
+    assert_eq!(meta.hdr10_plus_peak, None);
+    assert_eq!(meta.dolby_vision, None);
+
+    // The same format at full range, and 8-bit 4:4:4 in the other two codecs.
+    let full = VideoSetup {
+        color_range: COLOR_RANGE_FULL,
+        ..base
+    };
+    assert_eq!(
+        VtFrameMeta::from_setup(3840, 2160, &full, 2).pixel_format,
+        VtPixelFormat::Yuv444_10Full.fourcc()
+    );
+    for (format, want) in [
+        (VIDEO_FORMAT_H265_REXT8_444, VtPixelFormat::Yuv444_8Video),
+        (VIDEO_FORMAT_H264_HIGH8_444, VtPixelFormat::Yuv444_8Video),
+        (VIDEO_FORMAT_AV1_HIGH8_444, VtPixelFormat::Yuv444_8Video),
+        (VIDEO_FORMAT_AV1_HIGH10_444, VtPixelFormat::Yuv444_10Video),
+        (VIDEO_FORMAT_H265_MAIN10, VtPixelFormat::P010Video),
+        (VIDEO_FORMAT_H264, VtPixelFormat::Nv12Video),
+    ] {
+        let setup = VideoSetup { format, ..base };
+        assert_eq!(
+            VtFrameMeta::from_setup(3840, 2160, &setup, 3).pixel_format,
+            want.fourcc(),
+            "format {format:#x}"
+        );
+    }
+
+    // FourCC round-trip for every table entry; legacy unknown stays unknown.
+    for format in [
+        VtPixelFormat::Nv12Video,
+        VtPixelFormat::Nv12Full,
+        VtPixelFormat::P010Video,
+        VtPixelFormat::P010Full,
+        VtPixelFormat::Yuv444_8Video,
+        VtPixelFormat::Yuv444_8Full,
+        VtPixelFormat::Yuv444_10Video,
+        VtPixelFormat::Yuv444_10Full,
+    ] {
+        assert_eq!(VtPixelFormat::from_fourcc(format.fourcc()), Some(format));
+    }
+    assert_eq!(VtPixelFormat::from_fourcc(0), None);
+    assert_eq!(
+        VtPixelFormat::from_fourcc(u32::from_be_bytes(*b"zzzz")),
+        None
+    );
+}
+
+/// Inserts emulation-prevention bytes the way an encoder would, so crafted RBSP payloads
+/// (long zero runs from HDR10+ targeted-luminance fields) survive Annex-B scanning.
+fn escape_rbsp(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 8);
+    let mut zeros = 0u8;
+    for &byte in raw {
+        if zeros >= 2 && byte <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        out.push(byte);
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+    }
+    out
+}
+
+/// One HEVC user_data_registered_itu_t_t35 SEI message in a prefix-SEI NAL (type 39), with
+/// the given MaxSCL triple (17-bit values, FFmpeg's `raw/100000` of the 10000-nit peak).
+fn hevc_hdr10plus_sei_au(maxscl: [u32; 3]) -> Vec<u8> {
+    let mut bits = BitWriter::default();
+    bits.bytes
+        .extend_from_slice(&[0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01]);
+    bits.bit_pos = 7 * 8;
+    bits.write_bits(1, 2); // num_windows
+    bits.write_bits(0, 27); // targeted_system_display_maximum_luminance
+    bits.write_bool(false); // targeted_system_display_actual_peak_luminance_flag
+    for value in maxscl {
+        bits.write_bits(value, 17);
+    }
+    let mut payload = bits.bytes;
+    let mut message = vec![0x04, payload.len() as u8];
+    message.append(&mut payload);
+    message.push(0x80); // rbsp_trailing_bits
+    let mut au = vec![0x00, 0x00, 0x00, 0x01, 39 << 1, 0x01];
+    au.extend(escape_rbsp(&message));
+    // A slice NAL after the SEI, as in a real access unit.
+    au.extend_from_slice(&[0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x02]);
+    au
+}
+
+#[test]
+fn hdr10plus_sei_extracts_the_first_windows_largest_maxscl_in_nits() {
+    // FFmpeg maps MaxSCL raw/100000 back with 10000 * num/den: raw 9000 is 900 nits.
+    let au = hevc_hdr10plus_sei_au([4000, 9000, 2500]);
+    let found = extract_dynamic_metadata(VtCodec::Hevc, &au);
+    assert_eq!(found.hdr10_plus_peak, Some(900.0));
+    assert_eq!(found.dolby_vision, None);
+
+    // A zero peak is no peak, mirroring media::Frame::hdr10_plus_peak.
+    let au = hevc_hdr10plus_sei_au([0, 0, 0]);
+    assert_eq!(
+        extract_dynamic_metadata(VtCodec::Hevc, &au).hdr10_plus_peak,
+        None
+    );
+
+    // Another provider's T.35 payload (and a plain slice-only AU) carries no HDR10+.
+    let mut wrong = hevc_hdr10plus_sei_au([4000, 9000, 2500]);
+    let at = wrong
+        .iter()
+        .position(|&b| b == 0x3C)
+        .expect("provider byte");
+    wrong[at] = 0x3D;
+    assert_eq!(
+        extract_dynamic_metadata(VtCodec::Hevc, &wrong).hdr10_plus_peak,
+        None
+    );
+    let sdr = [0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x02];
+    let found = extract_dynamic_metadata(VtCodec::Hevc, &sdr);
+    assert_eq!(found.hdr10_plus_peak, None);
+    assert_eq!(found.dolby_vision, None);
+
+    // Truncated mid-MaxSCL: malformed safely to None, never a partial peak.
+    let mut truncated = hevc_hdr10plus_sei_au([4000, 9000, 2500]);
+    let slice_at = truncated
+        .windows(4)
+        .position(|w| w == [0x00, 0x00, 0x01, 0x26])
+        .expect("slice start code");
+    truncated.truncate(slice_at - 3);
+    assert_eq!(
+        extract_dynamic_metadata(VtCodec::Hevc, &truncated).hdr10_plus_peak,
+        None
+    );
+
+    // The extractor is HEVC-only: the same bytes under AV1/H.264 are not guessed at.
+    let au = hevc_hdr10plus_sei_au([4000, 9000, 2500]);
+    assert_eq!(
+        extract_dynamic_metadata(VtCodec::Av1, &au).hdr10_plus_peak,
+        None
+    );
+    assert_eq!(
+        extract_dynamic_metadata(VtCodec::H264, &au).hdr10_plus_peak,
+        None
+    );
+}
+
+#[test]
+fn dolby_vision_rpu_extracts_l1_peak_and_marks_profile5_ipt() {
+    // The FFmpeg-validated profile 8.1 RPU fixture: L1 max PQ 3079 is 1000 nits, over the
+    // source display's 4000 (mirrors media/tests' dolby_vision() assertion on this bytes).
+    let rpu = include_bytes!("../../tests/fixtures/dovi-81-rpu.bin");
+    let found = extract_dynamic_metadata(VtCodec::Hevc, rpu);
+    let dv = found.dolby_vision.expect("the fixture RPU parses");
+    assert!(!dv.ipt, "an HDR10 base layer");
+    let peak = dv.peak.expect("L1 peak");
+    assert!((peak - 1000.0).abs() < 2.0, "L1's 1000 nits: {peak}");
+
+    // Truncated RPU and a type-62 NAL without the 0x19 prefix yield no summary.
+    assert_eq!(
+        extract_dynamic_metadata(VtCodec::Hevc, &rpu[..24]).dolby_vision,
+        None
+    );
+    let mut broken = rpu.to_vec();
+    broken[6] = 0x18;
+    assert_eq!(
+        extract_dynamic_metadata(VtCodec::Hevc, &broken).dolby_vision,
+        None
+    );
+
+    // The of() mapping itself, as media::DolbyVision::of: L1 else source, profile 5 is IPT.
+    let peak = |l1, source| VtDolbyVision::of(1, 0, l1, source).peak;
+    assert!((peak(Some(3079), 3696).unwrap() - 1000.0).abs() < 2.0);
+    assert!(
+        (peak(None, 3696).unwrap() - 4000.0).abs() < 10.0,
+        "no L1: the source maximum"
+    );
+    assert!(
+        (peak(Some(0), 3079).unwrap() - 1000.0).abs() < 2.0,
+        "an empty L1 is no peak"
+    );
+    assert_eq!(peak(None, 0), None);
+    assert!(VtDolbyVision::of(0, 1, Some(3079), 0).ipt);
+    assert!(!VtDolbyVision::of(1, 1, Some(3079), 0).ipt);
+    assert!(!VtDolbyVision::of(0, 0, Some(3079), 0).ipt);
+
+    // HDR10+ SEI and an RPU in one AU are both found in the single bounded scan.
+    let mut both = hevc_hdr10plus_sei_au([9400, 100, 100]);
+    both.extend_from_slice(rpu);
+    let found = extract_dynamic_metadata(VtCodec::Hevc, &both);
+    assert_eq!(found.hdr10_plus_peak, Some(940.0));
+    assert!(found.dolby_vision.is_some());
 }

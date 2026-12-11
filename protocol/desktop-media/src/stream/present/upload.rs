@@ -78,8 +78,10 @@ impl VideoTexture {
         // Each VideoToolbox picture has its own backing. A later CPU upload must also
         // replace an imported/pooled texture before writing to it.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let reusable =
-            pixel_buffer.is_null() && self.held.is_none() && self.held_vt.is_none() && self.importer.is_none();
+        let reusable = pixel_buffer.is_null()
+            && self.held.is_none()
+            && self.held_vt.is_none()
+            && self.importer.is_none();
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let reusable = pixel_buffer.is_null();
         if reusable
@@ -193,6 +195,7 @@ impl VideoTexture {
         space: SDL_Colorspace,
         white_level: f32,
         pixel_buffer: *mut c_void,
+        dynamic_peak_nits: Option<f32>,
     ) -> bool {
         // SAFETY: Caller passes a live `CVPixelBufferRef` on a live Metal renderer.
         let Some(surface_id) = (unsafe { macos_cache::surface_id(pixel_buffer) }) else {
@@ -213,6 +216,18 @@ impl VideoTexture {
             white_level,
             metadata,
         );
+        // A direct-VT picture's own HDR10+/Dolby Vision peak stands in for the static
+        // metadata's headroom only when the stream carries none: static wins, and the
+        // caller quantizes the peak so this key (and the texture) does not churn per frame.
+        // The cache key already includes `format`, so a 4:4:4 surface never reuses a
+        // 4:2:0 texture cached under the same IOSurface.
+        let headroom = hdr.headroom.or_else(|| {
+            dynamic_peak_nits
+                .filter(|peak| {
+                    self.hdr_frame && white_level > 0.0 && peak.is_finite() && *peak > 0.0
+                })
+                .map(|peak| peak / (80.0 * white_level))
+        });
         let key = macos_cache::CacheKey {
             renderer: renderer as usize,
             decoder_generation: super::super::pipeline::decoder_generation(),
@@ -222,7 +237,7 @@ impl VideoTexture {
             space: space.0,
             white_level_bits: white_level.to_bits(),
             white_point_bits: hdr.white_point.map(f32::to_bits),
-            headroom_bits: hdr.headroom.map(f32::to_bits),
+            headroom_bits: headroom.map(f32::to_bits),
         };
         let cache_valid = self
             .importer
@@ -277,7 +292,7 @@ impl VideoTexture {
                     white_point,
                 );
             }
-            if let Some(headroom) = hdr.headroom {
+            if let Some(headroom) = headroom {
                 SDL_SetFloatProperty(props, SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT, headroom);
             }
             SDL_SetPointerProperty(
@@ -427,10 +442,19 @@ impl VideoTexture {
             return false;
         }
         let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
-        self.hdr_frame =
-            hdr_pq_frame(hdr, &info);
+        self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && info.color_trc == TRC_HLG;
         self.centred_chroma = info.centred_chroma;
+        // The picture's dynamic HDR peaks, as the FFmpeg D3D11 branch reads them from side
+        // data beside its hdr_pq_frame: Dolby Vision first (a profile-5 IPT picture's DV
+        // peak is dropped, its pictures drawing as HDR10), then HDR10+. Quantized to
+        // 100-nit steps: the peak feeds the texture cache key, which must not churn as
+        // per-frame metadata breathes.
+        let dynamic_peak = match meta.dolby_vision {
+            Some(dv) if !dv.ipt => dv.peak.or(meta.hdr10_plus_peak),
+            _ => meta.hdr10_plus_peak,
+        }
+        .map(|peak| (peak / 100.0).round() * 100.0);
         let white_level = if hdr {
             // SAFETY: The live renderer belongs to the presenting thread.
             unsafe { hdr_white_level(renderer) }
@@ -438,16 +462,42 @@ impl VideoTexture {
             1.0
         };
         let space = colorspace_for(&info, hdr);
-        let format = if info.ten_bit == 0 {
-            SDL_PIXELFORMAT_NV12
-        } else {
-            SDL_PIXELFORMAT_P010
+        // The buffer's own stored format decides (native 4:4:4 included); only a legacy
+        // meta without one falls back to inferring NV12/P010 from the bit depth.
+        let format = match super::super::macos_vt::VtPixelFormat::from_fourcc(meta.pixel_format) {
+            Some(super::super::macos_vt::VtPixelFormat::Nv12Video)
+            | Some(super::super::macos_vt::VtPixelFormat::Nv12Full) => SDL_PIXELFORMAT_NV12,
+            Some(super::super::macos_vt::VtPixelFormat::P010Video)
+            | Some(super::super::macos_vt::VtPixelFormat::P010Full) => SDL_PIXELFORMAT_P010,
+            Some(super::super::macos_vt::VtPixelFormat::Yuv444_8Video) => {
+                SDL_PixelFormat(SDL_DEFINE_PIXELFOURCC(b'4', b'4', b'4', b'v') as std::ffi::c_int)
+            }
+            Some(super::super::macos_vt::VtPixelFormat::Yuv444_8Full) => {
+                SDL_PixelFormat(SDL_DEFINE_PIXELFOURCC(b'4', b'4', b'4', b'f') as std::ffi::c_int)
+            }
+            Some(super::super::macos_vt::VtPixelFormat::Yuv444_10Video) => {
+                SDL_PixelFormat(SDL_DEFINE_PIXELFOURCC(b'x', b'4', b'4', b'4') as std::ffi::c_int)
+            }
+            Some(super::super::macos_vt::VtPixelFormat::Yuv444_10Full) => {
+                SDL_PixelFormat(SDL_DEFINE_PIXELFOURCC(b'x', b'f', b'4', b'4') as std::ffi::c_int)
+            }
+            None if info.ten_bit == 0 => SDL_PIXELFORMAT_NV12,
+            None => SDL_PIXELFORMAT_P010,
         };
         // Keep the previous `held_vt` alive until `ensure_videotoolbox` succeeds (or calls
         // `self.destroy()`, which destroys `self.texture` before releasing `self.held_vt`).
         // SAFETY: `ptr` is a live retained `CVPixelBufferRef` on a live Metal renderer.
         if unsafe {
-            self.ensure_videotoolbox(renderer, format, info.width, info.height, space, white_level, ptr)
+            self.ensure_videotoolbox(
+                renderer,
+                format,
+                info.width,
+                info.height,
+                space,
+                white_level,
+                ptr,
+                dynamic_peak,
+            )
         } {
             self.held = None;
             self.held_vt = Some((buffer, meta));
@@ -678,8 +728,7 @@ impl VideoTexture {
             }
             return success;
         }
-        self.hdr_frame =
-            hdr_pq_frame(hdr, &info);
+        self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && info.color_trc == TRC_HLG;
         self.centred_chroma = source.frame().centred_chroma();
         if let Some(layout) = media::PlanarLayout::of(&info) {
@@ -786,6 +835,7 @@ impl VideoTexture {
                                 space,
                                 white_level,
                                 buffer,
+                                None,
                             )
                             && let Some(held) = source.take_or_ref()
                         {

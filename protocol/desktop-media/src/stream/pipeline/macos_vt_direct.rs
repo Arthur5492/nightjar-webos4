@@ -6,13 +6,14 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use nightjar_core::sdp::{COLOR_RANGE_FULL, VIDEO_FORMAT_MASK_10BIT};
+use nightjar_core::sdp::{COLOR_RANGE_FULL, VIDEO_FORMAT_MASK_10BIT, VIDEO_FORMAT_MASK_YUV444};
 use nightjar_core::session::{self, DecodeStatus, VideoSetup};
 use nightjar_core::video::{Frame, FrameType};
 
 use super::super::macos_vt::native::{RetainedPixelBuffer, VtSession};
 use super::super::macos_vt::{
-    VtCodec, VtFrameMeta, is_vt_session_invalidated, parameter_set_key, select_pixel_format,
+    VtCodec, VtDolbyVision, VtFrameMeta, VtPixelFormat, extract_dynamic_metadata,
+    is_vt_session_invalidated, parameter_set_key, select_pixel_format,
 };
 use super::ffmpeg::IN_FLIGHT_LIMIT;
 use super::{Decoded, Shared, lock};
@@ -31,12 +32,17 @@ struct VtInFlight {
     input_us: u64,
     host_latency: u16,
     capture_start_host_us: u64,
+    hdr10_plus_peak: Option<f32>,
+    dolby_vision: Option<VtDolbyVision>,
 }
 
 /// Live direct VideoToolbox decoder state owned by [`super::Decoder`] on macOS.
 pub(super) struct VtDirect {
     codec: VtCodec,
     setup: VideoSetup,
+    /// The CVPixelBuffer format every session is created with (420 or native 444, 8- or
+    /// 10-bit, from the negotiated setup): carried into each frame's meta by the sink.
+    pixel_format: VtPixelFormat,
     shared: Arc<Shared>,
     session: Option<VtSession>,
     param_key: Vec<u8>,
@@ -50,9 +56,15 @@ pub(super) struct VtDirect {
 impl VtDirect {
     pub(super) fn new(codec: VtCodec, setup: VideoSetup, shared: Arc<Shared>) -> Self {
         let last_decoded_count = shared.counters.decoded.load(Ordering::Relaxed);
+        let pixel_format = select_pixel_format(
+            setup.format & VIDEO_FORMAT_MASK_10BIT != 0,
+            setup.format & VIDEO_FORMAT_MASK_YUV444 != 0,
+            setup.color_range == COLOR_RANGE_FULL,
+        );
         Self {
             codec,
             setup,
+            pixel_format,
             shared,
             session: None,
             param_key: Vec::new(),
@@ -156,9 +168,10 @@ impl VtDirect {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
 
-            let ten_bit = self.setup.format & VIDEO_FORMAT_MASK_10BIT != 0;
-            let full_range = self.setup.color_range == COLOR_RANGE_FULL;
-            let pixel_format = select_pixel_format(ten_bit, false, full_range);
+            // The negotiated format, 4:4:4 included: if VideoToolbox refuses it, creation
+            // errors out through `?` and the caller's fallback ladder engages visibly
+            // (fallback_from_vt_direct logs the reason) — never a silent 4:2:0 downconvert.
+            let pixel_format = self.pixel_format;
             let sink = self.make_sink();
             let session = VtSession::from_keyframe_with_sink(
                 self.codec,
@@ -186,6 +199,9 @@ impl VtDirect {
         self.next_seq = self.next_seq.saturating_add(1).max(1);
         let seq = self.next_seq;
         let started = session::now_us();
+        // Dynamic HDR metadata rides the same AU this thread is about to submit (bounded
+        // NAL scan in extract_dynamic_metadata); the sink matches it back by sequence.
+        let dynamic = extract_dynamic_metadata(self.codec, frame.data());
         {
             let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if flight.len() >= IN_FLIGHT_LIMIT {
@@ -201,6 +217,8 @@ impl VtDirect {
                     input_us: started,
                     host_latency: frame.host_processing_latency,
                     capture_start_host_us: frame.capture_start_host_us,
+                    hdr10_plus_peak: dynamic.hdr10_plus_peak,
+                    dolby_vision: dynamic.dolby_vision,
                 },
             ));
         }
@@ -250,6 +268,7 @@ impl VtDirect {
         let shared = Arc::clone(&self.shared);
         let in_flight = Arc::clone(&self.in_flight);
         let setup = self.setup;
+        let pixel_format = self.pixel_format;
         Box::new(move |seq, buffer| {
             let ready = session::now_us();
             let own = {
@@ -291,7 +310,10 @@ impl VtDirect {
             let height = if raw_h > 0 { raw_h } else { setup.height };
             let pts = (i64::from(own.number) << 32) | i64::from(own.rtp);
             let color = buffer.color_info();
-            let meta = VtFrameMeta::from_buffer_or_setup(width, height, color, &setup, pts);
+            let mut meta = VtFrameMeta::from_buffer_or_setup(width, height, color, &setup, pts);
+            meta.pixel_format = pixel_format.fourcc();
+            meta.hdr10_plus_peak = own.hdr10_plus_peak;
+            meta.dolby_vision = own.dolby_vision;
             let visible = buffer
                 .clean_size()
                 .filter(|&(cw, ch)| cw < width || ch < height);
