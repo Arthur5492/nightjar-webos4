@@ -51,9 +51,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(windows, test))]
 use super::dpb::Dpb;
 use super::dpb::{DpbError, RefFrame};
+#[cfg(any(windows, test))]
+use super::types::{Av1FrameInfo, Av1SeqParams};
 use super::types::{
-    Av1FrameInfo, Av1FrameType, Av1PictureInfo, Av1SeqParams, Codec, CodecParams, HevcParams,
-    HevcPictureInfo, HevcScalingLists, ParseError, PictureInfo, SliceKind,
+    Av1FrameType, Av1PictureInfo, Codec, CodecParams, HevcParams, HevcPictureInfo,
+    HevcScalingLists, ParseError, PictureInfo, SliceKind,
 };
 use super::vk_decode_av1::Av1SlotMirror;
 #[cfg(any(windows, test))]
