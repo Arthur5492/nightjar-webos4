@@ -30,6 +30,7 @@
 //! stay in the parser) for `vk_decode`'s session parameters, and likewise in `HevcParams`.
 
 pub mod av1;
+pub mod d3d12_decode;
 pub mod dpb;
 pub mod framing;
 pub mod h264;

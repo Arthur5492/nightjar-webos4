@@ -1,0 +1,1418 @@
+//! Phase 3 of the native FFmpeg-free desktop decoders (`docs/designs/30-native-desktop-decoders.md`):
+//! a native Windows D3D12 Video Decode (`ID3D12VideoDecodeCommandList::DecodeFrame`) H.264 session
+//! fed by Phase 1's parser/DPB, mirroring `vk_decode`'s shape. Compile-checked only in this wave:
+//! the `#[ignore]`d GPU test at the bottom must NOT be run on this host (its AMD Windows driver
+//! crashes on new decode paths; D3D11VA via FFmpeg stays the only proven-safe path here).
+//!
+//! Windows-crate audit (windows 0.62.2, the version pinned in `Cargo.toml`): the D3D12 video
+//! interfaces and `D3D12_VIDEO_DECODE_*` structs live in `windows::Win32::Media::MediaFoundation`
+//! (gated on `Win32_Graphics_Direct3D12`, some fields also on `Win32_Graphics_Dxgi_Common`), not in
+//! `Win32_Graphics_Direct3D12` — hence the two features added to `Cargo.toml` next to the already
+//! enabled `Win32_Graphics_Dxgi_Common`. The crate carries *no* `DXVA_PicParams_H264` /
+//! `DXVA_PicParams_HEVC` types at all (verified by grepping the vendored 0.62.2 sources), so the
+//! packed DXVA mirrors below are defined locally from the SDK `dxva.h` layout
+//! (`#[repr(C, packed(1))]`, matching its `#pragma pack(1)`). HEVC pic-params are therefore also
+//! absent as crate types; this wave is H.264-only (HEVC `HevcPictureInfo` + a HEVC DPB slot mapping
+//! are future work, and the HEVC-Vulkan worker owns that surface today).
+//!
+//! Presenter gap (sanctioned stopping point): the D3D11 presenter path consumes
+//! `media::Frame::from_shared(d3d11::SharedFrame, …)`, and `SharedFrame` is D3D11VA-specific — it
+//! leases a slot of the FFmpeg `DecodeBridge` (decode/render D3D11 device pair, `AVFrame` export,
+//! bridge fences). A D3D12 decoded resource cannot be wrapped in it without editing
+//! `media/frame.rs` + `media/d3d11.rs` (out of this wave's scope; the HEVC-Vulkan worker is active
+//! there). The intended bridge is documented, not forced: pool resources here are created
+//! `D3D12_HEAP_FLAG_SHARED`, so a follow-up can open [`OutputLease::shared_handle`] as an
+//! `ID3D11Texture2D` on the presenter device (same adapter) behind a new `Picture`/`Frame` variant
+//! with its own lease type. Until that lands, [`Session::decode_picture`] returns an
+//! [`OutputLease`] (resource + fence value) for measurement/future wiring only.
+
+use std::fmt;
+
+use super::dpb::{Dpb, DpbError, RefLists};
+use super::types::{Codec, CodecParams, ParseError, PictureInfo, SliceKind};
+
+/// Why a D3D12VA session could not be opened or a picture could not be decoded. The `Windows`
+/// variant stores the formatted `windows_core::Error` text, keeping this type usable from the
+/// pure (non-Windows) builder surface too.
+#[derive(Debug)]
+pub enum D3d12DecodeError {
+    /// The adapter/device does not offer this decode configuration; the message names what is
+    /// missing (capability lines are part of the message, never a silent fall-through).
+    Unsupported(String),
+    /// A Windows/D3D12 call failed (message is the formatted OS error).
+    Windows(String),
+    /// The access unit did not parse (Phase 1 parser).
+    Parse(ParseError),
+    /// The software DPB could not place the picture.
+    Dpb(DpbError),
+    /// Session parameters this phase refuses (non-H.264, non-8-bit-4:2:0, field pictures,
+    /// parameter-set change).
+    BadParams(&'static str),
+    /// Every transient output resource is leased to a shown picture: decoding this access unit
+    /// would overwrite a picture still on screen, so the caller drops it. Nothing was marked.
+    PipelineFull,
+    /// The fence did not reach the value within the bounded wait.
+    Timeout,
+    /// A size computation overflowed.
+    Overflow,
+}
+
+impl fmt::Display for D3d12DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(why) => write!(f, "unsupported: {why}"),
+            Self::Windows(why) => write!(f, "windows/d3d12 call failed: {why}"),
+            Self::Parse(error) => write!(f, "access unit parse failed: {error}"),
+            Self::Dpb(error) => write!(f, "DPB placement failed: {error}"),
+            Self::BadParams(why) => write!(f, "session parameters refused: {why}"),
+            Self::PipelineFull => write!(f, "every output resource is leased to a shown picture"),
+            Self::Timeout => write!(f, "fence wait timed out"),
+            Self::Overflow => write!(f, "size computation overflowed"),
+        }
+    }
+}
+
+impl std::error::Error for D3d12DecodeError {}
+
+impl From<ParseError> for D3d12DecodeError {
+    fn from(error: ParseError) -> Self {
+        Self::Parse(error)
+    }
+}
+
+impl From<DpbError> for D3d12DecodeError {
+    fn from(error: DpbError) -> Self {
+        Self::Dpb(error)
+    }
+}
+
+type Result<T> = std::result::Result<T, D3d12DecodeError>;
+
+fn unsupported<T>(why: impl Into<String>) -> Result<T> {
+    Err(D3d12DecodeError::Unsupported(why.into()))
+}
+
+/// One `DXVA_PicEntry_H264`: bits 0..6 the surface/slot index, bit 7 the associated flag
+/// (long-term for reference entries; bottom-field for `CurrPic`, always 0 for the frame pictures
+/// this phase accepts). Unused entries carry index `0x7F` (127).
+pub fn h264_pic_entry(index: u32, associated: bool) -> u8 {
+    ((index.min(0x7F) as u8) & 0x7F) | u8::from(associated) << 7
+}
+
+/// `DXVA_PicParams_H264` (SDK `dxva.h`, packed-1, 1040 bytes). Local mirror: the windows crate
+/// does not ship this type. The `wBitFields` word holds the bitfield union (bit positions in
+/// [`build_h264_pic_params`]).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy)]
+pub struct PicParamsH264 {
+    pub w_frame_width_in_mbs_minus1: u16,
+    pub w_frame_height_in_mbs_minus1: u16,
+    pub curr_pic: u8,
+    pub num_ref_frames: u8,
+    pub w_bit_fields: u16,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
+    pub reserved16_bits: u16,
+    pub status_report_feedback_number: u32,
+    pub ref_frame_list: [u8; 16],
+    pub curr_field_order_cnt: [i32; 2],
+    pub field_order_cnt_list: [[i32; 2]; 16],
+    pub pic_init_qs_minus26: i8,
+    pub chroma_qp_index_offset: i8,
+    pub second_chroma_qp_index_offset: i8,
+    pub continuation_flag: u8,
+    pub pic_init_qp_minus26: i8,
+    pub num_ref_idx_l0_active_minus1: u8,
+    pub num_ref_idx_l1_active_minus1: u8,
+    pub reserved8_bits_a: u8,
+    pub frame_num_list: [u16; 16],
+    pub used_for_reference_flags: u32,
+    pub non_existing_frame_flags: u16,
+    pub frame_num: u16,
+    pub log2_max_frame_num_minus4: u8,
+    pub pic_order_cnt_type: u8,
+    pub log2_max_pic_order_cnt_lsb_minus4: u8,
+    pub delta_pic_order_always_zero_flag: u8,
+    pub direct_8x8_inference_flag: u8,
+    pub entropy_coding_mode_flag: u8,
+    pub pic_order_present_flag: u8,
+    pub num_slice_groups_minus1: u8,
+    pub slice_group_map_type: u8,
+    pub deblocking_filter_control_present_flag: u8,
+    pub redundant_pic_cnt_present_flag: u8,
+    pub reserved8_bits_b: u8,
+    pub slice_group_change_rate_minus1: u16,
+    pub slice_group_map: [u8; 810],
+}
+
+impl Default for PicParamsH264 {
+    fn default() -> Self {
+        // SAFETY: all-zero is the DXVA default for every field of this packed struct.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// `DXVA_Qmatrix_H264` (224 bytes): the resolved PPS 4x4 lists and the first two resolved 8x8
+/// lists — all DXVA carries. Streams whose active 8x8 list is beyond the first two cannot be
+/// expressed here (documented gap; the bundled streams do not use 8x8 transforms that way).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy)]
+pub struct QmatrixH264 {
+    pub scaling_lists_4x4: [[u8; 16]; 6],
+    pub scaling_lists_8x8: [[u8; 64]; 2],
+}
+
+impl Default for QmatrixH264 {
+    fn default() -> Self {
+        // SAFETY: all-zero scaling lists are the DXVA "no lists" encoding.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// `DXVA_Slice_H264_Short` (10 bytes): where one slice's Annex-B bytes sit in the bitstream
+/// buffer. The driver parses the slice header (including any ref-list modifications) from those
+/// bytes; DXVA's short form carries no per-slice header fields of its own.
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Default)]
+pub struct SliceH264Short {
+    pub bs_nal_unit_data_location: u32,
+    pub slice_bytes_in_buffer: u32,
+    pub w_bad_slice_chopping: u16,
+}
+
+/// Appends one access unit's slices to a fresh buffer as Annex-B NAL units (fresh start codes,
+/// emulation-prevention bytes inside the copied ranges preserved — the same packing `vk_decode`
+/// uses) and returns each slice's `(offset, length)` in that buffer. DXVA/D3D12VA expects the
+/// bitstream buffer laid out exactly this way; the short slice-control entries point at it.
+pub fn pack_h264_slices(au: &[u8], info: &PictureInfo) -> Result<(Vec<u8>, Vec<(u32, u32)>)> {
+    let mut packed = Vec::new();
+    let mut ranges = Vec::with_capacity(info.slices.len());
+    for slice in &info.slices {
+        let nal = au
+            .get(slice.nal_range.clone())
+            .ok_or(D3d12DecodeError::Overflow)?;
+        let start = u32::try_from(packed.len()).map_err(|_| D3d12DecodeError::Overflow)?;
+        packed.extend_from_slice(&[0, 0, 0, 1]);
+        packed.extend_from_slice(nal);
+        let len = u32::try_from(4 + nal.len()).map_err(|_| D3d12DecodeError::Overflow)?;
+        ranges.push((start, len));
+    }
+    Ok((packed, ranges))
+}
+
+/// Builds the `DXVA_Slice_H264_Short` array for `pack_h264_slices` output. `wBadSliceChopping`
+/// stays 0: Phase-1 slice ranges are whole NAL units, never chopped.
+pub fn build_h264_slice_control(ranges: &[(u32, u32)]) -> Vec<SliceH264Short> {
+    ranges
+        .iter()
+        .map(|&(offset, len)| SliceH264Short {
+            bs_nal_unit_data_location: offset,
+            slice_bytes_in_buffer: len,
+            w_bad_slice_chopping: 0,
+        })
+        .collect()
+}
+
+/// Pure `DXVA_PicParams_H264` builder: `info`/`lists` are Phase 1's picture + DPB default lists,
+/// `curr_slot` the DPB slot this picture decodes into (its `CurrPic` index). Reference entries
+/// are the deduplicated union of L0 then L1, in that order — DXVA has a single combined list and
+/// the driver derives L0/L1 (applying any slice-header modifications it parses from the
+/// bitstream), so `PictureInfo`'s explicit `ref_list_modification_*` entries are not translated
+/// (there is no field for them). Fields Phase 1 does not mirror stay zero with documented
+/// meaning: slice groups (`num_slice_groups_minus1`/`slice_group_map_type`/`SliceGroupMap` — PPS
+/// slice-group data is not in `H264Params`; assumed absent, as in the bundled streams),
+/// `non_existing_frame_flags` (DPB lists only existing pictures), per-reference bottom-field POCs
+/// (frame pictures: bottom = top), and `residual_colour_transform_flag` (mirrors
+/// `separate_colour_plane_flag`, the FFmpeg mapping).
+pub fn build_h264_pic_params(
+    info: &PictureInfo,
+    lists: &RefLists,
+    curr_slot: usize,
+    feedback: u32,
+) -> Result<PicParamsH264> {
+    let h264 = info
+        .params
+        .h264
+        .as_ref()
+        .ok_or(D3d12DecodeError::BadParams(
+            "picture carries no H.264 session parameters",
+        ))?;
+    // Deduplicated union of L0 then L1 reference entries, in presentation order.
+    let mut refs: Vec<super::dpb::RefFrame> = Vec::new();
+    for reference in lists.l0.iter().chain(lists.l1.iter()) {
+        if !refs.iter().any(|seen| seen.slot == reference.slot) {
+            refs.push(*reference);
+        }
+    }
+    if refs.len() > 16 {
+        return Err(D3d12DecodeError::BadParams(
+            "more than 16 references cannot be expressed in DXVA_PicParams_H264",
+        ));
+    }
+    let frame_height_in_mbs_minus1 = ((2 - u32::from(h264.frame_mbs_only_flag))
+        .checked_mul(
+            u32::from(h264.pic_height_in_map_units_minus1)
+                .checked_add(1)
+                .ok_or(D3d12DecodeError::Overflow)?,
+        )
+        .and_then(|mbs| mbs.checked_sub(1))
+        .and_then(|v| u16::try_from(v).ok()))
+    .ok_or(D3d12DecodeError::Overflow)?;
+    fn set_bit(bits: u16, bit: u32, value: bool) -> u16 {
+        if value { bits | (1 << bit) } else { bits }
+    }
+    let mut bits: u16 = 0;
+    bits = set_bit(bits, 1, h264.mb_adaptive_frame_field_flag); // MbaffFrameFlag
+    bits = set_bit(bits, 2, h264.separate_colour_plane_flag); // residual_colour_transform_flag
+    bits = set_bit(bits, 3, info.slice_type == SliceKind::Sp); // sp_for_switch_flag
+    bits |= ((info.params.chroma_format_idc.min(3) as u16) & 0b11) << 4; // chroma_format_idc
+    bits = set_bit(bits, 6, info.is_reference); // RefPicFlag
+    bits = set_bit(bits, 7, h264.constrained_intra_pred_flag);
+    bits = set_bit(bits, 8, h264.weighted_pred_flag);
+    bits |= ((h264.weighted_bipred_idc.min(3) as u16) & 0b11) << 9; // weighted_bipred_idc
+    bits = set_bit(bits, 11, true); // MbsConsecutiveFlag: frame pictures are consecutive
+    bits = set_bit(bits, 12, h264.frame_mbs_only_flag);
+    bits = set_bit(bits, 13, h264.transform_8x8_mode_flag);
+    bits = set_bit(bits, 14, h264.weighted_bipred_idc == 1); // MinLumaBipredSize8x8Flag
+    bits = set_bit(
+        bits,
+        15,
+        matches!(info.slice_type, SliceKind::I | SliceKind::Si),
+    ); // IntraPicFlag
+    let mut pp = PicParamsH264::default();
+    pp.w_frame_width_in_mbs_minus1 =
+        u16::try_from(h264.pic_width_in_mbs_minus1).map_err(|_| D3d12DecodeError::Overflow)?;
+    pp.w_frame_height_in_mbs_minus1 = frame_height_in_mbs_minus1;
+    pp.curr_pic = h264_pic_entry(curr_slot as u32, false);
+    pp.num_ref_frames = refs.len() as u8;
+    pp.w_bit_fields = bits;
+    pp.bit_depth_luma_minus8 = info.params.bit_depth_luma.saturating_sub(8);
+    pp.bit_depth_chroma_minus8 = info.params.bit_depth_chroma.saturating_sub(8);
+    pp.status_report_feedback_number = feedback;
+    for (entry, reference) in refs.iter().enumerate() {
+        pp.ref_frame_list[entry] = h264_pic_entry(
+            reference.slot as u32,
+            reference.long_term_frame_idx.is_some(),
+        );
+        pp.field_order_cnt_list[entry] = [reference.poc, reference.poc];
+        pp.frame_num_list[entry] =
+            u16::try_from(reference.frame_num).map_err(|_| D3d12DecodeError::Overflow)?;
+        pp.used_for_reference_flags |= 1u32 << entry;
+    }
+    for entry in refs.len()..16 {
+        pp.ref_frame_list[entry] = h264_pic_entry(0x7F, false);
+    }
+    pp.curr_field_order_cnt = [info.poc, info.poc + info.delta_poc_bottom];
+    pp.pic_init_qs_minus26 = h264.pic_init_qs_minus26;
+    pp.chroma_qp_index_offset = h264.chroma_qp_index_offset;
+    pp.second_chroma_qp_index_offset = h264.second_chroma_qp_index_offset;
+    pp.pic_init_qp_minus26 = h264.pic_init_qp_minus26;
+    pp.num_ref_idx_l0_active_minus1 = info.num_ref_idx_l0_active.saturating_sub(1);
+    pp.num_ref_idx_l1_active_minus1 = info.num_ref_idx_l1_active.saturating_sub(1);
+    pp.frame_num = u16::try_from(info.frame_num).map_err(|_| D3d12DecodeError::Overflow)?;
+    pp.log2_max_frame_num_minus4 = h264.log2_max_frame_num_minus4;
+    pp.pic_order_cnt_type = h264.pic_order_cnt_type;
+    pp.log2_max_pic_order_cnt_lsb_minus4 = h264.log2_max_pic_order_cnt_lsb_minus4;
+    pp.delta_pic_order_always_zero_flag = u8::from(h264.delta_pic_order_always_zero_flag);
+    pp.direct_8x8_inference_flag = u8::from(h264.direct_8x8_inference_flag);
+    pp.entropy_coding_mode_flag = u8::from(h264.entropy_coding_mode_flag);
+    pp.pic_order_present_flag = u8::from(h264.bottom_field_pic_order_in_frame_present_flag);
+    pp.deblocking_filter_control_present_flag =
+        u8::from(h264.deblocking_filter_control_present_flag);
+    pp.redundant_pic_cnt_present_flag = u8::from(h264.redundant_pic_cnt_present_flag);
+    Ok(pp)
+}
+
+/// Pure `DXVA_Qmatrix_H264` builder from `info`'s resolved PPS scaling lists (see the struct's
+/// gap note on the two 8x8 slots).
+pub fn build_h264_qmatrix(info: &PictureInfo) -> Result<QmatrixH264> {
+    let h264 = info
+        .params
+        .h264
+        .as_ref()
+        .ok_or(D3d12DecodeError::BadParams(
+            "picture carries no H.264 session parameters",
+        ))?;
+    Ok(QmatrixH264 {
+        scaling_lists_4x4: h264.pps_scaling_lists_4x4,
+        scaling_lists_8x8: [h264.pps_scaling_lists_8x8[0], h264.pps_scaling_lists_8x8[1]],
+    })
+}
+
+/// The `D3D12_VIDEO_DECODE_PROFILE_*` GUID for a codec/bit-depth pair, or `None` where this
+/// phase accepts no profile (H.264 is 8-bit 4:2:0 only here; HEVC GUIDs are mapped for the
+/// probe record but `Session` refuses HEVC pictures — see the module header).
+#[cfg(windows)]
+pub fn decode_profile_guid(codec: Codec, bit_depth_luma: u8) -> Option<windows_core::GUID> {
+    use windows::Win32::Media::MediaFoundation as mf;
+    match (codec, bit_depth_luma) {
+        (Codec::H264, 8) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_H264),
+        (Codec::Hevc, 8) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN),
+        (Codec::Hevc, 10) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10),
+        _ => None,
+    }
+}
+
+/// The session parameters every open checks first: H.264, 8-bit 4:2:0, frame pictures only
+/// (field-picture POC/ref semantics are not mirrored for DXVA here), the SPS/PPS ids, the coded
+/// extent the pools are made at, and the frame-number width the DPB is sized with.
+fn open_params(params: &CodecParams) -> Result<(u8, u8, u32, u32, u32, u32)> {
+    if params.codec != Codec::H264 {
+        return Err(D3d12DecodeError::BadParams(
+            "only H.264 sessions open in Phase 3 (HEVC pic-params are absent from the windows crate; see module header)",
+        ));
+    }
+    if params.chroma_format_idc != 1 || params.bit_depth_luma != 8 || params.bit_depth_chroma != 8 {
+        return Err(D3d12DecodeError::BadParams(
+            "only 8-bit 4:2:0 H.264 opens in Phase 3",
+        ));
+    }
+    let h264 = params.h264.as_ref().ok_or(D3d12DecodeError::BadParams(
+        "H.264 session parameters are missing",
+    ))?;
+    if !h264.frame_mbs_only_flag {
+        return Err(D3d12DecodeError::BadParams(
+            "field pictures are not supported in Phase 3 (DXVA field flags are not mirrored)",
+        ));
+    }
+    Ok((
+        h264.sps_id,
+        h264.pps_id,
+        params.coded_width,
+        params.coded_height,
+        params.max_num_ref_frames,
+        u32::from(h264.log2_max_frame_num_minus4),
+    ))
+}
+
+/// Number of transient (non-reference) output resources in the ring behind the DPB slots.
+const TRANSIENT_OUTPUTS: usize = 4;
+/// Bitstream upload-buffer capacity; one access unit's packed slices must fit.
+const BITSTREAM_CAPACITY: u64 = 16 << 20;
+/// Bounded fence wait for [`Session::wait`] (mirrors `vk_decode`'s gate).
+const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(windows)]
+mod session_impl {
+    use super::*;
+    use std::ptr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL,
+        DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
+    use windows::Win32::Media::MediaFoundation as mf;
+    use windows::core::{GUID, IUnknown, Interface};
+
+    fn win<T>(result: windows_core::Result<T>, what: &str) -> Result<T> {
+        result.map_err(|e| D3d12DecodeError::Windows(format!("{what}: {e}")))
+    }
+
+    /// What `CheckFeatureSupport(D3D12_FEATURE_VIDEO_DECODE_SUPPORT)` answered for one
+    /// configuration — logged verbatim by callers rather than guessed from.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Probe {
+        pub support_flags: mf::D3D12_VIDEO_DECODE_SUPPORT_FLAGS,
+        pub configuration_flags: mf::D3D12_VIDEO_DECODE_CONFIGURATION_FLAGS,
+        pub decode_tier: mf::D3D12_VIDEO_DECODE_TIER,
+    }
+
+    impl Probe {
+        /// Whether the configuration is supported at all.
+        pub fn is_supported(&self) -> bool {
+            self.support_flags
+                .contains(mf::D3D12_VIDEO_DECODE_SUPPORT_FLAG_SUPPORTED)
+        }
+    }
+
+    /// Probes one decode configuration on `video_device` (the `ID3D12VideoDevice` QI'd from the
+    /// session device). Returns the verbatim caps; support itself is the caller's check.
+    pub fn probe_support(
+        video_device: &mf::ID3D12VideoDevice,
+        configuration: &mf::D3D12_VIDEO_DECODE_CONFIGURATION,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<Probe> {
+        let mut support = mf::D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT {
+            NodeIndex: 0,
+            Configuration: *configuration,
+            Width: width,
+            Height: height,
+            DecodeFormat: format,
+            FrameRate: DXGI_RATIONAL {
+                Numerator: 0,
+                Denominator: 1,
+            },
+            BitRate: 0,
+            SupportFlags: mf::D3D12_VIDEO_DECODE_SUPPORT_FLAG_NONE,
+            ConfigurationFlags: mf::D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_NONE,
+            DecodeTier: mf::D3D12_VIDEO_DECODE_TIER_NOT_SUPPORTED,
+        };
+        win(
+            unsafe {
+                video_device.CheckFeatureSupport(
+                    mf::D3D12_FEATURE_VIDEO_DECODE_SUPPORT,
+                    ptr::addr_of_mut!(support).cast::<std::ffi::c_void>(),
+                    std::mem::size_of::<mf::D3D12_FEATURE_DATA_VIDEO_DECODE_SUPPORT>() as u32,
+                )
+            },
+            "CheckFeatureSupport(VIDEO_DECODE_SUPPORT)",
+        )?;
+        Ok(Probe {
+            support_flags: support.SupportFlags,
+            configuration_flags: support.ConfigurationFlags,
+            decode_tier: support.DecodeTier,
+        })
+    }
+
+    /// A presenter's lease on one decoded output resource: while any lease of a resource is
+    /// alive the transient ring never reuses it. `fence_value` is the session fence value the
+    /// decode submit signalled (the caller waits via [`Session::wait`]); pixels are final at
+    /// that value. Reference pictures lease their DPB slot resource (see the module header's
+    /// presenter-gap note — DPB eviction of a leased slot is a documented Phase-3 limitation
+    /// until the presenter leases distinct outputs).
+    pub struct OutputLease {
+        resource: ID3D12Resource,
+        device: ID3D12Device,
+        counters: Arc<AtomicUsize>,
+        fence_value: u64,
+    }
+
+    impl OutputLease {
+        /// The session fence value signalling this picture's decode.
+        pub fn fence_value(&self) -> u64 {
+            self.fence_value
+        }
+
+        /// The decoded picture's resource (NV12/P010, coded extent). Its state after the decode
+        /// submit is `VIDEO_DECODE_READ` for reference pictures, `COMMON` for transient ones.
+        pub fn resource(&self) -> &ID3D12Resource {
+            &self.resource
+        }
+
+        /// An NT handle for the resource (pool resources are `D3D12_HEAP_FLAG_SHARED`), for the
+        /// future presenter bridge: open it as an `ID3D11Texture2D` on the presenter device
+        /// (same adapter). The handle stays owned by the caller.
+        pub fn shared_handle(&self) -> Result<HANDLE> {
+            // GENERIC_ALL: the presenter needs read/sample access to the shared texture.
+            const GENERIC_ALL: u32 = 0x1000_0000;
+            win(
+                unsafe {
+                    self.device.CreateSharedHandle(
+                        &self.resource,
+                        None,
+                        GENERIC_ALL,
+                        windows_core::PCWSTR::null(),
+                    )
+                },
+                "CreateSharedHandle(output resource)",
+            )
+        }
+    }
+
+    impl Drop for OutputLease {
+        fn drop(&mut self) {
+            self.counters.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Tracked D3D12 state of one pool resource (video states only; barriers are recorded on
+    /// the video-decode list around each `DecodeFrame`).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ResourceState {
+        DecodeWrite,
+        DecodeRead,
+        Common,
+    }
+
+    impl ResourceState {
+        fn d3d12(self) -> D3D12_RESOURCE_STATES {
+            match self {
+                Self::DecodeWrite => D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE,
+                Self::DecodeRead => D3D12_RESOURCE_STATE_VIDEO_DECODE_READ,
+                Self::Common => D3D12_RESOURCE_STATE_COMMON,
+            }
+        }
+    }
+
+    /// A live D3D12VA H.264 session: device + video device, video-decode queue, decoder +
+    /// decoder heap (DPB), slot/transient resource pools, one upload bitstream buffer and one
+    /// fence signalled per picture. Not thread-safe; one session per stream, in-order submits.
+    /// Creating the session touches the GPU driver (device/decoder creation); decoding through
+    /// it is the ignored-test path only in this wave.
+    pub struct Session {
+        #[allow(dead_code)]
+        video_device: mf::ID3D12VideoDevice,
+        device: ID3D12Device,
+        queue: ID3D12CommandQueue,
+        decoder: mf::ID3D12VideoDecoder,
+        decoder_heap: mf::ID3D12VideoDecoderHeap,
+        fence: ID3D12Fence,
+        fence_next: u64,
+        feedback: u32,
+        #[allow(dead_code)]
+        configuration: mf::D3D12_VIDEO_DECODE_CONFIGURATION,
+        dpb: Dpb,
+        /// DPB slot resources first (`dpb.capacity()`), then [`TRANSIENT_OUTPUTS`] ring entries.
+        resources: Vec<ID3D12Resource>,
+        states: Vec<ResourceState>,
+        counters: Vec<Arc<AtomicUsize>>,
+        next_transient: usize,
+        bitstream: ID3D12Resource,
+        bitstream_mapped: *mut u8,
+        sps_id: u8,
+        pps_id: u8,
+        format: DXGI_FORMAT,
+        /// Allocators/lists of submitted-but-not-yet-pruned pictures, retired by fence value.
+        retired: Vec<(ID3D12CommandAllocator, ID3D12CommandList, u64)>,
+    }
+
+    // SAFETY: the mapped upload pointer is only dereferenced from `&mut self` submits.
+    unsafe impl Send for Session {}
+
+    fn texture_desc(width: u32, height: u32, format: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        }
+    }
+
+    fn default_heap() -> D3D12_HEAP_PROPERTIES {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_UNKNOWN,
+            CreationNodeMask: 0,
+            VisibleNodeMask: 0,
+        }
+    }
+
+    impl Session {
+        /// Opens a session on a device this session creates on adapter 0 (the ignored-test and
+        /// measurement path; a presenter-lent device goes through [`Session::open_on_device`]).
+        pub fn open(params: &CodecParams) -> Result<Self> {
+            let factory: IDXGIFactory1 =
+                win(unsafe { CreateDXGIFactory1() }, "CreateDXGIFactory1")?;
+            let adapter: IDXGIAdapter1 =
+                win(unsafe { factory.EnumAdapters1(0) }, "EnumAdapters1(0)")?;
+            let adapter_unknown: IUnknown = win(adapter.cast(), "adapter QI to IUnknown")?;
+            let mut device: Option<ID3D12Device> = None;
+            win(
+                unsafe { D3D12CreateDevice(&adapter_unknown, D3D_FEATURE_LEVEL_11_0, &mut device) },
+                "D3D12CreateDevice(adapter 0)",
+            )?;
+            let device = device.ok_or_else(|| {
+                D3d12DecodeError::Windows("D3D12CreateDevice returned no device".into())
+            })?;
+            Self::open_on_device(device, params)
+        }
+
+        /// Opens a session on `device` (the presenter's adapter device: QI'd to
+        /// `ID3D12VideoDevice`, probed, and given a video-decode queue/decoder/heap/pools).
+        /// Refuses visibly when the configuration is unsupported.
+        pub fn open_on_device(device: ID3D12Device, params: &CodecParams) -> Result<Self> {
+            let (sps_id, pps_id, width, height, max_refs, log2_frame_num) = open_params(params)?;
+            let format = if params.bit_depth_luma > 8 {
+                DXGI_FORMAT_P010
+            } else {
+                DXGI_FORMAT_NV12
+            };
+            let profile: GUID = decode_profile_guid(Codec::H264, params.bit_depth_luma).ok_or(
+                D3d12DecodeError::BadParams("no D3D12 decode profile for these parameters"),
+            )?;
+            let configuration = mf::D3D12_VIDEO_DECODE_CONFIGURATION {
+                DecodeProfile: profile,
+                BitstreamEncryption: mf::D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE,
+                InterlaceType: mf::D3D12_VIDEO_FRAME_CODED_INTERLACE_TYPE_NONE,
+            };
+            let video_device: mf::ID3D12VideoDevice =
+                win(device.cast(), "device QI to ID3D12VideoDevice")?;
+            let probe = probe_support(&video_device, &configuration, width, height, format)?;
+            if !probe.is_supported() {
+                let mf::D3D12_VIDEO_DECODE_SUPPORT_FLAGS(flags) = probe.support_flags;
+                let mf::D3D12_VIDEO_DECODE_TIER(tier) = probe.decode_tier;
+                return unsupported(format!(
+                    "D3D12VA H.264 decode unsupported on this adapter (support_flags={flags:#x}, tier={tier}, configuration_flags={:?})",
+                    probe.configuration_flags.0
+                ));
+            }
+            let queue: ID3D12CommandQueue = win(
+                unsafe {
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE,
+                        Priority: 0,
+                        Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                        NodeMask: 0,
+                    })
+                },
+                "CreateCommandQueue(VIDEO_DECODE)",
+            )?;
+            let decoder: mf::ID3D12VideoDecoder = win(
+                unsafe {
+                    video_device.CreateVideoDecoder(&mf::D3D12_VIDEO_DECODER_DESC {
+                        NodeMask: 0,
+                        Configuration: configuration,
+                    })
+                },
+                "CreateVideoDecoder(H264)",
+            )?;
+            let dpb = Dpb::new(max_refs, 1u32 << (log2_frame_num + 4));
+            let decoder_heap: mf::ID3D12VideoDecoderHeap = win(
+                unsafe {
+                    video_device.CreateVideoDecoderHeap(&mf::D3D12_VIDEO_DECODER_HEAP_DESC {
+                        NodeMask: 0,
+                        Configuration: configuration,
+                        DecodeWidth: width,
+                        DecodeHeight: height,
+                        Format: format,
+                        FrameRate: DXGI_RATIONAL {
+                            Numerator: 0,
+                            Denominator: 1,
+                        },
+                        BitRate: 0,
+                        MaxDecodePictureBufferCount: dpb.capacity() as u32,
+                    })
+                },
+                "CreateVideoDecoderHeap",
+            )?;
+            // Resource pools: DPB slots (references + coincident reference output), then the
+            // transient ring. Heap-flag SHARED so leases can export NT handles (presenter gap).
+            let count = dpb.capacity() + TRANSIENT_OUTPUTS;
+            let mut resources = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut resource: Option<ID3D12Resource> = None;
+                win(
+                    unsafe {
+                        device.CreateCommittedResource(
+                            &default_heap(),
+                            D3D12_HEAP_FLAG_SHARED,
+                            &texture_desc(width, height, format),
+                            D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE,
+                            None,
+                            &mut resource,
+                        )
+                    },
+                    "CreateCommittedResource(pool texture)",
+                )?;
+                resources.push(resource.ok_or_else(|| {
+                    D3d12DecodeError::Windows("pool texture creation returned no resource".into())
+                })?);
+            }
+            let mut bitstream: Option<ID3D12Resource> = None;
+            win(
+                unsafe {
+                    device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_UPLOAD,
+                            ..default_heap()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Alignment: 0,
+                            Width: BITSTREAM_CAPACITY,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_UNKNOWN,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: D3D12_RESOURCE_FLAG_NONE,
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut bitstream,
+                    )
+                },
+                "CreateCommittedResource(bitstream buffer)",
+            )?;
+            let bitstream = bitstream.ok_or_else(|| {
+                D3d12DecodeError::Windows("bitstream buffer creation returned no resource".into())
+            })?;
+            let mut mapped: *mut std::ffi::c_void = ptr::null_mut();
+            win(
+                unsafe { bitstream.Map(0, None, Some(&mut mapped)) },
+                "Map(bitstream buffer)",
+            )?;
+            if mapped.is_null() {
+                return Err(D3d12DecodeError::Windows(
+                    "bitstream buffer mapped null".into(),
+                ));
+            }
+            let fence: ID3D12Fence = win(
+                unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) },
+                "CreateFence",
+            )?;
+            Ok(Self {
+                video_device,
+                device,
+                queue,
+                decoder,
+                decoder_heap,
+                fence,
+                fence_next: 0,
+                feedback: 0,
+                configuration,
+                states: vec![ResourceState::DecodeWrite; count],
+                counters: (0..count).map(|_| Arc::new(AtomicUsize::new(0))).collect(),
+                resources,
+                dpb,
+                next_transient: 0,
+                bitstream,
+                bitstream_mapped: mapped.cast::<u8>(),
+                sps_id,
+                pps_id,
+                format,
+                retired: Vec::new(),
+            })
+        }
+
+        fn pick_transient(&self) -> Option<usize> {
+            let base = self.dpb.capacity();
+            (0..TRANSIENT_OUTPUTS).find_map(|step| {
+                let index = base + (self.next_transient + step) % TRANSIENT_OUTPUTS;
+                (self.counters[index].load(Ordering::Acquire) == 0).then_some(index)
+            })
+        }
+
+        fn prune_retired(&mut self) {
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            self.retired.retain(|(_, _, value)| *value > completed);
+        }
+
+        fn transition(
+            barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+            resource: &ID3D12Resource,
+            from: ResourceState,
+            to: ResourceState,
+        ) {
+            if from == to {
+                return;
+            }
+            barriers.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: from.d3d12(),
+                        StateAfter: to.d3d12(),
+                    }),
+                },
+            });
+        }
+
+        /// Decodes one access unit (`au` + its Phase-1 `info`) and returns its lease. Reference
+        /// lists are Phase 1's DPB defaults (minus the current slot, which DPB allocation may
+        /// have evicted); the picture is placed in the DPB after its lists are taken, matching
+        /// the stateless contract. No wait happens here — the caller waits via
+        /// [`Session::wait`] if it needs the pixels (the GPU-test path does).
+        pub fn decode_picture(&mut self, au: &[u8], info: &PictureInfo) -> Result<OutputLease> {
+            let h264 = info
+                .params
+                .h264
+                .as_ref()
+                .ok_or(D3d12DecodeError::BadParams(
+                    "picture carries no H.264 session parameters",
+                ))?;
+            if h264.sps_id != self.sps_id || h264.pps_id != self.pps_id {
+                return Err(D3d12DecodeError::BadParams(
+                    "parameter-set change needs a new D3D12VA session (Phase 3 opens one per SPS/PPS)",
+                ));
+            }
+            if !h264.frame_mbs_only_flag {
+                return Err(D3d12DecodeError::BadParams(
+                    "field pictures are not supported in Phase 3",
+                ));
+            }
+            // Pack slices and stage them in the upload buffer (256-byte size alignment).
+            let (packed, ranges) = pack_h264_slices(au, info)?;
+            let padded = packed.len().div_ceil(256) * 256;
+            if padded as u64 > BITSTREAM_CAPACITY {
+                return unsupported(format!(
+                    "access unit packs to {padded} bytes, over the {BITSTREAM_CAPACITY}-byte bitstream buffer"
+                ));
+            }
+            // Reserve the output before the DPB mutates: a PipelineFull return leaves no trace.
+            let transient_index = (!info.is_reference)
+                .then(|| self.pick_transient())
+                .flatten();
+            if !info.is_reference && transient_index.is_none() {
+                return Err(D3d12DecodeError::PipelineFull);
+            }
+            let lists = self.dpb.default_ref_lists(
+                info.frame_num,
+                u32::from(info.num_ref_idx_l0_active),
+                u32::from(info.num_ref_idx_l1_active),
+            );
+            let slot_index = self.dpb.apply_picture(info)?;
+            if let Some(index) = transient_index {
+                self.next_transient = (index - self.dpb.capacity() + 1) % TRANSIENT_OUTPUTS;
+            }
+            let output_index = if info.is_reference {
+                slot_index
+            } else {
+                transient_index.expect("reserved above")
+            };
+            // SAFETY: staging buffer is ours, upload-heap, mapped for the session's life; this
+            // call is the only writer.
+            unsafe {
+                ptr::copy_nonoverlapping(packed.as_ptr(), self.bitstream_mapped, packed.len());
+                if padded > packed.len() {
+                    ptr::write_bytes(
+                        self.bitstream_mapped.add(packed.len()),
+                        0,
+                        padded - packed.len(),
+                    );
+                }
+            }
+            // References actually submitted: DPB defaults minus the current slot (allocation
+            // may have evicted a listed slot to make room for this picture).
+            let refs_of =
+                |list: &[crate::native_decode::dpb::RefFrame]| -> Vec<crate::native_decode::dpb::RefFrame> {
+                list.iter().copied().filter(|r| r.slot != slot_index).collect()
+            };
+            let lists = RefLists {
+                l0: refs_of(&lists.l0),
+                l1: refs_of(&lists.l1),
+            };
+            let mut reference_slots: Vec<usize> = Vec::new();
+            for reference in lists.l0.iter().chain(lists.l1.iter()) {
+                if !reference_slots.contains(&reference.slot) {
+                    reference_slots.push(reference.slot);
+                }
+            }
+            self.feedback = self.feedback.wrapping_add(1);
+            let mut pic_params = build_h264_pic_params(info, &lists, slot_index, self.feedback)?;
+            let mut qmatrix = build_h264_qmatrix(info)?;
+            let slice_control = build_h264_slice_control(&ranges);
+            // Command list + barriers (references to READ, output to WRITE).
+            self.prune_retired();
+            let allocator: ID3D12CommandAllocator = win(
+                unsafe {
+                    self.device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE)
+                },
+                "CreateCommandAllocator(VIDEO_DECODE)",
+            )?;
+            let list: mf::ID3D12VideoDecodeCommandList = win(
+                unsafe {
+                    self.device.CreateCommandList(
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE,
+                        &allocator,
+                        None::<&ID3D12PipelineState>,
+                    )
+                },
+                "CreateCommandList(VIDEO_DECODE)",
+            )?;
+            let mut barriers = Vec::new();
+            for &slot in &reference_slots {
+                Self::transition(
+                    &mut barriers,
+                    &self.resources[slot],
+                    self.states[slot],
+                    ResourceState::DecodeRead,
+                );
+            }
+            Self::transition(
+                &mut barriers,
+                &self.resources[output_index],
+                self.states[output_index],
+                ResourceState::DecodeWrite,
+            );
+            if !barriers.is_empty() {
+                unsafe { list.ResourceBarrier(&barriers) };
+            }
+            // ReferenceFrames arrays (slot-ordered pointers, valid through Execute below).
+            let mut ref_resources: Vec<Option<ID3D12Resource>> = reference_slots
+                .iter()
+                .map(|&s| Some(self.resources[s].clone()))
+                .collect();
+            let mut ref_subresources: Vec<u32> = vec![0; reference_slots.len()];
+            let mut ref_heaps: Vec<Option<mf::ID3D12VideoDecoderHeap>> = reference_slots
+                .iter()
+                .map(|_| Some(self.decoder_heap.clone()))
+                .collect();
+            let mut input = mf::D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS::default();
+            input.CompressedBitstream = mf::D3D12_VIDEO_DECODE_COMPRESSED_BITSTREAM {
+                pBuffer: std::mem::ManuallyDrop::new(Some(self.bitstream.clone())),
+                Offset: 0,
+                Size: padded as u64,
+            };
+            input.pHeap = std::mem::ManuallyDrop::new(Some(self.decoder_heap.clone()));
+            input.ReferenceFrames = mf::D3D12_VIDEO_DECODE_REFERENCE_FRAMES {
+                NumTexture2Ds: reference_slots.len() as u32,
+                ppTexture2Ds: ref_resources.as_mut_ptr(),
+                pSubresources: ref_subresources.as_mut_ptr(),
+                ppHeaps: ref_heaps.as_mut_ptr(),
+            };
+            let frame_argument = |argument: &mut mf::D3D12_VIDEO_DECODE_FRAME_ARGUMENT,
+                                  ty: mf::D3D12_VIDEO_DECODE_ARGUMENT_TYPE,
+                                  data: *mut std::ffi::c_void,
+                                  size: u32| {
+                argument.Type = ty;
+                argument.Size = size;
+                argument.pData = data;
+            };
+            frame_argument(
+                &mut input.FrameArguments[0],
+                mf::D3D12_VIDEO_DECODE_ARGUMENT_TYPE_PICTURE_PARAMETERS,
+                ptr::addr_of_mut!(pic_params).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<PicParamsH264>() as u32,
+            );
+            frame_argument(
+                &mut input.FrameArguments[1],
+                mf::D3D12_VIDEO_DECODE_ARGUMENT_TYPE_INVERSE_QUANTIZATION_MATRIX,
+                ptr::addr_of_mut!(qmatrix).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<QmatrixH264>() as u32,
+            );
+            frame_argument(
+                &mut input.FrameArguments[2],
+                mf::D3D12_VIDEO_DECODE_ARGUMENT_TYPE_SLICE_CONTROL,
+                slice_control.as_ptr().cast_mut().cast::<std::ffi::c_void>(),
+                (slice_control.len() * std::mem::size_of::<SliceH264Short>()) as u32,
+            );
+            input.NumFrameArguments = 3;
+            let mut output = mf::D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS {
+                pOutputTexture2D: std::mem::ManuallyDrop::new(Some(
+                    self.resources[output_index].clone(),
+                )),
+                OutputSubresource: 0,
+                ConversionArguments: mf::D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS::default(),
+            };
+            unsafe { list.DecodeFrame(&self.decoder, &output, &input) };
+            // Post-decode barrier: reference outputs become readable references; transient
+            // outputs return to COMMON for sampling/sharing.
+            let after = if info.is_reference {
+                ResourceState::DecodeRead
+            } else {
+                ResourceState::Common
+            };
+            let mut after_barriers = Vec::new();
+            Self::transition(
+                &mut after_barriers,
+                &self.resources[output_index],
+                ResourceState::DecodeWrite,
+                after,
+            );
+            if !after_barriers.is_empty() {
+                unsafe { list.ResourceBarrier(&after_barriers) };
+            }
+            win(unsafe { list.Close() }, "video command list Close")?;
+            let command_list: ID3D12CommandList = win(list.cast(), "cast to ID3D12CommandList")?;
+            unsafe {
+                self.queue
+                    .ExecuteCommandLists(&[Some(command_list.clone())])
+            };
+            // Release the ManuallyDrop clones taken for the argument structs (DecodeFrame has
+            // copied them into the recording; the execute above owns the list's references).
+            // SAFETY: each ManuallyDrop below holds the single clone taken for argument
+            // recording; dropping it releases exactly that clone, once.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut input.CompressedBitstream.pBuffer);
+                std::mem::ManuallyDrop::drop(&mut input.pHeap);
+                std::mem::ManuallyDrop::drop(&mut output.pOutputTexture2D);
+            }
+            for barrier in barriers.iter_mut().chain(after_barriers.iter_mut()) {
+                // SAFETY: `barrier` is one we built above; its Transition union arm is live.
+                let transition = unsafe {
+                    &mut *ptr::addr_of_mut!(barrier.Anonymous.Transition)
+                        .cast::<D3D12_RESOURCE_TRANSITION_BARRIER>()
+                };
+                // SAFETY: as above — one clone per barrier, dropped once.
+                unsafe { std::mem::ManuallyDrop::drop(&mut transition.pResource) };
+            }
+            self.fence_next += 1;
+            let fence_value = self.fence_next;
+            win(
+                unsafe { self.queue.Signal(&self.fence, fence_value) },
+                "queue Signal",
+            )?;
+            self.retired.push((allocator, command_list, fence_value));
+            for &slot in &reference_slots {
+                self.states[slot] = ResourceState::DecodeRead;
+            }
+            self.states[output_index] = after;
+            self.counters[output_index].fetch_add(1, Ordering::AcqRel);
+            Ok(OutputLease {
+                resource: self.resources[output_index].clone(),
+                device: self.device.clone(),
+                counters: self.counters[output_index].clone(),
+                fence_value,
+            })
+        }
+
+        /// Waits (bounded, [`WAIT`]) until the session fence reaches `value`.
+        pub fn wait(&self, value: u64) -> Result<()> {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                if completed >= value {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(D3d12DecodeError::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::latency_bench::H264_CLIP;
+        use crate::native_decode::Parser;
+
+        /// NEVER RUN on this host (AMD Windows driver crashes on new decode paths; see the
+        /// module header). On a known-good host: opens adapter 0, decodes the clip's first AU
+        /// (IDR, self-referencing its DPB slot), copies the output to a readback buffer on a
+        /// direct queue and asserts non-zero pixels at the coded extent.
+        #[test]
+        #[ignore = "GPU decode: run only on a known-good host, never the AMD Windows build host"]
+        fn gpu_decode_first_h264_au_readback() {
+            let clip = crate::mp4::read(H264_CLIP).expect("bundled H264 clip");
+            let au = &clip.samples[0];
+            let mut parser = Parser::new();
+            let info = parser
+                .parse_access_unit(Codec::H264, au)
+                .expect("first AU parses");
+            let mut session = Session::open(&info.params).expect("adapter 0 D3D12VA session");
+            let lease = session.decode_picture(au, &info).expect("decode first AU");
+            session.wait(lease.fence_value()).expect("decode fence");
+
+            // SAFETY: the pool resource is live on the session device.
+            let pool_desc = unsafe { session.resources[0].GetDesc() };
+            let desc = texture_desc(pool_desc.Width as u32, pool_desc.Height, session.format);
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total: u64 = 0;
+            unsafe {
+                session.device.GetCopyableFootprints(
+                    &desc,
+                    0,
+                    1,
+                    0,
+                    Some(ptr::addr_of_mut!(footprint)),
+                    None,
+                    None,
+                    Some(&mut total),
+                )
+            };
+            let mut readback: Option<ID3D12Resource> = None;
+            win(
+                unsafe {
+                    session.device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_READBACK,
+                            ..default_heap()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Alignment: 0,
+                            Width: total,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_UNKNOWN,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: D3D12_RESOURCE_FLAG_NONE,
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut readback,
+                    )
+                },
+                "CreateCommittedResource(readback)",
+            )
+            .expect("readback buffer");
+            let readback = readback.expect("readback resource");
+            let copy_queue: ID3D12CommandQueue = win(
+                unsafe {
+                    session
+                        .device
+                        .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                            Priority: 0,
+                            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+                            NodeMask: 0,
+                        })
+                },
+                "CreateCommandQueue(DIRECT)",
+            )
+            .expect("copy queue");
+            let allocator: ID3D12CommandAllocator = win(
+                unsafe {
+                    session
+                        .device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                },
+                "CreateCommandAllocator(DIRECT)",
+            )
+            .expect("copy allocator");
+            let list: ID3D12GraphicsCommandList = win(
+                unsafe {
+                    session.device.CreateCommandList(
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &allocator,
+                        None::<&ID3D12PipelineState>,
+                    )
+                },
+                "CreateCommandList(DIRECT)",
+            )
+            .expect("copy list");
+            let mut barriers = Vec::new();
+            Session::transition(
+                &mut barriers,
+                &lease.resource,
+                ResourceState::DecodeRead,
+                ResourceState::Common,
+            );
+            // COMMON -> COPY_SOURCE for the copy source.
+            let mut copy_barrier = D3D12_RESOURCE_BARRIER::default();
+            copy_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            copy_barrier.Anonymous.Transition =
+                std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(lease.resource.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COMMON,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                });
+            barriers.push(copy_barrier);
+            unsafe { list.ResourceBarrier(&barriers) };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(lease.resource.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(readback.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: footprint,
+                },
+            };
+            unsafe { list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+            win(unsafe { list.Close() }, "copy list Close").expect("close copy list");
+            let list_any: ID3D12CommandList = win(list.cast(), "cast copy list").expect("cast");
+            unsafe { copy_queue.ExecuteCommandLists(&[Some(list_any)]) };
+            win(
+                unsafe { copy_queue.Signal(&session.fence, lease.fence_value() + 1) },
+                "copy Signal",
+            )
+            .expect("signal copy fence");
+            session.wait(lease.fence_value() + 1).expect("copy fence");
+            let mut mapped: *mut std::ffi::c_void = ptr::null_mut();
+            win(
+                unsafe { readback.Map(0, None, Some(&mut mapped)) },
+                "Map(readback)",
+            )
+            .expect("map readback");
+            let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), total as usize) };
+            let nonzero = bytes.iter().filter(|&&b| b != 0).count();
+            unsafe { readback.Unmap(0, None) };
+            assert!(
+                nonzero > 0,
+                "decoded IDR readback is all zero ({total} bytes)"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use session_impl::{OutputLease, Probe, Session, probe_support};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::latency_bench::H264_CLIP;
+    use crate::native_decode::Parser;
+
+    #[test]
+    fn dxva_struct_sizes_match_the_packed_sdk_layout() {
+        assert_eq!(std::mem::size_of::<PicParamsH264>(), 1040);
+        assert_eq!(std::mem::size_of::<QmatrixH264>(), 224);
+        assert_eq!(std::mem::size_of::<SliceH264Short>(), 10);
+        assert_eq!(std::mem::align_of::<PicParamsH264>(), 1);
+    }
+
+    #[test]
+    fn pic_params_mirror_the_clip_sps_pps_and_dpb_lists() {
+        let clip = crate::mp4::read(H264_CLIP).unwrap();
+        let mut parser = Parser::new();
+        let mut dpb = Dpb::new(4, 16);
+        // AU 0 (IDR): no references yet.
+        let au0 = &clip.samples[0];
+        let info0 = parser.parse_access_unit(Codec::H264, au0).unwrap();
+        let lists0 = dpb.default_ref_lists(
+            info0.frame_num,
+            u32::from(info0.num_ref_idx_l0_active),
+            u32::from(info0.num_ref_idx_l1_active),
+        );
+        let slot0 = dpb.apply_picture(&info0).unwrap();
+        let pp0 = build_h264_pic_params(&info0, &lists0, slot0, 1).unwrap();
+        // Packed-struct fields are copied to locals before asserting (no references).
+        let (frame_num0, width_mbs0, height_mbs0, used0, ref_list0) = (
+            pp0.frame_num,
+            pp0.w_frame_width_in_mbs_minus1,
+            pp0.w_frame_height_in_mbs_minus1,
+            pp0.used_for_reference_flags,
+            pp0.ref_frame_list,
+        );
+        assert_eq!(frame_num0, info0.frame_num as u16);
+        assert_eq!(pp0.num_ref_frames, 0, "IDR has no references");
+        assert_eq!(pp0.curr_pic, h264_pic_entry(slot0 as u32, false));
+        assert_eq!(
+            ref_list0[0],
+            h264_pic_entry(0x7F, false),
+            "unused entries are 127"
+        );
+        assert_eq!(width_mbs0, 119, "1920/16-1");
+        assert_eq!(height_mbs0, 67, "1088/16-1 (frame_mbs_only)");
+        assert_eq!(used0, 0);
+        // Bitfield word: frame_mbs_only (bit12) + consecutive (bit11) + ref pic (bit6) set.
+        let bits0 = pp0.w_bit_fields;
+        assert_eq!(bits0 & (1 << 12), 1 << 12);
+        assert_eq!(bits0 & (1 << 11), 1 << 11);
+        assert_eq!(bits0 & (1 << 6), 1 << 6);
+        assert_eq!(
+            pp0.log2_max_frame_num_minus4, 0,
+            "clip wraps frame_num at 16"
+        );
+
+        // AU 1: references AU 0's slot.
+        let au1 = &clip.samples[1];
+        let info1 = parser.parse_access_unit(Codec::H264, au1).unwrap();
+        let lists1 = dpb.default_ref_lists(
+            info1.frame_num,
+            u32::from(info1.num_ref_idx_l0_active),
+            u32::from(info1.num_ref_idx_l1_active),
+        );
+        assert_eq!(lists1.l0.first().map(|r| r.slot), Some(slot0));
+        let slot1 = dpb.apply_picture(&info1).unwrap();
+        let pp1 = build_h264_pic_params(&info1, &lists1, slot1, 2).unwrap();
+        assert_eq!(pp1.num_ref_frames as usize, lists1.l0.len().min(16));
+        assert_eq!(pp1.ref_frame_list[0], h264_pic_entry(slot0 as u32, false));
+        let (frame_nums1, field_order1, used1, curr_order1, feedback1) = (
+            pp1.frame_num_list,
+            pp1.field_order_cnt_list,
+            pp1.used_for_reference_flags,
+            pp1.curr_field_order_cnt,
+            pp1.status_report_feedback_number,
+        );
+        assert_eq!(frame_nums1[0], info0.frame_num as u16);
+        assert_eq!(field_order1[0], [info0.poc, info0.poc]);
+        assert_eq!(used1 & 1, 1, "entry 0 used for reference");
+        assert_eq!(pp1.curr_pic, h264_pic_entry(slot1 as u32, false));
+        assert_eq!(curr_order1[0], info1.poc);
+        assert_eq!(feedback1, 2);
+    }
+
+    #[test]
+    fn slice_packing_and_control_match_phase1_ranges() {
+        let clip = crate::mp4::read(H264_CLIP).unwrap();
+        let mut parser = Parser::new();
+        let au = &clip.samples[0];
+        let info = parser.parse_access_unit(Codec::H264, au).unwrap();
+        let (packed, ranges) = pack_h264_slices(au, &info).unwrap();
+        let control = build_h264_slice_control(&ranges);
+        assert_eq!(control.len(), info.slices.len());
+        let mut expect_offset = 0u32;
+        for (slice, entry) in info.slices.iter().zip(&control) {
+            let (location, bytes, bad) = (
+                entry.bs_nal_unit_data_location,
+                entry.slice_bytes_in_buffer,
+                entry.w_bad_slice_chopping,
+            );
+            assert_eq!(location, expect_offset);
+            assert_eq!(
+                bytes,
+                (4 + (slice.nal_range.end - slice.nal_range.start)) as u32
+            );
+            assert_eq!(bad, 0);
+            let at = location as usize;
+            assert_eq!(&packed[at..at + 4], &[0, 0, 0, 1], "start code per slice");
+            assert_eq!(
+                packed[at + 4],
+                0x65,
+                "first slice is an IDR slice (nal_ref_idc=3, type 5)"
+            );
+            assert_eq!(
+                &packed[at + 4..at + bytes as usize],
+                &au[slice.nal_range.clone()],
+                "packed bytes are the Phase-1 NAL range verbatim"
+            );
+            expect_offset += bytes;
+        }
+        assert_eq!(packed.len() as u32, expect_offset);
+    }
+
+    #[test]
+    fn qmatrix_mirrors_the_resolved_pps_lists() {
+        let clip = crate::mp4::read(H264_CLIP).unwrap();
+        let mut parser = Parser::new();
+        let info = parser
+            .parse_access_unit(Codec::H264, &clip.samples[0])
+            .unwrap();
+        let h264 = info.params.h264.as_ref().unwrap();
+        let qm = build_h264_qmatrix(&info).unwrap();
+        assert_eq!(qm.scaling_lists_4x4, h264.pps_scaling_lists_4x4);
+        assert_eq!(qm.scaling_lists_8x8[0], h264.pps_scaling_lists_8x8[0]);
+        assert_eq!(qm.scaling_lists_8x8[1], h264.pps_scaling_lists_8x8[1]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decode_profile_guid_mappings() {
+        use windows::Win32::Media::MediaFoundation as mf;
+        assert_eq!(
+            decode_profile_guid(Codec::H264, 8),
+            Some(mf::D3D12_VIDEO_DECODE_PROFILE_H264)
+        );
+        assert_eq!(
+            decode_profile_guid(Codec::Hevc, 8),
+            Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN)
+        );
+        assert_eq!(
+            decode_profile_guid(Codec::Hevc, 10),
+            Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10)
+        );
+        assert_eq!(
+            decode_profile_guid(Codec::H264, 10),
+            None,
+            "Phase 3 is 8-bit H.264 only"
+        );
+        assert_eq!(decode_profile_guid(Codec::Av1, 8), None);
+    }
+}
