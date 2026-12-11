@@ -16,17 +16,20 @@
 //! re-derives it with the stateless semantics those decoder paths use. HEVC is parsed by
 //! `hevc::HevcParser` into its own `HevcPictureInfo` shape behind a pre-validation panic
 //! guard (the cros HEVC parser panics on a slice NAL shorter than its 2-byte header; see
-//! `hevc.rs`); the unified `Parser` below stays H.264-only because `PictureInfo` is
-//! H.264-shaped. AV1 deliberately stays `UnsupportedPhase1` for this phase: its
-//! order-hint/ref-slot picture model does not fit yet.
+//! `hevc.rs`), and AV1 by `av1::Av1Parser` into its own `Av1PictureInfo` shape (order
+//! hints, reference slots, tile ranges) behind its own pre-validation panic guard (see
+//! `av1.rs`); the unified `Parser` below stays H.264-only because `PictureInfo` is
+//! H.264-shaped, so it still reports HEVC and AV1 as `UnsupportedPhase1`.
 //!
 //! What Phase 2 (Vulkan Video, `vk_decode`) still needs from this layer: PPS slice-group /
 //! extension data (not mirrored; the bundled streams do not use them); `StdVideoDecodeH264PictureInfo`
 //! ref-list *modifications* are carried through but only default list construction lives in
-//! `dpb` so far; AV1 picture info (order hints) is the documented `UnsupportedPhase1` gap.
+//! `dpb` so far; AV1 metadata-OBU HDR extraction (the cros parser discards metadata
+//! payloads; see `av1.rs`).
 //! Scaling lists and VUI scalars *are* mirrored in `H264Params` (resolved lists; HRD sets
 //! stay in the parser) for `vk_decode`'s session parameters, and likewise in `HevcParams`.
 
+pub mod av1;
 pub mod dpb;
 pub mod framing;
 pub mod h264;
@@ -36,17 +39,20 @@ pub mod poc;
 pub mod types;
 pub mod vk_decode;
 
+pub use av1::Av1Parser;
 pub use dpb::{Dpb, DpbError, RefFrame, RefLists};
 pub use framing::NalUnit;
 pub use hdr::{DolbyVisionRaw, SeiMetadata};
 pub use hevc::HevcParser;
 pub use poc::{HevcPocState, Poc, PocState};
 pub use types::{
-    Codec, CodecParams, H264Params, H264VuiParams, HevcParams, HevcPictureInfo,
-    HevcPpsRangeExtension, HevcPpsSccExtension, HevcPredWeightTable, HevcProfileTierLevel,
-    HevcRefPicListModification, HevcScalingLists, HevcShortTermRefPicSet, HevcSliceInfo,
-    HevcSpsRangeExtension, HevcSpsSccExtension, HevcVpsParams, HevcVuiParams, MmcoOp, ParseError,
-    PictureInfo, RefMarking, RefPicListModification, SliceInfo, SliceKind,
+    Av1DecoderModelInfo, Av1FrameInfo, Av1FrameType, Av1OperatingPoint, Av1PictureInfo,
+    Av1SeqParams, Av1TileGroupInfo, Av1TileInfo, Av1TileRange, Av1TimingInfo, Codec, CodecParams,
+    H264Params, H264VuiParams, HevcParams, HevcPictureInfo, HevcPpsRangeExtension,
+    HevcPpsSccExtension, HevcPredWeightTable, HevcProfileTierLevel, HevcRefPicListModification,
+    HevcScalingLists, HevcShortTermRefPicSet, HevcSliceInfo, HevcSpsRangeExtension,
+    HevcSpsSccExtension, HevcVpsParams, HevcVuiParams, MmcoOp, ParseError, PictureInfo, RefMarking,
+    RefPicListModification, SliceInfo, SliceKind,
 };
 pub use vk_decode::{OutputLease, Session as VkVideoSession, VkDecodeError};
 
@@ -64,11 +70,10 @@ impl Parser {
         Self::default()
     }
 
-    /// Parses one access unit (Annex B for H.264, OBU stream for AV1) into its picture
-    /// info. HEVC returns [`ParseError::UnsupportedPhase1`] here (use
-    /// [`HevcParser`](hevc::HevcParser), whose `HevcPictureInfo` shape this `PictureInfo`
-    /// cannot express), as does AV1 until its parser lands; malformed H.264 returns `Err`
-    /// and never panics.
+    /// Parses one access unit (Annex B for H.264) into its picture info. HEVC and AV1
+    /// return [`ParseError::UnsupportedPhase1`] here (use [`HevcParser`](hevc::HevcParser)
+    /// / [`Av1Parser`](av1::Av1Parser), whose `HevcPictureInfo` / `Av1PictureInfo` shapes
+    /// this `PictureInfo` cannot express); malformed H.264 returns `Err` and never panics.
     pub fn parse_access_unit(
         &mut self,
         codec: Codec,

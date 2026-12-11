@@ -15,7 +15,9 @@ pub enum Codec {
     /// HEVC/H.265 (`framing::hevc_nal_type`); parsed by `hevc::HevcParser` into
     /// `HevcPictureInfo` (the H.264-shaped `PictureInfo` stays H.264-only).
     Hevc,
-    /// AV1 (OBU stream); `UnsupportedPhase1` until Phase 2.
+    /// AV1 (OBU stream); parsed by `av1::Av1Parser` into `Av1PictureInfo` (the H.264-shaped
+    /// `PictureInfo` stays H.264-only, so the unified `Parser` still reports it
+    /// `UnsupportedPhase1`).
     Av1,
 }
 
@@ -672,6 +674,254 @@ pub struct HevcPictureInfo {
     pub sei: crate::native_decode::SeiMetadata,
 }
 
+/// AV1 `frame_type` (AV1 §6.8.11), raw discriminants as signalled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Av1FrameType {
+    #[default]
+    KeyFrame = 0,
+    InterFrame = 1,
+    IntraOnlyFrame = 2,
+    SwitchFrame = 3,
+}
+
+/// One AV1 operating point (`StdVideoDecodeAV1SequenceHeader` operating-point
+/// entry), as exposed by the parser for every signalled operating point.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Av1OperatingPoint {
+    pub seq_level_idx: u8,
+    pub seq_tier: u8,
+    /// `operating_point_idc` for this operating point.
+    pub idc: u16,
+    pub decoder_model_present_for_this_op: bool,
+    pub decoder_buffer_delay: u32,
+    pub encoder_buffer_delay: u32,
+    pub low_delay_mode_flag: bool,
+    pub initial_display_delay_present_for_this_op: bool,
+    pub initial_display_delay_minus_1: u32,
+}
+
+/// AV1 `timing_info( )`, when the sequence header signals it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Av1TimingInfo {
+    pub num_units_in_display_tick: u32,
+    pub time_scale: u32,
+    pub equal_picture_interval: bool,
+    pub num_ticks_per_picture_minus_1: u32,
+}
+
+/// AV1 `decoder_model_info( )`, when the sequence header signals it. Sequences
+/// that signal it are rejected by `av1::Av1Parser`'s panic guard (see `av1.rs`);
+/// the shape is kept so a builder sees the flag rather than guessing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Av1DecoderModelInfo {
+    pub buffer_delay_length_minus_1: u8,
+    pub num_units_in_decoding_tick: u32,
+    pub buffer_removal_time_length_minus_1: u8,
+    pub frame_presentation_time_length_minus_1: u32,
+}
+
+/// The AV1 sequence-header fields a hardware session is created from
+/// (`StdVideoDecodeAV1SequenceHeader` mirror): profile/still-picture flags,
+/// operating points, timing/decoder-model info, frame-size bit widths,
+/// order-hint and screen-content/integer-MV forcing, tool enables, and the
+/// colour description (raw H.273 code points; `chroma_sample_position` is the
+/// raw 2-bit value).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Av1SeqParams {
+    pub seq_profile: u8,
+    pub still_picture: bool,
+    pub reduced_still_picture_header: bool,
+    pub frame_width_bits_minus_1: u8,
+    pub frame_height_bits_minus_1: u8,
+    /// `max_frame_width_minus_1` + 1, in luma samples.
+    pub max_frame_width: u32,
+    /// `max_frame_height_minus_1` + 1, in luma samples.
+    pub max_frame_height: u32,
+    pub frame_id_numbers_present_flag: bool,
+    pub delta_frame_id_length_minus_2: u32,
+    pub additional_frame_id_length_minus_1: u32,
+    pub use_128x128_superblock: bool,
+    pub enable_filter_intra: bool,
+    pub enable_intra_edge_filter: bool,
+    pub enable_interintra_compound: bool,
+    pub enable_masked_compound: bool,
+    pub enable_warped_motion: bool,
+    pub enable_order_hint: bool,
+    pub enable_dual_filter: bool,
+    pub enable_jnt_comp: bool,
+    pub enable_ref_frame_mvs: bool,
+    pub seq_choose_screen_content_tools: bool,
+    /// SELECT (2) means the frame header signals it per frame.
+    pub seq_force_screen_content_tools: u32,
+    pub seq_choose_integer_mv: bool,
+    /// SELECT (2) means the frame header signals it per frame.
+    pub seq_force_integer_mv: u32,
+    pub order_hint_bits_minus_1: i32,
+    pub order_hint_bits: i32,
+    pub enable_superres: bool,
+    pub enable_cdef: bool,
+    pub enable_restoration: bool,
+    /// Sequence-level `film_grain_params_present`.
+    pub film_grain_params_present: bool,
+    pub operating_points_cnt_minus_1: u32,
+    /// The `operating_points_cnt_minus_1 + 1` signalled operating points.
+    pub operating_points: Vec<Av1OperatingPoint>,
+    pub timing_info_present_flag: bool,
+    pub timing_info: Option<Av1TimingInfo>,
+    pub decoder_model_info_present_flag: bool,
+    pub decoder_model_info: Option<Av1DecoderModelInfo>,
+    pub initial_display_delay_present_flag: bool,
+    pub color_description_present_flag: bool,
+    pub color_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coefficients: u8,
+    pub color_range: bool,
+    pub mono_chrome: bool,
+    pub chroma_subsampling_x: bool,
+    pub chroma_subsampling_y: bool,
+    /// Raw `chroma_sample_position` (0 unknown, 1 vertical, 2 colocated).
+    pub chroma_sample_position: u8,
+    pub separate_uv_delta_q: bool,
+    pub high_bitdepth: bool,
+    pub twelve_bit: bool,
+    /// Luma bit depth (8, 10 or 12).
+    pub bit_depth: u32,
+}
+
+/// AV1 `tile_info( )` for one frame (`StdVideoDecodeAV1TileInfo` mirror):
+/// per-tile superblock extents and MI starts, trimmed to the signalled tile
+/// grid (`mi_*_starts` keep the parser's sentinel entry at index
+/// `tile_cols`/`tile_rows`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Av1TileInfo {
+    pub uniform_tile_spacing_flag: bool,
+    pub tile_cols: u32,
+    pub tile_rows: u32,
+    pub tile_cols_log2: u32,
+    pub tile_rows_log2: u32,
+    pub tile_size_bytes: u32,
+    pub context_update_tile_id: u32,
+    pub width_in_sbs_minus_1: Vec<u32>,
+    pub height_in_sbs_minus_1: Vec<u32>,
+    pub mi_col_starts: Vec<u32>,
+    pub mi_row_starts: Vec<u32>,
+}
+
+/// One AV1 tile's byte range and MI extent inside its access unit (the range
+/// covers tile *data* only: tile-group header bits and per-tile size fields
+/// sit before it, described by the owning `Av1TileGroupInfo`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Av1TileRange {
+    /// Raster-scan tile index (`tg_start` plus position in the group).
+    pub tile_index: u32,
+    pub tile_row: u32,
+    pub tile_col: u32,
+    pub mi_row_start: u32,
+    pub mi_row_end: u32,
+    pub mi_col_start: u32,
+    pub mi_col_end: u32,
+    pub range: Range<usize>,
+}
+
+/// One tile-group OBU of a picture: where it sits in the access unit and the
+/// tiles it carries. For a frame OBU the tile group is embedded, and
+/// `obu_range` is the tile-data subrange of that OBU (from the end of the
+/// frame header to the end of the OBU), not the whole OBU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Av1TileGroupInfo {
+    pub obu_range: Range<usize>,
+    pub tile_start_and_end_present_flag: bool,
+    pub tg_start: u32,
+    pub tg_end: u32,
+    pub tiles: Vec<Av1TileRange>,
+}
+
+/// The per-picture AV1 frame-header fields a hardware session mirrors
+/// (`StdVideoDecodeAV1PictureInfo` inputs): type, show/showable flags,
+/// order hint and primary/reference slots, refresh flags, the signalled
+/// `ref_order_hint` array, sizes, screen-content/external-MV tools and the
+/// tile grid. Slot order hints are the parser's own refreshed-slot mirror
+/// (see `av1.rs`): `slot_order_hints` snapshots the slots *before* this
+/// frame's refresh update, and `primary_ref_order_hint` is the snapshot hint
+/// of the primary reference's slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Av1FrameInfo {
+    pub frame_type: Av1FrameType,
+    pub show_existing_frame: bool,
+    /// `frame_to_show_map_idx` (the reference slot shown), meaningful only
+    /// when `show_existing_frame` is set.
+    pub frame_to_show_map_idx: u8,
+    pub show_frame: bool,
+    pub showable_frame: bool,
+    /// `order_hint` as signalled; for `show_existing_frame` rows the slot hint
+    /// of `frame_to_show_map_idx` (the syntax element is absent there).
+    pub order_hint: u32,
+    /// Raw `primary_ref_frame` (7 = `PRIMARY_REF_NONE`).
+    pub primary_ref_frame: u32,
+    /// The reference *slot* behind `primary_ref_frame`
+    /// (`ref_frame_indices[primary_ref_frame]`), when one is selected.
+    pub primary_ref_slot: Option<u8>,
+    /// The tracked order hint of `primary_ref_slot`, when known.
+    pub primary_ref_order_hint: Option<u32>,
+    pub refresh_frame_flags: u32,
+    /// `ref_frame_idx[0..7]` (LAST, LAST2, LAST3, GOLDEN, BWDREF, ALTREF2,
+    /// ALTREF slots), resolved by the parser.
+    pub ref_frame_indices: [u8; 7],
+    /// The frame header's signalled `ref_order_hint[0..8]`, verbatim. Only
+    /// meaningful when error-resilient order-hint signalling was present for
+    /// this frame; zeros otherwise (the tracked values are in
+    /// `slot_order_hints`).
+    pub ref_order_hint: [u32; 8],
+    /// Tracked order hint per reference slot (0..8) before this frame's
+    /// refresh update; `None` for never-refreshed slots.
+    pub slot_order_hints: [Option<u32>; 8],
+    pub render_width: u32,
+    pub render_height: u32,
+    /// Coded size after superres downscaling (the parser's `frame_width`).
+    pub frame_width: u32,
+    pub frame_height: u32,
+    /// Upscaled (pre-superres) width.
+    pub upscaled_width: u32,
+    pub tile_info: Av1TileInfo,
+    pub error_resilient_mode: bool,
+    /// 0 or 1 as resolved (seq-forced or signalled).
+    pub allow_screen_content_tools: u32,
+    pub force_integer_mv: u32,
+    pub allow_intrabc: bool,
+    pub frame_size_override_flag: bool,
+    pub render_and_frame_size_different: bool,
+    pub disable_cdf_update: bool,
+    pub frame_refs_short_signaling: bool,
+    pub last_frame_idx: u8,
+    pub gold_frame_idx: u8,
+    pub current_frame_id: u32,
+    /// `quantization_params.base_q_idx` (the frame quantiser index).
+    pub base_q_idx: u32,
+    /// Header size in bytes inside the frame/frame-header OBU payload (where
+    /// tile data starts, for a frame OBU).
+    pub header_bytes: usize,
+}
+
+/// Everything parsed from one AV1 coded picture: the sequence parameters in
+/// force, the frame-header fields, every tile group with per-tile ranges,
+/// and `slice_ranges` — the tile-group OBU byte ranges in the access unit a
+/// hardware submit consumes (whole OBUs; for a frame OBU, its tile-data
+/// subrange).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Av1PictureInfo {
+    pub codec: Codec,
+    /// Active sequence parameters (cloned from the parser's cache).
+    pub params: Av1SeqParams,
+    pub frame: Av1FrameInfo,
+    pub tile_groups: Vec<Av1TileGroupInfo>,
+    /// Tile-group OBU byte ranges in the AU, in order (mirrors
+    /// `tile_groups[i].obu_range` for submit-buffer slicing).
+    pub slice_ranges: Vec<Range<usize>>,
+    /// Dynamic HDR metadata. AV1 metadata-OBU extraction has not landed
+    /// (see `av1.rs` header); always the default for now, never guessed.
+    pub sei: crate::native_decode::SeiMetadata,
+}
+
 /// One slice's location and header extent inside its access unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceInfo {
@@ -771,8 +1021,9 @@ pub struct PictureInfo {
 /// never a panic, so a damaged stream degrades into a dropped picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParseError {
-    /// The codec's parser is not wired in yet (AV1 in Phase 1; HEVC goes
-    /// through `hevc::HevcParser` and its own picture shape).
+    /// The unified H.264-shaped parser does not carry this codec (HEVC goes
+    /// through `hevc::HevcParser`, AV1 through `av1::Av1Parser`, each with its
+    /// own picture shape).
     UnsupportedPhase1(Codec),
     /// No slice NAL unit (hence no picture) in the access unit.
     NoVclNal,
