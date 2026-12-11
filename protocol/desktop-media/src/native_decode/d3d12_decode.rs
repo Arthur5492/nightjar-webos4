@@ -39,7 +39,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use super::dpb::{Dpb, DpbError, RefLists};
+use super::dpb::{Dpb, DpbError, RefFrame, RefLists};
 use super::types::{Codec, CodecParams, ParseError, PictureInfo, SliceKind};
 
 /// Why a D3D12VA session could not be opened or a picture could not be decoded. The `Windows`
@@ -105,7 +105,8 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T> {
 
 /// One `DXVA_PicEntry_H264`: bits 0..6 the surface/slot index, bit 7 the associated flag
 /// (long-term for reference entries; bottom-field for `CurrPic`, always 0 for the frame pictures
-/// this phase accepts). Unused entries carry index `0x7F` (127).
+/// this phase accepts). Unused `RefFrameList` entries are the DXVA sentinel `0xFF` (index 127
+/// with the associated bit set), not a bare `0x7F` — see [`build_h264_pic_params`].
 pub fn h264_pic_entry(index: u32, associated: bool) -> u8 {
     ((index.min(0x7F) as u8) & 0x7F) | u8::from(associated) << 7
 }
@@ -224,21 +225,26 @@ pub fn build_h264_slice_control(ranges: &[(u32, u32)]) -> Vec<SliceH264Short> {
         .collect()
 }
 
-/// Pure `DXVA_PicParams_H264` builder: `info`/`lists` are Phase 1's picture + DPB default lists,
-/// `curr_slot` the DPB slot this picture decodes into (its `CurrPic` index). Reference entries
-/// are the deduplicated union of L0 then L1, in that order — DXVA has a single combined list and
-/// the driver derives L0/L1 (applying any slice-header modifications it parses from the
-/// bitstream), so `PictureInfo`'s explicit `ref_list_modification_*` entries are not translated
-/// (there is no field for them). Fields Phase 1 does not mirror stay zero with documented
-/// meaning: slice groups (`num_slice_groups_minus1`/`slice_group_map_type`/`SliceGroupMap` — PPS
-/// slice-group data is not in `H264Params`; assumed absent, as in the bundled streams),
-/// `non_existing_frame_flags` (DPB lists only existing pictures), per-reference bottom-field POCs
-/// (frame pictures: bottom = top), and `residual_colour_transform_flag` (mirrors
-/// `separate_colour_plane_flag`, the FFmpeg mapping).
+/// Pure `DXVA_PicParams_H264` builder: `info` is Phase 1's picture, `all_refs` every DPB
+/// reference slot (the post-allocation DPB contents, not the active-count-truncated default
+/// lists — a slice-header ref-list modification may select any DPB reference, so DXVA's single
+/// combined `RefFrameList` must carry them all), `curr_slot` the DPB slot this picture decodes
+/// into (its `CurrPic` index, excluded from the references), `dpb_capacity` the DPB slot count
+/// the `CurrPic`/`RefFrameList` indices address as surfaces, and `bottom_poc_by_slot` each
+/// slot's bottom-field POC (`None`/missing falls back to the top-field POC). The driver derives
+/// L0/L1 from this list (applying any slice-header modifications it parses from the bitstream),
+/// so `PictureInfo`'s explicit `ref_list_modification_*` entries are not translated (there is
+/// no field for them). Fields Phase 1 does not mirror stay zero with documented meaning: slice
+/// groups (`num_slice_groups_minus1`/`slice_group_map_type`/`SliceGroupMap` — PPS slice-group
+/// data is not in `H264Params`; assumed absent, as in the bundled streams),
+/// `non_existing_frame_flags` (DPB lists only existing pictures), and
+/// `residual_colour_transform_flag` (mirrors `separate_colour_plane_flag`, the FFmpeg mapping).
 pub fn build_h264_pic_params(
     info: &PictureInfo,
-    lists: &RefLists,
+    all_refs: &[RefFrame],
     curr_slot: usize,
+    dpb_capacity: usize,
+    bottom_poc_by_slot: &[Option<i32>],
     feedback: u32,
 ) -> Result<PicParamsH264> {
     let h264 = info
@@ -248,16 +254,21 @@ pub fn build_h264_pic_params(
         .ok_or(D3d12DecodeError::BadParams(
             "picture carries no H.264 session parameters",
         ))?;
-    // Deduplicated union of L0 then L1 reference entries, in presentation order.
-    let mut refs: Vec<super::dpb::RefFrame> = Vec::new();
-    for reference in lists.l0.iter().chain(lists.l1.iter()) {
-        if !refs.iter().any(|seen| seen.slot == reference.slot) {
+    // Deduplicated reference entries in the caller's order, current slot excluded.
+    let mut refs: Vec<RefFrame> = Vec::new();
+    for reference in all_refs {
+        if reference.slot != curr_slot && !refs.iter().any(|seen| seen.slot == reference.slot) {
             refs.push(*reference);
         }
     }
     if refs.len() > 16 {
         return Err(D3d12DecodeError::BadParams(
             "more than 16 references cannot be expressed in DXVA_PicParams_H264",
+        ));
+    }
+    if refs.iter().any(|reference| reference.slot >= dpb_capacity) {
+        return Err(D3d12DecodeError::BadParams(
+            "reference slot outside the DPB capacity cannot be indexed in DXVA_PicParams_H264",
         ));
     }
     let frame_height_in_mbs_minus1 = ((2 - u32::from(h264.frame_mbs_only_flag))
@@ -284,7 +295,9 @@ pub fn build_h264_pic_params(
     bits = set_bit(bits, 11, true); // MbsConsecutiveFlag: frame pictures are consecutive
     bits = set_bit(bits, 12, h264.frame_mbs_only_flag);
     bits = set_bit(bits, 13, h264.transform_8x8_mode_flag);
-    bits = set_bit(bits, 14, h264.weighted_bipred_idc == 1); // MinLumaBipredSize8x8Flag
+    // MinLumaBipredSize8x8Flag: level-derived (level >= 3.1, level_idc >= 31), as the
+    // reference implementations set it — not derived from weighted_bipred_idc.
+    bits = set_bit(bits, 14, info.params.level_idc >= 31);
     bits = set_bit(
         bits,
         15,
@@ -295,28 +308,44 @@ pub fn build_h264_pic_params(
         u16::try_from(h264.pic_width_in_mbs_minus1).map_err(|_| D3d12DecodeError::Overflow)?;
     pp.w_frame_height_in_mbs_minus1 = frame_height_in_mbs_minus1;
     pp.curr_pic = h264_pic_entry(curr_slot as u32, false);
-    pp.num_ref_frames = refs.len() as u8;
+    // num_ref_frames is the SPS max_num_ref_frames (not the populated-entry count),
+    // clamped to the DPB capacity the surfaces are indexed by.
+    pp.num_ref_frames =
+        (info.params.max_num_ref_frames as usize).min(dpb_capacity).min(16) as u8;
     pp.w_bit_fields = bits;
     pp.bit_depth_luma_minus8 = info.params.bit_depth_luma.saturating_sub(8);
     pp.bit_depth_chroma_minus8 = info.params.bit_depth_chroma.saturating_sub(8);
+    // Reserved16Bits = 3 signals that the Qmatrix scaling lists are present, in the
+    // spec's zigzag order (the order the parser stores them in).
+    pp.reserved16_bits = 3;
     pp.status_report_feedback_number = feedback;
     for (entry, reference) in refs.iter().enumerate() {
         pp.ref_frame_list[entry] = h264_pic_entry(
             reference.slot as u32,
             reference.long_term_frame_idx.is_some(),
         );
-        pp.field_order_cnt_list[entry] = [reference.poc, reference.poc];
+        let bottom_poc = bottom_poc_by_slot
+            .get(reference.slot)
+            .copied()
+            .flatten()
+            .unwrap_or(reference.poc);
+        pp.field_order_cnt_list[entry] = [reference.poc, bottom_poc];
+        // Long-term entries carry their long_term_frame_idx in FrameNumList.
+        let frame_num = reference.long_term_frame_idx.unwrap_or(reference.frame_num);
         pp.frame_num_list[entry] =
-            u16::try_from(reference.frame_num).map_err(|_| D3d12DecodeError::Overflow)?;
-        pp.used_for_reference_flags |= 1u32 << entry;
+            u16::try_from(frame_num).map_err(|_| D3d12DecodeError::Overflow)?;
+        // UsedForReferenceFlags carries two bits per entry; a frame reference is 3.
+        pp.used_for_reference_flags |= 3u32 << (2 * entry as u32);
     }
     for entry in refs.len()..16 {
-        pp.ref_frame_list[entry] = h264_pic_entry(0x7F, false);
+        pp.ref_frame_list[entry] = 0xFF;
     }
     pp.curr_field_order_cnt = [info.poc, info.poc + info.delta_poc_bottom];
     pp.pic_init_qs_minus26 = h264.pic_init_qs_minus26;
     pp.chroma_qp_index_offset = h264.chroma_qp_index_offset;
     pp.second_chroma_qp_index_offset = h264.second_chroma_qp_index_offset;
+    // ContinuationFlag must be set, or the driver ignores every field after it.
+    pp.continuation_flag = 1;
     pp.pic_init_qp_minus26 = h264.pic_init_qp_minus26;
     pp.num_ref_idx_l0_active_minus1 = info.num_ref_idx_l0_active.saturating_sub(1);
     pp.num_ref_idx_l1_active_minus1 = info.num_ref_idx_l1_active.saturating_sub(1);
@@ -1064,7 +1093,20 @@ mod session_impl {
                 }
             }
             self.feedback = self.feedback.wrapping_add(1);
-            let mut pic_params = build_h264_pic_params(info, &lists, slot_index, self.feedback)?;
+            let mut union_refs: Vec<RefFrame> = Vec::new();
+            for reference in lists.l0.iter().chain(lists.l1.iter()) {
+                if !union_refs.iter().any(|seen| seen.slot == reference.slot) {
+                    union_refs.push(*reference);
+                }
+            }
+            let mut pic_params = build_h264_pic_params(
+                info,
+                &union_refs,
+                slot_index,
+                self.dpb.capacity(),
+                &[],
+                self.feedback,
+            )?;
             let mut qmatrix = build_h264_qmatrix(info)?;
             let slice_control = build_h264_slice_control(&ranges);
             // Command list + barriers (references to READ, output to WRITE).
@@ -1618,7 +1660,15 @@ mod tests {
             u32::from(info0.num_ref_idx_l1_active),
         );
         let slot0 = dpb.apply_picture(&info0).unwrap();
-        let pp0 = build_h264_pic_params(&info0, &lists0, slot0, 1).unwrap();
+        let pp0 = build_h264_pic_params(
+            &info0,
+            &lists0.l0,
+            slot0,
+            dpb.capacity(),
+            &[],
+            1,
+        )
+        .unwrap();
         // Packed-struct fields are copied to locals before asserting (no references).
         let (frame_num0, width_mbs0, height_mbs0, used0, ref_list0) = (
             pp0.frame_num,
@@ -1628,13 +1678,17 @@ mod tests {
             pp0.ref_frame_list,
         );
         assert_eq!(frame_num0, info0.frame_num as u16);
-        assert_eq!(pp0.num_ref_frames, 0, "IDR has no references");
-        assert_eq!(pp0.curr_pic, h264_pic_entry(slot0 as u32, false));
         assert_eq!(
-            ref_list0[0],
-            h264_pic_entry(0x7F, false),
-            "unused entries are 127"
+            pp0.num_ref_frames,
+            (info0.params.max_num_ref_frames as usize)
+                .min(dpb.capacity())
+                .min(16) as u8,
+            "num_ref_frames is the SPS bound clamped to the DPB capacity, even for an IDR"
         );
+        assert_eq!(pp0.continuation_flag, 1, "post-flag fields are read");
+        assert_eq!(pp0.reserved16_bits, 3, "scaling lists present (zigzag order)");
+        assert_eq!(pp0.curr_pic, h264_pic_entry(slot0 as u32, false));
+        assert_eq!(ref_list0[0], 0xFF, "unused entries are the 0xFF sentinel");
         assert_eq!(width_mbs0, 119, "1920/16-1");
         assert_eq!(height_mbs0, 67, "1088/16-1 (frame_mbs_only)");
         assert_eq!(used0, 0);
@@ -1658,8 +1712,21 @@ mod tests {
         );
         assert_eq!(lists1.l0.first().map(|r| r.slot), Some(slot0));
         let slot1 = dpb.apply_picture(&info1).unwrap();
-        let pp1 = build_h264_pic_params(&info1, &lists1, slot1, 2).unwrap();
-        assert_eq!(pp1.num_ref_frames as usize, lists1.l0.len().min(16));
+        let pp1 = build_h264_pic_params(
+            &info1,
+            &lists1.l0,
+            slot1,
+            dpb.capacity(),
+            &[],
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            pp1.num_ref_frames,
+            (info1.params.max_num_ref_frames as usize)
+                .min(dpb.capacity())
+                .min(16) as u8
+        );
         assert_eq!(pp1.ref_frame_list[0], h264_pic_entry(slot0 as u32, false));
         let (frame_nums1, field_order1, used1, curr_order1, feedback1) = (
             pp1.frame_num_list,
@@ -1670,10 +1737,91 @@ mod tests {
         );
         assert_eq!(frame_nums1[0], info0.frame_num as u16);
         assert_eq!(field_order1[0], [info0.poc, info0.poc]);
-        assert_eq!(used1 & 1, 1, "entry 0 used for reference");
+        assert_eq!(used1, 3, "entry 0 is a frame reference: 3 << (2*0)");
+        assert_eq!(pp1.ref_frame_list[1], 0xFF, "entries past the refs are sentinels");
         assert_eq!(pp1.curr_pic, h264_pic_entry(slot1 as u32, false));
         assert_eq!(curr_order1[0], info1.poc);
         assert_eq!(feedback1, 2);
+    }
+
+    #[test]
+    fn pic_params_core_dxva_fields_match_the_sdk_conventions() {
+        // DXVA review regression: continuation flag, two-bit used-for-reference
+        // flags, SPS num_ref_frames, 0xFF sentinels, long-term FrameNumList,
+        // level-derived MinLumaBipredSize8x8Flag, Reserved16Bits=3, and the
+        // per-slot bottom POC.
+        let clip = crate::mp4::read(H264_CLIP).unwrap();
+        let mut parser = Parser::new();
+        let mut info = parser
+            .parse_access_unit(Codec::H264, &clip.samples[1])
+            .unwrap();
+        info.params.max_num_ref_frames = 12;
+        info.params.level_idc = 42;
+        info.params.h264.as_mut().unwrap().weighted_bipred_idc = 0;
+        let refs = [
+            RefFrame {
+                slot: 2,
+                frame_num: 7,
+                poc: 14,
+                long_term_frame_idx: None,
+            },
+            RefFrame {
+                slot: 5,
+                frame_num: 9,
+                poc: 18,
+                long_term_frame_idx: Some(3),
+            },
+        ];
+        let mut bottoms = [None; 8];
+        bottoms[2] = Some(16);
+        let pp = build_h264_pic_params(&info, &refs, 0, 8, &bottoms, 7).unwrap();
+        let (
+            continuation,
+            reserved,
+            num_ref,
+            ref_list,
+            frame_nums,
+            used,
+            order,
+            bits,
+        ) = (
+            pp.continuation_flag,
+            pp.reserved16_bits,
+            pp.num_ref_frames,
+            pp.ref_frame_list,
+            pp.frame_num_list,
+            pp.used_for_reference_flags,
+            pp.field_order_cnt_list,
+            pp.w_bit_fields,
+        );
+        assert_eq!(continuation, 1, "driver must read the post-flag fields");
+        assert_eq!(reserved, 3, "scaling lists present, spec zigzag order");
+        assert_eq!(num_ref, 8, "SPS 12 clamped to the DPB capacity 8");
+        assert_eq!(ref_list[0], h264_pic_entry(2, false));
+        assert_eq!(ref_list[1], h264_pic_entry(5, true), "long-term associated flag");
+        assert!(
+            ref_list[2..].iter().all(|&entry| entry == 0xFF),
+            "unused entries are 0xFF sentinels: {ref_list:?}"
+        );
+        assert_eq!(frame_nums[0], 7, "short-term entry carries its frame_num");
+        assert_eq!(frame_nums[1], 3, "long-term entry carries long_term_frame_idx");
+        assert_eq!(used, 3 | (3 << 2), "two bits per entry, frame reference = 3");
+        assert_eq!(order[0], [14, 16], "slot-indexed bottom POC");
+        assert_eq!(order[1], [18, 18], "no bottom recorded: bottom = top");
+        assert_eq!(
+            bits & (1 << 14),
+            1 << 14,
+            "MinLumaBipredSize8x8Flag is level-derived (42 >= 31), bipred_idc 0 notwithstanding"
+        );
+        // The same SPS against a capacity that admits it, and the level below 3.1.
+        let pp_full = build_h264_pic_params(&info, &refs, 0, 16, &bottoms, 7).unwrap();
+        assert_eq!(pp_full.num_ref_frames, 12);
+        info.params.level_idc = 30;
+        let pp_low = build_h264_pic_params(&info, &refs, 0, 8, &bottoms, 7).unwrap();
+        assert_eq!(pp_low.w_bit_fields & (1 << 14), 0, "level 3.0 clears MinLuma");
+        info.params.level_idc = 31;
+        let pp_31 = build_h264_pic_params(&info, &refs, 0, 8, &bottoms, 7).unwrap();
+        assert_eq!(pp_31.w_bit_fields & (1 << 14), 1 << 14);
     }
 
     #[test]
