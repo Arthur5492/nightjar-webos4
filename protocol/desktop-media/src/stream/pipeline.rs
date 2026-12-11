@@ -1674,6 +1674,7 @@ mod cleanup_tests {
 mod rung_frame_failed_tests {
     use super::*;
 
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn rung_setup() -> VideoSetup {
         VideoSetup {
             format: nightjar_core::sdp::VIDEO_FORMAT_H264,
@@ -1688,6 +1689,7 @@ mod rung_frame_failed_tests {
         }
     }
 
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn no_failure_notice(shared: &Shared) {
         assert!(
             lock(&shared.notices)
@@ -1699,6 +1701,7 @@ mod rung_frame_failed_tests {
 
     /// Drives one pictured-less run through `frame_failed` the way a delayed first IDR
     /// does: reopen and rebuild stages keep the rung, and only GiveUp falls back.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn assert_run_keeps_rung_then_falls_back(
         decoder: &mut Decoder,
         shared: &Shared,
