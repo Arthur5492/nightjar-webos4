@@ -830,11 +830,7 @@ fn ref_lists_for(dpb: &Dpb, info: &PictureInfo) -> RefLists {
     if info.is_idr {
         RefLists::default()
     } else {
-        dpb.default_ref_lists(
-            info.frame_num,
-            u32::from(info.num_ref_idx_l0_active),
-            u32::from(info.num_ref_idx_l1_active),
-        )
+        dpb.default_ref_lists_for(info)
     }
 }
 
@@ -4651,6 +4647,7 @@ mod tests {
         let mut dpb = Dpb::new(4, 16);
         dpb.apply_picture(&dpb_picture(0, 0)).unwrap();
         let mut current = dpb_picture(1, 2);
+        current.slice_type = SliceKind::P;
         current.num_ref_idx_l0_active = 1;
         current.num_ref_idx_l1_active = 0;
         let non_idr = ref_lists_for(&dpb, &current);
