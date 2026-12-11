@@ -263,6 +263,59 @@ impl Decoder {
             }
             return;
         }
+        // The native rungs have no FFmpeg decoder installed while they are active, so the
+        // generic ladder below would reach GiveUp at its first threshold (~3 frames over
+        // 1 s) and end the stream — before a rung's own 1.5 s stall bound can return the
+        // `Err` that falls back stickily (a delayed first IDR, or joining mid-GOP before
+        // the session opens, is exactly that pictureless run). Mirroring the VideoToolbox
+        // branch above: the Reopen/Rebuild stages only log here, so the rung's stall
+        // bound gets its chance to fire first, and GiveUp falls back to FFmpeg stickily
+        // instead of ending the stream.
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        if self.vk_direct.is_some() {
+            match self.failing.failed(now_us, true, true) {
+                Escalation::Wait => {}
+                Escalation::Reopen | Escalation::Rebuild => {
+                    eprintln!(
+                        "nightjar: native Vulkan video failed {frames} frames in a row over {for_ms} ms; waiting on its own stall bound"
+                    );
+                }
+                Escalation::GiveUp => {
+                    self.fallback_from_vk_direct("it kept failing frames");
+                }
+            }
+            return;
+        }
+        #[cfg(windows)]
+        if self.d3d12_direct.is_some() {
+            match self.failing.failed(now_us, true, true) {
+                Escalation::Wait => {}
+                Escalation::Reopen | Escalation::Rebuild => {
+                    eprintln!(
+                        "nightjar: native D3D12VA failed {frames} frames in a row over {for_ms} ms; waiting on its own stall bound"
+                    );
+                }
+                Escalation::GiveUp => {
+                    self.fallback_from_d3d12_direct("it kept failing frames");
+                }
+            }
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if self.v4l2_direct.is_some() {
+            match self.failing.failed(now_us, true, true) {
+                Escalation::Wait => {}
+                Escalation::Reopen | Escalation::Rebuild => {
+                    eprintln!(
+                        "nightjar: native V4L2 failed {frames} frames in a row over {for_ms} ms; waiting on its own stall bound"
+                    );
+                }
+                Escalation::GiveUp => {
+                    self.fallback_from_v4l2_direct("it kept failing frames");
+                }
+            }
+            return;
+        }
         let rebuildable = self
             .decoder
             .as_ref()
@@ -1435,6 +1488,104 @@ mod cleanup_tests {
         assert!(
             lock(&detached.pacer_backlog).is_empty(),
             "pacer_backlog drained on cleanup"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rung_frame_failed_tests {
+    use super::*;
+
+    fn rung_setup() -> VideoSetup {
+        VideoSetup {
+            format: nightjar_core::sdp::VIDEO_FORMAT_H264,
+            width: 128,
+            height: 128,
+            fps: 60,
+            chroma_packing: 0,
+            logical_width: 128,
+            logical_height: 128,
+            color_space: 1,
+            color_range: 0,
+        }
+    }
+
+    fn no_failure_notice(shared: &Shared) {
+        assert!(
+            lock(&shared.notices)
+                .iter()
+                .all(|notice| !matches!(notice, Notice::DecoderFailed(_))),
+            "the stream must not be ended for a native rung's pictureless run"
+        );
+    }
+
+    /// Drives one pictured-less run through `frame_failed` the way a delayed first IDR
+    /// does: reopen and rebuild stages keep the rung, and only GiveUp falls back.
+    fn assert_run_keeps_rung_then_falls_back(
+        decoder: &mut Decoder,
+        shared: &Shared,
+        still_active: impl Fn(&Decoder) -> bool,
+        after_fallback: impl Fn(&Decoder) -> bool,
+    ) {
+        for at in [0, 500_000, 1_000_000] {
+            decoder.frame_failed(at);
+        }
+        assert!(still_active(decoder), "reopen stage keeps the rung");
+        assert!(decoder.failing.reopened && !decoder.failing.given_up);
+        no_failure_notice(shared);
+        for at in [1_100_000, 1_600_000, 2_100_000] {
+            decoder.frame_failed(at);
+        }
+        assert!(still_active(decoder), "rebuild stage keeps the rung");
+        assert!(decoder.failing.rebuilt && !decoder.failing.given_up);
+        no_failure_notice(shared);
+        for at in [2_200_000, 2_700_000, 3_200_000] {
+            decoder.frame_failed(at);
+        }
+        assert!(after_fallback(decoder), "GiveUp falls back stickily");
+        assert!(decoder.decoder.is_some(), "FFmpeg took over");
+        no_failure_notice(shared);
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    fn vk_direct_give_up_falls_back_instead_of_ending_the_stream() {
+        let shared = Shared::new(Arc::new(|| {}), 8);
+        let mut decoder = Decoder::new(shared.clone(), Hardware::None);
+        let setup = rung_setup();
+        decoder.setup(&setup).unwrap();
+        decoder.decoder = None;
+        decoder.vk_direct = Some(vk_direct::VkDirect::new(
+            setup,
+            shared.clone(),
+            std::ptr::null_mut(),
+        ));
+        assert_run_keeps_rung_then_falls_back(
+            &mut decoder,
+            &shared,
+            |decoder| decoder.vk_direct.is_some(),
+            |decoder| decoder.vk_direct.is_none() && decoder.vk_refused,
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn d3d12_direct_give_up_falls_back_instead_of_ending_the_stream() {
+        let shared = Shared::new(Arc::new(|| {}), 8);
+        let mut decoder = Decoder::new(shared.clone(), Hardware::None);
+        let setup = rung_setup();
+        decoder.setup(&setup).unwrap();
+        decoder.decoder = None;
+        decoder.d3d12_direct = Some(d3d12_direct::D3d12Direct::new(
+            setup,
+            shared.clone(),
+            std::ptr::null_mut(),
+        ));
+        assert_run_keeps_rung_then_falls_back(
+            &mut decoder,
+            &shared,
+            |decoder| decoder.d3d12_direct.is_some(),
+            |decoder| decoder.d3d12_direct.is_none() && decoder.d3d12_refused,
         );
     }
 }
