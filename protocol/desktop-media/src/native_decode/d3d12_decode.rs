@@ -1681,24 +1681,29 @@ impl SessionSizing {
 #[cfg(any(windows, test))]
 const REFERENCE_ONLY_ALLOCATIONS_REQUIRED: i32 = 4;
 
-/// Whether a probed configuration must be refused at open: decode tier below 2
-/// (tier 1 lacks the motion-vector/reference semantics this session submits), or
-/// reference-only allocations required (this session allocates output surfaces in
-/// the decoder heap). Capturing the probe without gating it would silently decode
-/// on a configuration the driver did not offer. Pure (`tier`/`flags` are the raw
-/// probe values).
+/// Whether a probed configuration must be refused at open for its decode tier:
+/// tier below 2 (tier 1 lacks the motion-vector/reference semantics this session
+/// submits). Capturing the probe without gating it would silently decode on a
+/// configuration the driver did not offer. Pure (`tier` is the raw probe value).
+/// The reference-only flag is not a refusal: it selects the reference-only mode
+/// (see [`reference_only_required`]).
 #[cfg(any(windows, test))]
-fn decode_tier_refusal(decode_tier: i32, configuration_flags: i32) -> Option<&'static str> {
+fn decode_tier_refusal(decode_tier: i32) -> Option<&'static str> {
     if decode_tier < 2 {
         Some("D3D12 video decode tier below 2 is not supported by this session")
-    } else if configuration_flags & REFERENCE_ONLY_ALLOCATIONS_REQUIRED != 0 {
-        Some(
-            "adapter requires reference-only allocations, which this session \
-             (output surfaces in the decoder heap) does not implement",
-        )
     } else {
         None
     }
+}
+
+/// Whether a probed configuration requires reference-only allocations
+/// (`D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED`):
+/// reference surfaces must be individually allocated `VIDEO_DECODE_REFERENCE_ONLY`
+/// textures rather than taken from the decoder heap, and the decoded picture is
+/// converted out of the output slot's shadow. Pure (`flags` is the raw probe value).
+#[cfg(any(windows, test))]
+fn reference_only_required(configuration_flags: i32) -> bool {
+    configuration_flags & REFERENCE_ONLY_ALLOCATIONS_REQUIRED != 0
 }
 
 /// Why a poisoned session must refuse this picture: poisoned and not an IDR
@@ -2351,6 +2356,19 @@ mod session_impl {
         /// (`transient_count` entries, [`transient_output_count`]).
         resources: Vec<ID3D12Resource>,
         states: Vec<ResourceState>,
+        /// Whether the probed configuration requires reference-only allocations
+        /// (flag `0x4`): reference surfaces are the `ref_only` shadows below, never
+        /// the decoder-heap slot resources.
+        reference_only: bool,
+        /// Reference-only shadow textures parallel to `resources[0..capacity()]`
+        /// (entry `slot` is that slot's shadow), preallocated at open in
+        /// reference-only mode and empty otherwise. Never copied from, sampled,
+        /// shared or handed to a presenter: they exist only as decode reference
+        /// input and as the conversion source for their slot.
+        ref_only: Vec<Option<ID3D12Resource>>,
+        /// Tracked state of each `ref_only` shadow, resting in COMMON between
+        /// decodes (parallel to `ref_only`, empty outside reference-only mode).
+        ref_only_states: Vec<ResourceState>,
         counters: Vec<Arc<AtomicUsize>>,
         /// Per-transient presenter fences (shared), aligned to the transient ring:
         /// the presenter signals `presenter_fence_next[i] - 1` after copying lease
@@ -2610,16 +2628,17 @@ mod session_impl {
                     probe.configuration_flags.0
                 ));
             }
-            // Gate the probed tier/configuration: a supported-but-tier-1 or
-            // reference-only configuration is refused visibly (sticky FFmpeg
-            // fallback in the pipeline), never silently decoded against.
-            if let Some(why) = decode_tier_refusal(probe.decode_tier.0, probe.configuration_flags.0)
-            {
+            // Gate the probed tier: a supported-but-tier-1 configuration is
+            // refused visibly (sticky FFmpeg fallback in the pipeline), never
+            // silently decoded against. The reference-only flag instead selects
+            // the reference-only mode threaded into the session below.
+            if let Some(why) = decode_tier_refusal(probe.decode_tier.0) {
                 return unsupported(format!(
                     "D3D12VA {label} decode refused on this adapter ({why}; tier={}, configuration_flags={:#x})",
                     probe.decode_tier.0, probe.configuration_flags.0
                 ));
             }
+            let reference_only = reference_only_required(probe.configuration_flags.0);
             let queue: ID3D12CommandQueue = win(
                 unsafe {
                     device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -2719,6 +2738,50 @@ mod session_impl {
                     )
                 })?);
             }
+            // Reference-only shadows (reference-only mode only): one individually
+            // allocated texture per DPB slot, created in COMMON on a non-shared
+            // DEFAULT heap resource with VIDEO_DECODE_REFERENCE_ONLY |
+            // DENY_SHADER_RESOURCE and no ALLOW_SIMULTANEOUS_ACCESS. The decoder
+            // heap above is unchanged (its descriptor has no flags field): in
+            // this mode the heap's surfaces are not the reference surfaces, the
+            // shadows are. Creation failure refuses the open visibly rather than
+            // falling back to heap reference surfaces mid-stream.
+            let mut ref_only: Vec<Option<ID3D12Resource>> = Vec::new();
+            let mut ref_only_states: Vec<ResourceState> = Vec::new();
+            if reference_only {
+                let mut desc = texture_desc(width, height, format);
+                desc.Flags = D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY
+                    | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+                for _ in 0..capacity {
+                    let mut resource: Option<ID3D12Resource> = None;
+                    win(
+                        unsafe {
+                            device.CreateCommittedResource(
+                                &default_heap(),
+                                D3D12_HEAP_FLAG_NONE,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                None,
+                                &mut resource,
+                            )
+                        },
+                        "CreateCommittedResource(reference-only texture)",
+                    )
+                    .map_err(|error| match error {
+                        D3d12DecodeError::Windows(why) => D3d12DecodeError::Unsupported(format!(
+                            "reference-only allocation creation failed: {why}"
+                        )),
+                        other => other,
+                    })?;
+                    let resource = resource.ok_or_else(|| {
+                        D3d12DecodeError::Unsupported(
+                            "reference-only allocation creation returned no resource".into(),
+                        )
+                    })?;
+                    ref_only.push(Some(resource));
+                    ref_only_states.push(ResourceState::Common);
+                }
+            }
             let mut bitstream: Option<ID3D12Resource> = None;
             win(
                 unsafe {
@@ -2791,6 +2854,9 @@ mod session_impl {
                 feedback: 0,
                 configuration,
                 states,
+                reference_only,
+                ref_only,
+                ref_only_states,
                 counters: (0..count).map(|_| Arc::new(AtomicUsize::new(0))).collect(),
                 presenter_fences,
                 presenter_fence_next: vec![1; transient_count],
@@ -3255,6 +3321,18 @@ mod session_impl {
                 transient_index,
             } = prepared;
             let capacity = self.state.capacity();
+            // Reference-only mode never falls back to heap reference surfaces: a
+            // missing shadow (preallocated at open, so this is an invariant
+            // breach) refuses this decode visibly before anything is recorded.
+            if self.reference_only
+                && (self.ref_only.len() != capacity || self.ref_only.iter().any(Option::is_none))
+            {
+                return Err(D3d12DecodeError::Unsupported(
+                    "reference-only allocations required but a reference-only shadow texture \
+                     is missing"
+                        .into(),
+                ));
+            }
             // SAFETY: staging buffer is ours, upload-heap, mapped for the session's life; this
             // call is the only writer.
             unsafe {
@@ -3302,6 +3380,38 @@ mod session_impl {
                 self.states[output_index],
                 ResourceState::DecodeWrite,
             );
+            // Reference-only shadows ride the same barrier batch: the output
+            // shadow goes to VIDEO_DECODE_WRITE and each referenced shadow to
+            // VIDEO_DECODE_READ, skipping the output slot and any slot already
+            // transitioned in this batch. They rest in COMMON between decodes
+            // (the post-decode batch below returns them).
+            if self.reference_only {
+                let mut transitioned: Vec<usize> = Vec::new();
+                for &slot in &reference_slots {
+                    if slot == output_index || transitioned.contains(&slot) {
+                        continue;
+                    }
+                    transitioned.push(slot);
+                    let resource = self.ref_only[slot]
+                        .as_ref()
+                        .expect("reference-only shadow validated at submit entry");
+                    Self::transition(
+                        &mut barriers,
+                        resource,
+                        self.ref_only_states[slot],
+                        ResourceState::DecodeRead,
+                    );
+                }
+                let resource = self.ref_only[output_index]
+                    .as_ref()
+                    .expect("reference-only shadow validated at submit entry");
+                Self::transition(
+                    &mut barriers,
+                    resource,
+                    self.ref_only_states[output_index],
+                    ResourceState::DecodeWrite,
+                );
+            }
             if !barriers.is_empty() {
                 unsafe { list.ResourceBarrier(&barriers) };
             }
@@ -3311,15 +3421,30 @@ mod session_impl {
             // `RefFrameList` slot indices — a compacted list would swap or
             // overrun references. Valid through Execute below.
             let texture_slots = reference_texture_slots(capacity);
-            let mut ref_resources: Vec<Option<ID3D12Resource>> = texture_slots
-                .iter()
-                .map(|&s| Some(self.resources[s].clone()))
-                .collect();
+            // In reference-only mode every slot (the current picture included,
+            // same slot-indexed order and count) names its individually allocated
+            // shadow; otherwise it names the decoder-heap slot resource, exactly
+            // as before.
+            let mut ref_resources: Vec<Option<ID3D12Resource>> = if self.reference_only {
+                texture_slots
+                    .iter()
+                    .map(|&s| self.ref_only[s].clone())
+                    .collect()
+            } else {
+                texture_slots
+                    .iter()
+                    .map(|&s| Some(self.resources[s].clone()))
+                    .collect()
+            };
             let mut ref_subresources: Vec<u32> = vec![0; texture_slots.len()];
-            let mut ref_heaps: Vec<Option<mf::ID3D12VideoDecoderHeap>> = texture_slots
-                .iter()
-                .map(|_| Some(self.decoder_heap.clone()))
-                .collect();
+            let mut ref_heaps: Vec<Option<mf::ID3D12VideoDecoderHeap>> = if self.reference_only {
+                Vec::new()
+            } else {
+                texture_slots
+                    .iter()
+                    .map(|_| Some(self.decoder_heap.clone()))
+                    .collect()
+            };
             let mut input = mf::D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS {
                 CompressedBitstream: mf::D3D12_VIDEO_DECODE_COMPRESSED_BITSTREAM {
                     pBuffer: std::mem::ManuallyDrop::new(Some(self.bitstream.clone())),
@@ -3331,7 +3456,16 @@ mod session_impl {
                     NumTexture2Ds: texture_slots.len() as u32,
                     ppTexture2Ds: ref_resources.as_mut_ptr(),
                     pSubresources: ref_subresources.as_mut_ptr(),
-                    ppHeaps: ref_heaps.as_mut_ptr(),
+                    // Null in reference-only mode, as FFmpeg leaves it: the
+                    // shadows are not backed by the decoder heap, so there is
+                    // no per-texture heap to name. The crate field is a raw
+                    // pointer, so a null pointer carries that exactly (an empty
+                    // Vec's dangling pointer is never passed).
+                    ppHeaps: if self.reference_only {
+                        ptr::null_mut()
+                    } else {
+                        ref_heaps.as_mut_ptr()
+                    },
                 },
                 ..Default::default()
             };
@@ -3371,12 +3505,30 @@ mod session_impl {
             );
             arguments += 1;
             input.NumFrameArguments = arguments as u32;
+            // In reference-only mode the decode writes the shadow, so the
+            // displayable heap slot is filled by conversion from the output
+            // slot's shadow — always, reference picture or not (a
+            // non-reference picture's shadow is its setup slot's). Outside
+            // this mode the arguments stay default, exactly as before.
+            let conversion_arguments = if self.reference_only {
+                mf::D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS {
+                    Enable: windows_core::BOOL(1),
+                    pReferenceTexture2D: std::mem::ManuallyDrop::new(
+                        self.ref_only[output_index].clone(),
+                    ),
+                    ReferenceSubresource: 0,
+                    DecodeColorSpace: Default::default(),
+                    OutputColorSpace: Default::default(),
+                }
+            } else {
+                mf::D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS::default()
+            };
             let mut output = mf::D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS {
                 pOutputTexture2D: std::mem::ManuallyDrop::new(Some(
                     self.resources[output_index].clone(),
                 )),
                 OutputSubresource: 0,
-                ConversionArguments: mf::D3D12_VIDEO_DECODE_CONVERSION_ARGUMENTS::default(),
+                ConversionArguments: conversion_arguments,
             };
             unsafe { list.DecodeFrame(&self.decoder, &output, &input) };
             // Post-decode barrier: the DPB slot becomes VIDEO_DECODE_READ — readable as a
@@ -3391,6 +3543,36 @@ mod session_impl {
                 ResourceState::DecodeWrite,
                 after,
             );
+            // Reference-only shadows return to COMMON in the same batch:
+            // referenced shadows from VIDEO_DECODE_READ, the output shadow
+            // from VIDEO_DECODE_WRITE, each at most once.
+            if self.reference_only {
+                let mut transitioned: Vec<usize> = Vec::new();
+                for &slot in &reference_slots {
+                    if slot == output_index || transitioned.contains(&slot) {
+                        continue;
+                    }
+                    transitioned.push(slot);
+                    let resource = self.ref_only[slot]
+                        .as_ref()
+                        .expect("reference-only shadow validated at submit entry");
+                    Self::transition(
+                        &mut after_barriers,
+                        resource,
+                        ResourceState::DecodeRead,
+                        ResourceState::Common,
+                    );
+                }
+                let resource = self.ref_only[output_index]
+                    .as_ref()
+                    .expect("reference-only shadow validated at submit entry");
+                Self::transition(
+                    &mut after_barriers,
+                    resource,
+                    ResourceState::DecodeWrite,
+                    ResourceState::Common,
+                );
+            }
             if !after_barriers.is_empty() {
                 unsafe { list.ResourceBarrier(&after_barriers) };
             }
@@ -3407,6 +3589,9 @@ mod session_impl {
                 std::mem::ManuallyDrop::drop(&mut input.CompressedBitstream.pBuffer);
                 std::mem::ManuallyDrop::drop(&mut input.pHeap);
                 std::mem::ManuallyDrop::drop(&mut output.pOutputTexture2D);
+                // The conversion source clone taken in reference-only mode;
+                // outside that mode this drops a `None` and releases nothing.
+                std::mem::ManuallyDrop::drop(&mut output.ConversionArguments.pReferenceTexture2D);
             }
             for barrier in barriers.iter_mut().chain(after_barriers.iter_mut()) {
                 // SAFETY: `barrier` is one we built above; its Transition union arm is live.
@@ -3441,6 +3626,14 @@ mod session_impl {
                 self.states[slot] = ResourceState::DecodeRead;
             }
             self.states[output_index] = after;
+            if self.reference_only {
+                for &slot in &reference_slots {
+                    if slot != output_index {
+                        self.ref_only_states[slot] = ResourceState::Common;
+                    }
+                }
+                self.ref_only_states[output_index] = ResourceState::Common;
+            }
             // A not-for-output picture has no lease to copy: wait the decode (so the
             // staging buffer is not reused under the GPU) and hand back no picture.
             self.wait(decode_fence_value)?;
@@ -4336,22 +4529,25 @@ mod tests {
     }
 
     #[test]
-    fn tier_and_reference_only_configurations_are_refused_at_open() {
-        assert!(decode_tier_refusal(0, 0).is_some(), "tier NOT_SUPPORTED");
+    fn tier_refusal_and_reference_only_mode_selection() {
+        assert!(decode_tier_refusal(0).is_some(), "tier NOT_SUPPORTED");
+        assert!(decode_tier_refusal(1).is_some(), "tier 1 is below the gate");
+        assert_eq!(decode_tier_refusal(2), None);
+        assert_eq!(decode_tier_refusal(3), None);
+        // The reference-only flag is no longer a refusal: it selects the
+        // reference-only mode (open proceeds, `reference_only = true`).
         assert!(
-            decode_tier_refusal(1, 0).is_some(),
-            "tier 1 is below the gate"
+            reference_only_required(REFERENCE_ONLY_ALLOCATIONS_REQUIRED),
+            "flag 0x4 selects reference-only mode"
         );
+        assert!(reference_only_required(
+            REFERENCE_ONLY_ALLOCATIONS_REQUIRED | 1 | 2 | 8
+        ));
+        assert!(!reference_only_required(0));
         assert!(
-            decode_tier_refusal(2, REFERENCE_ONLY_ALLOCATIONS_REQUIRED).is_some(),
-            "reference-only allocations are not implemented by this session"
-        );
-        assert!(decode_tier_refusal(3, REFERENCE_ONLY_ALLOCATIONS_REQUIRED).is_some());
-        assert_eq!(decode_tier_refusal(2, 0), None);
-        assert_eq!(
-            decode_tier_refusal(3, 1 | 2 | 8),
-            None,
-            "alignment/post-processing/resolution-change flags are accepted"
+            !reference_only_required(1 | 2 | 8),
+            "alignment/post-processing/resolution-change flags do not select \
+             reference-only mode"
         );
     }
 
