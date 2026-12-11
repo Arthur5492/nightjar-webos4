@@ -47,7 +47,8 @@
 //! slot mirror: the reference frame's `frame_type`, order hint and saved
 //! order hints plus its `disable_frame_end_update_cdf`/`segmentation_enabled`
 //! flags are recorded when the reference was refreshed; `RefFrameSignBias` is
-//! the *current* frame's per-name relation (as cros computes it).
+//! the reference picture's own stored sign-bias mask bit for its slot (stored
+//! at refresh, as FFmpeg stores `ref_frame_sign_bias_mask` per picture).
 //!
 //! Bitstream packing: the frame-header OBU is packed first at offset 0
 //! (`frame_header_offset`), then each standalone tile-group OBU verbatim in
@@ -252,6 +253,25 @@ fn frame_type_raw(frame_type: Av1FrameType) -> u8 {
 /// pre-refresh snapshot (`None` — never refreshed — reads 0).
 fn order_hints_u8(frame: &Av1FrameInfo) -> [u8; 8] {
     std::array::from_fn(|slot| frame.slot_order_hints[slot].map_or(0, |hint| hint as u8))
+}
+
+/// A frame's `ref_frame_sign_bias[8]` packed as a bitmask (bit per reference
+/// name), stored on the refreshed slot entry at `apply_refresh`.
+fn sign_bias_mask(frame: &Av1FrameInfo) -> u8 {
+    frame
+        .ref_frame_sign_bias
+        .iter()
+        .enumerate()
+        .fold(
+            0u8,
+            |mask, (name, &bias)| if bias { mask | (1 << name) } else { mask },
+        )
+}
+
+/// The sign bias a reference entry hands the driver: the stored mask's bit for
+/// the AV1 slot naming the reference picture.
+fn stored_sign_bias(mask: u8, av1_slot: usize) -> u8 {
+    (mask >> av1_slot) & 1
 }
 
 /// The layout a pooled image enters at session open: DPB images are bound as
@@ -540,9 +560,13 @@ impl OwnedStdAv1Picture {
             flags: loop_flags,
             loop_filter_level: frame.loop_filter.loop_filter_level,
             loop_filter_sharpness: frame.loop_filter.loop_filter_sharpness,
-            update_ref_delta: u8::from(frame.loop_filter.loop_filter_delta_enabled),
+            // The parser carries no `update_ref_delta`/`update_mode_delta`
+            // (distinct AV1 syntax from `loop_filter_delta_enabled`/`update`
+            // above, which stay in the flags): both stay 0, as FFmpeg leaves
+            // them, rather than mirroring the delta-enabled flags into them.
+            update_ref_delta: 0,
             loop_filter_ref_deltas: frame.loop_filter.loop_filter_ref_deltas,
-            update_mode_delta: u8::from(frame.loop_filter.loop_filter_delta_update),
+            update_mode_delta: 0,
             loop_filter_mode_deltas: frame.loop_filter.loop_filter_mode_deltas,
         };
         let link_cdef = params.enable_cdef;
@@ -962,6 +986,11 @@ struct Av1SlotEntry {
     saved_order_hints: [u8; 8],
     disable_frame_end_update_cdf: bool,
     segmentation_enabled: bool,
+    /// This picture's own `ref_frame_sign_bias` mask (bit per reference name),
+    /// stored at refresh: a later reference info for this slot reads its bit,
+    /// never the later current frame's bias (FFmpeg stores the same per-picture
+    /// `ref_frame_sign_bias_mask`).
+    ref_frame_sign_bias_mask: u8,
 }
 
 /// The AV1 reference-slot mirror: AV1 slots 0..8 (several may name the same
@@ -1069,6 +1098,7 @@ impl Av1SlotMirror {
     /// hint, type, saved (pre-refresh) order hints and reference flags.
     pub fn apply_refresh(&mut self, frame: &Av1FrameInfo, dpb: usize) {
         let saved = order_hints_u8(frame);
+        let mask = sign_bias_mask(frame);
         for slot in 0..8 {
             if (frame.refresh_frame_flags >> slot) & 1 == 1 {
                 self.slots[slot] = Some(Av1SlotEntry {
@@ -1078,6 +1108,7 @@ impl Av1SlotMirror {
                     saved_order_hints: saved,
                     disable_frame_end_update_cdf: frame.disable_frame_end_update_cdf,
                     segmentation_enabled: frame.segmentation.segmentation_enabled,
+                    ref_frame_sign_bias_mask: mask,
                 });
             }
         }
@@ -2143,8 +2174,9 @@ impl Session {
         let ref_dpbs = self.slot_mirror.reference_dpbs(&info.frame);
         let setup_dpb = self.slot_mirror.allocate(&info.frame, &ref_dpbs)?;
         // Reference infos, one per distinct DPB image, in name order. The
-        // sign bias is this frame's relation to that slot (first name naming
-        // the image); the rest is the reference's tracked state.
+        // sign bias is the reference picture's own stored mask bit for its
+        // slot (stored at refresh), not this frame's relation to it; the rest
+        // is likewise the reference's tracked state.
         let mut std_references: Vec<StdVideoDecodeAV1ReferenceInfo> = Vec::new();
         let mut dpb_slot_infos: Vec<vk::VideoDecodeAV1DpbSlotInfoKHR> = Vec::new();
         let mut resources: Vec<vk::VideoPictureResourceInfoKHR<'static>> = Vec::new();
@@ -2167,7 +2199,7 @@ impl Session {
             std_references.push(StdVideoDecodeAV1ReferenceInfo {
                 flags,
                 frame_type: entry.frame_type,
-                RefFrameSignBias: u8::from(info.frame.ref_frame_sign_bias[name]),
+                RefFrameSignBias: stored_sign_bias(entry.ref_frame_sign_bias_mask, av1_slot),
                 OrderHint: entry.order_hint as u8,
                 SavedOrderHints: entry.saved_order_hints,
             });
@@ -2508,7 +2540,7 @@ impl Session {
                         image,
                         plane0,
                         vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_READ_KHR,
+                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
                         vk::PipelineStageFlags2::COPY,
                         vk::AccessFlags2::TRANSFER_READ,
                         vk::ImageLayout::VIDEO_DECODE_DST_KHR,
@@ -2694,6 +2726,43 @@ mod tests {
             reference.flags.segmentation_enabled(),
             u32::from(entry.segmentation_enabled)
         );
+    }
+
+    #[test]
+    fn sign_bias_is_stored_at_refresh_and_read_from_the_entry() {
+        let (_au, info) = first_picture();
+        let mut frame = info.frame.clone();
+        frame.ref_frame_sign_bias = [false, false, true, false, false, false, false, false];
+        assert_eq!(sign_bias_mask(&frame), 0b0000_0100);
+        let mut mirror = Av1SlotMirror::new(4);
+        mirror.apply_refresh(&frame, 2);
+        let entry = mirror.entry(2).expect("the picture refreshed slot 2");
+        assert_eq!(entry.ref_frame_sign_bias_mask, 0b0000_0100);
+        // A later current frame whose own bias for name 2 is clear still reads
+        // the reference's stored bit — the entry, not the current frame.
+        let mut later = info.frame.clone();
+        later.ref_frame_sign_bias = [false; 8];
+        assert_eq!(stored_sign_bias(entry.ref_frame_sign_bias_mask, 2), 1);
+        assert_eq!(stored_sign_bias(entry.ref_frame_sign_bias_mask, 0), 0);
+        assert!(
+            !later.ref_frame_sign_bias[2],
+            "the later frame's own bias differs; the stored mask wins"
+        );
+    }
+
+    #[test]
+    fn loop_filter_update_deltas_stay_zero() {
+        let (_au, mut info) = first_picture();
+        info.frame.loop_filter.loop_filter_delta_enabled = true;
+        info.frame.loop_filter.loop_filter_delta_update = true;
+        let owned = OwnedStdAv1Picture::build(&info).unwrap();
+        assert_eq!(owned.loop_filter.flags.loop_filter_delta_enabled(), 1);
+        assert_eq!(owned.loop_filter.flags.loop_filter_delta_update(), 1);
+        assert_eq!(
+            owned.loop_filter.update_ref_delta, 0,
+            "update_ref_delta is distinct AV1 syntax the parser does not carry"
+        );
+        assert_eq!(owned.loop_filter.update_mode_delta, 0);
     }
 
     #[test]
