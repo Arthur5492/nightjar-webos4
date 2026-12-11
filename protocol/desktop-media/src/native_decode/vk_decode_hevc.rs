@@ -96,14 +96,14 @@ use super::types::{
     HevcVpsParams, HevcVuiParams,
 };
 use super::vk_decode::{
-    DecodedPicture, DeviceGuard, DeviceOwnership, FreeList, OpenSource, OutputLease, OutputMode,
-    PictureSlot, Probe, SemaphoreGuard, SharedDevice, SlotPool, ValidationDiagnostic,
-    VkDecodeError, WAIT, align_up_usize, color_range, copy_queue_family,
-    describe_component_mapping, destroy_instance_with_validation, dpb_format_features_ok,
-    find_memory_type, format_optimal_features, layered_dpb_required, make_bitstream_buffer,
-    next_session_generation, output_format_features_ok, output_usage_with_storage,
-    plane0_bytes_per_sample, plane0_staging_format, probe_device_general,
-    probe_formats_for_profile, vk_validation_extension_listed,
+    DECODE_RING_DEPTH, DecodeRingSlot, DecodedPicture, DeviceGuard, DeviceOwnership, FreeList,
+    OpenSource, OutputLease, OutputMode, PictureSlot, Probe, RingTracker, SemaphoreGuard,
+    SharedDevice, SlotPool, ValidationDiagnostic, VkDecodeError, WAIT, align_up_usize, color_range,
+    copy_queue_family, describe_component_mapping, destroy_instance_with_validation,
+    dpb_format_features_ok, find_memory_type, format_optimal_features, layered_dpb_required,
+    make_bitstream_buffer, make_decode_ring, next_session_generation, output_format_features_ok,
+    output_usage_with_storage, plane0_bytes_per_sample, plane0_staging_format,
+    probe_device_general, probe_formats_for_profile, vk_validation_extension_listed,
 };
 
 /// Device extensions an owned HEVC session is created with.
@@ -2036,8 +2036,9 @@ struct PictureImageSpec {
 }
 
 /// A live native HEVC Vulkan Video decode session: the probe's chosen device/queue,
-/// the video session + parameters, the DPB/output image pools, one bitstream staging
-/// buffer and one timeline semaphore signalled per picture. Mirrors the H.264
+/// the video session + parameters, the DPB/output image pools, a ring of
+/// command-buffer/fence/bitstream-buffer triples for fully-async submits, and one
+/// timeline semaphore signalled per picture. Mirrors the H.264
 /// `vk_decode::Session`'s shape and contracts (distinct output only, leased images
 /// never reused while outstanding). Not thread-safe; in-order submits.
 pub struct Session {
@@ -2069,10 +2070,22 @@ pub struct Session {
     semaphore_guard: Arc<SemaphoreGuard>,
     signalled: u64,
     pool: vk::CommandPool,
+    /// Synchronous auxiliary command buffer (session reset, pool transitions,
+    /// the verification copy): fence-waited in place, never used for decodes.
     commands: vk::CommandBuffer,
     copy_pool: vk::CommandPool,
     copy_commands: vk::CommandBuffer,
+    /// The auxiliary path's fence (see `commands`).
     fence: vk::Fence,
+    /// The fully-async decode ring (see the H.264 session's): `decode_picture`
+    /// acknowledges submits here without a per-picture CPU wait.
+    ring: Vec<DecodeRingSlot>,
+    /// In-flight accounting for `ring` (see `vk_decode::RingTracker`).
+    tracker: RingTracker,
+    /// DecodeOnly leases parked until the timeline counter passes their
+    /// value: dropping one returns its output slot to the pool for the next
+    /// decode, exactly when the synchronous timeline wait used to release it.
+    pending_returns: std::collections::VecDeque<(u64, Arc<OutputLease>)>,
     dpb_images: Vec<PictureSlot>,
     /// Layered-DPB mode (see `vk_decode::layered_dpb_required`): the single DPB
     /// image's `arrayLayers` is the caps' `maxDpbSlots`.
@@ -2111,6 +2124,8 @@ pub struct Session {
     /// Kept alive for the session: the SPS/PPS structs inside the video session point here.
     #[allow(dead_code)]
     std_params: Box<OwnedStdHevcParams>,
+    /// The open-time bitstream buffer, moved into ring slot 0 at open (null
+    /// handles afterwards; `Drop` skips nulls).
     bitstream_buffer: vk::Buffer,
     bitstream_memory: vk::DeviceMemory,
     bitstream_mapped: *mut u8,
@@ -3012,6 +3027,9 @@ impl Session {
                 copy_pool,
                 copy_commands,
                 fence,
+                ring: Vec::new(),
+                tracker: RingTracker::new(),
+                pending_returns: std::collections::VecDeque::new(),
                 dpb_images: Vec::new(),
                 layered_dpb: layered_dpb_required(probe.capability_flags, probe.decode_flags),
                 layered_array_layers: probe.max_dpb_slots,
@@ -3071,6 +3089,9 @@ impl Session {
                 bitstream_capacity,
                 min_bitstream_size_alignment: probe.min_bitstream_size_alignment.max(1),
             };
+            // The async decode ring before the first-use reset (see the
+            // H.264 session's open).
+            session.open_decode_ring(&mem_props)?;
             // First-use reset on the decode queue before any decode (FFmpeg
             // `decode_reset`; see `vk_decode::Session::open_inner`).
             session.reset_video_session()?;
@@ -3451,17 +3472,21 @@ impl Session {
             .image_view_binding(view)
     }
 
-    /// Decodes one access unit (`au` + its Phase-1 `info`) and waits for its timeline
-    /// value. Reference slots resolve by POC before the picture is placed; every
-    /// derived quantity that can refuse (std picture info, reference resolution,
-    /// packing) is built before the POC table mutates, and the output image is
-    /// reserved before marking, so `PipelineFull`/`MissingReference` leave no trace.
+    /// Decodes one access unit (`au` + its Phase-1 `info`) and acknowledges
+    /// its submit on the async decode ring without waiting for the GPU (the
+    /// lease's timeline value is the presenter's wait; see
+    /// `begin_decode_submit`). Reference slots resolve by POC before the
+    /// picture is placed; every derived quantity that can refuse (std picture
+    /// info, reference resolution, packing) is built before the POC table
+    /// mutates, and the output image is reserved before marking, so
+    /// `PipelineFull`/`MissingReference` leave no trace.
     ///
     /// Returns `Ok(None)` for a picture the bitstream marks not-for-output
     /// (`pic_output_flag` clear): it was decoded and submitted as a
     /// reference exactly like a presented picture, but no lease is handed
-    /// out (the output slot returns to the pool after the timeline wait)
-    /// and the caller must not queue it for presentation.
+    /// out — the lease is parked in `pending_returns` and dropped (returning
+    /// its output slot to the pool) once the timeline counter passes its
+    /// value — and the caller must not queue it for presentation.
     pub fn decode_picture(
         &mut self,
         au: &[u8],
@@ -3497,16 +3522,17 @@ impl Session {
                 self.bitstream_capacity
             ));
         }
+        // Claim the next ring slot before touching its bitstream buffer (see
+        // the H.264 session): poll, and bounded-wait only at ring wrap.
+        let ring_slot = self.begin_decode_submit()?;
         // SAFETY: the staging buffer is ours, host-visible and coherent, and this call is
-        // the only writer; the copy finishes before the submit below.
+        // the only writer; the copy finishes before the submit below. Its slot's
+        // previous submit confirmed above, so no GPU work reads it now.
         unsafe {
-            ptr::copy_nonoverlapping(packed.as_ptr(), self.bitstream_mapped, packed.len());
+            let mapped = self.ring[ring_slot].bitstream_mapped;
+            ptr::copy_nonoverlapping(packed.as_ptr(), mapped, packed.len());
             if padded > packed.len() {
-                ptr::write_bytes(
-                    self.bitstream_mapped.add(packed.len()),
-                    0,
-                    padded - packed.len(),
-                );
+                ptr::write_bytes(mapped.add(packed.len()), 0, padded - packed.len());
             }
         }
         if self.mode != OutputMode::Distinct {
@@ -3596,7 +3622,7 @@ impl Session {
             .std_picture_info(&std_picture)
             .slice_segment_offsets(&slice_offsets);
         let mut decode_info = vk::VideoDecodeInfoKHR::default()
-            .src_buffer(self.bitstream_buffer)
+            .src_buffer(self.ring[ring_slot].bitstream_buffer)
             .src_buffer_offset(0)
             .src_buffer_range(padded as u64)
             .reference_slots(&reference_slots)
@@ -3615,21 +3641,30 @@ impl Session {
             barrier_images.push((image, true, layers));
         }
         barrier_images.push((output_slot.image, false, 1));
-        self.submit_decode(&decode_info, &begin_reference_slots, &barrier_images)?;
+        self.submit_decode(
+            ring_slot,
+            &decode_info,
+            &begin_reference_slots,
+            &barrier_images,
+        )?;
         let value = self.signalled + 1;
         self.signalled = value;
-        self.wait_timeline(value)?;
+        // Acknowledged, not completed (see the H.264 session): confirmed at a
+        // later submit entry by the ring fence.
+        self.tracker.record_submit(value, ring_slot);
         if output_disposition(info) == OutputDisposition::DecodeOnly {
             // Decoded and submitted above (it may serve as a reference),
-            // but the bitstream marks it not-for-output: count it, drop
-            // the lease (returning the output slot to the pool now that
-            // the timeline wait has passed), and hand back no picture.
+            // but the bitstream marks it not-for-output: count it, park the
+            // lease until the timeline counter passes `value` (its slot
+            // returns to the pool then, as the old post-wait drop did), and
+            // hand back no picture.
             self.not_for_output += 1;
             eprintln!(
                 "nightjar vk_decode_hevc: POC {} decoded with pic_output_flag \
                  clear (not-for-output #{})",
                 info.poc, self.not_for_output
             );
+            self.pending_returns.push_back((value, lease));
             return Ok(None);
         }
         Ok(Some(DecodedPicture {
@@ -3638,6 +3673,118 @@ impl Session {
             semaphore_value: value,
             lease,
         }))
+    }
+
+    /// Builds the async decode ring at open (see the H.264 session's).
+    fn open_decode_ring(&mut self, mem_props: &vk::PhysicalDeviceMemoryProperties) -> Result<()> {
+        let legacy = (
+            std::mem::replace(&mut self.bitstream_buffer, vk::Buffer::null()),
+            std::mem::replace(&mut self.bitstream_memory, vk::DeviceMemory::null()),
+            std::mem::replace(&mut self.bitstream_mapped, ptr::null_mut()),
+        );
+        // SAFETY: this session's device/pool/mem_props pair; the returned
+        // slots are freed by `Drop`.
+        self.ring = unsafe {
+            make_decode_ring(
+                &self.device,
+                self.pool,
+                mem_props,
+                self.bitstream_capacity,
+                legacy,
+            )
+            .map_err(VkHevcDecodeError::from)?
+        };
+        Ok(())
+    }
+
+    /// Drops every parked DecodeOnly lease whose timeline value the semaphore
+    /// counter has passed (`vkGetSemaphoreCounterValue`): dropping returns
+    /// its output slot to the pool. A counter-query error (device loss
+    /// included) is fatal.
+    fn drain_pending_returns(&mut self) -> Result<()> {
+        if self.pending_returns.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: plain Vulkan call on this session's timeline semaphore.
+        let counter = unsafe { self.device.get_semaphore_counter_value(self.semaphore) }
+            .map_err(VkHevcDecodeError::Vulkan)?;
+        while let Some(&(value, _)) = self.pending_returns.front() {
+            if value > counter {
+                break;
+            }
+            let _ = self.pending_returns.pop_front();
+        }
+        Ok(())
+    }
+
+    /// Non-blocking health poll (submit entry): probes every outstanding ring
+    /// fence, advances the confirmed count over the signalled prefix, and
+    /// drains parked DecodeOnly leases the timeline counter has passed. A
+    /// fence-status or counter error (device loss included) is fatal here, at
+    /// most one ring-depth of frames after it happened.
+    fn poll_ring(&mut self) -> Result<u64> {
+        let slots = self.tracker.outstanding_slots();
+        if !slots.is_empty() {
+            let mut statuses = Vec::with_capacity(slots.len());
+            for slot in slots {
+                // SAFETY: plain Vulkan call on this session's ring fence.
+                statuses.push(
+                    unsafe { self.device.get_fence_status(self.ring[slot].fence) }
+                        .map_err(VkHevcDecodeError::Vulkan)?,
+                );
+            }
+            self.tracker.advance(&statuses);
+        }
+        self.drain_pending_returns()?;
+        Ok(self.tracker.confirmed())
+    }
+
+    /// How many decodes the GPU has confirmed complete, after a non-blocking
+    /// poll. Pipeline stall accounting keys off this, not submit returns.
+    pub fn confirmed_decoded(&mut self) -> Result<u64> {
+        self.poll_ring()
+    }
+
+    /// Bounded wait for one ring slot's fence (ring wrap / drain only). Never
+    /// called under `queue_lock`.
+    fn wait_ring_fence(&self, slot: usize) -> Result<()> {
+        // SAFETY: plain Vulkan call on this session's ring fence.
+        unsafe {
+            match self.device.wait_for_fences(
+                &[self.ring[slot].fence],
+                true,
+                WAIT.as_nanos() as u64,
+            ) {
+                Ok(()) => Ok(()),
+                Err(vk::Result::TIMEOUT) => Err(VkHevcDecodeError::FenceTimeout),
+                Err(e) => Err(VkHevcDecodeError::Vulkan(e)),
+            }
+        }
+    }
+
+    /// Submit-entry gate for one decode (see the H.264 session's): poll, then
+    /// bounded-wait only at ring wrap. Returns the slot to record into.
+    fn begin_decode_submit(&mut self) -> Result<usize> {
+        self.poll_ring()?;
+        while self.tracker.outstanding_len() >= DECODE_RING_DEPTH {
+            let (_, slot) = self
+                .tracker
+                .front()
+                .expect("a full ring has an oldest submit");
+            self.wait_ring_fence(slot)?;
+            self.poll_ring()?;
+        }
+        Ok(self.tracker.next_slot())
+    }
+
+    /// Bounded-wait every outstanding ring fence, then drain parked leases
+    /// (the verification readback runs synchronously; see the H.264 session).
+    fn drain_ring(&mut self) -> Result<()> {
+        while let Some((_, slot)) = self.tracker.front() {
+            self.wait_ring_fence(slot)?;
+            self.tracker.advance(&[true]);
+        }
+        self.drain_pending_returns()
     }
 
     /// First-use reset (FFmpeg `decode_reset`,
@@ -3677,21 +3824,23 @@ impl Session {
         }
     }
 
-    /// Records barriers + begin/decode/end on the session command buffer and
-    /// submits it, signalling the timeline semaphore one past
-    /// [`Session::signalled`]. `barrier_images` are `(image, is_dpb,
-    /// layer_count)` triples (`true` = DPB-role image); duplicates by image
-    /// handle are dropped here.
+    /// Records barriers + begin/decode/end on ring `slot`'s command buffer
+    /// and submits it, signalling the timeline semaphore one past
+    /// [`Session::signalled`], without waiting for the fence (see the H.264
+    /// session's). `barrier_images` are `(image, is_dpb, layer_count)`
+    /// triples (`true` = DPB-role image); duplicates by image handle are
+    /// dropped here.
     fn submit_decode(
         &mut self,
+        slot: usize,
         decode_info: &vk::VideoDecodeInfoKHR<'_>,
         reference_slots: &[vk::VideoReferenceSlotInfoKHR<'_>],
         barrier_images: &[(vk::Image, bool, u32)],
     ) -> Result<()> {
-        // SAFETY: plain Vulkan calls on this session's handles; the command buffer is
-        // reset and re-recorded only after the previous submit's fence completed.
+        // SAFETY: plain Vulkan calls on this session's handles; the ring
+        // slot was proven free by `begin_decode_submit` before staging.
         unsafe {
-            let commands = self.commands;
+            let commands = self.ring[slot].commands;
             self.device
                 .reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
             self.device.begin_command_buffer(
@@ -3773,9 +3922,9 @@ impl Session {
             let submit = vk::SubmitInfo2::default()
                 .command_buffer_infos(&buffers)
                 .signal_semaphore_infos(&signals);
-            self.device.reset_fences(&[self.fence])?;
-            self.submit2(self.queue, &[submit], self.fence)?;
-            self.wait_fence()?;
+            let fence = self.ring[slot].fence;
+            self.device.reset_fences(&[fence])?;
+            self.submit2(self.queue, &[submit], fence)?;
             Ok(())
         }
     }
@@ -3853,6 +4002,10 @@ impl Session {
     /// 8-bit, 2-byte (16-bit, samples in the high bits) for 10-bit — the layout an FFmpeg
     /// P010 software plane 0 has in memory, rows tight here, linesize-padded there.
     pub fn copy_plane0_to_host(&mut self, image: vk::Image) -> Result<Vec<u8>> {
+        // Synchronous readback drains the async ring first (see the H.264
+        // session): the copy races nothing still decoding, and parked
+        // DecodeOnly leases return before the copy reuses output slots.
+        self.drain_ring()?;
         let (width, height) = (self.coded.width, self.coded.height);
         let (display_width, display_height) = (self.display.0 as usize, self.display.1 as usize);
         let sample_bytes = plane0_bytes_per_sample(self.output_format);
@@ -4246,10 +4399,33 @@ impl Drop for Session {
         // in reverse creation order (the H.264 session's Drop, adapted).
         let _ = self.wait_timeline(self.signalled);
         let _ = self.wait_fence();
+        for slot in &self.ring {
+            // SAFETY: plain Vulkan call on this session's ring fence.
+            let _ = unsafe {
+                self.device
+                    .wait_for_fences(&[slot.fence], true, WAIT.as_nanos() as u64)
+            };
+        }
         unsafe {
-            self.device.unmap_memory(self.bitstream_memory);
-            self.device.destroy_buffer(self.bitstream_buffer, None);
-            self.device.free_memory(self.bitstream_memory, None);
+            // Ring slots (see the H.264 session's Drop); parked DecodeOnly
+            // leases in `pending_returns` drop with this struct's fields,
+            // returning their slots after the pools below cleared.
+            let ring_commands: Vec<vk::CommandBuffer> =
+                self.ring.iter().map(|slot| slot.commands).collect();
+            for slot in self.ring.drain(..) {
+                self.device.unmap_memory(slot.bitstream_memory);
+                self.device.destroy_buffer(slot.bitstream_buffer, None);
+                self.device.free_memory(slot.bitstream_memory, None);
+                self.device.destroy_fence(slot.fence, None);
+            }
+            if !ring_commands.is_empty() {
+                self.device.free_command_buffers(self.pool, &ring_commands);
+            }
+            if !self.bitstream_mapped.is_null() {
+                self.device.unmap_memory(self.bitstream_memory);
+                self.device.destroy_buffer(self.bitstream_buffer, None);
+                self.device.free_memory(self.bitstream_memory, None);
+            }
             // Session-owned DPB images and free output slots die here; leased output
             // slots survive with their leases (their images, the timeline semaphore
             // and an owned device are destroyed by their guards at the last drop).
@@ -5916,20 +6092,19 @@ mod tests {
 
     /// Decode-latency bench (timing only, no pixel/hash assertion): opens the
     /// session exactly like the gate above, runs one untimed full-clip warmup
-    /// pass, then times five full-clip passes. Per timed AU the interval is
-    /// `Instant` immediately before `Session::decode_picture` to immediately
-    /// after it returns, so on this API it includes everything that call does —
-    /// fingerprint check, std-picture building, reference resolution, slice
-    /// packing/staging copy, command recording, the video-decode submit and
-    /// its in-call timeline-semaphore wait (`wait_timeline`) — i.e.
-    /// submit-to-completion (also for a not-for-output picture, which returns
-    /// `Ok(None)` after the same wait; its interval still counts). It excludes
-    /// the Phase-1 parse (before the interval opens), the gate's plane-0 host
-    /// copy (not done here) and the lease drop (elapsed is taken before the
-    /// drop, which only then recycles the output slot as in the gate). A fresh
-    /// parser per pass replays the gate's parse sequence identically; the
-    /// first AU's IDR clears the session POC table. NEVER RUN HERE: this host
-    /// is banned from Vulkan decode execution (see the module header).
+    /// pass, then times five full-clip passes. Per timed AU it reports both
+    /// halves of the asynchronous submit (see the H.264 bench): `submit_us`
+    /// is the interval before `Session::decode_picture` to its return (no
+    /// in-call wait any more), and `ready_us` extends the same start to an
+    /// explicit bench-only `wait_timeline` — on the lease's value, or on the
+    /// session's last signalled value for a not-for-output `Ok(None)` AU
+    /// (its intervals still count). `throughput_au_s` is the timed AUs over
+    /// the wall clock of the five timed passes. It excludes the Phase-1
+    /// parse (before the interval opens), the gate's plane-0 host copy (not
+    /// done here) and the lease drop. A fresh parser per pass replays the
+    /// gate's parse sequence identically; the first AU's IDR clears the
+    /// session POC table. NEVER RUN HERE: this host is banned from Vulkan
+    /// decode execution (see the module header).
     #[test]
     #[ignore = "needs a GPU with VK_KHR_video_decode_queue + VK_KHR_video_decode_h265; \
                 run with --ignored --nocapture on a suitable host (never the banned one)"]
@@ -5961,8 +6136,10 @@ mod tests {
                 drop(decoded);
             }
         }
-        let mut all = Vec::new();
-        let mut no_first = Vec::new();
+        let mut submit_all = Vec::new();
+        let mut submit_no_first = Vec::new();
+        let mut ready_all = Vec::new();
+        let timed_start = Instant::now();
         for _pass in 0..5 {
             let mut parser = HevcParser::new();
             for (index, au) in samples.iter().enumerate() {
@@ -5973,26 +6150,43 @@ mod tests {
                 let decoded = session
                     .decode_picture(au, &info)
                     .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
-                let elapsed = start.elapsed();
+                // submit_us: `decode_picture` return (async acknowledgement).
+                let submit_elapsed = start.elapsed();
+                // ready_us: explicit bench-only wait for GPU completion.
+                let ready_value = decoded
+                    .as_ref()
+                    .map_or(session.signalled, |picture| picture.semaphore_value);
+                session
+                    .wait_timeline(ready_value)
+                    .unwrap_or_else(|e| panic!("bench ready wait AU {index}: {e}"));
+                let ready_elapsed = start.elapsed();
                 drop(decoded);
-                all.push(elapsed);
+                submit_all.push(submit_elapsed);
+                ready_all.push(ready_elapsed);
                 if index > 0 {
-                    no_first.push(elapsed);
+                    submit_no_first.push(submit_elapsed);
                 }
             }
         }
-        let (median, p95, mean) = bench_stats(&all);
-        let (median_no_first, ..) = bench_stats(&no_first);
+        let timed_wall = timed_start.elapsed();
+        let (median, p95, mean) = bench_stats(&submit_all);
+        let (median_no_first, ..) = bench_stats(&submit_no_first);
+        let (ready_median, ready_p95, ready_mean) = bench_stats(&ready_all);
+        let throughput = submit_all.len() as f64 / timed_wall.as_secs_f64();
         eprintln!(
             "BENCH gpu_bench_hevc_vk_decode_latency codec=hevc api=vk au_per_pass={} \
              passes=5 au_timed={} median_ms={:.3} p95_ms={:.3} mean_ms={:.3} \
-             median_no_first_ms={:.3}",
+             median_no_first_ms={:.3} ready_median_ms={:.3} ready_p95_ms={:.3} \
+             ready_mean_ms={:.3} throughput_au_s={throughput:.1}",
             samples.len(),
-            all.len(),
+            submit_all.len(),
             median.as_secs_f64() * 1_000.0,
             p95.as_secs_f64() * 1_000.0,
             mean.as_secs_f64() * 1_000.0,
             median_no_first.as_secs_f64() * 1_000.0,
+            ready_median.as_secs_f64() * 1_000.0,
+            ready_p95.as_secs_f64() * 1_000.0,
+            ready_mean.as_secs_f64() * 1_000.0,
         );
     }
 

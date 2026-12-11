@@ -274,6 +274,214 @@ pub(super) fn plane0_staging_format(format: vk::Format) -> vk::Format {
 /// Per-picture timeline wait, matching the verification gate's bound.
 pub(super) const WAIT: Duration = Duration::from_secs(5);
 
+/// Depth of the fully-async decode ring: command buffer + fence + bitstream
+/// buffer per slot, so up to this many decode submits may be in flight on the
+/// GPU while the CPU acknowledges each submit and moves on. A slot is only
+/// re-recorded (or its bitstream buffer overwritten) after its fence has been
+/// waited at ring wrap — the single bounded CPU wait left on the submit path.
+pub(super) const DECODE_RING_DEPTH: usize = 3;
+
+/// One slot of the async decode ring: everything one in-flight decode submit
+/// touches that the next submit must not overwrite until its fence signals —
+/// the recorded command buffer, its submission fence, and the mapped
+/// bitstream staging buffer the GPU reads while decoding.
+pub(super) struct DecodeRingSlot {
+    pub(super) commands: vk::CommandBuffer,
+    pub(super) fence: vk::Fence,
+    pub(super) bitstream_buffer: vk::Buffer,
+    pub(super) bitstream_memory: vk::DeviceMemory,
+    pub(super) bitstream_mapped: *mut u8,
+}
+
+/// Pure in-flight accounting for the async decode ring, shared by the three
+/// codec sessions (their submit plumbing mirrors each other): which ring slot
+/// the next submit takes, which submits are still outstanding (oldest first,
+/// with the slot each used), and how many submits the GPU has *confirmed*
+/// complete (their fences signalled, probed non-blockingly at submit entry).
+/// `confirmed` is what pipeline stall accounting keys off: a submit returning
+/// no longer proves the GPU finished anything.
+#[derive(Debug, Default)]
+pub(super) struct RingTracker {
+    next_slot: usize,
+    confirmed: u64,
+    outstanding: std::collections::VecDeque<(u64, usize)>,
+}
+
+impl RingTracker {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Submits the GPU has confirmed complete so far.
+    pub(super) fn confirmed(&self) -> u64 {
+        self.confirmed
+    }
+
+    /// Submits recorded but not yet fence-confirmed.
+    pub(super) fn outstanding_len(&self) -> usize {
+        self.outstanding.len()
+    }
+
+    /// The ring slot the next submit takes.
+    pub(super) fn next_slot(&self) -> usize {
+        self.next_slot
+    }
+
+    /// The oldest outstanding `(timeline value, ring slot)`, if any.
+    pub(super) fn front(&self) -> Option<(u64, usize)> {
+        self.outstanding.front().copied()
+    }
+
+    /// The ring slots of every outstanding submit, oldest first (the order
+    /// their fences must be probed in).
+    pub(super) fn outstanding_slots(&self) -> Vec<usize> {
+        self.outstanding.iter().map(|&(_, slot)| slot).collect()
+    }
+
+    /// Records one acknowledged submit (its timeline `value` on ring `slot`):
+    /// the ring advances to the following slot.
+    pub(super) fn record_submit(&mut self, value: u64, slot: usize) {
+        self.outstanding.push_back((value, slot));
+        self.next_slot = (slot + 1) % DECODE_RING_DEPTH;
+    }
+
+    /// Advances the confirmed count over the longest signalled prefix of
+    /// `statuses` (one entry per outstanding submit, oldest first): an
+    /// un-signalled fence stops the advance even if a later fence already
+    /// signalled, because submits on one queue complete in order and anything
+    /// past the gap is not yet provably finished. Returns the new count.
+    pub(super) fn advance(&mut self, statuses: &[bool]) -> u64 {
+        for &signalled in statuses {
+            if !signalled {
+                break;
+            }
+            self.outstanding.pop_front();
+            self.confirmed += 1;
+        }
+        self.confirmed
+    }
+
+    /// Records a submit that completed synchronously on the CPU (the AV1
+    /// show-existing copy, whose submits are fence-waited in place): its
+    /// timeline `value` is the next confirmed count, with nothing outstanding.
+    pub(super) fn note_synchronous(&mut self, value: u64) {
+        debug_assert!(
+            self.outstanding.is_empty(),
+            "synchronous completion with ring submits outstanding"
+        );
+        debug_assert_eq!(value, self.confirmed + 1);
+        self.confirmed = value;
+    }
+}
+
+/// Allocates the async decode ring on `pool`: `DECODE_RING_DEPTH` command
+/// buffers and fences plus one bitstream buffer per slot (slot 0 reuses
+/// `legacy_bitstream`, made at open). On any failure every handle allocated
+/// here — the legacy bitstream included — is destroyed before the error
+/// returns, so the caller retains nothing it cannot account for.
+///
+/// # Safety
+/// `device`/`pool`/`mem_props` must belong together; the returned slots are
+/// freed by the owning session's `Drop`.
+pub(super) unsafe fn make_decode_ring(
+    device: &ash::Device,
+    pool: vk::CommandPool,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    bitstream_capacity: usize,
+    legacy_bitstream: (vk::Buffer, vk::DeviceMemory, *mut u8),
+) -> Result<Vec<DecodeRingSlot>> {
+    // SAFETY: Caller guarantees the device/pool/mem_props pairing.
+    unsafe {
+        let destroy_bitstream = |buffer: vk::Buffer, memory: vk::DeviceMemory, mapped: *mut u8| {
+            if !mapped.is_null() {
+                device.unmap_memory(memory);
+            }
+            if buffer != vk::Buffer::null() {
+                device.destroy_buffer(buffer, None);
+            }
+            if memory != vk::DeviceMemory::null() {
+                device.free_memory(memory, None);
+            }
+        };
+        let commands = match device.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(DECODE_RING_DEPTH as u32),
+        ) {
+            Ok(buffers) if buffers.len() == DECODE_RING_DEPTH => buffers,
+            Ok(_) => {
+                let (buffer, memory, mapped) = legacy_bitstream;
+                destroy_bitstream(buffer, memory, mapped);
+                return Err(VkDecodeError::Unsupported(
+                    "the driver allocated fewer command buffers than the decode ring needs".into(),
+                ));
+            }
+            Err(e) => {
+                let (buffer, memory, mapped) = legacy_bitstream;
+                destroy_bitstream(buffer, memory, mapped);
+                return Err(VkDecodeError::Vulkan(e));
+            }
+        };
+        let mut fences: Vec<vk::Fence> = Vec::with_capacity(DECODE_RING_DEPTH);
+        let mut failure: Option<VkDecodeError> = None;
+        for _ in 0..DECODE_RING_DEPTH {
+            match device.create_fence(&vk::FenceCreateInfo::default(), None) {
+                Ok(fence) => fences.push(fence),
+                Err(e) => {
+                    failure = Some(VkDecodeError::Vulkan(e));
+                    break;
+                }
+            }
+        }
+        let mut bitstreams: Vec<(vk::Buffer, vk::DeviceMemory, *mut u8)> =
+            Vec::with_capacity(DECODE_RING_DEPTH - 1);
+        if failure.is_none() {
+            for _ in 1..DECODE_RING_DEPTH {
+                match make_bitstream_buffer(device, mem_props, bitstream_capacity) {
+                    Ok(bitstream) => bitstreams.push(bitstream),
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(error) = failure {
+            for (buffer, memory, mapped) in bitstreams {
+                destroy_bitstream(buffer, memory, mapped);
+            }
+            let (buffer, memory, mapped) = legacy_bitstream;
+            destroy_bitstream(buffer, memory, mapped);
+            for fence in fences {
+                device.destroy_fence(fence, None);
+            }
+            device.free_command_buffers(pool, &commands);
+            return Err(error);
+        }
+        let (buffer0, memory0, mapped0) = legacy_bitstream;
+        let mut slots = Vec::with_capacity(DECODE_RING_DEPTH);
+        slots.push(DecodeRingSlot {
+            commands: commands[0],
+            fence: fences[0],
+            bitstream_buffer: buffer0,
+            bitstream_memory: memory0,
+            bitstream_mapped: mapped0,
+        });
+        for index in 1..DECODE_RING_DEPTH {
+            let (buffer, memory, mapped) = bitstreams[index - 1];
+            slots.push(DecodeRingSlot {
+                commands: commands[index],
+                fence: fences[index],
+                bitstream_buffer: buffer,
+                bitstream_memory: memory,
+                bitstream_mapped: mapped,
+            });
+        }
+        Ok(slots)
+    }
+}
+
 /// Why a Vulkan Video session could not be opened or a picture could not be decoded.
 #[derive(Debug)]
 pub enum VkDecodeError {
@@ -1469,9 +1677,10 @@ fn pack_slice_ranges(au: &[u8], info: &PictureInfo, out: &mut Vec<u8>) -> Result
 }
 
 /// A live Vulkan Video H.264 decode session: the probe's chosen device/queue, the video
-/// session + parameters, the DPB/output image pools, one bitstream staging buffer and one
+/// session + parameters, the DPB/output image pools, a ring of
+/// command-buffer/fence/bitstream-buffer triples for fully-async submits, and one
 /// timeline semaphore signalled per picture. Not thread-safe; one session per stream,
-/// in-order submits (the verification path waits for each picture before the next).
+/// in-order submits (the verification readback drains the ring before copying).
 pub struct Session {
     instance: ash::Instance,
     /// Last-owner device destructor (see [`DeviceGuard`]): for an owned session it holds
@@ -1499,10 +1708,21 @@ pub struct Session {
     semaphore_guard: Arc<SemaphoreGuard>,
     signalled: u64,
     pool: vk::CommandPool,
+    /// Synchronous auxiliary command buffer (session reset, pool transitions,
+    /// the verification copy, the AV1 show-existing copy): its submits are
+    /// fence-waited in place, unlike the async decode ring's. Decode submits
+    /// never record here.
     commands: vk::CommandBuffer,
     copy_pool: vk::CommandPool,
     copy_commands: vk::CommandBuffer,
+    /// The auxiliary path's fence (see `commands`).
     fence: vk::Fence,
+    /// The fully-async decode ring (filled by `open_decode_ring` at open):
+    /// one command buffer, fence and bitstream buffer per in-flight slot, so
+    /// `decode_picture` acknowledges submits without a per-picture CPU wait.
+    ring: Vec<DecodeRingSlot>,
+    /// In-flight accounting for `ring` (see `RingTracker`).
+    tracker: RingTracker,
     /// DPB pool images: one per slot in separate mode; exactly one layered
     /// image (`arrayLayers = layered_array_layers`, one 2D-array view) in
     /// layered mode, addressed per slot by `dpb_view_and_layer`.
@@ -1547,6 +1767,9 @@ pub struct Session {
     std_params: Box<OwnedStdParams>,
     sps_id: u8,
     pps_id: u8,
+    /// The open-time bitstream buffer, moved into ring slot 0 by
+    /// `open_decode_ring` (null handles afterwards; `Drop` skips nulls, so a
+    /// session whose ring never built still frees exactly this buffer once).
     bitstream_buffer: vk::Buffer,
     bitstream_memory: vk::DeviceMemory,
     bitstream_mapped: *mut u8,
@@ -2481,6 +2704,8 @@ impl Session {
                 copy_pool,
                 copy_commands,
                 fence,
+                ring: Vec::new(),
+                tracker: RingTracker::new(),
                 dpb_images: Vec::new(),
                 layered_dpb: layered_dpb_required(probe.capability_flags, probe.decode_flags),
                 layered_array_layers: probe.max_dpb_slots,
@@ -2544,6 +2769,10 @@ impl Session {
                 bitstream_capacity,
                 min_bitstream_size_alignment: probe.min_bitstream_size_alignment.max(1),
             };
+            // The async decode ring (command buffers, fences, per-slot
+            // bitstream buffers) before the first-use reset: its slot 0 takes
+            // the open-time bitstream buffer above.
+            session.open_decode_ring(&mem_props)?;
             // First-use reset on the decode queue before any decode (FFmpeg
             // `decode_reset`, `libavcodec/vulkan_decode.c:1468-1472` calls it
             // at session init): begin/control(RESET)/end, submitted and waited.
@@ -2946,8 +3175,11 @@ impl Session {
             .image_view_binding(view)
     }
 
-    /// Decodes one access unit (`au` + its Phase-1 `info`) and waits for its timeline
-    /// value. Reference lists are Phase 1's DPB defaults for this picture; the picture is
+    /// Decodes one access unit (`au` + its Phase-1 `info`) and acknowledges its
+    /// submit without waiting for the GPU: the submit rides the async decode
+    /// ring and its lease carries the timeline value the presenter waits on
+    /// (see `begin_decode_submit` for the one bounded wait left, at ring wrap).
+    /// Reference lists are Phase 1's DPB defaults for this picture; the picture is
     /// placed in the DPB after its lists are taken, matching the stateless contract.
     pub fn decode_picture(&mut self, au: &[u8], info: &PictureInfo) -> Result<DecodedPicture> {
         let h264 = info.params.h264.as_ref().ok_or(VkDecodeError::BadParams(
@@ -2977,16 +3209,18 @@ impl Session {
                 self.bitstream_capacity
             ));
         }
+        // Claim the next ring slot before touching its bitstream buffer: the
+        // health poll (and, at ring wrap, the one bounded fence wait) proves
+        // the GPU is done reading that slot's previous access unit.
+        let ring_slot = self.begin_decode_submit()?;
         // SAFETY: the staging buffer is ours, host-visible and coherent, and this call is
-        // the only writer; the copy finishes before the submit below.
+        // the only writer; the copy finishes before the submit below. Its slot's
+        // previous submit confirmed above, so no GPU work reads it now.
         unsafe {
-            ptr::copy_nonoverlapping(packed.as_ptr(), self.bitstream_mapped, packed.len());
+            let mapped = self.ring[ring_slot].bitstream_mapped;
+            ptr::copy_nonoverlapping(packed.as_ptr(), mapped, packed.len());
             if padded > packed.len() {
-                ptr::write_bytes(
-                    self.bitstream_mapped.add(packed.len()),
-                    0,
-                    padded - packed.len(),
-                );
+                ptr::write_bytes(mapped.add(packed.len()), 0, padded - packed.len());
             }
         }
         // Reserve a free output slot before the DPB mutates: a [`VkDecodeError::PipelineFull`]
@@ -3128,7 +3362,7 @@ impl Session {
             .slice_offsets(&slice_offsets);
         // Direct field sets for the fields ash generates no builder for.
         let mut decode_info = vk::VideoDecodeInfoKHR::default()
-            .src_buffer(self.bitstream_buffer)
+            .src_buffer(self.ring[ring_slot].bitstream_buffer)
             .src_buffer_offset(0)
             .src_buffer_range(padded as u64)
             .reference_slots(&reference_slots)
@@ -3147,16 +3381,120 @@ impl Session {
             barrier_images.push((image, true, layers));
         }
         barrier_images.push((output_slot.image, false, 1));
-        self.submit_decode(&decode_info, &begin_reference_slots, &barrier_images)?;
+        self.submit_decode(
+            ring_slot,
+            &decode_info,
+            &begin_reference_slots,
+            &barrier_images,
+        )?;
         let value = self.signalled + 1;
         self.signalled = value;
-        self.wait_timeline(value)?;
+        // Acknowledged, not completed: the ring fence confirms this submit at
+        // a later submit entry (or a drain). The lease's timeline value is
+        // what the presenter waits on before sampling the output image.
+        self.tracker.record_submit(value, ring_slot);
         Ok(DecodedPicture {
             slot: slot_index,
             output_image,
             semaphore_value: value,
             lease,
         })
+    }
+
+    /// Builds the async decode ring at open (see [`make_decode_ring`]): the
+    /// open-time bitstream buffer moves into slot 0, the other slots allocate
+    /// their own. On failure the session's `Drop` frees whatever exists (the
+    /// ring allocation destroys its own partial work, legacy handles nulled).
+    fn open_decode_ring(&mut self, mem_props: &vk::PhysicalDeviceMemoryProperties) -> Result<()> {
+        let legacy = (
+            std::mem::replace(&mut self.bitstream_buffer, vk::Buffer::null()),
+            std::mem::replace(&mut self.bitstream_memory, vk::DeviceMemory::null()),
+            std::mem::replace(&mut self.bitstream_mapped, ptr::null_mut()),
+        );
+        // SAFETY: this session's device/pool/mem_props pair; the returned
+        // slots are freed by `Drop`.
+        self.ring = unsafe {
+            make_decode_ring(
+                &self.device,
+                self.pool,
+                mem_props,
+                self.bitstream_capacity,
+                legacy,
+            )?
+        };
+        Ok(())
+    }
+
+    /// Non-blocking health poll (submit entry): probes every outstanding ring
+    /// fence and advances the confirmed count over the signalled prefix. A
+    /// fence-status error (device loss included) is fatal here, at most one
+    /// ring-depth of frames after it happened. Returns the confirmed count.
+    fn poll_ring(&mut self) -> Result<u64> {
+        let slots = self.tracker.outstanding_slots();
+        if slots.is_empty() {
+            return Ok(self.tracker.confirmed());
+        }
+        let mut statuses = Vec::with_capacity(slots.len());
+        for slot in slots {
+            // SAFETY: plain Vulkan call on this session's ring fence.
+            statuses.push(unsafe { self.device.get_fence_status(self.ring[slot].fence) }?);
+        }
+        Ok(self.tracker.advance(&statuses))
+    }
+
+    /// How many decodes the GPU has confirmed complete (their ring fences
+    /// signalled), after a non-blocking poll. This — not submit returns — is
+    /// the count pipeline stall accounting keys off under async submission.
+    pub fn confirmed_decoded(&mut self) -> Result<u64> {
+        self.poll_ring()
+    }
+
+    /// Bounded wait for one ring slot's fence (ring wrap / drain only). Never
+    /// called under `queue_lock` (submits take it only around `queue_submit2`).
+    fn wait_ring_fence(&self, slot: usize) -> Result<()> {
+        // SAFETY: plain Vulkan call on this session's ring fence.
+        unsafe {
+            match self.device.wait_for_fences(
+                &[self.ring[slot].fence],
+                true,
+                WAIT.as_nanos() as u64,
+            ) {
+                Ok(()) => Ok(()),
+                Err(vk::Result::TIMEOUT) => Err(VkDecodeError::FenceTimeout),
+                Err(e) => Err(VkDecodeError::Vulkan(e)),
+            }
+        }
+    }
+
+    /// Submit-entry gate for one decode: health-poll outstanding fences, then
+    /// — only when the ring is full — bounded-wait the oldest fence so its
+    /// slot (command buffer + bitstream buffer) may be reused. Returns the
+    /// ring slot this submit records into.
+    fn begin_decode_submit(&mut self) -> Result<usize> {
+        self.poll_ring()?;
+        while self.tracker.outstanding_len() >= DECODE_RING_DEPTH {
+            let (_, slot) = self
+                .tracker
+                .front()
+                .expect("a full ring has an oldest submit");
+            self.wait_ring_fence(slot)?;
+            self.poll_ring()?;
+        }
+        Ok(self.tracker.next_slot())
+    }
+
+    /// Bounded-wait every outstanding ring fence, oldest first, confirming
+    /// each as it signals. The verification readback (and AV1's show-existing
+    /// copy) run synchronously: they drain first so their auxiliary submits
+    /// observe completed decode work exactly as the synchronous session did,
+    /// and so no auxiliary submit re-records a command buffer still in flight
+    /// on another queue. Not a submit-path wait.
+    fn drain_ring(&mut self) -> Result<()> {
+        while let Some((_, slot)) = self.tracker.front() {
+            self.wait_ring_fence(slot)?;
+            self.tracker.advance(&[true]);
+        }
+        Ok(())
     }
 
     /// First-use reset (FFmpeg `decode_reset`,
@@ -3196,21 +3534,25 @@ impl Session {
         }
     }
 
-    /// Records barriers + begin/decode/end on the session command buffer and
-    /// submits it, signalling the timeline semaphore one past
-    /// [`Session::signalled`]. `barrier_images` are `(image, is_dpb,
-    /// layer_count)` triples (`true` = DPB-role image); duplicates by image
-    /// handle are dropped here.
+    /// Records barriers + begin/decode/end on ring `slot`'s command buffer
+    /// and submits it, signalling the timeline semaphore one past
+    /// [`Session::signalled`], without waiting for the fence: the caller
+    /// records the submit in the ring tracker, and the slot is re-recorded
+    /// only after its fence is waited at ring wrap (`begin_decode_submit`).
+    /// `barrier_images` are `(image, is_dpb, layer_count)` triples (`true` =
+    /// DPB-role image); duplicates by image handle are dropped here.
     fn submit_decode(
         &mut self,
+        slot: usize,
         decode_info: &vk::VideoDecodeInfoKHR<'_>,
         reference_slots: &[vk::VideoReferenceSlotInfoKHR<'_>],
         barrier_images: &[(vk::Image, bool, u32)],
     ) -> Result<()> {
-        // SAFETY: plain Vulkan calls on this session's handles; the command buffer is
-        // reset and re-recorded only after the previous submit's fence completed.
+        // SAFETY: plain Vulkan calls on this session's handles; the ring
+        // slot's command buffer and fence were proven free (and its fence
+        // resettable) by `begin_decode_submit` before staging.
         unsafe {
-            let commands = self.commands;
+            let commands = self.ring[slot].commands;
             self.device
                 .reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
             self.device.begin_command_buffer(
@@ -3292,9 +3634,11 @@ impl Session {
             let submit = vk::SubmitInfo2::default()
                 .command_buffer_infos(&buffers)
                 .signal_semaphore_infos(&signals);
-            self.device.reset_fences(&[self.fence])?;
-            self.submit2(self.queue, &[submit], self.fence)?;
-            self.wait_fence()?;
+            let fence = self.ring[slot].fence;
+            self.device.reset_fences(&[fence])?;
+            // `queue_lock` is taken only around this call (`submit2`), never
+            // across a wait — there is no wait here any more.
+            self.submit2(self.queue, &[submit], fence)?;
             Ok(())
         }
     }
@@ -3372,6 +3716,12 @@ impl Session {
     /// 8-bit, 2-byte (16-bit, samples in the high bits) for 10-bit — the layout an FFmpeg
     /// P010 software plane 0 has in memory, rows tight here, linesize-padded there.
     pub fn copy_plane0_to_host(&mut self, image: vk::Image) -> Result<Vec<u8>> {
+        // Readback is synchronous by contract (the gate reads pixels the
+        // moment this returns): drain every outstanding decode first — under
+        // async submission the copy below would otherwise race the decode
+        // still writing `image`, and its auxiliary submits share the session
+        // command buffer/fence the ring's submits must not overlap.
+        self.drain_ring()?;
         let (width, height) = (self.coded.width, self.coded.height);
         let (display_width, display_height) = (self.display.0 as usize, self.display.1 as usize);
         let sample_bytes = plane0_bytes_per_sample(self.output_format);
@@ -4370,10 +4720,34 @@ impl Drop for Session {
         // proceed and destroy anyway; a wedged device is lost either way.
         let _ = self.wait_timeline(self.signalled);
         let _ = self.wait_fence();
+        for slot in &self.ring {
+            // SAFETY: plain Vulkan call on this session's ring fence.
+            let _ = unsafe {
+                self.device
+                    .wait_for_fences(&[slot.fence], true, WAIT.as_nanos() as u64)
+            };
+        }
         unsafe {
-            self.device.unmap_memory(self.bitstream_memory);
-            self.device.destroy_buffer(self.bitstream_buffer, None);
-            self.device.free_memory(self.bitstream_memory, None);
+            // Ring slots (bitstream buffer/fence per slot; command buffers
+            // freed together below). The open-time bitstream fields were
+            // moved into slot 0 at open, so they are null here unless the
+            // ring never built — destroy those only when present.
+            let ring_commands: Vec<vk::CommandBuffer> =
+                self.ring.iter().map(|slot| slot.commands).collect();
+            for slot in self.ring.drain(..) {
+                self.device.unmap_memory(slot.bitstream_memory);
+                self.device.destroy_buffer(slot.bitstream_buffer, None);
+                self.device.free_memory(slot.bitstream_memory, None);
+                self.device.destroy_fence(slot.fence, None);
+            }
+            if !ring_commands.is_empty() {
+                self.device.free_command_buffers(self.pool, &ring_commands);
+            }
+            if !self.bitstream_mapped.is_null() {
+                self.device.unmap_memory(self.bitstream_memory);
+                self.device.destroy_buffer(self.bitstream_buffer, None);
+                self.device.free_memory(self.bitstream_memory, None);
+            }
             // DPB images are session-owned and die here (their `PictureSlot` drops
             // destroy the handles); free output slots likewise. Leased output slots
             // are not in the pool — they survive with their leases, and their images,
@@ -4451,6 +4825,42 @@ mod tests {
             pool_initial_layout(false) == vk::ImageLayout::VIDEO_DECODE_DST_KHR,
             "distinct output images are decode destinations"
         );
+    }
+
+    #[test]
+    fn ring_tracker_confirms_only_the_signalled_prefix() {
+        // Async ring accounting: submits acknowledge in order, confirmation
+        // advances only over the signalled prefix (an un-signalled oldest
+        // fence blocks later ones), and the slot rotation frees slot 0 for
+        // the fourth submit once the first confirms — the wrap the submit
+        // path bounded-waits on.
+        let mut tracker = RingTracker::new();
+        assert_eq!(tracker.next_slot(), 0);
+        assert_eq!(tracker.confirmed(), 0);
+        tracker.record_submit(1, tracker.next_slot());
+        tracker.record_submit(2, tracker.next_slot());
+        tracker.record_submit(3, tracker.next_slot());
+        assert_eq!(tracker.outstanding_len(), DECODE_RING_DEPTH);
+        assert_eq!(tracker.next_slot(), 0, "ring wrapped to slot 0");
+        assert_eq!(tracker.front(), Some((1, 0)));
+
+        // Nothing signalled yet: confirmation does not move on submits alone.
+        assert_eq!(tracker.advance(&[false, true, true]), 0);
+        assert_eq!(tracker.outstanding_len(), 3);
+        // Oldest signalled, rest not: exactly one confirms.
+        assert_eq!(tracker.advance(&[true, false, true]), 1);
+        assert_eq!(tracker.front(), Some((2, 1)));
+        // The wrap submit reuses the freed slot 0.
+        tracker.record_submit(4, tracker.next_slot());
+        assert_eq!(tracker.front(), Some((2, 1)));
+        assert_eq!(tracker.next_slot(), 1);
+        // All remaining signal, in order: confirmation catches up fully.
+        assert_eq!(tracker.advance(&[true, true, true]), 4);
+        assert_eq!(tracker.outstanding_len(), 0);
+
+        // A synchronous completion (AV1 show-existing) confirms in place.
+        tracker.note_synchronous(5);
+        assert_eq!(tracker.confirmed(), 5);
     }
 
     #[test]
@@ -5177,18 +5587,20 @@ mod tests {
 
     /// Decode-latency bench (timing only, no pixel/hash assertion): opens the
     /// session exactly like the gate above, runs one untimed full-clip warmup
-    /// pass, then times five full-clip passes. Per timed AU the interval is
+    /// pass, then times five full-clip passes. Per timed AU it reports both
+    /// halves of the now-asynchronous submit: `submit_us` is the interval
     /// `Instant` immediately before `Session::decode_picture` to immediately
-    /// after it returns, so on this API it includes everything that call does —
-    /// parameter check, slice packing/staging copy, command recording, the
-    /// video-decode submit and its in-call timeline-semaphore wait
-    /// (`wait_timeline`) — i.e. submit-to-completion. It excludes the Phase-1
-    /// parse (before the interval opens), the gate's plane-0 host copy (not
-    /// done here) and the lease drop (elapsed is taken before the drop, which
-    /// only then recycles the output slot as in the gate). A fresh parser per
-    /// pass replays the gate's parse sequence identically; the first AU's IDR
-    /// clears the session DPB. NEVER RUN HERE: this host is banned from Vulkan
-    /// decode execution (see the module header).
+    /// after it returns (parameter check, slice packing/staging copy, command
+    /// recording, the video-decode submit — no fence wait, unlike before the
+    /// async ring), and `ready_us` extends that same start to an explicit
+    /// bench-only `wait_timeline` on the lease's value, i.e. submit start to
+    /// GPU completion under pipeline load (the one place a bench may wait).
+    /// `throughput_au_s` is the timed AUs over the wall clock of the five
+    /// timed passes (parses included). Both intervals exclude the lease drop
+    /// (taken before it, which only then recycles the output slot as in the
+    /// gate). A fresh parser per pass replays the gate's parse sequence
+    /// identically; the first AU's IDR clears the session DPB. NEVER RUN HERE:
+    /// this host is banned from Vulkan decode execution (see the module header).
     #[test]
     #[ignore = "needs a GPU with VK_KHR_video_decode_queue + VK_KHR_video_decode_h264; \
                 run with --ignored --nocapture on a suitable host (never the banned one)"]
@@ -5220,8 +5632,10 @@ mod tests {
                 drop(decoded);
             }
         }
-        let mut all = Vec::new();
-        let mut no_first = Vec::new();
+        let mut submit_all = Vec::new();
+        let mut submit_no_first = Vec::new();
+        let mut ready_all = Vec::new();
+        let timed_start = Instant::now();
         for _pass in 0..5 {
             let mut parser = Parser::new();
             for (index, au) in clip.samples.iter().enumerate() {
@@ -5232,26 +5646,40 @@ mod tests {
                 let decoded = session
                     .decode_picture(au, &info)
                     .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
-                let elapsed = start.elapsed();
+                // submit_us: `decode_picture` return (async acknowledgement).
+                let submit_elapsed = start.elapsed();
+                // ready_us: explicit bench-only wait for GPU completion.
+                session
+                    .wait_timeline(decoded.semaphore_value)
+                    .unwrap_or_else(|e| panic!("bench ready wait AU {index}: {e}"));
+                let ready_elapsed = start.elapsed();
                 drop(decoded);
-                all.push(elapsed);
+                submit_all.push(submit_elapsed);
+                ready_all.push(ready_elapsed);
                 if index > 0 {
-                    no_first.push(elapsed);
+                    submit_no_first.push(submit_elapsed);
                 }
             }
         }
-        let (median, p95, mean) = bench_stats(&all);
-        let (median_no_first, ..) = bench_stats(&no_first);
+        let timed_wall = timed_start.elapsed();
+        let (median, p95, mean) = bench_stats(&submit_all);
+        let (median_no_first, ..) = bench_stats(&submit_no_first);
+        let (ready_median, ready_p95, ready_mean) = bench_stats(&ready_all);
+        let throughput = submit_all.len() as f64 / timed_wall.as_secs_f64();
         eprintln!(
             "BENCH gpu_bench_h264_vk_decode_latency codec=h264 api=vk au_per_pass={} \
              passes=5 au_timed={} median_ms={:.3} p95_ms={:.3} mean_ms={:.3} \
-             median_no_first_ms={:.3}",
+             median_no_first_ms={:.3} ready_median_ms={:.3} ready_p95_ms={:.3} \
+             ready_mean_ms={:.3} throughput_au_s={throughput:.1}",
             clip.samples.len(),
-            all.len(),
+            submit_all.len(),
             median.as_secs_f64() * 1_000.0,
             p95.as_secs_f64() * 1_000.0,
             mean.as_secs_f64() * 1_000.0,
             median_no_first.as_secs_f64() * 1_000.0,
+            ready_median.as_secs_f64() * 1_000.0,
+            ready_p95.as_secs_f64() * 1_000.0,
+            ready_mean.as_secs_f64() * 1_000.0,
         );
     }
 
