@@ -599,7 +599,7 @@ mod tests {
         }
 
         fn align(&mut self) {
-            while self.bit_pos % 8 != 0 {
+            while !self.bit_pos.is_multiple_of(8) {
                 self.write_bool(false);
             }
         }
@@ -675,7 +675,7 @@ mod tests {
     }
 
     fn sei_message_declared(payload: &[u8], declared_size: Option<u8>) -> Vec<u8> {
-        let size = declared_size.unwrap_or_else(|| payload.len() as u8);
+        let size = declared_size.unwrap_or(payload.len() as u8);
         let mut message = vec![0x04, size];
         message.extend_from_slice(payload);
         message.push(0x80); // rbsp_trailing_bits
