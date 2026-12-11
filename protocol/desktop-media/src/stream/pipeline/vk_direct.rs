@@ -206,18 +206,23 @@ unsafe impl Send for SendAv1Parser {}
 
 /// The open native session for the stream's codec: H.264 decodes through
 /// `vk_decode`, HEVC through `vk_decode_hevc`, AV1 through `vk_decode_av1`;
-/// all hand out the same lease/picture types.
+/// all hand out the same lease/picture types. Every variant is boxed: the
+/// session types are multi-kilobyte (`HevcSession` alone is 5 KiB+), a session
+/// opens once per stream, and `Option<NativeSession>` in `VkDirect` should not
+/// carry the largest codec's stack footprint for its whole lifetime.
 enum NativeSession {
-    H264(H264Session),
-    Hevc(HevcSession),
-    Av1(Av1Session),
+    H264(Box<H264Session>),
+    Hevc(Box<HevcSession>),
+    Av1(Box<Av1Session>),
 }
 
-/// One parsed access unit, codec-shaped as its parser produced it.
+/// One parsed access unit, codec-shaped as its parser produced it. Variants are
+/// boxed for the same reason as `NativeSession`'s: the info types are large
+/// (`HevcPictureInfo` alone is 4.6 KiB) and only one codec is live per stream.
 enum Parsed {
-    H264(crate::native_decode::PictureInfo),
-    Hevc(crate::native_decode::HevcPictureInfo),
-    Av1(crate::native_decode::Av1PictureInfo),
+    H264(Box<crate::native_decode::PictureInfo>),
+    Hevc(Box<crate::native_decode::HevcPictureInfo>),
+    Av1(Box<crate::native_decode::Av1PictureInfo>),
 }
 
 /// Arms the stall clock at `started_us` when it is not already running: a submit that
@@ -344,17 +349,17 @@ impl VkDirect {
                 .parser
                 .0
                 .parse_access_unit(Codec::H264, frame.data())
-                .map(Parsed::H264),
+                .map(|info| Parsed::H264(Box::new(info))),
             Codec::Hevc => self
                 .hevc_parser
                 .0
                 .parse_access_unit(frame.data())
-                .map(Parsed::Hevc),
+                .map(|info| Parsed::Hevc(Box::new(info))),
             Codec::Av1 => self
                 .av1_parser
                 .0
                 .parse_access_unit(frame.data())
-                .map(Parsed::Av1),
+                .map(|info| Parsed::Av1(Box::new(info))),
         };
         let parsed = match parsed_result {
             Ok(parsed) => parsed,
@@ -488,7 +493,7 @@ impl VkDirect {
                         "nightjar: video decoder h264 native vulkan (direct, {})",
                         session.mode()
                     );
-                    NativeSession::H264(session)
+                    NativeSession::H264(Box::new(session))
                 }
                 (Codec::Hevc, Parsed::Hevc(info)) => {
                     let session = HevcSession::open_on_device(&info.params, capacity, shared)
@@ -497,7 +502,7 @@ impl VkDirect {
                         "nightjar: video decoder hevc native vulkan (direct, {})",
                         session.mode()
                     );
-                    NativeSession::Hevc(session)
+                    NativeSession::Hevc(Box::new(session))
                 }
                 (Codec::Av1, Parsed::Av1(info)) => {
                     let session = Av1Session::open_on_device(&info.params, capacity, shared)
@@ -506,7 +511,7 @@ impl VkDirect {
                         "nightjar: video decoder av1 native vulkan (direct, {})",
                         session.mode()
                     );
-                    NativeSession::Av1(session)
+                    NativeSession::Av1(Box::new(session))
                 }
                 _ => return Err("native Vulkan parsed codec mismatch".to_owned()),
             };
@@ -808,13 +813,17 @@ mod tests {
             .parse_access_unit(&samples[0])
             .expect("first AV1 AU parses");
         assert!(
-            !is_hlg_transfer(parsed_transfer_characteristics(&Parsed::Av1(info.clone()))),
+            !is_hlg_transfer(parsed_transfer_characteristics(&Parsed::Av1(Box::new(
+                info.clone()
+            )))),
             "the SDR clip is not HLG"
         );
         info.params.color_description_present_flag = true;
         info.params.transfer_characteristics = TRANSFER_HLG as u8;
         assert!(
-            is_hlg_transfer(parsed_transfer_characteristics(&Parsed::Av1(info))),
+            is_hlg_transfer(parsed_transfer_characteristics(&Parsed::Av1(Box::new(
+                info
+            )))),
             "described transfer 18 is HLG"
         );
     }
