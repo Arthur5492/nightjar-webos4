@@ -137,6 +137,51 @@ pub(super) fn output_usage_with_storage(
     }
 }
 
+/// Image usage the DPB format probe asks for: `VIDEO_DECODE_DPB` alone.
+/// FFmpeg probes its dedicated-DPB format with exactly this usage
+/// (`libavcodec/vulkan_decode.c:1050-1051` in master) and creates the DPB
+/// images with it (`libavcodec/vulkan_decode.c:1406-1407`); a combined
+/// `DPB | DST` query is refused with
+/// `ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR` by drivers whose formats support
+/// the two usages individually (observed on AMD), so DST support for a DPB
+/// image is verified through the format-features query instead (see
+/// [`dpb_format_features_ok`]), never through a combined usage query.
+pub(super) fn dpb_format_query_usage() -> vk::ImageUsageFlags {
+    vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+}
+
+/// Image usage the distinct-output format probe asks for: the decode
+/// destination plus the transfer-out and sampled bits the output images are
+/// created with and sampled through. Queried separately from the DPB usage
+/// (see [`dpb_format_query_usage`]); `STORAGE` joins the output image usage
+/// only when the picked format's features allow it
+/// ([`output_usage_with_storage`]), never via this query.
+pub(super) fn output_format_query_usage() -> vk::ImageUsageFlags {
+    vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::SAMPLED
+}
+
+/// Image usage the coincident format probe asks for: one image serves as
+/// DPB, decode destination, transfer source and sampled picture at once —
+/// exactly FFmpeg's non-dedicated probe query
+/// (`libavcodec/vulkan_decode.c:1052-1056` in master).
+pub(super) fn coincide_format_query_usage() -> vk::ImageUsageFlags {
+    dpb_format_query_usage() | output_format_query_usage()
+}
+
+/// Whether a format-query failure is the driver's refusal of the requested
+/// image usage for this profile: it degrades to "no format for that role"
+/// (the role stays unfilled and the mode is refused as unsupported when the
+/// role is required), instead of aborting the whole probe. Every other
+/// error still surfaces verbatim.
+pub(super) fn format_query_usage_not_supported(error: &VkDecodeError) -> bool {
+    matches!(
+        error,
+        VkDecodeError::Vulkan(vk::Result::ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR)
+    )
+}
+
 /// The first queue family decoding `operation` with a nonzero queue count
 /// (a family advertising zero queues can never carry a submit). Pure over
 /// the `(flags, operations, queue_count)` triples `queue_families` returns.
@@ -2456,7 +2501,9 @@ impl Session {
                 // Distinct DPB images are reference slots *and* the setup-slot
                 // reconstruction target, so they carry DPB|DST (both verified
                 // in the format's optimal-tiling features above; the format
-                // was probed for both, see `probe_formats_for_profile`).
+                // itself was probed with the DPB usage alone, because a
+                // combined DPB|DST usage query is refused by some drivers —
+                // see `probe_formats_for_profile`).
                 dpb_usage_flags: match mode {
                     OutputMode::Distinct => {
                         vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
@@ -4010,6 +4057,38 @@ pub(super) unsafe fn video_formats_for_profile(
     }
 }
 
+/// The driver's formats for `profile` under `usage` for one probe role, or an
+/// empty list when the driver refuses that usage query with
+/// `ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR`: an unsupported usage for one role
+/// leaves that role unfilled — refused as unsupported by the caller when the
+/// role is required — and never aborts the probe for the other roles or
+/// modes. Every other error surfaces verbatim.
+///
+/// # Safety
+/// `physical` must belong to the instance behind `instance_fns`.
+unsafe fn video_formats_for_role(
+    instance_fns: &ash::khr::video_queue::InstanceFn,
+    physical: vk::PhysicalDevice,
+    profile: &vk::VideoProfileInfoKHR<'_>,
+    usage: vk::ImageUsageFlags,
+    role: &str,
+) -> Result<Vec<vk::VideoFormatPropertiesKHR<'static>>> {
+    // SAFETY: Caller guarantees `physical` belongs to the fns' instance.
+    unsafe {
+        match video_formats_for_profile(instance_fns, physical, profile, usage) {
+            Ok(formats) => Ok(formats),
+            Err(error) if format_query_usage_not_supported(&error) => {
+                eprintln!(
+                    "nightjar vk_decode probe: {role} format query refused ({error}); \
+                     treating it as no format for that role"
+                );
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Picks the DPB format and (by mode) output format for a probed device, preferring
 /// `Distinct` when the caps allow it and a sampled output format exists, else `Coincide`
 /// when the caps allow coincident DPB sampling. `None` is the typed-unsupported outcome.
@@ -4115,20 +4194,21 @@ pub(super) unsafe fn probe_formats_for_profile(
 > {
     // SAFETY: Caller guarantees `physical` belongs to the fns' instance.
     unsafe {
-        // A DPB format is probed for DPB *and* DST usage: drivers may omit usages
-        // that were not requested from `imageUsageFlags`, the DPB image is the
-        // setup-slot reconstruction target as well as a reference (so it must
-        // carry both bits), and a DPB image created without the DPB bit is
-        // invalid the moment it is bound as a reference slot (VUID 07245).
-        // FFmpeg probes its coincide format with exactly
-        // `DPB | DST | TRANSFER_SRC | SAMPLED`
-        // (`libavcodec/vulkan_decode.c:1053-1056` in master).
-        let dpb_usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
-        let dpb_query_usage = dpb_usage | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
-        let dst = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::TRANSFER_SRC;
-        let sampled = dst | vk::ImageUsageFlags::SAMPLED;
-        // Coincident images serve as DPB, output and sampled picture at once.
-        let coincide_usage = dpb_query_usage | sampled;
+        // One usage query per role, mirroring FFmpeg's format selection
+        // (`libavcodec/vulkan_decode.c:1050-1056` in master): a dedicated DPB
+        // is probed with `VIDEO_DECODE_DPB` alone, the distinct output
+        // separately with `VIDEO_DECODE_DST` (plus `TRANSFER_SRC | SAMPLED`),
+        // and only the coincident mode — one image serving every role at
+        // once — combines them. A combined `DPB | DST` query for the DPB
+        // role made AMD refuse the whole probe with
+        // `ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR` even though the usages are
+        // supported individually; a refused query now degrades to "no format
+        // for that role" (see `video_formats_for_role`) instead of aborting
+        // the probe. DST support on a DPB image is verified through the
+        // format-features query at session open, not through this probe.
+        let dpb_usage = dpb_format_query_usage();
+        let sampled = output_format_query_usage();
+        let coincide_usage = coincide_format_query_usage();
         // The DPB pick prefers the two-plane format of the profile's depth, then any
         // format carrying the required usage (a DPB image is never presented, so its
         // format may differ) — the full properties ride along (see
@@ -4161,11 +4241,21 @@ pub(super) unsafe fn probe_formats_for_profile(
         let coincide_cap =
             decode_flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
         if distinct_cap {
-            let dpb = video_formats_for_profile(instance_fns, physical, profile, dpb_query_usage)?;
-            let out = video_formats_for_profile(instance_fns, physical, profile, sampled)?;
+            let dpb = video_formats_for_role(instance_fns, physical, profile, dpb_usage, "DPB")?;
+            let out = video_formats_for_role(instance_fns, physical, profile, sampled, "output")?;
             if let (Some(dpb_props), Some(out_props)) =
                 (pick(&dpb, dpb_usage), pick_output(&out, sampled))
             {
+                eprintln!(
+                    "nightjar vk_decode probe: DISTINCT picked dpb_format={} dpb_usage=0x{:x} \
+                     dpb_mapping={} output_format={} output_usage=0x{:x} output_mapping={}",
+                    dpb_props.format.as_raw(),
+                    dpb_props.image_usage_flags.as_raw(),
+                    describe_component_mapping(dpb_props.component_mapping),
+                    out_props.format.as_raw(),
+                    out_props.image_usage_flags.as_raw(),
+                    describe_component_mapping(out_props.component_mapping),
+                );
                 return Ok(Some((dpb_props, out_props, OutputMode::Distinct)));
             }
             eprintln!(
@@ -4176,9 +4266,21 @@ pub(super) unsafe fn probe_formats_for_profile(
             );
         }
         if coincide_cap {
-            let sampled_formats =
-                video_formats_for_profile(instance_fns, physical, profile, coincide_usage)?;
+            let sampled_formats = video_formats_for_role(
+                instance_fns,
+                physical,
+                profile,
+                coincide_usage,
+                "coincide",
+            )?;
             if let Some(props) = pick_output(&sampled_formats, coincide_usage) {
+                eprintln!(
+                    "nightjar vk_decode probe: COINCIDE picked format={} usage=0x{:x} \
+                     mapping={}",
+                    props.format.as_raw(),
+                    props.image_usage_flags.as_raw(),
+                    describe_component_mapping(props.component_mapping),
+                );
                 return Ok(Some((props, props, OutputMode::Coincide)));
             }
             eprintln!(
@@ -4611,6 +4713,56 @@ mod tests {
         assert!(
             output_usage_with_storage(base, dst) == base,
             "no STORAGE feature, no STORAGE usage"
+        );
+    }
+
+    #[test]
+    fn format_probe_queries_split_dpb_dst_and_coincide_usages() {
+        let dpb = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+        let dst = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
+        assert!(
+            dpb_format_query_usage() == dpb,
+            "the DPB role is probed with VIDEO_DECODE_DPB alone (FFmpeg's \
+             dedicated-DPB query), never with a combined DPB|DST mask that \
+             AMD refuses with ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR"
+        );
+        assert!(
+            !dpb_format_query_usage().contains(dst),
+            "no DST bit rides on the DPB usage query"
+        );
+        assert!(
+            output_format_query_usage()
+                == dst | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED,
+            "the output role is queried separately for VIDEO_DECODE_DST"
+        );
+        assert!(
+            !output_format_query_usage().contains(dpb),
+            "no DPB bit rides on the output usage query"
+        );
+        assert!(
+            !output_format_query_usage().contains(vk::ImageUsageFlags::STORAGE),
+            "STORAGE is gated on the format-features query, never probed here"
+        );
+        assert!(
+            coincide_format_query_usage() == dpb_format_query_usage() | output_format_query_usage(),
+            "only the coincident role combines DPB and DST usages (FFmpeg's \
+             non-dedicated query)"
+        );
+        assert!(
+            format_query_usage_not_supported(&VkDecodeError::Vulkan(
+                vk::Result::ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR
+            )),
+            "a usage-refused query degrades to no format for that role"
+        );
+        assert!(
+            !format_query_usage_not_supported(&VkDecodeError::Vulkan(
+                vk::Result::ERROR_OUT_OF_HOST_MEMORY
+            )),
+            "every other Vulkan error still surfaces verbatim"
+        );
+        assert!(
+            !format_query_usage_not_supported(&VkDecodeError::Unsupported("nope".into())),
+            "typed unsupported outcomes are not query refusals"
         );
     }
 
