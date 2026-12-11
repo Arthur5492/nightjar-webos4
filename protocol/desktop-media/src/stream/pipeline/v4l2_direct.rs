@@ -56,6 +56,28 @@ pub(super) const ENVIRONMENT: &str = "NIGHTJAR_NATIVE_DECODER";
 #[allow(dead_code)]
 const SILENT_STALL_US: u64 = 1_500_000;
 
+/// H.273 `transfer_characteristics` value for HLG (ARIB STD-B67; FFmpeg's
+/// `AVCOL_TRC_ARIB_STD_B67`): the DMA-BUF import path cannot draw an HLG picture
+/// (it has no plane-shader HLG route), so the rung refuses it visibly instead of
+/// presenting it through the import.
+#[allow(dead_code)]
+const HLG_TRANSFER_CHARACTERISTICS: u32 = 18;
+
+/// Whether a parsed stream's VUI/sequence transfer characteristics are HLG. `None`
+/// (no colour description signalled) is not HLG.
+#[allow(dead_code)]
+pub(super) fn is_hlg_transfer(transfer: Option<u32>) -> bool {
+    transfer == Some(HLG_TRANSFER_CHARACTERISTICS)
+}
+
+/// Arms the silent-stall clock unless it is already armed: the first submit that
+/// cannot produce output starts the 1.5 s bound, later ones do not restart it (the
+/// `vk_direct` semantics). Pure so the arming rule tests on any host.
+#[allow(dead_code)]
+pub(super) fn arm_stall(since: Option<u64>, started_us: u64) -> Option<u64> {
+    since.or(Some(started_us))
+}
+
 /// Whether `value` switches the native rung on: exactly `"1"`.
 pub(super) fn env_enabled(value: Option<&OsStr>) -> bool {
     value == Some(OsStr::new("1"))
@@ -300,6 +322,37 @@ impl V4l2Direct {
                 ));
             }
         };
+        // HLG is refused here, before any session opens: the DMA-BUF presenter import
+        // has no HLG route (`upload_v4l2`'s HLG check reads the meta transfer this
+        // driver leaves unspecified, so the rung must name it from the parsed VUI).
+        // The negotiated `VideoSetup` carries no transfer characteristic, so the first
+        // AU's parser VUI is the source. Refusal is the sticky FFmpeg fallback.
+        let transfer_characteristics = match &parsed {
+            Parsed::H264(info) => info
+                .params
+                .h264
+                .as_ref()
+                .and_then(|h264| h264.vui.as_ref())
+                .and_then(|vui| {
+                    vui.colour_description_present_flag
+                        .then_some(u32::from(vui.transfer_characteristics))
+                }),
+            Parsed::Hevc(info) => info.params.vui.as_ref().and_then(|vui| {
+                vui.colour_description_present_flag
+                    .then_some(vui.transfer_characteristics)
+            }),
+        };
+        if is_hlg_transfer(transfer_characteristics) {
+            self.shared
+                .counters
+                .decode_errors
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(
+                "native V4L2 cannot present HLG (transfer_characteristics 18, ARIB STD-B67): \
+                 the DMA-BUF import has no HLG route; falling back to FFmpeg"
+                    .to_owned(),
+            );
+        }
         // 8-bit 4:2:0 only: the rung admits nothing else (the EGL importer takes NV12
         // layers), so a stream outside that shape parsed here refuses visibly and is
         // never copied through another path.
@@ -410,6 +463,10 @@ impl V4l2Direct {
                     .counters
                     .replaced
                     .fetch_add(1, Ordering::Relaxed);
+                // No output buffer is free, so this submit may produce nothing: arm the
+                // stall bound (1.5 s, vk_direct semantics) unless it already runs. The
+                // drain below may still recover a picture and clear it again.
+                self.stall_since_us = arm_stall(self.stall_since_us, started);
                 if !self.said_full {
                     self.said_full = true;
                     eprintln!(
@@ -429,6 +486,7 @@ impl V4l2Direct {
         let _ = queued;
 
         // Drain every picture the driver has finished (display order, FIFO attribution).
+        let mut decoded_any = false;
         loop {
             let decoded = match session.try_next_picture() {
                 Ok(Some(decoded)) => decoded,
@@ -470,6 +528,7 @@ impl V4l2Direct {
             timing.late += u32::from(ready.saturating_sub(pending.enqueue_us) >= budget_us);
             drop(timing);
             self.stall_since_us = None;
+            decoded_any = true;
 
             let (p_display_w, p_display_h, p_coded_w, p_coded_h, sei) = match &pending.parsed {
                 Parsed::H264(info) => (
@@ -544,6 +603,13 @@ impl V4l2Direct {
                 first_block_us: 0,
                 visible,
             });
+        }
+        // The driver finished nothing this submit (reorder delay, or every buffer
+        // leased/in-driver from the PipelineFull arm above): keep the 1.5 s stall
+        // bound running from the first such submit instead of leaving it disarmed
+        // after an earlier picture cleared it.
+        if !decoded_any {
+            self.stall_since_us = arm_stall(self.stall_since_us, started);
         }
         Ok(DecodeStatus::Ok)
     }
@@ -655,5 +721,32 @@ mod tests {
     #[test]
     fn stall_bound_is_the_shared_one_and_a_half_seconds() {
         assert_eq!(SILENT_STALL_US, 1_500_000);
+    }
+
+    #[test]
+    fn hlg_transfer_characteristics_are_refused_by_name() {
+        assert!(is_hlg_transfer(Some(18)), "ARIB STD-B67 (HLG) transfer 18");
+        assert!(!is_hlg_transfer(Some(16)), "PQ transfer 16 is not HLG");
+        assert!(!is_hlg_transfer(Some(0)), "unspecified is not HLG");
+        assert!(!is_hlg_transfer(None), "no colour description is not HLG");
+    }
+
+    #[test]
+    fn stall_arming_starts_once_and_never_restarts() {
+        assert_eq!(
+            arm_stall(None, 100),
+            Some(100),
+            "first no-output submit arms"
+        );
+        assert_eq!(
+            arm_stall(Some(100), 200),
+            Some(100),
+            "a running stall keeps its start (the 1.5 s bound is not restarted)"
+        );
+        assert_eq!(
+            arm_stall(None, 300),
+            Some(300),
+            "after output cleared it, the next no-output submit arms afresh"
+        );
     }
 }

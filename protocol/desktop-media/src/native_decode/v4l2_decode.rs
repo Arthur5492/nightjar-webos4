@@ -510,6 +510,16 @@ impl CaptureLedger {
     }
 }
 
+/// Lease-count transition when one [`OutputLease`] of a capture buffer drops: the count of
+/// live leases for that buffer decrements (saturating), and the buffer is requeued to the
+/// driver only when this was the last lease (`true`). A presenter that retains a dup lease
+/// (`OutputLease::clone_ref`, the non-take `upload()` path) therefore cannot have the
+/// buffer requeued under its bound texture by the original picture's drop.
+pub fn lease_count_after_drop(count: u32) -> (u32, bool) {
+    let remaining = count.saturating_sub(1);
+    (remaining, remaining == 0)
+}
+
 /// The parameters one capture-format validation needs from the parser, normalised so `open`
 /// never reaches into codec-specific shapes mid-ioctl: the H.264 constructor translates
 /// `CodecParams`, the HEVC one translates `HevcParams`.
@@ -1000,6 +1010,9 @@ mod linux {
     #[derive(Default)]
     struct State {
         ledger: CaptureLedger,
+        /// Live [`OutputLease`] count per capture buffer (see [`lease_count_after_drop`]):
+        /// a buffer requeues only when its last lease drops.
+        lease_counts: Vec<u32>,
         output_free: Vec<u32>,
         output_in_driver: Vec<bool>,
         capture_planes: Vec<Box<[Plane]>>,
@@ -1216,7 +1229,9 @@ mod linux {
             1
         }
 
-        /// Lease-drop path: frees the buffer in the ledger and hands it back to the driver.
+        /// Lease-drop path: frees the buffer in the ledger and hands it back to the driver,
+        /// but only once its last lease has dropped (a retained dup lease keeps it out of
+        /// the driver while its picture is bound in a texture).
         fn release_capture(&self, index: u32) {
             let _guard = self
                 .io_lock
@@ -1226,6 +1241,16 @@ mod linux {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match state.lease_counts.get_mut(index as usize) {
+                Some(count) => {
+                    let (remaining, last) = lease_count_after_drop(*count);
+                    *count = remaining;
+                    if !last {
+                        return;
+                    }
+                }
+                None => {}
+            }
             if state.ledger.release(index).is_err() {
                 return;
             }
@@ -1334,6 +1359,55 @@ mod linux {
                 height,
                 self.inner.capture_height,
             )
+        }
+
+        /// A second lease on the same capture buffer: dup'd plane fds, registered in the
+        /// session's lease count so the buffer requeues only after BOTH leases drop (see
+        /// [`lease_count_after_drop`]). For a presenter that borrows a picture
+        /// (`upload()`, not `upload_take`) and must keep the buffer out of the driver
+        /// while its texture is bound. `None` when a dup fails (the partial dup is
+        /// closed and no count is registered).
+        pub fn clone_ref(&self) -> Option<Self> {
+            let mut planes: Vec<LeasePlane> = Vec::with_capacity(self.planes.len());
+            for plane in &self.planes {
+                // SAFETY: `plane.fd` is this lease's own dup'd DMA-BUF fd.
+                let dup = unsafe { libc::dup(plane.fd) };
+                if dup < 0 {
+                    for leased in &planes {
+                        // SAFETY: dup made just above for this clone.
+                        unsafe { libc::close(leased.fd) };
+                    }
+                    return None;
+                }
+                planes.push(LeasePlane {
+                    fd: dup,
+                    layout: plane.layout,
+                });
+            }
+            {
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match state.lease_counts.get_mut(self.index as usize) {
+                    Some(count) => *count = count.saturating_add(1),
+                    None => {
+                        for leased in &planes {
+                            // SAFETY: dup made just above for this clone.
+                            unsafe { libc::close(leased.fd) };
+                        }
+                        return None;
+                    }
+                }
+            }
+            Some(Self {
+                inner: std::sync::Arc::clone(&self.inner),
+                index: self.index,
+                planes,
+                generation: self.generation,
+                timestamp_us: self.timestamp_us,
+            })
         }
     }
 
@@ -1524,9 +1598,12 @@ mod linux {
             state.output_in_driver = vec![false; output_count as usize];
             state.output_free = (0..output_count).collect();
             state.ledger = CaptureLedger::new(capture_count as usize);
+            state.lease_counts = vec![0; capture_count as usize];
 
             // Output buffers are mmap'd for the AU copy; capture buffers are only exported.
-            let mut outputs = Vec::with_capacity(output_count as usize);
+            // Each buffer is registered in `inner` as soon as it exists, so every `?` /
+            // early return below drops `inner` and its `Drop` munmaps/closes whatever was
+            // already mapped/exported instead of leaking it from a local Vec.
             for index in 0..output_count {
                 let planes = &mut state.output_planes[index as usize];
                 inner.querybuf(BUF_TYPE_OUTPUT_MPLANE, index, planes, "QUERYBUF output")?;
@@ -1544,20 +1621,49 @@ mod linux {
                 if ptr == libc::MAP_FAILED {
                     return Err(V4l2DecodeError::Io(errno(), "mmap output buffer"));
                 }
-                outputs.push(OutputBuffer {
+                inner.outputs.push(OutputBuffer {
                     ptr: ptr as usize,
                     len: length,
                 });
             }
-            inner.outputs = outputs;
 
-            let mut captures = Vec::with_capacity(capture_count as usize);
             for index in 0..capture_count {
                 let planes = &mut state.capture_planes[index as usize];
                 inner.querybuf(BUF_TYPE_CAPTURE_MPLANE, index, planes, "QUERYBUF capture")?;
                 let mem_offsets: Vec<u32> = planes.iter().map(Plane::mem_offset).collect();
                 let lengths: Vec<u32> = planes.iter().map(|plane| plane.length).collect();
-                let mut export_fds = Vec::with_capacity(num_planes);
+                let stride = |plane: usize| -> u32 {
+                    let from_format = capture_fmt.plane_fmt[plane].bytesperline;
+                    if from_format != 0 {
+                        return from_format;
+                    }
+                    // Semi-planar fallback: luma is `width` samples/row, chroma the same row;
+                    // P010 samples are 2 bytes. Multi-plane queues report real strides.
+                    let samples = if capture == PIX_FMT_P010 {
+                        cap_width.saturating_mul(2)
+                    } else {
+                        cap_width
+                    };
+                    samples
+                };
+                let layouts = (0..num_planes)
+                    .map(|plane| PlaneLayout {
+                        offset: 0,
+                        stride: stride(plane),
+                        size: lengths[plane],
+                    })
+                    .collect();
+                // Registered (with an empty fd list) BEFORE any plane is exported, and
+                // each exported fd is pushed straight into it: an EXPBUF failure on any
+                // plane then drops `inner`, whose `Drop` closes every fd pushed so far
+                // for this and all earlier buffers.
+                inner.captures.push(CaptureBuffer {
+                    mem_offsets,
+                    lengths,
+                    export_fds: Vec::with_capacity(num_planes),
+                    layouts,
+                });
+                let capture_slot = inner.captures.len() - 1;
                 for plane_index in 0..num_planes {
                     let mut export = Exportbuffer {
                         buf_type: BUF_TYPE_CAPTURE_MPLANE,
@@ -1580,37 +1686,9 @@ mod linux {
                             "VIDIOC_EXPBUF on {path} buffer {index} gave no fd"
                         ));
                     }
-                    export_fds.push(export.fd);
+                    inner.captures[capture_slot].export_fds.push(export.fd);
                 }
-                let stride = |plane: usize| -> u32 {
-                    let from_format = capture_fmt.plane_fmt[plane].bytesperline;
-                    if from_format != 0 {
-                        return from_format;
-                    }
-                    // Semi-planar fallback: luma is `width` samples/row, chroma the same row;
-                    // P010 samples are 2 bytes. Multi-plane queues report real strides.
-                    let samples = if capture == PIX_FMT_P010 {
-                        cap_width.saturating_mul(2)
-                    } else {
-                        cap_width
-                    };
-                    samples
-                };
-                let layouts = (0..num_planes)
-                    .map(|plane| PlaneLayout {
-                        offset: 0,
-                        stride: stride(plane),
-                        size: lengths[plane],
-                    })
-                    .collect();
-                captures.push(CaptureBuffer {
-                    mem_offsets,
-                    lengths,
-                    export_fds,
-                    layouts,
-                });
             }
-            inner.captures = captures;
 
             inner.stream(BUF_TYPE_CAPTURE_MPLANE, true)?;
             inner.stream(BUF_TYPE_OUTPUT_MPLANE, true)?;
@@ -1813,6 +1891,23 @@ mod linux {
             }
             let index = buffer.index;
             if index as usize >= self.inner.captures.len() {
+                // `qbuf_capture` cannot requeue this buffer: it indexes
+                // `captures`/`capture_planes` by `index`, which the driver just handed
+                // us out of range (calling it would panic). Best-effort raw QBUF of the
+                // dequeued buffer itself instead, so the driver's ring does not shrink;
+                // the error below still drops the session to the FFmpeg fallback.
+                for plane in planes.iter_mut() {
+                    plane.bytesused = 0;
+                }
+                // SAFETY: `buffer`/`planes` are live for VIDIOC_QBUF on this fd.
+                let _ = unsafe {
+                    ioctl(
+                        self.inner.fd(),
+                        VIDIOC_QBUF,
+                        &mut buffer,
+                        "VIDIOC_QBUF capture",
+                    )
+                };
                 return Err(V4l2DecodeError::Io(
                     i32::from(libc::EIO),
                     "capture buffer index out of range",
@@ -1847,13 +1942,21 @@ mod linux {
                         // SAFETY: dup made just above for this lease.
                         unsafe { libc::close(leased.fd) };
                     }
+                    // Requeue before returning (mirroring the error-flag path above):
+                    // the buffer was DQBUF'd out of the driver, and releasing the ledger
+                    // slot without QBUF would shrink the ring permanently.
                     let _ = state.ledger.release(index);
+                    let _ = self.inner.qbuf_capture(&mut state, index);
                     return Err(V4l2DecodeError::Io(errno(), "dup exported fd"));
                 }
                 lease_planes.push(LeasePlane {
                     fd: dup,
                     layout: *layout,
                 });
+            }
+            // The lease being handed out is this buffer's first live lease.
+            if let Some(count) = state.lease_counts.get_mut(index as usize) {
+                *count = count.saturating_add(1);
             }
 
             Ok(DecodedPicture {
@@ -2112,6 +2215,18 @@ mod tests {
         );
         assert_eq!(ledger.state(9), None);
         assert_eq!(ledger.mark_queued(9), Err(BufferState::Free));
+    }
+
+    #[test]
+    fn a_capture_buffer_requeues_only_when_its_last_lease_drops() {
+        // Single lease (the upload_take path): the drop requeues.
+        assert_eq!(lease_count_after_drop(1), (0, true));
+        // Retained dup lease (the non-take upload() path): the first drop must NOT
+        // requeue under the bound texture; the last drop must.
+        assert_eq!(lease_count_after_drop(2), (1, false));
+        assert_eq!(lease_count_after_drop(3), (2, false));
+        // No registered lease (error paths that never created one): legacy requeue.
+        assert_eq!(lease_count_after_drop(0), (0, true));
     }
 
     #[test]

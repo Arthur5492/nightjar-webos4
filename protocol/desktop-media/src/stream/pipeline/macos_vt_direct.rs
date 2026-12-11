@@ -3,7 +3,7 @@
 //! set tracking, and stall/error fallback signaling.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nightjar_core::sdp::{COLOR_RANGE_FULL, VIDEO_FORMAT_MASK_10BIT, VIDEO_FORMAT_MASK_YUV444};
@@ -13,7 +13,7 @@ use nightjar_core::video::{Frame, FrameType};
 use super::super::macos_vt::native::{RetainedPixelBuffer, VtSession};
 use super::super::macos_vt::{
     VtCodec, VtDolbyVision, VtFrameMeta, VtPixelFormat, extract_dynamic_metadata,
-    is_vt_session_invalidated, parameter_set_key, select_pixel_format,
+    is_vt_session_invalidated, parameter_set_key, select_pixel_format, vt_actual_format_matches,
 };
 use super::ffmpeg::IN_FLIGHT_LIMIT;
 use super::{Decoded, Shared, lock};
@@ -51,6 +51,10 @@ pub(super) struct VtDirect {
     last_decoded_count: u64,
     last_dropped_count: u64,
     stall_since_us: Option<u64>,
+    /// Set by the sink when a decoded buffer's actual pixel format differs from the
+    /// session-requested one: the next [`Self::submit_frame`] refuses visibly (the
+    /// caller's FFmpeg fallback) instead of ever presenting that buffer.
+    format_mismatch: Arc<AtomicBool>,
 }
 
 impl VtDirect {
@@ -73,6 +77,7 @@ impl VtDirect {
             last_decoded_count,
             last_dropped_count: 0,
             stall_since_us: None,
+            format_mismatch: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -88,6 +93,7 @@ impl VtDirect {
             .clear();
         self.last_dropped_count = 0;
         self.stall_since_us = None;
+        self.format_mismatch.store(false, Ordering::Relaxed);
     }
 
     /// Submits one access unit to VideoToolbox. Returns `Err(reason)` when the direct hardware
@@ -105,6 +111,14 @@ impl VtDirect {
                 self.last_dropped_count = dropped_now;
                 self.stall_since_us = None;
             }
+        }
+        if self.format_mismatch.load(Ordering::Relaxed) {
+            return Err(
+                "direct VideoToolbox produced a CVPixelBuffer whose actual pixel format \
+                 does not match the session-requested format; refusing to present it, \
+                 falling back to FFmpeg"
+                    .into(),
+            );
         }
 
         // Skip full Annex-B / OBU parameter-set scanning on steady-state non-keyframe P-frames
@@ -269,6 +283,7 @@ impl VtDirect {
         let in_flight = Arc::clone(&self.in_flight);
         let setup = self.setup;
         let pixel_format = self.pixel_format;
+        let format_mismatch = Arc::clone(&self.format_mismatch);
         Box::new(move |seq, buffer| {
             let ready = session::now_us();
             let own = {
@@ -289,6 +304,23 @@ impl VtDirect {
             let Some(own) = own else {
                 return;
             };
+            // The buffer's actual format must be the one the session was created with:
+            // a mismatch is dropped here and refused visibly on the next submit, never
+            // presented under the requested format's interpretation.
+            let color = buffer.color_info();
+            if !vt_actual_format_matches(pixel_format, color.pixel_format) {
+                shared
+                    .counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "nightjar: direct VideoToolbox CVPixelBuffer actual format {:#010x} differs from session-requested {:#010x}; dropping the picture and falling back to FFmpeg",
+                    color.pixel_format,
+                    pixel_format.fourcc()
+                );
+                format_mismatch.store(true, Ordering::Relaxed);
+                return;
+            }
             let counters = &shared.counters;
             counters.decoded.fetch_add(1, Ordering::Relaxed);
             counters
@@ -309,9 +341,9 @@ impl VtDirect {
             let width = if raw_w > 0 { raw_w } else { setup.width };
             let height = if raw_h > 0 { raw_h } else { setup.height };
             let pts = (i64::from(own.number) << 32) | i64::from(own.rtp);
-            let color = buffer.color_info();
             let mut meta = VtFrameMeta::from_buffer_or_setup(width, height, color, &setup, pts);
-            meta.pixel_format = pixel_format.fourcc();
+            // Stamp the buffer's actual format (verified equal to the requested one above).
+            meta.pixel_format = color.pixel_format;
             meta.hdr10_plus_peak = own.hdr10_plus_peak;
             meta.dolby_vision = own.dolby_vision;
             let visible = buffer

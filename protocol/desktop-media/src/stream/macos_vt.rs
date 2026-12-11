@@ -110,7 +110,7 @@ pub fn parameter_set_key(codec: VtCodec, bitstream: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Per-buffer CoreVideo color attachments read from a decoded `CVPixelBufferRef` (`0` / `None`
+/// Per-buffer CoreVideo facts read from a decoded `CVPixelBufferRef` (`0` / `None`
 /// indicates the attachment was absent and the caller should fall back to `VideoSetup`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VtColorInfo {
@@ -118,6 +118,9 @@ pub struct VtColorInfo {
     pub color_range: i32,
     pub color_trc: i32,
     pub ten_bit: Option<i32>,
+    /// The buffer's actual pixel format (`OSType` FourCC,
+    /// `CVPixelBufferGetPixelFormatType`), or `0` when absent.
+    pub pixel_format: u32,
 }
 
 /// The parts of a Dolby Vision RPU the tone map takes, mirroring the Windows-only
@@ -169,9 +172,10 @@ pub struct VtFrameMeta {
     pub color_range: i32,
     pub color_trc: i32,
     /// CoreVideo pixel format (`OSType` FourCC, [`VtPixelFormat::fourcc`]) of this picture's
-    /// buffer: the format the session was created with, carried through the sink because the
-    /// ObjC bridge does not expose `CVPixelBufferGetPixelFormatType` to Rust. `0` is the legacy
-    /// unknown value (presenters fall back to inferring NV12/P010 from `ten_bit`).
+    /// buffer: the buffer's actual `CVPixelBufferGetPixelFormatType`, read by the ObjC bridge
+    /// and stamped by the sink (which refuses a buffer whose actual format differs from the
+    /// session-requested one — see [`vt_actual_format_matches`]). `0` is the legacy unknown
+    /// value (presenters fall back to inferring NV12/P010 from `ten_bit`).
     pub pixel_format: u32,
     /// The picture's HDR10+ (ST 2094-40) scene peak in nits from its SEI message, as
     /// `media::Frame::hdr10_plus_peak` reports for FFmpeg pictures. `None` without HDR10+
@@ -268,9 +272,13 @@ impl VtFrameMeta {
             color_space,
             color_range,
             color_trc,
-            // The session-requested format (the bridge cannot report the buffer's own);
-            // the sink overwrites this with the format it created the session with.
-            pixel_format: fallback.pixel_format,
+            // The buffer's actual format when the bridge reported one; the
+            // session-requested fallback otherwise.
+            pixel_format: if color.pixel_format != 0 {
+                color.pixel_format
+            } else {
+                fallback.pixel_format
+            },
             hdr10_plus_peak: None,
             dolby_vision: None,
         }
@@ -384,6 +392,14 @@ pub const fn select_pixel_format(ten_bit: bool, yuv444: bool, full_range: bool) 
         (true, true, false) => VtPixelFormat::Yuv444_10Video,
         (true, true, true) => VtPixelFormat::Yuv444_10Full,
     }
+}
+
+/// Whether a decoded buffer's actual pixel format (`CVPixelBufferGetPixelFormatType` FourCC)
+/// is exactly the format the session was created with. `0` (absent/unknown) never matches: a
+/// buffer whose actual format differs from the requested one must be refused (visible
+/// fallback), never presented under the requested format's interpretation.
+pub const fn vt_actual_format_matches(requested: VtPixelFormat, actual_fourcc: u32) -> bool {
+    actual_fourcc != 0 && actual_fourcc == requested.fourcc()
 }
 
 /// One NAL unit slice extracted from an Annex-B bitstream (start code stripped).
@@ -1573,6 +1589,7 @@ pub mod native {
             color_range: *mut i32,
             color_trc: *mut i32,
             ten_bit: *mut i32,
+            pixel_format: *mut u32,
         );
         fn nj_vt_release_pixel_buffer(pixel_buffer: *mut c_void);
         fn nj_vt_destroy(session: *mut c_void);
@@ -1615,10 +1632,11 @@ pub mod native {
             (width > 0 && height > 0).then_some((width, height))
         }
 
-        /// Per-buffer CoreVideo color attachments (`YCbCrMatrix`, `TransferFunction`,
-        /// `ColorPrimaries`, and pixel-format full-vs-video range / bit depth).
+        /// Per-buffer CoreVideo facts (`YCbCrMatrix`, `TransferFunction`, `ColorPrimaries`,
+        /// pixel-format full-vs-video range / bit depth, and the buffer's actual pixel format).
         pub fn color_info(&self) -> VtColorInfo {
             let (mut color_space, mut color_range, mut color_trc, mut ten_bit) = (0, 0, 0, -1);
+            let mut pixel_format = 0u32;
             // SAFETY: `self.raw` is a live retained `CVPixelBufferRef` and outputs are valid locals.
             unsafe {
                 nj_vt_pixel_buffer_color(
@@ -1627,6 +1645,7 @@ pub mod native {
                     &mut color_range,
                     &mut color_trc,
                     &mut ten_bit,
+                    &mut pixel_format,
                 );
             }
             VtColorInfo {
@@ -1634,6 +1653,7 @@ pub mod native {
                 color_range,
                 color_trc,
                 ten_bit: (ten_bit >= 0).then_some(ten_bit),
+                pixel_format,
             }
         }
     }

@@ -361,9 +361,10 @@ void nj_vt_pixel_buffer_color(
     int32_t *color_space,
     int32_t *color_range,
     int32_t *color_trc,
-    int32_t *ten_bit
+    int32_t *ten_bit,
+    uint32_t *pixel_format
 ) {
-    if (!pixel_buffer || !color_space || !color_range || !color_trc || !ten_bit) {
+    if (!pixel_buffer || !color_space || !color_range || !color_trc || !ten_bit || !pixel_format) {
         return;
     }
     CVPixelBufferRef pb = (CVPixelBufferRef)pixel_buffer;
@@ -371,6 +372,7 @@ void nj_vt_pixel_buffer_color(
     *color_range = 0;
     *color_trc = 0;
     *ten_bit = -1;
+    *pixel_format = (uint32_t)CVPixelBufferGetPixelFormatType(pb);
 
     CFTypeRef matrix = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
     if (matrix) {

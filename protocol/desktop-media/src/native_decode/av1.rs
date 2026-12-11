@@ -60,7 +60,21 @@
 //!    configuration, overflow checks off) the multiply wraps and only the resulting
 //!    `warp_valid` flag is wrong; in debug builds it aborts. Real encoders do not signal
 //!    shear products anywhere near the overflow, and Rubylight's own encodes are inside
-//!    the proven envelope; adversarial crafted streams are outside it.
+//!    the proven envelope; adversarial crafted streams are outside it. There is no
+//!    pre-validation guard for this class and none is claimed: re-parsing global motion
+//!    in the pre-scan to bound the products would risk diverging from cros's syntax.
+//!
+//! Malformed-stream abort risk: this parser runs only when a native rung that uses it
+//! is enabled by the environment (`NIGHTJAR_NATIVE_DECODER=1`, opt-in; the default
+//! FFmpeg path never reaches cros AV1 parsing). The workspace builds with
+//! `panic = "abort"`, so a residual cros panic aborts the client process instead of
+//! falling back to FFmpeg. For the known global-motion shear class specifically, the
+//! behaviour splits by build: in release builds (overflow checks off, the shipped
+//! configuration) the `i32` multiply wraps — only the resulting `warp_valid` flag is
+//! wrong and decoding continues — while in debug builds the overflow check aborts.
+//! Any other unguarded crafted-header panic aborts in both. That crash-instead-of-
+//! fallback behaviour on crafted streams is the stated residual risk of enabling the
+//! native AV1 rung.
 //!
 //! State hygiene: each access unit is parsed on a clone of the parser and committed only on
 //! success, so a corrupt or truncated unit cannot desynchronise sequence/reference state

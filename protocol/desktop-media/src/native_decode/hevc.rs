@@ -21,12 +21,33 @@
 //! the root workspace's release profile), so a panic in the parser aborts the process
 //! instead of unwinding to a catch. The guard above plus the every-prefix fuzz test
 //! (each of the 94,995 prefixes of the HEVC clip's first access unit must return, Ok or
-//! Err) are the robustness evidence. Residual risk, stated plainly: cros-codecs 0.0.6 is
-//! not hardened against *every* crafted parameter set — other fixed-size arrays are
-//! indexed by ue(v) values (PPS tile column/row widths `[19]`/`[21]`, palette
-//! predictor initializers `[128]`, slice long-term arrays `[16]` against a possible 32
-//! entries). Arbitrary adversarial streams are outside the proven envelope; the bundled
-//! clips and Rubylight's own encodes are inside it.
+//! Err) are the robustness evidence.
+//!
+//! Residual risk, stated plainly (audited against cros-codecs 0.0.6 `parser.rs`):
+//! PPS tile counts are now pre-validated here — a partial PPS walk up to the tile
+//! fields rejects `num_tile_columns_minus1 >= 19` / `num_tile_rows_minus1 >= 21`,
+//! the points where cros indexes its `[19]`/`[21]` column-width/row-height arrays
+//! (uniform and non-uniform spacing alike); PPS fields after the tile counts are
+//! not walked. Palette predictor initializers `[128]` are safe by cros's own
+//! bounds (SPS: `palette_max_size <= 64` plus a delta bounded by `128 - that`;
+//! PPS: the count is bounded by their sum and indexed exclusively), `segment_address`
+//! is bounds-checked by cros against the picture size, and the SPS long-term arrays
+//! are `[32]` read under a 32 cap. What remains unguarded is the slice long-term
+//! class: cros's slice-header long-term arrays hold 16 entries (`[16]`) while its
+//! reads allow `num_long_term_sps + num_long_term_pics` up to 32, so a crafted slice
+//! header signalling more than 16 long-term pictures panics inside cros. There is no
+//! slice-header walker in this module to pre-scan it (reaching that field needs the
+//! SPS/PPS-resolved slice-header state), so this class is documented, not guarded.
+//! Arbitrary adversarial streams are outside the proven envelope; the bundled clips
+//! and Rubylight's own encodes are inside it.
+//!
+//! Malformed-stream abort risk: this parser runs only when a native rung that uses
+//! it is enabled by the environment (`NIGHTJAR_NATIVE_DECODER=1`, opt-in; the
+//! default FFmpeg path never reaches cros HEVC parsing). The workspace builds with
+//! `panic = "abort"`, so any residual cros panic above — in practice the slice
+//! long-term `[16]` class — aborts the client process instead of falling back to
+//! FFmpeg. That abort-on-crafted-stream behaviour is the stated residual risk of
+//! enabling the native HEVC rung.
 //!
 //! # What Vulkan needs that cros-codecs does not expose (Phase 2 gaps)
 //!
@@ -396,7 +417,8 @@ impl HevcParser {
 }
 
 /// The pre-validation scan: every NAL in the unit must carry a full 2-byte header,
-/// and VPS/SPS `max_sub_layers_minus1` must fit the parser's fixed sub-layer arrays.
+/// VPS/SPS `max_sub_layers_minus1` must fit the parser's fixed sub-layer arrays, and
+/// a PPS's tile counts must fit cros's `[19]`/`[21]` tile-width/height arrays.
 /// Runs before any cros call on this access unit (see the module header).
 fn prevalidate(au: &[u8]) -> Result<(), ParseError> {
     for unit in framing::nal_units(au) {
@@ -406,6 +428,7 @@ fn prevalidate(au: &[u8]) -> Result<(), ParseError> {
             ));
         }
         validate_sub_layer_count(unit.payload)?;
+        validate_pps_tile_counts(unit.payload)?;
     }
     Ok(())
 }
@@ -456,6 +479,136 @@ fn validate_sub_layer_count(payload: &[u8]) -> Result<(), ParseError> {
         return Err(ParseError::Malformed(
             "HEVC max_sub_layers_minus1 exceeds the parser's sub-layer arrays".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Minimal RBSP bit reader for the PPS tile-count pre-scan below: emulation prevention
+/// is stripped up front, and every read returns `None` past the end of the RBSP (the
+/// caller then passes the NAL through so cros returns its own truncated-stream error).
+struct RbspBits {
+    bytes: Vec<u8>,
+    pos: usize,
+}
+
+impl RbspBits {
+    fn new(payload: &[u8]) -> Self {
+        let mut bytes = Vec::with_capacity(payload.len().saturating_sub(2));
+        let mut zeros = 0u8;
+        for &byte in payload.get(2..).unwrap_or(&[]) {
+            if zeros >= 2 && byte == 3 {
+                zeros = 0;
+                continue;
+            }
+            bytes.push(byte);
+            zeros = if byte == 0 {
+                zeros.saturating_add(1)
+            } else {
+                0
+            };
+        }
+        Self { bytes, pos: 0 }
+    }
+
+    fn bit(&mut self) -> Option<u32> {
+        let byte = *self.bytes.get(self.pos / 8)?;
+        let value = (byte >> (7 - (self.pos % 8))) & 1;
+        self.pos += 1;
+        Some(u32::from(value))
+    }
+
+    fn bits(&mut self, count: usize) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..count {
+            value = (value << 1) | self.bit()?;
+        }
+        Some(value)
+    }
+
+    /// Unsigned Exp-Golomb. An overlong code (more than 31 leading zeros) saturates to
+    /// `u32::MAX` after consuming its suffix bits, so a tile count read through it is
+    /// refused by the bounds check instead of wrapping into range.
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        loop {
+            if self.bit()? == 1 {
+                break;
+            }
+            zeros += 1;
+            if zeros > 31 {
+                let _ = self.bits(zeros)?;
+                return Some(u32::MAX);
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.bits(zeros)?;
+        let value = ((1u64 << zeros) - 1).saturating_add(u64::from(suffix));
+        Some(value.min(u64::from(u32::MAX)) as u32)
+    }
+
+    /// Signed Exp-Golomb: only the bit consumption matters to the walker (the parsed
+    /// value is never used), and `se(v)` consumes exactly one `ue` code.
+    fn se(&mut self) -> Option<i32> {
+        self.ue()?;
+        Some(0)
+    }
+}
+
+/// The `(num_tile_columns_minus1, num_tile_rows_minus1)` a PPS signals, read by a
+/// partial walk that stops at the tile fields (HEVC §7.4.7 syntax up to
+/// `tiles_enabled_flag`, mirroring cros's `parse_pps` order). `None` when the PPS does
+/// not enable tiles or the RBSP ends first — both pass through to cros's own handling.
+fn pps_tile_counts(payload: &[u8]) -> Option<(u32, u32)> {
+    let mut r = RbspBits::new(payload);
+    r.ue()?; // pic_parameter_set_id
+    r.ue()?; // seq_parameter_set_id
+    r.bit()?; // dependent_slice_segments_enabled_flag
+    r.bit()?; // output_flag_present_flag
+    r.bits(3)?; // num_extra_slice_header_bits
+    r.bit()?; // sign_data_hiding_enabled_flag
+    r.bit()?; // cabac_init_present_flag
+    r.ue()?; // num_ref_idx_l0_default_active_minus1
+    r.ue()?; // num_ref_idx_l1_default_active_minus1
+    r.se()?; // init_qp_minus26
+    r.bit()?; // constrained_intra_pred_flag
+    r.bit()?; // transform_skip_enabled_flag
+    if r.bit()? == 1 {
+        r.ue()?; // diff_cu_qp_delta_depth
+    }
+    r.se()?; // cb_qp_offset
+    r.se()?; // cr_qp_offset
+    r.bit()?; // slice_chroma_qp_offsets_present_flag
+    r.bit()?; // weighted_pred_flag
+    r.bit()?; // weighted_bipred_flag
+    r.bit()?; // transquant_bypass_enabled_flag
+    if r.bit()? == 0 {
+        return None; // tiles_enabled_flag clear: no tile fields follow
+    }
+    r.bit()?; // entropy_coding_sync_enabled_flag
+    let columns = r.ue()?;
+    let rows = r.ue()?;
+    Some((columns, rows))
+}
+
+/// cros indexes `column_width_minus1[num_tile_columns_minus1]` (19 entries) and
+/// `row_height_minus1[num_tile_rows_minus1]` (21 entries) while parsing a PPS —
+/// in both the uniform-spacing loop (`j < num_tile_columns_minus1 + 1`) and the
+/// non-uniform one — so a count at or past the array length panics there. Reject
+/// those counts up front; a PPS whose RBSP ends before the tile fields passes
+/// through so the parser returns its own truncated-stream error instead.
+fn validate_pps_tile_counts(payload: &[u8]) -> Result<(), ParseError> {
+    if framing::hevc_nal_type(payload) != Some(34) {
+        return Ok(()); // PPS_NUT only
+    }
+    if let Some((columns, rows)) = pps_tile_counts(payload)
+        && (columns >= 19 || rows >= 21)
+    {
+        return Err(ParseError::Malformed(format!(
+            "HEVC PPS tile counts ({columns} columns, {rows} rows) exceed the parser's \
+             tile-width/height arrays [19]/[21]"
+        )));
     }
     Ok(())
 }
@@ -1037,6 +1190,109 @@ mod tests {
             parser.parse_access_unit(&au),
             Err(ParseError::Malformed(_))
         ));
+    }
+
+    /// Builds a one-NAL PPS access unit signalling `tiles` with the given tile counts
+    /// (the PPS syntax prefix the pre-scan walks; trailing fields are absent, so cros
+    /// itself would reject the unit — what is asserted is only whether the pre-scan's
+    /// tile guard fires first and names the tile arrays).
+    fn pps_au(columns_minus1: u32, rows_minus1: u32, tiles_enabled: bool) -> Vec<u8> {
+        fn ue(bits: &mut Vec<bool>, value: u32) {
+            let code_num = value + 1;
+            let leading_zeros = 31 - code_num.leading_zeros();
+            for _ in 0..leading_zeros {
+                bits.push(false);
+            }
+            for shift in (0..=leading_zeros).rev() {
+                bits.push((code_num >> shift) & 1 == 1);
+            }
+        }
+        fn bit(bits: &mut Vec<bool>, value: bool) {
+            bits.push(value);
+        }
+        let mut bits = Vec::new();
+        ue(&mut bits, 0); // pic_parameter_set_id
+        ue(&mut bits, 0); // seq_parameter_set_id
+        bit(&mut bits, false); // dependent_slice_segments_enabled_flag
+        bit(&mut bits, false); // output_flag_present_flag
+        for _ in 0..3 {
+            bit(&mut bits, false); // num_extra_slice_header_bits
+        }
+        bit(&mut bits, false); // sign_data_hiding_enabled_flag
+        bit(&mut bits, false); // cabac_init_present_flag
+        ue(&mut bits, 0); // num_ref_idx_l0_default_active_minus1
+        ue(&mut bits, 0); // num_ref_idx_l1_default_active_minus1
+        ue(&mut bits, 0); // init_qp_minus26 (se)
+        bit(&mut bits, false); // constrained_intra_pred_flag
+        bit(&mut bits, false); // transform_skip_enabled_flag
+        bit(&mut bits, false); // cu_qp_delta_enabled_flag
+        ue(&mut bits, 0); // cb_qp_offset (se)
+        ue(&mut bits, 0); // cr_qp_offset (se)
+        bit(&mut bits, false); // slice_chroma_qp_offsets_present_flag
+        bit(&mut bits, false); // weighted_pred_flag
+        bit(&mut bits, false); // weighted_bipred_flag
+        bit(&mut bits, false); // transquant_bypass_enabled_flag
+        bit(&mut bits, tiles_enabled);
+        bit(&mut bits, false); // entropy_coding_sync_enabled_flag
+        if tiles_enabled {
+            ue(&mut bits, columns_minus1);
+            ue(&mut bits, rows_minus1);
+        }
+        let mut packed = vec![0u8; bits.len().div_ceil(8)];
+        for (index, &value) in bits.iter().enumerate() {
+            if value {
+                packed[index / 8] |= 1 << (7 - (index % 8));
+            }
+        }
+        let mut au = vec![0, 0, 0, 1, 34 << 1, 0x01]; // PPS_NUT
+        au.extend(packed);
+        // RBSP trailing bits (stop bit + alignment), as every real PPS carries: without
+        // them a final all-zero packed byte is Annex-B trailing zeros and the framing
+        // scan strips it out from under the tile fields.
+        au.push(0x80);
+        au
+    }
+
+    #[test]
+    fn pps_tile_counts_beyond_the_parser_arrays_are_rejected_before_it_indexes_them() {
+        let parse = |au: &[u8]| HevcParser::new().parse_access_unit(au);
+        // 19 tile columns indexes column_width_minus1[19] in cros's [19] array.
+        match parse(&pps_au(19, 0, true)) {
+            Err(ParseError::Malformed(message)) => {
+                assert!(message.contains("tile"), "named guard: {message}");
+            }
+            other => panic!("19 tile columns must be refused by the guard, got {other:?}"),
+        }
+        // 21 tile rows likewise indexes row_height_minus1[21] in cros's [21] array.
+        match parse(&pps_au(0, 21, true)) {
+            Err(ParseError::Malformed(message)) => {
+                assert!(message.contains("tile"), "named guard: {message}");
+            }
+            other => panic!("21 tile rows must be refused by the guard, got {other:?}"),
+        }
+        // The boundary counts (18/20) pass the guard; the truncated PPS then fails
+        // inside cros for an unrelated reason (no SPS registered), not at a tile array.
+        for (columns, rows) in [(18, 20), (18, 0), (0, 20)] {
+            match parse(&pps_au(columns, rows, true)) {
+                Err(ParseError::Malformed(message)) => {
+                    assert!(
+                        !message.contains("tile"),
+                        "boundary {columns}/{rows} passes the tile guard: {message}"
+                    );
+                }
+                other => panic!("boundary {columns}/{rows} must reach the parser, got {other:?}"),
+            }
+        }
+        // Tiles disabled: no tile fields follow, so nothing is guarded.
+        match parse(&pps_au(19, 21, false)) {
+            Err(ParseError::Malformed(message)) => {
+                assert!(
+                    !message.contains("tile"),
+                    "tiles-disabled PPS is not tile-guarded: {message}"
+                );
+            }
+            other => panic!("tiles-disabled PPS must reach the parser, got {other:?}"),
+        }
     }
 
     #[test]

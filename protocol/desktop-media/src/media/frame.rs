@@ -690,7 +690,10 @@ pub struct VkMeta {
     pub hdr10_plus_peak: Option<f32>,
     /// Dolby Vision RPU summary, from the AU's RPU (`native_decode::hdr`).
     pub dolby_vision: Option<crate::native_decode::hdr::DolbyVisionRaw>,
-    /// Generation of the decoding session; a picture from a dead session is stale.
+    /// Generation of the decoding session, stamped for logging/diagnostics only. It is
+    /// NOT a presenter safety check (a dead session's picture is not detected by
+    /// comparing generations): presenter safety comes from lease ownership, which keeps
+    /// the output image from reuse until the picture goes.
     pub session_generation: u64,
 }
 

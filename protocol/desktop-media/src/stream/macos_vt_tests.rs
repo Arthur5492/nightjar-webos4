@@ -4,10 +4,10 @@
 use crate::mac_display::{DisplayLatch, DisplayTiming, DisplayTracker};
 use crate::stream::macos_metal_present::PromotionPacer;
 use crate::stream::macos_vt::{
-    VtCodec, VtDolbyVision, VtFrameMeta, VtPixelFormat, ZeroReorderQueue,
+    VtCodec, VtColorInfo, VtDolbyVision, VtFrameMeta, VtPixelFormat, ZeroReorderQueue,
     annex_b_to_length_prefixed, direct_eligible, extract_av1c_config, extract_dynamic_metadata,
     extract_h264_parameter_sets, extract_hevc_parameter_sets, parameter_set_key,
-    select_pixel_format, split_annex_b, vt_direct_wanted,
+    select_pixel_format, split_annex_b, vt_actual_format_matches, vt_direct_wanted,
 };
 use crate::stream::phase::Phase;
 
@@ -466,6 +466,7 @@ fn vt_frame_meta_maps_sdr_and_hdr_setup_into_frame_info() {
             color_range: 1,
             color_trc: 18,
             ten_bit: Some(1),
+            pixel_format: 0,
         },
         &hdr_setup,
         99,
@@ -482,6 +483,7 @@ fn vt_frame_meta_maps_sdr_and_hdr_setup_into_frame_info() {
             color_range: 1,
             color_trc: 1,
             ten_bit: Some(1),
+            pixel_format: 0,
         },
         &hdr_setup,
         100,
@@ -498,6 +500,7 @@ fn vt_frame_meta_maps_sdr_and_hdr_setup_into_frame_info() {
             color_range: 1,
             color_trc: 14,
             ten_bit: Some(1),
+            pixel_format: 0,
         },
         &hdr_setup,
         101,
@@ -514,6 +517,7 @@ fn vt_frame_meta_maps_sdr_and_hdr_setup_into_frame_info() {
             color_range: 1,
             color_trc: 8,
             ten_bit: Some(1),
+            pixel_format: 0,
         },
         &hdr_setup,
         102,
@@ -530,6 +534,7 @@ fn vt_frame_meta_maps_sdr_and_hdr_setup_into_frame_info() {
             color_range: 1,
             color_trc: 0,
             ten_bit: Some(1),
+            pixel_format: 0,
         },
         &hdr_setup,
         103,
@@ -626,6 +631,85 @@ fn vt_frame_meta_carries_the_session_pixel_format_and_no_dynamic_metadata_by_def
         VtPixelFormat::from_fourcc(u32::from_be_bytes(*b"zzzz")),
         None
     );
+}
+
+#[test]
+fn vt_actual_format_match_is_exact_and_unknown_never_matches() {
+    use nightjar_core::sdp::*;
+    use nightjar_core::session::VideoSetup;
+    for format in [
+        VtPixelFormat::Nv12Video,
+        VtPixelFormat::Nv12Full,
+        VtPixelFormat::P010Video,
+        VtPixelFormat::P010Full,
+        VtPixelFormat::Yuv444_8Video,
+        VtPixelFormat::Yuv444_8Full,
+        VtPixelFormat::Yuv444_10Video,
+        VtPixelFormat::Yuv444_10Full,
+    ] {
+        assert!(
+            vt_actual_format_matches(format, format.fourcc()),
+            "{format:?} matches its own FourCC"
+        );
+        assert!(
+            !vt_actual_format_matches(format, 0),
+            "{format:?} never matches the unknown format"
+        );
+    }
+    // One step away in depth or range is a mismatch, never a presentation.
+    assert!(!vt_actual_format_matches(
+        VtPixelFormat::Nv12Video,
+        VtPixelFormat::Nv12Full.fourcc()
+    ));
+    assert!(!vt_actual_format_matches(
+        VtPixelFormat::P010Video,
+        VtPixelFormat::Nv12Video.fourcc()
+    ));
+    assert!(!vt_actual_format_matches(
+        VtPixelFormat::Yuv444_8Video,
+        VtPixelFormat::Nv12Video.fourcc()
+    ));
+
+    // The actual buffer format is stamped into the frame meta; absent falls back.
+    let setup = VideoSetup {
+        format: VIDEO_FORMAT_H265,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        chroma_packing: 0,
+        logical_width: 1920,
+        logical_height: 1080,
+        color_space: COLORSPACE_REC_709,
+        color_range: COLOR_RANGE_LIMITED,
+    };
+    let actual = VtFrameMeta::from_buffer_or_setup(
+        1920,
+        1080,
+        VtColorInfo {
+            color_space: 1,
+            color_range: 1,
+            color_trc: 1,
+            ten_bit: Some(0),
+            pixel_format: VtPixelFormat::Nv12Full.fourcc(),
+        },
+        &setup,
+        7,
+    );
+    assert_eq!(actual.pixel_format, VtPixelFormat::Nv12Full.fourcc());
+    let absent = VtFrameMeta::from_buffer_or_setup(
+        1920,
+        1080,
+        VtColorInfo {
+            color_space: 1,
+            color_range: 1,
+            color_trc: 1,
+            ten_bit: Some(0),
+            pixel_format: 0,
+        },
+        &setup,
+        8,
+    );
+    assert_eq!(absent.pixel_format, VtPixelFormat::Nv12Video.fourcc());
 }
 
 /// Inserts emulation-prevention bytes the way an encoder would, so crafted RBSP payloads

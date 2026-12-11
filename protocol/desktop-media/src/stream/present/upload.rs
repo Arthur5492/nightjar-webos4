@@ -405,7 +405,26 @@ impl VideoTexture {
             #[cfg(windows)]
             media::Picture::D3d12Video { lease, meta } => this.upload_d3d12(renderer, lease, *meta),
             #[cfg(target_os = "linux")]
-            media::Picture::V4l2Video { lease, meta } => this.upload_v4l2(renderer, lease, *meta),
+            media::Picture::V4l2Video { lease, meta } => match lease.clone_ref() {
+                // Retain a dup lease in `held_v4l2` (mirroring `upload_v4l2_take`) so
+                // dropping the borrowed `Decoded` picture cannot requeue the capture
+                // buffer under the texture just bound from it; the buffer requeues only
+                // once BOTH leases drop (see `lease_count_after_drop`).
+                Some(retained) => {
+                    let shown = this.upload_v4l2(renderer, lease, *meta);
+                    if shown {
+                        this.held_v4l2 = Some(retained);
+                    }
+                    shown
+                }
+                None => {
+                    let detail = "retaining a native V4L2 picture failed (dup of an \
+                         exported DMA-BUF fd); falling back to FFmpeg"
+                        .to_owned();
+                    this.fail(detail.clone(), detail);
+                    false
+                }
+            },
             media::Picture::Frame(frame) => {
                 this.upload_frame(renderer, setup, FrameSource::Ref(frame))
             }
