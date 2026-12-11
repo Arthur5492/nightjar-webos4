@@ -62,14 +62,9 @@ pub(crate) struct SwAv1 {
 unsafe impl Send for SwAv1 {}
 
 impl SwAv1 {
-    /// Opens a decoder with `threads` rav1d task threads (0 asks `thread_count`), making its
-    /// pictures from a frame pool of its own.
-    pub(crate) fn open(threads: c_int) -> Result<Self, String> {
-        Self::with_pool(threads, Arc::new(FramePool::new()))
-    }
-
-    /// `open`, making pictures from `frames` (the uniting `VideoDecoder`'s pool, so pictures
-    /// recycle the same structures an FFmpeg decoder's do).
+    /// Opens a decoder with `threads` rav1d task threads (0 asks `thread_count`), making
+    /// pictures from `frames` (the uniting `VideoDecoder`'s pool, so pictures recycle the
+    /// same structures an FFmpeg decoder's do; a standalone decoder passes a pool of its own).
     pub(super) fn with_pool(threads: c_int, frames: Arc<FramePool>) -> Result<Self, String> {
         // SAFETY: `dav1d_default_settings` writes the whole settings struct; it starts zeroed
         // as the C API's uninitialised `Dav1dSettings` a caller declares.
@@ -369,7 +364,7 @@ mod tests {
             (clip.codec, clip.width, clip.height),
             (crate::mp4::Codec::Av1, 1920, 1080)
         );
-        let mut decoder = SwAv1::open(0).expect("rav1d opens");
+        let mut decoder = SwAv1::with_pool(0, Arc::new(FramePool::new())).expect("rav1d opens");
         assert!(!decoder.asynchronous());
         let mut first = None;
         for (index, sample) in clip.samples.iter().enumerate() {
@@ -420,7 +415,7 @@ mod tests {
     fn bench_sw_av1_decode_latency() {
         let clip = clip();
         let threads = thread_count(0);
-        let mut decoder = SwAv1::open(0).expect("rav1d opens");
+        let mut decoder = SwAv1::with_pool(0, Arc::new(FramePool::new())).expect("rav1d opens");
         let mut times: Vec<u128> = Vec::new();
         let mut pictures = 0;
         for pass in 0..5 {
