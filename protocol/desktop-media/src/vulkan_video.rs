@@ -103,7 +103,9 @@ use sample_state::{HeldFrame, COPY_WAIT, SLOTS};
 #[cfg(any(target_os = "linux", test))]
 use sample_state::{acquire, can_reuse_cached_import, should_evict_pool, swap_same_frame};
 #[cfg(test)]
-use sample_state::{after_copy, release, Held};
+use sample_state::{
+    after_copy, plane_view_aspects, release, vk_video_family_sampleable, vk_video_sources, Held,
+};
 #[cfg(target_os = "linux")]
 use vaapi_cuda::DRM_FORMAT_MOD_INVALID;
 #[cfg(any(target_os = "linux", test))]

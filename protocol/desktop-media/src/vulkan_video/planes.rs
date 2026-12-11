@@ -268,7 +268,7 @@ impl Planes {
         }
     }
 
-    fn plane_size(&self, plane: usize) -> (u32, u32) {
+    pub(super) fn plane_size(&self, plane: usize) -> (u32, u32) {
         if plane == 0 || self.chroma444 {
             (self.width, self.height)
         } else {

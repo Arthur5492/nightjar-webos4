@@ -306,6 +306,32 @@ pub(super) fn swap_same_frame(
     gpu.acquire(acquire_slot)
 }
 
+/// The aspects a Vulkan-video picture's plane views are made with: `PLANE_0` and `PLANE_1` of
+/// the one multi-planar image, or `COLOR` of each of the two single-plane images.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn plane_view_aspects(separate: bool) -> [vk::ImageAspectFlags; 2] {
+    if separate {
+        [vk::ImageAspectFlags::COLOR; 2]
+    } else {
+        [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1]
+    }
+}
+
+/// How many images a Vulkan-video picture is made of: one multi-planar image, or one per plane.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn vk_video_sources(separate: bool) -> usize {
+    if separate { 2 } else { 1 }
+}
+
+/// Whether an image its owner field calls `owner` may be sampled on the renderer's queue
+/// (`family`) in place: shared with every family, or already the renderer's. Any other owner
+/// needs an ownership transfer the sampled acquire does not queue, so the picture is copied
+/// instead (the copy refuses it visibly, as before).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn vk_video_family_sampleable(owner: u32, family: u32) -> bool {
+    owner == vk::QUEUE_FAMILY_IGNORED || owner == family
+}
+
 /// Whether a cached VA-API import with `lent` active `Lent` frames can safely be mutated by
 /// `ready_for_reuse` and lent again without aliasing a frame still held by the presenter/pacer.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

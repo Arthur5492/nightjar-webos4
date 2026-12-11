@@ -246,3 +246,35 @@ fn wrapped_textures_evict_when_vaapi_pool_generation_changes() {
     assert!(!should_evict_pool(Some(1), 1));
     assert!(should_evict_pool(Some(1), 2));
 }
+
+#[test]
+fn vulkan_video_probe_views_use_plane_aspects_of_the_one_image() {
+    // The common FFmpeg decode image is one multi-planar image: its planes are viewed with the
+    // plane aspects, and it is one source (one semaphore) for the sampled acquire and release.
+    assert!(plane_view_aspects(false) == [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1]);
+    assert_eq!(vk_video_sources(false), 1);
+    // One image per plane (`DISABLE_MULTIPLANE`): each is a plain color image of its own.
+    assert!(plane_view_aspects(true) == [vk::ImageAspectFlags::COLOR; 2]);
+    assert_eq!(vk_video_sources(true), 2);
+}
+
+#[test]
+fn vulkan_video_plane_views_use_the_copy_paths_plane_formats() {
+    // The probe views (and the wrapped textures) use the formats `Planes` copies into: 8-bit
+    // R8/R8G8, 10-bit R16/R16G16 — never the multi-planar decode format itself.
+    assert!(plane_format(0, false, false).0 == vk::Format::R8_UNORM);
+    assert!(plane_format(1, false, false).0 == vk::Format::R8G8_UNORM);
+    assert!(plane_format(0, true, false).0 == vk::Format::R16_UNORM);
+    assert!(plane_format(1, true, false).0 == vk::Format::R16G16_UNORM);
+}
+
+#[test]
+fn vulkan_video_sampling_needs_a_shared_or_renderer_owned_image() {
+    // Sampled in place only where no ownership transfer is queued: shared with every family, or
+    // already the renderer's. An image owned by a decode family or imported from outside Vulkan
+    // is copied as before (the copy refuses the former visibly, releases the latter to VA-API).
+    assert!(vk_video_family_sampleable(vk::QUEUE_FAMILY_IGNORED, 3));
+    assert!(vk_video_family_sampleable(3, 3));
+    assert!(!vk_video_family_sampleable(7, 3));
+    assert!(!vk_video_family_sampleable(vk::QUEUE_FAMILY_EXTERNAL, 3));
+}
