@@ -88,11 +88,7 @@ impl H264Parser {
         let mut cursor = Cursor::new(au);
         let mut first: Option<FirstSlice> = None;
         let mut slices: Vec<SliceInfo> = Vec::new();
-        loop {
-            let nalu = match Nalu::next(&mut cursor) {
-                Ok(nalu) => nalu,
-                Err(_) => break,
-            };
+        while let Ok(nalu) = Nalu::next(&mut cursor) {
             match nalu.header.type_ {
                 NaluType::Sps => {
                     // Bounded type-1 POC pre-validation before cros sums the cycle
@@ -715,15 +711,16 @@ mod tests {
 
     /// 4:2:0, frame-MBs-only SPS (crop units 2x2) with the given crop offsets.
     fn cropped_sps(left: u32, right: u32, top: u32, bottom: u32) -> Sps {
-        let mut sps = Sps::default();
-        sps.chroma_format_idc = 1;
-        sps.frame_mbs_only_flag = true;
-        sps.frame_cropping_flag = true;
-        sps.frame_crop_left_offset = left;
-        sps.frame_crop_right_offset = right;
-        sps.frame_crop_top_offset = top;
-        sps.frame_crop_bottom_offset = bottom;
-        sps
+        Sps {
+            chroma_format_idc: 1,
+            frame_mbs_only_flag: true,
+            frame_cropping_flag: true,
+            frame_crop_left_offset: left,
+            frame_crop_right_offset: right,
+            frame_crop_top_offset: top,
+            frame_crop_bottom_offset: bottom,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -829,7 +826,7 @@ mod tests {
 
         fn finish(mut self) -> Vec<u8> {
             self.write_bit(true); // rbsp_stop_one_bit
-            while self.bit_pos % 8 != 0 {
+            while !self.bit_pos.is_multiple_of(8) {
                 self.write_bit(false);
             }
             self.bytes

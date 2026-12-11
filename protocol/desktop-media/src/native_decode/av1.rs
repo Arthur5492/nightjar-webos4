@@ -638,10 +638,8 @@ fn scan_sequence_header(payload: &[u8]) -> Result<(), ParseError> {
                 r.skip(1)?; // seq_tier
             }
             // decoder_model_present_for_this_op cannot be set (guard above returned).
-            if initial_display_delay_present == 1 {
-                if r.read(1)? == 1 {
-                    r.skip(4)?; // initial_display_delay_minus_1
-                }
+            if initial_display_delay_present == 1 && r.read(1)? == 1 {
+                r.skip(4)?; // initial_display_delay_minus_1
             }
         }
         width_bits_minus_1 = r.read(4)?;
@@ -1358,7 +1356,7 @@ mod tests {
         }
 
         fn finish(mut self) -> Vec<u8> {
-            while self.bit_pos % 8 != 0 {
+            while !self.bit_pos.is_multiple_of(8) {
                 self.write_bits(0, 1);
             }
             self.bytes

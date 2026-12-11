@@ -54,12 +54,12 @@ impl<'a> Iterator for AnnexB<'a> {
                     self.scan = at + len;
                     let previous = self.open.take();
                     self.open = Some((at + len, len));
-                    if let Some((start, start_code_len)) = previous {
-                        if let Some(unit) = self.unit(start, at, start_code_len) {
-                            return Some(unit);
-                        }
-                        // Empty unit between two start codes: keep scanning.
+                    if let Some((start, start_code_len)) = previous
+                        && let Some(unit) = self.unit(start, at, start_code_len)
+                    {
+                        return Some(unit);
                     }
+                    // Empty unit between two start codes: keep scanning.
                 }
                 None => {
                     self.finished = true;
