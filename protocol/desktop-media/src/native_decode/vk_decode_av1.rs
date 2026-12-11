@@ -541,12 +541,16 @@ impl OwnedStdAv1Picture {
         let mut feature_enabled = [0u8; 8];
         let mut feature_data = [[0i16; 8]; 8];
         for segment in 0..8 {
-            for feature in 0..8 {
-                if frame.segmentation.feature_enabled[segment][feature] {
-                    feature_enabled[segment] |= 1 << feature;
-                }
-                feature_data[segment][feature] = frame.segmentation.feature_data[segment][feature];
-            }
+            feature_enabled[segment] = frame.segmentation.feature_enabled[segment]
+                .iter()
+                .enumerate()
+                .fold(
+                    0u8,
+                    |mask, (feature, &enabled)| {
+                        if enabled { mask | (1 << feature) } else { mask }
+                    },
+                );
+            feature_data[segment] = frame.segmentation.feature_data[segment];
         }
         let segmentation = StdVideoAV1Segmentation {
             FeatureEnabled: feature_enabled,
@@ -1496,17 +1500,15 @@ impl Session {
                 let missing = [
                     (
                         "vkCreateVideoSessionKHR",
-                        std::mem::transmute::<_, usize>(video_queue.create_video_session_khr),
+                        (video_queue.create_video_session_khr as usize),
                     ),
                     (
                         "vkCreateVideoSessionParametersKHR",
-                        std::mem::transmute::<_, usize>(
-                            video_queue.create_video_session_parameters_khr,
-                        ),
+                        (video_queue.create_video_session_parameters_khr as usize),
                     ),
                     (
                         "vkCmdDecodeVideoKHR",
-                        std::mem::transmute::<_, usize>(decode_queue.cmd_decode_video_khr),
+                        (decode_queue.cmd_decode_video_khr as usize),
                     ),
                 ]
                 .iter()
@@ -1713,7 +1715,7 @@ impl Session {
                 );
                 if result != vk::Result::SUCCESS {
                     bind_failed = Some(result);
-                    let _ = device.free_memory(memory, None);
+                    device.free_memory(memory, None);
                     break;
                 }
                 session_memory.push(memory);
@@ -1732,7 +1734,7 @@ impl Session {
                     ptr::null(),
                 );
                 for memory in session_memory {
-                    let _ = device.free_memory(memory, None);
+                    device.free_memory(memory, None);
                 }
                 if owned {
                     device.destroy_device(None);
@@ -1832,10 +1834,7 @@ impl Session {
             // Bitstream staging buffer (host-visible; packed AU tiles land here).
             // `make_bitstream_buffer` cleans up its own partial failure.
             let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
-                match make_bitstream_buffer(&device, &mem_props, bitstream_capacity) {
-                    Ok(created) => created,
-                    Err(e) => return Err(e.into()),
-                };
+                make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
             open_guard.record_bitstream(bitstream_buffer, bitstream_memory, bitstream_mapped);
             // Every queue object exists: transfer ownership to the Session
             // (whose Drop and guards own teardown from here). The disarmed
@@ -2070,6 +2069,8 @@ impl Session {
     /// at `format`. `semaphore_guard` is the session timeline semaphore for output
     /// slots, `None` for session-owned DPB slots (see
     /// `vk_decode::Session::make_picture_image`).
+    // Every parameter is a distinct VkImageCreateInfo input; bundling them would hide the create call.
+    #[allow(clippy::too_many_arguments)]
     fn make_picture_image(
         &self,
         format: vk::Format,
@@ -2131,7 +2132,7 @@ impl Session {
             };
             if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
                 self.device.destroy_image(image, None);
-                let _ = self.device.free_memory(memory, None);
+                self.device.free_memory(memory, None);
                 return Err(VkAv1DecodeError::Vulkan(e));
             }
             // A reference slot's view must carry VIDEO_DECODE_DPB (VUID 07245) and a
@@ -2150,7 +2151,7 @@ impl Session {
                 Err(e) => {
                     // Image first, then its bound memory (nothing else owns them yet).
                     self.device.destroy_image(image, None);
-                    let _ = self.device.free_memory(memory, None);
+                    self.device.free_memory(memory, None);
                     return Err(VkAv1DecodeError::Vulkan(e));
                 }
             };
@@ -2507,7 +2508,7 @@ impl Session {
             let cleanup =
                 |device: &ash::Device, staging: vk::Image, memory: Option<vk::DeviceMemory>| {
                     if let Some(memory) = memory {
-                        let _ = device.free_memory(memory, None);
+                        device.free_memory(memory, None);
                     }
                     device.destroy_image(staging, None);
                 };
@@ -2690,7 +2691,7 @@ impl Session {
                 let row = std::slice::from_raw_parts(base.add(start), row_bytes);
                 plane.extend_from_slice(row);
             }
-            let _ = self.device.unmap_memory(memory);
+            self.device.unmap_memory(memory);
             cleanup(&self.device, staging, Some(memory));
             Ok(plane)
         }
@@ -2705,9 +2706,9 @@ impl Drop for Session {
         let _ = self.wait_timeline(self.signalled);
         let _ = self.wait_fence();
         unsafe {
-            let _ = self.device.unmap_memory(self.bitstream_memory);
+            self.device.unmap_memory(self.bitstream_memory);
             self.device.destroy_buffer(self.bitstream_buffer, None);
-            let _ = self.device.free_memory(self.bitstream_memory, None);
+            self.device.free_memory(self.bitstream_memory, None);
             // Session-owned DPB images and free output slots die here; leased output
             // slots survive with their leases (their images, the timeline semaphore
             // and an owned device are destroyed by their guards at the last drop).
@@ -2738,7 +2739,7 @@ impl Drop for Session {
                 ptr::null(),
             );
             for memory in &self.session_memory {
-                let _ = self.device.free_memory(*memory, None);
+                self.device.free_memory(*memory, None);
             }
             // Device/instance destruction belongs to `device_guard` (last `Arc` drop);
             // a shared session's guard destroys neither.

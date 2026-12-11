@@ -204,9 +204,7 @@ impl Dpb {
             }
         }
         if info.is_idr {
-            for slot in &mut self.slots {
-                *slot = Slot::EMPTY;
-            }
+            self.slots.fill(Slot::EMPTY);
             // §8.2.5.1: an IDR resets max_long_term_frame_idx_plus1 to 1 when
             // long_term_reference_flag is set, else 0.
             self.max_long_term_frame_idx_plus1 =
@@ -609,8 +607,8 @@ impl Dpb {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_decode::types::{Codec, CodecParams, RefMarking};
     use crate::native_decode::SliceKind;
+    use crate::native_decode::types::{Codec, CodecParams, RefMarking};
 
     fn info(frame_num: u32, poc: i32) -> PictureInfo {
         info_marked(
@@ -731,10 +729,12 @@ mod tests {
         );
         // Invalidated slots drop out of reference lists.
         let lists = dpb.default_ref_lists(5, 8, 8);
-        assert!(lists
-            .l0
-            .iter()
-            .all(|r| r.frame_num == 0 || r.frame_num == 4));
+        assert!(
+            lists
+                .l0
+                .iter()
+                .all(|r| r.frame_num == 0 || r.frame_num == 4)
+        );
     }
 
     #[test]
@@ -1021,11 +1021,12 @@ mod tests {
         transient.is_reference = false;
         transient.nal_ref_idc = 0;
         dpb.apply_picture(&transient).unwrap();
-        assert!(dpb
-            .default_ref_lists(10, 8, 8)
-            .l0
-            .iter()
-            .all(|r| r.frame_num != 9));
+        assert!(
+            dpb.default_ref_lists(10, 8, 8)
+                .l0
+                .iter()
+                .all(|r| r.frame_num != 9)
+        );
     }
 
     fn b_info(frame_num: u32, poc: i32, l0_active: u8, l1_active: u8) -> PictureInfo {

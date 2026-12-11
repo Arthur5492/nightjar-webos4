@@ -48,16 +48,6 @@ pub(super) const PREFERRED_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_U
 pub(super) const PREFERRED_FORMAT_10BIT: vk::Format =
     vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
 
-/// The two-plane 4:2:0 format a session of `ten_bit` depth must offer and produce: the
-/// probed output format must be exactly this (see [`pick_preferred_format`]).
-pub(super) fn preferred_format(ten_bit: bool) -> vk::Format {
-    if ten_bit {
-        PREFERRED_FORMAT_10BIT
-    } else {
-        PREFERRED_FORMAT
-    }
-}
-
 /// Cap on DPB slots an H.264/AV1 session opens with, below any driver's advertised
 /// maximum: distinct output images are `slots + 2`, and the presenter's texture wrap
 /// cache holds at most 64 images (`WRAPPED_LIMIT` in `vulkan_video/sample.rs`) with
@@ -68,7 +58,7 @@ pub(super) const MAX_DPB_SLOTS: u32 = 60;
 /// The session slot count a driver advertising `probe_max` DPB slots permits:
 /// at least one, at most [`MAX_DPB_SLOTS`].
 pub(super) fn dpb_slot_cap(probe_max: u32) -> u32 {
-    probe_max.max(1).min(MAX_DPB_SLOTS)
+    probe_max.clamp(1, MAX_DPB_SLOTS)
 }
 
 /// Distinct output images a `slots`-slot session creates (`slots + 2`).
@@ -485,10 +475,12 @@ impl<T> FreeList<T> {
         self.lock_free().push(item);
     }
 
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.lock_free().len()
     }
 
+    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.lock_free().is_empty()
     }
@@ -1037,6 +1029,8 @@ pub(super) struct SessionOpenGuard {
 }
 
 impl SessionOpenGuard {
+    // Mirrors the guard's initial handles one-to-one; a params struct would only hide them.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         device: &ash::Device,
         video_queue: &ash::khr::video_queue::DeviceFn,
@@ -1140,13 +1134,13 @@ impl Drop for SessionOpenGuard {
         // order, each handle at most once (nulls are skipped).
         unsafe {
             if !self.bitstream_mapped.is_null() {
-                let _ = self.device.unmap_memory(self.bitstream_memory);
+                self.device.unmap_memory(self.bitstream_memory);
             }
             if self.bitstream_buffer != vk::Buffer::null() {
                 self.device.destroy_buffer(self.bitstream_buffer, None);
             }
             if self.bitstream_memory != vk::DeviceMemory::null() {
-                let _ = self.device.free_memory(self.bitstream_memory, None);
+                self.device.free_memory(self.bitstream_memory, None);
             }
             if self.fence != vk::Fence::null() {
                 self.device.destroy_fence(self.fence, None);
@@ -1185,7 +1179,7 @@ impl Drop for SessionOpenGuard {
                 );
             }
             for memory in &self.session_memory {
-                let _ = self.device.free_memory(*memory, None);
+                self.device.free_memory(*memory, None);
             }
             if self.owned {
                 self.device.destroy_device(None);
@@ -1237,7 +1231,7 @@ impl Drop for PictureSlot {
                 device.destroy_image(self.image, None);
             }
             if self.memory != vk::DeviceMemory::null() {
-                let _ = device.free_memory(self.memory, None);
+                device.free_memory(self.memory, None);
             }
         }
     }
@@ -1417,23 +1411,14 @@ impl OwnedStdParams {
     /// Points the SPS/PPS pointers at this struct's own fields. Call once the struct is
     /// behind its final `Box` (the box move is what stability rests on).
     fn fixup(&mut self) {
-        self.sps.pScalingLists = self
-            .sps_lists
-            .as_ref()
-            .map_or(ptr::null(), |lists| ptr::from_ref(lists));
-        self.sps.pSequenceParameterSetVui = self
-            .vui
-            .as_ref()
-            .map_or(ptr::null(), |vui| ptr::from_ref(vui));
+        self.sps.pScalingLists = self.sps_lists.as_ref().map_or(ptr::null(), ptr::from_ref);
+        self.sps.pSequenceParameterSetVui = self.vui.as_ref().map_or(ptr::null(), ptr::from_ref);
         self.sps.pOffsetForRefFrame = if self.poc_offsets.is_empty() {
             ptr::null()
         } else {
             self.poc_offsets.as_ptr()
         };
-        self.pps.pScalingLists = self
-            .pps_lists
-            .as_ref()
-            .map_or(ptr::null(), |lists| ptr::from_ref(lists));
+        self.pps.pScalingLists = self.pps_lists.as_ref().map_or(ptr::null(), ptr::from_ref);
     }
 }
 
@@ -1621,6 +1606,9 @@ impl Probe {
 }
 
 /// Where an open gets its instance and logical device: made here, or lent by the caller.
+/// Built once per open and moved once into `open_inner`, so the large shared
+/// payload never reaches a hot path (boxing it would churn every sibling session).
+#[allow(clippy::large_enum_variant)]
 pub(super) enum OpenSource {
     /// [`Session::open`] creates the instance and device; the session destroys both.
     Owned,
@@ -1971,17 +1959,15 @@ impl Session {
                 let missing = [
                     (
                         "vkCreateVideoSessionKHR",
-                        std::mem::transmute::<_, usize>(video_queue.create_video_session_khr),
+                        (video_queue.create_video_session_khr as usize),
                     ),
                     (
                         "vkCreateVideoSessionParametersKHR",
-                        std::mem::transmute::<_, usize>(
-                            video_queue.create_video_session_parameters_khr,
-                        ),
+                        (video_queue.create_video_session_parameters_khr as usize),
                     ),
                     (
                         "vkCmdDecodeVideoKHR",
-                        std::mem::transmute::<_, usize>(decode_queue.cmd_decode_video_khr),
+                        (decode_queue.cmd_decode_video_khr as usize),
                     ),
                 ]
                 .iter()
@@ -2193,7 +2179,7 @@ impl Session {
                 );
                 if result != vk::Result::SUCCESS {
                     bind_failed = Some(result);
-                    let _ = device.free_memory(memory, None);
+                    device.free_memory(memory, None);
                     break;
                 }
                 session_memory.push(memory);
@@ -2212,7 +2198,7 @@ impl Session {
                     ptr::null(),
                 );
                 for memory in session_memory {
-                    let _ = device.free_memory(memory, None);
+                    device.free_memory(memory, None);
                 }
                 if owned {
                     device.destroy_device(None);
@@ -2312,10 +2298,7 @@ impl Session {
             // Bitstream staging buffer (host-visible; packed AU slices land here).
             // `make_bitstream_buffer` cleans up its own partial failure.
             let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
-                match make_bitstream_buffer(&device, &mem_props, bitstream_capacity) {
-                    Ok(created) => created,
-                    Err(e) => return Err(e),
-                };
+                make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
             open_guard.record_bitstream(bitstream_buffer, bitstream_memory, bitstream_mapped);
             // Every queue object exists: transfer ownership to the Session
             // (whose Drop and guards own teardown from here). The disarmed
@@ -2558,6 +2541,8 @@ impl Session {
     /// `semaphore_guard` is the session timeline semaphore for output slots, `None` for
     /// session-owned DPB slots; either way the slot owns a [`DeviceGuard`] clone so its
     /// handles are destroyed on a live device whenever the slot finally drops.
+    // Every parameter is a distinct VkImageCreateInfo input; bundling them would hide the create call.
+    #[allow(clippy::too_many_arguments)]
     fn make_picture_image(
         &self,
         format: vk::Format,
@@ -2620,7 +2605,7 @@ impl Session {
             };
             if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
                 self.device.destroy_image(image, None);
-                let _ = self.device.free_memory(memory, None);
+                self.device.free_memory(memory, None);
                 return Err(VkDecodeError::Vulkan(e));
             }
             // The view states the usage it is bound for: a reference slot's view must
@@ -2641,7 +2626,7 @@ impl Session {
                 Err(e) => {
                     // Image first, then its bound memory (nothing else owns them yet).
                     self.device.destroy_image(image, None);
-                    let _ = self.device.free_memory(memory, None);
+                    self.device.free_memory(memory, None);
                     return Err(VkDecodeError::Vulkan(e));
                 }
             };
@@ -3045,7 +3030,7 @@ impl Session {
                 |device: &ash::Device, staging: vk::Image, memory: Option<vk::DeviceMemory>| {
                     device.destroy_image(staging, None);
                     if let Some(memory) = memory {
-                        let _ = device.free_memory(memory, None);
+                        device.free_memory(memory, None);
                     }
                 };
             let requirements = self.device.get_image_memory_requirements(staging);
@@ -3302,7 +3287,7 @@ impl Session {
                 let row = std::slice::from_raw_parts(base.add(start), row_bytes);
                 plane.extend_from_slice(row);
             }
-            let _ = self.device.unmap_memory(memory);
+            self.device.unmap_memory(memory);
             cleanup(&self.device, staging, Some(memory));
             Ok(plane)
         }
@@ -3685,14 +3670,15 @@ fn preferred_format_for_profile(profile: &vk::VideoProfileInfoKHR<'_>) -> Option
 fn owned_format_properties(
     format: &vk::VideoFormatPropertiesKHR<'_>,
 ) -> vk::VideoFormatPropertiesKHR<'static> {
-    let mut owned = vk::VideoFormatPropertiesKHR::default();
-    owned.format = format.format;
-    owned.component_mapping = format.component_mapping;
-    owned.image_create_flags = format.image_create_flags;
-    owned.image_type = format.image_type;
-    owned.image_tiling = format.image_tiling;
-    owned.image_usage_flags = format.image_usage_flags;
-    owned
+    vk::VideoFormatPropertiesKHR {
+        format: format.format,
+        component_mapping: format.component_mapping,
+        image_create_flags: format.image_create_flags,
+        image_type: format.image_type,
+        image_tiling: format.image_tiling,
+        image_usage_flags: format.image_usage_flags,
+        ..Default::default()
+    }
 }
 
 /// The probed format that is exactly `preferred` carrying `required` usage, or `None`:
@@ -3862,7 +3848,7 @@ pub(super) unsafe fn make_bitstream_buffer(
         };
         if let Err(e) = device.bind_buffer_memory(buffer, memory, 0) {
             device.destroy_buffer(buffer, None);
-            let _ = device.free_memory(memory, None);
+            device.free_memory(memory, None);
             return Err(VkDecodeError::Vulkan(e));
         }
         let mapped = match device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
@@ -3870,7 +3856,7 @@ pub(super) unsafe fn make_bitstream_buffer(
             Ok(mapped) => mapped,
             Err(e) => {
                 device.destroy_buffer(buffer, None);
-                let _ = device.free_memory(memory, None);
+                device.free_memory(memory, None);
                 return Err(VkDecodeError::Vulkan(e));
             }
         };
@@ -3888,9 +3874,9 @@ impl Drop for Session {
         let _ = self.wait_timeline(self.signalled);
         let _ = self.wait_fence();
         unsafe {
-            let _ = self.device.unmap_memory(self.bitstream_memory);
+            self.device.unmap_memory(self.bitstream_memory);
             self.device.destroy_buffer(self.bitstream_buffer, None);
-            let _ = self.device.free_memory(self.bitstream_memory, None);
+            self.device.free_memory(self.bitstream_memory, None);
             // DPB images are session-owned and die here (their `PictureSlot` drops
             // destroy the handles); free output slots likewise. Leased output slots
             // are not in the pool — they survive with their leases, and their images,
@@ -3923,7 +3909,7 @@ impl Drop for Session {
                 ptr::null(),
             );
             for memory in &self.session_memory {
-                let _ = self.device.free_memory(*memory, None);
+                self.device.free_memory(*memory, None);
             }
             // Device and instance are destroyed by `device_guard` when its last `Arc`
             // drops (after this session's other handles above and after any surviving
@@ -4135,8 +4121,6 @@ mod tests {
             preferred_format_for_profile(&profile(d10, d10)) == Some(PREFERRED_FORMAT_10BIT),
             "10-bit profile -> 10-bit two-plane"
         );
-        assert!(preferred_format(false) == PREFERRED_FORMAT);
-        assert!(preferred_format(true) == PREFERRED_FORMAT_10BIT);
         assert!(ten_bit_two_plane_format(PREFERRED_FORMAT_10BIT));
         assert!(!ten_bit_two_plane_format(PREFERRED_FORMAT));
         assert_eq!(plane0_bytes_per_sample(PREFERRED_FORMAT), 1);
