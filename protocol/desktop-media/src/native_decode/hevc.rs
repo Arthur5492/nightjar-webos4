@@ -212,10 +212,14 @@ impl HevcParser {
                     // Sub-layer non-reference NAL types (TRAIL_N et al.) are the
                     // pictures HEVC does not keep for reference.
                     let is_reference = !nalu.header.type_.is_slnr();
+                    // The slice-head mini-walk (first-segment bit + pps id)
+                    // drives both guards below: the long-term refusal before
+                    // cros, and first-segment selection after it.
+                    let slice_head = slice_first_and_pps_id(&au[nal_range.clone()], is_irap);
                     // Slice long-term panic guard (module header): never hand
                     // cros a slice whose SPS signals long-term pictures — its
                     // [16] slice arrays panic past 16 entries (panic=abort).
-                    if slice_uses_long_term_sps(&self.cros, &au[nal_range.clone()], is_irap) {
+                    if slice_uses_long_term_sps(&self.cros, slice_head) {
                         return Err(ParseError::Malformed(
                             "HEVC slice refuses: its SPS signals \
                              long_term_ref_pics_present_flag (cros slice \
@@ -243,7 +247,12 @@ impl HevcParser {
                         header_emulation_prevention_bytes: header.n_emulation_prevention_bytes
                             as usize,
                     });
-                    if first.is_none() && !header.dependent_slice_segment_flag {
+                    // Only the segment that starts the picture may supply the
+                    // pic-wide header: a dependent (or merely non-first
+                    // independent) segment before it carries cros defaults
+                    // for POC/RPS and must never be selected.
+                    let starts_picture = slice_head.is_some_and(|(first_flag, _)| first_flag);
+                    if first.is_none() && starts_picture {
                         first = Some(FirstSlice {
                             header: slice.header.clone(),
                             nal_unit_type,
@@ -259,7 +268,17 @@ impl HevcParser {
                 _ => {}
             }
         }
-        let first = first.ok_or(ParseError::NoVclNal)?;
+        let first = match first {
+            Some(first) => first,
+            None if slices.is_empty() => return Err(ParseError::NoVclNal),
+            None => {
+                return Err(ParseError::Malformed(
+                    "HEVC access unit has slice segments but none starts the \
+                     picture (no first_slice_segment_in_pic_flag segment)"
+                        .into(),
+                ));
+            }
+        };
         let params = self.active_params(first.pic_parameter_set_id)?;
         let temporal_id = first.temporal_id_plus1.saturating_sub(1);
         let header = &first.header;
@@ -634,28 +653,30 @@ fn validate_pps_tile_counts(payload: &[u8]) -> Result<(), ParseError> {
     Ok(())
 }
 
-/// The `pic_parameter_set_id` a slice segment header signals, read by the
-/// smallest possible walk (HEVC §7.3.6 order, mirroring cros's
-/// `parse_slice_header` head): `first_slice_segment_in_pic_flag`, then
-/// `no_output_of_prior_pics_flag` for IRAP pictures, then the ue(v) id. `None`
-/// when the RBSP ends first — the caller then passes the NAL through so cros
-/// returns its own truncated-stream error.
-fn slice_pps_id(payload: &[u8], is_irap: bool) -> Option<u32> {
+/// The `(first_slice_segment_in_pic_flag, pic_parameter_set_id)` a slice
+/// segment header signals, read by the smallest possible walk (HEVC §7.3.6
+/// order, mirroring cros's `parse_slice_header` head):
+/// `first_slice_segment_in_pic_flag`, then `no_output_of_prior_pics_flag` for
+/// IRAP pictures, then the ue(v) id. `None` when the RBSP ends first — the
+/// caller then passes the NAL through so cros returns its own
+/// truncated-stream error.
+fn slice_first_and_pps_id(payload: &[u8], is_irap: bool) -> Option<(bool, u32)> {
     let mut r = RbspBits::new(payload);
-    r.bit()?; // first_slice_segment_in_pic_flag
+    let first = r.bit()? == 1; // first_slice_segment_in_pic_flag
     if is_irap {
         r.bit()?; // no_output_of_prior_pics_flag
     }
-    r.ue()
+    Some((first, r.ue()?))
 }
 
-/// Whether the slice segment in `payload` belongs to an SPS signalling
-/// `long_term_ref_pics_present_flag` (resolvable only once its PPS was parsed,
-/// which the access-unit loop guarantees for slices after the parameter
-/// sets). Both slice long-term counts are zero without that flag, so this is
-/// the cheap exact pre-check for cros's `[16]` slice long-term panic class.
-fn slice_uses_long_term_sps(cros: &CrosParser, payload: &[u8], is_irap: bool) -> bool {
-    let Some(pps_id) = slice_pps_id(payload, is_irap) else {
+/// Whether the slice segment with this mini-walk head belongs to an SPS
+/// signalling `long_term_ref_pics_present_flag` (resolvable only once its PPS
+/// was parsed, which the access-unit loop guarantees for slices after the
+/// parameter sets). Both slice long-term counts are zero without that flag,
+/// so this is the cheap exact pre-check for cros's `[16]` slice long-term
+/// panic class.
+fn slice_uses_long_term_sps(cros: &CrosParser, head: Option<(bool, u32)>) -> bool {
+    let Some((_, pps_id)) = head else {
         return false;
     };
     let Ok(pps_id) = u8::try_from(pps_id) else {
@@ -1489,27 +1510,33 @@ mod tests {
         let first = parser.parse_access_unit(&clip.samples[0]).unwrap();
         let first_payload = &clip.samples[0][first.slices[0].nal_range.clone()];
         assert_eq!(
-            slice_pps_id(first_payload, first.is_irap),
-            Some(u32::from(first.params.pps_id)),
+            slice_first_and_pps_id(first_payload, first.is_irap),
+            Some((true, u32::from(first.params.pps_id))),
             "AU0 IDR slice: first bit, IRAP bit, ue pps id"
         );
         assert!(
-            !slice_uses_long_term_sps(&parser.cros, first_payload, first.is_irap),
+            !slice_uses_long_term_sps(
+                &parser.cros,
+                slice_first_and_pps_id(first_payload, first.is_irap)
+            ),
             "the clip SPS signals no long-term pictures"
         );
         let second = parser.parse_access_unit(&clip.samples[1]).unwrap();
         let second_payload = &clip.samples[1][second.slices[0].nal_range.clone()];
         assert_eq!(
-            slice_pps_id(second_payload, second.is_irap),
-            Some(u32::from(second.params.pps_id)),
+            slice_first_and_pps_id(second_payload, second.is_irap),
+            Some((true, u32::from(second.params.pps_id))),
             "AU1 trail slice: first bit, ue pps id (no IRAP bit)"
         );
         assert!(
-            !slice_uses_long_term_sps(&parser.cros, second_payload, second.is_irap),
+            !slice_uses_long_term_sps(
+                &parser.cros,
+                slice_first_and_pps_id(second_payload, second.is_irap)
+            ),
             "AU1 also resolves against the clip's non-long-term SPS"
         );
         assert_eq!(
-            slice_pps_id(&[0, 1], false),
+            slice_first_and_pps_id(&[0, 1], false),
             None,
             "truncated RBSP passes through"
         );
@@ -1532,5 +1559,212 @@ mod tests {
             vps.profile_tier_level.general_tier_flag,
             info.params.profile_tier_level.general_tier_flag
         );
+    }
+
+    /// RBSP bits of a NAL payload (header stripped, emulation prevention
+    /// removed, trailing stop bit and padding trimmed).
+    fn nal_rbsp_bits(nal: &[u8]) -> Vec<bool> {
+        let mut bytes = Vec::new();
+        let mut zeros = 0u8;
+        for &byte in &nal[2..] {
+            if zeros >= 2 && byte == 3 {
+                zeros = 0;
+                continue;
+            }
+            bytes.push(byte);
+            zeros = if byte == 0 {
+                zeros.saturating_add(1)
+            } else {
+                0
+            };
+        }
+        let mut bits: Vec<bool> = bytes
+            .iter()
+            .flat_map(|byte| (0..8).rev().map(move |shift| (byte >> shift) & 1 == 1))
+            .collect();
+        while bits.last() == Some(&false) {
+            bits.pop();
+        }
+        bits.pop(); // rbsp_stop_one_bit
+        bits
+    }
+
+    /// Packs RBSP bits behind a 2-byte NAL header with a fresh trailing stop
+    /// bit, byte alignment and emulation prevention.
+    fn pack_nal(header: [u8; 2], bits: &[bool]) -> Vec<u8> {
+        let mut all: Vec<bool> = bits.to_vec();
+        all.push(true);
+        while all.len() % 8 != 0 {
+            all.push(false);
+        }
+        let mut out = header.to_vec();
+        let mut zeros = 0u8;
+        for chunk in all.chunks(8) {
+            let mut byte = 0u8;
+            for (index, &bit) in chunk.iter().enumerate() {
+                if bit {
+                    byte |= 1 << (7 - index);
+                }
+            }
+            if zeros >= 2 && byte <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(byte);
+            zeros = if byte == 0 {
+                zeros.saturating_add(1)
+            } else {
+                0
+            };
+        }
+        out
+    }
+
+    /// Rewrites a clip slice NAL as a non-first segment of the same picture:
+    /// first-slice bit cleared, then (when the PPS signals dependent
+    /// segments) the dependent bit, then `segment_address` in the
+    /// picture-size bit width cros reads. The rest of the header survives
+    /// verbatim, so cros parses the segment as a real mid-picture segment.
+    fn mid_picture_segment(
+        source_nal: &[u8],
+        dependent_enabled: bool,
+        dependent: bool,
+        address_bits: usize,
+    ) -> Vec<u8> {
+        let mut bits = nal_rbsp_bits(source_nal);
+        assert_eq!(bits[0], true, "source segment starts its picture");
+        bits[0] = false;
+        // Skip the ue(v) pps id (these TRAIL sources are not IRAP: no
+        // no-output bit precedes it).
+        let mut at = 1;
+        while bits[at] == false {
+            at += 1;
+        }
+        at += 1; // leading zeros + the terminating 1
+        let mut insert: Vec<bool> = Vec::new();
+        if dependent_enabled {
+            insert.push(dependent);
+        }
+        for shift in (0..address_bits).rev() {
+            insert.push((1u32 >> shift) & 1 == 1); // segment_address = 1
+        }
+        bits.splice(at..at, insert);
+        pack_nal([source_nal[0], source_nal[1]], &bits)
+    }
+
+    fn segment_address_bits(params: &HevcParams) -> usize {
+        let ctb_log2 = 3
+            + u32::from(params.log2_min_luma_coding_block_size_minus3)
+            + u32::from(params.log2_diff_max_min_luma_coding_block_size);
+        let cols = params.coded_width.div_ceil(1 << ctb_log2);
+        let rows = params.coded_height.div_ceil(1 << ctb_log2);
+        let pic_size = cols * rows;
+        if pic_size <= 1 {
+            0
+        } else {
+            (pic_size - 1).ilog2() as usize + 1
+        }
+    }
+
+    #[test]
+    fn non_first_segments_before_the_first_do_not_supply_the_picture_header() {
+        let clip = crate::mp4::read(HEVC_CLIP).unwrap();
+        // Reference parse: AU1's own picture identity (POC and LSB) after AU0.
+        let mut reference = HevcParser::new();
+        reference.parse_access_unit(&clip.samples[0]).unwrap();
+        let expected = reference.parse_access_unit(&clip.samples[1]).unwrap();
+
+        // AU0 without its IDR slice: the parameter sets alone.
+        let au0_units: Vec<_> = framing::nal_units(&clip.samples[0]).collect();
+        let idr_unit = au0_units
+            .iter()
+            .find(|unit| framing::hevc_nal_type(unit.payload) == Some(20))
+            .expect("AU0 carries an IDR slice");
+        let prefix = &clip.samples[0][..idr_unit.range.start - idr_unit.start_code_len];
+        let au1_nal = framing::nal_units(&clip.samples[1])
+            .next()
+            .expect("AU1 has a slice")
+            .payload
+            .to_vec();
+        let au2_nal = framing::nal_units(&clip.samples[2])
+            .next()
+            .expect("AU2 has a slice")
+            .payload
+            .to_vec();
+
+        let dependent_enabled = expected.params.dependent_slice_segments_enabled_flag;
+        let address_bits = segment_address_bits(&expected.params);
+        let mut au: Vec<u8> = prefix.to_vec();
+        if dependent_enabled {
+            // A dependent segment signalling a later POC (AU2's header)
+            // ahead of the first segment.
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(&mid_picture_segment(&au2_nal, true, true, address_bits));
+        }
+        // An independent but non-first segment (also AU2's header).
+        au.extend_from_slice(&[0, 0, 0, 1]);
+        au.extend_from_slice(&mid_picture_segment(
+            &au2_nal,
+            dependent_enabled,
+            false,
+            address_bits,
+        ));
+        // The real first segment (AU1 verbatim).
+        au.extend_from_slice(&[0, 0, 0, 1]);
+        au.extend_from_slice(&au1_nal);
+
+        let mut parser = HevcParser::new();
+        let info = parser
+            .parse_access_unit(&au)
+            .expect("AU with a real first segment parses");
+        let expected_segments = 2 + usize::from(dependent_enabled);
+        assert_eq!(info.slices.len(), expected_segments);
+        assert_eq!(
+            info.pic_order_cnt_lsb, expected.pic_order_cnt_lsb,
+            "POC derives from the first segment, not an earlier mid-picture one"
+        );
+        assert_eq!(info.poc, expected.poc);
+        assert_eq!(
+            info.slices[0].first_slice_segment_in_pic_flag, false,
+            "the spliced segments really are non-first in the AU"
+        );
+    }
+
+    #[test]
+    fn an_access_unit_with_no_first_segment_is_refused() {
+        let clip = crate::mp4::read(HEVC_CLIP).unwrap();
+        let mut reference = HevcParser::new();
+        let first = reference.parse_access_unit(&clip.samples[0]).unwrap();
+        let au0_units: Vec<_> = framing::nal_units(&clip.samples[0]).collect();
+        let idr_unit = au0_units
+            .iter()
+            .find(|unit| framing::hevc_nal_type(unit.payload) == Some(20))
+            .expect("AU0 carries an IDR slice");
+        let prefix = &clip.samples[0][..idr_unit.range.start - idr_unit.start_code_len];
+        let au1_nal = framing::nal_units(&clip.samples[1])
+            .next()
+            .expect("AU1 has a slice")
+            .payload
+            .to_vec();
+
+        let mut au: Vec<u8> = prefix.to_vec();
+        au.extend_from_slice(&[0, 0, 0, 1]);
+        au.extend_from_slice(&mid_picture_segment(
+            &au1_nal,
+            first.params.dependent_slice_segments_enabled_flag,
+            false,
+            segment_address_bits(&first.params),
+        ));
+
+        let mut parser = HevcParser::new();
+        match parser.parse_access_unit(&au) {
+            Err(ParseError::Malformed(message)) => {
+                assert!(
+                    message.contains("none starts the picture"),
+                    "refusal names the missing first segment: {message}"
+                );
+            }
+            other => panic!("AU without a first segment must refuse, got {other:?}"),
+        }
     }
 }
