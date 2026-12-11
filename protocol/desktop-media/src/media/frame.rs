@@ -92,6 +92,8 @@ pub(super) struct FramePool {
     made: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     reused: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    given: std::sync::atomic::AtomicU64,
 }
 
 /// The empty frame structures a decoder keeps for its stream's pictures: the one being decoded,
@@ -112,6 +114,8 @@ impl FramePool {
             made: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             reused: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            given: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -131,6 +135,9 @@ impl FramePool {
 
     /// Takes an empty frame back for the next picture, or frees it when the pool is full.
     pub(super) fn give(&self, raw: NonNull<AVFrame>) {
+        #[cfg(test)]
+        self.given
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: The picture is being let go; what it held (a decoder surface, a mapping) is
         // unreferenced here, as `av_frame_free` did, before the structure is reused.
         unsafe { av_frame_unref(raw.as_ptr()) };
@@ -155,6 +162,13 @@ impl FramePool {
             self.made.load(std::sync::atomic::Ordering::Relaxed),
             self.reused.load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    /// How many structures pictures gave back, for the tests that pin bridged frames never
+    /// touching the pool when they are referenced or dropped.
+    #[cfg(test)]
+    pub(super) fn given_count(&self) -> u64 {
+        self.given.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
