@@ -58,6 +58,70 @@ pub(super) fn preferred_format(ten_bit: bool) -> vk::Format {
     }
 }
 
+/// Cap on DPB slots an H.264/AV1 session opens with, below any driver's advertised
+/// maximum: distinct output images are `slots + 2`, and the presenter's texture wrap
+/// cache holds at most 64 images (`WRAPPED_LIMIT` in `vulkan_video/sample.rs`) with
+/// native cache entries never evicted, so 60 slots leave outputs at 62 — strictly
+/// below the wrap limit instead of exactly at it.
+pub(super) const MAX_DPB_SLOTS: u32 = 60;
+
+/// The session slot count a driver advertising `probe_max` DPB slots permits:
+/// at least one, at most [`MAX_DPB_SLOTS`].
+pub(super) fn dpb_slot_cap(probe_max: u32) -> u32 {
+    probe_max.max(1).min(MAX_DPB_SLOTS)
+}
+
+/// Distinct output images a `slots`-slot session creates (`slots + 2`).
+pub(super) fn output_image_count(slots: u32) -> u32 {
+    slots + 2
+}
+
+/// Rounds `coded` UP to the driver's `pictureAccessGranularity` per dimension
+/// (granularity 0 reads as 1) and verifies the result lies within the probed
+/// coded-extent range, refusing visibly otherwise. The session's
+/// `maxCodedExtent`, every picture image extent and every picture resource's
+/// `codedExtent` use this rounded extent (see `Session::coded`); the display
+/// size (after SPS cropping) is untouched.
+fn align_coded_extent(
+    coded: &vk::Extent2D,
+    granularity: &vk::Extent2D,
+    min_coded: &vk::Extent2D,
+    max_coded: &vk::Extent2D,
+) -> Result<vk::Extent2D> {
+    let round_up = |dimension: u32, step: u32| -> Result<u32> {
+        let step = step.max(1);
+        let padded = dimension
+            .checked_add(step - 1)
+            .ok_or(VkDecodeError::Overflow)?;
+        Ok(padded / step * step)
+    };
+    let aligned = vk::Extent2D {
+        width: round_up(coded.width, granularity.width)?,
+        height: round_up(coded.height, granularity.height)?,
+    };
+    if aligned.width < min_coded.width
+        || aligned.height < min_coded.height
+        || aligned.width > max_coded.width
+        || aligned.height > max_coded.height
+    {
+        return unsupported(format!(
+            "coded extent {}x{} aligned up to the driver's {}x{} granularity is {}x{}, \
+             outside its coded extent range {}x{}..{}x{}",
+            coded.width,
+            coded.height,
+            granularity.width.max(1),
+            granularity.height.max(1),
+            aligned.width,
+            aligned.height,
+            min_coded.width,
+            min_coded.height,
+            max_coded.width,
+            max_coded.height,
+        ));
+    }
+    Ok(aligned)
+}
+
 /// Whether `format` is the 10-bit two-plane 4:2:0 format ([`PREFERRED_FORMAT_10BIT`]).
 pub(super) fn ten_bit_two_plane_format(format: vk::Format) -> bool {
     format == PREFERRED_FORMAT_10BIT
@@ -1416,6 +1480,25 @@ impl Session {
                      needs distinct output images",
                 );
             }
+            // Round the coded extent up to this device's picture-access
+            // granularity (verified within its coded-extent range): the session
+            // maxCodedExtent, every picture image and every picture resource use
+            // the rounded extent from here on (`Session::coded`); the display
+            // crop is unchanged.
+            let coded = match align_coded_extent(
+                &coded,
+                &probe.granularity,
+                &probe.min_coded,
+                &probe.max_coded,
+            ) {
+                Ok(aligned) => aligned,
+                Err(e) => {
+                    if owned {
+                        destroy_instance_with_validation(&instance, &mut validation);
+                    }
+                    return Err(e);
+                }
+            };
             let copy_family = copy_family_hint
                 .unwrap_or_else(|| copy_queue_family(&instance, physical, queue_family));
             // The logical device: created here on the decode family (and the copy family
@@ -1526,11 +1609,10 @@ impl Session {
             // Session parameters first: the memory requirements below are queried against
             // the session that carries them.
             let std_params = OwnedStdParams::build(params)?;
-            // Cap at 62: the presenter wraps at most 64 output images as textures
-            // (WRAPPED_LIMIT in vulkan_video/sample.rs), leaving headroom so a
-            // huge driver-advertised DPB cannot outgrow the wrap cache.
-            let slots =
-                (params.max_num_ref_frames + 2).clamp(1, probe.max_dpb_slots.max(1).min(62));
+            // Cap at MAX_DPB_SLOTS (60, see its doc): distinct outputs are
+            // slots + 2 = 62 at most, strictly below the presenter's 64-image
+            // wrap cache, so a huge driver-advertised DPB cannot outgrow it.
+            let slots = (params.max_num_ref_frames + 2).clamp(1, dpb_slot_cap(probe.max_dpb_slots));
             let active = params
                 .max_num_ref_frames
                 .clamp(1, probe.max_active_reference_pictures.max(1))
@@ -1914,7 +1996,7 @@ impl Session {
                 // the output ring must outnumber the DPB (which stays session-owned).
                 // Output slots enter the shared pool owning their image and the session
                 // semaphore guard; a slot leaves the pool only by being leased.
-                let outputs = slots + 2;
+                let outputs = output_image_count(slots);
                 let mut output_slots: Vec<Arc<PictureSlot>> = Vec::new();
                 for _ in 0..outputs {
                     output_slots.push(Arc::new(self.make_picture_image(
@@ -3383,6 +3465,78 @@ mod tests {
         let short_term = build_setup_reference_info(3, 4, 0, false);
         assert_eq!(short_term.PicOrderCnt, [4, 4]);
         assert_eq!(short_term.flags.used_for_long_term_reference(), 0);
+    }
+
+    #[test]
+    fn coded_extent_rounds_up_to_granularity_within_caps() {
+        let extent = |width, height| vk::Extent2D { width, height };
+        let pair = |e: &vk::Extent2D| (e.width, e.height);
+        let aligned = align_coded_extent(
+            &extent(1919, 1079),
+            &extent(16, 16),
+            &extent(64, 64),
+            &extent(4096, 2160),
+        )
+        .unwrap();
+        assert_eq!(pair(&aligned), (1920, 1088), "rounded up per dimension");
+        // Granularity 0 reads as 1 (no rounding).
+        assert_eq!(
+            pair(
+                &align_coded_extent(
+                    &extent(1919, 1079),
+                    &extent(0, 0),
+                    &extent(64, 64),
+                    &extent(4096, 2160),
+                )
+                .unwrap()
+            ),
+            (1919, 1079)
+        );
+        // Aligned past the driver's maximum refuses visibly.
+        assert!(
+            align_coded_extent(
+                &extent(4088, 64),
+                &extent(16, 16),
+                &extent(64, 64),
+                &extent(4096, 2160),
+            )
+            .is_ok()
+        );
+        assert!(
+            align_coded_extent(
+                &extent(4097, 64),
+                &extent(16, 16),
+                &extent(64, 64),
+                &extent(4096, 2160),
+            )
+            .is_err(),
+            "aligned past max_coded refuses"
+        );
+        assert!(
+            align_coded_extent(
+                &extent(32, 64),
+                &extent(16, 16),
+                &extent(64, 64),
+                &extent(4096, 2160),
+            )
+            .is_err(),
+            "aligned below min_coded refuses"
+        );
+    }
+
+    #[test]
+    fn dpb_slot_cap_keeps_outputs_below_the_presenter_wrap_limit() {
+        // The presenter wraps at most 64 images (WRAPPED_LIMIT); a session at the
+        // cap creates slots + 2 outputs, which must stay strictly below it.
+        assert_eq!(dpb_slot_cap(u32::MAX), MAX_DPB_SLOTS);
+        assert_eq!(dpb_slot_cap(0), 1);
+        assert_eq!(dpb_slot_cap(30), 30);
+        let outputs = output_image_count(dpb_slot_cap(u32::MAX));
+        assert_eq!(outputs, 62);
+        assert!(
+            outputs < 64,
+            "outputs {outputs} must stay below WRAPPED_LIMIT 64"
+        );
     }
 
     #[test]

@@ -80,9 +80,9 @@ use super::vk_decode::{
     DecodedPicture, DeviceGuard, DeviceOwnership, FreeList, OpenSource, OutputLease, OutputMode,
     PictureSlot, Probe, SemaphoreGuard, SharedDevice, SlotPool, ValidationDiagnostic,
     VkDecodeError, WAIT, begin_reference_slots, color_range, copy_queue_family,
-    destroy_instance_with_validation, find_memory_type, make_bitstream_buffer,
-    next_session_generation, plane0_bytes_per_sample, plane0_staging_format, probe_device_general,
-    probe_formats_for_profile, vk_validation_extension_listed,
+    destroy_instance_with_validation, dpb_slot_cap, find_memory_type, make_bitstream_buffer,
+    next_session_generation, output_image_count, plane0_bytes_per_sample, plane0_staging_format,
+    probe_device_general, probe_formats_for_profile, vk_validation_extension_listed,
 };
 
 /// Device extensions an owned AV1 session is created with.
@@ -1496,9 +1496,10 @@ impl Session {
             // AV1 signals no max DPB: the need is the fixed 8 reference slots
             // (module header) plus one transient image for pictures that refresh
             // nothing but still need a reconstructed-picture DPB image, clamped to
-            // what the device offers. Cap at 62: presenter wrap cache holds at
-            // most 64 images (see vk_decode).
-            let slots = (needed_dpb + 1).clamp(1, probe.max_dpb_slots.max(1).min(62));
+            // what the device offers. Cap at MAX_DPB_SLOTS (60, see vk_decode):
+            // outputs are slots + 2 = 62 at most, below the presenter's 64-image
+            // wrap cache.
+            let slots = (needed_dpb + 1).clamp(1, dpb_slot_cap(probe.max_dpb_slots));
             let active = needed_dpb
                 .clamp(1, probe.max_active_reference_pictures.max(1))
                 .min(slots);
@@ -1871,7 +1872,7 @@ impl Session {
                 // Slots + 2: the presenter holds the shown frame while the
                 // next decodes. Output slots enter the shared pool owning their
                 // image and the session semaphore guard.
-                let outputs = slots + 2;
+                let outputs = output_image_count(slots);
                 let mut output_slots: Vec<Arc<PictureSlot>> = Vec::new();
                 for _ in 0..outputs {
                     output_slots.push(Arc::new(self.make_picture_image(
