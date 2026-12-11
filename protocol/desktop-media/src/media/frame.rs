@@ -165,8 +165,9 @@ impl FramePool {
     }
 
     /// How many structures pictures gave back, for the tests that pin bridged frames never
-    /// touching the pool when they are referenced or dropped.
-    #[cfg(test)]
+    /// touching the pool when they are referenced or dropped. Those tests are the
+    /// Windows-only d3d11 module's, so the counter exists only for them.
+    #[cfg(all(test, windows))]
     pub(super) fn given_count(&self) -> u64 {
         self.given.load(std::sync::atomic::Ordering::Relaxed)
     }

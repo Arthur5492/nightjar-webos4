@@ -136,7 +136,7 @@ impl From<DpbError> for D3d12DecodeError {
 
 type Result<T> = std::result::Result<T, D3d12DecodeError>;
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn unsupported<T>(why: impl Into<String>) -> Result<T> {
     Err(D3d12DecodeError::Unsupported(why.into()))
 }
@@ -517,7 +517,7 @@ fn poisoned_blocks(poisoned: bool, is_idr: bool) -> bool {
 /// The session parameters every open checks first: H.264, 8-bit 4:2:0, frame pictures only
 /// (field-picture POC/ref semantics are not mirrored for DXVA here), the SPS/PPS ids, the coded
 /// extent the pools are made at, and the frame-number width the DPB is sized with.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn open_params(params: &CodecParams) -> Result<(u8, u8, u32, u32, u32, u32)> {
     if params.codec != Codec::H264 {
         return Err(D3d12DecodeError::BadParams(
@@ -667,7 +667,7 @@ fn presenter_copy_wait_target(copied: bool, next_value: u64) -> Option<u64> {
 }
 
 /// Bitstream upload-buffer capacity; one access unit's packed slices must fit.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const BITSTREAM_CAPACITY: u64 = 16 << 20;
 /// Bounded fence wait for [`Session::wait`] (mirrors `vk_decode`'s gate).
 #[cfg(any(windows, test))]
