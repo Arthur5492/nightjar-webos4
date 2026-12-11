@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 use nightjar_core::sdp::COLOR_RANGE_FULL;
 use nightjar_core::session::{self, DecodeStatus, VideoSetup};
 use nightjar_core::video::{Frame, FrameType};
+#[cfg(target_os = "linux")]
 use sdl3_sys::everything::*;
 
 use super::{Decoded, Shared, lock};
@@ -436,9 +437,9 @@ impl VkDirect {
             });
         }
         let sei = match &parsed {
-            Parsed::H264(info) => info.sei.clone(),
-            Parsed::Hevc(info) => info.sei.clone(),
-            Parsed::Av1(info) => info.sei.clone(),
+            Parsed::H264(info) => info.sei,
+            Parsed::Hevc(info) => info.sei,
+            Parsed::Av1(info) => info.sei,
         };
 
         // HLG pictures cannot be presented correctly on this rung: `VkMeta`

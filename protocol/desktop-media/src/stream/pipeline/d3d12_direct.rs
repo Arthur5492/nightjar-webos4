@@ -222,7 +222,7 @@ impl D3d12Direct {
                 "HLG native D3D12VA pictures are not yet presented; falling back".to_owned(),
             );
         }
-        let sei = parsed.sei.clone();
+        let sei = parsed.sei;
 
         if self.session.is_none() {
             // The session decodes beside the presenter device, so the presenter can open
