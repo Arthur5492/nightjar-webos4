@@ -50,19 +50,34 @@
 //!    a *clone* of the cros parser first, so the tile walk knows `header_bytes` and the
 //!    tile grid before the real parser touches the tile bytes.
 //!
-//! 6. Known residual class (not guarded, deliberately): cros's global-motion shear setup
-//!    multiplies `warp_params[3] * warp_params[4] * div_factor` in `i32` (line 2914) and
-//!    overflows on crafted rotation/zoom global-motion parameters. Guarding it precisely
-//!    would mean re-parsing the whole frame header up to the global-motion syntax in the
-//!    pre-scan — a divergence risk worse than the bug — so it is documented instead: a
+//! 6. Known residual class (not guarded, deliberately; deferred, not fixed here): cros's
+//!    global-motion shear setup computes `w = warp_params[3] * warp_params[4]` in `i32`
+//!    (parser.rs line 2908) and then `w * div_factor` in `i32` inside the `round2signed`
+//!    argument (line 2914), where `div_factor` comes from `resolve_divisor(warp_params[2])`
+//!    (helpers.rs line 167; its table bound is `8192..=16384` in magnitude for the
+//!    spec-decoded `warp_params[2]` range). The alpha parameters 3/4 are themselves
+//!    spec-bounded (12-bit signed subexp, shifted by one: each within about `+-8192`, so the
+//!    first product fits), so the overflow to guard is precisely the second multiply, when
+//!    `|warp_params[3] * warp_params[4]| * |div_factor| > i32::MAX` — reachable with
+//!    e.g. rotation/zoom parameters of only a few hundred each. Two early-outs bound the
+//!    class: intra frames return before any shear setup, and the all-default parameter set
+//!    returns before the multiplies. A precise pre-scan guard would have to walk the
+//!    uncompressed frame header from the frame type through reference selection and order
+//!    hints, frame sizes, quantization, segmentation, tile info, CDEF, loop filter,
+//!    loop restoration, tx mode and reference/skip-mode params, and track the primary
+//!    reference's saved global-motion parameters (the subexp predictor in
+//!    `read_global_param`) — effectively re-implementing cros's `parse_frame_header_obu`
+//!    up to global motion here, a divergence risk worse than this LOW class. The clean fix
+//!    is upstream in cros (widen the line-2914 product to `i64`, as the gamma computation
+//!    at line 2904 already does for its product). Until then it is documented instead: a
 //!    single-byte mutation probe over the clip's AU0/AU1 header regions (2,048 mutations)
 //!    found exactly this one instance and no other panic. In release builds (the shipped
 //!    configuration, overflow checks off) the multiply wraps and only the resulting
-//!    `warp_valid` flag is wrong; in debug builds it aborts. Real encoders do not signal
-//!    shear products anywhere near the overflow, and Rubylight's own encodes are inside
-//!    the proven envelope; adversarial crafted streams are outside it. There is no
-//!    pre-validation guard for this class and none is claimed: re-parsing global motion
-//!    in the pre-scan to bound the products would risk diverging from cros's syntax.
+//!    internal `warp_valid` flag is wrong (it is not mirrored into `Av1PictureInfo`); in
+//!    debug builds it aborts. Real encoders do not signal shear products anywhere near
+//!    the overflow, and Rubylight's own encodes are inside the proven envelope;
+//!    adversarial crafted streams are outside it. There is no pre-validation guard for
+//!    this class and none is claimed.
 //!
 //! Malformed-stream abort risk: this parser runs only when a native rung that uses it
 //! is enabled by the environment (`NIGHTJAR_NATIVE_DECODER=1`, opt-in; the default
@@ -436,6 +451,8 @@ impl Av1Parser {
             frame,
             tile_groups,
             slice_ranges,
+            // AV1 HDR10+ (T.35) extraction is a documented deferred follow-up, not
+            // implemented here (module header, "What Vulkan needs").
             sei: Default::default(),
         })
     }
