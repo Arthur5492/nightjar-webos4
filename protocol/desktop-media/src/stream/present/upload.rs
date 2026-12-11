@@ -54,14 +54,22 @@ impl Drop for OwnedSharedHandle {
     }
 }
 
-/// `DXGI_FORMAT_NV12`'s value (the only format the D3D12VA rung opens), compared as a
+/// `DXGI_FORMAT_NV12`'s value (the 8-bit format the D3D12VA rung opens), compared as a
 /// number so the shape gate below stays pure.
 #[cfg(windows)]
 const D3D12_NV12_FORMAT: u32 = 103;
 
-/// The pure gate for presenting a native D3D12VA picture: 8-bit NV12 only, a positive
-/// display size inside the coded extent, and a leased/opened texture of exactly the coded
-/// size in NV12. Anything else fails visibly in `upload_d3d12`, never by a fallback copy.
+/// `DXGI_FORMAT_P010`'s value (the 10-bit format the D3D12VA rung opens), compared as a
+/// number so the shape gate below stays pure.
+#[cfg(windows)]
+const D3D12_P010_FORMAT: u32 = 104;
+
+/// The pure gate for presenting a native D3D12VA picture: exactly one matched
+/// format/depth pair — NV12 (103) with `ten_bit=false`, or P010 (104) with
+/// `ten_bit=true` — a positive display size inside the coded extent, and a
+/// leased/opened texture of exactly the coded size in that format. A mismatched pair
+/// (NV12 claiming 10-bit, P010 claiming 8-bit) fails visibly in `upload_d3d12`, never
+/// by a conversion copy.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn d3d12_texture_shape_ok(
@@ -74,8 +82,12 @@ fn d3d12_texture_shape_ok(
     width: u32,
     height: u32,
 ) -> bool {
-    !ten_bit
-        && format == D3D12_NV12_FORMAT
+    format
+        == if ten_bit {
+            D3D12_P010_FORMAT
+        } else {
+            D3D12_NV12_FORMAT
+        }
         && coded_width > 0
         && coded_height > 0
         && display_width > 0
@@ -876,9 +888,16 @@ impl VideoTexture {
         self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && info.color_trc == TRC_HLG;
         self.centred_chroma = info.centred_chroma;
+        // The video texture takes the lease's own format (checked as a matched pair
+        // above): NV12 for 8-bit, P010 for 10-bit — never a conversion.
+        let sdl_format = if meta.ten_bit {
+            SDL_PIXELFORMAT_P010
+        } else {
+            SDL_PIXELFORMAT_NV12
+        };
         if !self.ensure(
             renderer,
-            SDL_PIXELFORMAT_NV12,
+            sdl_format,
             meta.coded_width,
             meta.coded_height,
             space,
@@ -912,7 +931,7 @@ impl VideoTexture {
             self.fail(
                 format!(
                     "the {} video texture has no Direct3D 11 texture to copy the native D3D12VA decoder's pictures into (renderer {})",
-                    pixel_format_name(SDL_PIXELFORMAT_NV12),
+                    pixel_format_name(sdl_format),
                     crate::sdl::renderer_name(renderer),
                 ),
                 "the video texture is not a Direct3D 11 texture".into(),
@@ -1800,8 +1819,13 @@ fn copy_d3d12_lease(
         desc.Height,
     ) {
         return Err(format!(
-            "the opened native D3D12VA picture is {}x{} format {}, not the {}x{} NV12 its metadata describes",
-            desc.Width, desc.Height, desc.Format.0, meta.coded_width, meta.coded_height,
+            "the opened native D3D12VA picture is {}x{} format {}, not the {}x{} {} its metadata describes",
+            desc.Width,
+            desc.Height,
+            desc.Format.0,
+            meta.coded_width,
+            meta.coded_height,
+            if meta.ten_bit { "P010" } else { "NV12" },
         ));
     }
     // SAFETY: `target_raw` is the live video texture's `ID3D11Texture2D` (`self.d3d11`).
@@ -1886,12 +1910,18 @@ mod d3d12_tests {
     use super::*;
 
     #[test]
-    fn d3d12_shape_gate_accepts_only_the_coded_nv12_lease() {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+    fn d3d12_shape_gate_accepts_only_the_coded_matched_pair_lease() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
         assert_eq!(
             D3D12_NV12_FORMAT, DXGI_FORMAT_NV12.0 as u32,
             "the pure gate's NV12 value is DXGI_FORMAT_NV12's"
         );
+        assert_eq!(D3D12_NV12_FORMAT, 103, "NV12 pin");
+        assert_eq!(
+            D3D12_P010_FORMAT, DXGI_FORMAT_P010.0 as u32,
+            "the pure gate's P010 value is DXGI_FORMAT_P010's"
+        );
+        assert_eq!(D3D12_P010_FORMAT, 104, "P010 pin");
         let ok = |coded: (i32, i32),
                   display: (i32, i32),
                   ten_bit: bool,
@@ -1910,13 +1940,18 @@ mod d3d12_tests {
             ok((1920, 1080), (1920, 1080), false, nv12, (1920, 1080)),
             "uncropped is its own display"
         );
+        let p010 = DXGI_FORMAT_P010.0 as u32;
         assert!(
-            !ok((1920, 1088), (1920, 1080), true, nv12, (1920, 1088)),
-            "10-bit is refused"
+            ok((1920, 1088), (1920, 1080), true, p010, (1920, 1088)),
+            "the coded P010 (10-bit) lease"
         );
         assert!(
-            !ok((1920, 1088), (1920, 1080), false, 104, (1920, 1088)),
-            "P010 is not this rung's format"
+            !ok((1920, 1088), (1920, 1080), true, nv12, (1920, 1088)),
+            "NV12 claiming 10-bit is a mismatched pair: refused, never converted"
+        );
+        assert!(
+            !ok((1920, 1088), (1920, 1080), false, p010, (1920, 1088)),
+            "P010 claiming 8-bit is a mismatched pair: refused, never converted"
         );
         assert!(
             !ok((1920, 1088), (1920, 1080), false, nv12, (1280, 720)),
