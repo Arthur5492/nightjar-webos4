@@ -424,6 +424,65 @@ fn native_vulkan_barriers_transfer_ownership_only_between_different_families() {
 }
 
 #[test]
+fn native_wrapped_cache_evicts_a_dead_sessions_entries_and_stays_bounded() {
+    use super::sample_state::{
+        WRAPPED_LIMIT, native_cache_has_room, native_entry_stale, native_eviction_keys,
+        native_output_count, should_evict_native_generation,
+    };
+    use std::collections::HashMap;
+    // Generation decision: same session keeps its entries, a new session evicts them.
+    assert!(!should_evict_native_generation(None, 1));
+    assert!(!should_evict_native_generation(Some(1), 1));
+    assert!(should_evict_native_generation(Some(1), 2));
+    assert!(!native_entry_stale(1, 1));
+    assert!(native_entry_stale(1, 2));
+    assert_eq!(
+        native_eviction_keys([(10, 1), (11, 1), (12, 2)].into_iter(), 2),
+        vec![10, 11],
+        "only the dead session's entries are selected"
+    );
+    // WRAPPED_LIMIT arithmetic: a session capped at 60 DPB slots leases slots + 2 = 62
+    // output images, which fits the 64-entry cache with two entries of headroom.
+    assert_eq!(WRAPPED_LIMIT, 64);
+    assert_eq!(native_output_count(60), 62);
+    assert!(native_output_count(60) < WRAPPED_LIMIT);
+    assert_eq!(WRAPPED_LIMIT - native_output_count(60), 2);
+    assert!(native_cache_has_room(WRAPPED_LIMIT - 1, WRAPPED_LIMIT));
+    assert!(!native_cache_has_room(WRAPPED_LIMIT, WRAPPED_LIMIT));
+    // Simulate the cache bookkeeping across two sessions at the same size, without SDL:
+    // session 1 fills its ring, session 2's images would exhaust the cache past the limit,
+    // and evicting the stale generation (the decision above) frees the whole budget again.
+    let mut cache: HashMap<usize, u64> = HashMap::new();
+    for key in 0..native_output_count(60) {
+        assert!(native_cache_has_room(cache.len(), WRAPPED_LIMIT));
+        cache.insert(1_000 + key, 1);
+    }
+    assert_eq!(cache.len(), native_output_count(60));
+    // Without eviction, the second session's ring runs past WRAPPED_LIMIT.
+    let mut key = 2_000;
+    while native_cache_has_room(cache.len(), WRAPPED_LIMIT) {
+        cache.insert(key, 2);
+        key += 1;
+    }
+    assert_eq!(cache.len(), WRAPPED_LIMIT);
+    assert!(!native_cache_has_room(cache.len(), WRAPPED_LIMIT));
+    // Generation-keyed eviction drops every session-1 entry, leaving room for session 2.
+    let evict = native_eviction_keys(cache.iter().map(|(&k, &g)| (k, g)), 2);
+    assert_eq!(evict.len(), native_output_count(60));
+    for key in evict {
+        cache.remove(&key);
+    }
+    assert!(cache.values().all(|&g| g == 2), "no stale entry remains");
+    // Session 2 now completes its own 62-image ring inside the same 64-entry budget.
+    while cache.len() < native_output_count(60) {
+        let next = 3_000 + cache.len();
+        assert!(native_cache_has_room(cache.len(), WRAPPED_LIMIT));
+        cache.insert(next, 2);
+    }
+    assert_eq!(cache.len(), native_output_count(60));
+}
+
+#[test]
 fn vulkan_video_sampling_needs_a_shared_or_renderer_owned_image() {
     // Sampled in place only where no ownership transfer is queued: shared with every family, or
     // already the renderer's. An image owned by a decode family or imported from outside Vulkan

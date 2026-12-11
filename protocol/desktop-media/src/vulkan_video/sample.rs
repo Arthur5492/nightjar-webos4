@@ -26,13 +26,11 @@ use crate::native_decode::vk_decode::{OutputLease, PictureSlot};
 use super::device::plane_format;
 use super::imports::{ImportRef, import_of};
 use super::sample_state::{
-    native_vk_barrier_families, native_vk_sampleable, plane_view_aspects,
+    WRAPPED_LIMIT, native_cache_has_room, native_eviction_keys, native_vk_barrier_families,
+    native_vk_sampleable, plane_view_aspects, should_evict_native_generation,
     vk_video_family_sampleable, vk_video_sources,
 };
 use super::*;
-
-/// Surfaces whose images are wrapped at most; a stream's pool has a few dozen at the most.
-const WRAPPED_LIMIT: usize = 64;
 
 type FrameLock = unsafe extern "C" fn(*mut AVHWFramesContext, *mut VkFrame);
 
@@ -61,9 +59,14 @@ struct VkWrapped {
 /// output pool: pool return stays driven by the picture lease's own drop, while the
 /// slot allocation lives until cache, pool and lease are all gone. The sampled slot
 /// state (`NativeQueue`) holds the picture lease until the release fence finishes.
+/// `generation` stamps the session that decoded the picture: when a new session's
+/// picture arrives, the dead session's entries are evicted (textures released, GPU
+/// idle waited, slots dropped — `evict_native_wrapped`), so their images cannot
+/// accumulate past `WRAPPED_LIMIT` or pin recycled handles across sessions.
 struct NativeWrapped {
     textures: [*mut SDL_GPUTexture; 2],
     slot: Option<Arc<PictureSlot>>,
+    generation: u64,
 }
 
 /// The primitives of a native Vulkan picture the sampler needs — everything
@@ -136,8 +139,12 @@ pub(super) struct Sampling {
     /// image that happens to reuse the handle value. (The slot may re-enter the
     /// session's pool and be decoded into again once its picture lease drops — the
     /// textures then wrap the newer picture in the same image, as the FFmpeg path's
-    /// per-surface textures do.)
+    /// per-surface textures do.) Entries of a dead session are evicted when a picture
+    /// of a new generation arrives (`native_generation`, `evict_native_wrapped`).
     native_wrapped: HashMap<usize, NativeWrapped>,
+    /// Session generation of the entries currently in `native_wrapped`; a new session
+    /// generation evicts the dead session's entries (`evict_native_wrapped`).
+    native_generation: Option<u64>,
     /// Sampling a native Vulkan picture failed on the device (or was refused): native
     /// pictures fail visibly from now on (there is no copy fallback for them).
     native_off: bool,
@@ -170,6 +177,7 @@ impl Sampling {
             native_slots: Vec::new(),
             native_state: Sampled::new(SLOTS),
             native_wrapped: HashMap::new(),
+            native_generation: None,
             native_off: false,
             said_native_sample: false,
             said_native_copy: false,
@@ -1185,6 +1193,20 @@ impl Planes {
             if lease.image() == vk::Image::null() || lease.semaphore() == vk::Semaphore::null() {
                 return Err("the native Vulkan picture has no image or semaphore".into());
             }
+            // A new session's picture: the dead session's wrapped textures (and the
+            // slots keeping their images alive) go first, before the probe below keys
+            // the incoming image — eviction is what lets the dead images' handles be
+            // recycled without aliasing a cached texture or probe answer. Exactly as
+            // the VA-API path evicts a retired pool before wrapping (`evict_wrapped`).
+            if self.sampling.as_ref().is_some_and(|s| {
+                should_evict_native_generation(s.native_generation, lease.generation())
+            }) && !self.evict_native_wrapped(lease.generation())
+            {
+                return Err(
+                    "an earlier native session's wrapped pictures could not be retired; falling back to FFmpeg"
+                        .into(),
+                );
+            }
             if !self.probe_vk_video([lease.image(), vk::Image::null()], false) {
                 return Err(
                     "a native Vulkan decode picture's planes cannot be viewed directly (its image was not created mutable and sampled); falling back to FFmpeg"
@@ -1263,7 +1285,11 @@ impl Planes {
     /// with the lease's slot handle, which keeps that image allocation alive for as long
     /// as the textures wrapping it are cached (see `NativeWrapped`) without holding the
     /// slot out of the session's pool; none (with the reason noted once) when the
-    /// textures cannot be made or too many images are wrapped.
+    /// textures cannot be made or too many images are wrapped. The caller evicts a dead
+    /// session's entries first (`evict_native_wrapped`), so a cached entry here always
+    /// belongs to the lease's own session. Every failure path releases the textures it
+    /// made and drops the slot handle it took: no entry is cached without its keep-alive
+    /// and no texture or slot `Arc` leaks out of a failed wrap.
     unsafe fn wrap_native(&mut self, lease: &Arc<OutputLease>) -> Option<[*mut SDL_GPUTexture; 2]> {
         let image = lease.image();
         let key = image.as_raw() as usize;
@@ -1271,7 +1297,7 @@ impl Planes {
         if let Some(wrapped) = sampling.native_wrapped.get(&key) {
             return Some(wrapped.textures);
         }
-        if sampling.native_wrapped.len() >= WRAPPED_LIMIT {
+        if !native_cache_has_room(sampling.native_wrapped.len(), WRAPPED_LIMIT) {
             if !sampling.said_native_copy {
                 sampling.said_native_copy = true;
                 note(
@@ -1280,6 +1306,21 @@ impl Planes {
             }
             return None;
         }
+        // The slot handle must exist for the cache entry to be safe (it is what keeps
+        // the image alive under its textures); it is `Some` whenever a lease is alive,
+        // which the caller guarantees — refuse the wrap before making any texture,
+        // rather than cache an entry without its keep-alive. Taking it first also
+        // means every failure below drops it with the textures it releases.
+        let Some(slot) = lease.slot_handle() else {
+            let sampling = self.sampling.as_mut()?;
+            if !sampling.said_native_copy {
+                sampling.said_native_copy = true;
+                note(
+                    "native Vulkan pictures cannot be sampled: a decode picture has no slot to keep its image alive under its textures",
+                );
+            }
+            return None;
+        };
         // SAFETY: Caller guarantees `self.gpu` is live and `image` belongs to `self.gpu`'s Vulkan device.
         unsafe {
             let mut textures = [ptr::null_mut(); 2];
@@ -1309,11 +1350,12 @@ impl Planes {
             }
             if textures.iter().any(|texture| texture.is_null()) {
                 let error = crate::sdl::error();
-                // The partial textures go first; no lease is stored for a failed wrap,
-                // so the caller's lease is untouched either way.
+                // The partial textures go first, then the slot handle: nothing is
+                // cached for a failed wrap, so the caller's lease is untouched.
                 for texture in textures.into_iter().filter(|texture| !texture.is_null()) {
                     SDL_ReleaseGPUTexture(self.gpu, texture);
                 }
+                drop(slot);
                 let sampling = self.sampling.as_mut()?;
                 if !sampling.said_native_copy {
                     sampling.said_native_copy = true;
@@ -1323,23 +1365,22 @@ impl Planes {
                 }
                 return None;
             }
-            // The slot handle must exist for the cache entry to be safe (it is
-            // what keeps the image alive under its textures); it is `Some`
-            // whenever a lease is alive, which the caller guarantees — refuse
-            // the wrap rather than cache an entry without its keep-alive.
-            let Some(slot) = lease.slot_handle() else {
-                for texture in textures.into_iter().filter(|texture| !texture.is_null()) {
+            let Some(sampling) = self.sampling.as_mut() else {
+                for texture in textures {
                     SDL_ReleaseGPUTexture(self.gpu, texture);
                 }
+                drop(slot);
                 return None;
             };
-            self.sampling.as_mut()?.native_wrapped.insert(
+            sampling.native_wrapped.insert(
                 key,
                 NativeWrapped {
                     textures,
                     slot: Some(slot),
+                    generation: lease.generation(),
                 },
             );
+            sampling.native_generation = Some(lease.generation());
             Some(textures)
         }
     }
@@ -1638,6 +1679,86 @@ impl Planes {
                 return false;
             }
             drop(old);
+            true
+        }
+    }
+
+    /// Evicts native wrapped entries of a dead decode session (`next_generation` is the new
+    /// session's), exactly as `evict_wrapped` retires a VA-API pool: sampled pictures are
+    /// given back and their release fences waited first — so no evicted texture is in use by
+    /// the current sampled frame, and the `NativeQueue` lease-hold semantics are kept — then
+    /// the stale entries' SDL textures are released, the GPU is waited idle, and only then
+    /// are the entries (and their slot `Arc`s) dropped, so an image is never destroyed under
+    /// a pending SDL view of it. False (with native sampling off) when a release failed or
+    /// the GPU did not go idle; the entries then stay allocated rather than be freed under
+    /// the views. Probe answers keyed by a dead session's (single-image) handles are dropped
+    /// too, so a recycled handle cannot hit a stale probe.
+    unsafe fn evict_native_wrapped(&mut self, next_generation: u64) -> bool {
+        // SAFETY: Caller guarantees `self.gpu` and `self.device` are live on the presenting thread.
+        unsafe {
+            if !self.end_sampling() {
+                if let Some(sampling) = self.sampling.as_mut() {
+                    sampling.native_off = true;
+                }
+                note(
+                    "a sampled native Vulkan picture could not be given back while retiring the previous session's wrapped pictures on the renderer's device",
+                );
+                return false;
+            }
+            // Ended sampling: no sampled native picture is held any more (the fence waits
+            // in `finish` dropped its lease), so every stale entry is safe to evict.
+            let Some(sampling) = self.sampling.as_mut() else {
+                return false;
+            };
+            let stale_keys = native_eviction_keys(
+                sampling
+                    .native_wrapped
+                    .iter()
+                    .map(|(&key, wrapped)| (key, wrapped.generation)),
+                next_generation,
+            );
+            if stale_keys.is_empty() {
+                sampling.native_generation = Some(next_generation);
+                return true;
+            }
+            let mut stale = HashMap::new();
+            for key in &stale_keys {
+                if let Some(wrapped) = sampling.native_wrapped.remove(key) {
+                    stale.insert(*key, wrapped);
+                }
+            }
+            // Single-image probe answers (native pictures, and multi-planar FFmpeg
+            // ones) of the dead session cannot outlive eviction: their handles —
+            // cached textures' images and images only ever probed — may be recycled
+            // by the new session's images. Dropping a multi-planar FFmpeg answer
+            // costs one reprobe of that image pair.
+            sampling.vk_probe.retain(|&(_, second), _| second != 0);
+            drop(sampling);
+            for wrapped in stale.values() {
+                for texture in wrapped.textures {
+                    if !texture.is_null() {
+                        SDL_ReleaseGPUTexture(self.gpu, texture);
+                    }
+                }
+            }
+            let idle = SDL_WaitForGPUIdle(self.gpu);
+            if let Some(sampling) = self.sampling.as_mut() {
+                sampling.wrapped_evicted = true;
+                sampling.native_generation = Some(next_generation);
+                if !idle {
+                    sampling.native_off = true;
+                }
+            }
+            if !idle {
+                note(
+                    "the GPU did not go idle while retiring a dead native session's wrapped textures; keeping their images allocated",
+                );
+                std::mem::forget(stale);
+                return false;
+            }
+            // Idle: SDL's deferred view destruction is done, so dropping the entries
+            // releases their slot `Arc`s (and, with the session gone, their images).
+            drop(stale);
             true
         }
     }

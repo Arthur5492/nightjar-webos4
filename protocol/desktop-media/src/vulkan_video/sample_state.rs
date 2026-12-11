@@ -420,3 +420,56 @@ pub(super) fn can_reuse_cached_import(lent: usize) -> bool {
 pub(super) fn should_evict_pool(current: Option<u64>, incoming: u64) -> bool {
     current.is_some_and(|prev| prev != incoming)
 }
+
+/// Surfaces/images whose pictures are wrapped as SDL textures at most, per cache; a stream's
+/// pool has a few dozen at the most.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) const WRAPPED_LIMIT: usize = 64;
+
+/// Whether the native Vulkan texture cache must evict its entries because the incoming picture
+/// belongs to a new decode session: entries of a dead session hold their slots (image, memory,
+/// semaphore) alive, so without eviction each successive session's images accumulate past
+/// `WRAPPED_LIMIT` and sampling then fails for the rest of the stream. Pure, like
+/// `should_evict_pool`, so the decision is testable without SDL or a GPU.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn should_evict_native_generation(current: Option<u64>, incoming: u64) -> bool {
+    current.is_some_and(|prev| prev != incoming)
+}
+
+/// Whether a cached native entry stamped with `entry_generation` belongs to another session
+/// than the incoming picture's `incoming_generation` and may be evicted once no sampled picture
+/// uses it (the caller ends sampling first, exactly as the VA-API eviction does).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_entry_stale(entry_generation: u64, incoming_generation: u64) -> bool {
+    entry_generation != incoming_generation
+}
+
+/// The image keys of `entries` (image key, session generation) belonging to a session other
+/// than `incoming_generation`: the entries `Planes::evict_native_wrapped` releases. Pure so the
+/// selection is testable without SDL textures or a GPU.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_eviction_keys(
+    entries: impl Iterator<Item = (usize, u64)>,
+    incoming_generation: u64,
+) -> Vec<usize> {
+    entries
+        .filter(|&(_, generation)| native_entry_stale(generation, incoming_generation))
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// Whether a wrapped-texture cache holding `entries` entries may take one more under `limit`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_cache_has_room(entries: usize, limit: usize) -> bool {
+    entries < limit
+}
+
+/// Output images a native session of `dpb_slots` DPB slots leases over its life: the DPB ring
+/// plus the session's output/display ring (`slots + 2`). With the session-side DPB cap of 60
+/// that is 62 output images, inside the presenter's `WRAPPED_LIMIT` of 64 for one session —
+/// the cache only stays bounded across sessions because a generation change evicts the dead
+/// session's entries (`should_evict_native_generation`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_output_count(dpb_slots: usize) -> usize {
+    dpb_slots + 2
+}
