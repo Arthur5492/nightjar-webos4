@@ -409,8 +409,9 @@ impl D3d12Direct {
             self.session = Some(session);
         }
 
-        // `Ok(None)` is HEVC-only: decoded as a reference, marked not-for-output
-        // by the bitstream (see the `Ok(None)` arm below).
+        // `Ok(None)` is HEVC/AV1 not-for-output: decoded as a reference, marked
+        // not-for-output (HEVC) or hidden (AV1) by the bitstream (see the
+        // `Ok(None)` arm below).
         let attempted: Result<Option<OutputLease>, DecodeFail> =
             match (self.session.as_mut().expect("opened above"), &parsed) {
                 (session, Parsed::H264(info)) => session
@@ -432,7 +433,6 @@ impl D3d12Direct {
                     }),
                 (session, Parsed::Av1(info)) => session
                     .decode_picture_av1(frame.data(), info)
-                    .map(Some)
                     .map_err(|error| match error {
                         D3d12DecodeError::PipelineFull => DecodeFail::Full,
                         other => {
@@ -443,7 +443,7 @@ impl D3d12Direct {
         let lease = match attempted {
             Ok(Some(lease)) => lease,
             Ok(None) => {
-                // HEVC decoded-but-not-for-output: submitted as a reference, counted
+                // HEVC/AV1 decoded-but-not-for-output: submitted as a reference, counted
                 // decoded here, but nothing is queued or leased for presentation and no
                 // IDR is asked (this is a successful submit, so the stall clock clears
                 // like a presented decode; the pacing window samples only presented

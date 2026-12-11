@@ -3086,8 +3086,12 @@ mod session_impl {
             self.submit_prepared(prepared)
         }
 
-        /// Decodes one AV1 access unit (`au` + its Phase-1 `info`) and returns its
-        /// transient lease. The AV1 slot mirror resolves the reference names before the
+        /// Decodes one AV1 access unit (`au` + its Phase-1 `info`) and submits it,
+        /// returning its transient lease when the frame is shown
+        /// (`show_frame` set) and `Ok(None)` for a hidden frame (decoded and
+        /// refreshed as a reference, counted decoded by the caller, never queued
+        /// for presentation — mirroring HEVC not-for-output). The AV1 slot mirror
+        /// resolves the reference names before the
         /// setup image is allocated (both read-only), every derived argument is built
         /// before the submit, and the mirror/refresh and reference sizes update only
         /// after the decode fence completed. Shapes this wave cannot represent refuse
@@ -3098,7 +3102,7 @@ mod session_impl {
             &mut self,
             au: &[u8],
             info: &Av1PictureInfo,
-        ) -> Result<OutputLease> {
+        ) -> Result<Option<OutputLease>> {
             let SessionState::Av1 {
                 params, poisoned, ..
             } = &self.state
@@ -3153,18 +3157,27 @@ mod session_impl {
                 }
                 _ => unreachable!("state matched AV1 above"),
             };
-            let transient_index = match self.pick_transient() {
-                Some(index) => index,
-                None => {
-                    self.state.set_poisoned(true);
-                    return Err(D3d12DecodeError::PipelineFull);
+            // Reserve the transient output only for a shown picture; a hidden
+            // frame (`show_frame` clear) is decoded and refreshed into the DPB
+            // but never presented, so a full ring cannot drop it.
+            let transient_index = if info.frame.show_frame {
+                match self.pick_transient() {
+                    Some(index) => Some(index),
+                    None => {
+                        self.state.set_poisoned(true);
+                        return Err(D3d12DecodeError::PipelineFull);
+                    }
                 }
+            } else {
+                None
             };
             if let Some(previous) = self.last_fence.wait_target() {
                 self.wait(previous)?;
             }
             let capacity = self.state.capacity();
-            self.next_transient = (transient_index - capacity + 1) % self.transient_count;
+            if let Some(transient) = transient_index {
+                self.next_transient = (transient - capacity + 1) % self.transient_count;
+            }
             let pic_params = match &self.state {
                 SessionState::Av1 {
                     mirror, ref_sizes, ..
@@ -3179,11 +3192,9 @@ mod session_impl {
                 control: Box::new(ControlArg::Av1(packed_tiles.tiles)),
                 output_index: setup_dpb,
                 reference_slots: reference_dpbs,
-                transient_index: Some(transient_index),
+                transient_index,
             };
-            let lease = self
-                .submit_prepared(prepared)?
-                .ok_or_else(|| D3d12DecodeError::Windows("AV1 submit produced no lease".into()))?;
+            let lease = self.submit_prepared(prepared)?;
             match &mut self.state {
                 SessionState::Av1 {
                     mirror, ref_sizes, ..
@@ -3825,7 +3836,8 @@ mod session_impl {
                 Session::open_av1(&info.params).expect("adapter 0 D3D12VA AV1 session");
             let lease = session
                 .decode_picture_av1(au, &info)
-                .expect("decode first AU");
+                .expect("decode first AU")
+                .expect("the first AU is shown");
             session.wait(lease.fence_value()).expect("decode fence");
             assert_lease_readback(&session, &lease);
         }
