@@ -611,6 +611,25 @@ pub struct HevcPictureInfo {
     pub short_term_ref_pic_set_idx: u8,
     /// `CurrRpsIdx` as stored by the parser.
     pub curr_rps_idx: u8,
+    /// RBSP bit length of the slice-signalled `st_ref_pic_set( )` syntax
+    /// (cros-codecs `SliceHeader::st_rps_bits`: the bits the RPS consumed
+    /// minus emulation-prevention bytes), i.e. DXVA
+    /// `wNumBitsForShortTermRPSInSlice`. `Some` only for a non-IDR picture
+    /// whose slice header signals its own RPS
+    /// (`short_term_ref_pic_set_sps_flag == false`); `None` for SPS sets
+    /// and IDR pictures, which signal no RPS bits in the slice header.
+    pub slice_rps_bit_length: Option<u32>,
+    /// `NumDeltaPocs[RefRpsIdx]`, i.e. DXVA `ucNumDeltaPocsOfRefRpsIdx`:
+    /// for a slice-signalled inter-predicted RPS, the referenced SPS set's
+    /// `num_delta_pocs` (`curr_rps_idx - (delta_idx_minus1 + 1)`);
+    /// `Some(0)` for a slice-signalled explicit RPS (FFmpeg's
+    /// `rps_idx_num_delta_pocs` is assigned only in the predicted branch —
+    /// the driver needs no referenced count when the counts are signalled
+    /// in the slice bits themselves). `None` for SPS sets and IDR
+    /// pictures, and for an inter-predicted slice RPS whose referenced
+    /// set could not be derived (a builder must refuse that case rather
+    /// than submit 0).
+    pub slice_rps_ref_delta_count: Option<u32>,
     /// The picture's resolved short-term RPS: the SPS set at
     /// `short_term_ref_pic_set_idx` when the SPS flag is set, else the set
     /// signalled directly in the slice header.

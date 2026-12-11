@@ -611,10 +611,12 @@ fn hevc_max_dec_pic_buffering_minus1(params: &HevcParams) -> u8 {
 ///
 /// The RPS arrays carry *indices into `RefPicList`* (not surface indices), exactly as
 /// the SDK defines them: `RefPicList` entries carry the surface slot and the long-term
-/// associated flag, and `PicOrderCntValList` the matching POCs. Fields Phase 1 cannot
-/// express refuse instead of guessing: a short-term RPS signalled in the slice header
-/// needs `wNumBitsForShortTermRPSInSlice`/`ucNumDeltaPocsOfRefRpsIdx` (the parser keeps
-/// no RPS bit length), so those pictures are refused before any submission.
+/// associated flag, and `PicOrderCntValList` the matching POCs. For a short-term RPS
+/// signalled in the slice header, `wNumBitsForShortTermRPSInSlice` carries the RPS bit
+/// length and `ucNumDeltaPocsOfRefRpsIdx` the referenced set's delta count (0 for an
+/// explicit set), exactly as FFmpeg's `dxva2_hevc.c` fills them — and only in that
+/// case: SPS sets and IDR pictures keep both zero. A slice-signalled picture whose
+/// parser info lacks either value refuses instead of guessing.
 pub fn build_hevc_pic_params(
     info: &HevcPictureInfo,
     refs: &[PocRef],
@@ -623,18 +625,50 @@ pub fn build_hevc_pic_params(
     feedback: u32,
 ) -> Result<PicParamsHevc> {
     let params = &info.params;
-    // A short-term RPS *inside the slice header* needs the RPS bit length and the
-    // referenced set's delta-POC count; `HevcPictureInfo` mirrors neither (cros keeps
-    // `st_rps_bits`/`rps_idx_num_delta_pocs` privately), so the driver could not find
-    // the end of the RPS to parse the rest of the slice header. IDR pictures carry no
-    // RPS at all (the flag reads false with nothing signalled).
-    if !info.is_idr && !info.short_term_ref_pic_set_sps_flag {
-        return Err(D3d12DecodeError::BadParams(
-            "HEVC short-term RPS signalled in the slice header is not supported: \
-             HevcPictureInfo exposes no RPS bit length (DXVA \
-             wNumBitsForShortTermRPSInSlice) or referenced-set delta count",
-        ));
-    }
+    // A short-term RPS *inside the slice header* needs its bit length (so the
+    // driver can find the end of the RPS to parse the rest of the slice
+    // header) and, for an inter-predicted set, the referenced set's delta
+    // count. The parser mirrors both (`slice_rps_bit_length` from cros's
+    // measured `st_rps_bits`, `slice_rps_ref_delta_count` derived from the
+    // referenced SPS set — 0 for an explicit set, as in FFmpeg); SPS sets
+    // and IDR pictures (which carry no RPS syntax at all, the flag reading
+    // false with nothing signalled) keep both DXVA fields zero, exactly as
+    // FFmpeg's `dxva2_hevc.c` leaves them outside the slice-signalled case.
+    // A slice-signalled picture missing either value — hand-built info, or
+    // an inter-predicted set whose referenced set the parser could not
+    // derive — refuses visibly instead of submitting unparsable bits.
+    let (uc_num_delta_pocs_of_ref_rps_idx, w_num_bits_for_short_term_rps_in_slice) =
+        if info.is_idr || info.short_term_ref_pic_set_sps_flag {
+            (0, 0)
+        } else {
+            let bits = info.slice_rps_bit_length.filter(|&bits| bits > 0).ok_or(
+                D3d12DecodeError::BadParams(
+                    "HEVC short-term RPS signalled in the slice header lacks its \
+                     RPS bit length (DXVA wNumBitsForShortTermRPSInSlice)",
+                ),
+            )?;
+            let bits = u16::try_from(bits).map_err(|_| {
+                D3d12DecodeError::BadParams(
+                    "HEVC slice RPS bit length overflows DXVA \
+                     wNumBitsForShortTermRPSInSlice (u16)",
+                )
+            })?;
+            let ref_delta = info
+                .slice_rps_ref_delta_count
+                .ok_or(D3d12DecodeError::BadParams(
+                    "HEVC short-term RPS signalled in the slice header lacks the \
+                     referenced set's delta count (DXVA \
+                     ucNumDeltaPocsOfRefRpsIdx): an inter-predicted set whose \
+                     referenced SPS set could not be derived is not supported",
+                ))?;
+            let ref_delta = u8::try_from(ref_delta).map_err(|_| {
+                D3d12DecodeError::BadParams(
+                    "HEVC referenced-set delta count overflows DXVA \
+                     ucNumDeltaPocsOfRefRpsIdx (u8)",
+                )
+            })?;
+            (ref_delta, bits)
+        };
     let set = &info.short_term_ref_pic_set;
     let before = set.used_by_curr_pic_s0.iter().filter(|&&used| used).count();
     let after = set.used_by_curr_pic_s1.iter().filter(|&&used| used).count();
@@ -842,8 +876,8 @@ pub fn build_hevc_pic_params(
         num_ref_idx_l0_default_active_minus1: params.num_ref_idx_l0_default_active_minus1,
         num_ref_idx_l1_default_active_minus1: params.num_ref_idx_l1_default_active_minus1,
         init_qp_minus26: params.init_qp_minus26,
-        uc_num_delta_pocs_of_ref_rps_idx: 0,
-        w_num_bits_for_short_term_rps_in_slice: 0,
+        uc_num_delta_pocs_of_ref_rps_idx,
+        w_num_bits_for_short_term_rps_in_slice,
         reserved_bits2: 0,
         dw_coding_param_tool_flags: tools,
         dw_coding_setting_picture_property_flags: picture_flags,
@@ -3176,8 +3210,9 @@ mod session_impl {
             let feedback = self.feedback;
             // The POC table mutates only once every derived argument has been
             // built: `hevc_apply_committed` applies to a clone and commits it
-            // solely on build success, so a refused build (slice-header RPS,
-            // qmatrix shape) leaves no phantom entry behind.
+            // solely on build success, so a refused build (missing
+            // slice-header RPS fields, qmatrix shape) leaves no phantom
+            // entry behind.
             let (slot_index, (pic_params, aux)) = match &mut self.state {
                 SessionState::Hevc { dpb, .. } => hevc_apply_committed(dpb, info, &refs, |slot| {
                     let pic_params = build_hevc_pic_params(info, &refs, slot, capacity, feedback)?;
@@ -4986,31 +5021,51 @@ mod tests {
 
         // Second picture (P) references the IDR's slot; the RPS arrays index
         // RefPicList, whose entry carries the surface slot. The bundled clip
-        // signals its RPS in the slice header, which the builder refuses (no
-        // parser-exposed RPS bit length); the mapping below uses a copy with the
-        // SPS flag set, which changes only the flag, not the resolved set.
+        // signals its RPS in the slice header (explicit set): the builder
+        // fills the DXVA slice-RPS fields from the parser's mirrored values
+        // (AU1 bit length 6, referenced count 0 — pinned in the parser test),
+        // while a copy with the SPS flag set keeps both fields zero.
         let (au1, info1) = &pictures[1];
-        if !info1.is_idr && !info1.short_term_ref_pic_set_sps_flag {
-            assert!(
-                matches!(
-                    build_hevc_pic_params(info1, &[], 0, dpb.capacity(), 1),
-                    Err(D3d12DecodeError::BadParams(reason)) if reason.contains("RPS bit length")
-                ),
-                "a slice-header RPS refuses visibly instead of submitting unparsable bits"
-            );
-        }
-        let mut mapped = info1.clone();
-        mapped.short_term_ref_pic_set_sps_flag = true;
-        let refs1 = dpb.resolve(&mapped).unwrap();
+        assert!(
+            !info1.is_idr && !info1.short_term_ref_pic_set_sps_flag,
+            "AU1 signals its RPS in the slice header"
+        );
+        let refs1 = dpb.resolve(info1).unwrap();
         assert!(!refs1.is_empty(), "a P picture references the IDR");
-        let slot1 = dpb.apply(&mapped, &refs1).unwrap();
-        let pp1 = build_hevc_pic_params(&mapped, &refs1, slot1, dpb.capacity(), 2).unwrap();
-        let (ref_pic_list1, pocs1, st_before1) = (
+        let slot1 = dpb.apply(info1, &refs1).unwrap();
+        let pp1 = build_hevc_pic_params(info1, &refs1, slot1, dpb.capacity(), 2).unwrap();
+        let (ref_pic_list1, pocs1, st_before1, bits1, ref_delta1) = (
             pp1.ref_pic_list,
             pp1.pic_order_cnt_val_list,
             pp1.ref_pic_set_st_curr_before,
+            pp1.w_num_bits_for_short_term_rps_in_slice,
+            pp1.uc_num_delta_pocs_of_ref_rps_idx,
         );
-        let used_s0 = mapped
+        assert_eq!(
+            bits1,
+            u16::try_from(info1.slice_rps_bit_length.expect("AU1 slice RPS bits")).unwrap(),
+            "wNumBitsForShortTermRPSInSlice mirrors the parser (AU1: 6)"
+        );
+        assert_eq!(bits1, 6, "AU1 slice RPS bit length, pinned");
+        assert_eq!(
+            ref_delta1,
+            u8::try_from(info1.slice_rps_ref_delta_count.expect("AU1 ref count")).unwrap(),
+            "ucNumDeltaPocsOfRefRpsIdx mirrors the parser (AU1 explicit: 0)"
+        );
+        assert_eq!(ref_delta1, 0, "AU1 explicit set: no referenced count");
+        let mut mapped = info1.clone();
+        mapped.short_term_ref_pic_set_sps_flag = true;
+        let pp_sps = build_hevc_pic_params(&mapped, &refs1, slot1, dpb.capacity(), 3).unwrap();
+        let (bits_sps, ref_delta_sps) = (
+            pp_sps.w_num_bits_for_short_term_rps_in_slice,
+            pp_sps.uc_num_delta_pocs_of_ref_rps_idx,
+        );
+        assert_eq!(
+            (bits_sps, ref_delta_sps),
+            (0, 0),
+            "SPS-flag sets keep both DXVA slice-RPS fields zero (FFmpeg)"
+        );
+        let used_s0 = info1
             .short_term_ref_pic_set
             .used_by_curr_pic_s0
             .iter()
@@ -5157,19 +5212,87 @@ mod tests {
     }
 
     #[test]
-    fn hevc_slice_header_rps_is_refused_for_non_idr_pictures() {
+    fn hevc_slice_header_rps_without_its_dxva_fields_is_refused() {
         let pictures = hevc_clip_pictures();
         let (_, info) = &pictures[1];
         let mut info = info.clone();
         info.is_idr = false;
         info.short_term_ref_pic_set_sps_flag = false;
         let dpb = crate::native_decode::HevcPocDpb::new(4);
+        // AU1 as parsed builds (its fields are pinned in the mirror test
+        // above); removing either field — or overflowing its DXVA width —
+        // refuses visibly instead of submitting unparsable bits.
+        let mut missing_bits = info.clone();
+        missing_bits.slice_rps_bit_length = None;
         assert!(
             matches!(
-                build_hevc_pic_params(&info, &[], 0, dpb.capacity(), 1),
+                build_hevc_pic_params(&missing_bits, &[], 0, dpb.capacity(), 1),
                 Err(D3d12DecodeError::BadParams(reason)) if reason.contains("RPS bit length")
             ),
-            "a slice-header RPS refuses visibly instead of submitting unparsable bits"
+            "a slice-header RPS with no bit length refuses"
+        );
+        let mut zero_bits = info.clone();
+        zero_bits.slice_rps_bit_length = Some(0);
+        assert!(
+            matches!(
+                build_hevc_pic_params(&zero_bits, &[], 0, dpb.capacity(), 1),
+                Err(D3d12DecodeError::BadParams(reason)) if reason.contains("RPS bit length")
+            ),
+            "zero signalled bits is the missing case, never a submission"
+        );
+        let mut wide_bits = info.clone();
+        wide_bits.slice_rps_bit_length = Some(u32::from(u16::MAX) + 1);
+        assert!(
+            matches!(
+                build_hevc_pic_params(&wide_bits, &[], 0, dpb.capacity(), 1),
+                Err(D3d12DecodeError::BadParams(reason))
+                    if reason.contains("wNumBitsForShortTermRPSInSlice")
+            ),
+            "a bit length past the u16 DXVA field refuses"
+        );
+        // An inter-predicted slice RPS additionally needs the referenced
+        // set's delta count; without it the build refuses (the one case
+        // the parser leaves `None`), with it the count reaches DXVA.
+        let refs = [PocRef {
+            slot: 0,
+            poc: 0,
+            long_term: false,
+        }];
+        let mut predicted = info.clone();
+        predicted
+            .short_term_ref_pic_set
+            .inter_ref_pic_set_prediction_flag = true;
+        predicted.slice_rps_ref_delta_count = None;
+        assert!(
+            matches!(
+                build_hevc_pic_params(&predicted, &refs, 1, dpb.capacity(), 1),
+                Err(D3d12DecodeError::BadParams(reason))
+                    if reason.contains("ucNumDeltaPocsOfRefRpsIdx")
+            ),
+            "a predicted slice RPS with no referenced count refuses"
+        );
+        let mut predicted_wide = predicted.clone();
+        predicted_wide.slice_rps_ref_delta_count = Some(256);
+        assert!(
+            matches!(
+                build_hevc_pic_params(&predicted_wide, &refs, 1, dpb.capacity(), 1),
+                Err(D3d12DecodeError::BadParams(reason))
+                    if reason.contains("ucNumDeltaPocsOfRefRpsIdx")
+            ),
+            "a referenced count past the u8 DXVA field refuses"
+        );
+        let mut predicted_ok = predicted;
+        predicted_ok.slice_rps_ref_delta_count = Some(3);
+        let pp = build_hevc_pic_params(&predicted_ok, &refs, 1, dpb.capacity(), 1).unwrap();
+        let (ref_delta, bits) = (
+            pp.uc_num_delta_pocs_of_ref_rps_idx,
+            pp.w_num_bits_for_short_term_rps_in_slice,
+        );
+        assert_eq!(ref_delta, 3, "the referenced count reaches DXVA verbatim");
+        assert_eq!(
+            bits,
+            u16::try_from(info.slice_rps_bit_length.expect("AU1 bits")).unwrap(),
+            "the bit length reaches DXVA verbatim"
         );
     }
 
@@ -5180,6 +5303,9 @@ mod tests {
         let mut info = info.clone();
         info.is_idr = false;
         info.short_term_ref_pic_set_sps_flag = false;
+        // AU1 as parsed now builds; clearing its slice-RPS bit length is
+        // the refusal this test exercises.
+        info.slice_rps_bit_length = None;
         let mut dpb = HevcPocDpb::new(4);
         let capacity = dpb.capacity();
         let attempted = hevc_apply_committed(&mut dpb, &info, &[], |slot| {

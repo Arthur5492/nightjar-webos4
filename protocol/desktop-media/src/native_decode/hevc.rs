@@ -318,6 +318,37 @@ impl HevcParser {
             rps.used_by_curr_pic_s1.iter().filter(|&&used| used).count() as u32;
         let num_long_term = usize::from(header.num_long_term_sps + header.num_long_term_pics);
         let sublayer = sublayer_index(&params, temporal_id);
+        // Slice-signalled RPS accounting for DXVA (see the fields in
+        // `types.rs`): cros measured `st_rps_bits` as the bit-consumption
+        // delta around its `st_ref_pic_set` parse (emulation-prevention
+        // bytes excluded), which is exactly the RBSP bit count the DXVA
+        // driver needs — recomputing it from the resolved set is
+        // impossible for an inter-predicted set, whose per-entry
+        // `use_delta_flag` bits cros does not retain. The referenced
+        // set's count follows FFmpeg's `ff_hevc_decode_short_term_rps`:
+        // only the predicted branch assigns it, from the SPS set at
+        // `StRpsIdx - (delta_idx_minus1 + 1)` (for a slice,
+        // `StRpsIdx == CurrRpsIdx == num_short_term_ref_pic_sets`, so the
+        // index always lands in the SPS sets); the explicit branch
+        // leaves it 0. IDR pictures signal no RPS syntax at all, and SPS
+        // sets signal none in the slice header, so both stay `None`.
+        let slice_signalled = !first.is_idr && !header.short_term_ref_pic_set_sps_flag;
+        let slice_rps_bit_length = slice_signalled.then_some(header.st_rps_bits);
+        let slice_rps_ref_delta_count = if !slice_signalled {
+            None
+        } else if header
+            .short_term_ref_pic_set
+            .inter_ref_pic_set_prediction_flag
+        {
+            let ref_rps_idx = u32::from(header.curr_rps_idx)
+                .checked_sub(u32::from(header.short_term_ref_pic_set.delta_idx_minus1) + 1);
+            ref_rps_idx
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| params.short_term_ref_pic_sets.get(index))
+                .map(|set| set.num_delta_pocs)
+        } else {
+            Some(0)
+        };
         Ok(HevcPictureInfo {
             codec: Codec::Hevc,
             params: params.clone(),
@@ -340,6 +371,8 @@ impl HevcParser {
             short_term_ref_pic_set_sps_flag: header.short_term_ref_pic_set_sps_flag,
             short_term_ref_pic_set_idx: header.short_term_ref_pic_set_idx,
             curr_rps_idx: header.curr_rps_idx,
+            slice_rps_bit_length,
+            slice_rps_ref_delta_count,
             short_term_ref_pic_set: rps.clone(),
             short_term_ref_poc_deltas,
             rps_num_used_by_curr_pic_s0,
@@ -1274,6 +1307,100 @@ mod tests {
             pocs,
             (0..24).collect::<Vec<i32>>(),
             "POC sequence in decoding order"
+        );
+    }
+
+    /// Slice-signalled RPS accounting: the parser mirrors cros's measured
+    /// `st_rps_bits` and derives the referenced-set delta count, so the D3D12VA
+    /// builder can fill `wNumBitsForShortTermRPSInSlice` /
+    /// `ucNumDeltaPocsOfRefRpsIdx` instead of refusing. For explicit sets the
+    /// measured bit count is cross-checked against an independent Exp-Golomb
+    /// recount from the resolved set (an inter-predicted set cannot be
+    /// recounted — its `use_delta_flag` bits are not retained — so only its
+    /// referenced-set derivation is checked).
+    #[test]
+    fn slice_signalled_rps_fields_match_the_clip_syntax() {
+        fn ue_bits(value: u32) -> u32 {
+            2 * (32 - (value + 1).leading_zeros()) - 1
+        }
+        fn explicit_rps_bits(info: &HevcPictureInfo) -> u32 {
+            let set = &info.short_term_ref_pic_set;
+            // cros reads `inter_ref_pic_set_prediction_flag` only when
+            // `st_rps_idx != 0`, and for a slice `st_rps_idx` is the SPS
+            // short_term_ref_pic_set count.
+            let mut bits = u32::from(info.params.num_short_term_ref_pic_sets > 0)
+                + ue_bits(u32::from(set.num_negative_pics))
+                + ue_bits(u32::from(set.num_positive_pics));
+            let mut prev = 0i32;
+            for &delta in &set.delta_poc_s0 {
+                bits += ue_bits((prev - delta - 1) as u32) + 1;
+                prev = delta;
+            }
+            let mut prev = 0i32;
+            for &delta in &set.delta_poc_s1 {
+                bits += ue_bits((delta - prev - 1) as u32) + 1;
+                prev = delta;
+            }
+            bits
+        }
+
+        let clip = crate::mp4::read(HEVC_CLIP).unwrap();
+        let mut parser = HevcParser::new();
+        let mut slice_signalled = 0usize;
+        for (index, au) in clip.samples.iter().enumerate() {
+            let info = parser
+                .parse_access_unit(au)
+                .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+            if info.is_idr || info.short_term_ref_pic_set_sps_flag {
+                assert_eq!(info.slice_rps_bit_length, None, "AU {index}");
+                assert_eq!(info.slice_rps_ref_delta_count, None, "AU {index}");
+                continue;
+            }
+            slice_signalled += 1;
+            let bits = info
+                .slice_rps_bit_length
+                .unwrap_or_else(|| panic!("AU {index}: slice RPS bit length present"));
+            assert!(bits > 0, "AU {index}: slice RPS consumes bits");
+            let set = &info.short_term_ref_pic_set;
+            if set.inter_ref_pic_set_prediction_flag {
+                let ref_idx = usize::from(info.curr_rps_idx)
+                    .checked_sub(usize::from(set.delta_idx_minus1) + 1)
+                    .expect("AU: referenced RPS index in range");
+                let expected = info.params.short_term_ref_pic_sets[ref_idx].num_delta_pocs;
+                assert_eq!(
+                    info.slice_rps_ref_delta_count,
+                    Some(expected),
+                    "AU {index}: referenced SPS set's delta count"
+                );
+            } else {
+                assert_eq!(
+                    info.slice_rps_ref_delta_count,
+                    Some(0),
+                    "AU {index}: explicit set carries no referenced count"
+                );
+                assert_eq!(
+                    bits,
+                    explicit_rps_bits(&info),
+                    "AU {index}: cros measured bits match the Exp-Golomb recount"
+                );
+            }
+            if index == 1 {
+                eprintln!(
+                    "HEVC clip AU1 slice RPS: bits={bits} ref_delta={:?} inter={} \
+                     curr_rps_idx={} delta_idx_minus1={} sps_sets={}",
+                    info.slice_rps_ref_delta_count,
+                    set.inter_ref_pic_set_prediction_flag,
+                    info.curr_rps_idx,
+                    set.delta_idx_minus1,
+                    info.params.num_short_term_ref_pic_sets,
+                );
+                assert_eq!(bits, 6, "AU1: ue(1) + ue(0) + ue(0) + 1 used bit");
+                assert_eq!(info.slice_rps_ref_delta_count, Some(0));
+            }
+        }
+        assert!(
+            slice_signalled > 0,
+            "the clip signals its RPS in slice headers (AU1 on)"
         );
     }
 
