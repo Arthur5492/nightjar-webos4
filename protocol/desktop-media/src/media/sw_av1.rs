@@ -313,6 +313,8 @@ fn copy_plane(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::super::AGAIN;
     use super::*;
 
@@ -410,4 +412,48 @@ mod tests {
         );
     }
 
+    /// The `gpu_bench` pattern, for the CPU floor: decode the bundled 1080p60 AV1 clip in
+    /// passes and report the median frame time (warmup pass excluded, key frames excluded),
+    /// which is the 60 fps capability of the software rung. Release build.
+    #[test]
+    #[ignore = "cpu bench: run in release with --ignored --nocapture"]
+    fn bench_sw_av1_decode_latency() {
+        let clip = clip();
+        let threads = thread_count(0);
+        let mut decoder = SwAv1::open(0).expect("rav1d opens");
+        let mut times: Vec<u128> = Vec::new();
+        let mut pictures = 0;
+        for pass in 0..5 {
+            // Each pass starts again at the key frame, as a stream's IDR would.
+            decoder.flush();
+            for (index, sample) in clip.samples.iter().enumerate() {
+                let started = Instant::now();
+                if decode_one(&mut decoder, sample, index as i64).is_some() {
+                    pictures += 1;
+                    if pass > 0 && index > 0 {
+                        times.push(started.elapsed().as_nanos());
+                    }
+                }
+            }
+        }
+        assert!(
+            pictures >= clip.samples.len(),
+            "every pass decoded the clip ({pictures} pictures)"
+        );
+        times.sort_unstable();
+        let median_ns = times[times.len() / 2];
+        let median_ms = median_ns as f64 / 1_000_000.0;
+        eprintln!(
+            "BENCH bench_sw_av1_decode_latency codec=av1 api=rav1d threads={} {}x{} median_us={} median_ms={median_ms:.3} fps_equiv={:.1}",
+            threads,
+            clip.width,
+            clip.height,
+            median_ns / 1000,
+            1000.0 / median_ms,
+        );
+        assert!(
+            median_ns < 16_666_667,
+            "rav1d must decode 1080p60 (median {median_ms:.3} ms/frame); run in release"
+        );
+    }
 }
