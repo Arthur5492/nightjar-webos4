@@ -46,10 +46,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::dpb::{Dpb, DpbError, RefFrame, RefLists};
-use super::types::{
-    Codec, CodecParams, ParseError, PictureInfo, RefPicListModification, SliceKind,
-};
+use super::dpb::{Dpb, DpbError, RefFrame};
+use super::types::{Codec, CodecParams, ParseError, PictureInfo, SliceKind};
 
 /// Why a D3D12VA session could not be opened or a picture could not be decoded. The `Windows`
 /// variant stores the formatted `windows_core::Error` text, keeping this type usable from the
@@ -79,11 +77,11 @@ pub enum D3d12DecodeError {
     /// decode against a DPB missing the dropped access unit. Fatal to the session (the
     /// pipeline falls back visibly); an IDR clears the poison instead.
     Poisoned,
-    /// Allocation cannot place the current picture without replacing a listed or
-    /// slice-header-modification-targeted reference (no safe victim, or a target that
-    /// cannot be resolved): submitting would decode against the wrong reference
-    /// surface. Fatal to the session (the pipeline falls back visibly); returned
-    /// before any DPB mutation or GPU submit when no safe victim exists.
+    /// The DPB returned `Exhausted`: every occupant is a protected reference
+    /// (listed, MMCO-named or long-term), so allocation cannot place the current
+    /// picture without replacing one — and did not mutate the DPB trying. Fatal
+    /// to the session (the pipeline falls back visibly); returned before any
+    /// submission, never decoded against a wrong reference surface.
     ReferenceEvicted,
     /// The fence did not reach the value within the bounded wait.
     Timeout,
@@ -107,9 +105,8 @@ impl fmt::Display for D3d12DecodeError {
             ),
             Self::ReferenceEvicted => write!(
                 f,
-                "DPB allocation would replace a listed or modification-targeted \
-                 reference picture with the current picture (refusing to submit \
-                 against the wrong reference)"
+                "DPB allocation found no safe victim (every slot is a protected \
+                 reference) (refusing to submit against a wrong reference)"
             ),
             Self::Timeout => write!(f, "fence wait timed out"),
             Self::Overflow => write!(f, "size computation overflowed"),
@@ -133,6 +130,7 @@ impl From<DpbError> for D3d12DecodeError {
 
 type Result<T> = std::result::Result<T, D3d12DecodeError>;
 
+#[cfg(any(windows, test))]
 fn unsupported<T>(why: impl Into<String>) -> Result<T> {
     Err(D3d12DecodeError::Unsupported(why.into()))
 }
@@ -230,7 +228,11 @@ pub struct SliceH264Short {
 /// emulation-prevention bytes inside the copied ranges preserved — the same packing `vk_decode`
 /// uses) and returns each slice's `(offset, length)` in that buffer. DXVA/D3D12VA expects the
 /// bitstream buffer laid out exactly this way; the short slice-control entries point at it.
-pub fn pack_h264_slices(au: &[u8], info: &PictureInfo) -> Result<(Vec<u8>, Vec<(u32, u32)>)> {
+/// `pack_h264_slices` output: the packed Annex-B bytes and each slice's
+/// `(offset, length)` range inside them.
+pub type PackedH264Slices = (Vec<u8>, Vec<(u32, u32)>);
+
+pub fn pack_h264_slices(au: &[u8], info: &PictureInfo) -> Result<PackedH264Slices> {
     let mut packed = Vec::new();
     let mut ranges = Vec::with_capacity(info.slices.len());
     for slice in &info.slices {
@@ -307,7 +309,7 @@ pub fn build_h264_pic_params(
     }
     let frame_height_in_mbs_minus1 = ((2 - u32::from(h264.frame_mbs_only_flag))
         .checked_mul(
-            u32::from(h264.pic_height_in_map_units_minus1)
+            h264.pic_height_in_map_units_minus1
                 .checked_add(1)
                 .ok_or(D3d12DecodeError::Overflow)?,
         )
@@ -337,23 +339,47 @@ pub fn build_h264_pic_params(
         15,
         matches!(info.slice_type, SliceKind::I | SliceKind::Si),
     ); // IntraPicFlag
-    let mut pp = PicParamsH264::default();
-    pp.w_frame_width_in_mbs_minus1 =
-        u16::try_from(h264.pic_width_in_mbs_minus1).map_err(|_| D3d12DecodeError::Overflow)?;
-    pp.w_frame_height_in_mbs_minus1 = frame_height_in_mbs_minus1;
-    pp.curr_pic = h264_pic_entry(curr_slot as u32, false);
     // num_ref_frames is the SPS max_num_ref_frames (not the populated-entry count),
-    // clamped to the DPB capacity the surfaces are indexed by.
-    pp.num_ref_frames = (info.params.max_num_ref_frames as usize)
-        .min(dpb_capacity)
-        .min(16) as u8;
-    pp.w_bit_fields = bits;
-    pp.bit_depth_luma_minus8 = info.params.bit_depth_luma.saturating_sub(8);
-    pp.bit_depth_chroma_minus8 = info.params.bit_depth_chroma.saturating_sub(8);
-    // Reserved16Bits = 3 signals that the Qmatrix scaling lists are present, in the
-    // spec's zigzag order (the order the parser stores them in).
-    pp.reserved16_bits = 3;
-    pp.status_report_feedback_number = feedback;
+    // clamped to the DPB capacity the surfaces are indexed by. The reference-list
+    // arrays are filled by the loop below; every other field is set here.
+    let mut pp = PicParamsH264 {
+        w_frame_width_in_mbs_minus1: u16::try_from(h264.pic_width_in_mbs_minus1)
+            .map_err(|_| D3d12DecodeError::Overflow)?,
+        w_frame_height_in_mbs_minus1: frame_height_in_mbs_minus1,
+        curr_pic: h264_pic_entry(curr_slot as u32, false),
+        num_ref_frames: (info.params.max_num_ref_frames as usize)
+            .min(dpb_capacity)
+            .min(16) as u8,
+        w_bit_fields: bits,
+        bit_depth_luma_minus8: info.params.bit_depth_luma.saturating_sub(8),
+        bit_depth_chroma_minus8: info.params.bit_depth_chroma.saturating_sub(8),
+        // Reserved16Bits = 3 signals that the Qmatrix scaling lists are present, in
+        // the spec's zigzag order (the order the parser stores them in).
+        reserved16_bits: 3,
+        status_report_feedback_number: feedback,
+        curr_field_order_cnt: [info.poc, info.poc + info.delta_poc_bottom],
+        pic_init_qs_minus26: h264.pic_init_qs_minus26,
+        chroma_qp_index_offset: h264.chroma_qp_index_offset,
+        second_chroma_qp_index_offset: h264.second_chroma_qp_index_offset,
+        // ContinuationFlag must be set, or the driver ignores every field after it.
+        continuation_flag: 1,
+        pic_init_qp_minus26: h264.pic_init_qp_minus26,
+        num_ref_idx_l0_active_minus1: info.num_ref_idx_l0_active.saturating_sub(1),
+        num_ref_idx_l1_active_minus1: info.num_ref_idx_l1_active.saturating_sub(1),
+        frame_num: u16::try_from(info.frame_num).map_err(|_| D3d12DecodeError::Overflow)?,
+        log2_max_frame_num_minus4: h264.log2_max_frame_num_minus4,
+        pic_order_cnt_type: h264.pic_order_cnt_type,
+        log2_max_pic_order_cnt_lsb_minus4: h264.log2_max_pic_order_cnt_lsb_minus4,
+        delta_pic_order_always_zero_flag: u8::from(h264.delta_pic_order_always_zero_flag),
+        direct_8x8_inference_flag: u8::from(h264.direct_8x8_inference_flag),
+        entropy_coding_mode_flag: u8::from(h264.entropy_coding_mode_flag),
+        pic_order_present_flag: u8::from(h264.bottom_field_pic_order_in_frame_present_flag),
+        deblocking_filter_control_present_flag: u8::from(
+            h264.deblocking_filter_control_present_flag,
+        ),
+        redundant_pic_cnt_present_flag: u8::from(h264.redundant_pic_cnt_present_flag),
+        ..Default::default()
+    };
     for (entry, reference) in refs.iter().enumerate() {
         pp.ref_frame_list[entry] = h264_pic_entry(
             reference.slot as u32,
@@ -375,26 +401,6 @@ pub fn build_h264_pic_params(
     for entry in refs.len()..16 {
         pp.ref_frame_list[entry] = 0xFF;
     }
-    pp.curr_field_order_cnt = [info.poc, info.poc + info.delta_poc_bottom];
-    pp.pic_init_qs_minus26 = h264.pic_init_qs_minus26;
-    pp.chroma_qp_index_offset = h264.chroma_qp_index_offset;
-    pp.second_chroma_qp_index_offset = h264.second_chroma_qp_index_offset;
-    // ContinuationFlag must be set, or the driver ignores every field after it.
-    pp.continuation_flag = 1;
-    pp.pic_init_qp_minus26 = h264.pic_init_qp_minus26;
-    pp.num_ref_idx_l0_active_minus1 = info.num_ref_idx_l0_active.saturating_sub(1);
-    pp.num_ref_idx_l1_active_minus1 = info.num_ref_idx_l1_active.saturating_sub(1);
-    pp.frame_num = u16::try_from(info.frame_num).map_err(|_| D3d12DecodeError::Overflow)?;
-    pp.log2_max_frame_num_minus4 = h264.log2_max_frame_num_minus4;
-    pp.pic_order_cnt_type = h264.pic_order_cnt_type;
-    pp.log2_max_pic_order_cnt_lsb_minus4 = h264.log2_max_pic_order_cnt_lsb_minus4;
-    pp.delta_pic_order_always_zero_flag = u8::from(h264.delta_pic_order_always_zero_flag);
-    pp.direct_8x8_inference_flag = u8::from(h264.direct_8x8_inference_flag);
-    pp.entropy_coding_mode_flag = u8::from(h264.entropy_coding_mode_flag);
-    pp.pic_order_present_flag = u8::from(h264.bottom_field_pic_order_in_frame_present_flag);
-    pp.deblocking_filter_control_present_flag =
-        u8::from(h264.deblocking_filter_control_present_flag);
-    pp.redundant_pic_cnt_present_flag = u8::from(h264.redundant_pic_cnt_present_flag);
     Ok(pp)
 }
 
@@ -472,6 +478,7 @@ impl SessionSizing {
 
 /// `D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED`'s value
 /// (verified against the pinned windows crate's constant in the tests).
+#[cfg(any(windows, test))]
 const REFERENCE_ONLY_ALLOCATIONS_REQUIRED: i32 = 4;
 
 /// Whether a probed configuration must be refused at open: decode tier below 2
@@ -480,6 +487,7 @@ const REFERENCE_ONLY_ALLOCATIONS_REQUIRED: i32 = 4;
 /// the decoder heap). Capturing the probe without gating it would silently decode
 /// on a configuration the driver did not offer. Pure (`tier`/`flags` are the raw
 /// probe values).
+#[cfg(any(windows, test))]
 fn decode_tier_refusal(decode_tier: i32, configuration_flags: i32) -> Option<&'static str> {
     if decode_tier < 2 {
         Some("D3D12 video decode tier below 2 is not supported by this session")
@@ -495,6 +503,7 @@ fn decode_tier_refusal(decode_tier: i32, configuration_flags: i32) -> Option<&'s
 
 /// Whether a poisoned session must refuse this picture: poisoned and not an IDR
 /// (an IDR clears the DPB in `apply_picture`, so it reopens the session). Pure.
+#[cfg(any(windows, test))]
 fn poisoned_blocks(poisoned: bool, is_idr: bool) -> bool {
     poisoned && !is_idr
 }
@@ -502,6 +511,7 @@ fn poisoned_blocks(poisoned: bool, is_idr: bool) -> bool {
 /// The session parameters every open checks first: H.264, 8-bit 4:2:0, frame pictures only
 /// (field-picture POC/ref semantics are not mirrored for DXVA here), the SPS/PPS ids, the coded
 /// extent the pools are made at, and the frame-number width the DPB is sized with.
+#[cfg(any(windows, test))]
 fn open_params(params: &CodecParams) -> Result<(u8, u8, u32, u32, u32, u32)> {
     if params.codec != Codec::H264 {
         return Err(D3d12DecodeError::BadParams(
@@ -537,8 +547,10 @@ fn open_params(params: &CodecParams) -> Result<(u8, u8, u32, u32, u32, u32)> {
 /// decision is testable without a GPU; `None` until the first submit, when the wait is
 /// zero-cost.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(any(windows, test))]
 struct SubmittedFence(Option<u64>);
 
+#[cfg(any(windows, test))]
 impl SubmittedFence {
     /// The fence value a reusing submit must wait first, or `None` if nothing is
     /// outstanding (no submit yet).
@@ -555,6 +567,7 @@ impl SubmittedFence {
 /// Number of transient output resources behind the DPB slots: one per slot plus two, so
 /// every shown picture can lease a distinct transient while decoding continues into the
 /// DPB (see the module header's presenter bridge). Pure.
+#[cfg(any(windows, test))]
 fn transient_output_count(dpb_slots: usize) -> usize {
     dpb_slots + 2
 }
@@ -563,6 +576,7 @@ fn transient_output_count(dpb_slots: usize) -> usize {
 /// DPB resources in `counters[base..base + count]`), or `None` when every transient is
 /// leased — the `PipelineFull` decision, made before any DPB state is touched. Pure
 /// apart from the counters themselves.
+#[cfg(any(windows, test))]
 fn pick_transient_from(
     counters: &[Arc<AtomicUsize>],
     base: usize,
@@ -577,170 +591,59 @@ fn pick_transient_from(
         (counters[index].load(Ordering::Acquire) == 0).then_some(index)
     })
 }
-/// The distinct slot indices the default lists name, L0 first (deduplicated). Pure.
-fn listed_slots(lists: &RefLists) -> Vec<usize> {
-    let mut listed: Vec<usize> = Vec::new();
-    for reference in lists.l0.iter().chain(lists.l1.iter()) {
-        if !listed.contains(&reference.slot) {
-            listed.push(reference.slot);
+/// Inserts `info` through the DPB's protected allocation, mapping its
+/// no-safe-victim outcome to this session's fatal reference-eviction refusal:
+/// `Dpb::apply_picture` protects every slot in `info`'s spec default lists,
+/// every long-term slot and every MMCO-named slot, evicts transient-first, and
+/// returns `DpbError::Exhausted` without mutating the DPB when no safe victim
+/// exists. Exhausted surfaces as [`D3d12DecodeError::ReferenceEvicted`] (fatal:
+/// the pipeline falls back visibly, and nothing is submitted); any other DPB
+/// error keeps its `Dpb` variant. Pure bookkeeping, no GPU work.
+#[cfg(any(windows, test))]
+fn apply_picture_guarded(dpb: &mut Dpb, info: &PictureInfo) -> Result<usize> {
+    dpb.apply_picture(info).map_err(|error| {
+        if error == DpbError::Exhausted {
+            D3d12DecodeError::ReferenceEvicted
+        } else {
+            D3d12DecodeError::from(error)
         }
-    }
-    listed
-}
-
-/// The DPB slots one list's `ref_pic_list_modification` entries name for `info`,
-/// resolved against `all_refs` (every short- and long-term DPB reference) per
-/// H.264 §8.2.4.3 on a frame picture: `pred` starts at the current picture number
-/// and each idc 0/1 entry steps it by `abs_diff_pic_num_minus1 + 1` (modulo
-/// `MaxFrameNum`) to the short-term picture it names, idc 2 names the long-term
-/// picture with that `long_term_pic_num`, idc 3 ends the list. `None` when any
-/// entry cannot be resolved to a slot (unknown idc, over-range step, or a named
-/// picture absent from the DPB): the caller then refuses visibly instead of
-/// guessing a victim. Pure.
-fn modification_target_slots(
-    mods: &[RefPicListModification],
-    info: &PictureInfo,
-    all_refs: &[RefFrame],
-    max_frame_num: u32,
-) -> Option<Vec<usize>> {
-    let mask = max_frame_num - 1;
-    let mut pred = info.frame_num & mask;
-    let mut targets: Vec<usize> = Vec::new();
-    for modification in mods {
-        match modification.modification_of_pic_nums_idc {
-            0 | 1 => {
-                let diff = modification.abs_diff_pic_num_minus1.checked_add(1)?;
-                if diff > max_frame_num {
-                    return None;
-                }
-                pred = if modification.modification_of_pic_nums_idc == 0 {
-                    pred.wrapping_sub(diff) & mask
-                } else {
-                    pred.wrapping_add(diff) & mask
-                };
-                let slot = all_refs
-                    .iter()
-                    .find(|reference| {
-                        reference.long_term_frame_idx.is_none() && reference.frame_num == pred
-                    })?
-                    .slot;
-                if !targets.contains(&slot) {
-                    targets.push(slot);
-                }
-            }
-            2 => {
-                let slot = all_refs
-                    .iter()
-                    .find(|reference| {
-                        reference.long_term_frame_idx == Some(modification.long_term_pic_num)
-                    })?
-                    .slot;
-                if !targets.contains(&slot) {
-                    targets.push(slot);
-                }
-            }
-            3 => break,
-            _ => return None,
-        }
-    }
-    Some(targets)
-}
-
-/// Every slot `info`'s slice-header ref-list modifications (L0 and L1) name, or
-/// `None` when any entry cannot be resolved against `all_refs`. Pure.
-fn modification_slots(info: &PictureInfo, all_refs: &[RefFrame]) -> Option<Vec<usize>> {
-    if info.ref_list_modification_l0.is_empty() && info.ref_list_modification_l1.is_empty() {
-        return Some(Vec::new());
-    }
-    let max_frame_num = 1u32
-        .checked_shl(u32::from(info.params.h264.as_ref()?.log2_max_frame_num_minus4) + 4)
-        .filter(|max| *max >= 2)?;
-    let mut slots = modification_target_slots(
-        &info.ref_list_modification_l0,
-        info,
-        all_refs,
-        max_frame_num,
-    )?;
-    for slot in modification_target_slots(
-        &info.ref_list_modification_l1,
-        info,
-        all_refs,
-        max_frame_num,
-    )? {
-        if !slots.contains(&slot) {
-            slots.push(slot);
-        }
-    }
-    Some(slots)
-}
-
-/// Makes room for `info`'s allocation without evicting a protected slot,
-/// mirroring `Dpb::allocate`'s eviction order exactly (`Dpb::apply_picture` has
-/// no exclude-set; its allocator evicts the lowest-POC transient first, then
-/// the lowest-POC short-term picture, and never a long-term picture):
-///
-/// - With a transient occupant present, do nothing: the allocator itself evicts
-///   a transient, which no default list and no modification can name, so every
-///   protected reference survives untouched. Pre-freeing a short-term picture
-///   here would free a still-referenced picture the allocator would have kept.
-/// - With no transient, free the lowest-POC short-term slot that is neither
-///   listed (`listed`) nor named by this picture's ref-list modifications, so
-///   the insert takes the empty slot exactly as the allocator would have chosen.
-/// - With neither a transient nor an unprotected short-term slot (or a
-///   modification that cannot be resolved), refuse with
-///   [`D3d12DecodeError::ReferenceEvicted`] before any DPB mutation.
-///
-/// Pure DPB bookkeeping; no-op unless the pool is full (an IDR clears the pool
-/// in `apply_picture` regardless).
-fn make_room_for_listed(dpb: &mut Dpb, info: &PictureInfo, listed: &[usize]) -> Result<()> {
-    if info.is_idr || dpb.len() < dpb.capacity() {
-        return Ok(());
-    }
-    let all = dpb.default_ref_lists(info.frame_num, u32::MAX, u32::MAX);
-    if dpb.len() > all.l0.len() {
-        // Occupied slots beyond every short-/long-term reference are transients:
-        // `Dpb::allocate` evicts one before any short-term picture, so no
-        // listed or modification-targeted reference can be replaced.
-        return Ok(());
-    }
-    let mut protected: Vec<usize> = listed.to_vec();
-    for slot in modification_slots(info, &all.l0).ok_or(D3d12DecodeError::ReferenceEvicted)? {
-        if !protected.contains(&slot) {
-            protected.push(slot);
-        }
-    }
-    let victim = all
-        .l0
-        .iter()
-        .filter(|reference| {
-            reference.long_term_frame_idx.is_none() && !protected.contains(&reference.slot)
-        })
-        .min_by_key(|reference| reference.poc);
-    let Some(victim) = victim else {
-        return Err(D3d12DecodeError::ReferenceEvicted);
-    };
-    let victim = *victim;
-    if dpb.slot_of(victim.frame_num) == Some(victim.slot) && dpb.free(victim.frame_num) {
-        Ok(())
-    } else {
-        Err(D3d12DecodeError::ReferenceEvicted)
-    }
-}
-
-/// Whether `apply_picture` replaced a listed reference with the current picture:
-/// the listed slot is now the current picture's slot while naming a different
-/// picture (frame number or POC). Pure.
-fn listed_replaced_by_current(info: &PictureInfo, lists: &RefLists, slot_index: usize) -> bool {
-    lists.l0.iter().chain(lists.l1.iter()).any(|reference| {
-        reference.slot == slot_index
-            && (reference.frame_num != info.frame_num || reference.poc != info.poc)
     })
+}
+
+/// Every post-allocation DPB reference for the submitted `RefFrameList`
+/// (L0-then-L1 order, deduplicated, current slot excluded): the DXVA combined
+/// list must carry every short- and long-term reference, since a slice-header
+/// modification may select any of them — more than `info`'s signalled active
+/// counts. `Dpb::default_ref_lists_for` truncates to those counts, so this asks
+/// for the pool bound instead: a copy of `info` with both active counts raised
+/// to the DPB capacity (and I/SI read through the P path, whose list 0 is the
+/// full reference set), never legacy-shim fake counts. For B pictures the
+/// result keeps the spec list-0 order (past descending POC, future ascending,
+/// long-term ascending). Pure.
+#[cfg(any(windows, test))]
+fn all_refs_after_insert(dpb: &Dpb, info: &PictureInfo, current_slot: usize) -> Vec<RefFrame> {
+    let mut full = info.clone();
+    let active = u8::try_from(dpb.capacity()).unwrap_or(u8::MAX);
+    full.num_ref_idx_l0_active = active;
+    full.num_ref_idx_l1_active = active;
+    if matches!(full.slice_type, SliceKind::I | SliceKind::Si) {
+        full.slice_type = SliceKind::P;
+    }
+    let lists = dpb.default_ref_lists_for(&full);
+    let mut refs: Vec<RefFrame> = Vec::new();
+    for reference in lists.l0.iter().chain(lists.l1.iter()) {
+        if reference.slot != current_slot && !refs.iter().any(|seen| seen.slot == reference.slot) {
+            refs.push(*reference);
+        }
+    }
+    refs
 }
 
 /// The `ReferenceFrames` texture array is indexed by DPB slot: entry `i` is slot
 /// `i`'s resource and `NumTexture2Ds` is the DPB capacity, because the DXVA
 /// `CurrPic`/`RefFrameList` indices the driver dereferences are slot numbers
 /// (including the current picture at its own slot). Pure.
+#[cfg(any(windows, test))]
 fn reference_texture_slots(capacity: usize) -> Vec<usize> {
     (0..capacity).collect()
 }
@@ -750,6 +653,7 @@ fn reference_texture_slots(capacity: usize) -> Vec<usize> {
 /// copied (signalled) that lease — a lease dropped from the picture queue without
 /// a presenter copy leaves nothing reading the transient, so reuse waits nothing.
 /// Pure.
+#[cfg(any(windows, test))]
 fn presenter_copy_wait_target(copied: bool, next_value: u64) -> Option<u64> {
     copied
         .then(|| next_value.saturating_sub(1))
@@ -757,8 +661,10 @@ fn presenter_copy_wait_target(copied: bool, next_value: u64) -> Option<u64> {
 }
 
 /// Bitstream upload-buffer capacity; one access unit's packed slices must fit.
+#[cfg(any(windows, test))]
 const BITSTREAM_CAPACITY: u64 = 16 << 20;
 /// Bounded fence wait for [`Session::wait`] (mirrors `vk_decode`'s gate).
+#[cfg(any(windows, test))]
 const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(windows)]
@@ -1383,9 +1289,9 @@ mod session_impl {
 
         /// Decodes one access unit (`au` + its Phase-1 `info`) and returns its lease on a
         /// transient output copied from the picture's DPB slot. The picture is placed
-        /// in the DPB after its default lists are taken (matching the stateless
-        /// contract), guarded so allocation cannot evict a listed reference
-        /// ([`D3d12DecodeError::ReferenceEvicted`] if it did); the submitted
+        /// in the DPB through the DPB's protected allocation (spec default lists,
+        /// MMCO-named and long-term slots protected; `Exhausted` surfaces as
+        /// [`D3d12DecodeError::ReferenceEvicted`] before any submit); the submitted
         /// `RefFrameList` then carries every post-allocation DPB reference. Two
         /// bounded fence waits happen here, both inside the
         /// session so callers never race its staging/slot reuse: before the new AU is
@@ -1448,39 +1354,20 @@ mod session_impl {
             if let Some(previous) = self.last_fence.wait_target() {
                 self.wait(previous)?;
             }
-            let lists = self.dpb.default_ref_lists(
-                info.frame_num,
-                u32::from(info.num_ref_idx_l0_active),
-                u32::from(info.num_ref_idx_l1_active),
-            );
-            // `apply_picture` has no exclude-set: make room first, mirroring the
-            // allocator's transient-first eviction and protecting listed and
-            // modification-targeted slots, so its allocator cannot evict a
-            // protected reference. No safe victim refuses here, before any DPB
-            // mutation; the post-hoc check below stays as a backstop. Either way
-            // the refusal is fatal to the session (visible fallback), never a
-            // silent submit against a wrong reference — the Vulkan guard.
-            make_room_for_listed(&mut self.dpb, info, &listed_slots(&lists))?;
-            let slot_index = self.dpb.apply_picture(info)?;
-            if listed_replaced_by_current(info, &lists, slot_index) {
-                return Err(D3d12DecodeError::ReferenceEvicted);
-            }
+            // The DPB's protected allocation places the picture itself: every
+            // slot in the spec lists `default_ref_lists_for(info)` computes, every
+            // long-term slot and every MMCO-named slot is protected, eviction is
+            // transient-first, and `Exhausted` (no safe victim) surfaces here as
+            // the fatal `ReferenceEvicted` — before the bottom-POC map below or
+            // any GPU submit, with the DPB unmutated. The pipeline falls back
+            // visibly; never a submit against a wrong reference.
+            let slot_index = apply_picture_guarded(&mut self.dpb, info)?;
             self.bottom_poc_by_slot[slot_index] =
                 Some(info.poc.saturating_add(info.delta_poc_bottom));
             // `RefFrameList` carries every post-allocation DPB reference (any
             // slice-header modification may select one), excluding the current
             // slot; the builder also excludes it defensively.
-            let post_lists = self
-                .dpb
-                .default_ref_lists(info.frame_num, u32::MAX, u32::MAX);
-            let mut all_refs: Vec<RefFrame> = Vec::new();
-            for reference in post_lists.l0.iter().chain(post_lists.l1.iter()) {
-                if reference.slot != slot_index
-                    && !all_refs.iter().any(|seen| seen.slot == reference.slot)
-                {
-                    all_refs.push(*reference);
-                }
-            }
+            let all_refs = all_refs_after_insert(&self.dpb, info, slot_index);
             self.next_transient =
                 (transient_index - self.dpb.capacity() + 1) % self.transient_count;
             // Every picture decodes into its DPB slot (the `CurrPic` surface in the pic
@@ -1565,18 +1452,20 @@ mod session_impl {
                 .iter()
                 .map(|_| Some(self.decoder_heap.clone()))
                 .collect();
-            let mut input = mf::D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS::default();
-            input.CompressedBitstream = mf::D3D12_VIDEO_DECODE_COMPRESSED_BITSTREAM {
-                pBuffer: std::mem::ManuallyDrop::new(Some(self.bitstream.clone())),
-                Offset: 0,
-                Size: padded as u64,
-            };
-            input.pHeap = std::mem::ManuallyDrop::new(Some(self.decoder_heap.clone()));
-            input.ReferenceFrames = mf::D3D12_VIDEO_DECODE_REFERENCE_FRAMES {
-                NumTexture2Ds: texture_slots.len() as u32,
-                ppTexture2Ds: ref_resources.as_mut_ptr(),
-                pSubresources: ref_subresources.as_mut_ptr(),
-                ppHeaps: ref_heaps.as_mut_ptr(),
+            let mut input = mf::D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS {
+                CompressedBitstream: mf::D3D12_VIDEO_DECODE_COMPRESSED_BITSTREAM {
+                    pBuffer: std::mem::ManuallyDrop::new(Some(self.bitstream.clone())),
+                    Offset: 0,
+                    Size: padded as u64,
+                },
+                pHeap: std::mem::ManuallyDrop::new(Some(self.decoder_heap.clone())),
+                ReferenceFrames: mf::D3D12_VIDEO_DECODE_REFERENCE_FRAMES {
+                    NumTexture2Ds: texture_slots.len() as u32,
+                    ppTexture2Ds: ref_resources.as_mut_ptr(),
+                    pSubresources: ref_subresources.as_mut_ptr(),
+                    ppHeaps: ref_heaps.as_mut_ptr(),
+                },
+                ..Default::default()
             };
             let frame_argument = |argument: &mut mf::D3D12_VIDEO_DECODE_FRAME_ARGUMENT,
                                   ty: mf::D3D12_VIDEO_DECODE_ARGUMENT_TYPE,
@@ -1958,15 +1847,18 @@ mod session_impl {
             // The lease resource is the session's transient output, resting in COMMON
             // after its copy-in — no DecodeRead transition applies to it any more.
             // COMMON -> COPY_SOURCE for the copy source.
-            let mut copy_barrier = D3D12_RESOURCE_BARRIER::default();
-            copy_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            copy_barrier.Anonymous.Transition =
-                std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                    pResource: std::mem::ManuallyDrop::new(Some(lease.resource.clone())),
-                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: D3D12_RESOURCE_STATE_COMMON,
-                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                });
+            let copy_barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(lease.resource.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COMMON,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
             barriers.push(copy_barrier);
             unsafe { list.ResourceBarrier(&barriers) };
             let src = D3D12_TEXTURE_COPY_LOCATION {
@@ -2088,11 +1980,7 @@ mod tests {
         // AU 0 (IDR): no references yet.
         let au0 = &clip.samples[0];
         let info0 = parser.parse_access_unit(Codec::H264, au0).unwrap();
-        let lists0 = dpb.default_ref_lists(
-            info0.frame_num,
-            u32::from(info0.num_ref_idx_l0_active),
-            u32::from(info0.num_ref_idx_l1_active),
-        );
+        let lists0 = dpb.default_ref_lists_for(&info0);
         let slot0 = dpb.apply_picture(&info0).unwrap();
         let pp0 = build_h264_pic_params(&info0, &lists0.l0, slot0, dpb.capacity(), &[], 1).unwrap();
         // Packed-struct fields are copied to locals before asserting (no references).
@@ -2132,11 +2020,7 @@ mod tests {
         // AU 1: references AU 0's slot.
         let au1 = &clip.samples[1];
         let info1 = parser.parse_access_unit(Codec::H264, au1).unwrap();
-        let lists1 = dpb.default_ref_lists(
-            info1.frame_num,
-            u32::from(info1.num_ref_idx_l0_active),
-            u32::from(info1.num_ref_idx_l1_active),
-        );
+        let lists1 = dpb.default_ref_lists_for(&info1);
         assert_eq!(lists1.l0.first().map(|r| r.slot), Some(slot0));
         let slot1 = dpb.apply_picture(&info1).unwrap();
         let pp1 = build_h264_pic_params(&info1, &lists1.l0, slot1, dpb.capacity(), &[], 2).unwrap();
@@ -2282,134 +2166,116 @@ mod tests {
     }
 
     #[test]
-    fn make_room_frees_an_unlisted_victim_so_listed_refs_survive() {
-        // Capacity-clamped pool (3 slots), full of frames 0..3; the current picture
-        // lists only frame 2. With no transient present, make_room must free the
-        // lowest-POC unlisted victim (frame 0) before the insert — the allocator's
-        // own second choice — leaving the listed frame 2 in place.
-        let mut dpb = Dpb::new(3, 16);
-        for frame_num in 0..3 {
-            dpb.apply_picture(&synthetic_picture(frame_num, frame_num as i32 * 2))
-                .unwrap();
-        }
-        let current = synthetic_picture(3, 6);
-        let lists = dpb.default_ref_lists(3, 1, 0);
-        assert_eq!(lists.l0.len(), 1);
-        assert_eq!(lists.l0[0].frame_num, 2, "only the newest is listed");
-        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
-        assert_eq!(dpb.slot_of(0), None, "the unlisted victim made room");
-        assert!(dpb.slot_of(2).is_some(), "the listed reference survived");
-        let slot = dpb.apply_picture(&current).unwrap();
-        assert!(
-            !listed_replaced_by_current(&current, &lists, slot),
-            "no listed slot was replaced by the current picture"
-        );
-        assert!(dpb.slot_of(2).is_some());
-    }
-
-    #[test]
-    fn make_room_prefers_the_transient_victim_the_allocator_would_evict() {
-        // Full pool: a high-POC transient plus two short-term references. The
-        // allocator evicts the transient first regardless of POC, so make_room
-        // must free nothing itself — pre-freeing the lowest-POC short-term
-        // picture (frame 1, the old behaviour) would evict a still-referenced
-        // picture the allocator would have kept.
-        let mut dpb = Dpb::new(3, 16);
-        let mut transient = synthetic_picture(0, 100);
-        transient.is_reference = false;
-        transient.nal_ref_idc = 0;
-        dpb.apply_picture(&transient).unwrap();
-        dpb.apply_picture(&synthetic_picture(1, 0)).unwrap();
-        dpb.apply_picture(&synthetic_picture(2, 2)).unwrap();
-        let current = synthetic_picture(3, 6);
-        let lists = dpb.default_ref_lists(3, 1, 0);
-        assert_eq!(lists.l0[0].frame_num, 2, "only frame 2 is listed");
-        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
-        assert!(
-            dpb.slot_of(1).is_some(),
-            "no short-term picture is pre-freed while a transient can go"
-        );
-        let slot = dpb.apply_picture(&current).unwrap();
-        assert_eq!(dpb.slot_of(0), None, "the allocator evicted the transient");
-        assert!(dpb.slot_of(1).is_some() && dpb.slot_of(2).is_some());
-        assert!(!listed_replaced_by_current(&current, &lists, slot));
-    }
-
-    #[test]
-    fn make_room_with_all_short_term_listed_frees_the_transient() {
-        // Every short-term occupant is listed, but a transient is present: the
-        // allocator's transient-first eviction makes room without touching a
-        // listed reference, so make_room succeeds (no ReferenceEvicted).
-        let mut dpb = Dpb::new(3, 16);
-        dpb.apply_picture(&synthetic_picture(0, 0)).unwrap();
-        dpb.apply_picture(&synthetic_picture(1, 2)).unwrap();
-        let mut transient = synthetic_picture(2, 4);
-        transient.is_reference = false;
-        transient.nal_ref_idc = 0;
-        dpb.apply_picture(&transient).unwrap();
-        let current = synthetic_picture(3, 6);
-        let lists = dpb.default_ref_lists(3, 2, 0);
-        assert_eq!(lists.l0.len(), 2, "both short-term occupants are listed");
-        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
-        let slot = dpb.apply_picture(&current).unwrap();
-        assert_eq!(dpb.slot_of(2), None, "the transient made room");
-        assert!(dpb.slot_of(0).is_some() && dpb.slot_of(1).is_some());
-        assert!(!listed_replaced_by_current(&current, &lists, slot));
-    }
-
-    #[test]
-    fn make_room_protects_a_ref_list_modification_target() {
-        // No transient; frame 2 is listed, and an L0 modification (idc 0,
-        // abs_diff 3 from the current frame 3) names frame 0 — unlisted but
-        // modification-targeted, so the victim must be frame 1, not frame 0.
+    fn guarded_apply_picture_uses_spec_lists_and_protects_listed_refs() {
+        // Full pool (3 slots); the current P picture's spec list names only
+        // frame 2 (active count 1). The DPB's protected allocation evicts the
+        // lowest-POC unlisted picture (frame 0) and keeps the listed frame 2,
+        // while the submitted reference set still carries frame 1 beyond the
+        // active count.
         let mut dpb = Dpb::new(3, 16);
         for frame_num in 0..3 {
             dpb.apply_picture(&synthetic_picture(frame_num, frame_num as i32 * 2))
                 .unwrap();
         }
         let mut current = synthetic_picture(3, 6);
-        current.ref_list_modification_l0 = vec![RefPicListModification {
-            modification_of_pic_nums_idc: 0,
-            abs_diff_pic_num_minus1: 2,
-            long_term_pic_num: 0,
-        }];
-        let lists = dpb.default_ref_lists(3, 1, 0);
-        assert_eq!(lists.l0[0].frame_num, 2, "only frame 2 is listed");
-        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
-        assert_eq!(
-            dpb.slot_of(1),
-            None,
-            "the unprotected short-term victim went"
-        );
-        assert!(dpb.slot_of(0).is_some(), "the modification target survived");
+        current.slice_type = SliceKind::P;
+        current.num_ref_idx_l0_active = 1;
+        current.num_ref_idx_l1_active = 0;
+        let lists = dpb.default_ref_lists_for(&current);
+        assert_eq!(lists.l0.len(), 1);
+        assert_eq!(lists.l0[0].frame_num, 2, "spec list names only frame 2");
+        let slot = apply_picture_guarded(&mut dpb, &current).unwrap();
+        assert_eq!(dpb.slot_of(3), Some(slot));
+        assert_eq!(dpb.slot_of(0), None, "lowest-POC unlisted made room");
         assert!(dpb.slot_of(2).is_some(), "the listed reference survived");
-        let slot = dpb.apply_picture(&current).unwrap();
-        assert!(dpb.slot_of(0).is_some() && dpb.slot_of(2).is_some());
-        assert!(!listed_replaced_by_current(&current, &lists, slot));
+        let refs = all_refs_after_insert(&dpb, &current, slot);
+        assert_eq!(
+            refs.iter().map(|r| r.frame_num).collect::<Vec<_>>(),
+            vec![2, 1],
+            "full post-allocation set, beyond the active count"
+        );
     }
 
     #[test]
-    fn make_room_with_no_safe_victim_refuses_before_any_mutation() {
-        // Capacity 2, full, both occupants listed references, no transient: no
-        // safe victim exists, so make_room refuses with ReferenceEvicted before
-        // `apply_picture` can evict a listed picture into the current slot —
-        // the caller never submits against a replaced reference, and the DPB
-        // is left exactly as it was.
+    fn guarded_apply_picture_surfaces_exhausted_as_reference_evicted() {
+        // Capacity 2, full, and the current P picture lists both occupants:
+        // every slot is protected, so the DPB returns Exhausted without
+        // mutation and the guard surfaces it as the fatal ReferenceEvicted.
         let mut dpb = Dpb::new(2, 16);
         dpb.apply_picture(&synthetic_picture(0, 0)).unwrap();
         dpb.apply_picture(&synthetic_picture(1, 2)).unwrap();
-        let current = synthetic_picture(2, 4);
-        let lists = dpb.default_ref_lists(2, 2, 2);
-        assert_eq!(lists.l0.len(), 2, "both occupants listed");
+        let mut current = synthetic_picture(2, 4);
+        current.slice_type = SliceKind::P;
+        current.num_ref_idx_l0_active = 2;
+        current.num_ref_idx_l1_active = 0;
+        assert_eq!(dpb.default_ref_lists_for(&current).l0.len(), 2);
         assert!(
             matches!(
-                make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)),
+                apply_picture_guarded(&mut dpb, &current),
                 Err(D3d12DecodeError::ReferenceEvicted)
             ),
-            "no safe victim must refuse fatally"
+            "Exhausted must surface as ReferenceEvicted"
         );
-        assert_eq!(dpb.len(), 2, "the refusal mutates nothing");
+        assert_eq!(dpb.len(), 2, "Exhausted mutates nothing");
         assert!(dpb.slot_of(0).is_some() && dpb.slot_of(1).is_some());
+    }
+
+    #[test]
+    fn submitted_ref_frame_list_reflects_the_spec_b_list_order() {
+        // Six references (short-term past 0/1/2, future 4/5, long-term 3) and a
+        // free slot for the current B picture (POC 8). The submitted
+        // RefFrameList keeps the spec B list-0 order (past descending POC,
+        // future ascending, long-term ascending), and its slot indices
+        // dereference the slot-indexed ppTexture2Ds array by identity.
+        let mut dpb = Dpb::new(7, 16);
+        for (frame_num, poc) in [(0, 0), (1, 2), (2, 4), (3, 6), (4, 10), (5, 12)] {
+            dpb.apply_picture(&synthetic_picture(frame_num, poc))
+                .unwrap();
+        }
+        assert!(dpb.mark_long_term(3, 0));
+        let mut current = synthetic_picture(6, 8);
+        current.slice_type = SliceKind::B;
+        current.num_ref_idx_l0_active = 6;
+        current.num_ref_idx_l1_active = 6;
+        let lists = dpb.default_ref_lists_for(&current);
+        assert_eq!(
+            lists.l0.iter().map(|r| r.frame_num).collect::<Vec<_>>(),
+            vec![2, 1, 0, 4, 5, 3],
+            "spec B list 0"
+        );
+        assert_eq!(
+            lists.l1.iter().map(|r| r.frame_num).collect::<Vec<_>>(),
+            vec![4, 5, 2, 1, 0, 3],
+            "spec B list 1"
+        );
+        let slot = apply_picture_guarded(&mut dpb, &current).unwrap();
+        let refs = all_refs_after_insert(&dpb, &current, slot);
+        assert_eq!(
+            refs.iter().map(|r| r.frame_num).collect::<Vec<_>>(),
+            vec![2, 1, 0, 4, 5, 3],
+            "full submitted set keeps spec B list-0 order"
+        );
+        let texture_slots = reference_texture_slots(dpb.capacity());
+        assert_eq!(texture_slots, (0..7).collect::<Vec<_>>());
+        let pp = build_h264_pic_params(&current, &refs, slot, dpb.capacity(), &[], 1).unwrap();
+        let ref_frame_list = pp.ref_frame_list;
+        for (entry, reference) in ref_frame_list.iter().zip(refs.iter()) {
+            assert_eq!(
+                *entry,
+                h264_pic_entry(
+                    reference.slot as u32,
+                    reference.long_term_frame_idx.is_some()
+                )
+            );
+            assert_eq!(
+                texture_slots[reference.slot], reference.slot,
+                "ppTexture2Ds[slot] is that slot's resource"
+            );
+        }
+        assert_eq!(
+            ref_frame_list[6], 0xFF,
+            "entries past the refs are sentinels"
+        );
     }
 
     #[test]
@@ -2419,8 +2285,8 @@ mod tests {
         // with NumTexture2Ds = capacity — never a compacted reference list.
         let slots = reference_texture_slots(6);
         assert_eq!(slots.len(), 6);
-        for slot in 0..6 {
-            assert_eq!(slots[slot], slot, "texture index {slot} is DPB slot {slot}");
+        for (slot, &indexed) in slots.iter().enumerate() {
+            assert_eq!(indexed, slot, "texture index {slot} is DPB slot {slot}");
         }
         assert!(reference_texture_slots(0).is_empty());
     }
