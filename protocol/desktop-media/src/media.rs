@@ -30,6 +30,7 @@ mod decoder;
 mod decoder_io;
 mod frame;
 mod hardware;
+mod sw_av1;
 pub(crate) mod wavelet_pool;
 
 pub use audio::{pcm_s16le, OpusDecoder};
@@ -51,6 +52,7 @@ pub use hardware::{
     pool_extra, vaapi_node, Codec, DeviceRef, Hardware, Pictures, ProbeHardware, VaapiNode,
     EXTRA_HW_FRAMES, HELD_BEYOND_WAITING,
 };
+pub(crate) use sw_av1::SwAv1;
 
 #[cfg(all(test, target_os = "linux"))]
 use crate::stream::stage_times::Stages;

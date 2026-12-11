@@ -330,6 +330,10 @@ impl VideoDecoder {
     }
 
     fn send_packet(&mut self, data: &[u8], pts: i64) -> i32 {
+        // The rav1d floor (AV1 software rung, no FFmpeg decoder): the same seam, its own send.
+        if let Some(sw) = &mut self.sw {
+            return sw.send(data, pts);
+        }
         let data = if self.trims_padding { access_unit(data) } else { data };
         let Ok(length) = i32::try_from(data.len()) else {
             return -1;
@@ -385,6 +389,10 @@ impl VideoDecoder {
     /// Says the input has ended (an empty packet), so the decoder hands out what it still holds:
     /// a V4L2 M2M decoder keeps a lone frame until more input or this comes.
     pub fn drain(&mut self) -> i32 {
+        // rav1d has no end-of-input packet: its held pictures come out of `receive`'s drain.
+        if self.sw.is_some() {
+            return 0;
+        }
         unsafe { avcodec_send_packet(self.context, ptr::null()) }
     }
 
@@ -402,6 +410,14 @@ impl VideoDecoder {
 
     /// `receive`, setting `decoded` once FFmpeg has handed over a picture.
     fn receive_picture(&mut self, decoded: &mut Option<std::time::Instant>) -> Received {
+        // The rav1d floor (AV1 software rung, no FFmpeg decoder): the same seam, its receive.
+        if let Some(sw) = &mut self.sw {
+            let received = sw.receive();
+            if matches!(received, Received::Frame(_)) {
+                *decoded = Some(std::time::Instant::now());
+            }
+            return received;
+        }
         unsafe {
             #[allow(unused_mut)]
             let mut frame = match self.spare.take() {

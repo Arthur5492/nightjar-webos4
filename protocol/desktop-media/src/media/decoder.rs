@@ -17,6 +17,7 @@ use super::error;
 use super::ffi::*;
 use super::frame::{Frame, FramePool};
 use super::hardware::{decoder_extra_hw_frames, first_opened, Codec, Hardware, Pictures};
+use super::sw_av1::SwAv1;
 // Linux and macOS (unix): VAAPI render node path helper and node kind.
 #[cfg(unix)]
 use super::hardware::{vaapi_node_path, VaapiNode};
@@ -167,6 +168,10 @@ pub struct VideoDecoder {
     /// The empty frame of the last `receive` that brought no picture, for the next one: each
     /// decoded frame ends with such a call, so this saves an allocation per frame.
     pub(super) spare: Option<Frame>,
+    /// The rav1d software AV1 floor standing in for the whole FFmpeg decoder, when FFmpeg
+    /// could not open an AV1 software decoder at all (`open_for`): `send`/`receive` then go
+    /// to it and `context` is never used. `None` for every FFmpeg decoder.
+    pub(super) sw: Option<Box<SwAv1>>,
     /// The empty frame structures the presenter gives back when it lets a picture go, for the
     /// decoder's next pictures: a stream allocates no frame per picture in steady state.
     pub(super) frames: std::sync::Arc<FramePool>,
@@ -355,6 +360,11 @@ impl VideoDecoder {
                 found = avcodec_find_decoder(id);
             }
             if found.is_null() {
+                // The software rung (AV1 only) with no FFmpeg AV1 decoder at all: the
+                // rav1d floor opens instead, so the last resort is rav1d, not no decoder.
+                if codec == Codec::Av1 && hardware == Hardware::None {
+                    return Self::open_sw_av1(threads);
+                }
                 return Err("No decoder for this codec.".into());
             }
             let mut video = Self {
@@ -395,6 +405,7 @@ impl VideoDecoder {
                 #[cfg(unix)]
                 cuda_fallback: None,
                 spare: None,
+                sw: None,
                 frames: std::sync::Arc::new(FramePool::new()),
                 refused: false,
                 told: false,
@@ -518,6 +529,21 @@ impl VideoDecoder {
             let status = avcodec_open2(video.context, found, &mut options);
             av_dict_free(&mut options);
             if status < 0 {
+                // The software rung (AV1 only) FFmpeg cannot open its decoder for: rav1d
+                // decodes the stream instead, under its own name. Hardware rungs keep the
+                // error, so the next backend is tried as before.
+                if codec == Codec::Av1 && hardware == Hardware::None {
+                    let frames = video.frames.clone();
+                    video.sw = SwAv1::with_pool(threads, frames).ok().map(Box::new);
+                    if video.sw.is_some() {
+                        eprintln!(
+                            "nightjar: FFmpeg cannot open an AV1 software decoder ({}); rav1d decodes this stream in software",
+                            error(status)
+                        );
+                        video.name = "rav1d".into();
+                        return Ok(video);
+                    }
+                }
                 return Err(format!("Opening the decoder: {}", error(status)));
             }
             if let Some((width, height)) = v4l2_size {
@@ -536,6 +562,68 @@ impl VideoDecoder {
         }
     }
 
+    /// The rav1d floor as a `VideoDecoder`, for the AV1 software rung when FFmpeg has no
+    /// AV1 decoder at all: an unopened FFmpeg context (kept allocated so teardown is the
+    /// usual one) whose `send`/`receive` go to rav1d, and whose every other answer the
+    /// pipeline reads (`Hardware::None`, not pooled, not asynchronous) is the software
+    /// decoder it is.
+    fn open_sw_av1(threads: i32) -> Result<Self, String> {
+        let frames = std::sync::Arc::new(FramePool::new());
+        let sw = SwAv1::with_pool(threads, frames.clone())
+            .map_err(|why| format!("FFmpeg has no AV1 software decoder, and rav1d cannot open either: {why}"))?;
+        // SAFETY: Allocations FFmpeg owns from here on, as in `open_for`; a null codec context
+        // is never opened or sent to (every entry point branches to `sw` first).
+        let (context, packet) = unsafe { (avcodec_alloc_context3(ptr::null()), av_packet_alloc()) };
+        if context.is_null() || packet.is_null() {
+            return Err("Could not allocate the video decoder.".into());
+        }
+        Ok(Self {
+            context,
+            found: ptr::null(),
+            extra_hw_frames: 0,
+            packet,
+            pool: ptr::null_mut(),
+            pool_size: 0,
+            lent: None,
+            lent_packets: 0,
+            _format: Box::new(Format {
+                hardware: AV_PIX_FMT_NONE,
+                required: false,
+                software: Default::default(),
+                #[cfg(windows)]
+                bind_textures: false,
+                #[cfg(unix)]
+                vulkan: None,
+            }),
+            name: "rav1d".into(),
+            hardware: Hardware::None,
+            trims_padding: false,
+            #[cfg(unix)]
+            dmabuf: None,
+            #[cfg(unix)]
+            vaapi_on_renderer: Err("no FFmpeg decoder".into()),
+            #[cfg(unix)]
+            vulkan_map: None,
+            #[cfg(unix)]
+            cuda_map: None,
+            #[cfg(unix)]
+            cuda_fallback: None,
+            spare: None,
+            sw: Some(Box::new(sw)),
+            frames,
+            refused: false,
+            told: false,
+            #[cfg(windows)]
+            d3d11_bridge: None,
+            #[cfg(windows)]
+            d3d11_device: None,
+            #[cfg(windows)]
+            d3d11_removed: D3d11Removal::None,
+            #[cfg(target_os = "linux")]
+            stages: None,
+        })
+    }
+
     /// The picture structures this decoder made, and the ones a picture gave back
     /// (`FramePool`): a stream that reuses them allocates only the first few.
     #[cfg(test)]
@@ -548,6 +636,10 @@ impl VideoDecoder {
     /// (`DecodeStatus::NeedIdr`) on synchronous key-frame-recovery streams so stale DPB
     /// references do not linger until the next IDR.
     pub fn flush_buffers(&mut self) {
+        if let Some(sw) = &mut self.sw {
+            sw.flush();
+            return;
+        }
         // SAFETY: the context is allocated and opened, on its decoder thread.
         unsafe { avcodec_flush_buffers(self.context) };
     }
@@ -556,9 +648,13 @@ impl VideoDecoder {
     /// picture of the last stream can come out, and the maps to the renderer are made again for
     /// the stream's own (`pipeline::Decoder::install`).
     pub fn flush(&mut self) {
-        // SAFETY: the context is allocated and opened; flushing it drops its queued packets and
-        // reference pictures.
-        unsafe { avcodec_flush_buffers(self.context) };
+        if let Some(sw) = &mut self.sw {
+            sw.flush();
+        } else {
+            // SAFETY: the context is allocated and opened; flushing it drops its queued packets and
+            // reference pictures.
+            unsafe { avcodec_flush_buffers(self.context) };
+        }
         self.lent = None;
         self.spare = None;
         self.refused = false;
@@ -579,6 +675,11 @@ impl VideoDecoder {
     /// VideoToolbox device costs what the stream's start did to make. The pictures' pool and any
     /// frame in flight go with the old context.
     pub fn reopen(&mut self) -> Result<(), String> {
+        // The rav1d floor has no context to reopen: flushing it is the fresh start.
+        if let Some(sw) = &mut self.sw {
+            sw.flush();
+            return Ok(());
+        }
         unsafe {
             let mut previous = self.context;
             let before = &mut *previous;
