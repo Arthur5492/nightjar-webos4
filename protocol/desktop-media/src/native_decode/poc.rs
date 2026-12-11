@@ -10,6 +10,10 @@
 //!
 //! Field pictures take their field's order count as the picture POC; the streaming use case
 //! (and every bundled clip) is frame pictures, where POC is the top field's.
+//!
+//! The HEVC derivation (`HevcPocState`, §8.3.1) sits at the bottom of this module: IDR is
+//! POC 0, every other picture derives its MSB from the previous temporal-id-0 picture
+//! (`PrevTid0Pic`, with the simplification documented there).
 
 use super::types::H264Params;
 
@@ -247,6 +251,81 @@ impl PocState {
     }
 }
 
+/// Cross-picture HEVC POC state (spec §8.3.1): the previous temporal-sub-layer-0
+/// picture in decoding order (`PrevTid0Pic`) anchors the MSB derivation.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HevcPocState {
+    prev_tid0_poc_lsb: i32,
+    prev_tid0_poc: i32,
+    has_prev_tid0: bool,
+}
+
+impl HevcPocState {
+    /// Fresh state, as at the first IDR of a stream.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forgets the previous picture (a new SPS sequence starts here).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Derives this picture's POC and advances the state. `pic_order_cnt_lsb`
+    /// is `None` only for IDR (the syntax element is absent there; POC is 0).
+    ///
+    /// Deliberate simplification of §8.3.1, documented: the spec takes
+    /// `PrevTid0Pic` from the previous *reference* picture with temporal id 0
+    /// (excluding parameter-set/SEI/audit NAL types, which carry no picture
+    /// here anyway); this state anchors on any previous temporal-id-0 picture.
+    /// The bundled clips (and Rubylight's low-delay encodes) keep every picture
+    /// a reference at temporal id 0, where the two readings coincide. A stream
+    /// relying on non-reference temporal-id-0 pictures as POC anchors would
+    /// derive a different msb after an lsb wrap; such streams are not fed to
+    /// the native decoder today.
+    pub fn compute(
+        &mut self,
+        log2_max_pic_order_cnt_lsb_minus4: u8,
+        pic_order_cnt_lsb: Option<u32>,
+        temporal_id: u8,
+        is_idr: bool,
+    ) -> i32 {
+        // cros-codecs bounds the SPS value to 12; the clamp only keeps a stray
+        // caller from overflowing the shift.
+        let bits = (u32::from(log2_max_pic_order_cnt_lsb_minus4) + 4).min(24);
+        let max_lsb = 1i32 << bits;
+        let (lsb, poc) = if is_idr {
+            (0, 0)
+        } else if let Some(lsb) = pic_order_cnt_lsb {
+            let lsb = lsb as i32;
+            let poc = if self.has_prev_tid0 {
+                let prev_lsb = self.prev_tid0_poc_lsb;
+                // PrevTid0Pic's msb, by the spec's wrap comparisons.
+                let prev_msb = self.prev_tid0_poc - prev_lsb;
+                let msb = if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
+                    prev_msb + max_lsb
+                } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
+                    prev_msb - max_lsb
+                } else {
+                    prev_msb
+                };
+                msb + lsb
+            } else {
+                lsb
+            };
+            (lsb, poc)
+        } else {
+            (0, 0)
+        };
+        if temporal_id == 0 {
+            self.prev_tid0_poc_lsb = lsb;
+            self.prev_tid0_poc = poc;
+            self.has_prev_tid0 = true;
+        }
+        poc
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,5 +491,32 @@ mod tests {
         first.delta_pic_order_cnt_bottom = 1;
         let poc = state.compute(&params, first);
         assert_eq!((poc.top, poc.bottom, poc.picture), (4, 5, 4));
+    }
+
+    #[test]
+    fn hevc_poc_wraps_against_the_previous_temporal_id_0_picture() {
+        // log2_max_pic_order_cnt_lsb_minus4 = 0, MaxPicOrderCntLsb = 16.
+        let mut state = HevcPocState::new();
+        let at = |state: &mut HevcPocState, lsb: u32, tid: u8, idr: bool| {
+            state.compute(0, Some(lsb), tid, idr)
+        };
+        assert_eq!(at(&mut state, 0, 0, true), 0, "IDR is POC 0");
+        assert_eq!(at(&mut state, 2, 0, false), 2);
+        // A temporal-id-1 picture derives from the tid-0 anchor (lsb 2) but
+        // does not become the anchor itself.
+        assert_eq!(at(&mut state, 4, 1, false), 4);
+        assert_eq!(at(&mut state, 6, 0, false), 6);
+        // lsb steps by 2 to the wrap boundary.
+        for lsb in [8u32, 10, 12, 14] {
+            assert_eq!(at(&mut state, lsb, 0, false), lsb as i32);
+        }
+        // 14 -> 0 crosses half the range: msb advances by 16.
+        assert_eq!(at(&mut state, 0, 0, false), 16);
+        assert_eq!(at(&mut state, 2, 0, false), 18);
+        // Backwards past the lower half boundary drops the msb again.
+        assert_eq!(at(&mut state, 14, 0, false), 14);
+        // Reset (new SPS sequence) forgets the anchor: lsb reads bare.
+        state.reset();
+        assert_eq!(at(&mut state, 6, 0, false), 6);
     }
 }

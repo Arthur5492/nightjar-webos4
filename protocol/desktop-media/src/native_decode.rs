@@ -13,23 +13,25 @@
 //! edition-2024 workspace, parses the clip's parameter sets and slice headers, and survives
 //! every truncated prefix of the first access unit without panicking. POC derivation is *not*
 //! taken from the crate (it computes final POC only inside its reorder-capable DPB); `poc`
-//! re-derives it with the stateless semantics those decoder paths use. HEVC and AV1 deliberately
-//! stay `UnsupportedPhase1` for this phase: the brief permits it, the HEVC parser panics on a
-//! slice NAL shorter than its header (parser.rs `data[hdr_len..]`), and AV1's order-hint/ref-slot
-//! picture model does not fit the H.264-shaped `frame_num` fields yet. Phase 2 adopts those
-//! parsers behind the same `PictureInfo` shape once a Vulkan consumer exists.
+//! re-derives it with the stateless semantics those decoder paths use. HEVC is parsed by
+//! `hevc::HevcParser` into its own `HevcPictureInfo` shape behind a pre-validation panic
+//! guard (the cros HEVC parser panics on a slice NAL shorter than its 2-byte header; see
+//! `hevc.rs`); the unified `Parser` below stays H.264-only because `PictureInfo` is
+//! H.264-shaped. AV1 deliberately stays `UnsupportedPhase1` for this phase: its
+//! order-hint/ref-slot picture model does not fit yet.
 //!
 //! What Phase 2 (Vulkan Video, `vk_decode`) still needs from this layer: PPS slice-group /
 //! extension data (not mirrored; the bundled streams do not use them); `StdVideoDecodeH264PictureInfo`
 //! ref-list *modifications* are carried through but only default list construction lives in
-//! `dpb` so far; HEVC/AV1 picture info (RPS, order hints) is the documented
-//! `UnsupportedPhase1` gap. Scaling lists and VUI scalars *are* mirrored in `H264Params`
-//! (resolved lists; HRD sets stay in the parser) for `vk_decode`'s session parameters.
+//! `dpb` so far; AV1 picture info (order hints) is the documented `UnsupportedPhase1` gap.
+//! Scaling lists and VUI scalars *are* mirrored in `H264Params` (resolved lists; HRD sets
+//! stay in the parser) for `vk_decode`'s session parameters, and likewise in `HevcParams`.
 
 pub mod dpb;
 pub mod framing;
 pub mod h264;
 pub mod hdr;
+pub mod hevc;
 pub mod poc;
 pub mod types;
 pub mod vk_decode;
@@ -37,10 +39,14 @@ pub mod vk_decode;
 pub use dpb::{Dpb, DpbError, RefFrame, RefLists};
 pub use framing::NalUnit;
 pub use hdr::{DolbyVisionRaw, SeiMetadata};
-pub use poc::{Poc, PocState};
+pub use hevc::HevcParser;
+pub use poc::{HevcPocState, Poc, PocState};
 pub use types::{
-    Codec, CodecParams, H264Params, H264VuiParams, MmcoOp, ParseError, PictureInfo, RefMarking,
-    RefPicListModification, SliceInfo, SliceKind,
+    Codec, CodecParams, H264Params, H264VuiParams, HevcParams, HevcPictureInfo,
+    HevcPpsRangeExtension, HevcPpsSccExtension, HevcPredWeightTable, HevcProfileTierLevel,
+    HevcRefPicListModification, HevcScalingLists, HevcShortTermRefPicSet, HevcSliceInfo,
+    HevcSpsRangeExtension, HevcSpsSccExtension, HevcVpsParams, HevcVuiParams, MmcoOp, ParseError,
+    PictureInfo, RefMarking, RefPicListModification, SliceInfo, SliceKind,
 };
 
 /// Stateful access-unit parser for the native decoders. One instance per stream; H.264
@@ -57,9 +63,11 @@ impl Parser {
         Self::default()
     }
 
-    /// Parses one access unit (Annex B for H.264/HEVC, OBU stream for AV1) into its picture
-    /// info. HEVC and AV1 return [`ParseError::UnsupportedPhase1`] until Phase 2 wires their
-    /// parsers in; malformed H.264 returns `Err` and never panics.
+    /// Parses one access unit (Annex B for H.264, OBU stream for AV1) into its picture
+    /// info. HEVC returns [`ParseError::UnsupportedPhase1`] here (use
+    /// [`HevcParser`](hevc::HevcParser), whose `HevcPictureInfo` shape this `PictureInfo`
+    /// cannot express), as does AV1 until its parser lands; malformed H.264 returns `Err`
+    /// and never panics.
     pub fn parse_access_unit(
         &mut self,
         codec: Codec,
@@ -137,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn hevc_and_av1_are_explicitly_unsupported_for_this_phase() {
+    fn unified_parser_stays_h264_only_for_hevc_and_av1() {
         let mut parser = Parser::new();
         for (data, codec) in [(HEVC_CLIP, Codec::Hevc), (AV1_CLIP, Codec::Av1)] {
             let clip = crate::mp4::read(data).unwrap();
