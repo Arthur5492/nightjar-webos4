@@ -1139,7 +1139,6 @@ mod linux {
         path: String,
         generation: u64,
         params: SessionParams,
-        encoded: u32,
         capture: u32,
         capture_height: u32,
         /// The capture format the driver granted at open ([`validated_capture_format`]);
@@ -1643,7 +1642,6 @@ mod linux {
                 capture_height: coded_height,
                 expected_capture: CaptureFormatSnapshot::default(),
                 params,
-                encoded,
                 capture,
                 num_planes: 1,
                 outputs: Vec::new(),
