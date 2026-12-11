@@ -1283,6 +1283,33 @@ impl HevcPocDpb {
     }
 }
 
+/// The layout a pooled image enters at session open: DPB images are bound as
+/// reference/setup slots, so they sit in `VIDEO_DECODE_DPB_KHR`; distinct output
+/// images are decode destinations, so they sit in `VIDEO_DECODE_DST_KHR`.
+fn pool_initial_layout(is_dpb: bool) -> vk::ImageLayout {
+    if is_dpb {
+        vk::ImageLayout::VIDEO_DECODE_DPB_KHR
+    } else {
+        vk::ImageLayout::VIDEO_DECODE_DST_KHR
+    }
+}
+
+/// The setup reference slot's std reference info for the current picture: ash's
+/// `StdVideoDecodeH265ReferenceInfo` carries only the long-term/unused flags and
+/// the full POC, so those are all a setup slot can (and must) supply.
+fn build_setup_reference_info(
+    poc: i32,
+    used_for_long_term_reference: bool,
+) -> StdVideoDecodeH265ReferenceInfo {
+    let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeH265ReferenceInfoFlags>() };
+    flags.set_used_for_long_term_reference(u32::from(used_for_long_term_reference));
+    flags.set_unused_for_reference(0);
+    StdVideoDecodeH265ReferenceInfo {
+        flags,
+        PicOrderCntVal: poc,
+    }
+}
+
 /// A live native HEVC Vulkan Video decode session: the probe's chosen device/queue,
 /// the video session + parameters, the DPB/output image pools, one bitstream staging
 /// buffer and one timeline semaphore signalled per picture. Mirrors the H.264
@@ -1973,10 +2000,12 @@ impl Session {
                     & match mode {
                         OutputMode::Distinct => {
                             vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                                | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
                                 | vk::ImageUsageFlags::TRANSFER_SRC
                         }
                         OutputMode::Coincide => {
                             vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                                | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
                                 | vk::ImageUsageFlags::TRANSFER_SRC
                                 | vk::ImageUsageFlags::SAMPLED
                         }
@@ -2006,8 +2035,9 @@ impl Session {
         }
     }
 
-    /// Allocates the DPB image pool (and the distinct output pool), transitions every
-    /// image to the decode-destination layout, and logs the mode taken.
+    /// Allocates the DPB image pool (and the distinct output pool), transitions DPB
+    /// images to `VIDEO_DECODE_DPB_KHR` and distinct output images to
+    /// `VIDEO_DECODE_DST_KHR`, and logs the mode taken.
     fn make_picture_pools(
         &mut self,
         slots: u32,
@@ -2058,23 +2088,26 @@ impl Session {
                 self.coded.height,
                 probe.describe()
             );
-            let images: Vec<vk::Image> = self
+            // UNDEFINED -> VIDEO_DECODE_DPB_KHR for DPB images (bound as reference /
+            // setup slots) and UNDEFINED -> VIDEO_DECODE_DST_KHR for distinct output
+            // images (bound as the decode destination), one fenced submit.
+            let images: Vec<(vk::Image, bool)> = self
                 .dpb_images
                 .iter()
-                .map(|slot| slot.image)
-                .chain(output_handles.iter().copied())
+                .map(|slot| (slot.image, true))
+                .chain(output_handles.iter().map(|&image| (image, false)))
                 .collect();
             if !images.is_empty() {
                 let barriers: Vec<_> = images
                     .iter()
-                    .map(|&image| {
+                    .map(|&(image, is_dpb)| {
                         vk::ImageMemoryBarrier2::default()
                             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                             .src_access_mask(vk::AccessFlags2::empty())
                             .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
                             .dst_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
                             .old_layout(vk::ImageLayout::UNDEFINED)
-                            .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+                            .new_layout(pool_initial_layout(is_dpb))
                             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .image(image)
@@ -2322,11 +2355,23 @@ impl Session {
         }
         let dpb_resource = self.picture_resource(&self.dpb_images[slot_index]);
         let output_resource = self.picture_resource(&output_slot);
-        let setup_slot = info.is_reference.then(|| {
+        // The setup slot carries the current picture's reference info in its pNext
+        // chain (long-term state read back after `apply`), as the reference slots
+        // above carry theirs.
+        let setup_reference = info.is_reference.then(|| {
+            build_setup_reference_info(info.poc, self.poc_dpb.is_long_term_pinned(info.poc))
+        });
+        let setup_dpb_slot_info = setup_reference.as_ref().map(|reference| {
+            vk::VideoDecodeH265DpbSlotInfoKHR::default().std_reference_info(reference)
+        });
+        let mut setup_slot = info.is_reference.then(|| {
             vk::VideoReferenceSlotInfoKHR::default()
                 .slot_index(slot_index as i32)
                 .picture_resource(&dpb_resource)
         });
+        if let (Some(slot), Some(slot_info)) = (setup_slot.as_mut(), setup_dpb_slot_info.as_ref()) {
+            slot.p_next = ptr::from_ref(slot_info).cast_mut().cast();
+        }
         let output_image = lease.image();
         let mut h265_picture = vk::VideoDecodeH265PictureInfoKHR::default()
             .std_picture_info(&std_picture)
@@ -2752,6 +2797,30 @@ mod tests {
             info = Some(parser.parse_access_unit(au).unwrap());
         }
         (samples[index].clone(), info.expect("index in range"))
+    }
+
+    #[test]
+    fn pool_images_enter_their_role_layouts() {
+        assert!(
+            pool_initial_layout(true) == vk::ImageLayout::VIDEO_DECODE_DPB_KHR,
+            "DPB images are reference/setup slots"
+        );
+        assert!(
+            pool_initial_layout(false) == vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+            "distinct output images are decode destinations"
+        );
+    }
+
+    #[test]
+    fn setup_reference_info_carries_the_current_picture() {
+        let info = build_setup_reference_info(-6, true);
+        assert_eq!(info.PicOrderCntVal, -6);
+        assert_eq!(info.flags.used_for_long_term_reference(), 1);
+        assert_eq!(info.flags.unused_for_reference(), 0);
+        let short_term = build_setup_reference_info(8, false);
+        assert_eq!(short_term.PicOrderCntVal, 8);
+        assert_eq!(short_term.flags.used_for_long_term_reference(), 0);
+        assert_eq!(short_term.flags.unused_for_reference(), 0);
     }
 
     #[test]

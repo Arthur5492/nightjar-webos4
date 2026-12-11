@@ -253,6 +253,33 @@ fn order_hints_u8(frame: &Av1FrameInfo) -> [u8; 8] {
     std::array::from_fn(|slot| frame.slot_order_hints[slot].map_or(0, |hint| hint as u8))
 }
 
+/// The layout a pooled image enters at session open: DPB images are bound as
+/// reference/setup slots, so they sit in `VIDEO_DECODE_DPB_KHR`; distinct output
+/// images are decode destinations, so they sit in `VIDEO_DECODE_DST_KHR`.
+fn pool_initial_layout(is_dpb: bool) -> vk::ImageLayout {
+    if is_dpb {
+        vk::ImageLayout::VIDEO_DECODE_DPB_KHR
+    } else {
+        vk::ImageLayout::VIDEO_DECODE_DST_KHR
+    }
+}
+
+/// The setup reference slot's std reference info for the current picture: the
+/// same fields `Av1SlotMirror::apply_refresh` stores for a refreshed slot, with
+/// a zero sign bias (the picture against itself).
+fn build_setup_reference_info(frame: &Av1FrameInfo) -> StdVideoDecodeAV1ReferenceInfo {
+    let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeAV1ReferenceInfoFlags>() };
+    flags.set_disable_frame_end_update_cdf(u32::from(frame.disable_frame_end_update_cdf));
+    flags.set_segmentation_enabled(u32::from(frame.segmentation.segmentation_enabled));
+    StdVideoDecodeAV1ReferenceInfo {
+        flags,
+        frame_type: frame_type_raw(frame.frame_type),
+        RefFrameSignBias: 0,
+        OrderHint: frame.order_hint as u8,
+        SavedOrderHints: order_hints_u8(frame),
+    }
+}
+
 /// The sequence header in std shape, owned stably behind a `Box` so the
 /// `pColorConfig`/`pTimingInfo` pointers stay valid for the session's life.
 /// Pointers are fixed up once by [`OwnedStdAv1Params::fixup`].
@@ -1743,10 +1770,12 @@ impl Session {
                     & match mode {
                         OutputMode::Distinct => {
                             vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                                | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
                                 | vk::ImageUsageFlags::TRANSFER_SRC
                         }
                         OutputMode::Coincide => {
                             vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                                | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
                                 | vk::ImageUsageFlags::TRANSFER_SRC
                                 | vk::ImageUsageFlags::SAMPLED
                         }
@@ -1775,9 +1804,9 @@ impl Session {
         }
     }
 
-    /// Allocates the DPB image pool (and the distinct output pool),
-    /// transitions every image to the decode-destination layout, and logs
-    /// the mode taken.
+    /// Allocates the DPB image pool (and the distinct output pool), transitions
+    /// DPB images to `VIDEO_DECODE_DPB_KHR` and distinct output images to
+    /// `VIDEO_DECODE_DST_KHR`, and logs the mode taken.
     fn make_picture_pools(
         &mut self,
         slots: u32,
@@ -1829,23 +1858,26 @@ impl Session {
                 self.coded.height,
                 probe.describe()
             );
-            let images: Vec<vk::Image> = self
+            // UNDEFINED -> VIDEO_DECODE_DPB_KHR for DPB images (bound as reference /
+            // setup slots) and UNDEFINED -> VIDEO_DECODE_DST_KHR for distinct output
+            // images (bound as the decode destination), one fenced submit.
+            let images: Vec<(vk::Image, bool)> = self
                 .dpb_images
                 .iter()
-                .map(|slot| slot.image)
-                .chain(output_handles.iter().copied())
+                .map(|slot| (slot.image, true))
+                .chain(output_handles.iter().map(|&image| (image, false)))
                 .collect();
             if !images.is_empty() {
                 let barriers: Vec<_> = images
                     .iter()
-                    .map(|&image| {
+                    .map(|&(image, is_dpb)| {
                         vk::ImageMemoryBarrier2::default()
                             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                             .src_access_mask(vk::AccessFlags2::empty())
                             .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
                             .dst_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
                             .old_layout(vk::ImageLayout::UNDEFINED)
-                            .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+                            .new_layout(pool_initial_layout(is_dpb))
                             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .image(image)
@@ -2103,11 +2135,20 @@ impl Session {
             reference_slots.push(chained);
         }
         let setup_resource = setup_dpb.map(|dpb| self.picture_resource(&self.dpb_images[dpb]));
-        let setup_slot = setup_dpb.map(|dpb| {
+        // The setup slot carries the current picture's reference info in its pNext
+        // chain, as the reference slots above carry theirs.
+        let setup_reference = setup_dpb.map(|_| build_setup_reference_info(&info.frame));
+        let setup_dpb_slot_info = setup_reference.as_ref().map(|reference| {
+            vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(reference)
+        });
+        let mut setup_slot = setup_dpb.map(|dpb| {
             vk::VideoReferenceSlotInfoKHR::default()
                 .slot_index(dpb as i32)
                 .picture_resource(setup_resource.as_ref().expect("mapped above"))
         });
+        if let (Some(slot), Some(slot_info)) = (setup_slot.as_mut(), setup_dpb_slot_info.as_ref()) {
+            slot.p_next = ptr::from_ref(slot_info).cast_mut().cast();
+        }
         let output_resource = self.picture_resource(&output_slot);
         let output_image = lease.image();
         let tile_count =
@@ -2552,6 +2593,52 @@ mod tests {
             info = Some(parser.parse_access_unit(au).unwrap());
         }
         (samples[index].clone(), info.expect("index in range"))
+    }
+
+    #[test]
+    fn pool_images_enter_their_role_layouts() {
+        assert!(
+            pool_initial_layout(true) == vk::ImageLayout::VIDEO_DECODE_DPB_KHR,
+            "DPB images are reference/setup slots"
+        );
+        assert!(
+            pool_initial_layout(false) == vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+            "distinct output images are decode destinations"
+        );
+    }
+
+    #[test]
+    fn setup_reference_info_mirrors_the_refresh_entry() {
+        let (_au, info) = first_picture();
+        let frame = &info.frame;
+        let reference = build_setup_reference_info(frame);
+        assert_eq!(reference.RefFrameSignBias, 0, "the picture against itself");
+        assert_eq!(reference.OrderHint, frame.order_hint as u8);
+        assert_eq!(reference.SavedOrderHints, order_hints_u8(frame));
+        assert_eq!(
+            reference.flags.disable_frame_end_update_cdf(),
+            u32::from(frame.disable_frame_end_update_cdf)
+        );
+        assert_eq!(
+            reference.flags.segmentation_enabled(),
+            u32::from(frame.segmentation.segmentation_enabled)
+        );
+        // The same values `apply_refresh` stores for this picture once the driver
+        // holds it in the setup slot (the clip's key frame refreshes every slot).
+        let mut mirror = Av1SlotMirror::new(4);
+        mirror.apply_refresh(frame, 2);
+        let entry = mirror.entry(0).expect("key frame refreshes slot 0");
+        assert_eq!(reference.frame_type, entry.frame_type);
+        assert_eq!(reference.OrderHint, entry.order_hint as u8);
+        assert_eq!(reference.SavedOrderHints, entry.saved_order_hints);
+        assert_eq!(
+            reference.flags.disable_frame_end_update_cdf(),
+            u32::from(entry.disable_frame_end_update_cdf)
+        );
+        assert_eq!(
+            reference.flags.segmentation_enabled(),
+            u32::from(entry.segmentation_enabled)
+        );
     }
 
     #[test]
