@@ -48,6 +48,7 @@ pub use types::{
     HevcSpsRangeExtension, HevcSpsSccExtension, HevcVpsParams, HevcVuiParams, MmcoOp, ParseError,
     PictureInfo, RefMarking, RefPicListModification, SliceInfo, SliceKind,
 };
+pub use vk_decode::{OutputLease, Session as VkVideoSession, VkDecodeError};
 
 /// Stateful access-unit parser for the native decoders. One instance per stream; H.264
 /// parameter-set and POC state carry across access units, matching how a hardware decoder

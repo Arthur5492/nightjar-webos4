@@ -18,6 +18,8 @@
 use std::ffi::CStr;
 use std::fmt;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ash::vk::{self};
@@ -56,6 +58,11 @@ pub enum VkDecodeError {
     Dpb(DpbError),
     /// Session parameters this phase refuses (non-H.264, not 8-bit 4:2:0, parameter-set change).
     BadParams(&'static str),
+    /// Every output image is leased to a presenter-held picture: decoding this access unit
+    /// would overwrite a picture still on screen, so the caller drops it and retries with the
+    /// next one (the pipeline's replaced-count semantics). Nothing was decoded or marked in
+    /// the DPB.
+    PipelineFull,
     /// The timeline semaphore did not reach the picture's value within [`WAIT`].
     Timeout,
     /// The submission fence did not signal within [`WAIT`] (the GPU work itself stalled).
@@ -72,6 +79,9 @@ impl fmt::Display for VkDecodeError {
             Self::Parse(error) => write!(f, "access unit parse failed: {error}"),
             Self::Dpb(error) => write!(f, "DPB placement failed: {error}"),
             Self::BadParams(why) => write!(f, "session parameters refused: {why}"),
+            Self::PipelineFull => {
+                write!(f, "every output image is leased to a shown picture")
+            }
             Self::Timeout => write!(f, "timeline semaphore wait timed out after {WAIT:?}"),
             Self::FenceTimeout => write!(f, "submission fence wait timed out after {WAIT:?}"),
             Self::Overflow => write!(f, "size computation overflowed"),
@@ -124,14 +134,106 @@ impl fmt::Display for OutputMode {
     }
 }
 
-/// One decoded picture's output: which slot it occupies and the image that holds its pixels
-/// (the DPB slot image in [`OutputMode::Coincide`], the separate output image otherwise).
-/// `semaphore_value` is the timeline value the decode submit signalled (already waited on).
-#[derive(Clone, Copy, Debug)]
+/// Monotonic session generation: bumped per [`Session::open`], stamped on every
+/// [`OutputLease`] so a presenter can tell a stale picture of a dead session from a live one.
+static SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn next_session_generation() -> u64 {
+    SESSION_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// A presenter's lease on one output image: while any lease of an image is alive the decode
+/// side never reuses that image, so a picture on screen cannot be overwritten under it. The
+/// lease drops the per-image outstanding count on drop, freeing the image for the ring.
+/// The semaphore is the session's timeline semaphore and `semaphore_value` the value its
+/// decode submit signalled (already waited on by the decode side).
+pub struct OutputLease {
+    image: vk::Image,
+    semaphore: vk::Semaphore,
+    semaphore_value: u64,
+    queue_family: u32,
+    format: vk::Format,
+    generation: u64,
+    outstanding: Arc<AtomicUsize>,
+}
+
+impl OutputLease {
+    /// The leased output image (its pixels are final at `semaphore_value`).
+    pub fn image(&self) -> vk::Image {
+        self.image
+    }
+
+    /// The session timeline semaphore signalling this picture.
+    pub fn semaphore(&self) -> vk::Semaphore {
+        self.semaphore
+    }
+
+    /// The timeline value this picture's decode submit signalled.
+    pub fn semaphore_value(&self) -> u64 {
+        self.semaphore_value
+    }
+
+    /// The decode queue family of the producing session.
+    pub fn queue_family(&self) -> u32 {
+        self.queue_family
+    }
+
+    /// The whole-picture format of the leased image.
+    pub fn format(&self) -> vk::Format {
+        self.format
+    }
+
+    /// The generation of the session that decoded this picture.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Leases currently outstanding on this image (this one included while it lives).
+    pub fn outstanding(&self) -> usize {
+        self.outstanding.load(Ordering::Acquire)
+    }
+}
+
+impl fmt::Debug for OutputLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutputLease")
+            .field("image", &self.image)
+            .field("semaphore_value", &self.semaphore_value)
+            .field("queue_family", &self.queue_family)
+            .field("format", &self.format.as_raw())
+            .field("generation", &self.generation)
+            .field("outstanding", &self.outstanding())
+            .finish()
+    }
+}
+
+impl Drop for OutputLease {
+    fn drop(&mut self) {
+        self.outstanding.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Round-robin scan of `counters` from `start` for one with nothing outstanding. `None` when
+/// every output image is leased (the [`VkDecodeError::PipelineFull`] outcome).
+fn pick_free_output(counters: &[Arc<AtomicUsize>], start: usize) -> Option<usize> {
+    let count = counters.len();
+    if count == 0 {
+        return None;
+    }
+    (0..count)
+        .map(|step| (start + step) % count)
+        .find(|&index| counters[index].load(Ordering::Acquire) == 0)
+}
+
+/// One decoded picture: its DPB `slot` (reference bookkeeping) and the leased output image
+/// holding its pixels. `semaphore_value` duplicates `lease.semaphore_value()` for the
+/// verification readback path; `output_image` duplicates `lease.image()`.
+#[derive(Clone, Debug)]
 pub struct DecodedPicture {
     pub slot: usize,
     pub output_image: vk::Image,
     pub semaphore_value: u64,
+    pub lease: Arc<OutputLease>,
 }
 
 /// One DPB or output image with its memory and its whole-picture binding view.
@@ -403,6 +505,13 @@ pub struct Session {
     fence: vk::Fence,
     dpb_images: Vec<PictureSlot>,
     output_images: Vec<PictureSlot>,
+    /// Per-output-image outstanding lease counts (`Distinct` only), parallel to
+    /// `output_images`; an image is reusable only at zero.
+    output_counters: Vec<Arc<AtomicUsize>>,
+    /// Round-robin cursor for the next free-output scan.
+    next_output: usize,
+    /// This session's generation stamp ([`next_session_generation`]).
+    generation: u64,
     mode: OutputMode,
     format: vk::Format,
     output_format: vk::Format,
@@ -426,6 +535,11 @@ pub struct Session {
     bitstream_capacity: usize,
     min_bitstream_size_alignment: u64,
 }
+
+// SAFETY: a session is owned outright by one decoder at a time and moved only by ownership
+// (never shared); its methods take `&mut self` for every submit, and the raw staging pointer
+// is touched only by that owner. Moving it between threads therefore cannot race itself.
+unsafe impl Send for Session {}
 
 /// The probe's per-device decision record: everything the capability queries answered,
 /// formatted verbatim for the log and the ignored test's output.
@@ -610,6 +724,22 @@ impl Session {
                     ),
                 };
             };
+            // Leased output needs the presenter's picture to outlive its decode without
+            // blocking the DPB: `Dpb::apply_picture` owns slot choice and cannot skip a
+            // leased slot, so `Coincide` (output == DPB image) is refused here, visibly,
+            // and only `Distinct` (separate output ring, sized slots + 2) opens.
+            if mode == OutputMode::Coincide {
+                eprintln!(
+                    "nightjar vk_decode probe: {} offers only DPB-and-output coincide, \
+                     which leased output cannot use (see the probe line above)",
+                    probe.device_name
+                );
+                instance.destroy_instance(None);
+                return unsupported(
+                    "the device offers only DPB-and-output coincide; leased presentation \
+                     needs distinct output images",
+                );
+            }
             let copy_family = copy_queue_family(&instance, physical, queue_family);
             // Logical device on the decode family (and the copy family when it differs).
             let priority = [1.0f32];
@@ -914,6 +1044,9 @@ impl Session {
                 fence,
                 dpb_images: Vec::new(),
                 output_images: Vec::new(),
+                output_counters: Vec::new(),
+                next_output: 0,
+                generation: next_session_generation(),
                 mode,
                 format: dpb_props.format,
                 output_format: output_props.format,
@@ -980,8 +1113,11 @@ impl Session {
             }
             self.dpb_images = dpb_images;
             if self.mode == OutputMode::Distinct {
+                // Slots + 2: the presenter holds the shown frame while the next decodes, so
+                // the output ring must outnumber the DPB (which stays session-owned).
+                let outputs = slots + 2;
                 let mut output_images = Vec::new();
-                for _ in 0..slots {
+                for _ in 0..outputs {
                     output_images.push(self.make_picture_image(
                         self.output_format,
                         self.output_create_flags,
@@ -990,6 +1126,9 @@ impl Session {
                     )?);
                 }
                 self.output_images = output_images;
+                self.output_counters = (0..outputs)
+                    .map(|_| Arc::new(AtomicUsize::new(0)))
+                    .collect();
             }
             eprintln!(
                 "nightjar vk_decode: session open on {:?}: mode={} dpb_format={} \
@@ -1125,6 +1264,21 @@ impl Session {
         self.mode
     }
 
+    /// This session's generation stamp, carried by every lease it hands out.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The session timeline semaphore every decode submit signals.
+    pub fn semaphore(&self) -> vk::Semaphore {
+        self.semaphore
+    }
+
+    /// The decode queue family submits run on.
+    pub fn queue_family(&self) -> u32 {
+        self.queue_family
+    }
+
     /// The whole-picture format DPB (and, in `Distinct` mode, output) images carry.
     pub fn picture_format(&self) -> vk::Format {
         self.format
@@ -1205,6 +1359,29 @@ impl Session {
                 );
             }
         }
+        // Reserve a free output image before the DPB mutates: a [`VkDecodeError::PipelineFull`]
+        // return must leave no trace (the next access unit still finds its references), and
+        // a leased image is never a decode target. The lease's count is held from here; any
+        // error return below drops it and frees the image.
+        if self.mode != OutputMode::Distinct {
+            return unsupported(
+                "coincident DPB output cannot be leased; distinct output images are required",
+            );
+        }
+        let output_index = pick_free_output(&self.output_counters, self.next_output)
+            .ok_or(VkDecodeError::PipelineFull)?;
+        self.next_output = output_index + 1;
+        let counter = self.output_counters[output_index].clone();
+        counter.fetch_add(1, Ordering::AcqRel);
+        let lease = Arc::new(OutputLease {
+            image: self.output_images[output_index].image,
+            semaphore: self.semaphore,
+            semaphore_value: self.signalled + 1,
+            queue_family: self.queue_family,
+            format: self.output_format,
+            generation: self.generation,
+            outstanding: counter,
+        });
         let lists = self.dpb.default_ref_lists(
             info.frame_num,
             u32::from(info.num_ref_idx_l0_active),
@@ -1256,21 +1433,16 @@ impl Session {
             chained.p_next = ptr::from_ref(&dpb_slot_infos[index]).cast_mut().cast();
             reference_slots.push(chained);
         }
-        // The current picture: DPB slot for references, output image by mode.
+        // The current picture: DPB slot for references, the reserved leased output image
+        // for display (Distinct only; open refuses Coincide above).
         let dpb_resource = self.picture_resource(&self.dpb_images[slot_index]);
-        let output_resource = match self.mode {
-            OutputMode::Distinct => self.picture_resource(&self.output_images[slot_index]),
-            OutputMode::Coincide => dpb_resource,
-        };
+        let output_resource = self.picture_resource(&self.output_images[output_index]);
         let setup_slot = info.is_reference.then(|| {
             vk::VideoReferenceSlotInfoKHR::default()
                 .slot_index(slot_index as i32)
                 .picture_resource(&dpb_resource)
         });
-        let output_image = match self.mode {
-            OutputMode::Distinct => self.output_images[slot_index].image,
-            OutputMode::Coincide => self.dpb_images[slot_index].image,
-        };
+        let output_image = lease.image();
         let mut pic_flags = unsafe { std::mem::zeroed::<StdVideoDecodeH264PictureInfoFlags>() };
         pic_flags.set_is_intra(u32::from(matches!(
             info.slice_type,
@@ -1309,6 +1481,7 @@ impl Session {
             slot: slot_index,
             output_image,
             semaphore_value: value,
+            lease,
         })
     }
 
@@ -2304,6 +2477,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn counters(values: &[usize]) -> Vec<Arc<AtomicUsize>> {
+        values
+            .iter()
+            .map(|&value| Arc::new(AtomicUsize::new(value)))
+            .collect()
+    }
+
+    #[test]
+    fn free_output_scan_is_round_robin_and_skips_leased_images() {
+        let ring = counters(&[0, 1, 0]);
+        assert_eq!(pick_free_output(&ring, 0), Some(0));
+        assert_eq!(pick_free_output(&ring, 1), Some(2), "leased slot 1 skipped");
+        assert_eq!(pick_free_output(&ring, 2), Some(2));
+        assert_eq!(pick_free_output(&ring, 99), Some(0), "cursor wraps");
+        assert_eq!(
+            pick_free_output(&counters(&[1, 2]), 0),
+            None,
+            "all leased: PipelineFull"
+        );
+        assert_eq!(pick_free_output(&[], 0), None, "no outputs at all");
+    }
+
+    #[test]
+    fn lease_drop_frees_its_output_image() {
+        use ash::vk::Handle;
+        let counter = Arc::new(AtomicUsize::new(1));
+        let lease = OutputLease {
+            image: vk::Image::from_raw(0x1000),
+            semaphore: vk::Semaphore::from_raw(0x2000),
+            semaphore_value: 7,
+            queue_family: 2,
+            format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            generation: 3,
+            outstanding: counter.clone(),
+        };
+        assert_eq!(lease.outstanding(), 1);
+        assert_eq!(lease.semaphore_value(), 7);
+        assert_eq!(lease.generation(), 3);
+        drop(lease);
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "drop frees the slot for the ring"
+        );
+    }
+
+    #[test]
+    fn session_generations_increase_monotonically() {
+        let first = next_session_generation();
+        let second = next_session_generation();
+        assert!(first >= 1 && second == first + 1, "{first} then {second}");
     }
 
     /// Luma hashes (SHA-256 over tight display rows) of the first `count` software-decoded

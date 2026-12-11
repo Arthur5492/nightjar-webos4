@@ -1,0 +1,301 @@
+//! Native Vulkan Video H.264 pipeline driver (`NIGHTJAR_NATIVE_DECODER=1` only): the
+//! synchronous counterpart of `macos_vt_direct` — access units go through Phase 1's parser
+//! into the Phase 2 `vk_decode` session, and each decoded picture is queued as
+//! [`Picture::VkVideo`] with its output lease. The session opens lazily on the first
+//! parseable access unit (the SPS/PPS it needs live there, as the VT session's do), and
+//! every failure — parse, open, decode, parameter-set change, stall — is an `Err` the
+//! caller turns into the sticky FFmpeg fallback, never a silent decoder switch.
+//!
+//! The rung opens only when the presenter can sample the session's images. It cannot yet:
+//! `vk_decode::Session` owns its Vulkan instance/device, and images/semaphores are bound to
+//! that device, while the presenter wraps images on the SDL renderer's device. Until the
+//! session decodes on (or exports to) the renderer's device, [`presenter_wired`] is false,
+//! the rung refuses visibly at setup, and no GPU decode runs.
+
+use std::ffi::OsStr;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use nightjar_core::sdp::COLOR_RANGE_FULL;
+use nightjar_core::session::{self, DecodeStatus, VideoSetup};
+use nightjar_core::video::{Frame, FrameType};
+
+use super::{Decoded, Shared, lock};
+use crate::media::{Picture, VkMeta};
+use crate::native_decode::vk_decode::{Session, VkDecodeError};
+use crate::native_decode::{Codec, Parser};
+
+/// The environment switch for the native rung: exact value `"1"` only.
+pub(super) const ENVIRONMENT: &str = "NIGHTJAR_NATIVE_DECODER";
+
+/// Maximum time without any decoded output while frames are being submitted before declaring
+/// the native session stalled and falling back to FFmpeg (the VT direct bound).
+const SILENT_STALL_US: u64 = 1_500_000;
+
+/// Whether `value` switches the native rung on: exactly `"1"`.
+pub(super) fn env_enabled(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new("1"))
+}
+
+/// Whether the environment switches the native rung on right now.
+pub(super) fn env_on() -> bool {
+    env_enabled(std::env::var_os(ENVIRONMENT).as_deref())
+}
+
+/// Whether the presenter can sample native Vulkan pictures. False until the decode session
+/// shares the renderer's Vulkan device (or exports images/semaphores to it): the session's
+/// images live on its own device, which the presenter's texture wrapping cannot name.
+pub(super) fn presenter_wired() -> bool {
+    false
+}
+
+/// The native rung's pure gate: env on, H.264, 8-bit, not 4:4:4, unpacked, not refused
+/// this stream, and a presenter that can sample the session's output.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rung_eligible(
+    env_on: bool,
+    h264: bool,
+    ten_bit: bool,
+    chroma444: bool,
+    chroma_packing: u8,
+    refused: bool,
+    presenter_ready: bool,
+) -> bool {
+    env_on && h264 && !ten_bit && !chroma444 && chroma_packing == 0 && !refused && presenter_ready
+}
+
+/// The Phase 1 parser behind a sole-owner move: its cros-codecs SPS/PPS cache is `Rc`, so
+/// the parser itself is not `Send`, but it is only ever touched through `&mut` by the one
+/// decoder thread that owns it — moving the whole value transfers that sole ownership.
+struct SendParser(Parser);
+
+// SAFETY: see the type doc; no `Rc` clone is ever shared across threads.
+unsafe impl Send for SendParser {}
+
+/// Live native Vulkan Video decoder state owned by [`super::Decoder`]. The first access
+/// unit that parses opens the session; until then non-IDR pictures are dropped asking for
+/// a key frame, as the VT driver's session-less state does.
+pub(super) struct VkDirect {
+    setup: VideoSetup,
+    shared: Arc<Shared>,
+    parser: SendParser,
+    session: Option<Session>,
+    last_decoded_count: u64,
+    stall_since_us: Option<u64>,
+    said_full: bool,
+}
+
+impl VkDirect {
+    pub(super) fn new(setup: VideoSetup, shared: Arc<Shared>) -> Self {
+        let last_decoded_count = shared.counters.decoded.load(Ordering::Relaxed);
+        Self {
+            setup,
+            shared,
+            parser: SendParser(Parser::new()),
+            session: None,
+            last_decoded_count,
+            stall_since_us: None,
+            said_full: false,
+        }
+    }
+
+    /// Submits one access unit. `Err(reason)` means the native path cannot run for this
+    /// stream and the caller falls back to FFmpeg stickily; a picture whose output ring is
+    /// fully leased is counted replaced and dropped (`Ok`), mirroring the queue it came from.
+    pub(super) fn submit_frame(&mut self, frame: &Frame) -> Result<DecodeStatus, String> {
+        let now_us = session::now_us();
+        let decoded_now = self.shared.counters.decoded.load(Ordering::Relaxed);
+        if decoded_now != self.last_decoded_count {
+            self.last_decoded_count = decoded_now;
+            self.stall_since_us = None;
+        }
+        if let Some(since) = self.stall_since_us
+            && now_us.saturating_sub(since) >= SILENT_STALL_US
+        {
+            return Err("native Vulkan video produced no decoded frames within 1.5 s".into());
+        }
+
+        let started = session::now_us();
+        let info = match self.parser.0.parse_access_unit(Codec::H264, frame.data()) {
+            Ok(info) => info,
+            Err(error) => {
+                if self.session.is_none() && frame.frame_type != FrameType::Idr {
+                    // No session yet and this is not the key frame that would open one.
+                    if self.stall_since_us.is_none() {
+                        self.stall_since_us = Some(started);
+                    }
+                    return Ok(DecodeStatus::NeedIdr);
+                }
+                self.shared
+                    .counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(format!(
+                    "native Vulkan H.264 could not parse the access unit: {error}"
+                ));
+            }
+        };
+        let params = &info.params;
+        if params.codec != Codec::H264
+            || params.chroma_format_idc != 1
+            || params.bit_depth_luma != 8
+            || params.bit_depth_chroma != 8
+        {
+            self.shared
+                .counters
+                .decode_errors
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(
+                "native Vulkan video only decodes 8-bit 4:2:0 H.264".to_owned(),
+            );
+        }
+
+        if self.session.is_none() {
+            // Sized for this stream's access units (the packed slices of one AU), clamped
+            // so a small stream does not allocate the verification path's 8 MiB blindly.
+            let capacity = (frame.data().len() * 2).clamp(1 << 20, 64 << 20);
+            let session = Session::open(params, capacity)
+                .map_err(|error| format!("native Vulkan video session refused: {error}"))?;
+            eprintln!(
+                "nightjar: video decoder h264 native vulkan (direct, {})",
+                session.mode()
+            );
+            if self.stall_since_us.is_none() {
+                self.stall_since_us = Some(started);
+            }
+            self.session = Some(session);
+        }
+
+        let session = self.session.as_mut().expect("opened above");
+        let decoded = match session.decode_picture(frame.data(), &info) {
+            Ok(decoded) => decoded,
+            Err(VkDecodeError::PipelineFull) => {
+                // Every output image is shown already: drop this AU (counted), next one
+                // retries. The DPB was not touched (the reservation precedes marking).
+                self.shared.counters.replaced.fetch_add(1, Ordering::Relaxed);
+                if !self.said_full {
+                    self.said_full = true;
+                    eprintln!(
+                        "nightjar: native Vulkan video: every output picture is still being shown, dropping this frame (counted, not repeated)"
+                    );
+                }
+                return Ok(DecodeStatus::Ok);
+            }
+            Err(error) => {
+                self.shared
+                    .counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(format!("native Vulkan video decode failed: {error}"));
+            }
+        };
+
+        let ready = session::now_us();
+        let counters = &self.shared.counters;
+        counters.decoded.fetch_add(1, Ordering::Relaxed);
+        counters
+            .decode_us_total
+            .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
+        let fps_millihz = self.shared.fps_millihz.load(Ordering::Relaxed).max(1);
+        let mut timing = lock(&self.shared.decode_window);
+        if timing.samples == 0 {
+            timing.first_us = ready;
+        }
+        timing.last_us = ready;
+        timing.samples += 1;
+        timing.queue_us += started.saturating_sub(frame.enqueue_time_us);
+        let budget_us = 2_000_000_000 / u64::from(fps_millihz);
+        timing.late += u32::from(ready.saturating_sub(frame.enqueue_time_us) >= budget_us);
+        drop(timing);
+        self.stall_since_us = None;
+
+        let setup = self.setup;
+        let pts = (i64::from(frame.number) << 32) | i64::from(frame.rtp_timestamp);
+        let (width, height) = (
+            i32::try_from(params.display_width).unwrap_or(setup.width),
+            i32::try_from(params.display_height).unwrap_or(setup.height),
+        );
+        let (coded_width, coded_height) = (
+            i32::try_from(params.coded_width).unwrap_or(width),
+            i32::try_from(params.coded_height).unwrap_or(height),
+        );
+        let visible = (width < coded_width || height < coded_height)
+            .then_some((width.max(0), height.max(0)));
+        let meta = VkMeta {
+            width,
+            height,
+            coded_width,
+            coded_height,
+            format: decoded.lease.format(),
+            ten_bit: false,
+            pts,
+            color_space: match setup.color_space {
+                nightjar_core::sdp::COLORSPACE_REC_601 => 5,
+                nightjar_core::sdp::COLORSPACE_REC_2020 => 9,
+                _ => 1,
+            },
+            color_range: if setup.color_range == COLOR_RANGE_FULL {
+                2
+            } else {
+                1
+            },
+            hdr10_plus_peak: info.sei.hdr10_plus_peak,
+            dolby_vision: info.sei.dolby_vision,
+            session_generation: decoded.lease.generation(),
+        };
+        self.shared.queue(Decoded {
+            picture: Picture::VkVideo {
+                lease: decoded.lease,
+                meta,
+            },
+            setup,
+            rtp: frame.rtp_timestamp,
+            number: frame.number,
+            receive_us: frame.receive_time_us,
+            enqueue_us: frame.enqueue_time_us,
+            input_us: started,
+            ready_us: ready,
+            host_latency: frame.host_processing_latency,
+            capture_start_host_us: frame.capture_start_host_us,
+            early: 0,
+            first_block_us: 0,
+            visible,
+        });
+        Ok(DecodeStatus::Ok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_switch_is_exactly_one() {
+        assert!(env_enabled(Some(OsStr::new("1"))));
+        for value in [None, Some(OsStr::new("")), Some(OsStr::new("0")), Some(OsStr::new("true")), Some(OsStr::new("01")), Some(OsStr::new("1 ")), Some(OsStr::new(" 1"))] {
+            assert!(!env_enabled(value), "{value:?} must not switch the rung on");
+        }
+    }
+
+    #[test]
+    fn rung_gate_needs_every_condition() {
+        // (env, h264, ten_bit, chroma444, packing, refused, presenter_ready)
+        let base = (true, true, false, false, 0u8, false, true);
+        let run = |gate: &dyn Fn(bool, bool, bool, bool, u8, bool, bool) -> bool| {
+            gate(base.0, base.1, base.2, base.3, base.4, base.5, base.6)
+        };
+        assert!(run(&rung_eligible), "all conditions met opens the rung");
+        assert!(!rung_eligible(false, base.1, base.2, base.3, base.4, base.5, base.6), "env off");
+        assert!(!rung_eligible(base.0, false, base.2, base.3, base.4, base.5, base.6), "not H.264");
+        assert!(!rung_eligible(base.0, base.1, true, base.3, base.4, base.5, base.6), "10-bit");
+        assert!(!rung_eligible(base.0, base.1, base.2, true, base.4, base.5, base.6), "4:4:4");
+        assert!(!rung_eligible(base.0, base.1, base.2, base.3, 1, base.5, base.6), "packed");
+        assert!(!rung_eligible(base.0, base.1, base.2, base.3, base.4, true, base.6), "refused");
+        assert!(!rung_eligible(base.0, base.1, base.2, base.3, base.4, base.5, false), "presenter cannot sample yet");
+    }
+
+    #[test]
+    fn presenter_is_not_wired_until_the_session_shares_the_renderer_device() {
+        assert!(!presenter_wired(), "cross-device sampling must stay refused and visible");
+    }
+}

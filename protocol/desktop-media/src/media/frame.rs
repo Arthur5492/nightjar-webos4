@@ -668,8 +668,54 @@ impl Drop for Frame {
     }
 }
 
+/// Picture metadata for a native Vulkan Video picture: sizes and colour facts the presenter
+/// needs, plus the dynamic HDR metadata of its access unit (`native_decode::hdr`, cheap
+/// because the parser already extracted it). `ten_bit` is always false in the wired rung
+/// (8-bit 4:2:0 only) and carried so the presenter branch is format-shaped like the others.
+#[derive(Clone, Copy, PartialEq)]
+pub struct VkMeta {
+    /// Display size (after SPS cropping): what is shown.
+    pub width: i32,
+    pub height: i32,
+    /// Coded size (the output images' extent, before cropping).
+    pub coded_width: i32,
+    pub coded_height: i32,
+    /// Whole-picture format of the leased output image.
+    pub format: ash::vk::Format,
+    pub ten_bit: bool,
+    pub pts: i64,
+    pub color_space: i32,
+    pub color_range: i32,
+    /// HDR10+ first-window peak in nits, from the AU's SEI (`native_decode::hdr`).
+    pub hdr10_plus_peak: Option<f32>,
+    /// Dolby Vision RPU summary, from the AU's RPU (`native_decode::hdr`).
+    pub dolby_vision: Option<crate::native_decode::hdr::DolbyVisionRaw>,
+    /// Generation of the decoding session; a picture from a dead session is stale.
+    pub session_generation: u64,
+}
+
+impl std::fmt::Debug for VkMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VkMeta")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("coded_width", &self.coded_width)
+            .field("coded_height", &self.coded_height)
+            .field("format", &self.format.as_raw())
+            .field("ten_bit", &self.ten_bit)
+            .field("pts", &self.pts)
+            .field("color_space", &self.color_space)
+            .field("color_range", &self.color_range)
+            .field("hdr10_plus_peak", &self.hdr10_plus_peak)
+            .field("dolby_vision", &self.dolby_vision)
+            .field("session_generation", &self.session_generation)
+            .finish()
+    }
+}
+
 /// What the decoder hands the presenter: an FFmpeg frame, a direct macOS VideoToolbox
-/// `CVPixelBufferRef`, or (PyroWave decoded on the GPU) a set of planes with the decode
+/// `CVPixelBufferRef`, a native Vulkan Video picture (leased session output image), or
+/// (PyroWave decoded on the GPU) a set of planes with the decode
 /// timeline/fence value that says when they are final (0 when already final).
 pub enum Picture {
     Frame(Frame),
@@ -677,6 +723,13 @@ pub enum Picture {
     VtPixelBuffer {
         buffer: crate::stream::macos_vt::native::RetainedPixelBuffer,
         meta: crate::stream::macos_vt::VtFrameMeta,
+    },
+    /// A picture decoded by the native Vulkan Video session into a leased output image:
+    /// sampled in place by the presenter once it shares the session's device (see the
+    /// presenter branch); the lease keeps the image from reuse until the picture goes.
+    VkVideo {
+        lease: std::sync::Arc<crate::native_decode::vk_decode::OutputLease>,
+        meta: VkMeta,
     },
     GpuPlanes {
         lease: crate::stream::gpu_planes::Lease,
@@ -695,7 +748,8 @@ impl Picture {
         }
     }
 
-    /// Coded picture dimensions for plain video surfaces (FFmpeg or direct VideoToolbox).
+    /// Coded picture dimensions for plain video surfaces (FFmpeg, direct VideoToolbox, or
+    /// native Vulkan Video).
     pub fn coded_size(&self) -> Option<(i32, i32)> {
         match self {
             Self::Frame(frame) => {
@@ -704,16 +758,19 @@ impl Picture {
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Self::VtPixelBuffer { meta, .. } => Some((meta.width, meta.height)),
+            Self::VkVideo { meta, .. } => Some((meta.coded_width, meta.coded_height)),
             _ => None,
         }
     }
 
-    /// Whether this picture is a plain H.264/HEVC/AV1 video surface (FFmpeg or direct VideoToolbox).
+    /// Whether this picture is a plain H.264/HEVC/AV1 video surface (FFmpeg, direct
+    /// VideoToolbox, or native Vulkan Video).
     pub fn is_plain_video(&self) -> bool {
         match self {
             Self::Frame(_) => true,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Self::VtPixelBuffer { .. } => true,
+            Self::VkVideo { .. } => true,
             _ => false,
         }
     }
@@ -742,6 +799,30 @@ impl Picture {
         })
     }
 
+    /// Moves a native Vulkan Video lease and its metadata out of `self`.
+    pub fn take_vk(
+        &mut self,
+    ) -> Option<(
+        std::sync::Arc<crate::native_decode::vk_decode::OutputLease>,
+        VkMeta,
+    )> {
+        matches!(self, Self::VkVideo { .. }).then(|| {
+            match std::mem::replace(self, Self::Taken) {
+                Self::VkVideo { lease, meta } => (lease, meta),
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    /// The native Vulkan Video lease, for a presenter that borrows the picture.
+    pub fn vk_lease(&self) -> Option<&std::sync::Arc<crate::native_decode::vk_decode::OutputLease>>
+    {
+        match self {
+            Self::VkVideo { lease, .. } => Some(lease),
+            _ => None,
+        }
+    }
+
     pub fn is_taken(&self) -> bool {
         matches!(self, Self::Taken)
     }
@@ -751,6 +832,7 @@ impl Picture {
             Self::Frame(frame) => frame.format_name(),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Self::VtPixelBuffer { .. } => "videotoolbox (direct)".into(),
+            Self::VkVideo { .. } => "native vulkan video (direct)".into(),
             Self::GpuPlanes { .. } => "PyroWave GPU planes".into(),
             Self::Taken => "taken".into(),
         }

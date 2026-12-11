@@ -354,6 +354,7 @@ impl VideoTexture {
             media::Picture::VtPixelBuffer { buffer, meta } => {
                 this.upload_vt(renderer, buffer.clone_ref(), *meta)
             }
+            media::Picture::VkVideo { lease, meta } => this.upload_vk(renderer, lease, *meta),
             media::Picture::Frame(frame) => {
                 this.upload_frame(renderer, setup, FrameSource::Ref(frame))
             }
@@ -376,6 +377,7 @@ impl VideoTexture {
                 .picture
                 .take_vt()
                 .is_some_and(|(buffer, meta)| this.upload_vt(renderer, buffer, meta)),
+            media::Picture::VkVideo { lease, meta } => this.upload_vk(renderer, lease, *meta),
             media::Picture::Frame(_) => {
                 this.upload_frame(renderer, setup, FrameSource::Owned(&mut decoded.picture))
             }
@@ -503,6 +505,31 @@ impl VideoTexture {
             self.held_vt = Some((buffer, meta));
             return true;
         }
+        false
+    }
+
+    /// Shows a native Vulkan Video picture. Not wired yet, visibly: the decode session owns
+    /// its Vulkan device, and its output images/semaphores are bound to that device, while
+    /// this presenter wraps images on the renderer's device (`vulkan_video` sampling takes
+    /// FFmpeg `VkFrame`s on the renderer's device). Sampling across devices is invalid, and
+    /// copying pixels out would silently substitute a readback for the zero-copy path — so
+    /// the picture fails loudly here, which the decoder takes as `present_refused` and
+    /// falls back from stickily. The rung also refuses at setup (`vk_direct::presenter_wired`)
+    /// so no GPU decode runs in this state.
+    fn upload_vk(
+        &mut self,
+        _renderer: *mut SDL_Renderer,
+        lease: &std::sync::Arc<crate::native_decode::vk_decode::OutputLease>,
+        meta: media::VkMeta,
+    ) -> bool {
+        let detail = format!(
+            "native vulkan video present not yet wired: the {}x{} picture ({}-bit, session generation {}) is on the decode session's own Vulkan device, which the presenter cannot sample; falling back to FFmpeg",
+            meta.width,
+            meta.height,
+            if meta.ten_bit { 10 } else { 8 },
+            lease.generation(),
+        );
+        self.fail(detail.clone(), detail);
         false
     }
 

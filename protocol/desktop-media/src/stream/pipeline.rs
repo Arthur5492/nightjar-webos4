@@ -26,6 +26,8 @@ mod ffmpeg;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod macos_vt_direct;
 mod shared;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+mod vk_direct;
 
 pub use audio::{audio_renderer, passthrough_codecs, playback_device_names, resolve_playback_device, Audio};
 pub(super) use audio::AudioDecoder;
@@ -38,7 +40,10 @@ use ffmpeg::{
     codec_of, gpu_pyrowave, log_unavailable, mac_cpu_instead, pool_waiting, recovers_with_rfi,
     stood_in_for_vaapi, Escalation, Failing, InFlight,
 };
-use nightjar_core::sdp::{VIDEO_FORMAT_MASK_10BIT, VIDEO_FORMAT_MASK_PYROWAVE, VIDEO_FORMAT_MASK_YUV444};
+use nightjar_core::sdp::{
+    VIDEO_FORMAT_MASK_10BIT, VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H265,
+    VIDEO_FORMAT_MASK_PYROWAVE, VIDEO_FORMAT_MASK_YUV444,
+};
 use nightjar_core::session::{self, DecodeStatus, VideoDecoder, VideoSetup};
 use nightjar_core::video::Frame;
 use crate::media::{self, Hardware};
@@ -131,6 +136,13 @@ pub struct Decoder {
     /// FFmpeg for the remainder of the stream.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     vt_direct_refused: bool,
+    /// Native Vulkan Video H.264 decoder (bypasses FFmpeg; `NIGHTJAR_NATIVE_DECODER=1` only).
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    vk_direct: Option<vk_direct::VkDirect>,
+    /// Native Vulkan video failed or was refused for this stream: fall back to FFmpeg for the
+    /// remainder of the stream (sticky, like `vt_direct_refused`).
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    vk_refused: bool,
     /// Test-only hook to trigger `fallback_from_vt_direct` inside `VideoDecoder::submit` on any OS.
     #[cfg(test)]
     vt_direct_test_fallback: Option<&'static str>,
@@ -179,6 +191,10 @@ impl Decoder {
             vt_direct: None,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             vt_direct_refused: false,
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            vk_direct: None,
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            vk_refused: false,
             #[cfg(test)]
             vt_direct_test_fallback: None,
         }
@@ -264,6 +280,23 @@ impl Decoder {
             self.vt_direct = None;
             self.vt_direct_refused = true;
         }
+        self.failing = Failing::default();
+        self.skip_after_frame = true;
+        bump_decoder_generation();
+        if let Some(setup) = self.setup
+            && (self.setup_with_notice(&setup, true).is_err() || self.decoder.is_none())
+        {
+            self.failing.given_up = true;
+        }
+    }
+
+    /// Drops the native Vulkan Video decoder for this stream and falls back to FFmpeg's
+    /// decoder chain, stickily (`vk_refused`), mirroring `fallback_from_vt_direct`.
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    pub(super) fn fallback_from_vk_direct(&mut self, reason: &str) {
+        eprintln!("nightjar: native Vulkan video unavailable ({reason}); falling back to FFmpeg");
+        self.vk_direct = None;
+        self.vk_refused = true;
         self.failing = Failing::default();
         self.skip_after_frame = true;
         bump_decoder_generation();
@@ -468,6 +501,11 @@ impl Decoder {
             self.fallback_from_vt_direct("its pictures cannot be shown");
             return true;
         }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        if self.vk_direct.is_some() {
+            self.fallback_from_vk_direct("its pictures cannot be shown");
+            return true;
+        }
         let Some(backend) = self.decoder.as_ref().map(|decoder| decoder.hardware) else { return false };
         if backend == Hardware::None {
             eprintln!("nightjar: the software decoder's pictures cannot be shown either; ending the stream");
@@ -643,6 +681,52 @@ impl Decoder {
             self.installed_us = session::now_us();
             return Ok(());
         }
+        // Native Vulkan Video H.264 (default off): only `NIGHTJAR_NATIVE_DECODER=1`, only
+        // 8-bit 4:2:0 unpacked H.264, and only once the presenter can sample the session's
+        // images (`vk_direct::presenter_wired` — not yet: the session's device is its own).
+        // An otherwise-eligible stream the presenter cannot show refuses here, visibly,
+        // and takes the FFmpeg ladder below; nothing decodes on the GPU in that state.
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            let env_on = vk_direct::env_on();
+            let h264 = setup.format & (VIDEO_FORMAT_MASK_AV1 | VIDEO_FORMAT_MASK_H265) == 0;
+            let ten_bit = setup.format & VIDEO_FORMAT_MASK_10BIT != 0;
+            let chroma444 = setup.format & VIDEO_FORMAT_MASK_YUV444 != 0;
+            if vk_direct::rung_eligible(
+                env_on,
+                h264,
+                ten_bit,
+                chroma444,
+                setup.chroma_packing,
+                self.vk_refused,
+                vk_direct::presenter_wired(),
+            ) {
+                // The session (and its mode) opens on the first access unit in
+                // `vk_direct`; the name is already the native decoder's.
+                let name = "h264 native vulkan (direct)".to_owned();
+                eprintln!("nightjar: video decoder {name}");
+                *lock(&self.shared.decoder_name) = name;
+                *lock(&self.shared.packed_from_memory) = None;
+                self.decoder = None;
+                self.vk_direct = Some(vk_direct::VkDirect::new(
+                    *setup,
+                    Arc::clone(&self.shared),
+                ));
+                self.in_flight.clear();
+                self.pictured = false;
+                self.installed_us = session::now_us();
+                return Ok(());
+            }
+            if env_on
+                && h264
+                && !ten_bit
+                && !chroma444
+                && setup.chroma_packing == 0
+                && !self.vk_refused
+            {
+                eprintln!("nightjar: native Vulkan video decoder requested ({}=1) but the presenter cannot sample native Vulkan pictures yet; falling back to FFmpeg", vk_direct::ENVIRONMENT);
+            }
+        }
         let codec = codec_of(setup);
         let pictures = self.pictures(setup);
         let order = self.hardware.order();
@@ -716,6 +800,11 @@ impl VideoDecoder for Decoder {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.vt_direct.is_some() {
             return recovers_with_rfi(Some(Hardware::VideoToolbox));
+        }
+        // H.264 never recovers with reference frame invalidation (`ffmpeg::flushes_on_decode_error`).
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        if self.vk_direct.is_some() {
+            return false;
         }
         recovers_with_rfi(self.decoder.as_ref().map(|decoder| decoder.hardware))
     }
@@ -817,6 +906,10 @@ impl VideoDecoder for Decoder {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             self.vt_direct = None;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            self.vk_direct = None;
         }
         self.pyrowave = None;
         if !keep {
