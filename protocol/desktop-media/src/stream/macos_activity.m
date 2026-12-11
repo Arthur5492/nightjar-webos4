@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #if !TARGET_OS_IPHONE
 #import <AVFoundation/AVFoundation.h>
+#import <CoreGraphics/CGSession.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -75,8 +76,16 @@ static nj_lock_callback nj_lock_cb;
 // The callback fires on the main queue; delivery needs the main run loop to pump, which the
 // device check must confirm (see session_lock.rs).
 void nj_macos_install_lock_observers(nj_lock_callback callback) {
-    nj_lock_cb = callback;
     NSDistributedNotificationCenter *center = [NSDistributedNotificationCenter defaultCenter];
+    // Idempotent: a reconnect that installs without the previous handle being
+    // dropped first must not leak/overwrite the prior observer tokens.
+    for (int i = 0; i < 2; i++) {
+        if (nj_lock_observers[i]) {
+            [center removeObserver:nj_lock_observers[i]];
+            nj_lock_observers[i] = nil;
+        }
+    }
+    nj_lock_cb = callback;
     nj_lock_observers[0] = [center addObserverForName:@"com.apple.screenIsLocked"
                                                object:nil
                                                 queue:[NSOperationQueue mainQueue]
@@ -89,6 +98,20 @@ void nj_macos_install_lock_observers(nj_lock_callback callback) {
                                            usingBlock:^(NSNotification *note) {
                                                if (nj_lock_cb) nj_lock_cb(0);
                                            }];
+    // Seed the current state: the observers above only fire on transitions, so a
+    // session that starts already locked would never learn it. Querying after
+    // registering means a transition in between queues before this block, and
+    // the seed (dispatched last, with the current state) wins. A NULL dictionary
+    // means no GUI session, so seed nothing (the Rust default stands).
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (session != NULL) {
+        NSNumber *v = (__bridge NSNumber *)CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"));
+        BOOL locked = v.boolValue;
+        CFRelease(session);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (nj_lock_cb) nj_lock_cb(locked ? 1 : 0);
+        });
+    }
 }
 
 void nj_macos_remove_lock_observers(void) {

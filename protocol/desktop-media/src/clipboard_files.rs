@@ -190,39 +190,46 @@ pub fn configure_wayland_data_control() {
 /// the wait polls, so keep `timeout` generous (5 s at the call sites). Collecting the
 /// readers shares that same deadline: a reader that outlives it (the helper exited but a
 /// grandchild still holds the pipe open) is abandoned with a warning instead of blocking
-/// the caller past the timeout.
+/// the caller past the timeout, and the bytes it already read are kept.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_with_timeout(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
 ) -> Option<std::process::Output> {
     use std::io::Read;
+    use std::sync::{Arc, Mutex};
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().ok()?;
     // Readers report back over a channel so collecting them can be bounded by the
     // deadline below (a `JoinHandle::join` cannot be timed out): the receiver is
-    // dropped instead, which detaches a reader still blocked on its pipe.
+    // dropped instead, which detaches a reader still blocked on its pipe. Each
+    // reader also writes into a buffer shared with the caller, so a collect that
+    // times out (a grandchild still holding the pipe) returns the bytes already
+    // read instead of discarding them.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         pipe.map(|mut pipe| {
+            let kept = Arc::new(Mutex::new(Vec::new()));
+            let thread_kept = Arc::clone(&kept);
             let (done, collected) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let mut kept = Vec::new();
                 let mut chunk = [0u8; 4096];
                 loop {
                     match pipe.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
-                        Ok(n) if kept.len() < 1024 * 1024 => {
-                            let take = (1024 * 1024 - kept.len()).min(n);
-                            kept.extend_from_slice(&chunk[..take]);
+                        Ok(n) => {
+                            let mut kept = thread_kept.lock().unwrap();
+                            if kept.len() < 1024 * 1024 {
+                                let take = (1024 * 1024 - kept.len()).min(n);
+                                kept.extend_from_slice(&chunk[..take]);
+                            }
                         }
-                        Ok(_) => {}
                     }
                 }
-                let _ = done.send(kept);
+                let _ = done.send(());
             });
-            collected
+            (kept, collected)
         })
     };
     let out_reader = drain(
@@ -257,21 +264,24 @@ fn run_with_timeout(
         }
     };
     let deadline = started + timeout;
-    let collect = |reader: Option<std::sync::mpsc::Receiver<Vec<u8>>>| match reader {
-        Some(reader) => {
-            match reader.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            {
-                Ok(kept) => kept,
-                Err(_) => {
-                    eprintln!(
-                        "nightjar: clipboard sync: helper exited but a pipe reader outlived the \
-                         timeout (a grandchild may hold the pipe); abandoning it"
-                    );
-                    Vec::new()
+    let collect = |reader: Option<(Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>)>| {
+        match reader {
+            Some((kept, reader)) => {
+                match reader
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                {
+                    Ok(()) => kept.lock().unwrap().clone(),
+                    Err(_) => {
+                        eprintln!(
+                            "nightjar: clipboard sync: helper exited but a pipe reader outlived the \
+                             timeout (a grandchild may hold the pipe); keeping what it already read"
+                        );
+                        kept.lock().unwrap().clone()
+                    }
                 }
             }
+            None => Vec::new(),
         }
-        None => Vec::new(),
     };
     Some(std::process::Output {
         status,
@@ -290,6 +300,12 @@ pub(crate) const MACOS_PATH_SEPARATOR: char = '\u{1e}';
 /// with leading/trailing spaces or embedded newlines survive intact.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_macos_path_output(output: &str) -> Vec<PathBuf> {
+    // osascript terminates its output with a newline (and the record separator join leaves
+    // one trailing separator before it): strip exactly that terminator so the last path
+    // keeps any trailing space/newline of its own, and an empty result parses to no paths.
+    // Only the LF goes: a trailing CR is the last path's own character (a filename may
+    // end in one), never part of the terminator.
+    let output = output.strip_suffix('\n').unwrap_or(output);
     output
         .split(MACOS_PATH_SEPARATOR)
         .filter(|part| !part.is_empty() && !part.contains('\0'))
@@ -843,12 +859,10 @@ end run"#;
     for path in paths {
         cmd.arg(path);
     }
-    if let Ok(status) = cmd.status()
-        && status.success()
-    {
-        return Ok(());
+    match run_with_timeout(cmd, std::time::Duration::from_secs(5)) {
+        Some(output) if output.status.success() => Ok(()),
+        _ => Err("could not write file URLs to NSPasteboard".into()),
     }
-    Err("could not write file URLs to NSPasteboard".into())
 }
 
 /// Safe local file offer collection for outbound client -> host clipboard file copy.
@@ -1421,6 +1435,20 @@ mod tests {
                 PathBuf::from(" /tmp/padded.txt "),
             ]
         );
+        // osascript's trailing newline (after the final separator) changes nothing, and a
+        // lone newline is an empty result, not one path named "\n".
+        assert_eq!(parse_macos_path_output(&format!("{joined}\n")), parse_macos_path_output(&joined));
+        assert!(parse_macos_path_output("\n").is_empty());
+        // A filename whose last character is a CR keeps it: only osascript's LF
+        // terminator is stripped, so the CR is never mistaken for half of a CRLF.
+        assert_eq!(
+            parse_macos_path_output("/tmp/carriage.txt\r\n"),
+            vec![PathBuf::from("/tmp/carriage.txt\r")]
+        );
+        assert_eq!(
+            parse_macos_path_output("/tmp/carriage.txt\r"),
+            vec![PathBuf::from("/tmp/carriage.txt\r")]
+        );
 
         // `x-special/gnome-copied-files` carries a `copy`/`cut` header line before `file://` URIs.
         assert_eq!(
@@ -1450,6 +1478,10 @@ mod tests {
         let held = run_with_timeout(held_cmd, std::time::Duration::from_millis(500))
             .expect("helper exited successfully");
         assert!(held.status.success());
+        // The deadline collect keeps the bytes the reader already drained, instead
+        // of discarding them with the abandoned reader: `ready` was printed before
+        // the helper exited, the grandchild's late output is the part left behind.
+        assert_eq!(held.stdout, b"ready\n");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(3),
             "caller must not wait for the grandchild-held pipe: {:?}",

@@ -30,7 +30,7 @@ const PROBLEMS: [(&str, &str); 5] = [
         if cfg!(windows) {
             en("Allow Nightjar on private networks when Windows asks, or add the PC by its address with Add PC.")
         } else if cfg!(target_os = "macos") {
-            en("On macOS, allow Nightjar under System Settings › Privacy & Security › Local Network (x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork), connect both to the same network, or add the PC by its address with Add PC.")
+            en("On macOS, allow Nightjar in System Settings › Privacy & Security › Local Network, connect both to the same network, or add the PC by its address with Add PC.")
         } else {
             en("Connect both to the same network, or add the PC by its address with Add PC.")
         },
@@ -352,9 +352,9 @@ impl Launcher {
                                 let symptom_w = (ui.available_width() * 0.32).max(200.0);
                                 ui.allocate_ui(vec2(symptom_w, 0.0), |ui| {
                                     ui.set_width(symptom_w);
-                                    ui.label(RichText::new(tr(symptom)).font(semibold(text::BODY)).color(ON_SURFACE));
+                                    ui.add(egui::Label::new(RichText::new(tr(symptom)).font(semibold(text::BODY)).color(ON_SURFACE)).wrap());
                                 });
-                                ui.label(RichText::new(tr(fix)).font(regular(text::LABEL)).color(ON_SURFACE_VARIANT));
+                                ui.add(egui::Label::new(RichText::new(tr(fix)).font(regular(text::LABEL)).color(ON_SURFACE_VARIANT)).wrap());
                             });
                         } else {
                             ui.label(RichText::new(tr(symptom)).font(semibold(text::BODY)).color(ON_SURFACE));

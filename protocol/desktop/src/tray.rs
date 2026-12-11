@@ -58,7 +58,7 @@ pub fn tray_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        return *AVAILABLE.get_or_init(query_tray_watcher);
+        *AVAILABLE.get_or_init(query_tray_watcher)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -71,7 +71,7 @@ fn query_tray_watcher() -> bool {
     {
         use zbus::blocking::{connection::Builder, Proxy};
         let query = || -> zbus::Result<bool> {
-            let connection = Builder::session()
+            let connection = Builder::session()?
                 .method_timeout(std::time::Duration::from_secs(2))
                 .build()?;
             let dbus = Proxy::new(

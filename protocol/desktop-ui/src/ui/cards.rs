@@ -30,7 +30,42 @@ pub(super) fn cover_height(width: f32) -> f32 {
     (width / t::COVER_ASPECT).floor()
 }
 
-/// The two colours of no-art gradient `pair`, top and bottom.
+/// WCAG relative luminance of an opaque colour.
+fn tile_luminance(color: Color32) -> f32 {
+    let linear = |c: u8| {
+        let v = f32::from(c) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+}
+
+/// The least contrast against the night canvas a tile stop may sink to: below it the darkest
+/// pairs melt into the canvas and an empty tile stops reading as a tile.
+const TILE_CANVAS_CONTRAST: f32 = 1.5;
+
+/// `color` lifted toward `toward` (its pair's other stop, hue kept) until it clears the night
+/// canvas by [`TILE_CANVAS_CONTRAST`]; unchanged when it already does.
+fn lift_off_canvas(color: Color32, toward: Color32) -> Color32 {
+    let canvas = tile_luminance(crate::theme::obsidian_ruby::NIGHT_CANVAS);
+    let goal = TILE_CANVAS_CONTRAST * (canvas + 0.05) - 0.05;
+    if tile_luminance(color) >= goal {
+        return color;
+    }
+    let blend = |t: f32| {
+        let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+        Color32::from_rgb(mix(color.r(), toward.r()), mix(color.g(), toward.g()), mix(color.b(), toward.b()))
+    };
+    for step in 1..=20 {
+        let lifted = blend(step as f32 / 20.0);
+        if tile_luminance(lifted) >= goal {
+            return lifted;
+        }
+    }
+    toward
+}
+
+/// The two colours of no-art gradient `pair`, top and bottom: the darkest stops lifted off the
+/// night canvas toward their pair's other stop, so every pair reads on the page it sits on.
 pub(super) fn tile_colors(pair: usize) -> (Color32, Color32) {
     const PAIRS: [(Color32, Color32); 12] = [
         (t::TILE_PAIR0_TOP, t::TILE_PAIR0_BOTTOM),
@@ -46,7 +81,8 @@ pub(super) fn tile_colors(pair: usize) -> (Color32, Color32) {
         (t::TILE_PAIR10_TOP, t::TILE_PAIR10_BOTTOM),
         (t::TILE_PAIR11_TOP, t::TILE_PAIR11_BOTTOM),
     ];
-    PAIRS[pair % PAIRS.len()]
+    let (top, bottom) = PAIRS[pair % PAIRS.len()];
+    (lift_off_canvas(top, bottom), lift_off_canvas(bottom, top))
 }
 
 /// How many covers fit a row `width` wide, and how wide each is: as many as fit at
@@ -290,23 +326,37 @@ fn cover_shapes_with_title(
     glass::cover_finish(out, ctx, rect, r, rim_boost);
 }
 
+/// Where a tile's disc sits in `rect`: centre and radius. The radius scales by the rect's
+/// smaller side and the centre stays far enough from the top and bottom for the whole disc to
+/// fit between them, so on a landscape thumb the motif is a deliberate circle instead of a
+/// shape flattened by the rect's edges; on a portrait tile nothing moves, and the disc is
+/// still cut off only at the sides.
+pub(super) fn tile_disc(rect: Rect, hash: u32) -> (Pos2, f32) {
+    use nightjar_policy::tile::tile_disc_center;
+    let [cx, cy] = tile_disc_center(hash);
+    let radius = rect.width().min(rect.height()) * t::TILE_DISC_SCALE / 2.0;
+    let center = pos2(
+        rect.left() + rect.width() * cx,
+        (rect.top() + rect.height() * cy).clamp(rect.top() + radius, rect.bottom() - radius),
+    );
+    (center, radius)
+}
+
 /// A game without a cover: its own gradient and disc, the same on every client; renders its title
 /// inside when `show_title` is true (uncaptioned surfaces such as hero/app grids).
 fn tile_shapes(ui: &Ui, out: &mut Vec<Shape>, rect: Rect, text_w: f32, r: f32, title: &str, show_title: bool) {
-    use nightjar_policy::tile::{tile_disc_center, tile_pair, title_hash};
+    use nightjar_policy::tile::{tile_pair, title_hash};
     let ctx = ui.ctx();
     let hash = title_hash(title);
     let (top, bottom) = tile_colors(tile_pair(hash));
     let fill = glass::gradient(rect, 165.0, &[(0.0, top), (1.0, bottom)]);
     glass::shaded(out, ctx, rect, r, &[], &fill);
     // The disc is cut off at the tile's sides, never near its round corners.
-    let [cx, cy] = tile_disc_center(hash);
-    let center = pos2(rect.left() + rect.width() * cx, rect.top() + rect.height() * cy);
-    let radius = rect.width() * t::TILE_DISC_SCALE / 2.0;
+    let (center, radius) = tile_disc(rect, hash);
     let edge: Vec<Pos2> = (0..64)
         .map(|i| {
             let a = i as f32 / 64.0 * std::f32::consts::TAU;
-            pos2((center.x + radius * a.cos()).clamp(rect.left(), rect.right()), (center.y + radius * a.sin()).clamp(rect.top(), rect.bottom()))
+            pos2((center.x + radius * a.cos()).clamp(rect.left(), rect.right()), center.y + radius * a.sin())
         })
         .collect();
     out.push(Shape::convex_polygon(edge, Color32::WHITE.gamma_multiply(t::TILE_DISC_ALPHA), Stroke::NONE));
