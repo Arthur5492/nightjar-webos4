@@ -1142,6 +1142,7 @@ fn av1_frame_type_raw(frame_type: Av1FrameType) -> u8 {
 /// only a key frame, which refreshes every reference slot and predicts from
 /// nothing. An inter frame refreshing all slots (`refresh_frame_flags == 0xFF`)
 /// still predicts from the possibly-holed DPB, so it must not clear poison. Pure.
+#[cfg(any(windows, test))]
 fn av1_is_key_frame(frame: &Av1FrameInfo) -> bool {
     matches!(frame.frame_type, Av1FrameType::KeyFrame)
 }
@@ -1158,6 +1159,7 @@ fn set_u32_bit(bits: &mut u32, bit: u32, value: bool) {
 /// the parser, and the DPB is the fixed 8 reference slots plus the current picture's
 /// setup image. The full sequence parameters are kept as the session identity, so
 /// any sequence change refuses at decode instead of decoding into the open-time pools.
+#[cfg(any(windows, test))]
 fn av1_capacity(params: &Av1SeqParams) -> Result<usize> {
     if params.seq_profile != 0 {
         return Err(D3d12DecodeError::BadParams(
