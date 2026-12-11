@@ -54,6 +54,13 @@ fn arm_stall(since: Option<u64>, started_us: u64) -> Option<u64> {
     since.or(Some(started_us))
 }
 
+/// Newly GPU-confirmed decodes since `applied` was last synced into the shared
+/// counter: saturating, so a restarted session's smaller count applies nothing
+/// rather than underflowing. Pure.
+fn confirmed_delta(applied: u64, confirmed: u64) -> u64 {
+    confirmed.saturating_sub(applied)
+}
+
 /// Whether the presenter can show native D3D12VA pictures: `upload_d3d12` in the
 /// presenter waits the lease's fence, opens its shared handle on the presenter D3D11
 /// device and copies slice 0 into the video texture. That branch exists on Windows
@@ -218,14 +225,16 @@ pub(super) struct D3d12Direct {
     hevc_parser: SendHevcParser,
     av1_parser: SendAv1Parser,
     session: Option<Session>,
-    last_decoded_count: u64,
+    /// This session's confirmed-decode count already synced into
+    /// `shared.counters.decoded` (stall accounting keys off GPU confirmation,
+    /// never submit returns, under async submission).
+    applied_confirmed: u64,
     stall_since_us: Option<u64>,
     said_full: bool,
 }
 
 impl D3d12Direct {
     pub(super) fn new(setup: VideoSetup, shared: Arc<Shared>, d3d11: *mut c_void) -> Self {
-        let last_decoded_count = shared.counters.decoded.load(Ordering::Relaxed);
         let codec = native_codec_of(&setup);
         Self {
             setup,
@@ -236,7 +245,7 @@ impl D3d12Direct {
             hevc_parser: SendHevcParser(HevcParser::new()),
             av1_parser: SendAv1Parser(Av1Parser::new()),
             session: None,
-            last_decoded_count,
+            applied_confirmed: 0,
             stall_since_us: None,
             said_full: false,
         }
@@ -249,10 +258,20 @@ impl D3d12Direct {
     /// then take the fatal path above until an IDR clears the DPB.
     pub(super) fn submit_frame(&mut self, frame: &Frame) -> Result<DecodeStatus, String> {
         let now_us = session::now_us();
-        let decoded_now = self.shared.counters.decoded.load(Ordering::Relaxed);
-        if decoded_now != self.last_decoded_count {
-            self.last_decoded_count = decoded_now;
-            self.stall_since_us = None;
+        // Stall accounting keys off GPU-confirmed decodes, never submit
+        // returns: sync this session's confirmed count into the shared
+        // `decoded` counter first (a confirmation clears the stall clock; a
+        // submit that merely queued does not).
+        if let Some(session) = self.session.as_mut() {
+            let delta = confirmed_delta(self.applied_confirmed, session.confirmed_decoded());
+            if delta > 0 {
+                self.applied_confirmed += delta;
+                self.shared
+                    .counters
+                    .decoded
+                    .fetch_add(delta, Ordering::Relaxed);
+                self.stall_since_us = None;
+            }
         }
         if let Some(since) = self.stall_since_us
             && now_us.saturating_sub(since) >= SILENT_STALL_US
@@ -445,18 +464,17 @@ impl D3d12Direct {
         let lease = match attempted {
             Ok(Some(lease)) => lease,
             Ok(None) => {
-                // HEVC/AV1 decoded-but-not-for-output: submitted as a reference, counted
-                // decoded here, but nothing is queued or leased for presentation and no
-                // IDR is asked (this is a successful submit, so the stall clock clears
-                // like a presented decode; the pacing window samples only presented
-                // pictures, so it is untouched).
+                // HEVC/AV1 decoded-but-not-for-output: submitted as a reference,
+                // but nothing is queued or leased for presentation and no IDR
+                // is asked. The shared `decoded` counter and the stall clock
+                // advance only when the GPU confirms this submit (next frame's
+                // entry poll), never on submit return; the pacing window
+                // samples only presented pictures, so it is untouched.
                 let ready = session::now_us();
-                self.shared.counters.decoded.fetch_add(1, Ordering::Relaxed);
                 self.shared
                     .counters
                     .decode_us_total
                     .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
-                self.stall_since_us = None;
                 return Ok(DecodeStatus::Ok);
             }
             Err(DecodeFail::Full) => {
@@ -492,8 +510,10 @@ impl D3d12Direct {
         };
 
         let ready = session::now_us();
+        // `decoded` + stall-clear moved to the entry poll's GPU confirmation
+        // (above); presented-picture accounting (decode window, queueing)
+        // stays at submit, as the presenter waits the lease fence itself.
         let counters = &self.shared.counters;
-        counters.decoded.fetch_add(1, Ordering::Relaxed);
         counters
             .decode_us_total
             .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
@@ -508,7 +528,6 @@ impl D3d12Direct {
         let budget_us = 2_000_000_000 / u64::from(fps_millihz);
         timing.late += u32::from(ready.saturating_sub(frame.enqueue_time_us) >= budget_us);
         drop(timing);
-        self.stall_since_us = None;
 
         let setup = self.setup;
         let pts = (i64::from(frame.number) << 32) | i64::from(frame.rtp_timestamp);
@@ -659,6 +678,34 @@ mod tests {
     #[test]
     fn stall_bound_is_the_shared_one_and_a_half_seconds() {
         assert_eq!(SILENT_STALL_US, 1_500_000);
+    }
+
+    #[test]
+    fn stall_clears_on_gpu_confirmation_not_on_submit() {
+        // Async regression: a submit acknowledging must not advance the
+        // shared counter or clear the stall clock — only the session's
+        // confirmed count moving does (simulated at the pure-delta level the
+        // entry poll applies).
+        let mut applied = 0u64;
+        let mut stall = arm_stall(None, 100);
+        let delta = confirmed_delta(applied, 0);
+        assert_eq!(delta, 0);
+        if delta > 0 {
+            stall = None;
+        }
+        assert_eq!(
+            stall,
+            Some(100),
+            "submit return alone never clears the stall"
+        );
+        let delta = confirmed_delta(applied, 2);
+        assert_eq!(delta, 2, "both confirmations sync into the shared counter");
+        applied += delta;
+        if delta > 0 {
+            stall = None;
+        }
+        assert_eq!(stall, None, "confirmation clears the stall clock");
+        assert_eq!(confirmed_delta(applied, 1), 0, "no underflow on restart");
     }
 
     #[test]

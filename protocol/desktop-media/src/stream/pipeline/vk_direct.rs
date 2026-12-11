@@ -1,7 +1,9 @@
 //! Native Vulkan Video (H.264/HEVC/AV1) pipeline driver (only when native decoders are
 //! enabled — the `native_decoders` setting, with `NIGHTJAR_NATIVE_DECODER` overriding):
-//! the synchronous counterpart of `macos_vt_direct` — access units go through Phase 1's
-//! parser into the Phase 2 `vk_decode`/`vk_decode_hevc`/`vk_decode_av1` session, and each decoded picture is queued as
+//! the counterpart of `macos_vt_direct` — access units go through Phase 1's
+//! parser into the Phase 2 `vk_decode`/`vk_decode_hevc`/`vk_decode_av1` session (fully
+//! async submits: `decode_picture` acknowledges, the lease's timeline value is
+//! the presenter's wait), and each submitted picture is queued as
 //! [`Picture::VkVideo`] with its output lease. The session opens lazily on the first
 //! parseable access unit (the SPS/PPS it needs live there, as the VT session's do), and
 //! every failure — parse, open, decode, parameter-set change, stall — is an `Err` the
@@ -16,8 +18,8 @@
 //! GPU decode runs.
 
 use std::ffi::c_void;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use nightjar_core::sdp::COLOR_RANGE_FULL;
 use nightjar_core::session::{self, DecodeStatus, VideoSetup};
@@ -194,6 +196,32 @@ enum NativeSession {
     Av1(Box<Av1Session>),
 }
 
+impl NativeSession {
+    /// Non-blocking GPU-confirmation poll (see each session's
+    /// `confirmed_decoded`): how many decodes' fences have signalled. An
+    /// error (device loss included) is the sticky-fallback FATAL path.
+    fn poll_confirmed(&mut self) -> Result<u64, String> {
+        match self {
+            NativeSession::H264(session) => session
+                .confirmed_decoded()
+                .map_err(|error| format!("native Vulkan video decode failed: {error}")),
+            NativeSession::Hevc(session) => session
+                .confirmed_decoded()
+                .map_err(|error| format!("native Vulkan HEVC decode failed: {error}")),
+            NativeSession::Av1(session) => session
+                .confirmed_decoded()
+                .map_err(|error| format!("native Vulkan AV1 decode failed: {error}")),
+        }
+    }
+}
+
+/// Newly GPU-confirmed decodes since `applied` was last synced into the shared
+/// counter: saturating, so a restarted session's smaller count applies nothing
+/// rather than underflowing. Pure.
+fn confirmed_delta(applied: u64, confirmed: u64) -> u64 {
+    confirmed.saturating_sub(applied)
+}
+
 /// One parsed access unit, codec-shaped as its parser produced it. Variants are
 /// boxed for the same reason as `NativeSession`'s: the info types are large
 /// (`HevcPictureInfo` alone is 4.6 KiB) and only one codec is live per stream.
@@ -297,14 +325,16 @@ pub(super) struct VkDirect {
     hevc_parser: SendHevcParser,
     av1_parser: SendAv1Parser,
     session: Option<NativeSession>,
-    last_decoded_count: u64,
+    /// This session's confirmed-decode count already synced into
+    /// `shared.counters.decoded` (stall accounting keys off GPU confirmation,
+    /// never submit returns, under async submission).
+    applied_confirmed: u64,
     stall_since_us: Option<u64>,
     said_full: bool,
 }
 
 impl VkDirect {
     pub(super) fn new(setup: VideoSetup, shared: Arc<Shared>, gpu: *mut c_void) -> Self {
-        let last_decoded_count = shared.counters.decoded.load(Ordering::Relaxed);
         let codec = native_codec_of(&setup);
         Self {
             setup,
@@ -315,7 +345,7 @@ impl VkDirect {
             hevc_parser: SendHevcParser(HevcParser::new()),
             av1_parser: SendAv1Parser(Av1Parser::new()),
             session: None,
-            last_decoded_count,
+            applied_confirmed: 0,
             stall_since_us: None,
             said_full: false,
         }
@@ -326,10 +356,30 @@ impl VkDirect {
     /// fully leased is counted replaced and dropped (`Ok`), mirroring the queue it came from.
     pub(super) fn submit_frame(&mut self, frame: &Frame) -> Result<DecodeStatus, String> {
         let now_us = session::now_us();
-        let decoded_now = self.shared.counters.decoded.load(Ordering::Relaxed);
-        if decoded_now != self.last_decoded_count {
-            self.last_decoded_count = decoded_now;
-            self.stall_since_us = None;
+        // Stall accounting keys off GPU-confirmed decodes, never submit
+        // returns: sync this session's confirmed count into the shared
+        // `decoded` counter first (a confirmation clears the stall clock; a
+        // submit that merely queued does not).
+        if let Some(session) = self.session.as_mut() {
+            let confirmed = match session.poll_confirmed() {
+                Ok(confirmed) => confirmed,
+                Err(message) => {
+                    self.shared
+                        .counters
+                        .decode_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(message);
+                }
+            };
+            let delta = confirmed_delta(self.applied_confirmed, confirmed);
+            if delta > 0 {
+                self.applied_confirmed = confirmed;
+                self.shared
+                    .counters
+                    .decoded
+                    .fetch_add(delta, Ordering::Relaxed);
+                self.stall_since_us = None;
+            }
         }
         if let Some(since) = self.stall_since_us
             && now_us.saturating_sub(since) >= SILENT_STALL_US
@@ -546,18 +596,17 @@ impl VkDirect {
             Ok(Some(decoded)) => decoded,
             Ok(None) => {
                 // HEVC decoded-but-not-for-output: submitted as a reference
-                // by the session, counted decoded here, but nothing is
-                // queued or leased for presentation and no IDR is asked
-                // (this is a successful submit, so the stall clock clears
-                // like a presented decode; the pacing window samples only
-                // presented pictures, so it is untouched).
+                // by the session, but nothing is queued or leased for
+                // presentation and no IDR is asked. The shared `decoded`
+                // counter and the stall clock advance only when the GPU
+                // confirms this submit (next frame's entry poll), never on
+                // submit return; the pacing window samples only presented
+                // pictures, so it is untouched.
                 let ready = session::now_us();
-                self.shared.counters.decoded.fetch_add(1, Ordering::Relaxed);
                 self.shared
                     .counters
                     .decode_us_total
                     .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
-                self.stall_since_us = None;
                 return Ok(DecodeStatus::Ok);
             }
             Err(DecodeFail::Full) => {
@@ -589,8 +638,10 @@ impl VkDirect {
         };
 
         let ready = session::now_us();
+        // `decoded` + stall-clear moved to the entry poll's GPU confirmation
+        // (above); presented-picture accounting (decode window, queueing)
+        // stays at submit, as the presenter waits the lease timeline itself.
         let counters = &self.shared.counters;
-        counters.decoded.fetch_add(1, Ordering::Relaxed);
         counters
             .decode_us_total
             .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
@@ -605,7 +656,6 @@ impl VkDirect {
         let budget_us = 2_000_000_000 / u64::from(fps_millihz);
         timing.late += u32::from(ready.saturating_sub(frame.enqueue_time_us) >= budget_us);
         drop(timing);
-        self.stall_since_us = None;
 
         let setup = self.setup;
         let pts = (i64::from(frame.number) << 32) | i64::from(frame.rtp_timestamp);
@@ -670,8 +720,16 @@ mod tests {
     #[test]
     fn env_override_is_tri_state() {
         use std::ffi::OsStr;
-        assert_eq!(super::super::native_env_override(Some(OsStr::new("1"))), Some(true), "\"1\" forces the rung on");
-        assert_eq!(super::super::native_env_override(Some(OsStr::new("0"))), Some(false), "\"0\" forces the rung off");
+        assert_eq!(
+            super::super::native_env_override(Some(OsStr::new("1"))),
+            Some(true),
+            "\"1\" forces the rung on"
+        );
+        assert_eq!(
+            super::super::native_env_override(Some(OsStr::new("0"))),
+            Some(false),
+            "\"0\" forces the rung off"
+        );
         for value in [
             None,
             Some(OsStr::new("")),
@@ -680,7 +738,11 @@ mod tests {
             Some(OsStr::new("1 ")),
             Some(OsStr::new(" 1")),
         ] {
-            assert_eq!(super::super::native_env_override(value), None, "{value:?} defers to the setting");
+            assert_eq!(
+                super::super::native_env_override(value),
+                None,
+                "{value:?} defers to the setting"
+            );
         }
         // The environment wins over the setting both ways; silence defers to it.
         assert!(super::super::resolve_native_decoders(Some(true), false));
@@ -786,12 +848,45 @@ mod tests {
     }
 
     #[test]
+    fn stall_clears_on_gpu_confirmation_not_on_submit() {
+        // Async regression: `decode_picture` returning (submit acknowledged)
+        // must not advance the shared counter or clear the stall clock —
+        // only the session's confirmed count moving does. Simulated at the
+        // pure-delta level the entry poll applies.
+        let mut applied = 0u64;
+        let mut stall = None;
+        arm_stall_since(&mut stall, 100);
+        // A submit acknowledged with nothing yet confirmed: delta 0.
+        let delta = confirmed_delta(applied, 0);
+        assert_eq!(delta, 0);
+        if delta > 0 {
+            stall = None;
+        }
+        assert_eq!(
+            stall,
+            Some(100),
+            "submit return alone never clears the stall"
+        );
+        // Next entry poll: the GPU confirmed two submits.
+        let delta = confirmed_delta(applied, 2);
+        assert_eq!(delta, 2, "both confirmations sync into the shared counter");
+        applied = 2;
+        if delta > 0 {
+            stall = None;
+        }
+        assert_eq!(stall, None, "confirmation clears the stall clock");
+        // A restarted session's smaller count applies nothing (no underflow).
+        assert_eq!(confirmed_delta(applied, 1), 0);
+    }
+
+    #[test]
     fn hevc_not_for_output_attempt_queues_nothing_and_never_asks_idr() {
         // A not-for-output reference picture maps to Ok(None): the submit
-        // tail counts it decoded and queues no picture (only Some reaches
-        // the presenter queue), and it is neither Full (counted replaced)
-        // nor Fatal (sticky fallback / IDR request). The next output
-        // picture still presents as Some.
+        // tail queues no picture (only Some reaches the presenter queue;
+        // the shared decoded counter advances later, on GPU confirmation),
+        // and it is neither Full (counted replaced) nor Fatal (sticky
+        // fallback / IDR request). The next output picture still presents
+        // as Some.
         let outcomes: Vec<Option<()>> = [hevc_attempt(Ok(None::<()>)), hevc_attempt(Ok(Some(())))]
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
