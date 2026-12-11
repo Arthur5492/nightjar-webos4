@@ -43,11 +43,17 @@
 //! a texture the D3D11 copy is still reading.
 
 use std::fmt;
+#[cfg(any(windows, test))]
 use std::sync::Arc;
+#[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::dpb::{Dpb, DpbError, RefFrame};
-use super::types::{Codec, CodecParams, ParseError, PictureInfo, SliceKind};
+#[cfg(any(windows, test))]
+use super::dpb::Dpb;
+use super::dpb::{DpbError, RefFrame};
+#[cfg(any(windows, test))]
+use super::types::Codec;
+use super::types::{CodecParams, ParseError, PictureInfo, SliceKind};
 
 /// Why a D3D12VA session could not be opened or a picture could not be decoded. The `Windows`
 /// variant stores the formatted `windows_core::Error` text, keeping this type usable from the
