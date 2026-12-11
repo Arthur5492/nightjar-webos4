@@ -27,6 +27,7 @@ use super::{Decoded, Shared, lock};
 use crate::media::{Picture, VkMeta};
 use crate::native_decode::vk_decode::{Session, SharedDevice, VkDecodeError};
 use crate::native_decode::{Codec, Parser};
+#[cfg(target_os = "linux")]
 use crate::stream::pyrowave_sdk::zero_copy::{self, SdlVulkan};
 
 /// The environment switch for the native rung: exact value `"1"` only.
@@ -64,6 +65,7 @@ pub(super) fn presenter_wired() -> bool {
 /// # Safety
 /// `gpu` must be a live SDL GPU device that outlives the session made from it (the
 /// renderer keeps its device alive while streams run on the decoder thread).
+#[cfg(target_os = "linux")]
 unsafe fn shared_device(gpu: *mut c_void) -> Result<SharedDevice, String> {
     // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device.
     unsafe {
@@ -110,6 +112,13 @@ unsafe fn shared_device(gpu: *mut c_void) -> Result<SharedDevice, String> {
             get_instance_proc_addr,
         })
     }
+}
+
+/// Non-Linux: no shared-device presenter exists (see [`presenter_wired`]), so the rung
+/// refuses visibly instead of opening an owned-device session nobody can sample.
+#[cfg(not(target_os = "linux"))]
+unsafe fn shared_device(_gpu: *mut c_void) -> Result<SharedDevice, String> {
+    Err("native Vulkan device sharing is Linux-only (presenter not wired here)".into())
 }
 
 /// The native rung's pure gate: env on, H.264, 8-bit, not 4:4:4, unpacked, not refused
