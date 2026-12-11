@@ -1368,6 +1368,14 @@ mod linux {
         /// while its texture is bound. `None` when a dup fails (the partial dup is
         /// closed and no count is registered).
         pub fn clone_ref(&self) -> Option<Self> {
+            // Hold io_lock across dup + count increment (same order as
+            // release_capture): without it a concurrent last-lease drop could
+            // requeue the buffer between dup and increment, defeating retention.
+            let _io_guard = self
+                .inner
+                .io_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut planes: Vec<LeasePlane> = Vec::with_capacity(self.planes.len());
             for plane in &self.planes {
                 // SAFETY: `plane.fd` is this lease's own dup'd DMA-BUF fd.

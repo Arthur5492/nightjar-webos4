@@ -201,6 +201,26 @@ impl D3d12Direct {
                 .fetch_add(1, Ordering::Relaxed);
             return Err("native D3D12VA only decodes 8-bit 4:2:0 H.264".to_owned());
         }
+        // HLG: the parsed VUI transfer is authoritative (the presenter shows HDR
+        // from transfer 18 alone) and this rung's presenter treats pictures as
+        // PQ/SDR — refuse HLG visibly (sticky FFmpeg fallback) instead of
+        // silently tone-mapping it as PQ, mirroring the Vulkan/V4L2 rungs.
+        let transfer = parsed
+            .params
+            .h264
+            .as_ref()
+            .and_then(|h264| h264.vui.as_ref())
+            .filter(|vui| vui.colour_description_present_flag)
+            .map(|vui| u32::from(vui.transfer_characteristics));
+        if transfer == Some(18) {
+            self.shared
+                .counters
+                .decode_errors
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(
+                "HLG native D3D12VA pictures are not yet presented; falling back".to_owned(),
+            );
+        }
         let sei = parsed.sei.clone();
 
         if self.session.is_none() {
@@ -316,9 +336,9 @@ impl D3d12Direct {
             } else {
                 1
             },
-            // The parser's VUI transfer is not mirrored in `CodecParams`; unspecified
-            // reads through the presenter exactly as the Vulkan rung's pictures do.
-            color_trc: 0,
+            // VUI transfer when the bitstream describes colour (HLG already
+            // refused above); unspecified reads through the presenter as before.
+            color_trc: transfer.map_or(0, |t| t as i32),
             centred_chroma: false,
             hdr10_plus_peak: sei.hdr10_plus_peak,
             dolby_vision: sei.dolby_vision,

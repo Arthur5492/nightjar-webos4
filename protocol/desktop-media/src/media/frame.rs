@@ -774,7 +774,8 @@ pub struct V4l2Meta {
     pub hdr10_plus_peak: Option<f32>,
     /// Dolby Vision RPU summary, from the AU's RPU (`native_decode::hdr`).
     pub dolby_vision: Option<crate::native_decode::hdr::DolbyVisionRaw>,
-    /// Generation of the decoding session; a picture from a dead session is stale.
+    /// Generation of the decoding session (diagnostic only; presenter safety
+    /// comes from the lease, not this stamp).
     pub session_generation: u64,
 }
 
