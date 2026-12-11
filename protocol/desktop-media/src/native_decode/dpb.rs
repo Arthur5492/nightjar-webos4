@@ -57,7 +57,7 @@ enum SlotState {
     LongTerm,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Slot {
     state: SlotState,
     frame_num: u32,
@@ -212,7 +212,8 @@ impl Dpb {
             self.max_long_term_frame_idx_plus1 =
                 u32::from(info.ref_marking.long_term_reference_flag);
         }
-        let index = self.allocate(info)?;
+        let protected = self.protected_slots(info);
+        let index = self.allocate(info, &protected)?;
         let slot = &mut self.slots[index];
         slot.frame_num = info.frame_num;
         slot.poc = info.poc;
@@ -390,23 +391,81 @@ impl Dpb {
         }
     }
 
-    /// Finds a free slot, evicting the lowest-POC transient picture first, then the
-    /// lowest-POC short-term picture. Long-term slots are never evicted.
-    fn allocate(&mut self, info: &PictureInfo) -> Result<usize, DpbError> {
+    /// Slots allocation must not reuse for `info` (pre-insertion): every slot in this
+    /// picture's default reference lists (§8.2.4.2 via `default_ref_lists_for`), every
+    /// long-term slot, and every slot named by an adaptive MMCO op that will run after
+    /// insertion — picture-number targets for ops 1/3 and long-term-index holders for
+    /// ops 2/6. Ops 3/6 also act on the current picture, which is not in the pool yet,
+    /// so it names no pre-insertion slot. An IDR clears the pool before this runs in
+    /// `apply_picture`, so nothing is protected then.
+    fn protected_slots(&self, info: &PictureInfo) -> Vec<bool> {
+        let mut protected = vec![false; self.slots.len()];
+        if info.is_idr {
+            return protected;
+        }
+        let lists = self.default_ref_lists_for(info);
+        for reference in lists.l0.iter().chain(lists.l1.iter()) {
+            protected[reference.slot] = true;
+        }
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot.state == SlotState::LongTerm {
+                protected[index] = true;
+            }
+        }
+        if info.ref_marking.adaptive {
+            let current_pic_num = i32::try_from(info.frame_num).unwrap_or(i32::MAX);
+            for op in &info.ref_marking.ops {
+                let target = match op.operation {
+                    1 | 3 => {
+                        let pic_num = current_pic_num - op.difference_of_pic_nums_minus1 as i32 - 1;
+                        self.slots.iter().enumerate().find(|(_, s)| {
+                            s.state == SlotState::ShortTerm
+                                && self.pic_num_f(s.frame_num, info.frame_num) == pic_num
+                        })
+                    }
+                    2 => self.slots.iter().enumerate().find(|(_, s)| {
+                        s.state == SlotState::LongTerm
+                            && s.long_term_frame_idx == op.long_term_pic_num
+                    }),
+                    6 => self.slots.iter().enumerate().find(|(_, s)| {
+                        s.state == SlotState::LongTerm
+                            && s.long_term_frame_idx == op.long_term_frame_idx
+                    }),
+                    _ => None,
+                };
+                if let Some((index, _)) = target {
+                    protected[index] = true;
+                }
+            }
+        }
+        protected
+    }
+
+    /// Finds a free slot: an already-free slot first (callers that pre-free a victim
+    /// keep landing here), then evicts the lowest-POC transient picture, then the
+    /// lowest-POC short-term picture not in `protected`. Long-term slots are never
+    /// evicted. When no safe victim exists the DPB is left untouched.
+    fn allocate(&mut self, info: &PictureInfo, protected: &[bool]) -> Result<usize, DpbError> {
         if let Some(index) = self.slots.iter().position(|s| s.state == SlotState::Empty) {
             return Ok(index);
         }
-        let evictable = |state: SlotState| {
-            self.slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.state == state)
-                .min_by_key(|(_, s)| s.poc)
-                .map(|(index, _)| index)
-        };
+        let transient = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.state == SlotState::Transient)
+            .min_by_key(|(_, s)| s.poc)
+            .map(|(index, _)| index);
+        let short_term = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(index, s)| s.state == SlotState::ShortTerm && !protected[*index])
+            .min_by_key(|(_, s)| s.poc)
+            .map(|(index, _)| index);
         // The picture being inserted is not in the pool yet, so nothing evicted is current.
         let _ = info;
-        match evictable(SlotState::Transient).or_else(|| evictable(SlotState::ShortTerm)) {
+        match transient.or(short_term) {
             Some(index) => {
                 self.slots[index] = Slot::EMPTY;
                 Ok(index)
@@ -672,10 +731,13 @@ mod tests {
         let mut dpb = Dpb::new(2, 16);
         dpb.apply_picture(&info(0, 0)).unwrap();
         assert!(dpb.mark_long_term(0, 0));
-        // Pool pressure evicts short-term pictures, never the pin.
+        // Pool pressure evicts short-term pictures, never the pin. The inserts list
+        // no references (active count 0), so the sole short-term slot stays evictable
+        // under protected allocation — the shape of a caller that pre-frees its victim.
         for frame_num in 1..6 {
-            dpb.apply_picture(&info(frame_num, frame_num as i32))
-                .unwrap();
+            let mut next = info(frame_num, frame_num as i32);
+            next.num_ref_idx_l0_active = 0;
+            dpb.apply_picture(&next).unwrap();
             assert!(
                 dpb.is_long_term_pinned(0),
                 "pin survives insert of frame {frame_num}"
@@ -1036,5 +1098,94 @@ mod tests {
                 .all(|r| r.frame_num != 2 && r.frame_num != 3),
             "invalidated and transient slots never appear"
         );
+    }
+
+    #[test]
+    fn allocation_protects_a_listed_reference_from_eviction() {
+        let mut dpb = Dpb::new(3, 16);
+        // Frame 2 has the lowest POC but is the only listed reference (active 1 lists
+        // the highest PicNum); unprotected allocation would evict it first.
+        for (frame_num, poc) in [(0, 8), (1, 10), (2, 0)] {
+            dpb.apply_picture(&info(frame_num, poc)).unwrap();
+        }
+        let listed_slot = dpb.slot_of(2).unwrap();
+        let victim_slot = dpb.slot_of(0).unwrap();
+        let slot = dpb.apply_picture(&info(3, 4)).unwrap();
+        assert_eq!(slot, victim_slot, "lowest-POC unlisted short-term evicted");
+        assert_eq!(
+            dpb.slot_of(2),
+            Some(listed_slot),
+            "listed reference survives"
+        );
+        assert_eq!(dpb.slot_of(0), None);
+        assert_eq!(dpb.slot_of(3), Some(slot));
+    }
+
+    #[test]
+    fn allocation_protects_an_mmco_target_from_eviction() {
+        let mut dpb = Dpb::new(3, 16);
+        for (frame_num, poc) in [(0, 8), (1, 10), (2, 0)] {
+            dpb.apply_picture(&info(frame_num, poc)).unwrap();
+        }
+        let listed_slot = dpb.slot_of(2).unwrap();
+        let victim_slot = dpb.slot_of(1).unwrap();
+        // Op 3 on frame 3 targets PicNum 3-(2+1)=0 (frame 0), which the active-1 list
+        // does not name; frame 1 is the only slot neither listed nor MMCO-named.
+        let marking = RefMarking {
+            adaptive: true,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            ops: vec![mmco(3, 2, 0, 0)],
+        };
+        let slot = dpb.apply_picture(&info_marked(3, 4, marking)).unwrap();
+        assert_eq!(slot, victim_slot, "the only unprotected slot is reused");
+        assert_eq!(
+            dpb.slot_of(2),
+            Some(listed_slot),
+            "listed reference survives"
+        );
+        assert!(
+            dpb.is_long_term_pinned(0),
+            "MMCO target survived allocation and took LT0"
+        );
+        assert_eq!(dpb.slot_of(1), None, "unprotected frame 1 was evicted");
+    }
+
+    #[test]
+    fn allocation_evicts_a_transient_before_any_short_term_reference() {
+        let mut dpb = Dpb::new(2, 16);
+        dpb.apply_picture(&info(0, 0)).unwrap();
+        let mut transient = info(1, 50);
+        transient.is_reference = false;
+        transient.nal_ref_idc = 0;
+        dpb.apply_picture(&transient).unwrap();
+        let transient_slot = dpb.slot_of(1).unwrap();
+        let slot = dpb.apply_picture(&info(2, 4)).unwrap();
+        assert_eq!(slot, transient_slot, "transient evicted first");
+        assert!(
+            dpb.slot_of(0).is_some(),
+            "listed short-term reference survives"
+        );
+        assert_eq!(dpb.slot_of(2), Some(slot));
+    }
+
+    #[test]
+    fn allocation_without_a_safe_victim_fails_without_mutating() {
+        let mut dpb = Dpb::new(2, 16);
+        dpb.apply_picture(&info(0, 0)).unwrap();
+        dpb.apply_picture(&info(1, 2)).unwrap();
+        assert!(dpb.mark_long_term(1, 0));
+        let before = dpb.slots.clone();
+        let bound_before = dpb.max_long_term_frame_idx_plus1();
+        let mut current = info(2, 4);
+        current.num_ref_idx_l0_active = 2;
+        assert_eq!(dpb.apply_picture(&current), Err(DpbError::Exhausted));
+        assert_eq!(
+            dpb.slots, before,
+            "exhausted insert leaves the DPB unchanged"
+        );
+        assert_eq!(dpb.max_long_term_frame_idx_plus1(), bound_before);
+        assert_eq!(dpb.slot_of(2), None);
+        assert_eq!(dpb.len(), 2);
     }
 }
