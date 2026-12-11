@@ -3283,17 +3283,16 @@ mod tests {
         )
         .ok()?;
         let mut hashes = Vec::new();
-        let mut pts = 0i64;
-        for sample in samples {
+        for (index, sample) in samples.iter().enumerate() {
             if hashes.len() >= count {
                 break;
             }
+            let pts = index as i64;
             let mut status = decoder.send(sample, pts);
             if status == crate::media::AGAIN {
                 while matches!(decoder.receive(), crate::media::Received::Frame(_)) {}
                 status = decoder.send(sample, pts);
             }
-            pts += 1;
             if status < 0 {
                 return None;
             }

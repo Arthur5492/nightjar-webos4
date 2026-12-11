@@ -747,7 +747,17 @@ pub(super) fn make_room_for_listed(
     if info.is_idr || dpb.len() < dpb.capacity() {
         return Ok(());
     }
-    let all = dpb.default_ref_lists(info.frame_num, u32::MAX, u32::MAX);
+    // Every reference in the pool, regardless of this picture's active counts:
+    // `default_ref_lists_for` truncates to them, so ask for the pool bound on a
+    // copy (I/SI read through the P path, whose list 0 is the full set).
+    let mut full = info.clone();
+    let active = u8::try_from(dpb.capacity()).unwrap_or(u8::MAX);
+    full.num_ref_idx_l0_active = active;
+    full.num_ref_idx_l1_active = active;
+    if matches!(full.slice_type, SliceKind::I | SliceKind::Si) {
+        full.slice_type = SliceKind::P;
+    }
+    let all = dpb.default_ref_lists_for(&full);
     if dpb.len() > all.l0.len() {
         // Occupied slots beyond every short-/long-term reference are transients:
         // `Dpb::allocate` evicts one before any short-term picture, so no
@@ -4135,14 +4145,13 @@ mod tests {
 
     #[test]
     fn the_output_pick_requires_the_preferred_format_with_the_usage() {
-        let props = |format, usage| {
-            let mut p = vk::VideoFormatPropertiesKHR::default();
-            p.format = format;
-            p.image_usage_flags = usage;
+        let props = |format, usage| vk::VideoFormatPropertiesKHR {
+            format,
+            image_usage_flags: usage,
             // The probe pick also requires the 2D optimal-tiling picture shape.
-            p.image_type = vk::ImageType::TYPE_2D;
-            p.image_tiling = vk::ImageTiling::OPTIMAL;
-            p
+            image_type: vk::ImageType::TYPE_2D,
+            image_tiling: vk::ImageTiling::OPTIMAL,
+            ..Default::default()
         };
         let sampled = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
             | vk::ImageUsageFlags::TRANSFER_SRC
@@ -4489,6 +4498,15 @@ mod tests {
         assert!(list.is_empty(), "clear drops every free slot");
     }
 
+    /// Spec P lists for a synthetic current picture with the given active counts.
+    fn p_lists(dpb: &Dpb, current: &PictureInfo, l0_active: u8, l1_active: u8) -> RefLists {
+        let mut probe = current.clone();
+        probe.slice_type = SliceKind::P;
+        probe.num_ref_idx_l0_active = l0_active;
+        probe.num_ref_idx_l1_active = l1_active;
+        dpb.default_ref_lists_for(&probe)
+    }
+
     /// A synthetic reference picture cloned from the clip's shape for the DPB
     /// eviction tests (identity and marking overridden; params are the clip's).
     fn dpb_picture(frame_num: u32, poc: i32) -> PictureInfo {
@@ -4523,7 +4541,7 @@ mod tests {
                 .unwrap();
         }
         let current = dpb_picture(3, 6);
-        let lists = dpb.default_ref_lists(3, 1, 0);
+        let lists = p_lists(&dpb, &current, 1, 0);
         assert_eq!(lists.l0.len(), 1);
         assert_eq!(lists.l0[0].frame_num, 2, "only the newest is listed");
         make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
@@ -4552,7 +4570,7 @@ mod tests {
         dpb.apply_picture(&dpb_picture(1, 0)).unwrap();
         dpb.apply_picture(&dpb_picture(2, 2)).unwrap();
         let current = dpb_picture(3, 6);
-        let lists = dpb.default_ref_lists(3, 1, 0);
+        let lists = p_lists(&dpb, &current, 1, 0);
         assert_eq!(lists.l0[0].frame_num, 2, "only frame 2 is listed");
         make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
         assert!(
@@ -4578,7 +4596,7 @@ mod tests {
         transient.nal_ref_idc = 0;
         dpb.apply_picture(&transient).unwrap();
         let current = dpb_picture(3, 6);
-        let lists = dpb.default_ref_lists(3, 2, 0);
+        let lists = p_lists(&dpb, &current, 2, 0);
         assert_eq!(lists.l0.len(), 2, "both short-term occupants are listed");
         make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
         let slot = dpb.apply_picture(&current).unwrap();
@@ -4603,7 +4621,7 @@ mod tests {
             abs_diff_pic_num_minus1: 2,
             long_term_pic_num: 0,
         }];
-        let lists = dpb.default_ref_lists(3, 1, 0);
+        let lists = p_lists(&dpb, &current, 1, 0);
         assert_eq!(lists.l0[0].frame_num, 2, "only frame 2 is listed");
         make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
         assert_eq!(
@@ -4629,7 +4647,7 @@ mod tests {
         dpb.apply_picture(&dpb_picture(0, 0)).unwrap();
         dpb.apply_picture(&dpb_picture(1, 2)).unwrap();
         let current = dpb_picture(2, 4);
-        let lists = dpb.default_ref_lists(2, 2, 2);
+        let lists = p_lists(&dpb, &current, 2, 2);
         assert_eq!(lists.l0.len(), 2, "both occupants listed");
         assert!(
             matches!(
@@ -4744,17 +4762,16 @@ mod tests {
         )
         .ok()?;
         let mut hashes = Vec::new();
-        let mut pts = 0i64;
-        for sample in samples {
+        for (index, sample) in samples.iter().enumerate() {
             if hashes.len() >= count {
                 break;
             }
+            let pts = index as i64;
             let mut status = decoder.send(sample, pts);
             if status == crate::media::AGAIN {
                 while matches!(decoder.receive(), crate::media::Received::Frame(_)) {}
                 status = decoder.send(sample, pts);
             }
-            pts += 1;
             if status < 0 {
                 return None;
             }

@@ -4,7 +4,9 @@
 //! `frame_num` range on packet loss with Moonlight RFI semantics. Long-term references pin
 //! their slot until MMCO marking, `invalidate_range`, replacement marking, or an IDR clears
 //! them. Pure data structure — slot indices are what Phase 2 maps onto Vulkan DPB images or
-//! DXVA/VA-API surface indices.
+//! DXVA/VA-API surface indices. Default reference lists are built only by
+//! `default_ref_lists_for` (the spec P/B lists for the picture's slice type,
+//! truncated to its signalled active counts); there is no legacy list builder.
 //!
 //! Frame numbers are the coded `frame_num` values (modulo `MaxFrameNum`): `slot_of` resolves
 //! a wrapped value to the most recent occupant, and `invalidate_range` compares linearly
@@ -281,27 +283,18 @@ impl Dpb {
 
     /// The P/SP path (§8.2.4.2.1): list 0 is short-term pictures by descending PicNum
     /// (wrap-adjusted against `current_frame_num`) then long-term pictures by ascending
-    /// LongTermPicNum. The returned list 1 keeps the legacy ascending-POC order for the
-    /// deprecated `default_ref_lists` shim; `default_ref_lists_for` discards it.
-    fn p_ref_lists(&self, current_frame_num: u32, l0_active: u32, l1_active: u32) -> RefLists {
+    /// LongTermPicNum, truncated to `l0_active`.
+    fn p_list0(&self, current_frame_num: u32, l0_active: u32) -> Vec<RefFrame> {
         let mut short_term = self.short_term_refs();
         let long_term = self.long_term_refs();
         short_term
             .sort_by_key(|r| std::cmp::Reverse(self.pic_num_f(r.frame_num, current_frame_num)));
-        let l0: Vec<RefFrame> = short_term
+        short_term
             .iter()
             .chain(long_term.iter())
             .take(l0_active as usize)
             .copied()
-            .collect();
-        short_term.sort_by_key(|r| r.poc);
-        let l1: Vec<RefFrame> = short_term
-            .iter()
-            .chain(long_term.iter())
-            .take(l1_active as usize)
-            .copied()
-            .collect();
-        RefLists { l0, l1 }
+            .collect()
     }
 
     /// Default reference lists for `info` (frame pictures): P/SP per §8.2.4.2.1 (list 0
@@ -318,7 +311,7 @@ impl Dpb {
         let l1_active = u32::from(info.num_ref_idx_l1_active) as usize;
         match info.slice_type {
             SliceKind::P | SliceKind::Sp => RefLists {
-                l0: self.p_ref_lists(info.frame_num, l0_active as u32, 0).l0,
+                l0: self.p_list0(info.frame_num, l0_active as u32),
                 l1: Vec::new(),
             },
             SliceKind::B => {
@@ -363,21 +356,6 @@ impl Dpb {
             }
             SliceKind::I | SliceKind::Si => RefLists::default(),
         }
-    }
-
-    /// Deprecated: legacy default lists retained for existing callers until they switch
-    /// to `default_ref_lists_for`. Delegates to the P path (§8.2.4.2.1 list 0:
-    /// short-term by descending PicNum, then long-term by ascending LongTermPicNum), so
-    /// list-0 behaviour is unchanged; list 1 keeps its legacy ascending-POC order (the
-    /// spec defines no list 1 for P/SP slices). Invalidated and transient slots never
-    /// appear.
-    pub fn default_ref_lists(
-        &self,
-        current_frame_num: u32,
-        l0_active: u32,
-        l1_active: u32,
-    ) -> RefLists {
-        self.p_ref_lists(current_frame_num, l0_active, l1_active)
     }
 
     /// `max_long_term_frame_idx_plus1` as last signalled by MMCO ops 4/5 (0 = none allowed).
@@ -728,7 +706,10 @@ mod tests {
             "inverted range frees nothing"
         );
         // Invalidated slots drop out of reference lists.
-        let lists = dpb.default_ref_lists(5, 8, 8);
+        let mut current = info(5, 5);
+        current.num_ref_idx_l0_active = 8;
+        current.num_ref_idx_l1_active = 8;
+        let lists = dpb.default_ref_lists_for(&current);
         assert!(
             lists
                 .l0
@@ -1010,19 +991,27 @@ mod tests {
         }
         assert!(dpb.mark_long_term(1, 0));
         // Current picture is frame 4: L0 = short-term descending PicNum (3, 2, 0), then LTR.
-        let lists = dpb.default_ref_lists(4, 4, 4);
+        let mut current = info(4, 8);
+        current.num_ref_idx_l0_active = 4;
+        current.num_ref_idx_l1_active = 4;
+        let lists = dpb.default_ref_lists_for(&current);
         let l0: Vec<u32> = lists.l0.iter().map(|r| r.frame_num).collect();
         assert_eq!(l0, [3, 2, 0, 1]);
         assert_eq!(lists.l0[3].long_term_frame_idx, Some(0));
         // Truncation to the slice header's active count.
-        assert_eq!(dpb.default_ref_lists(4, 2, 0).l0.len(), 2);
+        current.num_ref_idx_l0_active = 2;
+        current.num_ref_idx_l1_active = 0;
+        assert_eq!(dpb.default_ref_lists_for(&current).l0.len(), 2);
         // Non-reference (transient) pictures never enter the lists.
         let mut transient = info(9, 99);
         transient.is_reference = false;
         transient.nal_ref_idc = 0;
         dpb.apply_picture(&transient).unwrap();
+        let mut later = info(10, 20);
+        later.num_ref_idx_l0_active = 8;
+        later.num_ref_idx_l1_active = 8;
         assert!(
-            dpb.default_ref_lists(10, 8, 8)
+            dpb.default_ref_lists_for(&later)
                 .l0
                 .iter()
                 .all(|r| r.frame_num != 9)
@@ -1059,8 +1048,6 @@ mod tests {
         assert_eq!(lists.l0[3].long_term_frame_idx, Some(0));
         assert_eq!(lists.l0[4].long_term_frame_idx, Some(2));
         assert!(lists.l1.is_empty(), "P slices have no list 1 (§8.2.4.2.1)");
-        // The deprecated shim keeps the same list 0 via the P path.
-        assert_eq!(frames(&dpb.default_ref_lists(5, 8, 8).l0), [4, 2, 0, 3, 1]);
         // Truncation to the active count.
         current.num_ref_idx_l0_active = 1;
         assert_eq!(frames(&dpb.default_ref_lists_for(&current).l0), [4]);
