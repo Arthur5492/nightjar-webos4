@@ -602,7 +602,7 @@ impl VideoTexture {
     ) -> bool {
         #[cfg(target_os = "linux")]
         {
-            return self.upload_vk_linux(renderer, lease, meta);
+            self.upload_vk_linux(renderer, lease, meta)
         }
         #[cfg(not(target_os = "linux"))]
         {

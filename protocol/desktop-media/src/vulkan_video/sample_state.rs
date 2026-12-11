@@ -479,8 +479,9 @@ pub fn sampled_pass_actions(evicted: bool, had_sampled: bool, sampled_hit: bool)
 /// plus the session's output/display ring (`slots + 2`). With the session-side DPB cap of 60
 /// that is 62 output images, inside the presenter's `WRAPPED_LIMIT` of 64 for one session —
 /// the cache only stays bounded across sessions because a generation change evicts the dead
-/// session's entries (`should_evict_native_generation`).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// session's entries (`should_evict_native_generation`). Test-only arithmetic: the presenter
+/// itself never needs the count, only the cap it checks entries against.
+#[cfg(test)]
 pub(super) fn native_output_count(dpb_slots: usize) -> usize {
     dpb_slots + 2
 }

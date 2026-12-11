@@ -66,8 +66,10 @@ struct VkWrapped {
 struct NativeWrapped {
     textures: [*mut SDL_GPUTexture; 2],
     /// Non-optional by construction: `wrap_native` refuses a lease without a slot handle
-    /// before making any texture, so an entry without this keep-alive cannot exist.
-    slot: Arc<PictureSlot>,
+    /// before making any texture, so an entry without this keep-alive cannot exist. Held
+    /// unread (like `Wrapped::_import`): its drop, once the textures are released and the
+    /// GPU idle, is what finally destroys the image.
+    _slot: Arc<PictureSlot>,
     generation: u64,
 }
 
@@ -252,23 +254,34 @@ struct Queue<'a> {
     unlock_frame: FrameLock,
 }
 
-/// Records `barriers` in `commands` and submits it on `queue` under `lock`, waiting `waits`,
-/// signaling `signals` and `fence` (the empty submission that keeps an unsubmitted `fence`
-/// signalled, as `Queue::submit` did).
+/// The semaphore waits, signals and fence of one barrier submission (`submit_barriers`).
+struct BarrierSubmit<'a> {
+    waits: &'a [vk::SemaphoreSubmitInfo],
+    signals: &'a [vk::SemaphoreSubmitInfo],
+    fence: vk::Fence,
+}
+
+/// Records `barriers` in `commands` and submits it on `queue` under `lock`, waiting and
+/// signaling `submit`'s semaphores and `submit.fence` (the empty submission that keeps an
+/// unsubmitted `fence` signalled, as `Queue::submit` did).
 ///
 /// # Safety
-/// `device`, `queue`, `commands` and `fence` must belong to one live Vulkan device, `commands`
-/// owned by this submission, and the semaphores valid timeline semaphores of the device.
+/// `device`, `queue`, `commands` and `submit.fence` must belong to one live Vulkan device,
+/// `commands` owned by this submission, and the semaphores valid timeline semaphores of
+/// the device.
 unsafe fn submit_barriers(
     device: &ash::Device,
     queue: vk::Queue,
     lock: *mut SDL_Mutex,
     commands: vk::CommandBuffer,
     barriers: &[vk::ImageMemoryBarrier2],
-    waits: &[vk::SemaphoreSubmitInfo],
-    signals: &[vk::SemaphoreSubmitInfo],
-    fence: vk::Fence,
+    submit: BarrierSubmit<'_>,
 ) -> Result<(), String> {
+    let BarrierSubmit {
+        waits,
+        signals,
+        fence,
+    } = submit;
     // SAFETY: Caller guarantees `commands`, `barriers`, `waits`, `signals`, and `fence` belong to `device`.
     unsafe {
         device
@@ -331,9 +344,11 @@ impl Queue<'_> {
                 self.lock,
                 commands,
                 barriers,
-                waits,
-                signals,
-                fence,
+                BarrierSubmit {
+                    waits,
+                    signals,
+                    fence,
+                },
             )
         }
     }
@@ -634,9 +649,11 @@ impl SampleGpu for VkQueue<'_> {
                 self.lock,
                 self.slots[slot].acquire,
                 &barriers,
-                &waits,
-                &[],
-                vk::Fence::null(),
+                BarrierSubmit {
+                    waits: &waits,
+                    signals: &[],
+                    fence: vk::Fence::null(),
+                },
             );
             (self.unlock_frame)(self.frames, self.incoming);
             if result.is_ok() {
@@ -676,9 +693,11 @@ impl SampleGpu for VkQueue<'_> {
                 self.lock,
                 self.slots[slot].release,
                 &barriers,
-                &[],
-                &signals,
-                self.slots[slot].fence,
+                BarrierSubmit {
+                    waits: &[],
+                    signals: &signals,
+                    fence: self.slots[slot].fence,
+                },
             );
             if result.is_ok() {
                 for index in 0..sources {
@@ -817,9 +836,11 @@ impl SampleGpu for NativeQueue<'_> {
                 self.lock,
                 self.slots[slot].acquire,
                 &[barrier],
-                &waits,
-                &[],
-                vk::Fence::null(),
+                BarrierSubmit {
+                    waits: &waits,
+                    signals: &[],
+                    fence: vk::Fence::null(),
+                },
             )
         };
         if result.is_ok() {
@@ -849,9 +870,11 @@ impl SampleGpu for NativeQueue<'_> {
                 self.lock,
                 self.slots[slot].release,
                 &[barrier],
-                &[],
-                &[],
-                self.slots[slot].fence,
+                BarrierSubmit {
+                    waits: &[],
+                    signals: &[],
+                    fence: self.slots[slot].fence,
+                },
             )
         }
     }
@@ -1072,9 +1095,7 @@ impl Planes {
             if !self.probe_vk_video(images, separate) {
                 return None;
             }
-            let Some(textures) = self.wrap_vk_video(frame, images, separate) else {
-                return None;
-            };
+            let textures = self.wrap_vk_video(frame, images, separate)?;
             let held = av_frame_clone(frame);
             if held.is_null() {
                 return None;
@@ -1337,7 +1358,7 @@ impl Planes {
         // SAFETY: Caller guarantees `self.gpu` is live and `image` belongs to `self.gpu`'s Vulkan device.
         unsafe {
             let mut textures = [ptr::null_mut(); 2];
-            for plane in 0..2 {
+            for (plane, texture) in textures.iter_mut().enumerate() {
                 let (width, height) = self.plane_size(plane);
                 let props = SDL_CreateProperties();
                 SDL_SetNumberProperty(
@@ -1345,7 +1366,7 @@ impl Planes {
                     TEXTURE_IMAGE_PROPERTY.as_ptr(),
                     image.as_raw() as i64,
                 );
-                textures[plane] = SDL_CreateGPUTexture(
+                *texture = SDL_CreateGPUTexture(
                     self.gpu,
                     &SDL_GPUTextureCreateInfo {
                         r#type: SDL_GPU_TEXTURETYPE_2D,
@@ -1389,7 +1410,7 @@ impl Planes {
                 key,
                 NativeWrapped {
                     textures,
-                    slot,
+                    _slot: slot,
                     generation: lease.generation(),
                 },
             );
@@ -1719,35 +1740,38 @@ impl Planes {
                 return false;
             }
             // Ended sampling: no sampled native picture is held any more (the fence waits
-            // in `finish` dropped its lease), so every stale entry is safe to evict.
-            let Some(sampling) = self.sampling.as_mut() else {
-                return false;
-            };
-            // Single-image probe answers (native pictures, and multi-planar FFmpeg
-            // ones) of the dead session cannot outlive a generation change: their
-            // handles — cached textures' images and images only ever probed — may be
-            // recycled by the new session's images. This runs even when no entry is
-            // stale (a session whose wraps all failed still probed its images).
-            // Dropping a multi-planar FFmpeg answer costs one reprobe of that pair.
-            sampling.vk_probe.retain(|&(_, second), _| second != 0);
-            let stale_keys = native_eviction_keys(
-                sampling
-                    .native_wrapped
-                    .iter()
-                    .map(|(&key, wrapped)| (key, wrapped.generation)),
-                next_generation,
-            );
-            if stale_keys.is_empty() {
-                sampling.native_generation = Some(next_generation);
-                return true;
-            }
+            // in `finish` dropped its lease), so every stale entry is safe to evict. The
+            // `sampling` borrow lives in this block only; below, the stale entries (still
+            // holding their slot Arcs) are released while `self.gpu` is used directly.
             let mut stale = HashMap::new();
-            for key in &stale_keys {
-                if let Some(wrapped) = sampling.native_wrapped.remove(key) {
-                    stale.insert(*key, wrapped);
+            {
+                let Some(sampling) = self.sampling.as_mut() else {
+                    return false;
+                };
+                // Single-image probe answers (native pictures, and multi-planar FFmpeg
+                // ones) of the dead session cannot outlive a generation change: their
+                // handles — cached textures' images and images only ever probed — may be
+                // recycled by the new session's images. This runs even when no entry is
+                // stale (a session whose wraps all failed still probed its images).
+                // Dropping a multi-planar FFmpeg answer costs one reprobe of that pair.
+                sampling.vk_probe.retain(|&(_, second), _| second != 0);
+                let stale_keys = native_eviction_keys(
+                    sampling
+                        .native_wrapped
+                        .iter()
+                        .map(|(&key, wrapped)| (key, wrapped.generation)),
+                    next_generation,
+                );
+                if stale_keys.is_empty() {
+                    sampling.native_generation = Some(next_generation);
+                    return true;
+                }
+                for key in &stale_keys {
+                    if let Some(wrapped) = sampling.native_wrapped.remove(key) {
+                        stale.insert(*key, wrapped);
+                    }
                 }
             }
-            drop(sampling);
             for wrapped in stale.values() {
                 for texture in wrapped.textures {
                     if !texture.is_null() {
