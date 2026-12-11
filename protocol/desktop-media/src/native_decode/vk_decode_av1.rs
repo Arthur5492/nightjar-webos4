@@ -47,8 +47,9 @@
 //! slot mirror: the reference frame's `frame_type`, order hint and saved
 //! order hints plus its `disable_frame_end_update_cdf`/`segmentation_enabled`
 //! flags are recorded when the reference was refreshed; `RefFrameSignBias` is
-//! the reference picture's own stored sign-bias mask bit for its slot (stored
-//! at refresh, as FFmpeg stores `ref_frame_sign_bias_mask` per picture).
+//! a bitmask: active references pass the reference picture's whole stored
+//! `ref_frame_sign_bias_mask`, the setup slot the current frame's mask (as
+//! FFmpeg's vulkan_av1.c does).
 //!
 //! Bitstream packing: the frame-header OBU is packed first at offset 0
 //! (`frame_header_offset`), then each standalone tile-group OBU verbatim in
@@ -269,12 +270,6 @@ fn sign_bias_mask(frame: &Av1FrameInfo) -> u8 {
         )
 }
 
-/// The sign bias a reference entry hands the driver: the stored mask's bit for
-/// the AV1 slot naming the reference picture.
-fn stored_sign_bias(mask: u8, av1_slot: usize) -> u8 {
-    (mask >> av1_slot) & 1
-}
-
 /// The layout a pooled image enters at session open: DPB images are bound as
 /// reference/setup slots, so they sit in `VIDEO_DECODE_DPB_KHR`; distinct output
 /// images are decode destinations, so they sit in `VIDEO_DECODE_DST_KHR`.
@@ -286,9 +281,26 @@ fn pool_initial_layout(is_dpb: bool) -> vk::ImageLayout {
     }
 }
 
+/// One active reference's std reference info from its tracked slot entry.
+/// `RefFrameSignBias` is the entry's whole stored mask (bit i = that picture's
+/// `RefFrameSignBias[i]`), exactly as FFmpeg passes each reference picture's
+/// `ref_frame_sign_bias_mask` — never a single extracted bit.
+fn build_reference_info(entry: &Av1SlotEntry) -> StdVideoDecodeAV1ReferenceInfo {
+    let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeAV1ReferenceInfoFlags>() };
+    flags.set_disable_frame_end_update_cdf(u32::from(entry.disable_frame_end_update_cdf));
+    flags.set_segmentation_enabled(u32::from(entry.segmentation_enabled));
+    StdVideoDecodeAV1ReferenceInfo {
+        flags,
+        frame_type: entry.frame_type,
+        RefFrameSignBias: entry.ref_frame_sign_bias_mask,
+        OrderHint: entry.order_hint as u8,
+        SavedOrderHints: entry.saved_order_hints,
+    }
+}
+
 /// The setup reference slot's std reference info for the current picture: the
 /// same fields `Av1SlotMirror::apply_refresh` stores for a refreshed slot, with
-/// a zero sign bias (the picture against itself).
+/// the current frame's whole sign-bias mask (FFmpeg's setup-slot convention).
 fn build_setup_reference_info(frame: &Av1FrameInfo) -> StdVideoDecodeAV1ReferenceInfo {
     let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeAV1ReferenceInfoFlags>() };
     flags.set_disable_frame_end_update_cdf(u32::from(frame.disable_frame_end_update_cdf));
@@ -296,7 +308,7 @@ fn build_setup_reference_info(frame: &Av1FrameInfo) -> StdVideoDecodeAV1Referenc
     StdVideoDecodeAV1ReferenceInfo {
         flags,
         frame_type: frame_type_raw(frame.frame_type),
-        RefFrameSignBias: 0,
+        RefFrameSignBias: sign_bias_mask(frame),
         OrderHint: frame.order_hint as u8,
         SavedOrderHints: order_hints_u8(frame),
     }
@@ -2268,10 +2280,9 @@ impl Session {
         let ref_names = self.slot_mirror.resolve_ref_names(&info.frame);
         let ref_dpbs = self.slot_mirror.reference_dpbs(&info.frame);
         let setup_dpb = self.slot_mirror.allocate(&info.frame, &ref_dpbs)?;
-        // Reference infos, one per distinct DPB image, in name order. The
-        // sign bias is the reference picture's own stored mask bit for its
-        // slot (stored at refresh), not this frame's relation to it; the rest
-        // is likewise the reference's tracked state.
+        // Reference infos, one per distinct DPB image, in name order, each
+        // from the reference picture's tracked entry — including its whole
+        // stored sign-bias mask (see `build_reference_info`).
         let mut std_references: Vec<StdVideoDecodeAV1ReferenceInfo> = Vec::new();
         let mut dpb_slot_infos: Vec<vk::VideoDecodeAV1DpbSlotInfoKHR> = Vec::new();
         let mut resources: Vec<vk::VideoPictureResourceInfoKHR<'static>> = Vec::new();
@@ -2288,16 +2299,7 @@ impl Session {
                 .slot_mirror
                 .entry(av1_slot)
                 .expect("a resolved reference slot is tracked");
-            let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeAV1ReferenceInfoFlags>() };
-            flags.set_disable_frame_end_update_cdf(u32::from(entry.disable_frame_end_update_cdf));
-            flags.set_segmentation_enabled(u32::from(entry.segmentation_enabled));
-            std_references.push(StdVideoDecodeAV1ReferenceInfo {
-                flags,
-                frame_type: entry.frame_type,
-                RefFrameSignBias: stored_sign_bias(entry.ref_frame_sign_bias_mask, av1_slot),
-                OrderHint: entry.order_hint as u8,
-                SavedOrderHints: entry.saved_order_hints,
-            });
+            std_references.push(build_reference_info(entry));
             dpb_slot_infos.push(vk::VideoDecodeAV1DpbSlotInfoKHR::default());
         }
         let mut slots: Vec<vk::VideoReferenceSlotInfoKHR> = Vec::new();
@@ -2794,7 +2796,11 @@ mod tests {
         let (_au, info) = first_picture();
         let frame = &info.frame;
         let reference = build_setup_reference_info(frame);
-        assert_eq!(reference.RefFrameSignBias, 0, "the picture against itself");
+        assert_eq!(
+            reference.RefFrameSignBias,
+            sign_bias_mask(frame),
+            "the setup slot carries the current frame's whole mask"
+        );
         assert_eq!(reference.OrderHint, frame.order_hint as u8);
         assert_eq!(reference.SavedOrderHints, order_hints_u8(frame));
         assert_eq!(
@@ -2824,25 +2830,29 @@ mod tests {
     }
 
     #[test]
-    fn sign_bias_is_stored_at_refresh_and_read_from_the_entry() {
+    fn sign_bias_masks_pass_whole_to_active_and_setup_infos() {
         let (_au, info) = first_picture();
         let mut frame = info.frame.clone();
-        frame.ref_frame_sign_bias = [false, false, true, false, false, false, false, false];
-        assert_eq!(sign_bias_mask(&frame), 0b0000_0100);
+        // GOLDEN | ALTREF | BWDREF (reference names 1, 2, 3): a multi-bit mask.
+        frame.ref_frame_sign_bias = [false, true, true, true, false, false, false, false];
+        let mask = sign_bias_mask(&frame);
+        assert_eq!(mask, 0b0000_1110);
         let mut mirror = Av1SlotMirror::new(4);
         mirror.apply_refresh(&frame, 2);
         let entry = mirror.entry(2).expect("the picture refreshed slot 2");
-        assert_eq!(entry.ref_frame_sign_bias_mask, 0b0000_0100);
-        // A later current frame whose own bias for name 2 is clear still reads
-        // the reference's stored bit â€” the entry, not the current frame.
+        assert_eq!(entry.ref_frame_sign_bias_mask, mask);
+        // The driver-facing active-reference field is the whole stored mask,
+        // not a single extracted bit - even though a later frame's own
+        // biases differ entirely.
+        assert_eq!(build_reference_info(entry).RefFrameSignBias, mask);
         let mut later = info.frame.clone();
-        later.ref_frame_sign_bias = [false; 8];
-        assert_eq!(stored_sign_bias(entry.ref_frame_sign_bias_mask, 2), 1);
-        assert_eq!(stored_sign_bias(entry.ref_frame_sign_bias_mask, 0), 0);
-        assert!(
-            !later.ref_frame_sign_bias[2],
-            "the later frame's own bias differs; the stored mask wins"
+        later.ref_frame_sign_bias = [true, false, false, false, false, false, false, false];
+        // The setup slot carries the current (later) frame's whole mask.
+        assert_eq!(
+            build_setup_reference_info(&later).RefFrameSignBias,
+            0b0000_0001
         );
+        assert_eq!(build_setup_reference_info(&frame).RefFrameSignBias, mask);
     }
 
     #[test]
