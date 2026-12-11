@@ -28,6 +28,9 @@ sonora = "0.2"
 directories = "6"
 libloading = "0.8"
 ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
+# Phase 1 native decode (native_decode/): pure-Rust parsers only; the crate's
+# backend features (vaapi/v4l2) stay off, its `codec` parsers are the only surface used.
+cros-codecs = "=0.0.6"
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 rusb = { version = "0.9", features = ["vendored"] }

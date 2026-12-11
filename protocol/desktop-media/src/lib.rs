@@ -36,6 +36,7 @@ pub mod linux_video;
 pub mod mac_display;
 pub mod media;
 pub mod mp4;
+pub mod native_decode;
 pub mod network;
 pub mod render_device;
 pub mod sdl;

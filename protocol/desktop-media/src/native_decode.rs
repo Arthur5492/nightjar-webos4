@@ -1,0 +1,172 @@
+//! Phase 1 of the native FFmpeg-free desktop decoders (`docs/designs/30-native-desktop-decoders.md`):
+//! a shared, pure-Rust bitstream layer that future Vulkan Video / D3D11VA / VA-API decoders
+//! consume. It parses access units into codec parameters, per-picture slice info and reference
+//! marking, tracks a strict 0-reorder DPB with Moonlight RFI invalidation and long-term
+//! reference pinning, and extracts HDR10+ / Dolby Vision dynamic metadata straight from SEI/RPU
+//! payloads. No GPU types, no pipeline wiring: later phases feed `PictureInfo` + `dpb` slots to
+//! the hardware session of their choice.
+//!
+//! Route decision (design §2): H.264 SPS/PPS/slice-header parsing is delegated to `cros-codecs`
+//! 0.0.6 (BSD-3-Clause, ChromiumOS Authors; its LICENSE ships with the crate) with default
+//! features only, so no VA-API/V4L2 backend machinery is linked. Verified by probe against the
+//! bundled bench clip: the crate builds under the pinned toolchain as a dependency of this
+//! edition-2024 workspace, parses the clip's parameter sets and slice headers, and survives
+//! every truncated prefix of the first access unit without panicking. POC derivation is *not*
+//! taken from the crate (it computes final POC only inside its reorder-capable DPB); `poc`
+//! re-derives it with the stateless semantics those decoder paths use. HEVC and AV1 deliberately
+//! stay `UnsupportedPhase1` for this phase: the brief permits it, the HEVC parser panics on a
+//! slice NAL shorter than its header (parser.rs `data[hdr_len..]`), and AV1's order-hint/ref-slot
+//! picture model does not fit the H.264-shaped `frame_num` fields yet. Phase 2 adopts those
+//! parsers behind the same `PictureInfo` shape once a Vulkan consumer exists.
+//!
+//! What Phase 2 (Vulkan Video) still needs from this layer: the remaining SPS/PPS session
+//! fields are already mirrored in `H264Params` for everything except scaling lists, VUI detail
+//! and PPS slice-group/extension data (all still readable from the `cros-codecs` types the
+//! parser keeps); `StdVideoDecodeH264PictureInfo` ref-list *modifications* are carried through
+//! but only default list construction lives in `dpb` so far; HEVC/AV1 picture info (RPS,
+//! order hints) is the documented `UnsupportedPhase1` gap.
+
+pub mod dpb;
+pub mod framing;
+pub mod h264;
+pub mod hdr;
+pub mod poc;
+pub mod types;
+
+pub use dpb::{Dpb, DpbError, RefFrame, RefLists};
+pub use framing::NalUnit;
+pub use hdr::{DolbyVisionRaw, SeiMetadata};
+pub use poc::{Poc, PocState};
+pub use types::{
+    Codec, CodecParams, H264Params, MmcoOp, ParseError, PictureInfo, RefMarking,
+    RefPicListModification, SliceInfo, SliceKind,
+};
+
+/// Stateful access-unit parser for the native decoders. One instance per stream; H.264
+/// parameter-set and POC state carry across access units, matching how a hardware decoder
+/// session consumes them.
+#[derive(Debug, Default)]
+pub struct Parser {
+    h264: h264::H264Parser,
+}
+
+impl Parser {
+    /// A parser with no stream state yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parses one access unit (Annex B for H.264/HEVC, OBU stream for AV1) into its picture
+    /// info. HEVC and AV1 return [`ParseError::UnsupportedPhase1`] until Phase 2 wires their
+    /// parsers in; malformed H.264 returns `Err` and never panics.
+    pub fn parse_access_unit(
+        &mut self,
+        codec: Codec,
+        au: &[u8],
+    ) -> Result<PictureInfo, ParseError> {
+        match codec {
+            Codec::H264 => self.h264.parse_access_unit(au),
+            Codec::Hevc | Codec::Av1 => Err(ParseError::UnsupportedPhase1(codec)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::latency_bench::{AV1_CLIP, H264_CLIP, HEVC_CLIP};
+
+    #[test]
+    fn every_h264_clip_access_unit_parses_with_monotonic_frame_and_poc() {
+        let clip = crate::mp4::read(H264_CLIP).unwrap();
+        assert_eq!(clip.codec, crate::mp4::Codec::H264);
+        let mut parser = Parser::new();
+        let mut prev: Option<(u32, i32)> = None;
+        for (index, au) in clip.samples.iter().enumerate() {
+            let info = parser
+                .parse_access_unit(Codec::H264, au)
+                .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+            assert_eq!(info.codec, Codec::H264);
+            assert_eq!(
+                (info.params.display_width, info.params.display_height),
+                (1920, 1080),
+                "AU {index}"
+            );
+            assert_eq!(info.params.profile_idc, 100, "AU {index}: High profile");
+            assert_eq!(
+                info.is_idr,
+                index == 0,
+                "AU {index}: only the first picture is an IDR"
+            );
+            if let Some((prev_frame_num, prev_poc)) = prev {
+                // log2_max_frame_num_minus4 = 0 in this clip, so frame_num wraps at 16.
+                assert_eq!(
+                    info.frame_num,
+                    (prev_frame_num + 1) % 16,
+                    "AU {index} frame_num"
+                );
+                assert!(
+                    info.poc > prev_poc,
+                    "AU {index} poc {} must follow {prev_poc}",
+                    info.poc
+                );
+            }
+            assert!(!info.slices.is_empty(), "AU {index} has slice data");
+            for slice in &info.slices {
+                assert!(
+                    slice.nal_range.start < slice.nal_range.end,
+                    "AU {index} slice range"
+                );
+                assert!(
+                    slice.nal_range.end <= au.len(),
+                    "AU {index} slice range inside the AU"
+                );
+                assert!(
+                    slice.first_mb_in_slice < 8160,
+                    "AU {index} first macroblock in range"
+                );
+            }
+            prev = Some((info.frame_num, info.poc));
+        }
+        assert_eq!(
+            prev.map(|(_, poc)| poc),
+            Some(46),
+            "24 pictures at POC step 2 from 0"
+        );
+    }
+
+    #[test]
+    fn hevc_and_av1_are_explicitly_unsupported_for_this_phase() {
+        let mut parser = Parser::new();
+        for (data, codec) in [(HEVC_CLIP, Codec::Hevc), (AV1_CLIP, Codec::Av1)] {
+            let clip = crate::mp4::read(data).unwrap();
+            for au in &clip.samples {
+                assert_eq!(
+                    parser.parse_access_unit(codec, au),
+                    Err(ParseError::UnsupportedPhase1(codec)),
+                    "{codec:?} stays UnsupportedPhase1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_prefix_of_the_first_h264_access_unit_panics() {
+        let clip = crate::mp4::read(H264_CLIP).unwrap();
+        let au = &clip.samples[0];
+        // Every prefix length: Ok or Err are both fine, a panic is not. The parser state is
+        // rebuilt per prefix because a truncated stream legitimately desynchronises it.
+        for len in 0..=au.len() {
+            let mut parser = Parser::new();
+            let _ = parser.parse_access_unit(Codec::H264, &au[..len]);
+        }
+        for (data, codec) in [(HEVC_CLIP, Codec::Hevc), (AV1_CLIP, Codec::Av1)] {
+            let clip = crate::mp4::read(data).unwrap();
+            let au = &clip.samples[0];
+            for len in (0..=au.len()).step_by(997) {
+                let mut parser = Parser::new();
+                let _ = parser.parse_access_unit(codec, &au[..len]);
+            }
+        }
+    }
+}
