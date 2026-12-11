@@ -6,6 +6,15 @@
 //! coordinates, normalised reference marking, and the POC from `poc.rs` (the crate computes
 //! final POC only inside its reorder-oriented DPB, so the value is derived here). Probe
 //! evidence for the route decision lives in `native_decode.rs`'s header.
+//!
+//! Panic guards (the workspace is `panic = "abort"`): cros's `visible_rectangle` already
+//! returns `max` as the cropped extent (`coded - left - right`, the convention its own
+//! VA-API backend uses at `decoder/stateless/h264/vaapi.rs:111`), so this module recomputes
+//! the display size with checked arithmetic instead of `max - min` (which double-subtracts
+//! the left/top crop and can underflow). And cros's type-1 POC path sums up to 254 unbounded
+//! `read_se` offsets in `i32` (`parser.rs:2073-2081`, debug panic / release wrap on overflow),
+//! so `validate_sps_pic_order_cnt_cycle` pre-scans the SPS and rejects a cycle whose
+//! partial sums would overflow before cros sees it.
 
 use std::io::Cursor;
 
@@ -86,6 +95,13 @@ impl H264Parser {
             };
             match nalu.header.type_ {
                 NaluType::Sps => {
+                    // Bounded type-1 POC pre-validation before cros sums the cycle
+                    // offsets in i32 (see the module header).
+                    let payload = nalu
+                        .as_ref()
+                        .get(1..)
+                        .ok_or_else(|| ParseError::Malformed("truncated SPS NAL unit".into()))?;
+                    validate_sps_pic_order_cnt_cycle(payload)?;
                     self.cros
                         .parse_sps(&nalu)
                         .map_err(|e| ParseError::Malformed(brief(e)))?;
@@ -256,7 +272,7 @@ impl H264Parser {
             .cros
             .get_sps(pps.seq_parameter_set_id)
             .ok_or(ParseError::MissingParameterSets)?;
-        let params = build_params(sps, pps);
+        let params = build_params(sps, pps)?;
         if self.sequence_sps_id
             != Some(params.h264.as_ref().expect("h264 params just built").sps_id)
         {
@@ -291,6 +307,186 @@ fn brief(error: String) -> String {
     error.chars().take(160).collect()
 }
 
+fn malformed(message: &str) -> ParseError {
+    ParseError::Malformed(message.into())
+}
+
+/// Strips emulation-prevention bytes exactly as cros's `BitReader` does
+/// (`bitstream_utils.rs` `move_to_next_byte`): a `0x03` following two emitted zero
+/// bytes is dropped, and suppression of the next check is reset via `0xffff`.
+fn h264_rbsp(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len());
+    let mut prev_two_bytes: u16 = 0xffff;
+    let mut index = 0usize;
+    while index < payload.len() {
+        let mut byte = payload[index];
+        index += 1;
+        if prev_two_bytes == 0 && byte == 0x03 {
+            if index >= payload.len() {
+                break;
+            }
+            byte = payload[index];
+            index += 1;
+            prev_two_bytes = 0xffff;
+        }
+        out.push(byte);
+        prev_two_bytes = (prev_two_bytes << 8) | u16::from(byte);
+    }
+    out
+}
+
+/// MSB-first bit reader over RBSP bytes for the SPS pre-scan; every read is
+/// bounds-checked and `ue`/`se` mirror cros's `BitReader` limits.
+struct SpsBitScan<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SpsBitScan<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_bits(&mut self, count: u32) -> Result<u32, ParseError> {
+        let mut value = 0u32;
+        for _ in 0..count {
+            let byte = self
+                .data
+                .get(self.pos / 8)
+                .ok_or_else(|| malformed("truncated SPS in POC pre-scan"))?;
+            let bit = (byte >> (7 - (self.pos % 8))) & 1;
+            value = (value << 1) | u32::from(bit);
+            self.pos += 1;
+        }
+        Ok(value)
+    }
+
+    fn read_bit(&mut self) -> Result<bool, ParseError> {
+        Ok(self.read_bits(1)? == 1)
+    }
+
+    fn skip_bits(&mut self, count: u32) -> Result<(), ParseError> {
+        self.read_bits(count)?;
+        Ok(())
+    }
+
+    fn read_ue(&mut self) -> Result<u32, ParseError> {
+        let mut leading_zeroes = 0u32;
+        while !self.read_bit()? {
+            leading_zeroes += 1;
+            if leading_zeroes > 31 {
+                return Err(malformed("invalid ue in SPS POC pre-scan"));
+            }
+        }
+        let suffix = self.read_bits(leading_zeroes)?;
+        u32::try_from((1u64 << leading_zeroes) - 1 + u64::from(suffix))
+            .map_err(|_| malformed("ue in SPS POC pre-scan exceeds u32"))
+    }
+
+    fn read_ue_max(&mut self, max: u32) -> Result<u32, ParseError> {
+        let value = self.read_ue()?;
+        if value > max {
+            return Err(malformed("ue in SPS POC pre-scan out of bounds"));
+        }
+        Ok(value)
+    }
+
+    /// Signed Exp-Golomb mirroring cros, with one added safe bound: a codeNum above
+    /// `i32::MAX` is refused, because cros casts it to `i32` with wrap-around, after
+    /// which the mathematical and cros values diverge. Legitimate POC offsets are
+    /// orders of magnitude below this bound.
+    fn read_se(&mut self) -> Result<i32, ParseError> {
+        let code_num = self.read_ue()?;
+        if code_num > i32::MAX as u32 {
+            return Err(malformed("se in SPS POC pre-scan exceeds the safe bound"));
+        }
+        let half = i64::from(code_num / 2);
+        let value = if code_num % 2 == 0 { -half } else { half + 1 };
+        i32::try_from(value).map_err(|_| malformed("se in SPS POC pre-scan exceeds i32"))
+    }
+}
+
+/// Skips one scaling list the way cros's `parse_scaling_list` reads it (only the
+/// bit consumption matters here, including the `use_default` early return).
+fn skip_scaling_list(r: &mut SpsBitScan<'_>, size: usize) -> Result<(), ParseError> {
+    let mut last_scale: i64 = 8;
+    let mut next_scale: i64 = 8;
+    for j in 0..size {
+        if next_scale != 0 {
+            let delta = i64::from(r.read_se()?);
+            // cros: ((last_scale as i32 + delta_scale + 256) % 256) as u8. The
+            // euclidean remainder gives the same u8 for the values involved.
+            next_scale = (last_scale + delta + 256).rem_euclid(256);
+            if j == 0 && next_scale == 0 {
+                return Ok(());
+            }
+        }
+        last_scale = if next_scale == 0 {
+            last_scale
+        } else {
+            next_scale
+        };
+    }
+    Ok(())
+}
+
+/// Pre-validates a SPS's type-1 pic-order-count cycle before cros parses it.
+/// Mirrors cros `parse_sps` syntax up to the cycle (including the high-profile
+/// branch and its scaling lists); for `pic_order_cnt_type == 1` it replays the
+/// `offset_acc` summation with checked `i32` addition and rejects the SPS if a
+/// partial sum would overflow, which is exactly the point cros would panic (debug)
+/// or wrap (release) at `parser.rs:2078`. Other POC types return `Ok` untouched.
+fn validate_sps_pic_order_cnt_cycle(payload: &[u8]) -> Result<(), ParseError> {
+    let rbsp = h264_rbsp(payload);
+    let mut r = SpsBitScan::new(&rbsp);
+    let profile_idc = r.read_bits(8)?;
+    r.skip_bits(8)?; // six constraint-set flags + reserved_zero_2bits
+    r.skip_bits(8)?; // level_idc (cros range-checks it; position only here)
+    r.read_ue_max(31)?; // seq_parameter_set_id
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_format_idc = r.read_ue_max(3)?;
+        if chroma_format_idc == 3 {
+            r.skip_bits(1)?; // separate_colour_plane_flag
+        }
+        r.read_ue_max(6)?; // bit_depth_luma_minus8
+        r.read_ue_max(6)?; // bit_depth_chroma_minus8
+        r.skip_bits(1)?; // qpprime_y_zero_transform_bypass_flag
+        if r.read_bit()? {
+            // seq_scaling_matrix_present_flag
+            for _ in 0..6 {
+                if r.read_bit()? {
+                    skip_scaling_list(&mut r, 16)?;
+                }
+            }
+            let num_8x8 = if chroma_format_idc != 3 { 2 } else { 6 };
+            for _ in 0..num_8x8 {
+                if r.read_bit()? {
+                    skip_scaling_list(&mut r, 64)?;
+                }
+            }
+        }
+    }
+    r.read_ue_max(12)?; // log2_max_frame_num_minus4
+    if r.read_ue_max(2)? != 1 {
+        return Ok(());
+    }
+    r.skip_bits(1)?; // delta_pic_order_always_zero_flag
+    r.read_se()?; // offset_for_non_ref_pic (bounded by read_se, not summed)
+    r.read_se()?; // offset_for_top_to_bottom_field (ditto)
+    let count = r.read_ue_max(254)?;
+    let mut offset_acc: i32 = 0;
+    for _ in 0..count {
+        let offset = r.read_se()?;
+        offset_acc = offset_acc.checked_add(offset).ok_or_else(|| {
+            malformed("H.264 type-1 POC offset cycle overflows i32 (parser panic guard)")
+        })?;
+    }
+    Ok(())
+}
+
 /// The NAL payload's range in AU coordinates, derived from the borrowed backing slice the
 /// cros-codecs `Nalu` was scanned from (the same `au` the cursor reads).
 fn cros_nal_range(au: &[u8], nalu: &Nalu<'_>) -> Result<std::ops::Range<usize>, ParseError> {
@@ -310,18 +506,98 @@ fn cros_nal_range(au: &[u8], nalu: &Nalu<'_>) -> Result<std::ops::Range<usize>, 
     Ok(start..end)
 }
 
+/// Coded picture size from the SPS macroblock counts, checked (the counts are
+/// `u16`, so this cannot actually overflow; the checks keep the no-panic claim
+/// independent of that fact).
+fn coded_size(sps: &cros_codecs::codec::h264::parser::Sps) -> Result<(u32, u32), ParseError> {
+    let width = (u32::from(sps.pic_width_in_mbs_minus1))
+        .checked_add(1)
+        .and_then(|mb| mb.checked_mul(16))
+        .ok_or_else(|| malformed("H.264 coded width overflows u32"))?;
+    let height_factor = if sps.frame_mbs_only_flag { 1 } else { 2 };
+    let height = (u32::from(sps.pic_height_in_map_units_minus1))
+        .checked_add(1)
+        .and_then(|units| units.checked_mul(16))
+        .and_then(|px| px.checked_mul(height_factor))
+        .ok_or_else(|| malformed("H.264 coded height overflows u32"))?;
+    Ok((width, height))
+}
+
+/// Crop units from spec equations 7-19..7-22, mirroring cros's private
+/// `crop_unit_x_y` (including its `(1, 1)` fallback for undefined chroma formats).
+fn crop_units(sps: &cros_codecs::codec::h264::parser::Sps) -> (u32, u32) {
+    let chroma_array_type = if sps.separate_colour_plane_flag {
+        0
+    } else {
+        sps.chroma_format_idc
+    };
+    match chroma_array_type {
+        0 => (1, 2 - u32::from(sps.frame_mbs_only_flag)),
+        _ => {
+            let (sub_width_c, sub_height_c) =
+                match (sps.chroma_format_idc, sps.separate_colour_plane_flag) {
+                    (1, false) => (2, 2),
+                    (2, false) => (2, 1),
+                    (3, false) => (1, 1),
+                    _ => (1, 1),
+                };
+            (
+                sub_width_c,
+                sub_height_c * (2 - u32::from(sps.frame_mbs_only_flag)),
+            )
+        }
+    }
+}
+
+/// Display (visible) size after SPS frame cropping, with checked arithmetic.
+/// cros's `visible_rectangle().max` is already the cropped extent
+/// (`coded - left - right` per axis): its VA-API backend uses `max` directly as
+/// the width/height (`decoder/stateless/h264/vaapi.rs:111`). Computing
+/// `max - min` here double-subtracted the left/top crop and underflowed when
+/// `2 * left + right > coded` (legal when `left + right <= coded`). Crops are
+/// therefore recomputed from the coded size, and an oversize (or zero-result)
+/// crop is refused rather than underflowed. cros's `parse_sps` also validates
+/// crops, but this guard does not rely on it (and never calls the unchecked
+/// `visible_rectangle` subtraction).
+fn display_size(
+    sps: &cros_codecs::codec::h264::parser::Sps,
+    coded_width: u32,
+    coded_height: u32,
+) -> Result<(u32, u32), ParseError> {
+    if !sps.frame_cropping_flag {
+        return Ok((coded_width, coded_height));
+    }
+    let (crop_unit_x, crop_unit_y) = crop_units(sps);
+    let crop_x = sps
+        .frame_crop_left_offset
+        .checked_add(sps.frame_crop_right_offset)
+        .and_then(|offsets| offsets.checked_mul(crop_unit_x))
+        .ok_or_else(|| malformed("H.264 frame crop exceeds the coded size"))?;
+    let crop_y = sps
+        .frame_crop_top_offset
+        .checked_add(sps.frame_crop_bottom_offset)
+        .and_then(|offsets| offsets.checked_mul(crop_unit_y))
+        .ok_or_else(|| malformed("H.264 frame crop exceeds the coded size"))?;
+    let display_width = coded_width
+        .checked_sub(crop_x)
+        .filter(|&width| width > 0)
+        .ok_or_else(|| malformed("H.264 frame crop exceeds the coded size"))?;
+    let display_height = coded_height
+        .checked_sub(crop_y)
+        .filter(|&height| height > 0)
+        .ok_or_else(|| malformed("H.264 frame crop exceeds the coded size"))?;
+    Ok((display_width, display_height))
+}
+
 /// Mirrors the active SPS/PPS into `CodecParams` (owned copies; the cros types stay borrowed
 /// from the parser's registry for Phase 2's remaining session fields).
 fn build_params(
     sps: &cros_codecs::codec::h264::parser::Sps,
     pps: &cros_codecs::codec::h264::parser::Pps,
-) -> CodecParams {
-    let coded_width = (u32::from(sps.pic_width_in_mbs_minus1) + 1) * 16;
-    let coded_height = (if sps.frame_mbs_only_flag { 1 } else { 2 })
-        * (u32::from(sps.pic_height_in_map_units_minus1) + 1)
-        * 16;
-    let visible = sps.visible_rectangle();
-    CodecParams {
+) -> Result<CodecParams, ParseError> {
+    let (coded_width, coded_height) = coded_size(sps)?;
+    let (display_width, display_height) = display_size(sps, coded_width, coded_height)?;
+    Ok(CodecParams {
         codec: Codec::H264,
         profile_idc: u32::from(sps.profile_idc),
         level_idc: sps.level_idc as u32,
@@ -330,8 +606,8 @@ fn build_params(
         bit_depth_chroma: sps.bit_depth_chroma_minus8 + 8,
         coded_width,
         coded_height,
-        display_width: visible.max.x - visible.min.x,
-        display_height: visible.max.y - visible.min.y,
+        display_width,
+        display_height,
         max_num_ref_frames: u32::from(sps.max_num_ref_frames),
         h264: Some(H264Params {
             sps_id: sps.seq_parameter_set_id,
@@ -429,5 +705,264 @@ fn build_params(
             chroma_qp_index_offset: pps.chroma_qp_index_offset,
             second_chroma_qp_index_offset: pps.second_chroma_qp_index_offset,
         }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cros_codecs::codec::h264::parser::Sps;
+
+    /// 4:2:0, frame-MBs-only SPS (crop units 2x2) with the given crop offsets.
+    fn cropped_sps(left: u32, right: u32, top: u32, bottom: u32) -> Sps {
+        let mut sps = Sps::default();
+        sps.chroma_format_idc = 1;
+        sps.frame_mbs_only_flag = true;
+        sps.frame_cropping_flag = true;
+        sps.frame_crop_left_offset = left;
+        sps.frame_crop_right_offset = right;
+        sps.frame_crop_top_offset = top;
+        sps.frame_crop_bottom_offset = bottom;
+        sps
+    }
+
+    #[test]
+    fn display_size_subtracts_each_crop_side_once() {
+        // cros's Rect.max already is coded-minus-crops; the old max-min
+        // computation subtracted the left/top crop a second time.
+        let cases = [
+            // (left, right, top, bottom, expected width, expected height)
+            (10, 0, 0, 0, 1900, 1080),
+            (0, 10, 0, 0, 1900, 1080),
+            (0, 0, 10, 0, 1920, 1060),
+            (0, 0, 0, 10, 1920, 1060),
+            (10, 5, 10, 5, 1890, 1050),
+            // The old underflow case: left alone exceeds max.x
+            // (2*1200 + 0 > 1920), yet left+right fits the coded width.
+            (600, 0, 0, 0, 720, 1080),
+            (0, 0, 400, 0, 1920, 280),
+        ];
+        for (left, right, top, bottom, width, height) in cases {
+            let sps = cropped_sps(left, right, top, bottom);
+            assert_eq!(
+                display_size(&sps, 1920, 1080),
+                Ok((width, height)),
+                "crop L{left} R{right} T{top} B{bottom}"
+            );
+        }
+        // No cropping flag: offsets are ignored entirely.
+        let mut sps = cropped_sps(10, 10, 10, 10);
+        sps.frame_cropping_flag = false;
+        assert_eq!(display_size(&sps, 1920, 1080), Ok((1920, 1080)));
+    }
+
+    #[test]
+    fn display_size_refuses_oversize_zero_and_huge_crops() {
+        // Left+right past the coded width.
+        assert!(matches!(
+            display_size(&cropped_sps(1000, 0, 0, 0), 1920, 1080),
+            Err(ParseError::Malformed(_))
+        ));
+        // Top+bottom past the coded height.
+        assert!(matches!(
+            display_size(&cropped_sps(0, 0, 600, 0), 1920, 1080),
+            Err(ParseError::Malformed(_))
+        ));
+        // Exactly consuming the coded size leaves no picture.
+        assert!(matches!(
+            display_size(&cropped_sps(480, 480, 0, 0), 1920, 1080),
+            Err(ParseError::Malformed(_))
+        ));
+        // A near-u32-max offset must be refused by checked arithmetic, not wrap.
+        assert!(matches!(
+            display_size(&cropped_sps(u32::MAX, 0, 0, 0), 1920, 1080),
+            Err(ParseError::Malformed(_))
+        ));
+        assert!(matches!(
+            display_size(&cropped_sps(0, 0, u32::MAX, 0), 1920, 1080),
+            Err(ParseError::Malformed(_))
+        ));
+    }
+
+    /// MSB-first bit writer for crafting SPS RBSP payloads.
+    #[derive(Default)]
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit_pos: usize,
+    }
+
+    impl BitWriter {
+        fn write_bit(&mut self, bit: bool) {
+            if self.bit_pos / 8 == self.bytes.len() {
+                self.bytes.push(0);
+            }
+            if bit {
+                self.bytes[self.bit_pos / 8] |= 0x80 >> (self.bit_pos % 8);
+            }
+            self.bit_pos += 1;
+        }
+
+        fn write_bits(&mut self, value: u64, count: u32) {
+            for written in 0..count {
+                let shift = count - 1 - written;
+                self.write_bit((value >> shift) & 1 == 1);
+            }
+        }
+
+        fn write_ue(&mut self, code_num: u64) {
+            let value = code_num + 1;
+            let leading_zeroes = 63 - i64::from(value.leading_zeros());
+            debug_assert!(leading_zeroes >= 0);
+            self.write_bits(0, leading_zeroes as u32);
+            self.write_bit(true);
+            self.write_bits(value - (1u64 << leading_zeroes), leading_zeroes as u32);
+        }
+
+        fn write_se(&mut self, value: i64) {
+            let code_num = if value > 0 {
+                (2 * value - 1) as u64
+            } else {
+                (-2 * value) as u64
+            };
+            self.write_ue(code_num);
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.write_bit(true); // rbsp_stop_one_bit
+            while self.bit_pos % 8 != 0 {
+                self.write_bit(false);
+            }
+            self.bytes
+        }
+    }
+
+    /// Inserts emulation-prevention bytes the way an encoder would, so the
+    /// parser-side RBSP stripping sees exactly the crafted RBSP.
+    fn emulation_prevent(rbsp: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rbsp.len() + 2);
+        let mut zero_run = 0usize;
+        for &byte in rbsp {
+            if zero_run >= 2 && byte <= 3 {
+                out.push(0x03);
+                zero_run = 0;
+            }
+            out.push(byte);
+            zero_run = if byte == 0 { zero_run + 1 } else { 0 };
+        }
+        out
+    }
+
+    /// A high-profile SPS payload (after the NAL header, emulation prevention
+    /// inserted) reaching the POC fields; `offsets` are the type-1 cycle.
+    fn crafted_sps_payload(poc_type: u64, offsets: &[i64], scaling_present: bool) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.write_bits(100, 8); // profile_idc (high)
+        w.write_bits(0, 8); // constraint flags + reserved
+        w.write_bits(40, 8); // level_idc
+        w.write_ue(0); // seq_parameter_set_id
+        w.write_ue(1); // chroma_format_idc
+        w.write_ue(0); // bit_depth_luma_minus8
+        w.write_ue(0); // bit_depth_chroma_minus8
+        w.write_bit(false); // qpprime_y_zero_transform_bypass_flag
+        w.write_bit(scaling_present);
+        if scaling_present {
+            // First 4x4 list present (16 zero deltas), the rest absent;
+            // 4:2:0 has two 8x8 lists, both absent.
+            w.write_bit(true);
+            for _ in 0..16 {
+                w.write_se(0);
+            }
+            for _ in 0..5 {
+                w.write_bit(false);
+            }
+            for _ in 0..2 {
+                w.write_bit(false);
+            }
+        }
+        w.write_ue(0); // log2_max_frame_num_minus4
+        w.write_ue(poc_type);
+        if poc_type == 1 {
+            w.write_bit(false); // delta_pic_order_always_zero_flag
+            w.write_se(0); // offset_for_non_ref_pic
+            w.write_se(0); // offset_for_top_to_bottom_field
+            w.write_ue(offsets.len() as u64);
+            for &offset in offsets {
+                w.write_se(offset);
+            }
+        } else {
+            w.write_ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        }
+        emulation_prevent(&w.finish())
+    }
+
+    #[test]
+    fn poc_pre_scan_accepts_benign_type_1_and_type_0() {
+        assert_eq!(
+            validate_sps_pic_order_cnt_cycle(&crafted_sps_payload(1, &[2, -4, 6], false)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_sps_pic_order_cnt_cycle(&crafted_sps_payload(0, &[], false)),
+            Ok(())
+        );
+        // Scaling-list skipping reaches the POC fields correctly.
+        assert_eq!(
+            validate_sps_pic_order_cnt_cycle(&crafted_sps_payload(1, &[2, -4, 6], true)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn poc_pre_scan_rejects_overflowing_type_1_cycles() {
+        // Each offset's codeNum is just under the read_se safe bound; the
+        // third partial sum crosses i32::MAX (and i32::MIN below).
+        for offsets in [
+            [1_000_000_000i64, 1_000_000_000, 1_000_000_000].as_slice(),
+            [-1_000_000_000i64, -1_000_000_000, -1_000_000_000].as_slice(),
+        ] {
+            match validate_sps_pic_order_cnt_cycle(&crafted_sps_payload(1, offsets, false)) {
+                Err(ParseError::Malformed(message)) => {
+                    assert!(message.contains("overflows i32"), "{message}");
+                }
+                other => panic!("overflowing cycle must be refused, got {other:?}"),
+            }
+        }
+        // One offset whose codeNum exceeds i32::MAX hits the safe bound in
+        // read_se (cros would cast the codeNum to i32 with wrap-around).
+        match validate_sps_pic_order_cnt_cycle(&crafted_sps_payload(1, &[2_000_000_000], false)) {
+            Err(ParseError::Malformed(message)) => {
+                assert!(message.contains("safe bound"), "{message}");
+            }
+            other => panic!("oversize se must be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn poc_pre_scan_rejects_truncated_sps_without_panicking() {
+        assert!(matches!(
+            validate_sps_pic_order_cnt_cycle(&[0x64]),
+            Err(ParseError::Malformed(_))
+        ));
+        assert!(matches!(
+            validate_sps_pic_order_cnt_cycle(&[]),
+            Err(ParseError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn overflowing_type_1_sps_is_refused_before_cros() {
+        let mut au = vec![0x00, 0x00, 0x00, 0x01, 0x67];
+        au.extend_from_slice(&crafted_sps_payload(
+            1,
+            &[1_000_000_000, 1_000_000_000, 1_000_000_000],
+            false,
+        ));
+        let mut parser = H264Parser::default();
+        match parser.parse_access_unit(&au) {
+            Err(ParseError::Malformed(message)) => {
+                assert!(message.contains("overflows i32"), "{message}");
+            }
+            other => panic!("crafted SPS must be refused before cros, got {other:?}"),
+        }
     }
 }
