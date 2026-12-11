@@ -51,11 +51,17 @@ struct VkWrapped {
 }
 
 /// A native Vulkan Video picture's one output image as the presenter's two plane textures,
-/// made on first use. Nothing is held with them: the picture's `OutputLease` lives in the
-/// sampled slot state (`NativeQueue`), and a wrapped image the session decodes into again
-/// is re-acquired by barrier before it is sampled again.
+/// made on first use. The entry also holds the picture's `OutputLease` (declared after
+/// `textures`, and dropped only after the textures wrapping it have been released — the
+/// textures are raw SDL pointers, so every teardown orders the explicit releases): while
+/// the entry is cached, the lease keeps the output image, its memory and its semaphore
+/// alive and its slot out of the session's reuse, so the image handle keying the cache
+/// cannot be destroyed and recycled under the SDL textures still wrapping it — not even
+/// when the session dies and the presenter drops its picture lease. The sampled slot
+/// state (`NativeQueue`) holds its own lease clone until the release fence finishes.
 struct NativeWrapped {
     textures: [*mut SDL_GPUTexture; 2],
+    lease: Option<Arc<OutputLease>>,
 }
 
 /// The primitives of a native Vulkan picture the sampler needs — everything
@@ -121,7 +127,11 @@ pub(super) struct Sampling {
     /// `OutputLease` until its release fence has finished.
     native_slots: Vec<Slot>,
     native_state: Sampled<Arc<OutputLease>>,
-    /// Native output images by handle: the plane textures wrapping them, made once.
+    /// Native output images by handle: the plane textures wrapping them, made once. The
+    /// handle alone is a safe key only because each entry holds its picture's
+    /// `OutputLease`: the leased image stays alive (and unrecycled) for exactly as long
+    /// as its textures are cached, so no later session can alias this entry with a
+    /// different image that happens to reuse the handle value.
     native_wrapped: HashMap<usize, NativeWrapped>,
     /// Sampling a native Vulkan picture failed on the device (or was refused): native
     /// pictures fail visibly from now on (there is no copy fallback for them).
@@ -1176,7 +1186,7 @@ impl Planes {
                         .into(),
                 );
             }
-            let Some(textures) = self.wrap_native(lease.image()) else {
+            let Some(textures) = self.wrap_native(lease) else {
                 return Err(
                     "a native Vulkan decode picture cannot be wrapped as textures; falling back to FFmpeg"
                         .into(),
@@ -1244,10 +1254,12 @@ impl Planes {
     }
 
     /// The textures wrapping a native session's one multi-planar output image (viewed by
-    /// SDL with each plane's format), made on first use and kept by image handle; none
-    /// (with the reason noted once) when the textures cannot be made or too many images
-    /// are wrapped.
-    unsafe fn wrap_native(&mut self, image: vk::Image) -> Option<[*mut SDL_GPUTexture; 2]> {
+    /// SDL with each plane's format), made on first use and kept by image handle together
+    /// with a clone of `lease`, which keeps that image alive for as long as the textures
+    /// wrapping it are cached (see `NativeWrapped`); none (with the reason noted once)
+    /// when the textures cannot be made or too many images are wrapped.
+    unsafe fn wrap_native(&mut self, lease: &Arc<OutputLease>) -> Option<[*mut SDL_GPUTexture; 2]> {
+        let image = lease.image();
         let key = image.as_raw() as usize;
         let sampling = self.sampling.as_mut()?;
         if let Some(wrapped) = sampling.native_wrapped.get(&key) {
@@ -1291,6 +1303,8 @@ impl Planes {
             }
             if textures.iter().any(|texture| texture.is_null()) {
                 let error = crate::sdl::error();
+                // The partial textures go first; no lease is stored for a failed wrap,
+                // so the caller's lease is untouched either way.
                 for texture in textures.into_iter().filter(|texture| !texture.is_null()) {
                     SDL_ReleaseGPUTexture(self.gpu, texture);
                 }
@@ -1303,10 +1317,13 @@ impl Planes {
                 }
                 return None;
             }
-            self.sampling
-                .as_mut()?
-                .native_wrapped
-                .insert(key, NativeWrapped { textures });
+            self.sampling.as_mut()?.native_wrapped.insert(
+                key,
+                NativeWrapped {
+                    textures,
+                    lease: Some(Arc::clone(lease)),
+                },
+            );
             Some(textures)
         }
     }
@@ -1734,6 +1751,11 @@ impl Planes {
                         SDL_ReleaseGPUTexture(self.gpu, texture);
                     }
                 }
+                // Native textures are released here, before any lease drops: each
+                // entry's lease stays in the cache until `drop_wrapped` (after the
+                // caller has waited for the device to go idle, so SDL's deferred
+                // view destruction is done) drops or forgets the map. Dropping a
+                // lease here could destroy its image while such a view is pending.
                 for wrapped in sampling.native_wrapped.values() {
                     for texture in wrapped.textures {
                         SDL_ReleaseGPUTexture(self.gpu, texture);
@@ -1763,9 +1785,12 @@ impl Planes {
         } = sampling;
         drop(state);
         drop(vk_state);
+        // The sampled state's lease clones go here, but every cached native entry
+        // holds its own clone, so no output image is freed yet.
         drop(native_state);
         if !idle {
             // The views may still be in use: keep the imports (and their images) rather than free them.
+            // Forgetting the native map likewise keeps its leases (and images) allocated.
             std::mem::forget(wrapped);
             std::mem::forget(vk_wrapped);
             std::mem::forget(native_wrapped);
@@ -1783,6 +1808,9 @@ impl Planes {
         }
         drop(wrapped);
         drop(vk_wrapped);
+        // Last, and only once the device is idle: the native textures were already
+        // released by `release_wrapped`, so dropping the entries now drops their
+        // leases strictly after the SDL textures wrapping their images.
         drop(native_wrapped);
     }
 }
