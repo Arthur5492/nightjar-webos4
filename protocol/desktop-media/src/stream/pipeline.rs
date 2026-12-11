@@ -1433,20 +1433,37 @@ impl VideoDecoder for Decoder {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             self.vt_direct = None;
+            self.vt_direct_refused = false;
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             self.vk_direct = None;
+            self.vk_refused = false;
         }
         #[cfg(windows)]
         {
             self.d3d12_direct = None;
+            self.d3d12_refused = false;
         }
         #[cfg(target_os = "linux")]
         {
             self.v4l2_direct = None;
+            self.v4l2_refused = false;
         }
         self.pyrowave = None;
+        // Sticky per-stream setup state must not survive into a reuse of this
+        // Decoder: production opens a fresh one per session, so this changes
+        // nothing there, but a reused decoder would otherwise start with the
+        // last stream's refusals and failure ladder still in force.
+        self.refused.clear();
+        self.stands_in = None;
+        self.d3d11_rebuilt = false;
+        self.pyrowave_failed = false;
+        self.failing = Failing::default();
+        self.reused = false;
+        self.lost = false;
+        self.skip_after_frame = false;
+        self.pictured = false;
         if !keep {
             crate::media::wavelet_pool::clear();
         }
@@ -1499,6 +1516,54 @@ mod cleanup_tests {
             lock(&detached.pacer_backlog).is_empty(),
             "pacer_backlog drained on cleanup"
         );
+    }
+
+    #[test]
+    fn cleanup_resets_sticky_setup_flags() {
+        let shared = Shared::new(Arc::new(|| {}), 8);
+        let mut decoder = Decoder::new(shared, Hardware::None);
+        decoder.refused.push((Hardware::None, 123));
+        decoder.stands_in = Some(123);
+        decoder.d3d11_rebuilt = true;
+        decoder.pyrowave_failed = true;
+        decoder.failing.given_up = true;
+        decoder.reused = true;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            decoder.vt_direct_refused = true;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            decoder.vk_refused = true;
+        }
+        #[cfg(windows)]
+        {
+            decoder.d3d12_refused = true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            decoder.v4l2_refused = true;
+        }
+
+        decoder.cleanup();
+
+        assert!(
+            decoder.refused.is_empty(),
+            "backend refusals are per-stream"
+        );
+        assert!(decoder.stands_in.is_none());
+        assert!(!decoder.d3d11_rebuilt);
+        assert!(!decoder.pyrowave_failed);
+        assert!(!decoder.reused);
+        assert_eq!(decoder.failing, Failing::default());
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        assert!(!decoder.vt_direct_refused);
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        assert!(!decoder.vk_refused);
+        #[cfg(windows)]
+        assert!(!decoder.d3d12_refused);
+        #[cfg(target_os = "linux")]
+        assert!(!decoder.v4l2_refused);
     }
 }
 
