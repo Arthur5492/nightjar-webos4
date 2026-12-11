@@ -954,8 +954,7 @@ impl VideoTexture {
                 return false;
             }};
         }
-        if meta.ten_bit
-            || lease.capture_fourcc() == crate::native_decode::v4l2_decode::PIX_FMT_P010
+        if meta.ten_bit || lease.capture_fourcc() == crate::native_decode::v4l2_decode::PIX_FMT_P010
         {
             fail!(format!(
                 "a 10-bit native V4L2 picture ({}x{}) cannot be imported: the DMA-BUF importer takes NV12 (R8/GR88) layers only; falling back to FFmpeg",
@@ -963,7 +962,11 @@ impl VideoTexture {
             ));
         }
         let (lease_w, lease_h) = lease.coded_size();
-        if (lease_w, lease_h) != (meta.coded_width.max(0) as u32, meta.coded_height.max(0) as u32)
+        if (lease_w, lease_h)
+            != (
+                meta.coded_width.max(0) as u32,
+                meta.coded_height.max(0) as u32,
+            )
             || meta.coded_width <= 0
             || meta.coded_height <= 0
         {
@@ -1679,6 +1682,16 @@ impl VideoTexture {
 /// clamped to whole texels). The caller has already waited the lease's fence. Errors are
 /// the visible refusal `upload_d3d12` records; nothing here reads pixels back.
 ///
+/// Fence handshake with the decoder session: the session fence and this lease's
+/// per-transient fence are opened here as `ID3D11Fence`s
+/// (`ID3D11Device5::OpenSharedFence` on their shared handles). The copy is queued
+/// behind a context wait on the decode fence (`ID3D11DeviceContext4::Wait`), and a
+/// signal on the per-transient fence (`Context4::Signal`, then `Flush`) is queued
+/// behind the copy — the decoder waits that signal before reusing the transient,
+/// so its D3D12 copy-in can never overwrite this texture while the D3D11 copy
+/// still reads it. The lease is only released (by the caller dropping the picture)
+/// after this returns, with the signal already queued.
+///
 /// The open is `ID3D11Device1::OpenSharedResource1` — the NT-handle open the windows
 /// crate (0.62) exposes for a `CreateSharedHandle` handle (the SDK's older
 /// `ID3D11Device::OpenSharedHandle` name has no counterpart there) — with
@@ -1765,11 +1778,58 @@ fn copy_d3d12_lease(
         bottom: (meta.coded_height as u32 & !1).min(desc.Height),
         back: 1,
     };
+    // Shared-fence handshake (see the doc above): queue the copy behind the
+    // decode fence, then queue the per-transient signal behind the copy.
+    let device5 = device.cast::<ID3D11Device5>().map_err(|e| {
+        format!(
+            "the presenter device has no ID3D11Device5 to open the native D3D12VA fences with: {e}"
+        )
+    })?;
+    let context4 = context.cast::<ID3D11DeviceContext4>().map_err(|e| {
+        format!(
+            "the presenter context has no ID3D11DeviceContext4 to order the native D3D12VA copy with: {e}"
+        )
+    })?;
+    let session_fence_handle = OwnedSharedHandle(
+        lease
+            .shared_fence_handle()
+            .map_err(|e| format!("exporting the native D3D12VA session fence: {e}"))?,
+    );
+    let mut session_fence11: Option<ID3D11Fence> = None;
+    // SAFETY: `session_fence_handle` is the NT handle just exported from the shared fence.
+    unsafe { device5.OpenSharedFence(session_fence_handle.0, &mut session_fence11) }.map_err(
+        |e| format!("opening the native D3D12VA session fence on the presenter device: {e}"),
+    )?;
+    let session_fence11 =
+        session_fence11.ok_or("opening the native D3D12VA session fence returned no fence")?;
+    // SAFETY: both fences are live on the presenter device for this call.
+    unsafe { context4.Wait(&session_fence11, lease.fence_value()) }.map_err(|e| {
+        format!("waiting the native D3D12VA decode fence on the presenter context: {e}")
+    })?;
     // SAFETY: Both textures live on the presenter device, the source is its slice 0, the
     // region fits both (shape-checked above), and the caller waited the decode fence.
     unsafe {
         context.CopySubresourceRegion(target, 0, 0, 0, 0, &opened, 0, Some(&region));
     }
+    let presenter_fence_handle = OwnedSharedHandle(
+        lease
+            .presenter_fence_shared_handle()
+            .map_err(|e| format!("exporting the native D3D12VA presenter fence: {e}"))?,
+    );
+    let mut presenter_fence11: Option<ID3D11Fence> = None;
+    // SAFETY: `presenter_fence_handle` is the NT handle just exported from the shared fence.
+    unsafe { device5.OpenSharedFence(presenter_fence_handle.0, &mut presenter_fence11) }.map_err(
+        |e| format!("opening the native D3D12VA presenter fence on the presenter device: {e}"),
+    )?;
+    let presenter_fence11 =
+        presenter_fence11.ok_or("opening the native D3D12VA presenter fence returned no fence")?;
+    // SAFETY: `presenter_fence11` is live on the presenter device; the signal queues
+    // on the immediate context behind the copy above.
+    unsafe { context4.Signal(&presenter_fence11, lease.presenter_fence_value()) }
+        .map_err(|e| format!("signalling the native D3D12VA presenter fence: {e}"))?;
+    // SAFETY: `context` is the live presenter immediate context on this thread.
+    unsafe { context.Flush() };
+    lease.mark_presenter_copy_signalled();
     Ok(())
 }
 

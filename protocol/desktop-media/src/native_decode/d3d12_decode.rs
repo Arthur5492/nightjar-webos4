@@ -34,10 +34,17 @@
 //! texture copy), so it runs on a separate direct list after a bounded CPU fence wait
 //! for the decode — the staging-reuse wait below already serializes submits on fence
 //! completion, so this adds no queue-jump a Vulkan-style session does not also pay.
+//! The presenter's D3D11 copy out of the transient is ordered the same way in the
+//! other direction: the presenter opens this session's shared fences as
+//! `ID3D11Fence`s (`ID3D11Device5::OpenSharedFence`), waits the decode fence on its
+//! context (`ID3D11DeviceContext4::Wait`) before copying, and signals a per-transient
+//! shared fence (`Context4::Signal`) after the copy; the session waits that fence
+//! (bounded) before reusing the transient, so the D3D12 copy-in can never overwrite
+//! a texture the D3D11 copy is still reading.
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::dpb::{Dpb, DpbError, RefFrame, RefLists};
 use super::types::{Codec, CodecParams, ParseError, PictureInfo, SliceKind};
@@ -333,8 +340,9 @@ pub fn build_h264_pic_params(
     pp.curr_pic = h264_pic_entry(curr_slot as u32, false);
     // num_ref_frames is the SPS max_num_ref_frames (not the populated-entry count),
     // clamped to the DPB capacity the surfaces are indexed by.
-    pp.num_ref_frames =
-        (info.params.max_num_ref_frames as usize).min(dpb_capacity).min(16) as u8;
+    pp.num_ref_frames = (info.params.max_num_ref_frames as usize)
+        .min(dpb_capacity)
+        .min(16) as u8;
     pp.w_bit_fields = bits;
     pp.bit_depth_luma_minus8 = info.params.bit_depth_luma.saturating_sub(8);
     pp.bit_depth_chroma_minus8 = info.params.bit_depth_chroma.saturating_sub(8);
@@ -620,6 +628,17 @@ fn reference_texture_slots(capacity: usize) -> Vec<usize> {
     (0..capacity).collect()
 }
 
+/// The presenter-fence value a transient reuse must wait: the last value allocated
+/// to that transient (`next_value - 1`), and only when the presenter actually
+/// copied (signalled) that lease — a lease dropped from the picture queue without
+/// a presenter copy leaves nothing reading the transient, so reuse waits nothing.
+/// Pure.
+fn presenter_copy_wait_target(copied: bool, next_value: u64) -> Option<u64> {
+    copied
+        .then(|| next_value.saturating_sub(1))
+        .filter(|value| *value > 0)
+}
+
 /// Bitstream upload-buffer capacity; one access unit's packed slices must fit.
 const BITSTREAM_CAPACITY: u64 = 16 << 20;
 /// Bounded fence wait for [`Session::wait`] (mirrors `vk_decode`'s gate).
@@ -630,7 +649,7 @@ mod session_impl {
     use super::*;
     use std::ptr;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::HANDLE;
@@ -718,6 +737,15 @@ mod session_impl {
         fence: ID3D12Fence,
         counters: Arc<AtomicUsize>,
         fence_value: u64,
+        /// Per-transient fence the presenter signals after its D3D11 copy out of
+        /// this lease's resource; the session waits it before reusing the
+        /// transient (see the module header's presenter bridge).
+        presenter_fence: ID3D12Fence,
+        presenter_fence_value: u64,
+        /// Set by the presenter once its copy + signal are submitted; shared with
+        /// the session's per-transient bookkeeping so reuse knows whether a
+        /// signal is outstanding at all (a queue-dropped lease never copies).
+        presenter_copied: Arc<AtomicBool>,
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
@@ -767,6 +795,49 @@ mod session_impl {
         /// presenter's shared-handle open.
         pub fn resource(&self) -> &ID3D12Resource {
             &self.resource
+        }
+
+        /// The fence value the presenter signals on this lease's per-transient
+        /// fence after its D3D11 copy out of the leased resource.
+        pub fn presenter_fence_value(&self) -> u64 {
+            self.presenter_fence_value
+        }
+
+        fn export_fence(&self, fence: &ID3D12Fence, what: &str) -> Result<HANDLE> {
+            // GENERIC_ALL: the presenter needs signal/wait access to the shared fence.
+            const GENERIC_ALL: u32 = 0x1000_0000;
+            win(
+                unsafe {
+                    self.device.CreateSharedHandle(
+                        fence,
+                        None,
+                        GENERIC_ALL,
+                        windows_core::PCWSTR::null(),
+                    )
+                },
+                what,
+            )
+        }
+
+        /// An NT handle for the session fence (created `D3D12_FENCE_FLAG_SHARED`),
+        /// for the presenter to open as an `ID3D11Fence` and wait
+        /// (`ID3D11DeviceContext4::Wait`) before copying. Caller owns the handle.
+        pub fn shared_fence_handle(&self) -> Result<HANDLE> {
+            self.export_fence(&self.fence, "CreateSharedHandle(session fence)")
+        }
+
+        /// An NT handle for this lease's per-transient presenter fence, for the
+        /// presenter to open as an `ID3D11Fence` and signal after its copy.
+        /// Caller owns the handle.
+        pub fn presenter_fence_shared_handle(&self) -> Result<HANDLE> {
+            self.export_fence(&self.presenter_fence, "CreateSharedHandle(presenter fence)")
+        }
+
+        /// Records that the presenter's D3D11 copy from this lease is submitted
+        /// and its signal queued behind it, so the session's transient reuse
+        /// waits the presenter fence instead of overwriting the copy's source.
+        pub fn mark_presenter_copy_signalled(&self) {
+            self.presenter_copied.store(true, Ordering::Release);
         }
 
         /// An NT handle for the resource (pool resources are `D3D12_HEAP_FLAG_SHARED`), for the
@@ -850,6 +921,13 @@ mod session_impl {
         resources: Vec<ID3D12Resource>,
         states: Vec<ResourceState>,
         counters: Vec<Arc<AtomicUsize>>,
+        /// Per-transient presenter fences (shared), aligned to the transient ring:
+        /// the presenter signals `presenter_fence_next[i] - 1` after copying lease
+        /// `i` out, and reuse of slot `i` waits it. `presenter_copied[i]` is the
+        /// flag that lease shares (replaced fresh at each lease).
+        presenter_fences: Vec<ID3D12Fence>,
+        presenter_fence_next: Vec<u64>,
+        presenter_copied: Vec<Arc<AtomicBool>>,
         transient_count: usize,
         next_transient: usize,
         bitstream: ID3D12Resource,
@@ -920,8 +998,7 @@ mod session_impl {
         /// `ID3D12VideoDevice`, probed, and given a video-decode queue/decoder/heap/pools).
         /// Refuses visibly when the configuration is unsupported.
         pub fn open_on_device(device: ID3D12Device, params: &CodecParams) -> Result<Self> {
-            let (_sps_id, _pps_id, width, height, max_refs, log2_frame_num) =
-                open_params(params)?;
+            let (_sps_id, _pps_id, width, height, max_refs, log2_frame_num) = open_params(params)?;
             let sizing = SessionSizing::from_params(params)?;
             let format = if params.bit_depth_luma > 8 {
                 DXGI_FORMAT_P010
@@ -950,8 +1027,7 @@ mod session_impl {
             // Gate the probed tier/configuration: a supported-but-tier-1 or
             // reference-only configuration is refused visibly (sticky FFmpeg
             // fallback in the pipeline), never silently decoded against.
-            if let Some(why) =
-                decode_tier_refusal(probe.decode_tier.0, probe.configuration_flags.0)
+            if let Some(why) = decode_tier_refusal(probe.decode_tier.0, probe.configuration_flags.0)
             {
                 return unsupported(format!(
                     "D3D12VA H.264 decode refused on this adapter ({why}; tier={}, configuration_flags={:#x})",
@@ -1102,10 +1178,19 @@ mod session_impl {
                     "bitstream buffer mapped null".into(),
                 ));
             }
+            // SHARED: the presenter opens this fence as an ID3D11Fence on its device
+            // and waits it (Context4::Wait) before copying a lease out.
             let fence: ID3D12Fence = win(
-                unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) },
+                unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_SHARED) },
                 "CreateFence",
             )?;
+            let mut presenter_fences = Vec::with_capacity(transient_count);
+            for _ in 0..transient_count {
+                presenter_fences.push(win(
+                    unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_SHARED) },
+                    "CreateFence(presenter)",
+                )?);
+            }
             let mut states = vec![ResourceState::DecodeWrite; dpb.capacity()];
             states.resize(count, ResourceState::Common);
             let bottom_poc_by_slot = vec![None; dpb.capacity()];
@@ -1123,6 +1208,11 @@ mod session_impl {
                 configuration,
                 states,
                 counters: (0..count).map(|_| Arc::new(AtomicUsize::new(0))).collect(),
+                presenter_fences,
+                presenter_fence_next: vec![1; transient_count],
+                presenter_copied: (0..transient_count)
+                    .map(|_| Arc::new(AtomicBool::new(false)))
+                    .collect(),
                 resources,
                 bottom_poc_by_slot,
                 dpb,
@@ -1262,7 +1352,9 @@ mod session_impl {
             // `RefFrameList` carries every post-allocation DPB reference (any
             // slice-header modification may select one), excluding the current
             // slot; the builder also excludes it defensively.
-            let post_lists = self.dpb.default_ref_lists(info.frame_num, u32::MAX, u32::MAX);
+            let post_lists = self
+                .dpb
+                .default_ref_lists(info.frame_num, u32::MAX, u32::MAX);
             let mut all_refs: Vec<RefFrame> = Vec::new();
             for reference in post_lists.l0.iter().chain(post_lists.l1.iter()) {
                 if reference.slot != slot_index
@@ -1289,7 +1381,8 @@ mod session_impl {
                 }
             }
             // Barrier slots: every DPB reference surface read by this decode.
-            let reference_slots: Vec<usize> = all_refs.iter().map(|reference| reference.slot).collect();
+            let reference_slots: Vec<usize> =
+                all_refs.iter().map(|reference| reference.slot).collect();
             self.feedback = self.feedback.wrapping_add(1);
             let mut pic_params = build_h264_pic_params(
                 info,
@@ -1475,6 +1568,18 @@ mod session_impl {
             // the slot before the copy has read it, and the slot is then free for DPB
             // reuse regardless of the transient's lease.
             self.wait(decode_fence_value)?;
+            // Transient reuse waits the presenter's D3D11 copy of the previous
+            // lease on this transient (its Signal is queued behind that copy):
+            // without it the copy-in below could overwrite the transient while
+            // the D3D11 presenter still reads it. A previous lease dropped
+            // without a presenter copy signalled nothing and waits nothing.
+            let transient_slot = transient_index - self.dpb.capacity();
+            if let Some(target) = presenter_copy_wait_target(
+                self.presenter_copied[transient_slot].load(Ordering::Acquire),
+                self.presenter_fence_next[transient_slot],
+            ) {
+                Self::wait_fence(&self.presenter_fences[transient_slot], target)?;
+            }
             let copy_allocator: ID3D12CommandAllocator = win(
                 unsafe {
                     self.device
@@ -1579,6 +1684,12 @@ mod session_impl {
             // tracked state); the transient rests in COMMON for the presenter's open.
             self.states[transient_index] = ResourceState::Common;
             self.counters[transient_index].fetch_add(1, Ordering::AcqRel);
+            // Allocate this lease's presenter-fence value and its fresh copied
+            // flag (the previous lease's flag was consumed by the reuse wait above).
+            let presenter_fence_value = self.presenter_fence_next[transient_slot];
+            self.presenter_fence_next[transient_slot] += 1;
+            let presenter_copied = Arc::new(AtomicBool::new(false));
+            self.presenter_copied[transient_slot] = presenter_copied.clone();
             // SAFETY: the transient resource is live on this device; GetDesc is a plain read.
             let desc = unsafe { self.resources[transient_index].GetDesc() };
             Ok(OutputLease {
@@ -1587,17 +1698,20 @@ mod session_impl {
                 fence: self.fence.clone(),
                 counters: self.counters[transient_index].clone(),
                 fence_value,
+                presenter_fence: self.presenter_fences[transient_slot].clone(),
+                presenter_fence_value,
+                presenter_copied,
                 width: desc.Width.min(u64::from(u32::MAX)) as u32,
                 height: desc.Height,
                 format: self.format,
             })
         }
 
-        /// Waits (bounded, [`WAIT`]) until the session fence reaches `value`.
-        pub fn wait(&self, value: u64) -> Result<()> {
+        /// Waits (bounded, [`WAIT`]) until `fence` reaches `value`.
+        fn wait_fence(fence: &ID3D12Fence, value: u64) -> Result<()> {
             let deadline = Instant::now() + WAIT;
             loop {
-                let completed = unsafe { self.fence.GetCompletedValue() };
+                let completed = unsafe { fence.GetCompletedValue() };
                 if completed >= value {
                     return Ok(());
                 }
@@ -1606,6 +1720,11 @@ mod session_impl {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+
+        /// Waits (bounded, [`WAIT`]) until the session fence reaches `value`.
+        pub fn wait(&self, value: u64) -> Result<()> {
+            Self::wait_fence(&self.fence, value)
         }
     }
 
@@ -1857,15 +1976,7 @@ mod tests {
             u32::from(info0.num_ref_idx_l1_active),
         );
         let slot0 = dpb.apply_picture(&info0).unwrap();
-        let pp0 = build_h264_pic_params(
-            &info0,
-            &lists0.l0,
-            slot0,
-            dpb.capacity(),
-            &[],
-            1,
-        )
-        .unwrap();
+        let pp0 = build_h264_pic_params(&info0, &lists0.l0, slot0, dpb.capacity(), &[], 1).unwrap();
         // Packed-struct fields are copied to locals before asserting (no references).
         let (frame_num0, width_mbs0, height_mbs0, used0, ref_list0) = (
             pp0.frame_num,
@@ -1910,15 +2021,7 @@ mod tests {
         );
         assert_eq!(lists1.l0.first().map(|r| r.slot), Some(slot0));
         let slot1 = dpb.apply_picture(&info1).unwrap();
-        let pp1 = build_h264_pic_params(
-            &info1,
-            &lists1.l0,
-            slot1,
-            dpb.capacity(),
-            &[],
-            2,
-        )
-        .unwrap();
+        let pp1 = build_h264_pic_params(&info1, &lists1.l0, slot1, dpb.capacity(), &[], 2).unwrap();
         assert_eq!(
             pp1.num_ref_frames,
             (info1.params.max_num_ref_frames as usize)
@@ -1936,7 +2039,10 @@ mod tests {
         assert_eq!(frame_nums1[0], info0.frame_num as u16);
         assert_eq!(field_order1[0], [info0.poc, info0.poc]);
         assert_eq!(used1, 3, "entry 0 is a frame reference: 3 << (2*0)");
-        assert_eq!(pp1.ref_frame_list[1], 0xFF, "entries past the refs are sentinels");
+        assert_eq!(
+            pp1.ref_frame_list[1], 0xFF,
+            "entries past the refs are sentinels"
+        );
         assert_eq!(pp1.curr_pic, h264_pic_entry(slot1 as u32, false));
         assert_eq!(curr_order1[0], info1.poc);
         assert_eq!(feedback1, 2);
@@ -1950,6 +2056,10 @@ mod tests {
         // per-slot bottom POC.
         let clip = crate::mp4::read(H264_CLIP).unwrap();
         let mut parser = Parser::new();
+        // AU 0 carries the SPS/PPS the parser caches for AU 1.
+        let _au0 = parser
+            .parse_access_unit(Codec::H264, &clip.samples[0])
+            .unwrap();
         let mut info = parser
             .parse_access_unit(Codec::H264, &clip.samples[1])
             .unwrap();
@@ -1973,16 +2083,7 @@ mod tests {
         let mut bottoms = [None; 8];
         bottoms[2] = Some(16);
         let pp = build_h264_pic_params(&info, &refs, 0, 8, &bottoms, 7).unwrap();
-        let (
-            continuation,
-            reserved,
-            num_ref,
-            ref_list,
-            frame_nums,
-            used,
-            order,
-            bits,
-        ) = (
+        let (continuation, reserved, num_ref, ref_list, frame_nums, used, order, bits) = (
             pp.continuation_flag,
             pp.reserved16_bits,
             pp.num_ref_frames,
@@ -1996,14 +2097,25 @@ mod tests {
         assert_eq!(reserved, 3, "scaling lists present, spec zigzag order");
         assert_eq!(num_ref, 8, "SPS 12 clamped to the DPB capacity 8");
         assert_eq!(ref_list[0], h264_pic_entry(2, false));
-        assert_eq!(ref_list[1], h264_pic_entry(5, true), "long-term associated flag");
+        assert_eq!(
+            ref_list[1],
+            h264_pic_entry(5, true),
+            "long-term associated flag"
+        );
         assert!(
             ref_list[2..].iter().all(|&entry| entry == 0xFF),
             "unused entries are 0xFF sentinels: {ref_list:?}"
         );
         assert_eq!(frame_nums[0], 7, "short-term entry carries its frame_num");
-        assert_eq!(frame_nums[1], 3, "long-term entry carries long_term_frame_idx");
-        assert_eq!(used, 3 | (3 << 2), "two bits per entry, frame reference = 3");
+        assert_eq!(
+            frame_nums[1], 3,
+            "long-term entry carries long_term_frame_idx"
+        );
+        assert_eq!(
+            used,
+            3 | (3 << 2),
+            "two bits per entry, frame reference = 3"
+        );
         assert_eq!(order[0], [14, 16], "slot-indexed bottom POC");
         assert_eq!(order[1], [18, 18], "no bottom recorded: bottom = top");
         assert_eq!(
@@ -2016,7 +2128,11 @@ mod tests {
         assert_eq!(pp_full.num_ref_frames, 12);
         info.params.level_idc = 30;
         let pp_low = build_h264_pic_params(&info, &refs, 0, 8, &bottoms, 7).unwrap();
-        assert_eq!(pp_low.w_bit_fields & (1 << 14), 0, "level 3.0 clears MinLuma");
+        assert_eq!(
+            pp_low.w_bit_fields & (1 << 14),
+            0,
+            "level 3.0 clears MinLuma"
+        );
         info.params.level_idc = 31;
         let pp_31 = build_h264_pic_params(&info, &refs, 0, 8, &bottoms, 7).unwrap();
         assert_eq!(pp_31.w_bit_fields & (1 << 14), 1 << 14);
@@ -2114,7 +2230,10 @@ mod tests {
     #[test]
     fn tier_and_reference_only_configurations_are_refused_at_open() {
         assert!(decode_tier_refusal(0, 0).is_some(), "tier NOT_SUPPORTED");
-        assert!(decode_tier_refusal(1, 0).is_some(), "tier 1 is below the gate");
+        assert!(
+            decode_tier_refusal(1, 0).is_some(),
+            "tier 1 is below the gate"
+        );
         assert!(
             decode_tier_refusal(2, REFERENCE_ONLY_ALLOCATIONS_REQUIRED).is_some(),
             "reference-only allocations are not implemented by this session"
@@ -2168,10 +2287,29 @@ mod tests {
 
     #[test]
     fn poisoned_session_refuses_non_idr_until_an_idr_clears_it() {
-        assert!(poisoned_blocks(true, false), "non-IDR after a PipelineFull drop");
-        assert!(!poisoned_blocks(true, true), "an IDR clears the DPB and the poison");
+        assert!(
+            poisoned_blocks(true, false),
+            "non-IDR after a PipelineFull drop"
+        );
+        assert!(
+            !poisoned_blocks(true, true),
+            "an IDR clears the DPB and the poison"
+        );
         assert!(!poisoned_blocks(false, false));
         assert!(!poisoned_blocks(false, true));
+    }
+
+    #[test]
+    fn presenter_reuse_waits_only_a_signalled_copy() {
+        // A lease the presenter copied signalled its allocated value: reuse waits
+        // exactly that (next - 1). A lease dropped without a copy signalled
+        // nothing: reuse waits nothing, or the decoder would stall on a fence
+        // nobody will ever signal.
+        assert_eq!(presenter_copy_wait_target(true, 1), None);
+        assert_eq!(presenter_copy_wait_target(true, 2), Some(1));
+        assert_eq!(presenter_copy_wait_target(true, 7), Some(6));
+        assert_eq!(presenter_copy_wait_target(false, 1), None);
+        assert_eq!(presenter_copy_wait_target(false, 7), None);
     }
 
     #[test]
