@@ -3543,17 +3543,19 @@ impl Session {
         }
     }
 
-    /// Verification-only readback (the `#[ignore]` gate): copies plane 0 of `image`
-    /// into a host-visible linear image and returns its display rows tightly packed
-    /// (`display_width` samples per row, 1 byte each at 8-bit, 2 at 10-bit — see the
-    /// H.264 session's copy). Unlike the H.264 session's copy this submits on the
-    /// decode queue itself (same-family barriers only) — sufficient for the
-    /// owned-session gate, where the copy queue may still differ; a device refusing a
-    /// transfer on its video queue fails the gate visibly rather than silently.
+    /// Verification-only readback: copies plane 0 of `image` (a just-decoded output) into a
+    /// host-visible linear image and returns its display rows tightly packed. The image is
+    /// returned to the decode-destination layout before returning. When the copy queue is a
+    /// different family than the decode queue, the release/acquire barrier pair runs around
+    /// the copy (each half on its own queue, fenced in between). Rows are
+    /// `display_width * plane0_bytes_per_sample(output_format)` bytes: 1-byte samples for
+    /// 8-bit, 2-byte (16-bit, samples in the high bits) for 10-bit — the layout an FFmpeg
+    /// P010 software plane 0 has in memory, rows tight here, linesize-padded there.
     pub fn copy_plane0_to_host(&mut self, image: vk::Image) -> Result<Vec<u8>> {
         let (width, height) = (self.coded.width, self.coded.height);
         let (display_width, display_height) = (self.display.0 as usize, self.display.1 as usize);
         let sample_bytes = plane0_bytes_per_sample(self.output_format);
+        let same_family = self.copy_family == self.queue_family;
         // SAFETY: plain Vulkan calls on this session's device; every submit is fenced.
         unsafe {
             let staging = self.device.create_image(
@@ -3574,12 +3576,14 @@ impl Session {
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?;
+            // Image first, then its bound memory (as `PictureSlot::drop` does):
+            // freeing the memory under a live image is invalid.
             let cleanup =
                 |device: &ash::Device, staging: vk::Image, memory: Option<vk::DeviceMemory>| {
+                    device.destroy_image(staging, None);
                     if let Some(memory) = memory {
                         device.free_memory(memory, None);
                     }
-                    device.destroy_image(staging, None);
                 };
             let requirements = self.device.get_image_memory_requirements(staging);
             let mem_props = self
@@ -3623,7 +3627,6 @@ impl Session {
                 base_array_layer: 0,
                 layer_count: 1,
             };
-            let ignored = vk::QUEUE_FAMILY_IGNORED;
             let barrier = |img: vk::Image,
                            range: vk::ImageSubresourceRange,
                            src_stage: vk::PipelineStageFlags2,
@@ -3631,7 +3634,9 @@ impl Session {
                            dst_stage: vk::PipelineStageFlags2,
                            dst_access: vk::AccessFlags2,
                            old_layout: vk::ImageLayout,
-                           new_layout: vk::ImageLayout| {
+                           new_layout: vk::ImageLayout,
+                           src_family: u32,
+                           dst_family: u32| {
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(src_stage)
                     .src_access_mask(src_access)
@@ -3639,12 +3644,14 @@ impl Session {
                     .dst_access_mask(dst_access)
                     .old_layout(old_layout)
                     .new_layout(new_layout)
-                    .src_queue_family_index(ignored)
-                    .dst_queue_family_index(ignored)
+                    .src_queue_family_index(src_family)
+                    .dst_queue_family_index(dst_family)
                     .image(img)
                     .subresource_range(range)
             };
+            let ignored = vk::QUEUE_FAMILY_IGNORED;
             let run = |commands: vk::CommandBuffer,
+                       queue: vk::Queue,
                        barriers: &[vk::ImageMemoryBarrier2<'_>],
                        copy: Option<vk::ImageCopy>| {
                 let device = &self.device;
@@ -3674,7 +3681,7 @@ impl Session {
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
                 device.reset_fences(&[self.fence])?;
-                self.submit2(self.queue, &[submit], self.fence)?;
+                self.submit2(queue, &[submit], self.fence)?;
                 self.wait_fence()
             };
             let copy = vk::ImageCopy {
@@ -3698,30 +3705,40 @@ impl Session {
                     depth: 1,
                 },
             };
-            let result = (|| -> Result<()> {
+            let staging_barrier = |old: vk::ImageLayout, new: vk::ImageLayout| {
+                barrier(
+                    staging,
+                    color_range(),
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::empty(),
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    old,
+                    new,
+                    ignored,
+                    ignored,
+                )
+            };
+            let result = if same_family {
                 let barriers = [
                     barrier(
                         image,
                         plane0,
                         vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_READ_KHR,
+                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
                         vk::PipelineStageFlags2::COPY,
                         vk::AccessFlags2::TRANSFER_READ,
                         vk::ImageLayout::VIDEO_DECODE_DST_KHR,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        ignored,
+                        ignored,
                     ),
-                    barrier(
-                        staging,
-                        color_range(),
-                        vk::PipelineStageFlags2::ALL_COMMANDS,
-                        vk::AccessFlags2::empty(),
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_WRITE,
+                    staging_barrier(
                         vk::ImageLayout::UNDEFINED,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     ),
                 ];
-                run(self.commands, &barriers, Some(copy))?;
+                run(self.copy_commands, self.copy_queue, &barriers, Some(copy))?;
                 let barriers = [barrier(
                     image,
                     plane0,
@@ -3731,9 +3748,72 @@ impl Session {
                     vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                    ignored,
+                    ignored,
                 )];
-                run(self.commands, &barriers, None)
-            })();
+                run(self.copy_commands, self.copy_queue, &barriers, None)
+            } else {
+                // Release on the decode queue, acquire + copy + release on the copy queue,
+                // acquire back on the decode queue; each submit fenced in between.
+                let barriers = [barrier(
+                    image,
+                    plane0,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.queue_family,
+                    self.copy_family,
+                )];
+                run(self.commands, self.queue, &barriers, None)?;
+                let barriers = [
+                    barrier(
+                        image,
+                        plane0,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_READ,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_READ,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        self.queue_family,
+                        self.copy_family,
+                    ),
+                    staging_barrier(
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    ),
+                ];
+                run(self.copy_commands, self.copy_queue, &barriers, Some(copy))?;
+                let barriers = [barrier(
+                    image,
+                    plane0,
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                    self.copy_family,
+                    self.queue_family,
+                )];
+                run(self.copy_commands, self.copy_queue, &barriers, None)?;
+                let barriers = [barrier(
+                    image,
+                    plane0,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                    self.copy_family,
+                    self.queue_family,
+                )];
+                run(self.commands, self.queue, &barriers, None)
+            };
             if let Err(e) = result {
                 cleanup(&self.device, staging, Some(memory));
                 return Err(e);
