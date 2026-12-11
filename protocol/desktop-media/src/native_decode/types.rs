@@ -59,12 +59,48 @@ pub struct CodecParams {
     pub h264: Option<H264Params>,
 }
 
-/// The H.264 SPS/PPS fields session parameters need beyond `CodecParams`. Scaling lists and
-/// VUI detail stay in the parser's `cros-codecs` types for Phase 2 to read directly.
+/// The H.264 SPS/PPS fields session parameters need beyond `CodecParams`: everything the
+/// Vulkan Video session structs (`StdVideoH264SequenceParameterSet` /
+/// `StdVideoH264PictureParameterSet` / `StdVideoH264ScalingLists` / VUI) mirror, scaling
+/// lists included. The lists are the fully resolved ones: defaults and the spec's fallback
+/// inference are already applied by the parser (its `scaling_lists_*` fields), so a hardware
+/// session can be handed them verbatim when the corresponding present flag is set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct H264Params {
     pub sps_id: u8,
     pub pps_id: u8,
+    pub constraint_set0_flag: bool,
+    pub constraint_set1_flag: bool,
+    pub constraint_set2_flag: bool,
+    pub constraint_set3_flag: bool,
+    pub constraint_set4_flag: bool,
+    pub constraint_set5_flag: bool,
+    pub separate_colour_plane_flag: bool,
+    pub qpprime_y_zero_transform_bypass_flag: bool,
+    /// `pic_width_in_mbs_minus1` from the SPS.
+    pub pic_width_in_mbs_minus1: u32,
+    /// `pic_height_in_map_units_minus1` from the SPS.
+    pub pic_height_in_map_units_minus1: u32,
+    pub frame_cropping_flag: bool,
+    pub frame_crop_left_offset: u32,
+    pub frame_crop_right_offset: u32,
+    pub frame_crop_top_offset: u32,
+    pub frame_crop_bottom_offset: u32,
+    /// Whether the SPS carries scaling lists (`seq_scaling_matrix_present_flag`).
+    pub seq_scaling_matrix_present_flag: bool,
+    /// Resolved SPS 4x4 scaling lists, 6 entries of 16.
+    pub scaling_lists_4x4: [[u8; 16]; 6],
+    /// Resolved SPS 8x8 scaling lists, 6 entries of 64.
+    pub scaling_lists_8x8: [[u8; 64]; 6],
+    /// Whether the PPS carries scaling lists (`pic_scaling_matrix_present_flag`).
+    pub pic_scaling_matrix_present_flag: bool,
+    /// Resolved PPS 4x4 scaling lists (the SPS lists when the PPS flag is unset).
+    pub pps_scaling_lists_4x4: [[u8; 16]; 6],
+    /// Resolved PPS 8x8 scaling lists (the SPS lists when the PPS flag is unset).
+    pub pps_scaling_lists_8x8: [[u8; 64]; 6],
+    /// VUI parameters, when the SPS carries them. HRD parameter sets stay in the parser;
+    /// their present flags are mirrored so a session builder can refuse rather than guess.
+    pub vui: Option<H264VuiParams>,
     /// `log2_max_frame_num_minus4`; `MaxFrameNum = 2^(value + 4)`.
     pub log2_max_frame_num_minus4: u8,
     /// 0, 1 or 2 (H.264 §8.2.1).
@@ -97,8 +133,51 @@ pub struct H264Params {
     pub num_ref_idx_l1_default_active_minus1: u8,
     pub deblocking_filter_control_present_flag: bool,
     pub redundant_pic_cnt_present_flag: bool,
+    pub constrained_intra_pred_flag: bool,
     pub transform_8x8_mode_flag: bool,
     pub pic_init_qp_minus26: i8,
+    pub pic_init_qs_minus26: i8,
+    pub chroma_qp_index_offset: i8,
+    pub second_chroma_qp_index_offset: i8,
+}
+
+/// The SPS VUI scalar fields a hardware session mirrors (`StdVideoH264SequenceParameterSetVui`):
+/// the parser's VUI without its HRD parameter sets (the present flags below say whether the
+/// masked-out HRD data existed, so a builder that needs it fails visibly instead of guessing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct H264VuiParams {
+    pub aspect_ratio_info_present_flag: bool,
+    pub aspect_ratio_idc: u8,
+    pub sar_width: u16,
+    pub sar_height: u16,
+    pub overscan_info_present_flag: bool,
+    pub overscan_appropriate_flag: bool,
+    pub video_signal_type_present_flag: bool,
+    pub video_format: u8,
+    pub video_full_range_flag: bool,
+    pub colour_description_present_flag: bool,
+    pub colour_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coefficients: u8,
+    pub chroma_loc_info_present_flag: bool,
+    pub chroma_sample_loc_type_top_field: u8,
+    pub chroma_sample_loc_type_bottom_field: u8,
+    pub timing_info_present_flag: bool,
+    pub num_units_in_tick: u32,
+    pub time_scale: u32,
+    pub fixed_frame_rate_flag: bool,
+    pub nal_hrd_parameters_present_flag: bool,
+    pub vcl_hrd_parameters_present_flag: bool,
+    pub low_delay_hrd_flag: bool,
+    pub pic_struct_present_flag: bool,
+    pub bitstream_restriction_flag: bool,
+    pub motion_vectors_over_pic_boundaries_flag: bool,
+    pub max_bytes_per_pic_denom: u32,
+    pub max_bits_per_mb_denom: u32,
+    pub log2_max_mv_length_horizontal: u32,
+    pub log2_max_mv_length_vertical: u32,
+    pub max_num_reorder_frames: u32,
+    pub max_dec_frame_buffering: u32,
 }
 
 /// One slice's location and header extent inside its access unit.

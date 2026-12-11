@@ -19,12 +19,12 @@
 //! picture model does not fit the H.264-shaped `frame_num` fields yet. Phase 2 adopts those
 //! parsers behind the same `PictureInfo` shape once a Vulkan consumer exists.
 //!
-//! What Phase 2 (Vulkan Video) still needs from this layer: the remaining SPS/PPS session
-//! fields are already mirrored in `H264Params` for everything except scaling lists, VUI detail
-//! and PPS slice-group/extension data (all still readable from the `cros-codecs` types the
-//! parser keeps); `StdVideoDecodeH264PictureInfo` ref-list *modifications* are carried through
-//! but only default list construction lives in `dpb` so far; HEVC/AV1 picture info (RPS,
-//! order hints) is the documented `UnsupportedPhase1` gap.
+//! What Phase 2 (Vulkan Video, `vk_decode`) still needs from this layer: PPS slice-group /
+//! extension data (not mirrored; the bundled streams do not use them); `StdVideoDecodeH264PictureInfo`
+//! ref-list *modifications* are carried through but only default list construction lives in
+//! `dpb` so far; HEVC/AV1 picture info (RPS, order hints) is the documented
+//! `UnsupportedPhase1` gap. Scaling lists and VUI scalars *are* mirrored in `H264Params`
+//! (resolved lists; HRD sets stay in the parser) for `vk_decode`'s session parameters.
 
 pub mod dpb;
 pub mod framing;
@@ -32,13 +32,14 @@ pub mod h264;
 pub mod hdr;
 pub mod poc;
 pub mod types;
+pub mod vk_decode;
 
 pub use dpb::{Dpb, DpbError, RefFrame, RefLists};
 pub use framing::NalUnit;
 pub use hdr::{DolbyVisionRaw, SeiMetadata};
 pub use poc::{Poc, PocState};
 pub use types::{
-    Codec, CodecParams, H264Params, MmcoOp, ParseError, PictureInfo, RefMarking,
+    Codec, CodecParams, H264Params, H264VuiParams, MmcoOp, ParseError, PictureInfo, RefMarking,
     RefPicListModification, SliceInfo, SliceKind,
 };
 
