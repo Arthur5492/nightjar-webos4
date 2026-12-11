@@ -100,6 +100,40 @@ const EXTENSIONS_AV1: [&CStr; 3] = [
 /// probed device limits at open (the HEVC session's clamp shape).
 const NUM_REF_SLOTS: u32 = 8;
 
+/// Distinct DPB references an AV1 picture can name at once (the seven
+/// reference names LAST..ALTREF2): the active-reference floor an open must
+/// guarantee, mirroring the H.264 session's refuse-below-SPS-need policy.
+const MAX_DISTINCT_REFERENCES: u32 = 7;
+
+/// The `maxActiveReferencePictures` a session created with the probed caps
+/// would carry (the open's clamp, mirrored exactly), refused visibly when it
+/// falls below the distinct references AV1 needs. Pure.
+fn av1_active_limit(
+    probe_max_active: u32,
+    probe_max_dpb_slots: u32,
+    needed_dpb: u32,
+) -> Result<u32> {
+    let slots = (needed_dpb + 1).clamp(1, dpb_slot_cap(probe_max_dpb_slots));
+    let active = needed_dpb
+        .clamp(1, probe_max_active.max(1))
+        .min(slots);
+    let required = needed_dpb.min(MAX_DISTINCT_REFERENCES);
+    if active < required {
+        return unsupported(format!(
+            "the device offers maxActiveReferencePictures={probe_max_active} and \
+             maxDpbSlots={probe_max_dpb_slots} (effective active {active}), below \
+             AV1's {required} distinct references"
+        ));
+    }
+    Ok(active)
+}
+
+/// Whether a picture's distinct reference DPB set exceeds the session's
+/// stored active-reference limit. Pure.
+fn distinct_refs_over_limit(distinct: usize, limit: u32) -> bool {
+    distinct > limit as usize
+}
+
 /// Why an AV1 Vulkan Video session could not be opened or a picture could not
 /// be decoded. Mirrors `vk_decode_hevc::VkHevcDecodeError`'s shape.
 #[derive(Clone, Debug, PartialEq)]
@@ -1194,6 +1228,9 @@ pub struct Session {
     output_usage_flags: vk::ImageUsageFlags,
     coded: vk::Extent2D,
     display: (u32, u32),
+    /// The `maxActiveReferencePictures` this session was created with: a
+    /// picture naming more distinct active references is refused before submit.
+    active_reference_pictures: u32,
     slot_mirror: Av1SlotMirror,
     /// Kept alive for the session: the sequence header inside the video
     /// session points here.
@@ -1439,6 +1476,22 @@ impl Session {
                      needs distinct output images",
                 );
             }
+            // Refuse visibly when the clamped active-reference count would
+            // fall below what AV1 needs (see `av1_active_limit`), instead of
+            // silently creating a session a multi-reference picture cannot use.
+            let active_limit = match av1_active_limit(
+                probe.max_active_reference_pictures,
+                probe.max_dpb_slots,
+                needed_dpb,
+            ) {
+                Ok(active) => active,
+                Err(e) => {
+                    if owned {
+                        destroy_instance_with_validation(&instance, &mut validation);
+                    }
+                    return Err(e);
+                }
+            };
             let copy_family = copy_family_hint
                 .unwrap_or_else(|| copy_queue_family(&instance, physical, queue_family));
             let (device, video_queue, decode_queue, queue, copy_queue) = if owned {
@@ -1555,9 +1608,7 @@ impl Session {
             // outputs are slots + 2 = 62 at most, below the presenter's 64-image
             // wrap cache.
             let slots = (needed_dpb + 1).clamp(1, dpb_slot_cap(probe.max_dpb_slots));
-            let active = needed_dpb
-                .clamp(1, probe.max_active_reference_pictures.max(1))
-                .min(slots);
+            let active = active_limit;
             // The profile chain also goes into every picture image's
             // `VkVideoProfileListInfoKHR` (VUID-VkImageCreateInfo-usage-04815).
             let (profile, mut av1_profile) = video_profile_av1(params)?;
@@ -1936,6 +1987,7 @@ impl Session {
                 // No render size is known until the first frame; the
                 // sequence maximum stands in and `decode_picture` updates it.
                 display: (params.max_frame_width, params.max_frame_height),
+                active_reference_pictures: active,
                 // Capacity is the session slot count, so mirror slots and
                 // image-pool slots always agree.
                 slot_mirror: Av1SlotMirror::new(slots as usize),
@@ -2279,6 +2331,14 @@ impl Session {
         // picture's refresh; allocation likewise (both read-only here).
         let ref_names = self.slot_mirror.resolve_ref_names(&info.frame);
         let ref_dpbs = self.slot_mirror.reference_dpbs(&info.frame);
+        if distinct_refs_over_limit(ref_dpbs.len(), self.active_reference_pictures) {
+            return unsupported(format!(
+                "picture names {} distinct active references, over this session's {} \
+                 maxActiveReferencePictures",
+                ref_dpbs.len(),
+                self.active_reference_pictures
+            ));
+        }
         let setup_dpb = self.slot_mirror.allocate(&info.frame, &ref_dpbs)?;
         // Reference infos, one per distinct DPB image, in name order, each
         // from the reference picture's tracked entry — including its whole
@@ -2853,6 +2913,27 @@ mod tests {
             0b0000_0001
         );
         assert_eq!(build_setup_reference_info(&frame).RefFrameSignBias, mask);
+    }
+
+    #[test]
+    fn active_limit_refuses_below_av1s_distinct_reference_need() {
+        // Needed DPB is the fixed 8 slots; AV1 names at most 7 distinct
+        // references, so the effective active limit must reach 7.
+        assert_eq!(MAX_DISTINCT_REFERENCES, 7);
+        assert!(
+            av1_active_limit(6, 64, NUM_REF_SLOTS).is_err(),
+            "maxActiveReferencePictures below 7 refuses at open"
+        );
+        assert!(
+            av1_active_limit(16, 4, NUM_REF_SLOTS).is_err(),
+            "a slot cap below the need also refuses (effective active < 7)"
+        );
+        assert_eq!(av1_active_limit(7, 64, NUM_REF_SLOTS).unwrap(), 7);
+        assert_eq!(av1_active_limit(16, 64, NUM_REF_SLOTS).unwrap(), 8);
+        // Per-picture enforcement against the stored limit.
+        assert!(distinct_refs_over_limit(8, 7));
+        assert!(!distinct_refs_over_limit(7, 7));
+        assert!(!distinct_refs_over_limit(0, 7));
     }
 
     #[test]
