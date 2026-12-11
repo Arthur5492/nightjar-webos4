@@ -32,17 +32,18 @@
 //! bounds (SPS: `palette_max_size <= 64` plus a delta bounded by `128 - that`;
 //! PPS: the count is bounded by their sum and indexed exclusively), `segment_address`
 //! is bounds-checked by cros against the picture size, and the SPS long-term arrays
-//! are `[32]` read under a 32 cap. The slice long-term class is now guarded by
-//! refusal: cros's slice-header long-term arrays hold 16 entries (`[16]`) while
-//! its reads allow `num_long_term_sps + num_long_term_pics` up to 32, so a
-//! crafted slice header signalling more than 16 long-term pictures would panic
-//! inside cros. Both counts are zero unless the SPS signals
-//! `long_term_ref_pics_present_flag`, so before every cros slice-header parse
-//! this module reads only the slice's `pic_parameter_set_id` (a three-field
-//! mini-walk: first-slice bit, IRAP no-output bit, ue(v)) and refuses the
-//! access unit when that PPS's SPS signals long-term pictures. The Vulkan
-//! session open refuses the same streams again (defence in depth for
-//! directly-built `HevcParams`). Arbitrary adversarial streams are outside
+//! are `[32]` read under a 32 cap. The slice long-term class is guarded by a
+//! count walk: cros's slice-header long-term arrays hold 16 entries (`[16]`)
+//! while its reads allow `num_long_term_sps + num_long_term_pics` up to 32,
+//! so a crafted slice header signalling more than 16 long-term pictures would
+//! panic inside cros. Both counts are zero unless the SPS signals
+//! `long_term_ref_pics_present_flag`, so when it does (and the picture is not
+//! IDR, whose headers carry no long-term block) this module walks the slice
+//! header prefix cros would parse — including a slice-signalled
+//! `st_ref_pic_set` — and refuses the access unit only when the slice's own
+//! total exceeds 16, or the count cannot be determined before cros would
+//! index past its arrays (fail closed). Streams at or under 16 entries parse
+//! and mirror their long-term entries normally. Arbitrary adversarial streams are outside
 //! the proven envelope beyond these guards; the bundled clips and
 //! Rubylight's own encodes are inside it.
 //!
@@ -53,7 +54,8 @@
 //! would abort the client process instead of falling back to FFmpeg. That
 //! abort-on-crafted-stream behaviour is the stated residual risk of enabling
 //! the native HEVC rung; the known slice long-term `[16]` class is refused
-//! before cros sees the slice, so it can no longer abort the process.
+//! before cros sees the slice (counts past 16 entries, or undeterminable
+//! ones), so it can no longer abort the process.
 //!
 //! # What Vulkan needs that cros-codecs does not expose (Phase 2 gaps)
 //!
@@ -83,9 +85,10 @@
 //! - VPS layer sets and VPS HRD: not mirrored (only the buffering/reorder arrays
 //!   and the profile-tier-level in `HevcVpsParams` — cros exposes and parses
 //!   the VPS PTL, and it is mirrored independently of the SPS PTL); slice
-//!   `StdVideoH265SliceHeader` carries 32 — a builder zero-fills the remainder.
-//!   Slices whose SPS signals `long_term_ref_pics_present_flag` are refused
-//!   before cros slice parsing (see the residual-risk note above).
+//!   long-term arrays are cros's 16-entry ones, where the std slice header
+//!   carries 32 — slices signalling more than 16 entries (or an
+//!   undeterminable count) are refused before cros slice parsing, while
+//!   counts at or under 16 mirror normally (see the residual-risk note).
 
 use std::io::Cursor;
 
@@ -214,15 +217,39 @@ impl HevcParser {
                     // cros, and first-segment selection after it.
                     let slice_head = slice_first_and_pps_id(&au[nal_range.clone()], is_irap);
                     // Slice long-term panic guard (module header): never hand
-                    // cros a slice whose SPS signals long-term pictures — its
-                    // [16] slice arrays panic past 16 entries (panic=abort).
-                    if slice_uses_long_term_sps(&self.cros, slice_head) {
-                        return Err(ParseError::Malformed(
-                            "HEVC slice refuses: its SPS signals \
-                             long_term_ref_pics_present_flag (cros slice \
-                             long-term arrays hold 16 entries)"
-                                .into(),
-                        ));
+                    // cros a slice signalling more long-term entries than its
+                    // [16] slice arrays hold (panic=abort) — a header walk
+                    // counts the slice's own entries first, so streams at or
+                    // under 16 parse normally. IDR slices signal no long-term
+                    // syntax at all, and a walk that cannot determine the
+                    // count fails closed (refuses) rather than letting cros
+                    // discover it by indexing out of bounds.
+                    if slice_uses_long_term_sps(&self.cros, slice_head) && !is_idr {
+                        let pps = slice_head
+                            .and_then(|(_, pps_id)| u8::try_from(pps_id).ok())
+                            .and_then(|pps_id| self.cros.get_pps(pps_id));
+                        let exceeds = match pps {
+                            Some(pps) => match slice_long_term_total(
+                                &au[nal_range.clone()],
+                                is_irap,
+                                &pps.sps,
+                                pps.dependent_slice_segments_enabled_flag,
+                                pps.num_extra_slice_header_bits,
+                                pps.output_flag_present_flag,
+                            ) {
+                                Some(total) => total > 16,
+                                None => true,
+                            },
+                            None => false,
+                        };
+                        if exceeds {
+                            return Err(ParseError::Malformed(
+                                "HEVC slice refuses: its long-term entry count exceeds \
+                                 cros-codecs' [16] slice arrays (or cannot be \
+                                 determined before parsing)"
+                                    .into(),
+                            ));
+                        }
                     }
                     let slice = match self.cros.parse_slice_header(nalu) {
                         Ok(slice) => slice,
@@ -742,6 +769,119 @@ fn slice_uses_long_term_sps(cros: &CrosParser, head: Option<(bool, u32)>) -> boo
     };
     cros.get_pps(pps_id)
         .is_some_and(|pps| pps.sps.long_term_ref_pics_present_flag)
+}
+
+/// `ceil(log2(value))` for `value >= 1` (0 otherwise): the fixed-width field
+/// sizes cros derives from counts via `(value as f64).log2().ceil()`
+/// (`segment_address`, the SPS RPS index), computed without floats.
+fn ceil_log2(value: u32) -> usize {
+    if value <= 1 {
+        0
+    } else {
+        (32 - (value - 1).leading_zeros()) as usize
+    }
+}
+
+/// Walks a slice-signalled `st_ref_pic_set( )` exactly as cros's
+/// `parse_short_term_ref_pic_set` consumes it (the bit counts only, for the
+/// long-term walk below): the inter-prediction branch reads one flag pair
+/// per referenced position, the explicit branch one Exp-Golomb delta and one
+/// used bit per entry. `None` when the RBSP ends first or the referenced set
+/// cannot be resolved — the caller fails closed.
+fn walk_slice_st_ref_pic_set(r: &mut RbspBits, sps: &CrosSps, st_rps_idx: u32) -> Option<()> {
+    let inter = if st_rps_idx != 0 {
+        r.bit()? == 1
+    } else {
+        false
+    };
+    if inter {
+        let mut delta_idx_minus1 = 0u32;
+        if st_rps_idx == u32::from(sps.num_short_term_ref_pic_sets) {
+            delta_idx_minus1 = r.ue()?;
+        }
+        r.bit()?; // delta_rps_sign
+        r.ue()?; // abs_delta_rps_minus1
+        let ref_idx = st_rps_idx.checked_sub(delta_idx_minus1 + 1)? as usize;
+        let reference = sps.short_term_ref_pic_set.get(ref_idx)?;
+        for _ in 0..=reference.num_delta_pocs {
+            let used = r.bit()? == 1;
+            if !used {
+                r.bit()?; // use_delta_flag
+            }
+        }
+    } else {
+        let num_negative = r.ue()?;
+        let num_positive = r.ue()?;
+        for _ in 0..num_negative {
+            r.ue()?;
+            r.bit()?;
+        }
+        for _ in 0..num_positive {
+            r.ue()?;
+            r.bit()?;
+        }
+    }
+    Some(())
+}
+
+/// The total long-term entry count (`num_long_term_sps + num_long_term_pics`)
+/// a slice segment header signals, walked with the smallest syntax prefix
+/// that reaches the counts (HEVC §7.3.6 order, mirroring cros's
+/// `parse_slice_header` up to its long-term block): returns `Some(total)` —
+/// 0 for dependent segments and for SPSs without long-term pictures, whose
+/// headers cros parses without touching the `[16]` arrays — and `None` when
+/// the walk cannot determine the count (truncated RBSP, unresolvable
+/// referenced RPS). IDR pictures never reach this walk (their headers carry
+/// no long-term block; the caller skips them).
+fn slice_long_term_total(
+    payload: &[u8],
+    is_irap: bool,
+    sps: &CrosSps,
+    dependent_enabled: bool,
+    num_extra_slice_header_bits: u8,
+    output_flag_present: bool,
+) -> Option<u32> {
+    let mut r = RbspBits::new(payload);
+    let first = r.bit()? == 1; // first_slice_segment_in_pic_flag
+    if is_irap {
+        r.bit()?; // no_output_of_prior_pics_flag
+    }
+    r.ue()?; // pic_parameter_set_id (the caller resolved the PPS from it)
+    let mut dependent = false;
+    if !first {
+        if dependent_enabled {
+            dependent = r.bit()? == 1; // dependent_slice_segment_flag
+        }
+        r.bits(ceil_log2(sps.pic_size_in_ctbs_y))?; // segment_address
+    }
+    if dependent {
+        return Some(0);
+    }
+    r.bits(usize::from(num_extra_slice_header_bits))?;
+    r.ue()?; // slice_type
+    if output_flag_present {
+        r.bit()?; // pic_output_flag
+    }
+    if sps.separate_colour_plane_flag {
+        r.bits(2)?; // colour_plane_id
+    }
+    r.bits(usize::from(sps.log2_max_pic_order_cnt_lsb_minus4) + 4)?; // slice_pic_order_cnt_lsb
+    let sps_flag = r.bit()? == 1; // short_term_ref_pic_set_sps_flag
+    if !sps_flag {
+        walk_slice_st_ref_pic_set(&mut r, sps, u32::from(sps.num_short_term_ref_pic_sets))?;
+    } else if sps.num_short_term_ref_pic_sets > 1 {
+        r.bits(ceil_log2(u32::from(sps.num_short_term_ref_pic_sets)))?;
+    }
+    if !sps.long_term_ref_pics_present_flag {
+        return Some(0);
+    }
+    let num_long_term_sps = if sps.num_long_term_ref_pics_sps > 0 {
+        r.ue()?
+    } else {
+        0
+    };
+    let num_long_term_pics = r.ue()?;
+    num_long_term_sps.checked_add(num_long_term_pics)
 }
 
 /// Display size from coded size minus conformance crops, with checked
@@ -1929,6 +2069,120 @@ mod tests {
             slice_first_and_pps_id(&[0, 1], false),
             None,
             "truncated RBSP passes through"
+        );
+    }
+
+    /// The long-term count walk mirrors cros's slice-header prefix: an
+    /// SPS-flagged RPS reaches the counts directly, a slice-signalled
+    /// explicit RPS and an inter-predicted one are walked bit-exactly, and a
+    /// dependent segment signals no long-term syntax at all (total 0).
+    #[test]
+    fn slice_long_term_walk_counts_entries_before_cros() {
+        fn push_ue(bits: &mut Vec<bool>, value: u32) {
+            let code = value + 1;
+            let zeros = (32 - code.leading_zeros()) as usize - 1;
+            bits.extend(vec![false; zeros]);
+            for shift in (0..=zeros).rev() {
+                bits.push((code >> shift) & 1 == 1);
+            }
+        }
+        fn lt_sps() -> CrosSps {
+            CrosSps {
+                long_term_ref_pics_present_flag: true,
+                num_long_term_ref_pics_sps: 2,
+                pic_size_in_ctbs_y: 1,
+                ..Default::default()
+            }
+        }
+        // Common head: first segment, pps 0, slice_type ue(1), poc_lsb 4 bits.
+        let head = |bits: &mut Vec<bool>| {
+            bits.push(true);
+            push_ue(bits, 0);
+            push_ue(bits, 1);
+            bits.extend([false; 4]);
+        };
+
+        // SPS-flagged RPS (no SPS sets, so no index bits): ue(2) + ue(15) = 17
+        // entries — past cros's [16] arrays — and ue(2) + ue(1) = 3 under it.
+        let mut bits = Vec::new();
+        head(&mut bits);
+        bits.push(true);
+        push_ue(&mut bits, 2);
+        push_ue(&mut bits, 15);
+        let payload = pack_nal([0x02, 0x01], &bits);
+        assert_eq!(
+            slice_long_term_total(&payload, false, &lt_sps(), false, 0, false),
+            Some(17),
+            "SPS-flagged slice total counts past the [16] guard"
+        );
+        let mut bits = Vec::new();
+        head(&mut bits);
+        bits.push(true);
+        push_ue(&mut bits, 2);
+        push_ue(&mut bits, 1);
+        let payload = pack_nal([0x02, 0x01], &bits);
+        assert_eq!(
+            slice_long_term_total(&payload, false, &lt_sps(), false, 0, false),
+            Some(3)
+        );
+
+        // Slice-signalled explicit RPS: num_neg ue(1) + entry ue(0)/used,
+        // num_pos ue(0), then ue(1) + ue(1) = 2 long-term entries.
+        let mut bits = Vec::new();
+        head(&mut bits);
+        bits.push(false);
+        push_ue(&mut bits, 1);
+        push_ue(&mut bits, 0);
+        push_ue(&mut bits, 0);
+        bits.push(true);
+        push_ue(&mut bits, 1);
+        push_ue(&mut bits, 1);
+        let payload = pack_nal([0x02, 0x01], &bits);
+        assert_eq!(
+            slice_long_term_total(&payload, false, &lt_sps(), false, 0, false),
+            Some(2),
+            "explicit slice RPS walk lands on the long-term counts"
+        );
+
+        // Slice-signalled inter-predicted RPS against SPS set 0
+        // (`num_delta_pocs = 1`): inter bit, ue(delta_idx 0), sign, ue(abs 0),
+        // positions used [0, 1] (one use_delta bit), then ue(16) + ue(1) = 17.
+        let mut sps = lt_sps();
+        sps.num_short_term_ref_pic_sets = 1;
+        sps.short_term_ref_pic_set = vec![cros_codecs::codec::h265::parser::ShortTermRefPicSet {
+            num_delta_pocs: 1,
+            ..Default::default()
+        }];
+        let mut bits = Vec::new();
+        head(&mut bits);
+        bits.push(false);
+        bits.push(true);
+        push_ue(&mut bits, 0);
+        bits.push(false);
+        push_ue(&mut bits, 0);
+        bits.extend([false, true, true]);
+        push_ue(&mut bits, 16);
+        push_ue(&mut bits, 1);
+        let payload = pack_nal([0x02, 0x01], &bits);
+        assert_eq!(
+            slice_long_term_total(&payload, false, &sps, false, 0, false),
+            Some(17),
+            "predicted slice RPS walk lands on the long-term counts"
+        );
+
+        // Dependent non-first segment: no long-term syntax (total 0), even
+        // with garbage after the dependent bit. Bits: first=0, pps ue(0),
+        // dependent=1, then padding garbage (pic_size_in_ctbs_y = 1, so the
+        // segment address consumes 0 bits either way).
+        let mut bits = vec![false];
+        push_ue(&mut bits, 0);
+        bits.push(true);
+        bits.extend([true, false, true]);
+        let payload = pack_nal([0x02, 0x01], &bits);
+        assert_eq!(
+            slice_long_term_total(&payload, false, &lt_sps(), true, 0, false),
+            Some(0),
+            "dependent segments signal no long-term entries"
         );
     }
 

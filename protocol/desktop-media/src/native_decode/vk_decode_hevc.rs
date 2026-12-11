@@ -235,12 +235,8 @@ fn open_params(params: &HevcParams) -> Result<(vk::Extent2D, u32)> {
              session (the session and presenter assume one packed 4:2:0 image)",
         );
     }
-    if params.long_term_ref_pics_present_flag {
-        return bad(
-            "SPS long_term_ref_pics_present_flag refuses in the native HEVC rung \
-             (slice long-term counts past cros-codecs' [16] arrays would panic \
-             there, and the client builds with panic=abort)",
-        );
+    if params.num_long_term_ref_pics_sps > 32 {
+        return bad("HEVC SPS long-term reference count exceeds the StdVideoH265 array (32)");
     }
     let sublayers = usize::from(params.max_sub_layers_minus1.min(6)) + 1;
     let needed = params.max_dec_pic_buffering_minus1[..sublayers]
@@ -841,19 +837,36 @@ fn to_std_short_term_ref_set(
     Ok(std_set)
 }
 
-/// The SPS long-term set into its std shape (present-flag bitmask + LSB array).
+/// The SPS long-term set into its std shape (used-flag bitmask + LSB array
+/// over the first `num_long_term_ref_pics_sps` entries). A count past the std
+/// 32-entry arrays, or mirror arrays shorter than that count, refuses
+/// `BadParams` — parser-built params trim both arrays to the count.
 fn to_std_long_term_sps(params: &HevcParams) -> Result<StdVideoH265LongTermRefPicsSps> {
-    if params.num_long_term_ref_pics_sps > 32 {
+    let count = usize::from(params.num_long_term_ref_pics_sps);
+    if count > 32 {
         return bad("HEVC SPS long-term reference count exceeds the StdVideoH265 array");
     }
+    if params.lt_ref_pic_poc_lsb_sps.len() < count
+        || params.used_by_curr_pic_lt_sps_flag.len() < count
+    {
+        return bad("HEVC SPS long-term arrays are shorter than num_long_term_ref_pics_sps");
+    }
     let mut used_mask: u32 = 0;
-    for (index, &used) in params.used_by_curr_pic_lt_sps_flag.iter().enumerate() {
+    for (index, &used) in params
+        .used_by_curr_pic_lt_sps_flag
+        .iter()
+        .take(count)
+        .enumerate()
+    {
         if used {
             used_mask |= 1 << index;
         }
     }
     let mut lsb = [0u32; 32];
-    for (slot, &value) in lsb.iter_mut().zip(params.lt_ref_pic_poc_lsb_sps.iter()) {
+    for (slot, &value) in lsb
+        .iter_mut()
+        .zip(params.lt_ref_pic_poc_lsb_sps.iter().take(count))
+    {
         *slot = value;
     }
     Ok(StdVideoH265LongTermRefPicsSps {
@@ -1608,7 +1621,7 @@ fn long_term_poc(info: &HevcPictureInfo, index: usize) -> i32 {
     let max_lsb = 1i32 << bits;
     let curr_lsb = info.pic_order_cnt_lsb as i32;
     let curr_msb = info.poc - curr_lsb;
-    let lsb_lt = info.poc_lsb_lt.get(index).copied().unwrap_or(0) as i32;
+    let lsb_lt = long_term_lsb_lt(info, index);
     let msb_lt = if info
         .delta_poc_msb_present_flag
         .get(index)
@@ -1723,10 +1736,10 @@ fn build_std_picture_info(
             )?,
             ref_pic_set_slots(
                 dpb,
-                info.used_by_curr_pic_lt
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, &used)| used.then_some(long_term_poc(info, index))),
+                (0..usize::from(info.num_long_term_sps) + usize::from(info.num_long_term_pics))
+                    .filter_map(|index| {
+                        long_term_used(info, index).then_some(long_term_poc(info, index))
+                    }),
             )?,
         )
     };
@@ -1889,8 +1902,8 @@ impl HevcPocDpb {
                 long_term: false,
             });
         }
-        for (index, &used) in info.used_by_curr_pic_lt.iter().enumerate() {
-            if !used {
+        for index in 0..usize::from(info.num_long_term_sps) + usize::from(info.num_long_term_pics) {
+            if !long_term_used(info, index) {
                 continue;
             }
             let poc = long_term_poc(info, index);
@@ -4490,7 +4503,7 @@ mod tests {
     }
 
     #[test]
-    fn open_params_refuse_separate_colour_inter_sps_and_long_term_streams() {
+    fn open_params_refuse_separate_colour_and_unrepresentable_long_term_counts() {
         let (_au, info) = first_picture();
         let mut separate = info.params.clone();
         separate.separate_colour_plane_flag = true;
@@ -4517,12 +4530,20 @@ mod tests {
         // arrays); a count past 32 is genuinely unrepresentable.
         let mut long_term = info.params.clone();
         long_term.long_term_ref_pics_present_flag = true;
+        long_term.num_long_term_ref_pics_sps = 2;
+        long_term.lt_ref_pic_poc_lsb_sps = vec![0, 4];
+        long_term.used_by_curr_pic_lt_sps_flag = vec![true, false];
+        assert!(
+            open_params(&long_term).is_ok(),
+            "SPS long-term pictures open (std conversion carries them)"
+        );
+        long_term.num_long_term_ref_pics_sps = 33;
         assert!(
             matches!(
                 open_params(&long_term),
                 Err(VkHevcDecodeError::BadParams(_))
             ),
-            "SPS long-term pictures refuse (cros [16] panic class)"
+            "SPS long-term count past the std 32-entry array refuses"
         );
     }
 
@@ -5188,6 +5209,79 @@ mod tests {
             Err(VkHevcDecodeError::DpbExhausted)
         );
         assert_eq!(dpb.len(), 2, "exhaustion leaves the table untouched-sized");
+    }
+
+    /// SPS-indexed long-term entries resolve through the SPS arrays
+    /// (`lt_idx_sps` -> `lt_ref_pic_poc_lsb_sps` / `used_by_curr_pic_lt_sps_flag`),
+    /// exactly as HEVC §7.4.8 derives them: the picture's own signalled
+    /// `poc_lsb_lt`/`used_by_curr_pic_lt` placeholders are deliberately stale
+    /// here, so only the SPS derivation can produce POCs 4 and 0. The std SPS
+    /// build carries the same arrays, and unrepresentable counts refuse.
+    #[test]
+    fn sps_long_term_entries_resolve_and_build_the_std_set() {
+        let mut dpb = HevcPocDpb::new(4);
+        let idr = poc_info(0, true, &[], &[]);
+        let refs = dpb.resolve(&idr).unwrap();
+        let slot0 = dpb.apply(&idr, &refs).unwrap();
+        let pic4 = poc_info(4, false, &[], &[]);
+        let refs = dpb.resolve(&pic4).unwrap();
+        let slot4 = dpb.apply(&pic4, &refs).unwrap();
+
+        let mut info = poc_info(6, false, &[], &[]);
+        info.params.long_term_ref_pics_present_flag = true;
+        info.params.num_long_term_ref_pics_sps = 2;
+        info.params.lt_ref_pic_poc_lsb_sps = vec![0, 4];
+        info.params.used_by_curr_pic_lt_sps_flag = vec![true, true];
+        info.num_long_term_sps = 2;
+        info.num_long_term_pics = 0;
+        info.lt_idx_sps = vec![1, 0];
+        info.poc_lsb_lt = vec![0, 0];
+        info.used_by_curr_pic_lt = vec![false, false];
+        info.delta_poc_msb_present_flag = vec![false, false];
+        info.delta_poc_msb_cycle_lt = vec![0, 0];
+
+        let refs = dpb.resolve(&info).unwrap();
+        assert_eq!(
+            refs.iter()
+                .map(|reference| reference.poc)
+                .collect::<Vec<_>>(),
+            vec![4, 0],
+            "SPS-indexed entries derive POCs through lt_idx_sps order"
+        );
+        assert!(refs.iter().all(|reference| reference.long_term));
+        let std_pic = build_std_picture_info(&info, &dpb).unwrap();
+        assert_eq!(
+            std_pic.RefPicSetLtCurr,
+            [slot4 as u8, slot0 as u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            "LtCurr carries the SPS-derived long-term slots"
+        );
+        dpb.apply(&info, &refs).unwrap();
+        assert!(dpb.is_long_term_pinned(4), "SPS long-term entry pins POC 4");
+        assert!(dpb.is_long_term_pinned(0), "SPS long-term entry pins POC 0");
+
+        let owned = OwnedStdHevcParams::build(&info.params).unwrap();
+        assert_eq!(owned.sps.num_long_term_ref_pics_sps, 2);
+        assert!(!owned.sps.pLongTermRefPicsSps.is_null());
+        // SAFETY: fixed up by `build` to point at the boxed `long_term`.
+        let lt = unsafe { &*owned.sps.pLongTermRefPicsSps };
+        assert_eq!(lt.used_by_curr_pic_lt_sps_flag, 0b11);
+        assert_eq!(lt.lt_ref_pic_poc_lsb_sps[..2], [0, 4]);
+
+        let mut too_many = info.params.clone();
+        too_many.num_long_term_ref_pics_sps = 33;
+        assert!(matches!(
+            to_std_long_term_sps(&too_many),
+            Err(VkHevcDecodeError::BadParams(_))
+        ));
+        let mut short = info.params.clone();
+        short.lt_ref_pic_poc_lsb_sps = vec![0];
+        assert!(
+            matches!(
+                to_std_long_term_sps(&short),
+                Err(VkHevcDecodeError::BadParams(_))
+            ),
+            "mirror arrays shorter than the signalled count refuse"
+        );
     }
 
     #[test]
