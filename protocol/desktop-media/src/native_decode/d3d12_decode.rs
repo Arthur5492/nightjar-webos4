@@ -1349,9 +1349,24 @@ pub fn build_av1_pic_params(
         }
         *entry = value as u8;
     }
-    let uses_lr = frame.loop_restoration.uses_lr;
-    let log2_restoration_unit_size = if uses_lr {
-        frame.loop_restoration.loop_restoration_size
+    // The parser stores loop-restoration *sample* sizes (64/128/256...); DXVA
+    // wants their log2 (FFmpeg: 6+lr_unit_shift, 6+shift-uv_shift), and 8 when
+    // no restoration is used.
+    let log2_restoration_unit_size = if frame.loop_restoration.uses_lr {
+        let mut log2_sizes = [0u16; 3];
+        for (entry, &size) in log2_sizes
+            .iter_mut()
+            .zip(frame.loop_restoration.loop_restoration_size.iter())
+        {
+            if !size.is_power_of_two() {
+                return Err(D3d12DecodeError::BadParams(
+                    "AV1 loop-restoration unit size is not a power of two and has no \
+                     log2 value for DXVA",
+                ));
+            }
+            *entry = size.trailing_zeros() as u16;
+        }
+        log2_sizes
     } else {
         [8; 3]
     };
@@ -4943,6 +4958,43 @@ mod tests {
             build_av1_pic_params(info, &mirror, &sizes, 9),
             Err(D3d12DecodeError::BadParams(reason)) if reason.contains("current DPB slot")
         ));
+    }
+
+    #[test]
+    fn av1_restoration_unit_sizes_are_log2_for_dxva() {
+        let pictures = av1_clip_pictures();
+        let (_, info) = &pictures[0];
+        let mirror = Av1SlotMirror::new(9);
+        let sizes = vec![(0u32, 0u32); 9];
+        let slot = mirror.allocate(&info.frame, &[]).unwrap();
+        let mut with_lr = info.clone();
+        with_lr.frame.loop_restoration.uses_lr = true;
+        with_lr.frame.loop_restoration.loop_restoration_size = [64, 128, 256];
+        let pp = build_av1_pic_params(&with_lr, &mirror, &sizes, slot).unwrap();
+        let log2_sizes: [u16; 3] = pp.loop_filter.log2_restoration_unit_size;
+        assert_eq!(
+            log2_sizes,
+            [6, 7, 8],
+            "sample sizes 64/128/256 carried as log2 for DXVA"
+        );
+        let mut bad = with_lr.clone();
+        bad.frame.loop_restoration.loop_restoration_size = [64, 96, 256];
+        assert!(
+            matches!(
+                build_av1_pic_params(&bad, &mirror, &sizes, slot),
+                Err(D3d12DecodeError::BadParams(reason)) if reason.contains("power of two")
+            ),
+            "a non-power-of-two restoration size refuses visibly (no log2 exists)"
+        );
+        let mut no_lr = info.clone();
+        no_lr.frame.loop_restoration.uses_lr = false;
+        no_lr.frame.loop_restoration.loop_restoration_size = [64, 128, 256];
+        let pp = build_av1_pic_params(&no_lr, &mirror, &sizes, slot).unwrap();
+        let log2_sizes: [u16; 3] = pp.loop_filter.log2_restoration_unit_size;
+        assert_eq!(
+            log2_sizes, [8; 3],
+            "no loop restoration keeps the DXVA default"
+        );
     }
 
     #[test]
