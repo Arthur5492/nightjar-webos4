@@ -46,8 +46,7 @@ use ffmpeg::{
     pool_waiting, recovers_with_rfi, stood_in_for_vaapi,
 };
 use nightjar_core::sdp::{
-    VIDEO_FORMAT_MASK_10BIT, VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H265,
-    VIDEO_FORMAT_MASK_PYROWAVE, VIDEO_FORMAT_MASK_YUV444,
+    VIDEO_FORMAT_MASK_10BIT, VIDEO_FORMAT_MASK_PYROWAVE, VIDEO_FORMAT_MASK_YUV444,
 };
 use nightjar_core::session::{self, DecodeStatus, VideoDecoder, VideoSetup};
 use nightjar_core::video::Frame;
@@ -824,16 +823,24 @@ impl Decoder {
             self.installed_us = session::now_us();
             return Ok(());
         }
-        // Native Vulkan Video H.264 (default off): only `NIGHTJAR_NATIVE_DECODER=1`, only
-        // 8-bit 4:2:0 unpacked H.264, and only once the presenter can sample the session's
-        // images on the renderer's Vulkan device (`vk_direct::presenter_wired`, and this
-        // pipeline built with that device — `Hardware::Auto`/`Vulkan` carry the SDL GPU
-        // device on Linux). An otherwise-eligible stream that cannot run refuses here,
-        // visibly, and takes the FFmpeg ladder below; nothing decodes on the GPU then.
+        // Native Vulkan Video (default off): only `NIGHTJAR_NATIVE_DECODER=1`, only
+        // 8-bit 4:2:0 unpacked H.264/HEVC (HEVC 10-bit Main10 stays excluded until the
+        // presenter can sample 10-bit pictures), and only once the presenter can sample
+        // the session's images on the renderer's Vulkan device
+        // (`vk_direct::presenter_wired`, and this pipeline built with that device —
+        // `Hardware::Auto`/`Vulkan` carry the SDL GPU device on Linux). An
+        // otherwise-eligible stream that cannot run refuses here, visibly, and takes
+        // the FFmpeg ladder below; nothing decodes on the GPU then.
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
+            use crate::native_decode::Codec as NativeCodec;
             let env_on = vk_direct::env_on();
-            let h264 = setup.format & (VIDEO_FORMAT_MASK_AV1 | VIDEO_FORMAT_MASK_H265) == 0;
+            let native_codec = match codec_of(setup) {
+                media::Codec::H264 => NativeCodec::H264,
+                media::Codec::Hevc => NativeCodec::Hevc,
+                media::Codec::Av1 => NativeCodec::Av1,
+            };
+            let supported = matches!(native_codec, NativeCodec::H264 | NativeCodec::Hevc);
             let ten_bit = setup.format & VIDEO_FORMAT_MASK_10BIT != 0;
             let chroma444 = setup.format & VIDEO_FORMAT_MASK_YUV444 != 0;
             let gpu = match self.hardware {
@@ -842,7 +849,7 @@ impl Decoder {
             };
             if vk_direct::rung_eligible(
                 env_on,
-                h264,
+                native_codec,
                 ten_bit,
                 chroma444,
                 setup.chroma_packing,
@@ -851,7 +858,10 @@ impl Decoder {
             ) {
                 // The session (and its mode) opens on the first access unit in
                 // `vk_direct`; the name is already the native decoder's.
-                let name = "h264 native vulkan (direct)".to_owned();
+                let name = match native_codec {
+                    NativeCodec::Hevc => "hevc native vulkan (direct)".to_owned(),
+                    _ => "h264 native vulkan (direct)".to_owned(),
+                };
                 eprintln!("nightjar: video decoder {name}");
                 *lock(&self.shared.decoder_name) = name;
                 *lock(&self.shared.packed_from_memory) = None;
@@ -867,7 +877,7 @@ impl Decoder {
                 return Ok(());
             }
             if env_on
-                && h264
+                && supported
                 && !ten_bit
                 && !chroma444
                 && setup.chroma_packing == 0

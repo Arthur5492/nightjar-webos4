@@ -38,6 +38,7 @@ pub mod hevc;
 pub mod poc;
 pub mod types;
 pub mod vk_decode;
+pub mod vk_decode_hevc;
 
 pub use av1::Av1Parser;
 pub use dpb::{Dpb, DpbError, RefFrame, RefLists};
@@ -55,6 +56,7 @@ pub use types::{
     RefPicListModification, SliceInfo, SliceKind,
 };
 pub use vk_decode::{OutputLease, Session as VkVideoSession, VkDecodeError};
+pub use vk_decode_hevc::{HevcPocDpb, PocRef, Session as VkHevcVideoSession, VkHevcDecodeError};
 
 /// Stateful access-unit parser for the native decoders. One instance per stream; H.264
 /// parameter-set and POC state carry across access units, matching how a hardware decoder

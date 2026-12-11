@@ -1,0 +1,3273 @@
+//! Phase 2 HEVC of the native FFmpeg-free desktop decoders: a standalone native HEVC
+//! Vulkan Video decode session (`VK_KHR_video_decode_queue` + `VK_KHR_video_decode_h265`)
+//! fed by Phase 1's `hevc::HevcParser` (`HevcPictureInfo`) and a POC-keyed slot table
+//! local to this module (the Phase 1 `dpb` is `frame_num`-keyed for H.264; HEVC has no
+//! frame numbers, so references resolve by full POC). It mirrors `vk_decode`'s H.264
+//! session shape — probe, DPB/output pools, distinct-output leasing, timeline submits —
+//! and hands out the same `vk_decode::OutputLease`/`DecodedPicture` types, so the
+//! presenter's in-place sampling (`Planes::sample_vk_image`, Linux) works unchanged.
+//!
+//! Supported subset (everything else refuses visibly, never silently): 8-bit 4:2:0
+//! (the presenter samples the one two-plane `G8_B8R8_2PLANE_420_UNORM` image — 10-bit
+//! Main10 streams are refused here and at the rung, not copied), one SPS/PPS/VPS set
+//! per session (a parameter-set change is `BadParams`, as in the H.264 path), and
+//! distinct output images only (coincident DPB output cannot be leased).
+//!
+//! Audit notes against the Phase 1 mirrors (`types.rs`) and ash 0.38's `Std*` structs:
+//!
+//! - There is no `StdVideoDecodeH265SliceSegmentHeader` for decode (that struct exists
+//!   only for encode): the driver parses slice segment headers from the bitstream
+//!   itself, given `VideoDecodeH265PictureInfoKHR`'s slice-segment offsets (4-byte
+//!   Annex-B start code per slice segment, the `vk_decode` H.264 packing convention)
+//!   plus `StdVideoDecodeH265PictureInfo { PicOrderCntVal, NumDeltaPocsOfRefRpsIdx,
+//!   NumBitsForSTRefPicSetInSlice, RefPicSetStCurrBefore/After/LtCurr masks }`.
+//! - `NumBitsForSTRefPicSetInSlice` is derived here only for a non-predicted
+//!   slice-signalled short-term RPS (exact `st_ref_pic_set` ue(v) bit count from the
+//!   resolved deltas). An inter-predicted slice-signalled set cannot be counted —
+//!   the per-entry `use_delta_flag` bits are not mirrored by the HEVC parser — so
+//!   that sub-case refuses `BadParams` rather than guessing the count.
+//! - Scaling lists are handed over resolved exactly when the corresponding
+//!   `*_scaling_list_data_present_flag` is set (SPS lists, and PPS lists when either
+//!   side signals data — the parser's PPS lists already fall back to the SPS ones);
+//!   otherwise the pointers stay null and the driver applies the spec default
+//!   matrices, which is what an absent scaling-list set means.
+//! - SPS/PPS palette predictor initializer entries are not mirrored by Phase 1, so a
+//!   stream signalling them refuses `BadParams` (palette mode is never guessed).
+//! - VPS profile-tier-level and timing/HRD fields are not mirrored in
+//!   `HevcVpsParams`: the VPS struct reuses the SPS profile-tier-level (encoders
+//!   signal the identical PTL in VPS and SPS; the clip's do) and clears the timing
+//!   flag with null HRD — timing/HRD never affect decoded pixels, the same
+//!   driver-defaults treatment the H.264 path gives unmirrored VUI HRD sets.
+//! - Short-term RPS conversion hands the driver the resolved cumulative deltas as
+//!   explicit `delta_poc_s*_minus1` differences with `use_delta_flag = 0` (every entry
+//!   explicit), preserving the signalled `inter_ref_pic_set_prediction_flag`,
+//!   `delta_idx_minus1`, sign and `abs_delta_rps_minus1`.
+//!
+//! The `#[ignore]` GPU test at the bottom mirrors the H.264 gate and must not be run
+//! on this host either — Vulkan decode execution here is banned for this work (the
+//! H.264 gate crashed the machine; see `vk_decode.rs`'s header).
+
+use std::ffi::CStr;
+use std::fmt;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
+use ash::vk;
+use vk::native::{
+    StdVideoDecodeH265PictureInfo, StdVideoDecodeH265PictureInfoFlags,
+    StdVideoDecodeH265ReferenceInfo, StdVideoDecodeH265ReferenceInfoFlags,
+    StdVideoH265DecPicBufMgr, StdVideoH265LongTermRefPicsSps, StdVideoH265PictureParameterSet,
+    StdVideoH265PpsFlags, StdVideoH265ProfileTierLevel, StdVideoH265ProfileTierLevelFlags,
+    StdVideoH265ScalingLists, StdVideoH265SequenceParameterSet,
+    StdVideoH265SequenceParameterSetVui, StdVideoH265ShortTermRefPicSet,
+    StdVideoH265ShortTermRefPicSetFlags, StdVideoH265SpsFlags, StdVideoH265SpsVuiFlags,
+    StdVideoH265VideoParameterSet, StdVideoH265VpsFlags,
+};
+
+use super::types::{
+    HevcParams, HevcPictureInfo, HevcProfileTierLevel, HevcScalingLists, HevcShortTermRefPicSet,
+    HevcVpsParams, HevcVuiParams,
+};
+use super::vk_decode::{
+    DecodedPicture, DeviceOwnership, OpenSource, OutputLease, OutputMode, PictureSlot, Probe,
+    SharedDevice, VkDecodeError, WAIT, color_range, copy_queue_family, find_memory_type,
+    make_bitstream_buffer, next_session_generation, pick_free_output, probe_device_general,
+    probe_formats_for_profile,
+};
+
+/// Device extensions an owned HEVC session is created with.
+const EXTENSIONS_HEVC: [&CStr; 3] = [
+    c"VK_KHR_video_queue",
+    c"VK_KHR_video_decode_queue",
+    c"VK_KHR_video_decode_h265",
+];
+
+/// Why an HEVC Vulkan Video session could not be opened or a picture could not be decoded.
+/// Mirrors `vk_decode::VkDecodeError`'s shape, plus the POC table's two typed failures
+/// (a used reference whose picture was never inserted, and slot exhaustion).
+#[derive(Clone, Debug, PartialEq)]
+pub enum VkHevcDecodeError {
+    /// The loader, device, extension set or capability flags do not offer this session.
+    Unsupported(String),
+    /// A Vulkan call failed.
+    Vulkan(vk::Result),
+    /// Session parameters this phase refuses (non-8-bit/non-4:2:0, unmirrored fields a
+    /// struct needs, parameter-set change).
+    BadParams(&'static str),
+    /// Every output image is leased to a presenter-held picture: the caller drops this
+    /// access unit (counted) and retries with the next one. Nothing was decoded or
+    /// marked in the POC table.
+    PipelineFull,
+    /// The timeline semaphore did not reach the picture's value within [`WAIT`].
+    Timeout,
+    /// The submission fence did not signal within [`WAIT`].
+    FenceTimeout,
+    /// A size computation overflowed.
+    Overflow,
+    /// Every POC-table slot is long-term pinned: nothing may be evicted.
+    DpbExhausted,
+    /// A reference the slice header marks used-by-current has no slot (its picture was
+    /// dropped or never decoded): the strict 0-reorder table cannot conceal it, so the
+    /// caller falls back visibly instead of decoding against a missing reference.
+    MissingReference(i32),
+}
+
+impl fmt::Display for VkHevcDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(why) => write!(f, "unsupported: {why}"),
+            Self::Vulkan(result) => write!(f, "Vulkan call failed: {result}"),
+            Self::BadParams(why) => write!(f, "session parameters refused: {why}"),
+            Self::PipelineFull => write!(f, "every output image is leased to a shown picture"),
+            Self::Timeout => write!(f, "timeline semaphore wait timed out after {WAIT:?}"),
+            Self::FenceTimeout => write!(f, "submission fence wait timed out after {WAIT:?}"),
+            Self::Overflow => write!(f, "size computation overflowed"),
+            Self::DpbExhausted => {
+                write!(
+                    f,
+                    "HEVC POC table exhausted: all slots are long-term pinned"
+                )
+            }
+            Self::MissingReference(poc) => {
+                write!(
+                    f,
+                    "reference picture with POC {poc} is not in the decoded picture buffer"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for VkHevcDecodeError {}
+
+impl From<vk::Result> for VkHevcDecodeError {
+    fn from(result: vk::Result) -> Self {
+        Self::Vulkan(result)
+    }
+}
+
+impl From<VkDecodeError> for VkHevcDecodeError {
+    fn from(error: VkDecodeError) -> Self {
+        match error {
+            VkDecodeError::Unsupported(why) => Self::Unsupported(why),
+            VkDecodeError::Vulkan(result) => Self::Vulkan(result),
+            VkDecodeError::Parse(error) => Self::Unsupported(error.to_string()),
+            VkDecodeError::Dpb(_) => Self::DpbExhausted,
+            VkDecodeError::BadParams(why) => Self::BadParams(why),
+            VkDecodeError::PipelineFull => Self::PipelineFull,
+            VkDecodeError::Timeout => Self::Timeout,
+            VkDecodeError::FenceTimeout => Self::FenceTimeout,
+            VkDecodeError::Overflow => Self::Overflow,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, VkHevcDecodeError>;
+
+fn bad<T>(why: &'static str) -> Result<T> {
+    Err(VkHevcDecodeError::BadParams(why))
+}
+
+fn unsupported<T>(why: impl Into<String>) -> Result<T> {
+    Err(VkHevcDecodeError::Unsupported(why.into()))
+}
+
+/// The session-parameter checks every open runs first: 8-bit 4:2:0 only (the presenter
+/// samples one 8-bit two-plane image; 10-bit is refused, never copied) and a usable
+/// DPB size (the largest `max_dec_pic_buffering` over the signalled sub-layers).
+fn open_params(params: &HevcParams) -> Result<(vk::Extent2D, u32)> {
+    if params.chroma_format_idc != 1
+        || params.bit_depth_luma_minus8 != 0
+        || params.bit_depth_chroma_minus8 != 0
+    {
+        return bad("only 8-bit 4:2:0 HEVC opens in the native Vulkan session \
+             (10-bit Main10 has no presenter sampling path yet and is refused here)");
+    }
+    if params.coded_width == 0 || params.coded_height == 0 {
+        return bad("HEVC SPS coded size is zero");
+    }
+    let sublayers = usize::from(params.max_sub_layers_minus1.min(6)) + 1;
+    let needed = params.max_dec_pic_buffering_minus1[..sublayers]
+        .iter()
+        .map(|&value| u32::from(value) + 1)
+        .max()
+        .unwrap_or(1);
+    Ok((
+        vk::Extent2D {
+            width: params.coded_width,
+            height: params.coded_height,
+        },
+        needed,
+    ))
+}
+
+/// `general_profile_idc` (raw PTL value) to `StdVideoH265ProfileIdc`; only the two
+/// profiles an 8-bit/10-bit 4:2:0 stream can carry are mirrored.
+fn std_profile_idc(general_profile_idc: u8) -> Option<u32> {
+    Some(match general_profile_idc {
+        1 => vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN,
+        2 => vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10,
+        _ => return None,
+    })
+}
+
+/// `general_level_idc` (raw PTL value, e.g. 123 for level 4.1) to the `StdVideoH265LevelIdc`
+/// ordinal the std structs carry.
+fn std_level_idc(general_level_idc: u32) -> Option<u32> {
+    Some(match general_level_idc {
+        30 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_1_0,
+        60 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_2_0,
+        63 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_2_1,
+        90 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_3_0,
+        93 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_3_1,
+        120 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_0,
+        123 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_1,
+        150 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_0,
+        153 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_1,
+        156 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_5_2,
+        180 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_6_0,
+        183 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_6_1,
+        186 => vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_6_2,
+        _ => return None,
+    })
+}
+
+fn clamp_u16(value: u32) -> u16 {
+    u16::try_from(value).unwrap_or(u16::MAX)
+}
+
+fn clamp_u8_i32(value: i32) -> u8 {
+    u8::try_from(value).unwrap_or(if value < 0 { 0 } else { u8::MAX })
+}
+
+fn clamp_i8(value: i32) -> i8 {
+    i8::try_from(value).unwrap_or(if value < 0 { i8::MIN } else { i8::MAX })
+}
+
+/// The `StdVideoH265ProfileTierLevel` for a parsed PTL: the std struct carries only the
+/// general profile/level (sub-layer PTL stays in the parser mirror). A non-zero
+/// `general_profile_space` has no std equivalent and refuses.
+fn to_std_ptl(ptl: &HevcProfileTierLevel) -> Result<StdVideoH265ProfileTierLevel> {
+    if ptl.general_profile_space != 0 {
+        return bad("HEVC general_profile_space is not 0 (no StdVideoH265 equivalent)");
+    }
+    let profile_idc =
+        std_profile_idc(ptl.general_profile_idc).ok_or(VkHevcDecodeError::BadParams(
+            "HEVC general_profile_idc has no StdVideoH265 equivalent in this phase",
+        ))?;
+    let level_idc = std_level_idc(ptl.general_level_idc).ok_or(VkHevcDecodeError::BadParams(
+        "HEVC general_level_idc has no StdVideoH265 equivalent",
+    ))?;
+    let mut flags = unsafe { std::mem::zeroed::<StdVideoH265ProfileTierLevelFlags>() };
+    flags.set_general_tier_flag(u32::from(ptl.general_tier_flag));
+    flags.set_general_progressive_source_flag(u32::from(ptl.general_progressive_source_flag));
+    flags.set_general_interlaced_source_flag(u32::from(ptl.general_interlaced_source_flag));
+    flags.set_general_non_packed_constraint_flag(u32::from(ptl.general_non_packed_constraint_flag));
+    flags.set_general_frame_only_constraint_flag(u32::from(ptl.general_frame_only_constraint_flag));
+    Ok(StdVideoH265ProfileTierLevel {
+        flags,
+        general_profile_idc: profile_idc,
+        general_level_idc: level_idc,
+    })
+}
+
+/// The SPS decoded-picture-buffer manager from the SPS sub-layer arrays.
+fn sps_dec_pic_buf_mgr(params: &HevcParams) -> StdVideoH265DecPicBufMgr {
+    StdVideoH265DecPicBufMgr {
+        max_latency_increase_plus1: params.max_latency_increase_plus1.map(u32::from),
+        max_dec_pic_buffering_minus1: params.max_dec_pic_buffering_minus1,
+        max_num_reorder_pics: params.max_num_reorder_pics,
+    }
+}
+
+/// The VPS decoded-picture-buffer manager from the VPS sub-layer arrays (the parser
+/// mirror widens these to `u32`; the std arrays are the SPS shapes).
+fn vps_dec_pic_buf_mgr(vps: &HevcVpsParams) -> StdVideoH265DecPicBufMgr {
+    let to_u8 = |values: &[u32; 7]| {
+        let mut out = [0u8; 7];
+        for (slot, &value) in out.iter_mut().zip(values.iter()) {
+            *slot = u8::try_from(value).unwrap_or(u8::MAX);
+        }
+        out
+    };
+    StdVideoH265DecPicBufMgr {
+        max_latency_increase_plus1: vps.max_latency_increase_plus1,
+        max_dec_pic_buffering_minus1: to_u8(&vps.max_dec_pic_buffering_minus1),
+        max_num_reorder_pics: to_u8(&vps.max_num_reorder_pics),
+    }
+}
+
+/// Resolved scaling lists into the std shape: DC coefficients are stored +8 (the parser
+/// mirror keeps the signalled `minus8` values), and the 32x32 size has two lists in the
+/// std struct (the parser mirror's six slots hold the first two meaningfully).
+fn to_std_scaling_lists(lists: &HevcScalingLists) -> StdVideoH265ScalingLists {
+    let dc16 = lists
+        .scaling_list_dc_coef_minus8_16x16
+        .map(|value| clamp_u8_i32(i32::from(value) + 8));
+    let mut dc32 = [0u8; 2];
+    for (slot, &value) in dc32
+        .iter_mut()
+        .zip(lists.scaling_list_dc_coef_minus8_32x32.iter())
+    {
+        *slot = clamp_u8_i32(i32::from(value) + 8);
+    }
+    let mut list32 = [[0u8; 64]; 2];
+    list32[..2].copy_from_slice(&lists.scaling_list_32x32[..2]);
+    StdVideoH265ScalingLists {
+        ScalingList4x4: lists.scaling_list_4x4,
+        ScalingList8x8: lists.scaling_list_8x8,
+        ScalingList16x16: lists.scaling_list_16x16,
+        ScalingList32x32: list32,
+        ScalingListDCCoef16x16: dc16,
+        ScalingListDCCoef32x32: dc32,
+    }
+}
+
+/// The `delta_poc_s*_minus1` syntax values for a resolved set's cumulative deltas:
+/// consecutive differences minus one (spec §7.4.8 derivation inverted). A non-monotonic
+/// resolved set (parser bug or crafted stream) refuses instead of wrapping.
+fn delta_poc_minus1s(deltas: &[i32], positive: bool) -> Result<Vec<u16>> {
+    let mut out = Vec::with_capacity(deltas.len());
+    let mut prev = 0i32;
+    for &delta in deltas {
+        let step = if positive { delta - prev } else { prev - delta };
+        if step < 1 || step > i32::from(u16::MAX) + 1 {
+            return bad("HEVC short-term RPS deltas are not strictly monotonic (cannot encode)");
+        }
+        out.push((step - 1) as u16);
+        prev = delta;
+    }
+    Ok(out)
+}
+
+/// One resolved `HevcShortTermRefPicSet` into its std shape (explicit deltas for every
+/// entry, `use_delta_flag = 0`; see the module header).
+fn to_std_short_term_ref_set(
+    src: &HevcShortTermRefPicSet,
+) -> Result<StdVideoH265ShortTermRefPicSet> {
+    let num_negative = usize::from(src.num_negative_pics);
+    let num_positive = usize::from(src.num_positive_pics);
+    if num_negative > 16 || num_positive > 16 {
+        return bad("HEVC short-term RPS entry count exceeds the StdVideoH265 arrays");
+    }
+    if src.delta_poc_s0.len() != num_negative
+        || src.delta_poc_s1.len() != num_positive
+        || src.used_by_curr_pic_s0.len() != num_negative
+        || src.used_by_curr_pic_s1.len() != num_positive
+    {
+        return bad("HEVC short-term RPS mirror vectors disagree with its entry counts");
+    }
+    let mut flags = unsafe { std::mem::zeroed::<StdVideoH265ShortTermRefPicSetFlags>() };
+    flags.set_inter_ref_pic_set_prediction_flag(u32::from(src.inter_ref_pic_set_prediction_flag));
+    flags.set_delta_rps_sign(u32::from(src.delta_rps_sign));
+    let mut std_set = StdVideoH265ShortTermRefPicSet {
+        flags,
+        delta_idx_minus1: u32::from(src.delta_idx_minus1),
+        use_delta_flag: 0,
+        abs_delta_rps_minus1: src.abs_delta_rps_minus1,
+        used_by_curr_pic_flag: 0,
+        used_by_curr_pic_s0_flag: 0,
+        used_by_curr_pic_s1_flag: 0,
+        reserved1: 0,
+        reserved2: 0,
+        reserved3: 0,
+        num_negative_pics: src.num_negative_pics,
+        num_positive_pics: src.num_positive_pics,
+        delta_poc_s0_minus1: [0; 16],
+        delta_poc_s1_minus1: [0; 16],
+    };
+    for (index, &used) in src.used_by_curr_pic_s0.iter().enumerate() {
+        if used {
+            std_set.used_by_curr_pic_s0_flag |= 1 << index;
+            std_set.used_by_curr_pic_flag |= 1 << index;
+        }
+    }
+    for (index, &used) in src.used_by_curr_pic_s1.iter().enumerate() {
+        if used {
+            std_set.used_by_curr_pic_s1_flag |= 1 << index;
+            std_set.used_by_curr_pic_flag |= 1 << (num_negative + index);
+        }
+    }
+    for (index, value) in delta_poc_minus1s(&src.delta_poc_s0, false)?
+        .iter()
+        .enumerate()
+    {
+        std_set.delta_poc_s0_minus1[index] = *value;
+    }
+    for (index, value) in delta_poc_minus1s(&src.delta_poc_s1, true)?
+        .iter()
+        .enumerate()
+    {
+        std_set.delta_poc_s1_minus1[index] = *value;
+    }
+    Ok(std_set)
+}
+
+/// The SPS long-term set into its std shape (present-flag bitmask + LSB array).
+fn to_std_long_term_sps(params: &HevcParams) -> Result<StdVideoH265LongTermRefPicsSps> {
+    if params.num_long_term_ref_pics_sps > 32 {
+        return bad("HEVC SPS long-term reference count exceeds the StdVideoH265 array");
+    }
+    let mut used_mask: u32 = 0;
+    for (index, &used) in params.used_by_curr_pic_lt_sps_flag.iter().enumerate() {
+        if used {
+            used_mask |= 1 << index;
+        }
+    }
+    let mut lsb = [0u32; 32];
+    for (slot, &value) in lsb.iter_mut().zip(params.lt_ref_pic_poc_lsb_sps.iter()) {
+        *slot = value;
+    }
+    Ok(StdVideoH265LongTermRefPicsSps {
+        used_by_curr_pic_lt_sps_flag: used_mask,
+        lt_ref_pic_poc_lsb_sps: lsb,
+    })
+}
+
+/// The SPS VUI scalars into the std shape. HRD parameter sets stay in the parser
+/// mirror, so the HRD present flag stays clear (the H.264 path's treatment).
+fn to_std_vui(vui: &HevcVuiParams) -> StdVideoH265SequenceParameterSetVui {
+    let mut flags = unsafe { std::mem::zeroed::<StdVideoH265SpsVuiFlags>() };
+    flags.set_aspect_ratio_info_present_flag(u32::from(vui.aspect_ratio_info_present_flag));
+    flags.set_overscan_info_present_flag(u32::from(vui.overscan_info_present_flag));
+    flags.set_overscan_appropriate_flag(u32::from(vui.overscan_appropriate_flag));
+    flags.set_video_signal_type_present_flag(u32::from(vui.video_signal_type_present_flag));
+    flags.set_video_full_range_flag(u32::from(vui.video_full_range_flag));
+    flags.set_colour_description_present_flag(u32::from(vui.colour_description_present_flag));
+    flags.set_chroma_loc_info_present_flag(u32::from(vui.chroma_loc_info_present_flag));
+    flags.set_neutral_chroma_indication_flag(u32::from(vui.neutral_chroma_indication_flag));
+    flags.set_field_seq_flag(u32::from(vui.field_seq_flag));
+    flags.set_frame_field_info_present_flag(u32::from(vui.frame_field_info_present_flag));
+    flags.set_default_display_window_flag(u32::from(vui.default_display_window_flag));
+    flags.set_vui_timing_info_present_flag(u32::from(vui.timing_info_present_flag));
+    flags.set_vui_poc_proportional_to_timing_flag(u32::from(vui.poc_proportional_to_timing_flag));
+    // vui_hrd_parameters_present_flag stays clear: the HRD sets are not mirrored.
+    flags.set_bitstream_restriction_flag(u32::from(vui.bitstream_restriction_flag));
+    flags.set_tiles_fixed_structure_flag(u32::from(vui.tiles_fixed_structure_flag));
+    flags.set_motion_vectors_over_pic_boundaries_flag(u32::from(
+        vui.motion_vectors_over_pic_boundaries_flag,
+    ));
+    flags.set_restricted_ref_pic_lists_flag(u32::from(vui.restricted_ref_pic_lists_flag));
+    StdVideoH265SequenceParameterSetVui {
+        flags,
+        aspect_ratio_idc: vui.aspect_ratio_idc,
+        sar_width: clamp_u16(vui.sar_width),
+        sar_height: clamp_u16(vui.sar_height),
+        video_format: vui.video_format,
+        colour_primaries: clamp_u8_i32(vui.colour_primaries as i32),
+        transfer_characteristics: clamp_u8_i32(vui.transfer_characteristics as i32),
+        matrix_coeffs: clamp_u8_i32(vui.matrix_coeffs as i32),
+        chroma_sample_loc_type_top_field: clamp_u8_i32(vui.chroma_sample_loc_type_top_field as i32),
+        chroma_sample_loc_type_bottom_field: clamp_u8_i32(
+            vui.chroma_sample_loc_type_bottom_field as i32,
+        ),
+        reserved1: 0,
+        reserved2: 0,
+        def_disp_win_left_offset: clamp_u16(vui.def_disp_win_left_offset),
+        def_disp_win_right_offset: clamp_u16(vui.def_disp_win_right_offset),
+        def_disp_win_top_offset: clamp_u16(vui.def_disp_win_top_offset),
+        def_disp_win_bottom_offset: clamp_u16(vui.def_disp_win_bottom_offset),
+        vui_num_units_in_tick: vui.num_units_in_tick,
+        vui_time_scale: vui.time_scale,
+        vui_num_ticks_poc_diff_one_minus1: vui.num_ticks_poc_diff_one_minus1,
+        min_spatial_segmentation_idc: clamp_u16(vui.min_spatial_segmentation_idc),
+        reserved3: 0,
+        max_bytes_per_pic_denom: clamp_u8_i32(vui.max_bytes_per_pic_denom as i32),
+        max_bits_per_min_cu_denom: clamp_u8_i32(vui.max_bits_per_min_cu_denom as i32),
+        log2_max_mv_length_horizontal: clamp_u8_i32(vui.log2_max_mv_length_horizontal as i32),
+        log2_max_mv_length_vertical: clamp_u8_i32(vui.log2_max_mv_length_vertical as i32),
+        pHrdParameters: ptr::null(),
+    }
+}
+
+/// The VPS/PPS/SPS session data in `Std*` shapes, owned stably behind a `Box` so the raw
+/// pointers inside the structs stay valid for the session's life. Pointers are fixed up
+/// once by [`OwnedStdHevcParams::fixup`].
+struct OwnedStdHevcParams {
+    vps: Option<StdVideoH265VideoParameterSet>,
+    sps: StdVideoH265SequenceParameterSet,
+    pps: StdVideoH265PictureParameterSet,
+    ptl: StdVideoH265ProfileTierLevel,
+    mgr_sps: StdVideoH265DecPicBufMgr,
+    mgr_vps: Option<StdVideoH265DecPicBufMgr>,
+    sps_lists: Option<StdVideoH265ScalingLists>,
+    pps_lists: Option<StdVideoH265ScalingLists>,
+    short_term_sets: Vec<StdVideoH265ShortTermRefPicSet>,
+    long_term: Option<StdVideoH265LongTermRefPicsSps>,
+    vui: Option<StdVideoH265SequenceParameterSetVui>,
+}
+
+impl OwnedStdHevcParams {
+    /// Mirrors `params` (VPS/SPS/PPS) into the `Std*` structs. Refusals name the exact
+    /// unmirrored field at the stage that needs it (palette predictor initializers are
+    /// the present-but-unmirrored case; see the module header).
+    fn build(params: &HevcParams) -> Result<Box<Self>> {
+        if params
+            .scc_extension
+            .as_ref()
+            .is_some_and(|ext| ext.palette_predictor_initializers_present_flag)
+        {
+            return bad(
+                "SPS palette predictor initializers are not mirrored by the HEVC parser \
+                 (StdVideoH265PredictorPaletteEntries cannot be built)",
+            );
+        }
+        if params
+            .pps_scc_extension
+            .as_ref()
+            .is_some_and(|ext| ext.palette_predictor_initializers_present_flag)
+        {
+            return bad(
+                "PPS palette predictor initializers are not mirrored by the HEVC parser \
+                 (StdVideoH265PredictorPaletteEntries cannot be built)",
+            );
+        }
+        let ptl = to_std_ptl(&params.profile_tier_level)?;
+        let mgr_sps = sps_dec_pic_buf_mgr(params);
+        // Scaling lists ride along only when the bitstream signals their data (the
+        // parser's resolved lists); absent data keeps null pointers (driver defaults).
+        let sps_lists = params
+            .scaling_list_data_present_flag
+            .then(|| to_std_scaling_lists(&params.scaling_lists));
+        let pps_lists = (params.pps_scaling_list_data_present_flag
+            || params.scaling_list_data_present_flag)
+            .then(|| to_std_scaling_lists(&params.pps_scaling_lists));
+        let mut short_term_sets = Vec::with_capacity(params.short_term_ref_pic_sets.len());
+        for set in &params.short_term_ref_pic_sets {
+            short_term_sets.push(to_std_short_term_ref_set(set)?);
+        }
+        let long_term = params
+            .long_term_ref_pics_present_flag
+            .then(|| to_std_long_term_sps(params))
+            .transpose()?;
+        let vui = params.vui.as_ref().map(to_std_vui);
+        let range = params.range_extension.as_ref();
+        let scc = params.scc_extension.as_ref();
+        let mut sps_flags = unsafe { std::mem::zeroed::<StdVideoH265SpsFlags>() };
+        sps_flags.set_sps_temporal_id_nesting_flag(u32::from(params.temporal_id_nesting_flag));
+        sps_flags.set_separate_colour_plane_flag(u32::from(params.separate_colour_plane_flag));
+        sps_flags.set_conformance_window_flag(u32::from(params.conformance_window_flag));
+        sps_flags.set_sps_sub_layer_ordering_info_present_flag(u32::from(
+            params.sub_layer_ordering_info_present_flag,
+        ));
+        sps_flags.set_scaling_list_enabled_flag(u32::from(params.scaling_list_enabled_flag));
+        sps_flags.set_sps_scaling_list_data_present_flag(u32::from(
+            params.scaling_list_data_present_flag,
+        ));
+        sps_flags.set_amp_enabled_flag(u32::from(params.amp_enabled_flag));
+        sps_flags.set_sample_adaptive_offset_enabled_flag(u32::from(
+            params.sample_adaptive_offset_enabled_flag,
+        ));
+        sps_flags.set_pcm_enabled_flag(u32::from(params.pcm_enabled_flag));
+        sps_flags
+            .set_pcm_loop_filter_disabled_flag(u32::from(params.pcm_loop_filter_disabled_flag));
+        sps_flags
+            .set_long_term_ref_pics_present_flag(u32::from(params.long_term_ref_pics_present_flag));
+        sps_flags.set_sps_temporal_mvp_enabled_flag(u32::from(params.temporal_mvp_enabled_flag));
+        sps_flags.set_strong_intra_smoothing_enabled_flag(u32::from(
+            params.strong_intra_smoothing_enabled_flag,
+        ));
+        sps_flags.set_vui_parameters_present_flag(u32::from(params.vui.is_some()));
+        sps_flags.set_sps_extension_present_flag(u32::from(params.extension_present_flag));
+        sps_flags.set_sps_range_extension_flag(u32::from(range.is_some()));
+        sps_flags.set_transform_skip_rotation_enabled_flag(u32::from(
+            range
+                .as_ref()
+                .is_some_and(|ext| ext.transform_skip_rotation_enabled_flag),
+        ));
+        sps_flags.set_transform_skip_context_enabled_flag(u32::from(
+            range
+                .as_ref()
+                .is_some_and(|ext| ext.transform_skip_context_enabled_flag),
+        ));
+        sps_flags.set_implicit_rdpcm_enabled_flag(u32::from(
+            range
+                .as_ref()
+                .is_some_and(|ext| ext.implicit_rdpcm_enabled_flag),
+        ));
+        sps_flags.set_explicit_rdpcm_enabled_flag(u32::from(
+            range
+                .as_ref()
+                .is_some_and(|ext| ext.explicit_rdpcm_enabled_flag),
+        ));
+        sps_flags.set_extended_precision_processing_flag(u32::from(
+            range
+                .as_ref()
+                .is_some_and(|ext| ext.extended_precision_processing_flag),
+        ));
+        sps_flags.set_intra_smoothing_disabled_flag(u32::from(
+            range
+                .as_ref()
+                .is_some_and(|ext| ext.intra_smoothing_disabled_flag),
+        ));
+        sps_flags.set_high_precision_offsets_enabled_flag(u32::from(
+            range
+                .as_ref()
+                .is_some_and(|ext| ext.high_precision_offsets_enabled_flag),
+        ));
+        sps_flags.set_persistent_rice_adaptation_enabled_flag(u32::from(
+            range
+                .as_ref()
+                .is_some_and(|ext| ext.persistent_rice_adaptation_enabled_flag),
+        ));
+        sps_flags.set_cabac_bypass_alignment_enabled_flag(u32::from(
+            range
+                .as_ref()
+                .is_some_and(|ext| ext.cabac_bypass_alignment_enabled_flag),
+        ));
+        sps_flags.set_sps_scc_extension_flag(u32::from(params.scc_extension_flag));
+        sps_flags.set_sps_curr_pic_ref_enabled_flag(u32::from(
+            scc.as_ref()
+                .is_some_and(|ext| ext.curr_pic_ref_enabled_flag),
+        ));
+        sps_flags.set_palette_mode_enabled_flag(u32::from(
+            scc.as_ref()
+                .is_some_and(|ext| ext.palette_mode_enabled_flag),
+        ));
+        sps_flags.set_sps_palette_predictor_initializers_present_flag(u32::from(
+            scc.as_ref()
+                .is_some_and(|ext| ext.palette_predictor_initializers_present_flag),
+        ));
+        sps_flags.set_intra_boundary_filtering_disabled_flag(u32::from(
+            scc.as_ref()
+                .is_some_and(|ext| ext.intra_boundary_filtering_disabled_flag),
+        ));
+        let mut pps_flags = unsafe { std::mem::zeroed::<StdVideoH265PpsFlags>() };
+        pps_flags.set_dependent_slice_segments_enabled_flag(u32::from(
+            params.dependent_slice_segments_enabled_flag,
+        ));
+        pps_flags.set_output_flag_present_flag(u32::from(params.output_flag_present_flag));
+        pps_flags
+            .set_sign_data_hiding_enabled_flag(u32::from(params.sign_data_hiding_enabled_flag));
+        pps_flags.set_cabac_init_present_flag(u32::from(params.cabac_init_present_flag));
+        pps_flags.set_constrained_intra_pred_flag(u32::from(params.constrained_intra_pred_flag));
+        pps_flags.set_transform_skip_enabled_flag(u32::from(params.transform_skip_enabled_flag));
+        pps_flags.set_cu_qp_delta_enabled_flag(u32::from(params.cu_qp_delta_enabled_flag));
+        pps_flags.set_pps_slice_chroma_qp_offsets_present_flag(u32::from(
+            params.slice_chroma_qp_offsets_present_flag,
+        ));
+        pps_flags.set_weighted_pred_flag(u32::from(params.weighted_pred_flag));
+        pps_flags.set_weighted_bipred_flag(u32::from(params.weighted_bipred_flag));
+        pps_flags
+            .set_transquant_bypass_enabled_flag(u32::from(params.transquant_bypass_enabled_flag));
+        pps_flags.set_tiles_enabled_flag(u32::from(params.tiles_enabled_flag));
+        pps_flags.set_entropy_coding_sync_enabled_flag(u32::from(
+            params.entropy_coding_sync_enabled_flag,
+        ));
+        pps_flags.set_uniform_spacing_flag(u32::from(params.uniform_spacing_flag));
+        pps_flags.set_loop_filter_across_tiles_enabled_flag(u32::from(
+            params.loop_filter_across_tiles_enabled_flag,
+        ));
+        pps_flags.set_pps_loop_filter_across_slices_enabled_flag(u32::from(
+            params.loop_filter_across_slices_enabled_flag,
+        ));
+        pps_flags.set_deblocking_filter_control_present_flag(u32::from(
+            params.deblocking_filter_control_present_flag,
+        ));
+        pps_flags.set_deblocking_filter_override_enabled_flag(u32::from(
+            params.deblocking_filter_override_enabled_flag,
+        ));
+        pps_flags.set_pps_deblocking_filter_disabled_flag(u32::from(
+            params.deblocking_filter_disabled_flag,
+        ));
+        pps_flags.set_pps_scaling_list_data_present_flag(u32::from(
+            params.pps_scaling_list_data_present_flag,
+        ));
+        pps_flags
+            .set_lists_modification_present_flag(u32::from(params.lists_modification_present_flag));
+        pps_flags.set_slice_segment_header_extension_present_flag(u32::from(
+            params.slice_segment_header_extension_present_flag,
+        ));
+        pps_flags.set_pps_extension_present_flag(u32::from(params.pps_extension_present_flag));
+        let pps_range = params.pps_range_extension.as_ref();
+        let pps_scc = params.pps_scc_extension.as_ref();
+        pps_flags.set_cross_component_prediction_enabled_flag(u32::from(
+            pps_range
+                .as_ref()
+                .is_some_and(|ext| ext.cross_component_prediction_enabled_flag),
+        ));
+        pps_flags.set_chroma_qp_offset_list_enabled_flag(u32::from(
+            pps_range
+                .as_ref()
+                .is_some_and(|ext| ext.chroma_qp_offset_list_enabled_flag),
+        ));
+        pps_flags.set_pps_curr_pic_ref_enabled_flag(u32::from(
+            pps_scc
+                .as_ref()
+                .is_some_and(|ext| ext.curr_pic_ref_enabled_flag),
+        ));
+        pps_flags.set_residual_adaptive_colour_transform_enabled_flag(u32::from(
+            pps_scc
+                .as_ref()
+                .is_some_and(|ext| ext.residual_adaptive_colour_transform_enabled_flag),
+        ));
+        pps_flags.set_pps_slice_act_qp_offsets_present_flag(u32::from(
+            pps_scc
+                .as_ref()
+                .is_some_and(|ext| ext.slice_act_qp_offsets_present_flag),
+        ));
+        pps_flags.set_pps_palette_predictor_initializers_present_flag(u32::from(
+            pps_scc
+                .as_ref()
+                .is_some_and(|ext| ext.palette_predictor_initializers_present_flag),
+        ));
+        pps_flags.set_monochrome_palette_flag(u32::from(
+            pps_scc
+                .as_ref()
+                .is_some_and(|ext| ext.monochrome_palette_flag),
+        ));
+        pps_flags.set_pps_range_extension_flag(u32::from(pps_range.is_some()));
+        let mut column_width = [0u16; 19];
+        for (slot, &value) in column_width
+            .iter_mut()
+            .zip(params.column_width_minus1.iter())
+        {
+            *slot = clamp_u16(value);
+        }
+        let mut row_height = [0u16; 21];
+        for (slot, &value) in row_height.iter_mut().zip(params.row_height_minus1.iter()) {
+            *slot = clamp_u16(value);
+        }
+        let mut cb_offsets = [0i8; 6];
+        let mut cr_offsets = [0i8; 6];
+        if let Some(ext) = pps_range {
+            for (slot, &value) in cb_offsets.iter_mut().zip(ext.cb_qp_offset_list.iter()) {
+                *slot = clamp_i8(value);
+            }
+            for (slot, &value) in cr_offsets.iter_mut().zip(ext.cr_qp_offset_list.iter()) {
+                *slot = clamp_i8(value);
+            }
+        }
+        let (mgr_vps, vps) = match params.vps.as_ref() {
+            Some(vps_params) => {
+                let mut vps_flags = unsafe { std::mem::zeroed::<StdVideoH265VpsFlags>() };
+                vps_flags.set_vps_temporal_id_nesting_flag(u32::from(
+                    vps_params.temporal_id_nesting_flag,
+                ));
+                vps_flags.set_vps_sub_layer_ordering_info_present_flag(u32::from(
+                    vps_params.sub_layer_ordering_info_present_flag,
+                ));
+                // vps_timing_info_present_flag / poc-proportional-to-timing stay clear:
+                // those fields are not mirrored in HevcVpsParams (module header).
+                let mgr = vps_dec_pic_buf_mgr(vps_params);
+                let vps = StdVideoH265VideoParameterSet {
+                    flags: vps_flags,
+                    vps_video_parameter_set_id: vps_params.video_parameter_set_id,
+                    vps_max_sub_layers_minus1: vps_params.max_sub_layers_minus1,
+                    reserved1: 0,
+                    reserved2: 0,
+                    vps_num_units_in_tick: 0,
+                    vps_time_scale: 0,
+                    vps_num_ticks_poc_diff_one_minus1: 0,
+                    reserved3: 0,
+                    pDecPicBufMgr: ptr::null(),
+                    pHrdParameters: ptr::null(),
+                    pProfileTierLevel: ptr::null(),
+                };
+                (Some(mgr), Some(vps))
+            }
+            None => (None, None),
+        };
+        let owned = Self {
+            vps,
+            sps: StdVideoH265SequenceParameterSet {
+                flags: sps_flags,
+                chroma_format_idc:
+                    vk::native::StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_420,
+                pic_width_in_luma_samples: params.coded_width,
+                pic_height_in_luma_samples: params.coded_height,
+                sps_video_parameter_set_id: params.video_parameter_set_id,
+                sps_max_sub_layers_minus1: params.max_sub_layers_minus1,
+                sps_seq_parameter_set_id: params.sps_id,
+                bit_depth_luma_minus8: params.bit_depth_luma_minus8,
+                bit_depth_chroma_minus8: params.bit_depth_chroma_minus8,
+                log2_max_pic_order_cnt_lsb_minus4: params.log2_max_pic_order_cnt_lsb_minus4,
+                log2_min_luma_coding_block_size_minus3: params
+                    .log2_min_luma_coding_block_size_minus3,
+                log2_diff_max_min_luma_coding_block_size: params
+                    .log2_diff_max_min_luma_coding_block_size,
+                log2_min_luma_transform_block_size_minus2: params
+                    .log2_min_luma_transform_block_size_minus2,
+                log2_diff_max_min_luma_transform_block_size: params
+                    .log2_diff_max_min_luma_transform_block_size,
+                max_transform_hierarchy_depth_inter: params.max_transform_hierarchy_depth_inter,
+                max_transform_hierarchy_depth_intra: params.max_transform_hierarchy_depth_intra,
+                num_short_term_ref_pic_sets: params.num_short_term_ref_pic_sets,
+                num_long_term_ref_pics_sps: params.num_long_term_ref_pics_sps,
+                pcm_sample_bit_depth_luma_minus1: params.pcm_sample_bit_depth_luma_minus1,
+                pcm_sample_bit_depth_chroma_minus1: params.pcm_sample_bit_depth_chroma_minus1,
+                log2_min_pcm_luma_coding_block_size_minus3: params
+                    .log2_min_pcm_luma_coding_block_size_minus3,
+                log2_diff_max_min_pcm_luma_coding_block_size: params
+                    .log2_diff_max_min_pcm_luma_coding_block_size,
+                reserved1: 0,
+                reserved2: 0,
+                palette_max_size: scc.as_ref().map_or(0, |ext| ext.palette_max_size),
+                delta_palette_max_predictor_size: scc
+                    .map_or(0, |ext| ext.delta_palette_max_predictor_size),
+                motion_vector_resolution_control_idc: scc
+                    .map_or(0, |ext| ext.motion_vector_resolution_control_idc),
+                sps_num_palette_predictor_initializers_minus1: scc
+                    .map_or(0, |ext| ext.num_palette_predictor_initializer_minus1),
+                conf_win_left_offset: params.conf_win_left_offset,
+                conf_win_right_offset: params.conf_win_right_offset,
+                conf_win_top_offset: params.conf_win_top_offset,
+                conf_win_bottom_offset: params.conf_win_bottom_offset,
+                pProfileTierLevel: ptr::null(),
+                pDecPicBufMgr: ptr::null(),
+                pScalingLists: ptr::null(),
+                pShortTermRefPicSet: ptr::null(),
+                pLongTermRefPicsSps: ptr::null(),
+                pSequenceParameterSetVui: ptr::null(),
+                pPredictorPaletteEntries: ptr::null(),
+            },
+            pps: StdVideoH265PictureParameterSet {
+                flags: pps_flags,
+                pps_pic_parameter_set_id: params.pps_id,
+                pps_seq_parameter_set_id: params.sps_id,
+                sps_video_parameter_set_id: params.video_parameter_set_id,
+                num_extra_slice_header_bits: params.num_extra_slice_header_bits,
+                num_ref_idx_l0_default_active_minus1: params.num_ref_idx_l0_default_active_minus1,
+                num_ref_idx_l1_default_active_minus1: params.num_ref_idx_l1_default_active_minus1,
+                init_qp_minus26: params.init_qp_minus26,
+                diff_cu_qp_delta_depth: params.diff_cu_qp_delta_depth,
+                pps_cb_qp_offset: params.cb_qp_offset,
+                pps_cr_qp_offset: params.cr_qp_offset,
+                pps_beta_offset_div2: params.beta_offset_div2,
+                pps_tc_offset_div2: params.tc_offset_div2,
+                log2_parallel_merge_level_minus2: params.log2_parallel_merge_level_minus2,
+                log2_max_transform_skip_block_size_minus2: pps_range.as_ref().map_or(0, |ext| {
+                    clamp_u8_i32(ext.log2_max_transform_skip_block_size_minus2 as i32)
+                }),
+                diff_cu_chroma_qp_offset_depth: pps_range.as_ref().map_or(0, |ext| {
+                    clamp_u8_i32(ext.diff_cu_chroma_qp_offset_depth as i32)
+                }),
+                chroma_qp_offset_list_len_minus1: pps_range.as_ref().map_or(0, |ext| {
+                    clamp_u8_i32(ext.chroma_qp_offset_list_len_minus1 as i32)
+                }),
+                cb_qp_offset_list: cb_offsets,
+                cr_qp_offset_list: cr_offsets,
+                log2_sao_offset_scale_luma: pps_range
+                    .map_or(0, |ext| clamp_u8_i32(ext.log2_sao_offset_scale_luma as i32)),
+                log2_sao_offset_scale_chroma: pps_range.as_ref().map_or(0, |ext| {
+                    clamp_u8_i32(ext.log2_sao_offset_scale_chroma as i32)
+                }),
+                pps_act_y_qp_offset_plus5: pps_scc
+                    .as_ref()
+                    .map_or(0, |ext| ext.act_y_qp_offset_plus5),
+                pps_act_cb_qp_offset_plus5: pps_scc
+                    .as_ref()
+                    .map_or(0, |ext| ext.act_cb_qp_offset_plus5),
+                pps_act_cr_qp_offset_plus3: pps_scc
+                    .as_ref()
+                    .map_or(0, |ext| ext.act_cr_qp_offset_plus3),
+                pps_num_palette_predictor_initializers: pps_scc
+                    .map_or(0, |ext| ext.num_palette_predictor_initializers),
+                luma_bit_depth_entry_minus8: pps_scc
+                    .map_or(0, |ext| ext.luma_bit_depth_entry_minus8),
+                chroma_bit_depth_entry_minus8: pps_scc
+                    .map_or(0, |ext| ext.chroma_bit_depth_entry_minus8),
+                num_tile_columns_minus1: params.num_tile_columns_minus1,
+                num_tile_rows_minus1: params.num_tile_rows_minus1,
+                reserved1: 0,
+                reserved2: 0,
+                column_width_minus1: column_width,
+                row_height_minus1: row_height,
+                reserved3: 0,
+                pScalingLists: ptr::null(),
+                pPredictorPaletteEntries: ptr::null(),
+            },
+            ptl,
+            mgr_sps,
+            mgr_vps,
+            sps_lists,
+            pps_lists,
+            short_term_sets,
+            long_term,
+            vui,
+        };
+        // Box first, fix up second: the internal pointers must address the boxed
+        // allocation, never the stack local they were built in.
+        let mut boxed = Box::new(owned);
+        boxed.fixup();
+        Ok(boxed)
+    }
+
+    /// Points the SPS/PPS/VPS pointers at this struct's own fields. Call once the struct
+    /// is behind its final `Box` (the box move is what stability rests on; the
+    /// short-term-set vector's heap buffer does not move with the box).
+    fn fixup(&mut self) {
+        self.sps.pProfileTierLevel = ptr::from_ref(&self.ptl);
+        self.sps.pDecPicBufMgr = ptr::from_ref(&self.mgr_sps);
+        self.sps.pScalingLists = self
+            .sps_lists
+            .as_ref()
+            .map_or(ptr::null(), |lists| ptr::from_ref(lists));
+        self.sps.pShortTermRefPicSet = if self.short_term_sets.is_empty() {
+            ptr::null()
+        } else {
+            self.short_term_sets.as_ptr()
+        };
+        self.sps.pLongTermRefPicsSps = self
+            .long_term
+            .as_ref()
+            .map_or(ptr::null(), |lt| ptr::from_ref(lt));
+        self.sps.pSequenceParameterSetVui = self
+            .vui
+            .as_ref()
+            .map_or(ptr::null(), |vui| ptr::from_ref(vui));
+        self.pps.pScalingLists = self
+            .pps_lists
+            .as_ref()
+            .map_or(ptr::null(), |lists| ptr::from_ref(lists));
+        if let (Some(vps), Some(mgr)) = (self.vps.as_mut(), self.mgr_vps.as_ref()) {
+            vps.pDecPicBufMgr = ptr::from_ref(mgr);
+            // The VPS PTL is not mirrored separately; reuse the SPS PTL (module header).
+            vps.pProfileTierLevel = ptr::from_ref(&self.ptl);
+        }
+    }
+}
+
+/// The `VkVideoProfileInfoKHR` (+ H.265 chain) for `params`: 4:2:0, 8-bit depths,
+/// the PTL's general profile.
+fn video_profile_hevc(
+    params: &HevcParams,
+) -> Result<(
+    vk::VideoProfileInfoKHR<'static>,
+    vk::VideoDecodeH265ProfileInfoKHR<'static>,
+)> {
+    let profile_idc = std_profile_idc(params.profile_tier_level.general_profile_idc).ok_or(
+        VkHevcDecodeError::BadParams(
+            "HEVC general_profile_idc has no StdVideoH265 equivalent in this phase",
+        ),
+    )?;
+    Ok((
+        vk::VideoProfileInfoKHR::default()
+            .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
+            .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+            .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
+            .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8),
+        vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(profile_idc),
+    ))
+}
+
+/// Appends one access unit's slice segments to `out` as Annex-B NAL units (fresh
+/// start codes, payload ranges verbatim) and returns each segment's offset in `out` —
+/// the `pSliceSegmentOffsets` the H.265 picture info points at, the same packing the
+/// H.264 path uses.
+fn pack_hevc_slice_ranges(
+    au: &[u8],
+    info: &HevcPictureInfo,
+    out: &mut Vec<u8>,
+) -> Result<Vec<u32>> {
+    let mut offsets = Vec::with_capacity(info.slices.len());
+    for slice in &info.slices {
+        let start = u32::try_from(out.len()).map_err(|_| VkHevcDecodeError::Overflow)?;
+        offsets.push(start);
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(
+            au.get(slice.nal_range.clone())
+                .ok_or(VkHevcDecodeError::Overflow)?,
+        );
+    }
+    Ok(offsets)
+}
+
+/// `ue(v)` code length in bits (the `st_ref_pic_set` syntax count below).
+fn ue_bits(value: u32) -> u32 {
+    let code_num = value + 1;
+    2 * (32 - code_num.leading_zeros()) - 1
+}
+
+/// Bit length of a non-predicted slice-signalled `st_ref_pic_set( )` (HEVC §7.3.6
+/// syntax, counted from the resolved deltas): `ue(num_negative) + ue(num_positive)`,
+/// then per entry `ue(delta_poc_s*_minus1) + 1` used-by-current bit.
+fn st_ref_pic_set_bits(set: &HevcShortTermRefPicSet) -> Result<u32> {
+    let mut bits =
+        ue_bits(u32::from(set.num_negative_pics)) + ue_bits(u32::from(set.num_positive_pics));
+    for &minus1 in delta_poc_minus1s(&set.delta_poc_s0, false)?.iter() {
+        bits += ue_bits(u32::from(minus1)) + 1;
+    }
+    for &minus1 in delta_poc_minus1s(&set.delta_poc_s1, true)?.iter() {
+        bits += ue_bits(u32::from(minus1)) + 1;
+    }
+    Ok(bits)
+}
+
+/// One long-term entry's full POC for `info` (spec §8.3.2 derivation against the
+/// current picture): MSB from `delta_poc_msb_present_flag`/`cycle` when signalled,
+/// else the wrap comparison against the current picture's LSB (the `poc.rs`
+/// `HevcPocState` rule).
+fn long_term_poc(info: &HevcPictureInfo, index: usize) -> i32 {
+    let bits = (u32::from(info.params.log2_max_pic_order_cnt_lsb_minus4) + 4).min(24);
+    let max_lsb = 1i32 << bits;
+    let curr_lsb = info.pic_order_cnt_lsb as i32;
+    let curr_msb = info.poc - curr_lsb;
+    let lsb_lt = info.poc_lsb_lt.get(index).copied().unwrap_or(0) as i32;
+    let msb_lt = if info
+        .delta_poc_msb_present_flag
+        .get(index)
+        .copied()
+        .unwrap_or(false)
+    {
+        let cycle = info.delta_poc_msb_cycle_lt.get(index).copied().unwrap_or(0) as i32;
+        curr_msb - cycle * max_lsb
+    } else if lsb_lt < curr_lsb && curr_lsb - lsb_lt >= max_lsb / 2 {
+        curr_msb + max_lsb
+    } else if lsb_lt > curr_lsb && lsb_lt - curr_lsb > max_lsb / 2 {
+        curr_msb - max_lsb
+    } else {
+        curr_msb
+    };
+    msb_lt + lsb_lt
+}
+
+/// Builds the per-picture std info from its parsed slice header: full POC, the
+/// referenced RPS size, its slice-header bit count (SPS-flag sets count 0), and the
+/// StCurrBefore/StCurrAfter/LtCurr 64-bit masks (bit `k` = the k-th entry of the
+/// combined delta list — negatives first in signalled order, then positives — for the
+/// short-term masks; long-term bits index the combined SPS+slice LT list).
+fn build_std_picture_info(info: &HevcPictureInfo) -> Result<StdVideoDecodeH265PictureInfo> {
+    let set = &info.short_term_ref_pic_set;
+    let num_negative = usize::from(set.num_negative_pics);
+    let num_positive = usize::from(set.num_positive_pics);
+    let num_delta = num_negative + num_positive;
+    if num_delta > 64 || info.used_by_curr_pic_lt.len() > 64 {
+        return bad("HEVC reference set exceeds the 64-bit StdVideo masks");
+    }
+    let num_bits = if info.short_term_ref_pic_set_sps_flag {
+        0
+    } else if set.inter_ref_pic_set_prediction_flag {
+        return bad(
+            "slice-signalled inter-predicted short-term RPS: NumBitsForSTRefPicSetInSlice \
+             cannot be derived (per-entry use_delta_flag bits are not mirrored)",
+        );
+    } else {
+        st_ref_pic_set_bits(set)?
+    };
+    let mut before: u64 = 0;
+    for (index, &used) in set.used_by_curr_pic_s0.iter().enumerate() {
+        if used {
+            before |= 1u64 << index;
+        }
+    }
+    let mut after: u64 = 0;
+    for (index, &used) in set.used_by_curr_pic_s1.iter().enumerate() {
+        if used {
+            after |= 1u64 << (num_negative + index);
+        }
+    }
+    let mut lt_curr: u64 = 0;
+    for (index, &used) in info.used_by_curr_pic_lt.iter().enumerate() {
+        if used {
+            lt_curr |= 1u64 << index;
+        }
+    }
+    let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeH265PictureInfoFlags>() };
+    flags.set_IrapPicFlag(u32::from(info.is_irap));
+    flags.set_IdrPicFlag(u32::from(info.is_idr));
+    flags.set_IsReference(u32::from(info.is_reference));
+    flags.set_short_term_ref_pic_set_sps_flag(u32::from(info.short_term_ref_pic_set_sps_flag));
+    Ok(StdVideoDecodeH265PictureInfo {
+        flags,
+        sps_video_parameter_set_id: info.params.video_parameter_set_id,
+        pps_seq_parameter_set_id: info.params.sps_id,
+        pps_pic_parameter_set_id: info.params.pps_id,
+        NumDeltaPocsOfRefRpsIdx: num_delta as u8,
+        PicOrderCntVal: info.poc,
+        NumBitsForSTRefPicSetInSlice: u16::try_from(num_bits)
+            .map_err(|_| VkHevcDecodeError::Overflow)?,
+        reserved: 0,
+        RefPicSetStCurrBefore: before.to_le_bytes(),
+        RefPicSetStCurrAfter: after.to_le_bytes(),
+        RefPicSetLtCurr: lt_curr.to_le_bytes(),
+    })
+}
+
+/// One resolved reference for a submit: the POC-table slot, its POC, and whether the
+/// picture is in the slice header's long-term set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PocRef {
+    pub slot: usize,
+    pub poc: i32,
+    pub long_term: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PocSlot {
+    poc: i32,
+    /// Long-term pinned (referenced through a long-term entry): never evicted.
+    long_term: bool,
+    /// Non-reference picture at insert (sub-layer non-reference NAL types).
+    transient: bool,
+}
+
+/// The HEVC software decoded-picture buffer: a fixed slot pool keyed by full POC
+/// (HEVC has no frame numbers). References resolve from the picture's resolved
+/// short-term RPS deltas (`poc + delta`) and its long-term entries ([`long_term_poc`]);
+/// IDR clears every slot. Allocation evicts the lowest-POC transient picture first,
+/// then the lowest-POC short-term picture — long-term slots are never evicted, so a
+/// pool of only long-term pictures reports [`VkHevcDecodeError::DpbExhausted`].
+/// Pure data structure; slot indices map onto the session's DPB images.
+#[derive(Clone, Debug)]
+pub struct HevcPocDpb {
+    slots: Vec<Option<PocSlot>>,
+}
+
+impl HevcPocDpb {
+    /// A pool of `capacity` slots (the session's slot count, clamped to at least one).
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            slots: vec![None; capacity.max(1)],
+        }
+    }
+
+    /// Total slots in the pool.
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Occupied slots.
+    pub fn len(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    /// Whether the pool holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The slot holding `poc`, or `None`.
+    pub fn slot_of(&self, poc: i32) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|slot| slot.is_some_and(|held| held.poc == poc))
+    }
+
+    /// Whether `poc` sits in a long-term pinned slot.
+    pub fn is_long_term_pinned(&self, poc: i32) -> bool {
+        self.slot_of(poc)
+            .is_some_and(|index| self.slots[index].is_some_and(|held| held.long_term))
+    }
+
+    /// Resolves every used-by-current reference of `info` to its slot, in signalled
+    /// order (short-term negatives, short-term positives, long-term). Read-only: a
+    /// [`VkHevcDecodeError::MissingReference`] (or any error) leaves the table
+    /// untouched, so the caller can drop the access unit without state damage.
+    /// Unused RPS entries never need a slot.
+    pub fn resolve(&self, info: &HevcPictureInfo) -> Result<Vec<PocRef>> {
+        let mut refs = Vec::new();
+        let set = &info.short_term_ref_pic_set;
+        for (index, &delta) in set.delta_poc_s0.iter().enumerate() {
+            let used = set.used_by_curr_pic_s0.get(index).copied().unwrap_or(false);
+            if !used {
+                continue;
+            }
+            let poc = info.poc + delta;
+            let slot = self
+                .slot_of(poc)
+                .ok_or(VkHevcDecodeError::MissingReference(poc))?;
+            refs.push(PocRef {
+                slot,
+                poc,
+                long_term: false,
+            });
+        }
+        for (index, &delta) in set.delta_poc_s1.iter().enumerate() {
+            let used = set.used_by_curr_pic_s1.get(index).copied().unwrap_or(false);
+            if !used {
+                continue;
+            }
+            let poc = info.poc + delta;
+            let slot = self
+                .slot_of(poc)
+                .ok_or(VkHevcDecodeError::MissingReference(poc))?;
+            refs.push(PocRef {
+                slot,
+                poc,
+                long_term: false,
+            });
+        }
+        for (index, &used) in info.used_by_curr_pic_lt.iter().enumerate() {
+            if !used {
+                continue;
+            }
+            let poc = long_term_poc(info, index);
+            let slot = self
+                .slot_of(poc)
+                .ok_or(VkHevcDecodeError::MissingReference(poc))?;
+            refs.push(PocRef {
+                slot,
+                poc,
+                long_term: true,
+            });
+        }
+        Ok(refs)
+    }
+
+    /// Inserts `info`'s picture and returns its slot. `refs` ([`Self::resolve`] taken
+    /// before this call) pins its long-term entries. IDR clears every prior slot first;
+    /// re-inserting an already-held POC (a retransmit) reuses its slot.
+    pub fn apply(&mut self, info: &HevcPictureInfo, refs: &[PocRef]) -> Result<usize> {
+        if info.is_idr {
+            for slot in &mut self.slots {
+                *slot = None;
+            }
+        }
+        for reference in refs {
+            if reference.long_term
+                && let Some(Some(held)) = self.slots.get_mut(reference.slot)
+            {
+                held.long_term = true;
+            }
+        }
+        if let Some(existing) = self.slot_of(info.poc) {
+            return Ok(existing);
+        }
+        let index = self.allocate()?;
+        self.slots[index] = Some(PocSlot {
+            poc: info.poc,
+            long_term: false,
+            transient: !info.is_reference,
+        });
+        Ok(index)
+    }
+
+    /// Finds a free slot, evicting the lowest-POC transient picture first, then the
+    /// lowest-POC short-term picture. Long-term slots are never evicted.
+    fn allocate(&mut self) -> Result<usize> {
+        if let Some(index) = self.slots.iter().position(|slot| slot.is_none()) {
+            return Ok(index);
+        }
+        let evictable = |want_transient: bool| {
+            self.slots
+                .iter()
+                .enumerate()
+                .filter_map(|(index, slot)| slot.map(|held| (index, held)))
+                .filter(|(_, held)| !held.long_term && held.transient == want_transient)
+                .min_by_key(|(_, held)| held.poc)
+                .map(|(index, _)| index)
+        };
+        match evictable(true).or_else(|| evictable(false)) {
+            Some(index) => {
+                self.slots[index] = None;
+                Ok(index)
+            }
+            None => Err(VkHevcDecodeError::DpbExhausted),
+        }
+    }
+}
+
+/// A live native HEVC Vulkan Video decode session: the probe's chosen device/queue,
+/// the video session + parameters, the DPB/output image pools, one bitstream staging
+/// buffer and one timeline semaphore signalled per picture. Mirrors the H.264
+/// `vk_decode::Session`'s shape and contracts (distinct output only, leased images
+/// never reused while outstanding). Not thread-safe; in-order submits.
+pub struct Session {
+    /// Kept alive for an owned session: dropping it unloads the Vulkan loader under the
+    /// device. `None` for a shared session — the lender (the SDL renderer) owns the loader.
+    #[allow(dead_code)]
+    entry: Option<ash::Entry>,
+    instance: ash::Instance,
+    /// Whether this session destroys `instance`/`device` in `Drop`.
+    ownership: DeviceOwnership,
+    /// The shared device's queue lock (`*mut SDL_Mutex`); null for an owned session.
+    queue_lock: *mut std::ffi::c_void,
+    physical_device: vk::PhysicalDevice,
+    device: ash::Device,
+    queue: vk::Queue,
+    queue_family: u32,
+    /// Kept for shape parity with the H.264 session (whose verify copy submits here);
+    /// the HEVC verify copy submits on the decode queue (see `copy_plane0_to_host`).
+    #[allow(dead_code)]
+    copy_queue: vk::Queue,
+    #[allow(dead_code)]
+    copy_family: u32,
+    video_queue: ash::khr::video_queue::DeviceFn,
+    decode_queue: ash::khr::video_decode_queue::DeviceFn,
+    video_session: vk::VideoSessionKHR,
+    session_parameters: vk::VideoSessionParametersKHR,
+    session_memory: Vec<vk::DeviceMemory>,
+    semaphore: vk::Semaphore,
+    signalled: u64,
+    pool: vk::CommandPool,
+    commands: vk::CommandBuffer,
+    copy_pool: vk::CommandPool,
+    copy_commands: vk::CommandBuffer,
+    fence: vk::Fence,
+    dpb_images: Vec<PictureSlot>,
+    output_images: Vec<PictureSlot>,
+    /// Per-output-image outstanding lease counts, parallel to `output_images`.
+    output_counters: Vec<Arc<AtomicUsize>>,
+    /// Round-robin cursor for the next free-output scan.
+    next_output: usize,
+    /// This session's generation stamp (shared with the H.264 sessions' counter).
+    generation: u64,
+    mode: OutputMode,
+    format: vk::Format,
+    output_format: vk::Format,
+    /// The format properties' must-include create flags plus mutable/extended usage.
+    dpb_create_flags: vk::ImageCreateFlags,
+    output_create_flags: vk::ImageCreateFlags,
+    /// The mode's usage intersected with what the chosen formats actually support.
+    dpb_usage_flags: vk::ImageUsageFlags,
+    output_usage_flags: vk::ImageUsageFlags,
+    coded: vk::Extent2D,
+    display: (u32, u32),
+    poc_dpb: HevcPocDpb,
+    /// Kept alive for the session: the SPS/PPS structs inside the video session point here.
+    #[allow(dead_code)]
+    std_params: Box<OwnedStdHevcParams>,
+    vps_id: Option<u8>,
+    sps_id: u8,
+    pps_id: u8,
+    bitstream_buffer: vk::Buffer,
+    bitstream_memory: vk::DeviceMemory,
+    bitstream_mapped: *mut u8,
+    bitstream_capacity: usize,
+    min_bitstream_size_alignment: u64,
+}
+
+// SAFETY: a session is owned outright by one decoder at a time and moved only by
+// ownership (never shared); its methods take `&mut self` for every submit, and the raw
+// staging pointer is touched only by that owner. Moving it between threads therefore
+// cannot race itself.
+unsafe impl Send for Session {}
+
+impl Session {
+    /// Probes the loader's devices for HEVC Vulkan Video decode of `params` and opens a
+    /// session on the first device that offers it (see `vk_decode::Session::open`).
+    pub fn open(params: &HevcParams, bitstream_capacity: usize) -> Result<Self> {
+        Self::open_inner(params, bitstream_capacity, OpenSource::Owned)
+    }
+
+    /// Opens a session on the caller's shared device (see `vk_decode::Session::open_on_device`):
+    /// the presenter on that device samples the leased output images in place.
+    pub fn open_on_device(
+        params: &HevcParams,
+        bitstream_capacity: usize,
+        shared: SharedDevice,
+    ) -> Result<Self> {
+        Self::open_inner(params, bitstream_capacity, OpenSource::Shared(shared))
+    }
+
+    fn open_inner(
+        params: &HevcParams,
+        bitstream_capacity: usize,
+        source: OpenSource,
+    ) -> Result<Self> {
+        let (coded, needed_dpb) = open_params(params)?;
+        // SAFETY: plain Vulkan calls on handles made here (an owned open) or lent by the
+        // caller (a shared open, whose instance/device this function never destroys);
+        // the returned Session's Drop frees everything it created, in creation order.
+        unsafe {
+            let owned = matches!(source, OpenSource::Owned);
+            let (
+                entry,
+                instance,
+                physical_devices,
+                shared_device,
+                video_family_hint,
+                copy_family_hint,
+                queue_lock,
+                shared_get_instance_proc_addr,
+            ) = match source {
+                OpenSource::Owned => {
+                    let entry = ash::Entry::load().map_err(|e| {
+                        VkHevcDecodeError::Unsupported(format!(
+                            "the Vulkan loader cannot be loaded ({e})"
+                        ))
+                    })?;
+                    let version = entry
+                        .try_enumerate_instance_version()
+                        .ok()
+                        .flatten()
+                        .unwrap_or(vk::API_VERSION_1_0);
+                    if version < vk::API_VERSION_1_3 {
+                        return unsupported(format!(
+                            "the Vulkan loader supports API {}.{}, video decode submits need 1.3",
+                            vk::api_version_major(version),
+                            vk::api_version_minor(version)
+                        ));
+                    }
+                    let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+                    let instance = entry
+                        .create_instance(
+                            &vk::InstanceCreateInfo::default().application_info(&app),
+                            None,
+                        )
+                        .map_err(|e| {
+                            VkHevcDecodeError::Unsupported(format!(
+                                "cannot create a Vulkan instance ({e})"
+                            ))
+                        })?;
+                    let physical_devices = match instance.enumerate_physical_devices() {
+                        Ok(devices) if !devices.is_empty() => devices,
+                        Ok(_) => {
+                            instance.destroy_instance(None);
+                            return unsupported("the Vulkan loader lists no physical devices");
+                        }
+                        Err(e) => {
+                            instance.destroy_instance(None);
+                            return Err(VkHevcDecodeError::Vulkan(e));
+                        }
+                    };
+                    (
+                        Some(entry),
+                        instance,
+                        physical_devices,
+                        None,
+                        None,
+                        None,
+                        ptr::null_mut(),
+                        None,
+                    )
+                }
+                OpenSource::Shared(shared) => (
+                    None,
+                    shared.instance.clone(),
+                    vec![shared.physical_device],
+                    Some(shared.device.clone()),
+                    shared.video_queue_family,
+                    shared.copy_queue_family,
+                    shared.queue_lock,
+                    Some(shared.get_instance_proc_addr),
+                ),
+            };
+            let get_instance_proc_addr = entry.as_ref().map_or_else(
+                || {
+                    shared_get_instance_proc_addr
+                        .expect("a shared open carries its instance loader")
+                },
+                |entry| entry.static_fn().get_instance_proc_addr,
+            );
+            let instance_fns = ash::khr::video_queue::InstanceFn::load(|name| {
+                std::mem::transmute(get_instance_proc_addr(instance.handle(), name.as_ptr()))
+            });
+            // The probe: extensions, then an HEVC decode queue family, then caps.
+            let (profile, mut h265_profile) = video_profile_hevc(params)?;
+            let profile = profile.push_next(&mut h265_profile);
+            let mut chosen: Option<(
+                vk::PhysicalDevice,
+                Probe,
+                vk::VideoFormatPropertiesKHR<'static>,
+                vk::VideoFormatPropertiesKHR<'static>,
+                OutputMode,
+                u32,
+            )> = None;
+            let mut first_refusal: Option<String> = None;
+            for physical in physical_devices {
+                let probed = match probe_device_general(
+                    &instance,
+                    &instance_fns,
+                    physical,
+                    &profile,
+                    vk::VideoCodecOperationFlagsKHR::DECODE_H265,
+                    c"VK_KHR_video_decode_h265",
+                    &coded,
+                ) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!("nightjar vk_decode_hevc probe: {e}");
+                        if first_refusal.is_none() {
+                            first_refusal = Some(e.to_string());
+                        }
+                        continue;
+                    }
+                };
+                let (family, probe) = probed;
+                eprintln!("nightjar vk_decode_hevc probe: {}", probe.describe());
+                let found = match probe_formats_for_profile(
+                    &instance_fns,
+                    physical,
+                    &profile,
+                    probe.decode_flags,
+                ) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => {
+                        eprintln!(
+                            "nightjar vk_decode_hevc probe: no picture format for {} on {:?}",
+                            probe.describe(),
+                            probe.device_name
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("nightjar vk_decode_hevc probe: format query failed: {e}");
+                        if first_refusal.is_none() {
+                            first_refusal = Some(e.to_string());
+                        }
+                        continue;
+                    }
+                };
+                let (dpb_props, output_props, mode) = found;
+                chosen = Some((physical, probe, dpb_props, output_props, mode, family));
+                break;
+            }
+            let Some((physical, probe, dpb_props, output_props, mode, queue_family)) = chosen
+            else {
+                if owned {
+                    instance.destroy_instance(None);
+                }
+                return match first_refusal {
+                    Some(why) => unsupported(why),
+                    None => unsupported(
+                        "no Vulkan device offers VK_KHR_video_decode_queue + \
+                         VK_KHR_video_decode_h265 with an HEVC decode queue family \
+                         (see the probe lines above for each device's caps)",
+                    ),
+                };
+            };
+            if let Some(wanted) = video_family_hint
+                && wanted != queue_family
+            {
+                if owned {
+                    instance.destroy_instance(None);
+                }
+                return unsupported(format!(
+                    "the shared device's video queue family {wanted} does not decode HEVC \
+                     (the probe found family {queue_family} on {:?})",
+                    probe.device_name
+                ));
+            }
+            // Distinct output only, exactly as the H.264 session: coincident DPB output
+            // cannot be leased without overwriting a shown picture.
+            if mode == OutputMode::Coincide {
+                eprintln!(
+                    "nightjar vk_decode_hevc probe: {} offers only DPB-and-output coincide, \
+                     which leased output cannot use (see the probe line above)",
+                    probe.device_name
+                );
+                if owned {
+                    instance.destroy_instance(None);
+                }
+                return unsupported(
+                    "the device offers only DPB-and-output coincide; leased presentation \
+                     needs distinct output images",
+                );
+            }
+            let copy_family = copy_family_hint
+                .unwrap_or_else(|| copy_queue_family(&instance, physical, queue_family));
+            let (device, video_queue, decode_queue, queue, copy_queue) = if owned {
+                let priority = [1.0f32];
+                let mut queues: Vec<vk::DeviceQueueCreateInfo> = vec![
+                    vk::DeviceQueueCreateInfo::default()
+                        .queue_family_index(queue_family)
+                        .queue_priorities(&priority),
+                ];
+                if copy_family != queue_family {
+                    queues.push(
+                        vk::DeviceQueueCreateInfo::default()
+                            .queue_family_index(copy_family)
+                            .queue_priorities(&priority),
+                    );
+                }
+                let mut features12 =
+                    vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+                let mut features13 =
+                    vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+                let extension_names: Vec<*const std::ffi::c_char> =
+                    EXTENSIONS_HEVC.iter().map(|name| name.as_ptr()).collect();
+                let create = vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&queues)
+                    .enabled_extension_names(&extension_names)
+                    .push_next(&mut features12)
+                    .push_next(&mut features13);
+                let device = match instance.create_device(physical, &create, None) {
+                    Ok(device) => device,
+                    Err(e) => {
+                        instance.destroy_instance(None);
+                        return unsupported(format!(
+                            "cannot create the video decode device on {:?} ({e}); \
+                             caps were: {}",
+                            probe.device_name,
+                            probe.describe()
+                        ));
+                    }
+                };
+                let load_device_fn = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let video_queue = ash::khr::video_queue::DeviceFn::load(load_device_fn);
+                let decode_load = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let decode_queue = ash::khr::video_decode_queue::DeviceFn::load(decode_load);
+                let queue = device.get_device_queue(queue_family, 0);
+                let copy_queue = device.get_device_queue(copy_family, 0);
+                (device, video_queue, decode_queue, queue, copy_queue)
+            } else {
+                let device = shared_device.expect("a shared open carries its device");
+                let load = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let video_queue = ash::khr::video_queue::DeviceFn::load(load);
+                let decode_load = |name: &CStr| {
+                    std::mem::transmute(
+                        instance.get_device_proc_addr(device.handle(), name.as_ptr()),
+                    )
+                };
+                let decode_queue = ash::khr::video_decode_queue::DeviceFn::load(decode_load);
+                // A null entry point means the shared device lacks the video extensions.
+                let missing = [
+                    (
+                        "vkCreateVideoSessionKHR",
+                        std::mem::transmute::<_, usize>(video_queue.create_video_session_khr),
+                    ),
+                    (
+                        "vkCreateVideoSessionParametersKHR",
+                        std::mem::transmute::<_, usize>(
+                            video_queue.create_video_session_parameters_khr,
+                        ),
+                    ),
+                    (
+                        "vkCmdDecodeVideoKHR",
+                        std::mem::transmute::<_, usize>(decode_queue.cmd_decode_video_khr),
+                    ),
+                ]
+                .iter()
+                .find(|(_, address)| *address == 0)
+                .map(|(name, _)| *name);
+                if let Some(name) = missing {
+                    return unsupported(format!(
+                        "the shared Vulkan device was not created with the video decode \
+                         extensions ({name} has no entry point); caps were: {}",
+                        probe.describe()
+                    ));
+                }
+                let queue = device.get_device_queue(queue_family, 0);
+                let copy_queue = device.get_device_queue(copy_family, 0);
+                (device, video_queue, decode_queue, queue, copy_queue)
+            };
+            let mem_props = instance.get_physical_device_memory_properties(physical);
+            let std_params = OwnedStdHevcParams::build(params)?;
+            let slots = needed_dpb.clamp(1, probe.max_dpb_slots.max(1));
+            let active = needed_dpb
+                .clamp(1, probe.max_active_reference_pictures.max(1))
+                .min(slots);
+            let video_session = {
+                let (profile, mut h265_profile) = video_profile_hevc(params)?;
+                let profile = profile.push_next(&mut h265_profile);
+                let create = vk::VideoSessionCreateInfoKHR::default()
+                    .queue_family_index(queue_family)
+                    .video_profile(&profile)
+                    .picture_format(output_props.format)
+                    .max_coded_extent(coded)
+                    .reference_picture_format(dpb_props.format)
+                    .max_dpb_slots(slots)
+                    .max_active_reference_pictures(active);
+                let mut session = vk::VideoSessionKHR::null();
+                let result = (video_queue.create_video_session_khr)(
+                    device.handle(),
+                    &create,
+                    ptr::null(),
+                    &mut session,
+                );
+                if result != vk::Result::SUCCESS {
+                    if owned {
+                        device.destroy_device(None);
+                        instance.destroy_instance(None);
+                    }
+                    return unsupported(format!(
+                        "vkCreateVideoSessionKHR refused ({result}); caps were: {}",
+                        probe.describe()
+                    ));
+                }
+                session
+            };
+            let session_parameters = {
+                let add_info = vk::VideoDecodeH265SessionParametersAddInfoKHR::default()
+                    .std_vp_ss(
+                        std_params
+                            .vps
+                            .as_ref()
+                            .map_or(&[][..], std::slice::from_ref),
+                    )
+                    .std_sp_ss(std::slice::from_ref(&std_params.sps))
+                    .std_pp_ss(std::slice::from_ref(&std_params.pps));
+                let mut h265_params = vk::VideoDecodeH265SessionParametersCreateInfoKHR::default()
+                    .max_std_vps_count(1)
+                    .max_std_sps_count(1)
+                    .max_std_pps_count(1)
+                    .parameters_add_info(&add_info);
+                let create = vk::VideoSessionParametersCreateInfoKHR::default()
+                    .video_session(video_session)
+                    .push_next(&mut h265_params);
+                let mut parameters = vk::VideoSessionParametersKHR::null();
+                let result = (video_queue.create_video_session_parameters_khr)(
+                    device.handle(),
+                    &create,
+                    ptr::null(),
+                    &mut parameters,
+                );
+                if result != vk::Result::SUCCESS {
+                    (video_queue.destroy_video_session_khr)(
+                        device.handle(),
+                        video_session,
+                        ptr::null(),
+                    );
+                    if owned {
+                        device.destroy_device(None);
+                        instance.destroy_instance(None);
+                    }
+                    return Err(VkHevcDecodeError::Vulkan(result));
+                }
+                parameters
+            };
+            // Session memory: query, allocate HOST or DEVICE_LOCAL per requirement, bind.
+            let mut memory_count = 0u32;
+            let result = (video_queue.get_video_session_memory_requirements_khr)(
+                device.handle(),
+                video_session,
+                &mut memory_count,
+                ptr::null_mut(),
+            );
+            if result != vk::Result::SUCCESS {
+                (video_queue.destroy_video_session_parameters_khr)(
+                    device.handle(),
+                    session_parameters,
+                    ptr::null(),
+                );
+                (video_queue.destroy_video_session_khr)(
+                    device.handle(),
+                    video_session,
+                    ptr::null(),
+                );
+                if owned {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(VkHevcDecodeError::Vulkan(result));
+            }
+            let mut requirements =
+                vec![vk::VideoSessionMemoryRequirementsKHR::default(); memory_count as usize];
+            let result = (video_queue.get_video_session_memory_requirements_khr)(
+                device.handle(),
+                video_session,
+                &mut memory_count,
+                requirements.as_mut_ptr(),
+            );
+            if result != vk::Result::SUCCESS {
+                (video_queue.destroy_video_session_parameters_khr)(
+                    device.handle(),
+                    session_parameters,
+                    ptr::null(),
+                );
+                (video_queue.destroy_video_session_khr)(
+                    device.handle(),
+                    video_session,
+                    ptr::null(),
+                );
+                if owned {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(VkHevcDecodeError::Vulkan(result));
+            }
+            requirements.truncate(memory_count as usize);
+            eprintln!(
+                "nightjar vk_decode_hevc: {} video-session memory requirements (bind indices {:?}, sizes {:?})",
+                requirements.len(),
+                requirements
+                    .iter()
+                    .map(|r| r.memory_bind_index)
+                    .collect::<Vec<_>>(),
+                requirements
+                    .iter()
+                    .map(|r| r.memory_requirements.size)
+                    .collect::<Vec<_>>()
+            );
+            let mut session_memory = Vec::new();
+            let mut bind_failed: Option<vk::Result> = None;
+            for requirement in &requirements {
+                let memreq = requirement.memory_requirements;
+                let Some(memory_type) = find_memory_type(
+                    &mem_props,
+                    memreq.memory_type_bits,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+                .or_else(|| {
+                    find_memory_type(
+                        &mem_props,
+                        memreq.memory_type_bits,
+                        vk::MemoryPropertyFlags::empty(),
+                    )
+                }) else {
+                    bind_failed = Some(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+                    break;
+                };
+                let allocated = device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(memreq.size)
+                        .memory_type_index(memory_type),
+                    None,
+                );
+                let memory = match allocated {
+                    Ok(memory) => memory,
+                    Err(e) => {
+                        bind_failed = Some(e);
+                        break;
+                    }
+                };
+                let bind = vk::BindVideoSessionMemoryInfoKHR::default()
+                    .memory_bind_index(requirement.memory_bind_index)
+                    .memory(memory)
+                    .memory_offset(0)
+                    .memory_size(memreq.size);
+                let result = (video_queue.bind_video_session_memory_khr)(
+                    device.handle(),
+                    video_session,
+                    1,
+                    &bind,
+                );
+                if result != vk::Result::SUCCESS {
+                    bind_failed = Some(result);
+                    let _ = device.free_memory(memory, None);
+                    break;
+                }
+                session_memory.push(memory);
+            }
+            if let Some(result) = bind_failed {
+                for memory in session_memory {
+                    let _ = device.free_memory(memory, None);
+                }
+                (video_queue.destroy_video_session_parameters_khr)(
+                    device.handle(),
+                    session_parameters,
+                    ptr::null(),
+                );
+                (video_queue.destroy_video_session_khr)(
+                    device.handle(),
+                    video_session,
+                    ptr::null(),
+                );
+                if owned {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(VkHevcDecodeError::Vulkan(result));
+            }
+            // Timeline semaphore, command pools, fence.
+            let mut type_info =
+                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let semaphore = device.create_semaphore(
+                &vk::SemaphoreCreateInfo::default().push_next(&mut type_info),
+                None,
+            )?;
+            let pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?;
+            let commands = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            let copy_pool = if copy_family == queue_family {
+                pool
+            } else {
+                device.create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(copy_family)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )?
+            };
+            let copy_commands = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(copy_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            // Bitstream staging buffer (host-visible; packed AU slices land here).
+            let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
+                make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
+            let mut session = Self {
+                entry,
+                instance,
+                ownership: if owned {
+                    DeviceOwnership::Owned
+                } else {
+                    DeviceOwnership::Shared
+                },
+                queue_lock,
+                physical_device: physical,
+                device,
+                queue,
+                queue_family,
+                copy_queue,
+                copy_family,
+                video_queue,
+                decode_queue,
+                video_session,
+                session_parameters,
+                session_memory,
+                semaphore,
+                signalled: 0,
+                pool,
+                commands,
+                copy_pool,
+                copy_commands,
+                fence,
+                dpb_images: Vec::new(),
+                output_images: Vec::new(),
+                output_counters: Vec::new(),
+                next_output: 0,
+                generation: next_session_generation(),
+                mode,
+                format: dpb_props.format,
+                output_format: output_props.format,
+                dpb_create_flags: dpb_props.image_create_flags
+                    | vk::ImageCreateFlags::MUTABLE_FORMAT
+                    | vk::ImageCreateFlags::EXTENDED_USAGE,
+                output_create_flags: output_props.image_create_flags
+                    | vk::ImageCreateFlags::MUTABLE_FORMAT
+                    | vk::ImageCreateFlags::EXTENDED_USAGE,
+                dpb_usage_flags: dpb_props.image_usage_flags
+                    & match mode {
+                        OutputMode::Distinct => {
+                            vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                        }
+                        OutputMode::Coincide => {
+                            vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::SAMPLED
+                        }
+                    },
+                output_usage_flags: output_props.image_usage_flags
+                    & (vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::SAMPLED),
+                coded,
+                display: (params.display_width, params.display_height),
+                // Capacity is the session slot count, so POC-table slots and image-pool
+                // slots always agree (a driver advertising fewer slots than the SPS
+                // needs must not index past the pools; overflow is a typed exhaustion).
+                poc_dpb: HevcPocDpb::new(slots as usize),
+                std_params,
+                vps_id: params.vps.as_ref().map(|vps| vps.video_parameter_set_id),
+                sps_id: params.sps_id,
+                pps_id: params.pps_id,
+                bitstream_buffer,
+                bitstream_memory,
+                bitstream_mapped,
+                bitstream_capacity,
+                min_bitstream_size_alignment: probe.min_bitstream_size_alignment.max(1),
+            };
+            session.make_picture_pools(slots, &mem_props, &probe)?;
+            Ok(session)
+        }
+    }
+
+    /// Allocates the DPB image pool (and the distinct output pool), transitions every
+    /// image to the decode-destination layout, and logs the mode taken.
+    fn make_picture_pools(
+        &mut self,
+        slots: u32,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        probe: &Probe,
+    ) -> Result<()> {
+        // SAFETY: handles made by this session; the transition is fenced and waited here.
+        unsafe {
+            let mut dpb_images = Vec::new();
+            for _ in 0..slots {
+                dpb_images.push(self.make_picture_image(
+                    self.format,
+                    self.dpb_create_flags,
+                    self.dpb_usage_flags,
+                    mem_props,
+                )?);
+            }
+            self.dpb_images = dpb_images;
+            if self.mode == OutputMode::Distinct {
+                // Slots + 2: the presenter holds the shown frame while the next decodes.
+                let outputs = slots + 2;
+                let mut output_images = Vec::new();
+                for _ in 0..outputs {
+                    output_images.push(self.make_picture_image(
+                        self.output_format,
+                        self.output_create_flags,
+                        self.output_usage_flags,
+                        mem_props,
+                    )?);
+                }
+                self.output_images = output_images;
+                self.output_counters = (0..outputs)
+                    .map(|_| Arc::new(AtomicUsize::new(0)))
+                    .collect();
+            }
+            eprintln!(
+                "nightjar vk_decode_hevc: session open on {:?}: mode={} dpb_format={} \
+                 output_format={} slots={} coded={}x{} caps: {}",
+                probe.device_name,
+                self.mode,
+                self.format.as_raw(),
+                self.output_format.as_raw(),
+                slots,
+                self.coded.width,
+                self.coded.height,
+                probe.describe()
+            );
+            let images: Vec<vk::Image> = self
+                .dpb_images
+                .iter()
+                .chain(self.output_images.iter())
+                .map(|slot| slot.image)
+                .collect();
+            if !images.is_empty() {
+                let barriers: Vec<_> = images
+                    .iter()
+                    .map(|&image| {
+                        vk::ImageMemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .src_access_mask(vk::AccessFlags2::empty())
+                            .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+                            .dst_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(image)
+                            .subresource_range(color_range())
+                    })
+                    .collect();
+                let commands = self.commands;
+                self.device
+                    .reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+                self.device.begin_command_buffer(
+                    commands,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                self.device.cmd_pipeline_barrier2(
+                    commands,
+                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+                );
+                self.device.end_command_buffer(commands)?;
+                let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+                let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
+                self.device.reset_fences(&[self.fence])?;
+                self.submit2(self.queue, &[submit], self.fence)?;
+                self.wait_fence()?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Creates one coded-size picture image (+ memory + whole-picture view) at `format`.
+    fn make_picture_image(
+        &self,
+        format: vk::Format,
+        create_flags: vk::ImageCreateFlags,
+        usage: vk::ImageUsageFlags,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+    ) -> Result<PictureSlot> {
+        // SAFETY: plain Vulkan calls on this session's device.
+        unsafe {
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width: self.coded.width,
+                    height: self.coded.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .flags(create_flags);
+            let image = self.device.create_image(&info, None)?;
+            let requirements = self.device.get_image_memory_requirements(image);
+            let Some(memory_type) = find_memory_type(
+                mem_props,
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            ) else {
+                self.device.destroy_image(image, None);
+                return unsupported("no DEVICE_LOCAL memory type for a picture image");
+            };
+            let memory = match self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type),
+                None,
+            ) {
+                Ok(memory) => memory,
+                Err(e) => {
+                    self.device.destroy_image(image, None);
+                    return Err(VkHevcDecodeError::Vulkan(e));
+                }
+            };
+            if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
+                self.device.free_memory(memory, None);
+                self.device.destroy_image(image, None);
+                return Err(VkHevcDecodeError::Vulkan(e));
+            }
+            let view = self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(color_range()),
+                None,
+            )?;
+            Ok(PictureSlot {
+                image,
+                memory,
+                view,
+            })
+        }
+    }
+
+    /// The mode this session decodes with, as decided by the probe.
+    pub fn mode(&self) -> OutputMode {
+        self.mode
+    }
+
+    /// This session's generation stamp, carried by every lease it hands out.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The session timeline semaphore every decode submit signals.
+    pub fn semaphore(&self) -> vk::Semaphore {
+        self.semaphore
+    }
+
+    /// The logical device this session decodes on (its own, or the shared lender's).
+    pub fn device_handle(&self) -> vk::Device {
+        self.device.handle()
+    }
+
+    /// The decode queue family submits run on.
+    pub fn queue_family(&self) -> u32 {
+        self.queue_family
+    }
+
+    /// The whole-picture format DPB (and, in `Distinct` mode, output) images carry.
+    pub fn picture_format(&self) -> vk::Format {
+        self.format
+    }
+
+    /// The picture resource binding one pooled slot image for a decode submit.
+    fn picture_resource(&self, slot: &PictureSlot) -> vk::VideoPictureResourceInfoKHR<'static> {
+        vk::VideoPictureResourceInfoKHR::default()
+            .coded_offset(vk::Offset2D { x: 0, y: 0 })
+            .coded_extent(self.coded)
+            .base_array_layer(0)
+            .image_view_binding(slot.view)
+    }
+
+    /// Decodes one access unit (`au` + its Phase-1 `info`) and waits for its timeline
+    /// value. Reference slots resolve by POC before the picture is placed; every
+    /// derived quantity that can refuse (std picture info, reference resolution,
+    /// packing) is built before the POC table mutates, and the output image is
+    /// reserved before marking, so `PipelineFull`/`MissingReference` leave no trace.
+    pub fn decode_picture(&mut self, au: &[u8], info: &HevcPictureInfo) -> Result<DecodedPicture> {
+        let info_vps_id = info
+            .params
+            .vps
+            .as_ref()
+            .map(|vps| vps.video_parameter_set_id);
+        if info.params.sps_id != self.sps_id
+            || info.params.pps_id != self.pps_id
+            || info_vps_id != self.vps_id
+        {
+            return bad("parameter-set change needs a new video session \
+                 (this phase opens one per VPS/SPS/PPS)");
+        }
+        let std_picture = build_std_picture_info(info)?;
+        let refs = self.poc_dpb.resolve(info)?;
+        // Pack the slice segments into the staging buffer and copy them to GPU memory.
+        let mut packed: Vec<u8> = Vec::with_capacity(self.bitstream_capacity.min(1 << 20));
+        let slice_offsets = pack_hevc_slice_ranges(au, info, &mut packed)?;
+        let alignment = self.min_bitstream_size_alignment;
+        let padded = packed.len().div_ceil(alignment as usize) * alignment as usize;
+        if padded > self.bitstream_capacity {
+            return unsupported(format!(
+                "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
+                self.bitstream_capacity
+            ));
+        }
+        // SAFETY: the staging buffer is ours, host-visible and coherent, and this call is
+        // the only writer; the copy finishes before the submit below.
+        unsafe {
+            ptr::copy_nonoverlapping(packed.as_ptr(), self.bitstream_mapped, packed.len());
+            if padded > packed.len() {
+                ptr::write_bytes(
+                    self.bitstream_mapped.add(packed.len()),
+                    0,
+                    padded - packed.len(),
+                );
+            }
+        }
+        if self.mode != OutputMode::Distinct {
+            return unsupported(
+                "coincident DPB output cannot be leased; distinct output images are required",
+            );
+        }
+        let output_index = pick_free_output(&self.output_counters, self.next_output)
+            .ok_or(VkHevcDecodeError::PipelineFull)?;
+        self.next_output = output_index + 1;
+        let counter = self.output_counters[output_index].clone();
+        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let lease = Arc::new(OutputLease::new(
+            self.output_images[output_index].image,
+            self.semaphore,
+            self.signalled + 1,
+            self.queue_family,
+            self.output_format,
+            self.generation,
+            self.device.handle(),
+            counter,
+        ));
+        let slot_index = self.poc_dpb.apply(info, &refs)?;
+        // Reference entries, deduplicated by slot, short-term (signalled order) first,
+        // then long-term.
+        let mut references: Vec<PocRef> = Vec::new();
+        for reference in &refs {
+            if !references.iter().any(|seen| seen.slot == reference.slot) {
+                references.push(*reference);
+            }
+        }
+        let mut std_references: Vec<StdVideoDecodeH265ReferenceInfo> = Vec::new();
+        let mut dpb_slot_infos: Vec<vk::VideoDecodeH265DpbSlotInfoKHR> = Vec::new();
+        let mut resources = Vec::new();
+        let mut slots = Vec::new();
+        for reference in &references {
+            resources.push(self.picture_resource(&self.dpb_images[reference.slot]));
+        }
+        for (index, reference) in references.iter().enumerate() {
+            let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeH265ReferenceInfoFlags>() };
+            flags.set_used_for_long_term_reference(u32::from(reference.long_term));
+            flags.set_unused_for_reference(0);
+            std_references.push(StdVideoDecodeH265ReferenceInfo {
+                flags,
+                PicOrderCntVal: reference.poc,
+            });
+            dpb_slot_infos.push(vk::VideoDecodeH265DpbSlotInfoKHR::default());
+            slots.push(
+                vk::VideoReferenceSlotInfoKHR::default()
+                    .slot_index(reference.slot as i32)
+                    .picture_resource(&resources[index]),
+            );
+        }
+        for (index, std_reference) in std_references.iter().enumerate() {
+            dpb_slot_infos[index] =
+                vk::VideoDecodeH265DpbSlotInfoKHR::default().std_reference_info(std_reference);
+        }
+        let mut reference_slots = Vec::new();
+        for (index, slot) in slots.iter().enumerate() {
+            let mut chained = *slot;
+            chained.p_next = ptr::from_ref(&dpb_slot_infos[index]).cast_mut().cast();
+            reference_slots.push(chained);
+        }
+        let dpb_resource = self.picture_resource(&self.dpb_images[slot_index]);
+        let output_resource = self.picture_resource(&self.output_images[output_index]);
+        let setup_slot = info.is_reference.then(|| {
+            vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(slot_index as i32)
+                .picture_resource(&dpb_resource)
+        });
+        let output_image = lease.image();
+        let mut h265_picture = vk::VideoDecodeH265PictureInfoKHR::default()
+            .std_picture_info(&std_picture)
+            .slice_segment_offsets(&slice_offsets);
+        let mut decode_info = vk::VideoDecodeInfoKHR::default()
+            .src_buffer(self.bitstream_buffer)
+            .src_buffer_offset(0)
+            .src_buffer_range(padded as u64)
+            .reference_slots(&reference_slots)
+            .push_next(&mut h265_picture);
+        decode_info.dst_picture_resource = output_resource;
+        decode_info.p_setup_reference_slot = setup_slot.as_ref().map_or(ptr::null(), ptr::from_ref);
+        self.submit_decode(&decode_info, &reference_slots)?;
+        let value = self.signalled + 1;
+        self.signalled = value;
+        self.wait_timeline(value)?;
+        Ok(DecodedPicture {
+            slot: slot_index,
+            output_image,
+            semaphore_value: value,
+            lease,
+        })
+    }
+
+    /// Records begin/decode/end on the session command buffer and submits it, signalling
+    /// the timeline semaphore one past [`Session::signalled`].
+    fn submit_decode(
+        &mut self,
+        decode_info: &vk::VideoDecodeInfoKHR<'_>,
+        reference_slots: &[vk::VideoReferenceSlotInfoKHR<'_>],
+    ) -> Result<()> {
+        // SAFETY: plain Vulkan calls on this session's handles; the command buffer is
+        // reset and re-recorded only after the previous submit's fence completed.
+        unsafe {
+            let commands = self.commands;
+            self.device
+                .reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+            self.device.begin_command_buffer(
+                commands,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            let begin = vk::VideoBeginCodingInfoKHR::default()
+                .video_session(self.video_session)
+                .video_session_parameters(self.session_parameters)
+                .reference_slots(reference_slots);
+            (self.video_queue.cmd_begin_video_coding_khr)(commands, &begin);
+            (self.decode_queue.cmd_decode_video_khr)(commands, decode_info);
+            let end = vk::VideoEndCodingInfoKHR::default();
+            (self.video_queue.cmd_end_video_coding_khr)(commands, &end);
+            self.device.end_command_buffer(commands)?;
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.semaphore)
+                .value(self.signalled + 1)
+                .stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)];
+            let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+            let submit = vk::SubmitInfo2::default()
+                .command_buffer_infos(&buffers)
+                .signal_semaphore_infos(&signals);
+            self.device.reset_fences(&[self.fence])?;
+            self.submit2(self.queue, &[submit], self.fence)?;
+            self.wait_fence()?;
+            Ok(())
+        }
+    }
+
+    /// Submits on `queue` of this session's device, taking the shared device's queue lock
+    /// around the submit when there is one (see `vk_decode::Session::submit2`).
+    ///
+    /// # Safety
+    /// `queue` and `fence` must belong to this session's device, and `submits` must be
+    /// submittable on `queue`.
+    unsafe fn submit2(
+        &self,
+        queue: vk::Queue,
+        submits: &[vk::SubmitInfo2<'_>],
+        fence: vk::Fence,
+    ) -> Result<()> {
+        // SAFETY: Caller guarantees `queue`/`fence` belong to `self.device`; `queue_lock`
+        // is the lender's SDL mutex (recursive) or null for an owned session.
+        unsafe {
+            if self.queue_lock.is_null() {
+                self.device.queue_submit2(queue, submits, fence)?;
+            } else {
+                let lock = self.queue_lock.cast::<sdl3_sys::everything::SDL_Mutex>();
+                sdl3_sys::everything::SDL_LockMutex(lock);
+                let submitted = self.device.queue_submit2(queue, submits, fence);
+                sdl3_sys::everything::SDL_UnlockMutex(lock);
+                submitted?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Waits for the submission fence (per-submit completion).
+    fn wait_fence(&self) -> Result<()> {
+        // SAFETY: plain Vulkan call on this session's fence.
+        unsafe {
+            match self
+                .device
+                .wait_for_fences(&[self.fence], true, WAIT.as_nanos() as u64)
+            {
+                Ok(()) => Ok(()),
+                Err(vk::Result::TIMEOUT) => Err(VkHevcDecodeError::FenceTimeout),
+                Err(e) => Err(VkHevcDecodeError::Vulkan(e)),
+            }
+        }
+    }
+
+    /// Waits until the timeline semaphore reaches `value`.
+    fn wait_timeline(&self, value: u64) -> Result<()> {
+        // SAFETY: plain Vulkan call on this session's semaphore.
+        unsafe {
+            let semaphores = [self.semaphore];
+            let values = [value];
+            let wait = vk::SemaphoreWaitInfo::default()
+                .semaphores(&semaphores)
+                .values(&values);
+            match self.device.wait_semaphores(&wait, WAIT.as_nanos() as u64) {
+                Ok(()) => Ok(()),
+                Err(vk::Result::TIMEOUT) => Err(VkHevcDecodeError::Timeout),
+                Err(e) => Err(VkHevcDecodeError::Vulkan(e)),
+            }
+        }
+    }
+
+    /// Verification-only readback (the `#[ignore]` gate): copies plane 0 of `image`
+    /// into a host-visible linear image and returns its display rows tightly packed.
+    /// Unlike the H.264 session's copy this submits on the decode queue itself
+    /// (same-family barriers only) — sufficient for the owned-session gate, where the
+    /// copy queue may still differ; a device refusing a transfer on its video queue
+    /// fails the gate visibly rather than silently.
+    pub fn copy_plane0_to_host(&mut self, image: vk::Image) -> Result<Vec<u8>> {
+        let (width, height) = (self.coded.width, self.coded.height);
+        let (display_width, display_height) = (self.display.0 as usize, self.display.1 as usize);
+        // SAFETY: plain Vulkan calls on this session's device; every submit is fenced.
+        unsafe {
+            let staging = self.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R8_UNORM)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::LINEAR)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?;
+            let cleanup =
+                |device: &ash::Device, staging: vk::Image, memory: Option<vk::DeviceMemory>| {
+                    if let Some(memory) = memory {
+                        let _ = device.free_memory(memory, None);
+                    }
+                    device.destroy_image(staging, None);
+                };
+            let requirements = self.device.get_image_memory_requirements(staging);
+            let mem_props = self
+                .instance
+                .get_physical_device_memory_properties(self.physical_device);
+            let Some(memory_type) = find_memory_type(
+                &mem_props,
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .or_else(|| {
+                find_memory_type(
+                    &mem_props,
+                    requirements.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE,
+                )
+            }) else {
+                cleanup(&self.device, staging, None);
+                return unsupported("no host-visible memory type for the verify staging image");
+            };
+            let memory = match self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type),
+                None,
+            ) {
+                Ok(memory) => memory,
+                Err(e) => {
+                    cleanup(&self.device, staging, None);
+                    return Err(VkHevcDecodeError::Vulkan(e));
+                }
+            };
+            if let Err(e) = self.device.bind_image_memory(staging, memory, 0) {
+                cleanup(&self.device, staging, Some(memory));
+                return Err(VkHevcDecodeError::Vulkan(e));
+            }
+            let plane0 = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let ignored = vk::QUEUE_FAMILY_IGNORED;
+            let barrier = |img: vk::Image,
+                           range: vk::ImageSubresourceRange,
+                           src_stage: vk::PipelineStageFlags2,
+                           src_access: vk::AccessFlags2,
+                           dst_stage: vk::PipelineStageFlags2,
+                           dst_access: vk::AccessFlags2,
+                           old_layout: vk::ImageLayout,
+                           new_layout: vk::ImageLayout| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(dst_stage)
+                    .dst_access_mask(dst_access)
+                    .old_layout(old_layout)
+                    .new_layout(new_layout)
+                    .src_queue_family_index(ignored)
+                    .dst_queue_family_index(ignored)
+                    .image(img)
+                    .subresource_range(range)
+            };
+            let run = |commands: vk::CommandBuffer,
+                       barriers: &[vk::ImageMemoryBarrier2<'_>],
+                       copy: Option<vk::ImageCopy>| {
+                let device = &self.device;
+                device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+                device.begin_command_buffer(
+                    commands,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                if !barriers.is_empty() {
+                    device.cmd_pipeline_barrier2(
+                        commands,
+                        &vk::DependencyInfo::default().image_memory_barriers(barriers),
+                    );
+                }
+                if let Some(copy) = copy {
+                    device.cmd_copy_image(
+                        commands,
+                        image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        staging,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[copy],
+                    );
+                }
+                device.end_command_buffer(commands)?;
+                let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+                let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
+                device.reset_fences(&[self.fence])?;
+                self.submit2(self.queue, &[submit], self.fence)?;
+                self.wait_fence()
+            };
+            let copy = vk::ImageCopy {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                extent: vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            };
+            let result = (|| -> Result<()> {
+                let barriers = [
+                    barrier(
+                        image,
+                        plane0,
+                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                        vk::AccessFlags2::VIDEO_DECODE_READ_KHR,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_READ,
+                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    ),
+                    barrier(
+                        staging,
+                        color_range(),
+                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                        vk::AccessFlags2::empty(),
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_WRITE,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    ),
+                ];
+                run(self.commands, &barriers, Some(copy))?;
+                let barriers = [barrier(
+                    image,
+                    plane0,
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                )];
+                run(self.commands, &barriers, None)
+            })();
+            if let Err(e) = result {
+                cleanup(&self.device, staging, Some(memory));
+                return Err(e);
+            }
+            let layout = self.device.get_image_subresource_layout(
+                staging,
+                vk::ImageSubresource {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    array_layer: 0,
+                },
+            );
+            let mapped =
+                self.device
+                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
+            let base = mapped.cast::<u8>();
+            let mut plane = Vec::with_capacity(display_width * display_height);
+            for y in 0..display_height {
+                let start = layout.offset as usize + y * layout.row_pitch as usize;
+                // SAFETY: the staging image is HOST_COHERENT (or the fence above made the
+                // copy visible) and `start + display_width` is inside its allocation.
+                let row = std::slice::from_raw_parts(base.add(start), display_width);
+                plane.extend_from_slice(row);
+            }
+            let _ = self.device.unmap_memory(memory);
+            cleanup(&self.device, staging, Some(memory));
+            Ok(plane)
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: every handle below was made by this session and is freed exactly once,
+        // in reverse creation order (the H.264 session's Drop, adapted).
+        let _ = self.wait_timeline(self.signalled);
+        let _ = self.wait_fence();
+        unsafe {
+            let _ = self.device.unmap_memory(self.bitstream_memory);
+            self.device.destroy_buffer(self.bitstream_buffer, None);
+            let _ = self.device.free_memory(self.bitstream_memory, None);
+            for slot in self.output_images.iter().chain(self.dpb_images.iter()) {
+                self.device.destroy_image_view(slot.view, None);
+                self.device.destroy_image(slot.image, None);
+                let _ = self.device.free_memory(slot.memory, None);
+            }
+            self.device.destroy_fence(self.fence, None);
+            if self.copy_pool != self.pool {
+                self.device
+                    .free_command_buffers(self.copy_pool, &[self.copy_commands]);
+                self.device.destroy_command_pool(self.copy_pool, None);
+            } else {
+                self.device
+                    .free_command_buffers(self.pool, &[self.copy_commands]);
+            }
+            self.device
+                .free_command_buffers(self.pool, &[self.commands]);
+            self.device.destroy_command_pool(self.pool, None);
+            self.device.destroy_semaphore(self.semaphore, None);
+            (self.video_queue.destroy_video_session_parameters_khr)(
+                self.device.handle(),
+                self.session_parameters,
+                ptr::null(),
+            );
+            (self.video_queue.destroy_video_session_khr)(
+                self.device.handle(),
+                self.video_session,
+                ptr::null(),
+            );
+            for memory in &self.session_memory {
+                let _ = self.device.free_memory(*memory, None);
+            }
+            if self.ownership.destroys_instance_device() {
+                self.device.destroy_device(None);
+                self.instance.destroy_instance(None);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::latency_bench::HEVC_CLIP;
+    use crate::native_decode::HevcParser;
+
+    fn clip_samples() -> Vec<Vec<u8>> {
+        crate::mp4::read(HEVC_CLIP).unwrap().samples
+    }
+
+    fn first_picture() -> (Vec<u8>, HevcPictureInfo) {
+        let samples = clip_samples();
+        let au = samples[0].clone();
+        let mut parser = HevcParser::new();
+        let info = parser.parse_access_unit(&au).unwrap();
+        (au, info)
+    }
+
+    /// Parses AUs 0..=index in order and returns AU `index`'s info (POC/RPS state is
+    /// sequential, as a live parser would see them).
+    fn picture_at(index: usize) -> (Vec<u8>, HevcPictureInfo) {
+        let samples = clip_samples();
+        let mut parser = HevcParser::new();
+        let mut info = None;
+        for au in &samples[..=index] {
+            info = Some(parser.parse_access_unit(au).unwrap());
+        }
+        (samples[index].clone(), info.expect("index in range"))
+    }
+
+    #[test]
+    fn std_params_mirror_the_clip_sps_pps_vps() {
+        let (_au, info) = first_picture();
+        let params = &info.params;
+        let owned = OwnedStdHevcParams::build(params).unwrap();
+        eprintln!(
+            "vk_decode_hevc clip params: profile={} level={} coded={}x{} display={}x{} \
+             max_dec_pic_buffering_minus1={:?} scaling_enabled={} sps_scaling_data={} \
+             pps_scaling_data={} num_sps_rps={} vps={} lt_present={}",
+            params.profile_tier_level.general_profile_idc,
+            params.profile_tier_level.general_level_idc,
+            params.coded_width,
+            params.coded_height,
+            params.display_width,
+            params.display_height,
+            params.max_dec_pic_buffering_minus1,
+            params.scaling_list_enabled_flag,
+            params.scaling_list_data_present_flag,
+            params.pps_scaling_list_data_present_flag,
+            params.num_short_term_ref_pic_sets,
+            params.vps.is_some(),
+            params.long_term_ref_pics_present_flag,
+        );
+        assert_eq!(
+            owned.ptl.general_profile_idc,
+            vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN,
+            "Main profile"
+        );
+        assert_eq!(
+            owned.ptl.general_level_idc,
+            std_level_idc(params.profile_tier_level.general_level_idc).unwrap()
+        );
+        assert_eq!(
+            owned.sps.chroma_format_idc,
+            vk::native::StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_420
+        );
+        assert_eq!(owned.sps.bit_depth_luma_minus8, 0, "8-bit luma");
+        assert_eq!(owned.sps.bit_depth_chroma_minus8, 0, "8-bit chroma");
+        assert_eq!(owned.sps.pic_width_in_luma_samples, params.coded_width);
+        assert_eq!(owned.sps.pic_height_in_luma_samples, params.coded_height);
+        assert_eq!(
+            owned.sps.log2_max_pic_order_cnt_lsb_minus4,
+            params.log2_max_pic_order_cnt_lsb_minus4
+        );
+        assert_eq!(
+            owned.mgr_sps.max_dec_pic_buffering_minus1,
+            params.max_dec_pic_buffering_minus1
+        );
+        assert_eq!(owned.sps.sps_seq_parameter_set_id, params.sps_id);
+        assert_eq!(owned.pps.pps_pic_parameter_set_id, params.pps_id);
+        assert_eq!(
+            owned.sps.sps_video_parameter_set_id,
+            params.video_parameter_set_id
+        );
+        // Scaling-list pointers follow the signalled data exactly (null = driver defaults).
+        assert_eq!(
+            owned.sps.pScalingLists.is_null(),
+            !params.scaling_list_data_present_flag
+        );
+        assert_eq!(
+            owned.pps.pScalingLists.is_null(),
+            !(params.pps_scaling_list_data_present_flag || params.scaling_list_data_present_flag)
+        );
+        assert_eq!(
+            owned.short_term_sets.len() as u32,
+            u32::from(params.num_short_term_ref_pic_sets)
+        );
+        if let Some(vps_params) = params.vps.as_ref() {
+            let vps = owned.vps.as_ref().expect("clip VPS mirrored");
+            assert_eq!(
+                vps.vps_video_parameter_set_id,
+                vps_params.video_parameter_set_id
+            );
+            assert!(!vps.pDecPicBufMgr.is_null(), "VPS DecPicBufMgr fixed up");
+            assert!(!vps.pProfileTierLevel.is_null(), "VPS PTL fixed up");
+        }
+    }
+
+    #[test]
+    fn std_level_idc_maps_the_raw_ptl_values() {
+        assert_eq!(
+            std_level_idc(30),
+            Some(vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_1_0)
+        );
+        assert_eq!(
+            std_level_idc(123),
+            Some(vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_4_1)
+        );
+        assert_eq!(
+            std_level_idc(186),
+            Some(vk::native::StdVideoH265LevelIdc_STD_VIDEO_H265_LEVEL_IDC_6_2)
+        );
+        assert_eq!(std_level_idc(31), None);
+        assert_eq!(std_level_idc(0), None);
+        assert_eq!(
+            std_profile_idc(1),
+            Some(vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN)
+        );
+        assert_eq!(std_profile_idc(3), None, "unsupported profile refuses");
+    }
+
+    #[test]
+    fn scaling_lists_convert_dc_and_truncate_32x32() {
+        let mut lists = HevcScalingLists::default();
+        lists.scaling_list_dc_coef_minus8_16x16 = [-8, -1, 0, 1, 8, 247];
+        lists.scaling_list_dc_coef_minus8_32x32 = [0, 8, 0, 0, 0, 0];
+        lists.scaling_list_32x32[0][0] = 11;
+        lists.scaling_list_32x32[1][0] = 22;
+        lists.scaling_list_32x32[2][0] = 33;
+        lists.scaling_list_4x4[0][1] = 44;
+        let std_lists = to_std_scaling_lists(&lists);
+        assert_eq!(std_lists.ScalingListDCCoef16x16, [0, 7, 8, 9, 16, 255]);
+        assert_eq!(std_lists.ScalingListDCCoef32x32, [8, 16]);
+        assert_eq!(std_lists.ScalingList32x32[0][0], 11);
+        assert_eq!(std_lists.ScalingList32x32[1][0], 22);
+        assert_eq!(std_lists.ScalingList4x4[0][1], 44);
+    }
+
+    #[test]
+    fn short_term_ref_set_converts_cumulative_deltas_and_used_bits() {
+        let set = HevcShortTermRefPicSet {
+            inter_ref_pic_set_prediction_flag: false,
+            delta_idx_minus1: 0,
+            delta_rps_sign: false,
+            abs_delta_rps_minus1: 0,
+            num_negative_pics: 2,
+            num_positive_pics: 2,
+            used_by_curr_pic_s0: vec![true, false],
+            used_by_curr_pic_s1: vec![false, true],
+            delta_poc_s0: vec![-1, -3],
+            delta_poc_s1: vec![2, 5],
+            num_delta_pocs: 4,
+        };
+        let std_set = to_std_short_term_ref_set(&set).unwrap();
+        // Cumulative -1,-3 -> steps 1,2 -> minus1 0,1; cumulative 2,5 -> steps 2,3 -> 1,2.
+        assert_eq!(std_set.delta_poc_s0_minus1[..2], [0, 1]);
+        assert_eq!(std_set.delta_poc_s1_minus1[..2], [1, 2]);
+        assert_eq!(std_set.used_by_curr_pic_s0_flag, 0b01);
+        assert_eq!(std_set.used_by_curr_pic_s1_flag, 0b10);
+        assert_eq!(std_set.used_by_curr_pic_flag, 0b1001);
+        assert_eq!(std_set.use_delta_flag, 0, "explicit deltas for every entry");
+    }
+
+    #[test]
+    fn short_term_ref_set_refuses_non_monotonic_deltas() {
+        let mut set = HevcShortTermRefPicSet::default();
+        set.num_negative_pics = 2;
+        set.delta_poc_s0 = vec![-3, -1];
+        set.used_by_curr_pic_s0 = vec![true, true];
+        assert!(matches!(
+            to_std_short_term_ref_set(&set),
+            Err(VkHevcDecodeError::BadParams(_))
+        ));
+    }
+
+    /// A synthetic picture info cloned from the clip's AU1 shape (real parameter sets,
+    /// mutated picture identity) for the POC-table tests.
+    fn poc_info(poc: i32, is_idr: bool, neg: &[i32], pos: &[i32]) -> HevcPictureInfo {
+        let (_au, mut info) = picture_at(1);
+        info.poc = poc;
+        info.pic_order_cnt_lsb = poc as u32;
+        info.is_idr = is_idr;
+        info.is_irap = is_idr;
+        info.is_reference = true;
+        info.short_term_ref_pic_set_sps_flag = false;
+        info.short_term_ref_pic_set
+            .inter_ref_pic_set_prediction_flag = false;
+        info.short_term_ref_pic_set.num_negative_pics = neg.len() as u8;
+        info.short_term_ref_pic_set.num_positive_pics = pos.len() as u8;
+        info.short_term_ref_pic_set.delta_poc_s0 = neg.to_vec();
+        info.short_term_ref_pic_set.delta_poc_s1 = pos.to_vec();
+        info.short_term_ref_pic_set.used_by_curr_pic_s0 = vec![true; neg.len()];
+        info.short_term_ref_pic_set.used_by_curr_pic_s1 = vec![true; pos.len()];
+        info.short_term_ref_pic_set.num_delta_pocs = (neg.len() + pos.len()) as u32;
+        info.short_term_ref_poc_deltas = neg.iter().chain(pos.iter()).copied().collect();
+        info.num_long_term_sps = 0;
+        info.num_long_term_pics = 0;
+        info.lt_idx_sps.clear();
+        info.poc_lsb_lt.clear();
+        info.used_by_curr_pic_lt.clear();
+        info.delta_poc_msb_present_flag.clear();
+        info.delta_poc_msb_cycle_lt.clear();
+        info
+    }
+
+    #[test]
+    fn poc_table_resolves_rps_by_poc_and_clears_on_idr() {
+        let mut dpb = HevcPocDpb::new(4);
+        let idr = poc_info(0, true, &[], &[]);
+        let refs = dpb.resolve(&idr).unwrap();
+        let slot0 = dpb.apply(&idr, &refs).unwrap();
+        assert_eq!(dpb.slot_of(0), Some(slot0));
+
+        let pic2 = poc_info(2, false, &[-2], &[]);
+        let refs = dpb.resolve(&pic2).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].poc, 0);
+        assert_eq!(refs[0].slot, slot0);
+        dpb.apply(&pic2, &refs).unwrap();
+
+        // POC 4 references POC 2 (-2) and POC 0 (-4), plus a future POC 6 (+2) that is
+        // unused-by-current here only if present: delta +2 with used=true must refuse
+        // (no slot at 6), while the negatives resolve.
+        let pic4_missing = poc_info(4, false, &[-2, -4], &[2]);
+        assert_eq!(
+            dpb.resolve(&pic4_missing),
+            Err(VkHevcDecodeError::MissingReference(6))
+        );
+        assert_eq!(dpb.len(), 2, "failed resolve mutates nothing");
+
+        let mut dpb = HevcPocDpb::new(4);
+        let refs = dpb.resolve(&idr).unwrap();
+        dpb.apply(&idr, &refs).unwrap();
+        let pic2 = poc_info(2, false, &[-2], &[]);
+        let refs = dpb.resolve(&pic2).unwrap();
+        dpb.apply(&pic2, &refs).unwrap();
+        let pic4 = poc_info(4, false, &[-2, -4], &[]);
+        let refs = dpb.resolve(&pic4).unwrap();
+        assert_eq!(
+            refs.iter().map(|r| r.poc).collect::<Vec<_>>(),
+            vec![2, 0],
+            "signalled negative order preserved"
+        );
+        dpb.apply(&pic4, &refs).unwrap();
+        assert!(dpb.slot_of(4).is_some());
+
+        let idr2 = poc_info(0, true, &[], &[]);
+        let refs = dpb.resolve(&idr2).unwrap();
+        dpb.apply(&idr2, &refs).unwrap();
+        assert_eq!(dpb.len(), 1, "IDR clears every prior picture");
+        assert_eq!(dpb.slot_of(4), None);
+        assert_eq!(dpb.slot_of(2), None);
+    }
+
+    #[test]
+    fn poc_table_long_term_pins_then_exhausts() {
+        fn lt_info(poc: i32, lt_pocs: &[i32]) -> HevcPictureInfo {
+            let mut info = poc_info(poc, false, &[], &[]);
+            info.num_long_term_pics = lt_pocs.len() as u8;
+            info.poc_lsb_lt = lt_pocs.iter().map(|&p| p as u32).collect();
+            info.used_by_curr_pic_lt = vec![true; lt_pocs.len()];
+            info.delta_poc_msb_present_flag = vec![false; lt_pocs.len()];
+            info.delta_poc_msb_cycle_lt = vec![0; lt_pocs.len()];
+            info
+        }
+        let mut dpb = HevcPocDpb::new(2);
+        let idr = poc_info(0, true, &[], &[]);
+        let refs = dpb.resolve(&idr).unwrap();
+        dpb.apply(&idr, &refs).unwrap();
+        let pic1 = poc_info(1, false, &[-1], &[]);
+        let refs = dpb.resolve(&pic1).unwrap();
+        dpb.apply(&pic1, &refs).unwrap();
+
+        // POC 2 references POC 0 long-term: the pin lands, POC 1 (lowest short-term) evicts.
+        let pic2 = lt_info(2, &[0]);
+        let refs = dpb.resolve(&pic2).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert!(refs[0].long_term);
+        assert_eq!(refs[0].poc, 0);
+        dpb.apply(&pic2, &refs).unwrap();
+        assert!(
+            dpb.is_long_term_pinned(0),
+            "long-term pin survives pool pressure"
+        );
+        assert_eq!(dpb.slot_of(1), None, "lowest short-term evicted");
+
+        // POC 3 long-term-references POC 0 too; POC 2 evicts.
+        let pic3 = lt_info(3, &[0]);
+        let refs = dpb.resolve(&pic3).unwrap();
+        dpb.apply(&pic3, &refs).unwrap();
+        assert_eq!(dpb.slot_of(2), None);
+
+        // POC 4 long-term-references both occupants: both pin, nothing can be evicted.
+        let pic4 = lt_info(4, &[0, 3]);
+        let refs = dpb.resolve(&pic4).unwrap();
+        assert_eq!(
+            dpb.apply(&pic4, &refs),
+            Err(VkHevcDecodeError::DpbExhausted)
+        );
+        assert_eq!(dpb.len(), 2, "exhaustion leaves the table untouched-sized");
+    }
+
+    #[test]
+    fn poc_table_dead_unused_refs_need_no_slot() {
+        let mut dpb = HevcPocDpb::new(2);
+        let idr = poc_info(0, true, &[], &[]);
+        let refs = dpb.resolve(&idr).unwrap();
+        dpb.apply(&idr, &refs).unwrap();
+        // delta -4 (POC -4, never inserted) but unused-by-current: resolves fine.
+        let mut info = poc_info(2, false, &[-2, -4], &[]);
+        info.short_term_ref_pic_set.used_by_curr_pic_s0 = vec![true, false];
+        let refs = dpb.resolve(&info).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].poc, 0);
+    }
+
+    #[test]
+    fn clip_sequence_resolves_through_the_poc_table() {
+        let samples = clip_samples();
+        let mut parser = HevcParser::new();
+        let mut dpb = HevcPocDpb::new(8);
+        for (index, au) in samples.iter().enumerate() {
+            let info = parser.parse_access_unit(au).unwrap();
+            let refs = dpb
+                .resolve(&info)
+                .unwrap_or_else(|e| panic!("AU {index} poc {} must resolve: {e}", info.poc));
+            dpb.apply(&info, &refs).unwrap();
+            assert!(dpb.slot_of(info.poc).is_some(), "AU {index} inserted");
+            assert!(dpb.len() <= 8);
+        }
+    }
+
+    #[test]
+    fn slice_packing_rebuilds_annex_b_at_phase1_ranges() {
+        let (au, info) = first_picture();
+        let mut packed = Vec::new();
+        let offsets = pack_hevc_slice_ranges(&au, &info, &mut packed).unwrap();
+        assert_eq!(offsets.len(), info.slices.len());
+        assert!(!offsets.is_empty());
+        assert_eq!(offsets[0], 0);
+        for (slice, offset) in info.slices.iter().zip(&offsets) {
+            let at = *offset as usize;
+            assert_eq!(&packed[at..at + 4], &[0, 0, 0, 1], "start code per slice");
+            // HEVC NAL header byte: nal_unit_type in bits 1..7 (IDR_N_LP = 20 here).
+            assert_eq!(
+                (packed[at + 4] >> 1) & 0x3F,
+                info.nal_unit_type,
+                "packed bytes carry the slice NAL header"
+            );
+            assert_eq!(
+                &packed[at + 4..at + 4 + (slice.nal_range.end - slice.nal_range.start)],
+                &au[slice.nal_range.clone()],
+                "packed bytes are the Phase-1 NAL range verbatim"
+            );
+        }
+        let expected: usize = info
+            .slices
+            .iter()
+            .map(|slice| 4 + (slice.nal_range.end - slice.nal_range.start))
+            .sum();
+        assert_eq!(packed.len(), expected);
+    }
+
+    #[test]
+    fn std_picture_info_carries_poc_masks_and_bit_count() {
+        let (_au, info) = picture_at(1);
+        let set = &info.short_term_ref_pic_set;
+        eprintln!(
+            "vk_decode_hevc AU1: poc={} nal={} slice_poc_lsb={} sps_flag={} inter={} \
+             neg={:?} pos={:?} used_s0={:?} used_s1={:?} lt={:?} slice_type={:?}",
+            info.poc,
+            info.nal_unit_type,
+            info.pic_order_cnt_lsb,
+            info.short_term_ref_pic_set_sps_flag,
+            set.inter_ref_pic_set_prediction_flag,
+            set.delta_poc_s0,
+            set.delta_poc_s1,
+            set.used_by_curr_pic_s0,
+            set.used_by_curr_pic_s1,
+            info.used_by_curr_pic_lt,
+            info.slice_type,
+        );
+        let std_pic = build_std_picture_info(&info).unwrap();
+        assert_eq!(std_pic.PicOrderCntVal, info.poc);
+        assert_eq!(
+            std_pic.NumDeltaPocsOfRefRpsIdx as usize,
+            set.num_negative_pics as usize + set.num_positive_pics as usize
+        );
+        if info.short_term_ref_pic_set_sps_flag {
+            assert_eq!(
+                std_pic.NumBitsForSTRefPicSetInSlice, 0,
+                "SPS sets count no slice bits"
+            );
+        } else if set.inter_ref_pic_set_prediction_flag {
+            // build above would have refused; reaching here means the clip changed.
+            panic!("inter-predicted slice RPS must refuse in build_std_picture_info");
+        } else {
+            // AU1's set (one negative delta -1, used): ue(1) + ue(0) + ue(0) + 1 = 3+1+1+1.
+            assert_eq!(std_pic.NumBitsForSTRefPicSetInSlice, 6);
+        }
+        // Masks: bit k over negatives-then-positives for used entries.
+        let before = u64::from_le_bytes(std_pic.RefPicSetStCurrBefore);
+        let after = u64::from_le_bytes(std_pic.RefPicSetStCurrAfter);
+        for (index, &used) in set.used_by_curr_pic_s0.iter().enumerate() {
+            assert_eq!((before >> index) & 1 == 1, used, "before bit {index}");
+        }
+        for (index, &used) in set.used_by_curr_pic_s1.iter().enumerate() {
+            let bit = set.num_negative_pics as usize + index;
+            assert_eq!((after >> bit) & 1 == 1, used, "after bit {bit}");
+        }
+        eprintln!(
+            "vk_decode_hevc AU1 std pic: NumBits={} num_delta_pocs={} before={:#x} after={:#x} lt={:#x}",
+            std_pic.NumBitsForSTRefPicSetInSlice,
+            std_pic.NumDeltaPocsOfRefRpsIdx,
+            before,
+            after,
+            u64::from_le_bytes(std_pic.RefPicSetLtCurr),
+        );
+    }
+
+    #[test]
+    fn inter_predicted_slice_rps_refuses_at_picture_info_stage() {
+        let (_au, mut info) = picture_at(1);
+        info.short_term_ref_pic_set_sps_flag = false;
+        info.short_term_ref_pic_set
+            .inter_ref_pic_set_prediction_flag = true;
+        assert!(matches!(
+            build_std_picture_info(&info),
+            Err(VkHevcDecodeError::BadParams(_))
+        ));
+    }
+
+    /// The Phase 2 gate: decode the clip's first 30 access units natively and compare
+    /// the luma hash of the first complete pictures against the software FFmpeg path
+    /// (`media::VideoDecoder` with no hardware, `Codec::Hevc`). A device without video
+    /// decode reports its caps and returns — that is a probe result, not a pass.
+    /// NEVER RUN HERE: this host is banned from Vulkan decode execution.
+    #[test]
+    #[ignore = "needs a GPU with VK_KHR_video_decode_queue + VK_KHR_video_decode_h265; \
+                run with --ignored --nocapture on a suitable host (never the banned one)"]
+    fn vk_decode_hevc_clip_luma_matches_ffmpeg() {
+        use sha2::{Digest, Sha256};
+        let samples = clip_samples();
+        let mut parser = HevcParser::new();
+        let first = parser
+            .parse_access_unit(&samples[0])
+            .expect("first AU parses");
+        let params = first.params.clone();
+        eprintln!(
+            "vk_decode_hevc gate: profile={} level={} coded={}x{} display={}x{} \
+             max_dec_pic_buffering={:?}",
+            params.profile_tier_level.general_profile_idc,
+            params.profile_tier_level.general_level_idc,
+            params.coded_width,
+            params.coded_height,
+            params.display_width,
+            params.display_height,
+            params.max_dec_pic_buffering_minus1,
+        );
+        let mut session = match Session::open(&params, 8 << 20) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("vk_decode_hevc gate: UNSUPPORTED here: {error}");
+                return;
+            }
+        };
+        eprintln!(
+            "vk_decode_hevc gate: mode={} dpb_format={} output_format={}",
+            session.mode(),
+            session.format.as_raw(),
+            session.output_format.as_raw()
+        );
+        const HASHED: usize = 5;
+        let mut vk_hashes: Vec<String> = Vec::new();
+        let mut parser = HevcParser::new();
+        for (index, au) in samples.iter().take(30).enumerate() {
+            let info = parser
+                .parse_access_unit(au)
+                .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+            let decoded = session
+                .decode_picture(au, &info)
+                .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
+            if vk_hashes.len() < HASHED {
+                let plane = session
+                    .copy_plane0_to_host(decoded.output_image)
+                    .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
+                assert_eq!(
+                    plane.len(),
+                    (params.display_width * params.display_height) as usize,
+                    "tight display luma"
+                );
+                vk_hashes.push(format!("{:x}", Sha256::digest(&plane)));
+            }
+        }
+        assert_eq!(
+            vk_hashes.len(),
+            HASHED,
+            "first pictures hashed: {vk_hashes:?}"
+        );
+        match ffmpeg_luma_hashes(
+            &samples,
+            HASHED,
+            params.display_width,
+            params.display_height,
+        ) {
+            Some(ffmpeg_hashes) => {
+                eprintln!("vk_decode_hevc gate: native hashes  {vk_hashes:?}");
+                eprintln!("vk_decode_hevc gate: ffmpeg hashes  {ffmpeg_hashes:?}");
+                assert_eq!(vk_hashes, ffmpeg_hashes, "luma must match FFmpeg exactly");
+            }
+            None => {
+                eprintln!(
+                    "vk_decode_hevc gate: no FFmpeg luma reference available here; \
+                     native hashes (stability across runs not compared): {vk_hashes:?}"
+                );
+            }
+        }
+    }
+
+    /// Luma hashes (SHA-256 over tight display rows) of the first `count` software-decoded
+    /// HEVC pictures, or `None` when the software decoder cannot run here.
+    fn ffmpeg_luma_hashes(
+        samples: &[Vec<u8>],
+        count: usize,
+        display_width: u32,
+        display_height: u32,
+    ) -> Option<Vec<String>> {
+        use sha2::{Digest, Sha256};
+        let mut decoder = crate::media::VideoDecoder::open(
+            crate::media::Codec::Hevc,
+            crate::media::Hardware::None,
+            2,
+            false,
+        )
+        .ok()?;
+        let mut hashes = Vec::new();
+        let mut pts = 0i64;
+        for sample in samples {
+            if hashes.len() >= count {
+                break;
+            }
+            let mut status = decoder.send(sample, pts);
+            if status == crate::media::AGAIN {
+                while matches!(decoder.receive(), crate::media::Received::Frame(_)) {}
+                status = decoder.send(sample, pts);
+            }
+            pts += 1;
+            if status < 0 {
+                return None;
+            }
+            loop {
+                match decoder.receive() {
+                    crate::media::Received::Frame(frame) => {
+                        if hashes.len() < count {
+                            let info = frame.info();
+                            if info.data[0].is_null() || info.linesize[0] <= 0 {
+                                return None;
+                            }
+                            let rows = (info.height.max(0) as usize).min(display_height as usize);
+                            let width = (display_width as usize).min(info.linesize[0] as usize);
+                            let mut digest = Sha256::new();
+                            // SAFETY: the software frame's plane 0 is host memory of
+                            // linesize[0] x height, live while `frame` is.
+                            unsafe {
+                                for y in 0..rows {
+                                    let start = info.data[0].add(y * info.linesize[0] as usize);
+                                    digest.update(std::slice::from_raw_parts(start, width));
+                                }
+                            }
+                            hashes.push(format!("{:x}", digest.finalize()));
+                        }
+                    }
+                    crate::media::Received::None => break,
+                    crate::media::Received::Error => return None,
+                }
+            }
+        }
+        (hashes.len() == count).then_some(hashes)
+    }
+}

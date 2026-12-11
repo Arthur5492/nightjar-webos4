@@ -1,6 +1,6 @@
-//! Native Vulkan Video H.264 pipeline driver (`NIGHTJAR_NATIVE_DECODER=1` only): the
+//! Native Vulkan Video (H.264/HEVC) pipeline driver (`NIGHTJAR_NATIVE_DECODER=1` only): the
 //! synchronous counterpart of `macos_vt_direct` — access units go through Phase 1's parser
-//! into the Phase 2 `vk_decode` session, and each decoded picture is queued as
+//! into the Phase 2 `vk_decode`/`vk_decode_hevc` session, and each decoded picture is queued as
 //! [`Picture::VkVideo`] with its output lease. The session opens lazily on the first
 //! parseable access unit (the SPS/PPS it needs live there, as the VT session's do), and
 //! every failure — parse, open, decode, parameter-set change, stall — is an `Err` the
@@ -25,8 +25,11 @@ use sdl3_sys::everything::*;
 
 use super::{Decoded, Shared, lock};
 use crate::media::{Picture, VkMeta};
-use crate::native_decode::vk_decode::{Session, SharedDevice, VkDecodeError};
-use crate::native_decode::{Codec, Parser};
+use crate::native_decode::vk_decode::{
+    DecodedPicture, Session as H264Session, SharedDevice, VkDecodeError,
+};
+use crate::native_decode::vk_decode_hevc::{Session as HevcSession, VkHevcDecodeError};
+use crate::native_decode::{Codec, HevcParser, Parser};
 #[cfg(target_os = "linux")]
 use crate::stream::pyrowave_sdk::zero_copy::{self, SdlVulkan};
 
@@ -66,7 +69,7 @@ pub(super) fn presenter_wired() -> bool {
 /// `gpu` must be a live SDL GPU device that outlives the session made from it (the
 /// renderer keeps its device alive while streams run on the decoder thread).
 #[cfg(target_os = "linux")]
-unsafe fn shared_device(gpu: *mut c_void) -> Result<SharedDevice, String> {
+unsafe fn shared_device(gpu: *mut c_void, codec: Codec) -> Result<SharedDevice, String> {
     // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device.
     unsafe {
         let sdl = SdlVulkan::of_device(gpu.cast::<SDL_GPUDevice>())?;
@@ -81,18 +84,21 @@ unsafe fn shared_device(gpu: *mut c_void) -> Result<SharedDevice, String> {
             0,
         ) as u32)
         .usable();
+        let (codec_extension, codec_label): (&std::ffi::CStr, &str) = match codec {
+            Codec::H264 => (c"VK_KHR_video_decode_h264", "VK_KHR_video_decode_h264"),
+            Codec::Hevc => (c"VK_KHR_video_decode_h265", "VK_KHR_video_decode_h265"),
+            Codec::Av1 => return Err("the native Vulkan rung does not decode AV1".into()),
+        };
         let needed = crate::vulkan_video::Extensions::among([
             c"VK_KHR_video_queue",
             c"VK_KHR_video_decode_queue",
-            c"VK_KHR_video_decode_h264",
+            codec_extension,
         ]);
         if made_with.and(needed) != needed {
-            return Err(
+            return Err(format!(
                 "the renderer's Vulkan device was created without the Vulkan video decode \
-                 extensions (VK_KHR_video_queue, VK_KHR_video_decode_queue, \
-                 VK_KHR_video_decode_h264)"
-                    .into(),
-            );
+                 extensions (VK_KHR_video_queue, VK_KHR_video_decode_queue, {codec_label})"
+            ));
         }
         let get_instance_proc_addr = zero_copy::get_instance_proc_addr()?;
         let instance = ash::Instance::load(
@@ -117,23 +123,48 @@ unsafe fn shared_device(gpu: *mut c_void) -> Result<SharedDevice, String> {
 /// Non-Linux: no shared-device presenter exists (see [`presenter_wired`]), so the rung
 /// refuses visibly instead of opening an owned-device session nobody can sample.
 #[cfg(not(target_os = "linux"))]
-unsafe fn shared_device(_gpu: *mut c_void) -> Result<SharedDevice, String> {
+unsafe fn shared_device(_gpu: *mut c_void, _codec: Codec) -> Result<SharedDevice, String> {
     Err("native Vulkan device sharing is Linux-only (presenter not wired here)".into())
 }
 
-/// The native rung's pure gate: env on, H.264, 8-bit, not 4:4:4, unpacked, not refused
-/// this stream, and a presenter that can sample the session's output.
+/// The native rung's pure gate: env on, an 8-bit-capable codec (H.264 or HEVC — the
+/// presenter samples 8-bit two-plane pictures, so HEVC 10-bit Main10 stays excluded
+/// here, visibly, exactly like H.264 10-bit), not 4:4:4, unpacked, not refused this
+/// stream, and a presenter that can sample the session's output.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rung_eligible(
     env_on: bool,
-    h264: bool,
+    codec: Codec,
     ten_bit: bool,
     chroma444: bool,
     chroma_packing: u8,
     refused: bool,
     presenter_ready: bool,
 ) -> bool {
-    env_on && h264 && !ten_bit && !chroma444 && chroma_packing == 0 && !refused && presenter_ready
+    env_on
+        && matches!(codec, Codec::H264 | Codec::Hevc)
+        && !ten_bit
+        && !chroma444
+        && chroma_packing == 0
+        && !refused
+        && presenter_ready
+}
+
+/// The stream's codec as the native parsers see it (the FFmpeg ladder's `codec_of`).
+fn native_codec_of(setup: &VideoSetup) -> Codec {
+    match super::ffmpeg::codec_of(setup) {
+        crate::media::Codec::H264 => Codec::H264,
+        crate::media::Codec::Hevc => Codec::Hevc,
+        crate::media::Codec::Av1 => Codec::Av1,
+    }
+}
+
+fn codec_label(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 => "H.264",
+        Codec::Hevc => "HEVC",
+        Codec::Av1 => "AV1",
+    }
 }
 
 /// The Phase 1 parser behind a sole-owner move: its cros-codecs SPS/PPS cache is `Rc`, so
@@ -143,6 +174,33 @@ struct SendParser(Parser);
 
 // SAFETY: see the type doc; no `Rc` clone is ever shared across threads.
 unsafe impl Send for SendParser {}
+
+/// The HEVC parser behind the same sole-owner move.
+struct SendHevcParser(HevcParser);
+
+// SAFETY: see `SendParser`; no `Rc` clone is ever shared across threads.
+unsafe impl Send for SendHevcParser {}
+
+/// The open native session for the stream's codec: H.264 decodes through `vk_decode`,
+/// HEVC through `vk_decode_hevc`; both hand out the same lease/picture types.
+enum NativeSession {
+    H264(H264Session),
+    Hevc(HevcSession),
+}
+
+/// One parsed access unit, codec-shaped as its parser produced it.
+enum Parsed {
+    H264(crate::native_decode::PictureInfo),
+    Hevc(crate::native_decode::HevcPictureInfo),
+}
+
+/// A decode attempt's failure, normalized across the two codec sessions so the
+/// submit tail (counted drop on a full ring, sticky fallback otherwise) is one path.
+enum DecodeFail {
+    /// Every output image is shown already: drop this AU (counted), next one retries.
+    Full,
+    Fatal(String),
+}
 
 /// Live native Vulkan Video decoder state owned by [`super::Decoder`]. The first access
 /// unit that parses opens the session; until then non-IDR pictures are dropped asking for
@@ -154,8 +212,10 @@ pub(super) struct VkDirect {
     /// as a raw address so this state stays `Send` like the decoder it rides on; 0 when
     /// the renderer has none, which refuses the rung at the first frame.
     gpu: usize,
+    codec: Codec,
     parser: SendParser,
-    session: Option<Session>,
+    hevc_parser: SendHevcParser,
+    session: Option<NativeSession>,
     last_decoded_count: u64,
     stall_since_us: Option<u64>,
     said_full: bool,
@@ -164,11 +224,14 @@ pub(super) struct VkDirect {
 impl VkDirect {
     pub(super) fn new(setup: VideoSetup, shared: Arc<Shared>, gpu: *mut c_void) -> Self {
         let last_decoded_count = shared.counters.decoded.load(Ordering::Relaxed);
+        let codec = native_codec_of(&setup);
         Self {
             setup,
             shared,
             gpu: gpu as usize,
+            codec,
             parser: SendParser(Parser::new()),
+            hevc_parser: SendHevcParser(HevcParser::new()),
             session: None,
             last_decoded_count,
             stall_since_us: None,
@@ -193,8 +256,24 @@ impl VkDirect {
         }
 
         let started = session::now_us();
-        let info = match self.parser.0.parse_access_unit(Codec::H264, frame.data()) {
-            Ok(info) => info,
+        if self.codec == Codec::Av1 {
+            return Err("native Vulkan video rung does not decode AV1".to_owned());
+        }
+        let parsed_result: Result<Parsed, crate::native_decode::ParseError> = match self.codec {
+            Codec::H264 => self
+                .parser
+                .0
+                .parse_access_unit(Codec::H264, frame.data())
+                .map(Parsed::H264),
+            Codec::Hevc => self
+                .hevc_parser
+                .0
+                .parse_access_unit(frame.data())
+                .map(Parsed::Hevc),
+            Codec::Av1 => unreachable!("AV1 refused above"),
+        };
+        let parsed = match parsed_result {
+            Ok(parsed) => parsed,
             Err(error) => {
                 if self.session.is_none() && frame.frame_type != FrameType::Idr {
                     // No session yet and this is not the key frame that would open one.
@@ -208,22 +287,51 @@ impl VkDirect {
                     .decode_errors
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(format!(
-                    "native Vulkan H.264 could not parse the access unit: {error}"
+                    "native Vulkan {} could not parse the access unit: {error}",
+                    codec_label(self.codec)
                 ));
             }
         };
-        let params = &info.params;
-        if params.codec != Codec::H264
-            || params.chroma_format_idc != 1
-            || params.bit_depth_luma != 8
-            || params.bit_depth_chroma != 8
-        {
+        // 8-bit 4:2:0 only, both codecs: the presenter samples the one two-plane
+        // 8-bit image (`Planes::sample_vk_image` validates exactly that shape), so
+        // HEVC 10-bit Main10 — like H.264 10-bit — is refused here, visibly, and
+        // never silently copied through another path.
+        let (display_w, display_h, coded_w, coded_h, eight_bit_420) = match &parsed {
+            Parsed::H264(info) => (
+                info.params.display_width,
+                info.params.display_height,
+                info.params.coded_width,
+                info.params.coded_height,
+                info.params.chroma_format_idc == 1
+                    && info.params.bit_depth_luma == 8
+                    && info.params.bit_depth_chroma == 8,
+            ),
+            Parsed::Hevc(info) => (
+                info.params.display_width,
+                info.params.display_height,
+                info.params.coded_width,
+                info.params.coded_height,
+                info.params.chroma_format_idc == 1
+                    && info.params.bit_depth_luma_minus8 == 0
+                    && info.params.bit_depth_chroma_minus8 == 0,
+            ),
+        };
+        if !eight_bit_420 {
             self.shared
                 .counters
                 .decode_errors
                 .fetch_add(1, Ordering::Relaxed);
-            return Err("native Vulkan video only decodes 8-bit 4:2:0 H.264".to_owned());
+            return Err(match self.codec {
+                Codec::Hevc => "native Vulkan HEVC only decodes 8-bit 4:2:0 (10-bit Main10 has no \
+                     presenter sampling path yet and is refused here, not copied)"
+                    .to_owned(),
+                _ => "native Vulkan video only decodes 8-bit 4:2:0 H.264".to_owned(),
+            });
         }
+        let sei = match &parsed {
+            Parsed::H264(info) => info.sei.clone(),
+            Parsed::Hevc(info) => info.sei.clone(),
+        };
 
         if self.session.is_none() {
             // Sized for this stream's access units (the packed slices of one AU), clamped
@@ -241,24 +349,60 @@ impl VkDirect {
             }
             // SAFETY: `gpu` is the renderer's live SDL GPU device, kept alive by the
             // renderer for the stream's life (see `shared_device`).
-            let shared = unsafe { shared_device(self.gpu as *mut c_void) }
+            let shared = unsafe { shared_device(self.gpu as *mut c_void, self.codec) }
                 .map_err(|error| format!("native Vulkan video session refused: {error}"))?;
-            let session = Session::open_on_device(params, capacity, shared)
+            let session = match (&self.codec, &parsed) {
+                (Codec::H264, Parsed::H264(info)) => {
+                    let session = H264Session::open_on_device(&info.params, capacity, shared)
                 .map_err(|error| format!("native Vulkan video session refused: {error}"))?;
             eprintln!(
                 "nightjar: video decoder h264 native vulkan (direct, {})",
                 session.mode()
             );
+                    NativeSession::H264(session)
+                }
+                (Codec::Hevc, Parsed::Hevc(info)) => {
+                    let session = HevcSession::open_on_device(&info.params, capacity, shared)
+                        .map_err(|error| format!("native Vulkan video session refused: {error}"))?;
+                    eprintln!(
+                        "nightjar: video decoder hevc native vulkan (direct, {})",
+                        session.mode()
+                    );
+                    NativeSession::Hevc(session)
+                }
+                _ => return Err("native Vulkan parsed codec mismatch".to_owned()),
+            };
             if self.stall_since_us.is_none() {
                 self.stall_since_us = Some(started);
             }
             self.session = Some(session);
         }
 
-        let session = self.session.as_mut().expect("opened above");
-        let decoded = match session.decode_picture(frame.data(), &info) {
+        let attempted: Result<DecodedPicture, DecodeFail> =
+            match (self.session.as_mut().expect("opened above"), &parsed) {
+                (NativeSession::H264(session), Parsed::H264(info)) => session
+                    .decode_picture(frame.data(), info)
+                    .map_err(|error| match error {
+                        VkDecodeError::PipelineFull => DecodeFail::Full,
+                        other => {
+                            DecodeFail::Fatal(format!("native Vulkan video decode failed: {other}"))
+                        }
+                    }),
+                (NativeSession::Hevc(session), Parsed::Hevc(info)) => session
+                    .decode_picture(frame.data(), info)
+                    .map_err(|error| match error {
+                        VkHevcDecodeError::PipelineFull => DecodeFail::Full,
+                        other => {
+                            DecodeFail::Fatal(format!("native Vulkan video decode failed: {other}"))
+                        }
+                    }),
+                _ => Err(DecodeFail::Fatal(
+                    "native Vulkan parsed codec mismatch".to_owned(),
+                )),
+            };
+        let decoded = match attempted {
             Ok(decoded) => decoded,
-            Err(VkDecodeError::PipelineFull) => {
+            Err(DecodeFail::Full) => {
                 // Every output image is shown already: drop this AU (counted), next one
                 // retries. The DPB was not touched (the reservation precedes marking).
                 self.shared
@@ -273,12 +417,12 @@ impl VkDirect {
                 }
                 return Ok(DecodeStatus::Ok);
             }
-            Err(error) => {
+            Err(DecodeFail::Fatal(message)) => {
                 self.shared
                     .counters
                     .decode_errors
                     .fetch_add(1, Ordering::Relaxed);
-                return Err(format!("native Vulkan video decode failed: {error}"));
+                return Err(message);
             }
         };
 
@@ -304,12 +448,12 @@ impl VkDirect {
         let setup = self.setup;
         let pts = (i64::from(frame.number) << 32) | i64::from(frame.rtp_timestamp);
         let (width, height) = (
-            i32::try_from(params.display_width).unwrap_or(setup.width),
-            i32::try_from(params.display_height).unwrap_or(setup.height),
+            i32::try_from(display_w).unwrap_or(setup.width),
+            i32::try_from(display_h).unwrap_or(setup.height),
         );
         let (coded_width, coded_height) = (
-            i32::try_from(params.coded_width).unwrap_or(width),
-            i32::try_from(params.coded_height).unwrap_or(height),
+            i32::try_from(coded_w).unwrap_or(width),
+            i32::try_from(coded_h).unwrap_or(height),
         );
         let visible =
             (width < coded_width || height < coded_height).then_some((width.max(0), height.max(0)));
@@ -331,8 +475,8 @@ impl VkDirect {
             } else {
                 1
             },
-            hdr10_plus_peak: info.sei.hdr10_plus_peak,
-            dolby_vision: info.sei.dolby_vision,
+            hdr10_plus_peak: sei.hdr10_plus_peak,
+            dolby_vision: sei.dolby_vision,
             session_generation: decoded.lease.generation(),
         };
         self.shared.queue(Decoded {
@@ -379,23 +523,31 @@ mod tests {
 
     #[test]
     fn rung_gate_needs_every_condition() {
-        // (env, h264, ten_bit, chroma444, packing, refused, presenter_ready)
-        let base = (true, true, false, false, 0u8, false, true);
-        let run = |gate: &dyn Fn(bool, bool, bool, bool, u8, bool, bool) -> bool| {
+        // (env, codec, ten_bit, chroma444, packing, refused, presenter_ready)
+        let base = (true, Codec::H264, false, false, 0u8, false, true);
+        let run = |gate: &dyn Fn(bool, Codec, bool, bool, u8, bool, bool) -> bool| {
             gate(base.0, base.1, base.2, base.3, base.4, base.5, base.6)
         };
         assert!(run(&rung_eligible), "all conditions met opens the rung");
+        assert!(
+            rung_eligible(base.0, Codec::Hevc, base.2, base.3, base.4, base.5, base.6),
+            "HEVC 8-bit opens the rung like H.264"
+        );
         assert!(
             !rung_eligible(false, base.1, base.2, base.3, base.4, base.5, base.6),
             "env off"
         );
         assert!(
-            !rung_eligible(base.0, false, base.2, base.3, base.4, base.5, base.6),
-            "not H.264"
+            !rung_eligible(base.0, Codec::Av1, base.2, base.3, base.4, base.5, base.6),
+            "AV1 never opens the rung"
         );
         assert!(
             !rung_eligible(base.0, base.1, true, base.3, base.4, base.5, base.6),
-            "10-bit"
+            "H.264 10-bit"
+        );
+        assert!(
+            !rung_eligible(base.0, Codec::Hevc, true, base.3, base.4, base.5, base.6),
+            "HEVC 10-bit Main10 stays excluded (no 10-bit presenter sampling yet)"
         );
         assert!(
             !rung_eligible(base.0, base.1, base.2, true, base.4, base.5, base.6),

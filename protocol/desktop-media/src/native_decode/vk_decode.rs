@@ -41,9 +41,9 @@ const EXTENSIONS: [&CStr; 3] = [
     c"VK_KHR_video_decode_h264",
 ];
 /// The two-plane 8-bit 4:2:0 format FFmpeg's Vulkan pictures use and the presenter samples.
-const PREFERRED_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+pub(super) const PREFERRED_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 /// Per-picture timeline wait, matching the verification gate's bound.
-const WAIT: Duration = Duration::from_secs(5);
+pub(super) const WAIT: Duration = Duration::from_secs(5);
 
 /// Why a Vulkan Video session could not be opened or a picture could not be decoded.
 #[derive(Debug)]
@@ -112,7 +112,7 @@ impl From<DpbError> for VkDecodeError {
 
 type Result<T> = std::result::Result<T, VkDecodeError>;
 
-fn unsupported<T>(why: impl Into<String>) -> Result<T> {
+pub(super) fn unsupported<T>(why: impl Into<String>) -> Result<T> {
     Err(VkDecodeError::Unsupported(why.into()))
 }
 
@@ -167,7 +167,7 @@ impl fmt::Display for OutputMode {
 /// (created by [`Session::open`], destroyed in `Drop`) or the caller's renderer device
 /// (shared via [`Session::open_on_device`], never destroyed by the session).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeviceOwnership {
+pub(super) enum DeviceOwnership {
     /// The session created the instance and device and destroys both in `Drop`.
     Owned,
     /// The caller lent its instance and device; the session destroys neither.
@@ -176,7 +176,7 @@ pub enum DeviceOwnership {
 
 impl DeviceOwnership {
     /// Whether dropping a session destroys the instance and logical device.
-    fn destroys_instance_device(self) -> bool {
+    pub(super) fn destroys_instance_device(self) -> bool {
         matches!(self, Self::Owned)
     }
 }
@@ -217,7 +217,7 @@ pub struct SharedDevice {
 /// [`OutputLease`] so a presenter can tell a stale picture of a dead session from a live one.
 static SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-fn next_session_generation() -> u64 {
+pub(super) fn next_session_generation() -> u64 {
     SESSION_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
 }
 
@@ -240,6 +240,32 @@ pub struct OutputLease {
 }
 
 impl OutputLease {
+    /// Mints a lease on one output image: the sibling codec session (`vk_decode_hevc`)
+    /// decodes into its own pool on the same lease contract, so the presenter cannot tell
+    /// the codecs' pictures apart beyond the format stamp.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        image: vk::Image,
+        semaphore: vk::Semaphore,
+        semaphore_value: u64,
+        queue_family: u32,
+        format: vk::Format,
+        generation: u64,
+        device: vk::Device,
+        outstanding: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            image,
+            semaphore,
+            semaphore_value,
+            queue_family,
+            format,
+            generation,
+            device,
+            outstanding,
+        }
+    }
+
     /// The leased output image (its pixels are final at `semaphore_value`).
     pub fn image(&self) -> vk::Image {
         self.image
@@ -303,7 +329,7 @@ impl Drop for OutputLease {
 
 /// Round-robin scan of `counters` from `start` for one with nothing outstanding. `None` when
 /// every output image is leased (the [`VkDecodeError::PipelineFull`] outcome).
-fn pick_free_output(counters: &[Arc<AtomicUsize>], start: usize) -> Option<usize> {
+pub(super) fn pick_free_output(counters: &[Arc<AtomicUsize>], start: usize) -> Option<usize> {
     let count = counters.len();
     if count == 0 {
         return None;
@@ -325,10 +351,10 @@ pub struct DecodedPicture {
 }
 
 /// One DPB or output image with its memory and its whole-picture binding view.
-struct PictureSlot {
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    view: vk::ImageView,
+pub(super) struct PictureSlot {
+    pub(super) image: vk::Image,
+    pub(super) memory: vk::DeviceMemory,
+    pub(super) view: vk::ImageView,
 }
 
 /// The SPS/PPS session data in Vulkan's `Std*` shapes, owned stably behind a `Box` so the
@@ -637,30 +663,32 @@ unsafe impl Send for Session {}
 
 /// The probe's per-device decision record: everything the capability queries answered,
 /// formatted verbatim for the log and the ignored test's output.
-struct Probe {
-    device_name: String,
-    queue_family: u32,
-    decode_flags: vk::VideoDecodeCapabilityFlagsKHR,
-    max_dpb_slots: u32,
-    max_active_reference_pictures: u32,
-    min_coded: vk::Extent2D,
-    max_coded: vk::Extent2D,
-    granularity: vk::Extent2D,
-    min_bitstream_offset_alignment: u64,
-    min_bitstream_size_alignment: u64,
-    std_header_version: u32,
-    std_header_name: String,
-    h264_max_level_idc: u32,
-    field_offset_granularity: vk::Offset2D,
+pub(super) struct Probe {
+    pub(super) device_name: String,
+    pub(super) queue_family: u32,
+    pub(super) decode_flags: vk::VideoDecodeCapabilityFlagsKHR,
+    pub(super) max_dpb_slots: u32,
+    pub(super) max_active_reference_pictures: u32,
+    pub(super) min_coded: vk::Extent2D,
+    pub(super) max_coded: vk::Extent2D,
+    pub(super) granularity: vk::Extent2D,
+    pub(super) min_bitstream_offset_alignment: u64,
+    pub(super) min_bitstream_size_alignment: u64,
+    pub(super) std_header_version: u32,
+    pub(super) std_header_name: String,
+    /// The codec segment's max level idc as answered for the probed profile
+    /// (H.264 or H.265, per [`probe_device_general`]'s operation).
+    pub(super) codec_max_level_idc: u32,
+    pub(super) field_offset_granularity: vk::Offset2D,
 }
 
 impl Probe {
-    fn describe(&self) -> String {
+    pub(super) fn describe(&self) -> String {
         format!(
             "device={:?} decode_family={} decode_flags=0x{:x} (DISTINCT={} COINCIDE={}) \
              max_dpb_slots={} max_active_reference_pictures={} coded_extent={}x{}..{}x{} \
              granularity={}x{} bitstream_align(offset={},size={}) std_header={} v{} \
-             h264_max_level_idc={} field_offset_granularity=({},{})",
+             codec_max_level_idc={} field_offset_granularity=({},{})",
             self.device_name,
             self.queue_family,
             self.decode_flags.as_raw(),
@@ -680,7 +708,7 @@ impl Probe {
             self.min_bitstream_size_alignment,
             self.std_header_name,
             self.std_header_version,
-            self.h264_max_level_idc,
+            self.codec_max_level_idc,
             self.field_offset_granularity.x,
             self.field_offset_granularity.y,
         )
@@ -688,7 +716,7 @@ impl Probe {
 }
 
 /// Where an open gets its instance and logical device: made here, or lent by the caller.
-enum OpenSource {
+pub(super) enum OpenSource {
     /// [`Session::open`] creates the instance and device; the session destroys both.
     Owned,
     /// [`Session::open_on_device`] decodes on the caller's device and destroys neither.
@@ -2134,7 +2162,7 @@ impl Session {
     }
 }
 
-fn color_range() -> vk::ImageSubresourceRange {
+pub(super) fn color_range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,
@@ -2145,7 +2173,7 @@ fn color_range() -> vk::ImageSubresourceRange {
 }
 
 /// The first memory type in `bits` carrying every flag in `required`.
-fn find_memory_type(
+pub(super) fn find_memory_type(
     props: &vk::PhysicalDeviceMemoryProperties,
     bits: u32,
     required: vk::MemoryPropertyFlags,
@@ -2158,9 +2186,7 @@ fn find_memory_type(
     })
 }
 
-/// Probes one physical device: the three extensions, an H.264 decode queue family, and the
-/// capability answers for this stream's profile. `None` when the device has no decode
-/// family for H.264 at all (the caller logs each candidate's caps when it does).
+/// Probes one physical device for H.264 decode (see [`probe_device_general`]).
 ///
 /// # Safety
 /// `physical` must belong to `instance`; both must outlive the call.
@@ -2173,6 +2199,40 @@ unsafe fn probe_device(
 ) -> Result<Option<(u32, Probe)>> {
     // SAFETY: Caller guarantees `physical` belongs to `instance`.
     unsafe {
+        let (profile, mut h264_profile) = video_profile(params);
+        let profile = profile.push_next(&mut h264_profile);
+        probe_device_general(
+            instance,
+            instance_fns,
+            physical,
+            &profile,
+            vk::VideoCodecOperationFlagsKHR::DECODE_H264,
+            c"VK_KHR_video_decode_h264",
+            coded,
+        )
+    }
+}
+
+/// Probes one physical device for one codec's decode: the video-queue extensions
+/// (including this codec's `VK_KHR_video_decode_*`), a decode queue family advertising
+/// `operation`, and the capability answers for `profile`. `None` when the device has no
+/// decode family for the codec at all (the caller logs each candidate's caps when it does).
+/// The H.264 wrapper above is this probe with the H.264 profile/extension, unchanged.
+///
+/// # Safety
+/// `physical` must belong to `instance`; both must outlive the call.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn probe_device_general(
+    instance: &ash::Instance,
+    instance_fns: &ash::khr::video_queue::InstanceFn,
+    physical: vk::PhysicalDevice,
+    profile: &vk::VideoProfileInfoKHR<'_>,
+    operation: vk::VideoCodecOperationFlagsKHR,
+    codec_extension: &CStr,
+    coded: &vk::Extent2D,
+) -> Result<Option<(u32, Probe)>> {
+    // SAFETY: Caller guarantees `physical` belongs to `instance`.
+    unsafe {
         let listed = instance
             .enumerate_device_extension_properties(physical)
             .unwrap_or_default();
@@ -2181,7 +2241,12 @@ unsafe fn probe_device(
                 .iter()
                 .any(|ext| ext.extension_name_as_c_str() == Ok(name))
         };
-        if !EXTENSIONS.iter().all(|name| has(name)) {
+        let required: [&CStr; 3] = [
+            c"VK_KHR_video_queue",
+            c"VK_KHR_video_decode_queue",
+            codec_extension,
+        ];
+        if !required.iter().all(|name| has(name)) {
             return Ok(None);
         }
         let name = instance
@@ -2192,29 +2257,31 @@ unsafe fn probe_device(
         let families = queue_families(instance, physical);
         let Some((family, _)) = families.iter().enumerate().find(|entry| {
             let &(flags, caps) = entry.1;
-            flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR)
-                && caps.contains(vk::VideoCodecOperationFlagsKHR::DECODE_H264)
+            flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR) && caps.contains(operation)
         }) else {
             return Ok(None);
         };
         let family = family as u32;
-        let (profile, mut h264_profile) = video_profile(params);
-        let profile = profile.push_next(&mut h264_profile);
+        let is_h265 = operation == vk::VideoCodecOperationFlagsKHR::DECODE_H265;
         let mut decode_caps = vk::VideoDecodeCapabilitiesKHR::default();
         let mut h264_caps = vk::VideoDecodeH264CapabilitiesKHR::default();
-        let mut caps = vk::VideoCapabilitiesKHR::default()
-            .push_next(&mut decode_caps)
-            .push_next(&mut h264_caps);
-        let result = (instance_fns.get_physical_device_video_capabilities_khr)(
-            physical, &profile, &mut caps,
-        );
+        let mut h265_caps = vk::VideoDecodeH265CapabilitiesKHR::default();
+        let mut caps = vk::VideoCapabilitiesKHR::default().push_next(&mut decode_caps);
+        caps = if is_h265 {
+            caps.push_next(&mut h265_caps)
+        } else {
+            caps.push_next(&mut h264_caps)
+        };
+        let result =
+            (instance_fns.get_physical_device_video_capabilities_khr)(physical, profile, &mut caps);
         if result != vk::Result::SUCCESS {
             eprintln!(
                 "nightjar vk_decode probe: {name:?} refuses a capability query for this \
                  profile ({result}); decode_flags unknown"
             );
             return unsupported(format!(
-                "{name:?} does not answer H.264 decode capabilities ({result})"
+                "{name:?} does not answer decode capabilities for operation {:#x} ({result})",
+                operation.as_raw()
             ));
         }
         let _ = coded;
@@ -2228,8 +2295,16 @@ unsafe fn probe_device(
         let min_bitstream_size_alignment = caps.min_bitstream_buffer_size_alignment;
         let std_header = caps.std_header_version;
         let decode_flags = decode_caps.flags;
-        let h264_max_level_idc = h264_caps.max_level_idc;
-        let field_offset_granularity = h264_caps.field_offset_granularity;
+        let codec_max_level_idc = if is_h265 {
+            h265_caps.max_level_idc
+        } else {
+            h264_caps.max_level_idc
+        };
+        let field_offset_granularity = if is_h265 {
+            vk::Offset2D { x: 0, y: 0 }
+        } else {
+            h264_caps.field_offset_granularity
+        };
         Ok(Some((
             family,
             Probe {
@@ -2248,7 +2323,7 @@ unsafe fn probe_device(
                     .extension_name_as_c_str()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default(),
-                h264_max_level_idc,
+                codec_max_level_idc,
                 field_offset_granularity,
             },
         )))
@@ -2260,7 +2335,7 @@ unsafe fn probe_device(
 ///
 /// # Safety
 /// `device` must be a physical device of `instance`.
-unsafe fn queue_families(
+pub(super) unsafe fn queue_families(
     instance: &ash::Instance,
     device: vk::PhysicalDevice,
 ) -> Vec<(vk::QueueFlags, vk::VideoCodecOperationFlagsKHR)> {
@@ -2290,7 +2365,7 @@ unsafe fn queue_families(
 ///
 /// # Safety
 /// `device` must be a physical device of `instance`.
-unsafe fn copy_queue_family(
+pub(super) unsafe fn copy_queue_family(
     instance: &ash::Instance,
     device: vk::PhysicalDevice,
     decode_family: u32,
@@ -2342,22 +2417,20 @@ fn video_profile(
     )
 }
 
-/// The driver's formats for this profile under `usage`, or an error to surface verbatim.
+/// The driver's formats for `profile` under `usage`, or an error to surface verbatim.
 ///
 /// # Safety
 /// `physical` must belong to the instance behind `instance_fns`.
-unsafe fn video_formats(
+pub(super) unsafe fn video_formats_for_profile(
     instance_fns: &ash::khr::video_queue::InstanceFn,
     physical: vk::PhysicalDevice,
-    params: &CodecParams,
+    profile: &vk::VideoProfileInfoKHR<'_>,
     usage: vk::ImageUsageFlags,
 ) -> Result<Vec<vk::VideoFormatPropertiesKHR<'static>>> {
     // SAFETY: Caller guarantees `physical` belongs to the fns' instance.
     unsafe {
-        let (profile, mut h264_profile) = video_profile(params);
-        let profile = profile.push_next(&mut h264_profile);
         let mut list =
-            vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(&profile));
+            vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
         let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
             .image_usage(usage)
             .push_next(&mut list);
@@ -2386,6 +2459,30 @@ unsafe fn probe_formats(
     instance_fns: &ash::khr::video_queue::InstanceFn,
     physical: vk::PhysicalDevice,
     params: &CodecParams,
+    decode_flags: vk::VideoDecodeCapabilityFlagsKHR,
+) -> Result<
+    Option<(
+        vk::VideoFormatPropertiesKHR<'static>,
+        vk::VideoFormatPropertiesKHR<'static>,
+        OutputMode,
+    )>,
+> {
+    // SAFETY: Caller guarantees `physical` belongs to the fns' instance.
+    unsafe {
+        let (profile, mut h264_profile) = video_profile(params);
+        let profile = profile.push_next(&mut h264_profile);
+        probe_formats_for_profile(instance_fns, physical, &profile, decode_flags)
+    }
+}
+
+/// [`probe_formats`] for an already-built `profile` (the HEVC session's open).
+///
+/// # Safety
+/// `physical` must belong to the instance behind `instance_fns`.
+pub(super) unsafe fn probe_formats_for_profile(
+    instance_fns: &ash::khr::video_queue::InstanceFn,
+    physical: vk::PhysicalDevice,
+    profile: &vk::VideoProfileInfoKHR<'_>,
     decode_flags: vk::VideoDecodeCapabilityFlagsKHR,
 ) -> Result<
     Option<(
@@ -2428,8 +2525,8 @@ unsafe fn probe_formats(
         let coincide_cap =
             decode_flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
         if distinct_cap {
-            let dpb = video_formats(instance_fns, physical, params, dst)?;
-            let out = video_formats(instance_fns, physical, params, sampled)?;
+            let dpb = video_formats_for_profile(instance_fns, physical, profile, dst)?;
+            let out = video_formats_for_profile(instance_fns, physical, profile, sampled)?;
             if let (Some(dpb_props), Some(out_props)) = (pick(&dpb, dst), pick(&out, sampled)) {
                 return Ok(Some((dpb_props, out_props, OutputMode::Distinct)));
             }
@@ -2441,7 +2538,8 @@ unsafe fn probe_formats(
             );
         }
         if coincide_cap {
-            let sampled_formats = video_formats(instance_fns, physical, params, sampled)?;
+            let sampled_formats =
+                video_formats_for_profile(instance_fns, physical, profile, sampled)?;
             if let Some(props) = pick(&sampled_formats, sampled) {
                 return Ok(Some((props, props, OutputMode::Coincide)));
             }
@@ -2468,7 +2566,7 @@ unsafe fn probe_formats(
 ///
 /// # Safety
 /// Handles are made on `device`; the caller frees them (this session's Drop does).
-unsafe fn make_bitstream_buffer(
+pub(super) unsafe fn make_bitstream_buffer(
     device: &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     capacity: usize,
