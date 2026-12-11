@@ -58,7 +58,7 @@ use super::types::{
 use super::vk_decode_av1::Av1SlotMirror;
 #[cfg(any(windows, test))]
 use super::vk_decode_av1::VkAv1DecodeError;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use super::vk_decode_hevc::HevcPocDpb;
 use super::vk_decode_hevc::PocRef;
 #[cfg(any(windows, test))]
@@ -1720,6 +1720,26 @@ fn hevc_error(error: VkHevcDecodeError) -> D3d12DecodeError {
     }
 }
 
+/// Applies `info` to `dpb` only once `build` succeeds for the slot the apply
+/// lands on: the apply runs on a clone, `build` derives every argument from
+/// that slot, and the clone replaces `dpb` only when the build closure
+/// returns. A refused build (e.g. a slice-header RPS) therefore leaves the
+/// POC table exactly as it was — no phantom entry for a picture that was
+/// never submitted. Pure.
+#[cfg(any(windows, test))]
+fn hevc_apply_committed<T>(
+    dpb: &mut HevcPocDpb,
+    info: &HevcPictureInfo,
+    refs: &[PocRef],
+    build: impl FnOnce(usize) -> Result<T>,
+) -> Result<(usize, T)> {
+    let mut pending = dpb.clone();
+    let slot = pending.apply(info, refs).map_err(hevc_error)?;
+    let built = build(slot)?;
+    *dpb = pending;
+    Ok((slot, built))
+}
+
 /// Maps the AV1 slot mirror's allocation failure onto this session's typed refusal:
 /// an all-referenced pool is fatal (nothing was submitted, the pipeline falls back),
 /// while a mirror parameter refusal keeps its own message. Pure.
@@ -2988,9 +3008,10 @@ mod session_impl {
         /// parameters are compared in full at every picture (ids, coded size, DPB bound,
         /// bit depth and chroma included), so a same-id SPS redefinition refuses instead
         /// of decoding into the pools the session was opened with. References resolve
-        /// against the POC DPB before allocation and every bitstream-derived argument is
-        /// built before the DPB mutates, so `PipelineFull`/`MissingReference` leave no
-        /// trace.
+        /// against the POC DPB before allocation, and every bitstream-derived argument
+        /// is built against a cloned POC table that commits only when every build
+        /// succeeds (`hevc_apply_committed`), so `PipelineFull`/`MissingReference`
+        /// and build refusals leave no trace.
         pub fn decode_picture_hevc(
             &mut self,
             au: &[u8],
@@ -3048,14 +3069,7 @@ mod session_impl {
             if let Some(previous) = self.last_fence.wait_target() {
                 self.wait(previous)?;
             }
-            let slot_index = match &mut self.state {
-                SessionState::Hevc { dpb, .. } => dpb.apply(info, &refs).map_err(hevc_error)?,
-                _ => unreachable!("state matched HEVC above"),
-            };
             let capacity = self.state.capacity();
-            if let Some(transient) = transient_index {
-                self.next_transient = (transient - capacity + 1) % self.transient_count;
-            }
             let mut reference_slots: Vec<usize> = Vec::with_capacity(refs.len());
             for reference in &refs {
                 if !reference_slots.contains(&reference.slot) {
@@ -3063,15 +3077,28 @@ mod session_impl {
                 }
             }
             self.feedback = self.feedback.wrapping_add(1);
-            let pic_params =
-                build_hevc_pic_params(info, &refs, slot_index, capacity, self.feedback)?;
-            let aux = if hevc_uses_qmatrix(&info.params) {
-                Some(Box::new(AuxArg::Hevc(Box::new(build_hevc_qmatrix(
-                    &info.params,
-                )?))))
-            } else {
-                None
+            let feedback = self.feedback;
+            // The POC table mutates only once every derived argument has been
+            // built: `hevc_apply_committed` applies to a clone and commits it
+            // solely on build success, so a refused build (slice-header RPS,
+            // qmatrix shape) leaves no phantom entry behind.
+            let (slot_index, (pic_params, aux)) = match &mut self.state {
+                SessionState::Hevc { dpb, .. } => hevc_apply_committed(dpb, info, &refs, |slot| {
+                    let pic_params = build_hevc_pic_params(info, &refs, slot, capacity, feedback)?;
+                    let aux = if hevc_uses_qmatrix(&info.params) {
+                        Some(Box::new(AuxArg::Hevc(Box::new(build_hevc_qmatrix(
+                            &info.params,
+                        )?))))
+                    } else {
+                        None
+                    };
+                    Ok((pic_params, aux))
+                })?,
+                _ => unreachable!("state matched HEVC above"),
             };
+            if let Some(transient) = transient_index {
+                self.next_transient = (transient - capacity + 1) % self.transient_count;
+            }
             let control = build_hevc_slice_control(&ranges);
             let prepared = PreparedPicture {
                 packed,
@@ -4728,6 +4755,41 @@ mod tests {
                 Err(D3d12DecodeError::BadParams(reason)) if reason.contains("RPS bit length")
             ),
             "a slice-header RPS refuses visibly instead of submitting unparsable bits"
+        );
+    }
+
+    #[test]
+    fn hevc_failed_build_leaves_the_poc_table_unchanged() {
+        let pictures = hevc_clip_pictures();
+        let (_, info) = &pictures[1];
+        let mut info = info.clone();
+        info.is_idr = false;
+        info.short_term_ref_pic_set_sps_flag = false;
+        let mut dpb = HevcPocDpb::new(4);
+        let capacity = dpb.capacity();
+        let attempted = hevc_apply_committed(&mut dpb, &info, &[], |slot| {
+            build_hevc_pic_params(&info, &[], slot, capacity, 1)
+        });
+        assert!(
+            matches!(
+                attempted,
+                Err(D3d12DecodeError::BadParams(reason)) if reason.contains("RPS bit length")
+            ),
+            "the slice-header RPS build refuses"
+        );
+        assert!(
+            dpb.is_empty() && dpb.slot_of(info.poc).is_none(),
+            "the refused build commits nothing: no phantom entry for info.poc"
+        );
+        let (_, idr) = &pictures[0];
+        let (slot, _) = hevc_apply_committed(&mut dpb, idr, &[], |slot| {
+            build_hevc_pic_params(idr, &[], slot, capacity, 1)
+        })
+        .unwrap();
+        assert_eq!(
+            dpb.slot_of(idr.poc),
+            Some(slot),
+            "a buildable picture does commit its entry"
         );
     }
 
