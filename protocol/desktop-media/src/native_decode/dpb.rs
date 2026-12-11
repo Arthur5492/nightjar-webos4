@@ -207,6 +207,10 @@ impl Dpb {
             for slot in &mut self.slots {
                 *slot = Slot::EMPTY;
             }
+            // §8.2.5.1: an IDR resets max_long_term_frame_idx_plus1 to 1 when
+            // long_term_reference_flag is set, else 0.
+            self.max_long_term_frame_idx_plus1 =
+                u32::from(info.ref_marking.long_term_reference_flag);
         }
         let index = self.allocate(info)?;
         let slot = &mut self.slots[index];
@@ -839,6 +843,47 @@ mod tests {
             dpb.is_long_term_pinned(9),
             "IDR long_term_reference_flag pins index 0"
         );
+    }
+
+    #[test]
+    fn idr_resets_max_long_term_frame_idx_plus1_from_the_flag() {
+        let mut dpb = Dpb::new(8, 16);
+        dpb.apply_picture(&info(0, 0)).unwrap();
+        // Raise the bound away from both IDR reset values via op 4.
+        let marking = RefMarking {
+            adaptive: true,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            ops: vec![MmcoOp {
+                operation: 4,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 0,
+                max_long_term_frame_idx_plus1: 3,
+            }],
+        };
+        dpb.apply_picture(&info_marked(1, 1, marking)).unwrap();
+        assert_eq!(dpb.max_long_term_frame_idx_plus1(), 3);
+
+        let mut idr = info(2, 2);
+        idr.is_idr = true;
+        dpb.apply_picture(&idr).unwrap();
+        assert_eq!(
+            dpb.max_long_term_frame_idx_plus1(),
+            0,
+            "IDR without the flag resets the bound to 0 (§8.2.5.1)"
+        );
+
+        let mut idr_lt = info(3, 3);
+        idr_lt.is_idr = true;
+        idr_lt.ref_marking.long_term_reference_flag = true;
+        dpb.apply_picture(&idr_lt).unwrap();
+        assert_eq!(
+            dpb.max_long_term_frame_idx_plus1(),
+            1,
+            "IDR with the flag resets the bound to 1 (§8.2.5.1)"
+        );
+        assert!(dpb.is_long_term_pinned(3));
     }
 
     #[test]
