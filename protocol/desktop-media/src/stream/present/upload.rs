@@ -404,6 +404,8 @@ impl VideoTexture {
             media::Picture::VkVideo { lease, meta } => this.upload_vk(renderer, lease, *meta),
             #[cfg(windows)]
             media::Picture::D3d12Video { lease, meta } => this.upload_d3d12(renderer, lease, *meta),
+            #[cfg(target_os = "linux")]
+            media::Picture::V4l2Video { lease, meta } => this.upload_v4l2(renderer, lease, *meta),
             media::Picture::Frame(frame) => {
                 this.upload_frame(renderer, setup, FrameSource::Ref(frame))
             }
@@ -429,6 +431,11 @@ impl VideoTexture {
             media::Picture::VkVideo { lease, meta } => this.upload_vk(renderer, lease, *meta),
             #[cfg(windows)]
             media::Picture::D3d12Video { lease, meta } => this.upload_d3d12(renderer, lease, *meta),
+            #[cfg(target_os = "linux")]
+            media::Picture::V4l2Video { .. } => decoded
+                .picture
+                .take_v4l2()
+                .is_some_and(|(lease, meta)| this.upload_v4l2_take(renderer, lease, meta)),
             media::Picture::Frame(_) => {
                 this.upload_frame(renderer, setup, FrameSource::Owned(&mut decoded.picture))
             }
@@ -899,6 +906,163 @@ impl VideoTexture {
                 false
             }
         }
+    }
+
+    /// Shows a native V4L2 picture: imports the lease's exported DMA-BUFs into the
+    /// NV12 texture through the same EGL importer a VA-API picture's use
+    /// (`import_descriptor` on the lease's descriptor — the adaptation point, since
+    /// `Importer::import` is keyed on a VA-API `Export`). No sync is waited on: a
+    /// VA-API picture syncs its surface (`vaSyncSurface` in `dmabuf::export`) because
+    /// its decode finishes asynchronously on the GPU, while a V4L2 capture buffer is
+    /// only dequeued after the driver signalled it finished (the session's poll +
+    /// `DQBUF`) — that completion is the sync, and the EXPBUF fds carry whatever
+    /// reservation the exporting driver attached. Any failure — a 10-bit (P010)
+    /// picture the NV12-only importer refuses, a lease/metadata shape mismatch, an
+    /// import error — fails visibly here, which the decoder takes as
+    /// `present_refused` and falls back from stickily; pixels are never mapped
+    /// through the CPU as a substitute.
+    #[cfg(target_os = "linux")]
+    fn upload_v4l2(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        lease: &crate::native_decode::V4l2OutputLease,
+        meta: media::V4l2Meta,
+    ) -> bool {
+        macro_rules! fail {
+            ($detail:expr) => {{
+                let detail = $detail;
+                self.fail(detail.clone(), detail);
+                return false;
+            }};
+        }
+        if meta.ten_bit
+            || lease.capture_fourcc() == crate::native_decode::v4l2_decode::PIX_FMT_P010
+        {
+            fail!(format!(
+                "a 10-bit native V4L2 picture ({}x{}) cannot be imported: the DMA-BUF importer takes NV12 (R8/GR88) layers only; falling back to FFmpeg",
+                meta.coded_width, meta.coded_height
+            ));
+        }
+        let (lease_w, lease_h) = lease.coded_size();
+        if (lease_w, lease_h) != (meta.coded_width.max(0) as u32, meta.coded_height.max(0) as u32)
+            || meta.coded_width <= 0
+            || meta.coded_height <= 0
+        {
+            fail!(format!(
+                "native V4L2 picture's lease does not match its metadata ({}x{} coded, {}x{} display, lease {lease_w}x{lease_h}): refusing to present it",
+                meta.coded_width, meta.coded_height, meta.width, meta.height
+            ));
+        }
+        let Some(descriptor) = lease.descriptor() else {
+            fail!(format!(
+                "native V4L2 picture ({lease_w}x{lease_h}) has no importable DMA-BUF descriptor ({} capture plane(s)); falling back to FFmpeg",
+                lease.planes().len()
+            ));
+        };
+        let info = media::FrameInfo {
+            width: meta.coded_width,
+            height: meta.coded_height,
+            kind: media::FRAME_DMABUF,
+            ten_bit: 0,
+            pts: meta.pts,
+            data: [std::ptr::null_mut(); 3],
+            linesize: [0; 3],
+            color_space: meta.color_space,
+            color_range: meta.color_range,
+            color_trc: meta.color_trc,
+            centred_chroma: meta.centred_chroma,
+        };
+        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        if hdr && info.color_trc == TRC_HLG {
+            // An HLG picture draws through the plane shader from memory-mapped planes
+            // (`upload_hlg`); an imported NV12 texture cannot take that path.
+            fail!("an HLG native V4L2 picture cannot be drawn through the DMA-BUF import; falling back to FFmpeg".to_owned());
+        }
+        // SAFETY: The live renderer belongs to the presenting thread.
+        let white_level = if hdr {
+            unsafe { hdr_white_level(renderer) }
+        } else {
+            1.0
+        };
+        let space = colorspace_for(&info, hdr);
+        self.hdr_frame = hdr_pq_frame(hdr, &info);
+        self.hlg_frame = false;
+        self.centred_chroma = info.centred_chroma;
+        // The dynamic HDR peaks ride in `meta` (as the other native rungs' do); the
+        // peak fields this texture carries are Windows/D3D11-shaped, and the VA-API
+        // DMA-BUF import above sets none either.
+        if !self.imported && !self.texture.is_null() {
+            self.destroy();
+        }
+        // The hint is read when SDL makes the texture: only textures for imports get it.
+        let hint = c"SDL_RENDER_OPENGL_NV12_RG_SHADER";
+        crate::sdl::set_hint(hint.as_ptr(), c"1");
+        let made = self.ensure(
+            renderer,
+            SDL_PIXELFORMAT_NV12,
+            meta.coded_width,
+            meta.coded_height,
+            space,
+            white_level,
+        );
+        // SAFETY: a hint name.
+        unsafe { SDL_ResetHint(hint.as_ptr()) };
+        if !made {
+            let detail = self
+                .failure
+                .take()
+                .unwrap_or_else(|| "SDL made no NV12 texture".into());
+            self.fail(detail.clone(), detail);
+            return false;
+        }
+        self.imported = true;
+        if self.importer.is_none() {
+            match crate::dmabuf::Importer::new() {
+                Ok(importer) => self.importer = Some(importer),
+                Err(error) => {
+                    fail!(format!(
+                        "importing a native V4L2 picture failed (no DMA-BUF importer: {error}); falling back to FFmpeg"
+                    ));
+                }
+            }
+        }
+        let importer = self.importer.as_mut().expect("made above");
+        // SAFETY: on the renderer's thread, with its live texture; the descriptor's
+        // fds are the lease's dup'd EXPBUF fds, open for the call.
+        let result = unsafe {
+            importer.import_descriptor(
+                renderer,
+                self.texture,
+                &descriptor,
+                meta.coded_width as u32,
+                meta.coded_height as u32,
+            )
+        };
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                fail!(format!(
+                    "importing a native V4L2 picture as DMA-BUF failed ({error}); falling back to FFmpeg"
+                ));
+            }
+        }
+    }
+
+    /// `upload_v4l2` for the taken picture: on success the texture keeps the lease
+    /// (`held_v4l2`, replacing the previous picture's only once this one is bound),
+    /// so the capture buffer cannot be requeued under the picture being sampled.
+    #[cfg(target_os = "linux")]
+    fn upload_v4l2_take(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        lease: crate::native_decode::V4l2OutputLease,
+        meta: media::V4l2Meta,
+    ) -> bool {
+        let shown = self.upload_v4l2(renderer, &lease, meta);
+        if shown {
+            self.held_v4l2 = Some(lease);
+        }
+        shown
     }
 
     fn upload_frame(

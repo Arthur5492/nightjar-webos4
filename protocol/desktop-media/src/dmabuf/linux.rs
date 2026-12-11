@@ -387,16 +387,18 @@ impl Importer {
         }
     }
 
-    /// Binds the exported picture's planes to `texture`, an NV12 texture of SDL's OpenGL
-    /// renderer (`imports_into`) made for imports (`SDL_RENDER_OPENGL_NV12_RG_SHADER`).
+    /// Binds two EGL images to `texture`'s plane GL textures. `cached` images skip the
+    /// GL error drain, as `import` always did; `replace_previous` destroys the images
+    /// bound before (`self.images`) once the new ones are in.
     ///
     /// # Safety
-    /// On the renderer's thread, with its context current; `texture` is live.
-    pub unsafe fn import(&mut self, renderer: *mut SDL_Renderer, texture: *mut SDL_Texture, export: &Export, width: u32, height: u32) -> Result<(), String> {
-        // SAFETY: Caller guarantees `renderer` and `texture` are live on this thread with EGL context current.
+    /// On the renderer's thread, with its context current; `texture` is live and
+    /// `images` were made on `self.display`.
+    unsafe fn bind_images(&mut self, texture: *mut SDL_Texture, images: [*mut c_void; 2], cached: bool, replace_previous: bool) -> Result<(), String> {
+        // SAFETY: Caller guarantees current EGL context and a live `texture`.
         unsafe {
             let names = match self.gl_names {
-                Some((cached, names)) if cached == texture as usize => names,
+                Some((cached_texture, names)) if cached_texture == texture as usize => names,
                 _ => {
                     let properties = SDL_GetTextureProperties(texture);
                     let mut names = [
@@ -420,10 +422,6 @@ impl Importer {
                     names
                 }
             };
-            // SDL's queued drawing still samples the planes as they are; it goes to GL first,
-            // before a pool change destroys the images it may sample.
-            SDL_FlushRenderer(renderer);
-            let (images, cached) = self.images_of(export, width, height)?;
             let mut bound = 0;
             (self.get_integer)(GL_TEXTURE_BINDING_2D, &mut bound);
             if !cached { while (self.get_error)() != 0 {} }
@@ -433,13 +431,50 @@ impl Importer {
             }
             let error = if cached { 0 } else { (self.get_error)() };
             (self.bind)(GL_TEXTURE_2D, bound as c_uint);
-            if !self.caching {
+            if replace_previous {
                 // The textures hold the new images now; the previous ones can go.
                 for image in std::mem::replace(&mut self.images, images.to_vec()) { (self.destroy)(self.display, image); }
             }
             if error != 0 { return Err(format!("glEGLImageTargetTexture2DOES failed ({error:#x})")); }
+            Ok(())
+        }
+    }
+
+    /// Binds the exported picture's planes to `texture`, an NV12 texture of SDL's OpenGL
+    /// renderer (`imports_into`) made for imports (`SDL_RENDER_OPENGL_NV12_RG_SHADER`).
+    ///
+    /// # Safety
+    /// On the renderer's thread, with its context current; `texture` is live.
+    pub unsafe fn import(&mut self, renderer: *mut SDL_Renderer, texture: *mut SDL_Texture, export: &Export, width: u32, height: u32) -> Result<(), String> {
+        // SAFETY: Caller guarantees `renderer` and `texture` are live on this thread with EGL context current.
+        unsafe {
+            // SDL's queued drawing still samples the planes as they are; it goes to GL first,
+            // before a pool change destroys the images it may sample.
+            SDL_FlushRenderer(renderer);
+            let (images, cached) = self.images_of(export, width, height)?;
+            self.bind_images(texture, images, cached, !self.caching)?;
             self.imports.0 += 1;
             self.imports.1 += u64::from(cached);
+            Ok(())
+        }
+    }
+
+    /// Binds a descriptor built caller-side (`v4l2_decode::dmabuf_descriptor`, from a
+    /// V4L2 lease's EXPBUF fds) to `texture` as `import` binds an exported VA-API
+    /// picture's: new images every time (no per-surface cache to key them on), the
+    /// previous ones destroyed once bound. The descriptor's fds stay the caller's; the
+    /// images hold their own references while bound.
+    ///
+    /// # Safety
+    /// On the renderer's thread, with its context current; `texture` is live and
+    /// `descriptor`'s fds are open for the call.
+    pub unsafe fn import_descriptor(&mut self, renderer: *mut SDL_Renderer, texture: *mut SDL_Texture, descriptor: &Descriptor, width: u32, height: u32) -> Result<(), String> {
+        // SAFETY: Caller guarantees `renderer` and `texture` are live on this thread with EGL context current.
+        unsafe {
+            SDL_FlushRenderer(renderer);
+            let images = self.create_images(descriptor, width, height)?;
+            self.bind_images(texture, images, false, true)?;
+            self.imports.0 += 1;
             Ok(())
         }
     }

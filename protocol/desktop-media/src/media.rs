@@ -44,6 +44,8 @@ pub use decoder::{packet_timebase, D3d11Removal, Received, VideoDecoder, AGAIN};
 pub use frame::{D3d11Surface, D3d12Meta, DolbyVision};
 pub use frame::{Frame, Picture, VkMeta};
 #[cfg(target_os = "linux")]
+pub use frame::V4l2Meta;
+#[cfg(target_os = "linux")]
 pub use hardware::vaapi_device;
 pub use hardware::{
     pool_extra, vaapi_node, Codec, DeviceRef, Hardware, Pictures, ProbeHardware, VaapiNode,

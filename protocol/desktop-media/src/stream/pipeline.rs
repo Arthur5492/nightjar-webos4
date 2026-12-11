@@ -30,6 +30,7 @@ mod macos_vt_direct;
 mod shared;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod vk_direct;
+mod v4l2_direct;
 
 pub(super) use audio::AudioDecoder;
 pub use audio::{
@@ -158,6 +159,13 @@ pub struct Decoder {
     /// remainder of the stream (sticky, like `vk_refused`).
     #[cfg(windows)]
     d3d12_refused: bool,
+    /// Native V4L2 M2M H.264/HEVC decoder (bypasses FFmpeg; `NIGHTJAR_NATIVE_DECODER=1` only, Linux).
+    #[cfg(target_os = "linux")]
+    v4l2_direct: Option<v4l2_direct::V4l2Direct>,
+    /// Native V4L2 failed or was refused for this stream: fall back to FFmpeg for the
+    /// remainder of the stream (sticky, like `vk_refused`).
+    #[cfg(target_os = "linux")]
+    v4l2_refused: bool,
     /// Test-only hook to trigger `fallback_from_vt_direct` inside `VideoDecoder::submit` on any OS.
     #[cfg(test)]
     vt_direct_test_fallback: Option<&'static str>,
@@ -216,6 +224,10 @@ impl Decoder {
             d3d12_direct: None,
             #[cfg(windows)]
             d3d12_refused: false,
+            #[cfg(target_os = "linux")]
+            v4l2_direct: None,
+            #[cfg(target_os = "linux")]
+            v4l2_refused: false,
             #[cfg(test)]
             vt_direct_test_fallback: None,
         }
@@ -341,6 +353,23 @@ impl Decoder {
         eprintln!("nightjar: native Vulkan video unavailable ({reason}); falling back to FFmpeg");
         self.vk_direct = None;
         self.vk_refused = true;
+        self.failing = Failing::default();
+        self.skip_after_frame = true;
+        bump_decoder_generation();
+        if let Some(setup) = self.setup
+            && (self.setup_with_notice(&setup, true).is_err() || self.decoder.is_none())
+        {
+            self.failing.given_up = true;
+        }
+    }
+
+    /// Drops the native V4L2 decoder for this stream and falls back to FFmpeg's
+    /// decoder chain, stickily (`v4l2_refused`), mirroring `fallback_from_vk_direct`.
+    #[cfg(target_os = "linux")]
+    pub(super) fn fallback_from_v4l2_direct(&mut self, reason: &str) {
+        eprintln!("nightjar: native V4L2 unavailable ({reason}); falling back to FFmpeg");
+        self.v4l2_direct = None;
+        self.v4l2_refused = true;
         self.failing = Failing::default();
         self.skip_after_frame = true;
         bump_decoder_generation();
@@ -594,6 +623,11 @@ impl Decoder {
         #[cfg(windows)]
         if self.d3d12_direct.is_some() {
             self.fallback_from_d3d12_direct("its pictures cannot be shown");
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if self.v4l2_direct.is_some() {
+            self.fallback_from_v4l2_direct("its pictures cannot be shown");
             return true;
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -930,6 +964,92 @@ impl Decoder {
                 }
             }
         }
+        // Native V4L2 M2M (default off, Linux): only `NIGHTJAR_NATIVE_DECODER=1` (the
+        // same switch as the Vulkan rung below), only 8-bit 4:2:0 unpacked H.264/HEVC
+        // (the session opens no other codec — AV1 refuses visibly below — and the EGL
+        // importer takes NV12 layers only, so 10-bit P010 refuses visibly too), only
+        // when a probe finds a V4L2 decoder node offering the codec, and only once the
+        // presenter can import its pictures (`v4l2_direct::presenter_wired`, and this
+        // pipeline built with DMA-BUF presentation — the OpenGL renderer; the Vulkan
+        // rung's GPU renderer is the mutually exclusive other case, so this rung
+        // precedes it and never both open). An otherwise-eligible stream that cannot
+        // run refuses here, visibly, and takes the ladder below; nothing decodes on
+        // the device then. Fallback re-enters setup with `v4l2_refused` set, so the
+        // rung never reopens this stream.
+        #[cfg(target_os = "linux")]
+        {
+            use crate::native_decode::Codec as NativeCodec;
+            let env_on = v4l2_direct::env_on();
+            let native_codec = match codec_of(setup) {
+                media::Codec::H264 => NativeCodec::H264,
+                media::Codec::Hevc => NativeCodec::Hevc,
+                media::Codec::Av1 => NativeCodec::Av1,
+            };
+            let ten_bit = setup.format & VIDEO_FORMAT_MASK_10BIT != 0;
+            let chroma444 = setup.format & VIDEO_FORMAT_MASK_YUV444 != 0;
+            let device_found = env_on
+                && matches!(native_codec, NativeCodec::H264 | NativeCodec::Hevc)
+                && !ten_bit
+                && !chroma444
+                && setup.chroma_packing == 0
+                && !self.v4l2_refused
+                && self.dmabuf
+                && v4l2_direct::probe_found(native_codec);
+            if v4l2_direct::rung_eligible(
+                env_on,
+                native_codec,
+                ten_bit,
+                chroma444,
+                setup.chroma_packing,
+                self.v4l2_refused,
+                v4l2_direct::presenter_wired() && self.dmabuf,
+                device_found,
+            ) {
+                // The session opens on the first access unit in `v4l2_direct`; the
+                // name is already the native decoder's.
+                let name = v4l2_direct::decoder_name(native_codec).to_owned();
+                eprintln!("nightjar: video decoder {name}");
+                *lock(&self.shared.decoder_name) = name;
+                *lock(&self.shared.packed_from_memory) = None;
+                self.decoder = None;
+                self.v4l2_direct = Some(v4l2_direct::V4l2Direct::new(
+                    *setup,
+                    Arc::clone(&self.shared),
+                ));
+                self.in_flight.clear();
+                self.pictured = false;
+                self.installed_us = session::now_us();
+                return Ok(());
+            }
+            if env_on && !self.v4l2_refused && setup.chroma_packing == 0 && !chroma444 {
+                if native_codec == NativeCodec::Av1 {
+                    eprintln!(
+                        "nightjar: native V4L2 decoder requested ({}=1) but AV1 is not supported by it (H.264/HEVC only); falling back to FFmpeg",
+                        v4l2_direct::ENVIRONMENT
+                    );
+                } else if ten_bit {
+                    eprintln!(
+                        "nightjar: native V4L2 decoder requested ({}=1) but this stream is 10-bit and the DMA-BUF importer takes NV12 pictures only; falling back to FFmpeg",
+                        v4l2_direct::ENVIRONMENT
+                    );
+                } else if !self.dmabuf {
+                    eprintln!(
+                        "nightjar: native V4L2 decoder requested ({}=1) but this renderer does not import DMA-BUF pictures ({}); falling back to FFmpeg",
+                        v4l2_direct::ENVIRONMENT,
+                        if v4l2_direct::presenter_wired() {
+                            "the GPU renderer has no EGL DMA-BUF import"
+                        } else {
+                            "the presenter cannot import native V4L2 pictures on this platform"
+                        }
+                    );
+                } else if !device_found {
+                    eprintln!(
+                        "nightjar: native V4L2 decoder requested ({}=1) but no V4L2 M2M decoder node offers this codec as NV12; falling back to FFmpeg",
+                        v4l2_direct::ENVIRONMENT
+                    );
+                }
+            }
+        }
         // Native Vulkan Video (default off): only `NIGHTJAR_NATIVE_DECODER=1`, only
         // 8-bit 4:2:0 unpacked H.264/HEVC/AV1 (HEVC 10-bit Main10 and AV1 10-bit stay excluded until the
         // presenter can sample 10-bit pictures), and only once the presenter can sample
@@ -1107,6 +1227,10 @@ impl VideoDecoder for Decoder {
         if self.vk_direct.is_some() {
             return false;
         }
+        #[cfg(target_os = "linux")]
+        if self.v4l2_direct.is_some() {
+            return false;
+        }
         recovers_with_rfi(self.decoder.as_ref().map(|decoder| decoder.hardware))
     }
 
@@ -1249,6 +1373,10 @@ impl VideoDecoder for Decoder {
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             self.vk_direct = None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.v4l2_direct = None;
         }
         self.pyrowave = None;
         if !keep {

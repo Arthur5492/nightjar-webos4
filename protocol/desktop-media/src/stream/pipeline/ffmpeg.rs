@@ -645,6 +645,28 @@ impl Decoder {
                 }
             };
         }
+        // Native V4L2 M2M path (bypasses FFmpeg's synchronous wrapper; default off,
+        // and the rung refuses at setup until the presenter can import its pictures).
+        #[cfg(target_os = "linux")]
+        if self.v4l2_direct.is_some() {
+            let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
+            if ready_us != 0 && ready_us >= self.installed_us {
+                self.fallback_from_v4l2_direct("its pictures cannot be shown");
+                return DecodeStatus::NeedIdr;
+            }
+            let result = self
+                .v4l2_direct
+                .as_mut()
+                .expect("checked above")
+                .submit_frame(frame);
+            return match result {
+                Ok(status) => status,
+                Err(reason) => {
+                    self.fallback_from_v4l2_direct(&reason);
+                    DecodeStatus::NeedIdr
+                }
+            };
+        }
         // The next decoder starts from a key frame.
         if self.presenter_refused() { return DecodeStatus::NeedIdr; }
         let Some(decoder) = self.decoder.as_mut() else {

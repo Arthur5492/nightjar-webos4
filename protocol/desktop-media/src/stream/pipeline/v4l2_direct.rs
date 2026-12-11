@@ -1,0 +1,659 @@
+//! Native V4L2 M2M pipeline driver (`NIGHTJAR_NATIVE_DECODER=1` only, Linux): the
+//! synchronous counterpart of `vk_direct`/`d3d12_direct` — access units go through
+//! Phase 1's parser into the Phase 4 `v4l2_decode` session, and each decoded picture is
+//! queued as [`Picture::V4l2Video`] with its output lease. The session opens lazily on
+//! the first parseable access unit (the SPS/PPS it needs live there, as the other
+//! drivers' do), and every failure — parse, open, queue, dequeue, parameter or
+//! capture-format change, stall — is an `Err` the caller turns into the sticky FFmpeg
+//! fallback, never a silent decoder switch.
+//!
+//! Stateful semantics this driver relies on (the module header of `v4l2_decode` states
+//! them in full): queueing is asynchronous. An access unit goes onto the OUTPUT queue
+//! and pictures come back in display order whenever the driver has finished them —
+//! the driver reorders internally, so each picture is attributed here to the oldest
+//! queued access unit (FIFO), and the presenter queue is never reordered beyond
+//! `Shared`'s drop-oldest. A lease keeps its capture buffer out of the driver until
+//! the picture goes. A same-format parameter change flushes the session
+//! (`Session::flush`: STREAMOFF/STREAMON + accounting reset, dropping the FIFO);
+//! a capture-format change (coded size or bit depth moving, `SourceChanged` from the
+//! module) is refused visibly to FFmpeg instead of being rebuilt under leased
+//! pictures. EOS is stream end: the session is dropped, never drained.
+//!
+//! The rung opens only when the presenter can import the session's pictures: on the
+//! OpenGL/EGL renderer the DMA-BUF importer takes the lease's exported fds as an NV12
+//! descriptor (`upload_v4l2`), which is what `Decoder::dmabuf` reports. 10-bit (P010:
+//! `R16`/`GR32` layers) is refused at the rung — `dmabuf::check_nv12_layers` takes
+//! only `R8`/`GR88` today, so admitting it needs that check (and the import texture)
+//! widened, noted in the module report. No fence is waited on here: the module's
+//! dequeue returns a buffer only after poll signalled the driver finished it, which
+//! is the completion sync a VA-API picture needs `vaSyncSurface` for on that path.
+
+use std::ffi::OsStr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+#[cfg(target_os = "linux")]
+use nightjar_core::session;
+use nightjar_core::session::{DecodeStatus, VideoSetup};
+use nightjar_core::video::Frame;
+#[cfg(target_os = "linux")]
+use nightjar_core::video::FrameType;
+
+#[cfg(target_os = "linux")]
+use super::Decoded;
+use super::Shared;
+#[cfg(target_os = "linux")]
+use super::lock;
+use crate::native_decode::{Codec, HevcParser, Parser};
+
+/// The environment switch for the native rung: exact value `"1"` only (the same switch
+/// as `vk_direct`'s).
+#[allow(dead_code)]
+pub(super) const ENVIRONMENT: &str = "NIGHTJAR_NATIVE_DECODER";
+
+/// Maximum time without any decoded output while frames are being submitted before
+/// declaring the native session stalled and falling back to FFmpeg (the VT/Vulkan bound).
+#[allow(dead_code)]
+const SILENT_STALL_US: u64 = 1_500_000;
+
+/// Whether `value` switches the native rung on: exactly `"1"`.
+pub(super) fn env_enabled(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new("1"))
+}
+
+/// Whether the environment switches the native rung on right now.
+#[allow(dead_code)]
+pub(super) fn env_on() -> bool {
+    env_enabled(std::env::var_os(ENVIRONMENT).as_deref())
+}
+
+/// Whether the presenter can import native V4L2 pictures: `upload_v4l2` in the
+/// presenter hands the lease's descriptor to the EGL DMA-BUF importer on Linux. That
+/// branch exists only there, so — mirroring `vk_direct::presenter_wired` — the rung is
+/// wired exactly where the presenting entry is (the call site additionally requires
+/// this pipeline's `dmabuf` flag: the OpenGL renderer that imports).
+#[allow(dead_code)]
+pub(super) fn presenter_wired() -> bool {
+    cfg!(target_os = "linux")
+}
+
+/// The native rung's pure gate: env on (the shared `NIGHTJAR_NATIVE_DECODER` switch),
+/// H.264 or HEVC (the V4L2 session opens no other codec — AV1 stays refused visibly),
+/// 8-bit (the EGL importer takes NV12 layers only, see the header), not 4:4:4,
+/// unpacked, not refused this stream, a presenter that can import the session's
+/// pictures, and a probed V4L2 decoder node offering the codec.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(super) fn rung_eligible(
+    env_on: bool,
+    codec: Codec,
+    ten_bit: bool,
+    chroma444: bool,
+    chroma_packing: u8,
+    refused: bool,
+    presenter_ready: bool,
+    device_found: bool,
+) -> bool {
+    env_on
+        && matches!(codec, Codec::H264 | Codec::Hevc)
+        && !ten_bit
+        && !chroma444
+        && chroma_packing == 0
+        && !refused
+        && presenter_ready
+        && device_found
+}
+
+/// The decoder name the rung announces.
+#[allow(dead_code)]
+pub(super) fn decoder_name(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 => "h264 v4l2 (direct)",
+        Codec::Hevc => "hevc v4l2 (direct)",
+        Codec::Av1 => "av1 v4l2 (direct)",
+    }
+}
+
+/// Whether a V4L2 M2M decoder node offering `codec` -> NV12 exists (the rung's probe,
+/// `v4l2_decode::probe_all` over `/dev/video0..16`): the rung preempts FFmpeg's order
+/// only when this finds a device. Linux-only ioctls; false everywhere else.
+#[cfg(target_os = "linux")]
+pub(super) fn probe_found(codec: Codec) -> bool {
+    use crate::native_decode::v4l2_decode::{PIX_FMT_NV12, probe_all};
+    !probe_all(codec, PIX_FMT_NV12).is_empty()
+}
+
+/// Non-Linux: no V4L2 node can be probed (see [`probe_found`]).
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub(super) fn probe_found(_codec: Codec) -> bool {
+    false
+}
+
+/// The stream's codec as the native parsers see it (the FFmpeg ladder's `codec_of`).
+fn native_codec_of(setup: &VideoSetup) -> Codec {
+    match super::ffmpeg::codec_of(setup) {
+        crate::media::Codec::H264 => Codec::H264,
+        crate::media::Codec::Hevc => Codec::Hevc,
+        crate::media::Codec::Av1 => Codec::Av1,
+    }
+}
+
+/// The Phase 1 parser behind a sole-owner move: its cros-codecs SPS/PPS cache is `Rc`,
+/// so the parser itself is not `Send`, but it is only ever touched through `&mut` by
+/// the one decoder thread that owns it — moving the whole value transfers that sole
+/// ownership (as in `vk_direct`).
+#[allow(dead_code)]
+struct SendParser(Parser);
+
+// SAFETY: see the type doc; no `Rc` clone is ever shared across threads.
+unsafe impl Send for SendParser {}
+
+/// The HEVC parser behind the same sole-owner move.
+#[allow(dead_code)]
+struct SendHevcParser(HevcParser);
+
+// SAFETY: see `SendParser`; no `Rc` clone is ever shared across threads.
+unsafe impl Send for SendHevcParser {}
+
+/// One parsed access unit, codec-shaped as its parser produced it.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+enum Parsed {
+    H264(crate::native_decode::PictureInfo),
+    Hevc(crate::native_decode::HevcPictureInfo),
+}
+
+/// An access unit queued on the OUTPUT queue and not yet matched by a dequeued
+/// picture: the FIFO a display-order picture is attributed to (the driver reorders).
+#[cfg(target_os = "linux")]
+struct Pending {
+    parsed: Parsed,
+    number: u32,
+    rtp: u32,
+    receive_us: u64,
+    enqueue_us: u64,
+    input_us: u64,
+    host_latency: u16,
+    capture_start_host_us: u64,
+}
+
+/// Live native V4L2 decoder state owned by [`super::Decoder`]. The first access unit
+/// that parses opens the session; until then non-IDR pictures are dropped asking for
+/// a key frame, as the other drivers' session-less states do.
+#[allow(dead_code)]
+pub(super) struct V4l2Direct {
+    setup: VideoSetup,
+    shared: Arc<Shared>,
+    codec: Codec,
+    parser: SendParser,
+    hevc_parser: SendHevcParser,
+    #[cfg(target_os = "linux")]
+    session: Option<crate::native_decode::v4l2_decode::Session>,
+    /// The (coded size, profile/level controls) the session was opened or last
+    /// flushed for: a size change mid-stream refuses visibly, a same-size parameter
+    /// change flushes.
+    #[cfg(target_os = "linux")]
+    opened_key: Option<((u32, u32), Option<i32>, Option<i32>)>,
+    #[cfg(target_os = "linux")]
+    pending: std::collections::VecDeque<Pending>,
+    last_decoded_count: u64,
+    stall_since_us: Option<u64>,
+    said_full: bool,
+}
+
+#[allow(dead_code)]
+impl V4l2Direct {
+    pub(super) fn new(setup: VideoSetup, shared: Arc<Shared>) -> Self {
+        let last_decoded_count = shared.counters.decoded.load(Ordering::Relaxed);
+        let codec = native_codec_of(&setup);
+        Self {
+            setup,
+            shared,
+            codec,
+            parser: SendParser(Parser::new()),
+            hevc_parser: SendHevcParser(HevcParser::new()),
+            #[cfg(target_os = "linux")]
+            session: None,
+            #[cfg(target_os = "linux")]
+            opened_key: None,
+            #[cfg(target_os = "linux")]
+            pending: std::collections::VecDeque::new(),
+            last_decoded_count,
+            stall_since_us: None,
+            said_full: false,
+        }
+    }
+
+    /// Submits one access unit. `Err(reason)` means the native path cannot run for
+    /// this stream and the caller falls back to FFmpeg stickily; output buffers fully
+    /// leased (`PipelineFull` on queue) drop this access unit counted, and pictures
+    /// the driver has not finished yet simply wait (the next submits drain them).
+    pub(super) fn submit_frame(&mut self, frame: &Frame) -> Result<DecodeStatus, String> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = frame;
+            Err("the native V4L2 decoder is Linux-only".to_owned())
+        }
+        #[cfg(target_os = "linux")]
+        self.submit_frame_linux(frame)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl V4l2Direct {
+    fn submit_frame_linux(&mut self, frame: &Frame) -> Result<DecodeStatus, String> {
+        use crate::media::{Picture, V4l2Meta};
+        use crate::native_decode::v4l2_decode::{Session, SessionParams, V4l2DecodeError};
+        use nightjar_core::sdp::COLOR_RANGE_FULL;
+
+        let now_us = session::now_us();
+        let decoded_now = self.shared.counters.decoded.load(Ordering::Relaxed);
+        if decoded_now != self.last_decoded_count {
+            self.last_decoded_count = decoded_now;
+            self.stall_since_us = None;
+        }
+        if let Some(since) = self.stall_since_us
+            && now_us.saturating_sub(since) >= SILENT_STALL_US
+        {
+            return Err("native V4L2 video produced no decoded frames within 1.5 s".into());
+        }
+
+        let started = session::now_us();
+        let parsed_result: Result<Parsed, crate::native_decode::ParseError> = match self.codec {
+            Codec::H264 => self
+                .parser
+                .0
+                .parse_access_unit(Codec::H264, frame.data())
+                .map(Parsed::H264),
+            Codec::Hevc => self
+                .hevc_parser
+                .0
+                .parse_access_unit(frame.data())
+                .map(Parsed::Hevc),
+            Codec::Av1 => {
+                return Err(
+                    "native V4L2 decoder requested but AV1 is not supported (H.264/HEVC only); falling back to FFmpeg"
+                        .into(),
+                );
+            }
+        };
+        let parsed = match parsed_result {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                if self.session.is_none() && frame.frame_type != FrameType::Idr {
+                    // No session yet and this is not the key frame that would open one.
+                    if self.stall_since_us.is_none() {
+                        self.stall_since_us = Some(started);
+                    }
+                    return Ok(DecodeStatus::NeedIdr);
+                }
+                self.shared
+                    .counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(format!(
+                    "native V4L2 {} could not parse the access unit: {error}",
+                    match self.codec {
+                        Codec::Hevc => "HEVC",
+                        _ => "H.264",
+                    }
+                ));
+            }
+        };
+        // 8-bit 4:2:0 only: the rung admits nothing else (the EGL importer takes NV12
+        // layers), so a stream outside that shape parsed here refuses visibly and is
+        // never copied through another path.
+        let eight_bit_420 = match &parsed {
+            Parsed::H264(info) => {
+                info.params.chroma_format_idc == 1
+                    && matches!(
+                        (info.params.bit_depth_luma, info.params.bit_depth_chroma),
+                        (8, 8)
+                    )
+            }
+            Parsed::Hevc(info) => {
+                info.params.chroma_format_idc == 1
+                    && !info.params.separate_colour_plane_flag
+                    && matches!(
+                        (
+                            info.params.bit_depth_luma_minus8,
+                            info.params.bit_depth_chroma_minus8
+                        ),
+                        (0, 0)
+                    )
+            }
+        };
+        if !eight_bit_420 {
+            self.shared
+                .counters
+                .decode_errors
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(
+                "native V4L2 only decodes 8-bit 4:2:0 H.264/HEVC (10-bit and 4:4:4 are refused here, not copied)"
+                    .to_owned(),
+            );
+        }
+        let params = match &parsed {
+            Parsed::H264(info) => SessionParams::h264(&info.params),
+            Parsed::Hevc(info) => SessionParams::hevc(&info.params),
+        }
+        .map_err(|error| format!("native V4L2 session parameters refused: {error}"))?;
+        let key = (
+            (params.coded_width, params.coded_height),
+            params.profile_control,
+            params.level_control,
+        );
+
+        if self.session.is_none() {
+            let session = Session::open_first(params)
+                .map_err(|error| format!("native V4L2 session refused: {error}"))?;
+            eprintln!(
+                "nightjar: video decoder {} ({})",
+                decoder_name(self.codec),
+                session.path()
+            );
+            if self.stall_since_us.is_none() {
+                self.stall_since_us = Some(started);
+            }
+            self.opened_key = Some(key);
+            self.session = Some(session);
+        } else if self.opened_key != Some(key) {
+            let (size, _, _) = key;
+            let opened = self.opened_key.expect("session open sets the key");
+            if opened.0 != size {
+                self.shared
+                    .counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(format!(
+                    "native V4L2 coded size changed mid-stream ({}x{} to {}x{}); refusing instead of rebuilding the capture queue, falling back to FFmpeg",
+                    opened.0.0, opened.0.1, size.0, size.1
+                ));
+            }
+            // Same capture format, new parameters (profile/level): flush the stateful
+            // session and drop the attribution FIFO with its stale pictures.
+            self.session
+                .as_ref()
+                .expect("checked above")
+                .flush()
+                .map_err(|error| {
+                    format!("native V4l2 flush on parameter change failed: {error}")
+                })?;
+            self.pending.clear();
+            self.opened_key = Some(key);
+            eprintln!(
+                "nightjar: native V4L2 parameters changed at {size:?}; flushed decoder queues"
+            );
+        }
+
+        let session = self.session.as_ref().expect("opened above");
+        let queued = match session.queue_picture(frame.data(), frame.enqueue_time_us as i64) {
+            Ok(()) => {
+                self.pending.push_back(Pending {
+                    parsed: parsed.clone(),
+                    number: frame.number,
+                    rtp: frame.rtp_timestamp,
+                    receive_us: frame.receive_time_us,
+                    enqueue_us: frame.enqueue_time_us,
+                    input_us: started,
+                    host_latency: frame.host_processing_latency,
+                    capture_start_host_us: frame.capture_start_host_us,
+                });
+                true
+            }
+            Err(V4l2DecodeError::PipelineFull) => {
+                // Every output buffer is still in the driver (or every capture buffer
+                // is leased): drop this AU counted, the next one retries. The AU never
+                // entered the session; if later frames reference it the driver says so
+                // (a flagged capture buffer or a stall) and the rung falls back.
+                self.shared
+                    .counters
+                    .replaced
+                    .fetch_add(1, Ordering::Relaxed);
+                if !self.said_full {
+                    self.said_full = true;
+                    eprintln!(
+                        "nightjar: native V4L2: every driver buffer is still queued or shown, dropping this frame (counted, not repeated)"
+                    );
+                }
+                false
+            }
+            Err(error) => {
+                self.shared
+                    .counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(format!("native V4L2 queue failed: {error}"));
+            }
+        };
+        let _ = queued;
+
+        // Drain every picture the driver has finished (display order, FIFO attribution).
+        loop {
+            let decoded = match session.try_next_picture() {
+                Ok(Some(decoded)) => decoded,
+                Ok(None) => break,
+                Err(error) => {
+                    self.shared
+                        .counters
+                        .decode_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(format!("native V4L2 dequeue failed: {error}"));
+                }
+            };
+            let Some(pending) = self.pending.pop_front() else {
+                self.shared
+                    .counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                drop(decoded);
+                return Err(
+                    "native V4L2 produced a picture with no queued access unit to attribute it to"
+                        .into(),
+                );
+            };
+            let ready = session::now_us();
+            let counters = &self.shared.counters;
+            counters.decoded.fetch_add(1, Ordering::Relaxed);
+            counters
+                .decode_us_total
+                .fetch_add(ready.saturating_sub(pending.input_us), Ordering::Relaxed);
+            let fps_millihz = self.shared.fps_millihz.load(Ordering::Relaxed).max(1);
+            let mut timing = lock(&self.shared.decode_window);
+            if timing.samples == 0 {
+                timing.first_us = ready;
+            }
+            timing.last_us = ready;
+            timing.samples += 1;
+            timing.queue_us += pending.input_us.saturating_sub(pending.enqueue_us);
+            let budget_us = 2_000_000_000 / u64::from(fps_millihz);
+            timing.late += u32::from(ready.saturating_sub(pending.enqueue_us) >= budget_us);
+            drop(timing);
+            self.stall_since_us = None;
+
+            let (p_display_w, p_display_h, p_coded_w, p_coded_h, sei) = match &pending.parsed {
+                Parsed::H264(info) => (
+                    info.params.display_width,
+                    info.params.display_height,
+                    info.params.coded_width,
+                    info.params.coded_height,
+                    &info.sei,
+                ),
+                Parsed::Hevc(info) => (
+                    info.params.display_width,
+                    info.params.display_height,
+                    info.params.coded_width,
+                    info.params.coded_height,
+                    &info.sei,
+                ),
+            };
+            let setup = self.setup;
+            let pts = (i64::from(pending.number) << 32) | i64::from(pending.rtp);
+            let (width, height) = (
+                i32::try_from(p_display_w).unwrap_or(setup.width),
+                i32::try_from(p_display_h).unwrap_or(setup.height),
+            );
+            let (lease_w, lease_h) = decoded.lease.coded_size();
+            let (coded_width, coded_height) = (
+                i32::try_from(lease_w)
+                    .unwrap_or_else(|_| i32::try_from(p_coded_w).unwrap_or(width)),
+                i32::try_from(lease_h)
+                    .unwrap_or_else(|_| i32::try_from(p_coded_h).unwrap_or(height)),
+            );
+            let visible = (width < coded_width || height < coded_height)
+                .then_some((width.max(0), height.max(0)));
+            let meta = V4l2Meta {
+                width,
+                height,
+                coded_width,
+                coded_height,
+                ten_bit: decoded.lease.capture_fourcc()
+                    == crate::native_decode::v4l2_decode::PIX_FMT_P010,
+                pts,
+                color_space: match setup.color_space {
+                    nightjar_core::sdp::COLORSPACE_REC_601 => 5,
+                    nightjar_core::sdp::COLORSPACE_REC_2020 => 9,
+                    _ => 1,
+                },
+                color_range: if setup.color_range == COLOR_RANGE_FULL {
+                    2
+                } else {
+                    1
+                },
+                color_trc: 0,
+                centred_chroma: false,
+                hdr10_plus_peak: sei.hdr10_plus_peak,
+                dolby_vision: sei.dolby_vision,
+                session_generation: decoded.lease.generation(),
+            };
+            self.shared.queue(Decoded {
+                picture: Picture::V4l2Video {
+                    lease: decoded.lease,
+                    meta,
+                },
+                setup,
+                rtp: pending.rtp,
+                number: pending.number,
+                receive_us: pending.receive_us,
+                enqueue_us: pending.enqueue_us,
+                input_us: pending.input_us,
+                ready_us: ready,
+                host_latency: pending.host_latency,
+                capture_start_host_us: pending.capture_start_host_us,
+                early: 0,
+                first_block_us: 0,
+                visible,
+            });
+        }
+        Ok(DecodeStatus::Ok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_switch_is_exactly_one() {
+        assert!(env_enabled(Some(OsStr::new("1"))));
+        for value in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("true")),
+            Some(OsStr::new("01")),
+            Some(OsStr::new("1 ")),
+            Some(OsStr::new(" 1")),
+        ] {
+            assert!(!env_enabled(value), "{value:?} must not switch the rung on");
+        }
+    }
+
+    #[test]
+    fn rung_gate_needs_every_condition() {
+        // (env, codec, ten_bit, chroma444, packing, refused, presenter_ready, device_found)
+        let base = (true, Codec::H264, false, false, 0u8, false, true, true);
+        let run = |gate: &dyn Fn(bool, Codec, bool, bool, u8, bool, bool, bool) -> bool| {
+            gate(
+                base.0, base.1, base.2, base.3, base.4, base.5, base.6, base.7,
+            )
+        };
+        assert!(run(&rung_eligible), "all conditions met opens the rung");
+        assert!(
+            rung_eligible(
+                base.0,
+                Codec::Hevc,
+                base.2,
+                base.3,
+                base.4,
+                base.5,
+                base.6,
+                base.7
+            ),
+            "HEVC 8-bit opens the rung like H.264"
+        );
+        assert!(
+            !rung_eligible(
+                false, base.1, base.2, base.3, base.4, base.5, base.6, base.7
+            ),
+            "env off"
+        );
+        assert!(
+            !rung_eligible(
+                base.0,
+                Codec::Av1,
+                base.2,
+                base.3,
+                base.4,
+                base.5,
+                base.6,
+                base.7
+            ),
+            "AV1: the V4L2 session opens H.264/HEVC only"
+        );
+        assert!(
+            !rung_eligible(base.0, base.1, true, base.3, base.4, base.5, base.6, base.7),
+            "10-bit: the EGL importer takes NV12 layers only (P010 refused at the rung)"
+        );
+        assert!(
+            !rung_eligible(base.0, base.1, base.2, true, base.4, base.5, base.6, base.7),
+            "4:4:4"
+        );
+        assert!(
+            !rung_eligible(base.0, base.1, base.2, base.3, 1, base.5, base.6, base.7),
+            "packed"
+        );
+        assert!(
+            !rung_eligible(base.0, base.1, base.2, base.3, base.4, true, base.6, base.7),
+            "refused this stream"
+        );
+        assert!(
+            !rung_eligible(
+                base.0, base.1, base.2, base.3, base.4, base.5, false, base.7
+            ),
+            "presenter cannot import yet"
+        );
+        assert!(
+            !rung_eligible(
+                base.0, base.1, base.2, base.3, base.4, base.5, base.6, false
+            ),
+            "no probed V4L2 decoder node"
+        );
+    }
+
+    #[test]
+    fn presenter_is_wired_exactly_where_the_import_entry_exists() {
+        // The import entry (`upload_v4l2` -> EGL DMA-BUF importer) and this driver
+        // are both Linux-only, so the wiring flag must match.
+        assert_eq!(
+            presenter_wired(),
+            cfg!(target_os = "linux"),
+            "presenter wiring must match the Linux import entry's platform"
+        );
+    }
+
+    #[test]
+    fn stall_bound_is_the_shared_one_and_a_half_seconds() {
+        assert_eq!(SILENT_STALL_US, 1_500_000);
+    }
+}

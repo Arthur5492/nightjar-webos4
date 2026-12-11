@@ -744,9 +744,41 @@ pub struct D3d12Meta {
     pub dolby_vision: Option<crate::native_decode::hdr::DolbyVisionRaw>,
 }
 
+/// Picture metadata for a native V4L2 picture: sizes and colour facts the presenter
+/// needs. `ten_bit` mirrors the capture depth (NV12 at 8 bit, P010 at 10 bit); the wired
+/// rung opens 8-bit only (the EGL importer takes NV12 layers), and the presenter branch
+/// refuses a 10-bit picture visibly if one arrives. The dynamic HDR facts come from the
+/// access unit's SEI/RPU (`native_decode::hdr`), whose absent VUI transfer this phase
+/// does not mirror reads as colour transfer 0 (unspecified), as the other native rungs'
+/// presenters treat a picture of unknown transfer.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct V4l2Meta {
+    /// Display size (after SPS cropping): what is shown.
+    pub width: i32,
+    pub height: i32,
+    /// Coded size (the capture buffers' extent, before cropping).
+    pub coded_width: i32,
+    pub coded_height: i32,
+    pub ten_bit: bool,
+    pub pts: i64,
+    /// FFmpeg colour description of the stream (`AVCOL_SPC_*` values, as `FrameInfo` carries).
+    pub color_space: i32,
+    pub color_range: i32,
+    pub color_trc: i32,
+    pub centred_chroma: bool,
+    /// HDR10+ first-window peak in nits, from the AU's SEI (`native_decode::hdr`).
+    pub hdr10_plus_peak: Option<f32>,
+    /// Dolby Vision RPU summary, from the AU's RPU (`native_decode::hdr`).
+    pub dolby_vision: Option<crate::native_decode::hdr::DolbyVisionRaw>,
+    /// Generation of the decoding session; a picture from a dead session is stale.
+    pub session_generation: u64,
+}
+
 /// What the decoder hands the presenter: an FFmpeg frame, a direct macOS VideoToolbox
 /// `CVPixelBufferRef`, a native Vulkan Video picture (leased session output image), a
-/// native D3D12VA picture (leased shared output resource), or
+/// native D3D12VA picture (leased shared output resource), a native V4L2 picture
+/// (leased capture buffer), or
 /// (PyroWave decoded on the GPU) a set of planes with the decode
 /// timeline/fence value that says when they are final (0 when already final).
 pub enum Picture {
@@ -772,6 +804,15 @@ pub enum Picture {
     D3d12Video {
         lease: crate::native_decode::d3d12_decode::OutputLease,
         meta: D3d12Meta,
+    },
+    /// A picture decoded by the native V4L2 session into a leased capture buffer: the
+    /// presenter imports the lease's exported DMA-BUFs through the same EGL importer a
+    /// VA-API picture's use (`upload_v4l2`, from the lease's descriptor); the lease keeps
+    /// the buffer out of the driver until the picture goes.
+    #[cfg(target_os = "linux")]
+    V4l2Video {
+        lease: crate::native_decode::v4l2_decode::OutputLease,
+        meta: V4l2Meta,
     },
     GpuPlanes {
         lease: crate::stream::gpu_planes::Lease,
@@ -803,6 +844,8 @@ impl Picture {
             Self::VkVideo { meta, .. } => Some((meta.coded_width, meta.coded_height)),
             #[cfg(windows)]
             Self::D3d12Video { meta, .. } => Some((meta.coded_width, meta.coded_height)),
+            #[cfg(target_os = "linux")]
+            Self::V4l2Video { meta, .. } => Some((meta.coded_width, meta.coded_height)),
             _ => None,
         }
     }
@@ -817,6 +860,8 @@ impl Picture {
             Self::VkVideo { .. } => true,
             #[cfg(windows)]
             Self::D3d12Video { .. } => true,
+            #[cfg(target_os = "linux")]
+            Self::V4l2Video { .. } => true,
             _ => false,
         }
     }
@@ -891,6 +936,28 @@ impl Picture {
         }
     }
 
+    /// Moves a native V4L2 lease and its metadata out of `self`.
+    #[cfg(target_os = "linux")]
+    pub fn take_v4l2(
+        &mut self,
+    ) -> Option<(crate::native_decode::v4l2_decode::OutputLease, V4l2Meta)> {
+        matches!(self, Self::V4l2Video { .. }).then(|| {
+            match std::mem::replace(self, Self::Taken) {
+                Self::V4l2Video { lease, meta } => (lease, meta),
+                _ => unreachable!(),
+            }
+        })
+    }
+
+    /// The native V4L2 lease, for a presenter that borrows the picture.
+    #[cfg(target_os = "linux")]
+    pub fn v4l2_lease(&self) -> Option<&crate::native_decode::v4l2_decode::OutputLease> {
+        match self {
+            Self::V4l2Video { lease, .. } => Some(lease),
+            _ => None,
+        }
+    }
+
     pub fn is_taken(&self) -> bool {
         matches!(self, Self::Taken)
     }
@@ -903,6 +970,8 @@ impl Picture {
             Self::VkVideo { .. } => "native vulkan video (direct)".into(),
             #[cfg(windows)]
             Self::D3d12Video { .. } => "d3d12va (direct)".into(),
+            #[cfg(target_os = "linux")]
+            Self::V4l2Video { .. } => "v4l2 (direct)".into(),
             Self::GpuPlanes { .. } => "PyroWave GPU planes".into(),
             Self::Taken => "taken".into(),
         }

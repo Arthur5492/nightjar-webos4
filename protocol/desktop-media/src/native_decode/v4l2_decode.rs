@@ -9,11 +9,29 @@
 //! (`V4L2_CAP_VIDEO_M2M_MPLANE`, or capture+output MPLANE), then `VIDIOC_ENUM_FMT` for both
 //! queues. FFmpeg also presets the stream size at open (`avctx->coded_width/height` copied into
 //! both queues), so the driver's first `V4L2_EVENT_SOURCE_CHANGE` is not a reinit; this module
-//! does the same with the parser's coded size. What it deliberately does not do yet is the rest
-//! of the stateful contract: `V4L2_EVENT_SOURCE_CHANGE` handling (a capture-format change
-//! mid-stream needs the capture queue rebuilt), `VIDIOC_DECODER_CMD` drain/flush at EOS, and a
-//! pipeline rung — all follow-ups (see the module report). A driver whose capture format moves
-//! after open will therefore fail the next `S_FMT` check loudly rather than decode garbage.
+//! does the same with the parser's coded size.
+//!
+//! Stateful semantics (the pipeline rung in `stream::pipeline::v4l2_direct` relies on these):
+//! queueing and dequeueing are asynchronous — [`Session::queue_picture`] copies one access
+//! unit to the OUTPUT queue and returns, and pictures come back from
+//! [`Session::next_picture`]/[`Session::try_next_picture`] in display order (the driver
+//! reorders internally; the caller attributes each picture to its access unit by FIFO and
+//! never reorders the presenter queue itself). A lease keeps its capture buffer out of the
+//! driver until it drops, which requeues the buffer.
+//!
+//! Flush is [`Session::flush`]: STREAMOFF both queues, reset the queue accounting for every
+//! buffer not leased to a shown picture, STREAMON and requeue the free capture buffers. It
+//! uses only ioctls this module already defines and asserts (18/19), not `VIDIOC_DECODER_CMD`,
+//! whose `v4l2_decoder_cmd` this module does not define. Stream end (EOS) is closing the
+//! session: dropping it streams off both queues, as the driver drops it at stream end.
+//!
+//! A capture-format change mid-stream (resolution or bit depth moving after open) is not
+//! rebuilt under leased pictures and not hidden: this module subscribes to no events, but
+//! every dequeue first compares a `VIDIOC_G_FMT` capture read with the format latched at
+//! open (poll also wakes on `POLLPRI`, where source-change events arrive); a mismatch is
+//! [`V4l2DecodeError::SourceChanged`], and a capture buffer the driver flags in error fails
+//! the dequeue likewise. The caller refuses the rung visibly (sticky FFmpeg fallback)
+//! instead of decoding garbage or reinitialising silently.
 //!
 //! The pure mapping and queue-accounting parts (fourccs, profile/level control values, capture
 //! buffer counts, DMA-BUF layer layout, [`CaptureLedger`]) are unconditional so they test on any
@@ -156,6 +174,10 @@ pub enum V4l2DecodeError {
     /// the driver): queueing more would overwrite or stall, so the caller drops a lease or
     /// dequeues a picture and retries.
     PipelineFull,
+    /// The capture format moved after open (a mid-stream source change: resolution or
+    /// bit depth). The session is refused visibly by the caller, never silently rebuilt
+    /// under pictures leased from the old format.
+    SourceChanged,
     /// The access unit is larger than the OUTPUT buffer the driver granted.
     AuTooLarge { needed: usize, capacity: usize },
     /// A size computation overflowed.
@@ -170,6 +192,7 @@ impl fmt::Display for V4l2DecodeError {
             Self::Timeout => write!(f, "no decoded picture within {PICTURE_WAIT_MS} ms"),
             Self::BadParams(why) => write!(f, "session parameters refused: {why}"),
             Self::PipelineFull => write!(f, "every driver buffer is queued or leased"),
+            Self::SourceChanged => write!(f, "capture format changed mid-stream (source change)"),
             Self::AuTooLarge { needed, capacity } => {
                 write!(
                     f,
@@ -275,6 +298,65 @@ pub fn dmabuf_layers(
         _ => return None,
     };
     Some([luma_layer, chroma_layer])
+}
+
+/// Whether a capture format read back at dequeue (width, height, pixelformat) differs from
+/// the format latched at open: the source-change decision [`Session::next_picture`] makes
+/// before every `DQBUF` (see the module header). Pure so the decision tests on any host.
+pub fn capture_format_changed(expected: (u32, u32, u32), actual: (u32, u32, u32)) -> bool {
+    expected != actual
+}
+
+/// `DRM_FORMAT_MOD_INVALID` (`crate::dmabuf`): an EXPBUF object names no modifier, so the
+/// descriptor carries the same "driver named none" value a VA-API export without one does.
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+/// Builds the importer's [`crate::dmabuf::Descriptor`] for one leased picture from its
+/// planes (dup'd fd + layout each, in capture-plane order) at coded `width`×`height` with
+/// the driver's aligned capture height (what [`dmabuf_layers`] splits one plane by). Pure:
+/// the presenter (`upload_v4l2`) and its tests build descriptors from fake fds on any host,
+/// while the Linux lease method feeds it the real dup'd fds. `None` for any capture format
+/// or plane count [`dmabuf_layers`] refuses.
+pub fn dmabuf_descriptor(
+    capture: u32,
+    planes: &[(i32, PlaneLayout)],
+    width: u32,
+    height: u32,
+    aligned_height: u32,
+) -> Option<crate::dmabuf::Descriptor> {
+    let layouts: Vec<PlaneLayout> = planes.iter().map(|&(_, layout)| layout).collect();
+    let layers = dmabuf_layers(capture, &layouts, aligned_height)?;
+    if planes.is_empty() || planes.len() > 4 {
+        return None;
+    }
+    let mut descriptor = crate::dmabuf::Descriptor {
+        fourcc: capture,
+        width,
+        height,
+        num_objects: planes.len() as u32,
+        num_layers: layers.len() as u32,
+        ..Default::default()
+    };
+    for (index, &(fd, layout)) in planes.iter().enumerate() {
+        descriptor.objects[index] = crate::dmabuf::Object {
+            fd,
+            size: layout.size,
+            drm_format_modifier: DRM_FORMAT_MOD_INVALID,
+        };
+    }
+    for (index, layer) in layers.iter().enumerate() {
+        if layer.object >= planes.len() {
+            return None;
+        }
+        descriptor.layers[index] = crate::dmabuf::Layer {
+            drm_format: layer.drm_format,
+            num_planes: 1,
+            object_index: [layer.object as u32, 0, 0, 0],
+            offset: [layer.offset, 0, 0, 0],
+            pitch: [layer.pitch, 0, 0, 0],
+        };
+    }
+    Some(descriptor)
 }
 
 /// What the probe found at one `/dev/video*` node: enough to say why it was or was not opened
@@ -393,6 +475,21 @@ impl CaptureLedger {
     /// Frees a leased buffer (its lease dropped); the caller requeues it right after.
     pub fn release(&mut self, index: u32) -> std::result::Result<(), BufferState> {
         self.transition(index, BufferState::Leased, BufferState::Free)
+    }
+
+    /// Flush accounting ([`Session::flush`]): every buffer not leased to a shown picture
+    /// goes back to `Free` for the caller to requeue after STREAMON; leased buffers keep
+    /// their state (their leases still hold the picture, and their drops requeue them).
+    /// Returns how many buffers were reset.
+    pub fn reset_unleased(&mut self) -> usize {
+        let mut reset = 0;
+        for state in &mut self.states {
+            if *state != BufferState::Leased {
+                *state = BufferState::Free;
+                reset += 1;
+            }
+        }
+        reset
     }
 
     fn transition(
@@ -923,6 +1020,9 @@ mod linux {
         encoded: u32,
         capture: u32,
         capture_height: u32,
+        /// (width, height, pixelformat) the capture queue was granted at open; a dequeue
+        /// whose `VIDIOC_G_FMT` differs is a source change (see the module header).
+        expected_capture: (u32, u32, u32),
         num_planes: usize,
         outputs: Vec<OutputBuffer>,
         captures: Vec<CaptureBuffer>,
@@ -1220,6 +1320,21 @@ mod linux {
             let layouts: Vec<PlaneLayout> = self.planes.iter().map(|plane| plane.layout).collect();
             dmabuf_layers(self.inner.capture, &layouts, self.inner.capture_height)
         }
+
+        /// The importer's descriptor for this picture (see [`dmabuf_descriptor`]): the
+        /// dup'd fds stay this lease's, so the descriptor is only valid while it lives.
+        pub fn descriptor(&self) -> Option<crate::dmabuf::Descriptor> {
+            let planes: Vec<(i32, PlaneLayout)> =
+                self.planes.iter().map(|plane| (plane.fd, plane.layout)).collect();
+            let (width, height) = self.coded_size();
+            dmabuf_descriptor(
+                self.inner.capture,
+                &planes,
+                width,
+                height,
+                self.inner.capture_height,
+            )
+        }
     }
 
     impl Drop for OutputLease {
@@ -1327,6 +1442,7 @@ mod linux {
                 path: path.to_owned(),
                 generation: next_session_generation(),
                 capture_height: coded_height,
+                expected_capture: (0, 0, 0),
                 params,
                 encoded,
                 capture,
@@ -1365,7 +1481,7 @@ mod linux {
                 let mp = capture_fmt;
                 (mp.width, mp.height, usize::from(mp.num_planes.max(1)))
             };
-            let _ = cap_width;
+            inner.expected_capture = (cap_width, cap_height, capture);
             inner.capture_height = cap_height;
             inner.num_planes = num_planes;
             let capture_count = inner.reqbufs(
@@ -1565,10 +1681,58 @@ mod linux {
                 .qbuf_output(&mut state, index, au.len() as u32, timestamp_us)
         }
 
+        /// Flushes the decoder: STREAMOFF both queues (in-flight decode is discarded),
+        /// resets the queue accounting for every buffer not leased to a shown picture,
+        /// STREAMONs again and requeues those capture buffers. Leased buffers stay leased
+        /// (their pictures are on screen) and requeue on lease drop as usual. A parameter
+        /// change at the same capture format flushes this way; a capture-format change
+        /// does not (see [`V4l2DecodeError::SourceChanged`]).
+        pub fn flush(&self) -> Result<()> {
+            let _guard = self
+                .inner
+                .io_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.inner.stream(BUF_TYPE_CAPTURE_MPLANE, false)?;
+            self.inner.stream(BUF_TYPE_OUTPUT_MPLANE, false)?;
+            state.ledger.reset_unleased();
+            state.output_in_driver.iter_mut().for_each(|in_driver| *in_driver = false);
+            state.output_free = (0..state.output_in_driver.len() as u32).collect();
+            self.inner.stream(BUF_TYPE_CAPTURE_MPLANE, true)?;
+            self.inner.stream(BUF_TYPE_OUTPUT_MPLANE, true)?;
+            for index in 0..self.inner.captures.len() as u32 {
+                if state.ledger.state(index) == Some(BufferState::Free) {
+                    self.inner.qbuf_capture(&mut state, index)?;
+                }
+            }
+            Ok(())
+        }
+
         /// Waits up to [`PICTURE_WAIT_MS`] for a finished capture buffer and leases it.
         /// `PipelineFull` when every capture buffer is leased (nothing is in the driver),
         /// `Timeout` when the driver produced nothing in time.
         pub fn next_picture(&self) -> Result<DecodedPicture> {
+            self.dequeue(PICTURE_WAIT_MS)
+        }
+
+        /// Non-blocking form of [`Session::next_picture`] for the asynchronous pipeline
+        /// submit: `Ok(None)` when no capture buffer has finished yet (or every one is
+        /// leased), so the caller drains what is ready after each queued access unit
+        /// instead of blocking the decoder thread through the reorder delay.
+        pub fn try_next_picture(&self) -> Result<Option<DecodedPicture>> {
+            match self.dequeue(0) {
+                Ok(picture) => Ok(Some(picture)),
+                Err(V4l2DecodeError::Timeout | V4l2DecodeError::PipelineFull) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+
+        fn dequeue(&self, timeout_ms: i32) -> Result<DecodedPicture> {
             let _guard = self
                 .inner
                 .io_lock
@@ -1584,11 +1748,13 @@ mod linux {
             }
             let mut pfd = libc::pollfd {
                 fd: self.inner.fd().as_raw_fd(),
-                events: libc::POLLIN,
+                // POLLPRI too: that is where a source-change event wakes the fd (this
+                // module subscribes to no events; the G_FMT check below is the detection).
+                events: libc::POLLIN | libc::POLLPRI,
                 revents: 0,
             };
             // SAFETY: `pfd` is a live pollfd for this session's fd.
-            let rc = unsafe { libc::poll(&mut pfd, 1, PICTURE_WAIT_MS) };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             if rc == 0 {
                 return Err(V4l2DecodeError::Timeout);
             }
@@ -1600,6 +1766,26 @@ mod linux {
                     i32::from(libc::EIO),
                     "poll capture queue",
                 ));
+            }
+            // Source-change detection before the DQBUF hands out a buffer: the capture
+            // format read back must still be the one latched at open. A driver that
+            // cannot answer G_FMT mid-stream just skips the check (its DQBUF error flag
+            // below still refuses the picture visibly).
+            let mut fmt = Format::default();
+            fmt.buf_type = BUF_TYPE_CAPTURE_MPLANE;
+            // SAFETY: `fmt` is a live v4l2_format for VIDIOC_G_FMT on this fd.
+            if unsafe { ioctl(self.inner.fd(), VIDIOC_G_FMT, &mut fmt, "VIDIOC_G_FMT capture") }
+                .is_ok()
+                && capture_format_changed(
+                    self.inner.expected_capture,
+                    (fmt.pix_mp.width, fmt.pix_mp.height, fmt.pix_mp.pixelformat),
+                )
+            {
+                return Err(V4l2DecodeError::SourceChanged);
+            }
+            if pfd.revents & libc::POLLIN == 0 {
+                // Woken without a finished buffer (a priority event): nothing to lease yet.
+                return Err(V4l2DecodeError::Timeout);
             }
 
             let mut planes = vec![Plane::default(); self.inner.num_planes];
@@ -1993,5 +2179,59 @@ mod tests {
         }
         .validate()
         .map(|_| ())
+    }
+
+    #[test]
+    fn source_change_is_any_capture_format_mismatch() {
+        let expected = (1920, 1080, PIX_FMT_NV12);
+        assert!(!capture_format_changed(expected, (1920, 1080, PIX_FMT_NV12)));
+        assert!(capture_format_changed(expected, (1280, 720, PIX_FMT_NV12)), "resolution moved");
+        assert!(capture_format_changed(expected, (1920, 1080, PIX_FMT_P010)), "bit depth moved");
+        assert!(capture_format_changed(expected, (0, 0, 0)), "a zeroed read-back is a change, not a match");
+    }
+
+    #[test]
+    fn flush_resets_every_buffer_but_the_leased_ones() {
+        let mut ledger = CaptureLedger::new(4);
+        for index in 0..4 {
+            assert!(ledger.mark_queued(index).is_ok());
+        }
+        assert!(ledger.mark_leased(1).is_ok());
+        assert!(ledger.mark_leased(3).is_ok());
+        assert_eq!(ledger.reset_unleased(), 2, "the two driver-owned buffers reset");
+        assert_eq!(ledger.free_count(), 2);
+        assert_eq!(ledger.leased_count(), 2, "shown pictures keep their buffers");
+        assert_eq!(ledger.state(1), Some(BufferState::Leased));
+        assert!(ledger.mark_queued(0).is_ok(), "a reset buffer queues again after STREAMON");
+        assert_eq!(ledger.reset_unleased(), 2, "re-flushing already-free buffers still counts them free");
+    }
+
+    #[test]
+    fn dmabuf_descriptor_carries_the_lease_planes_and_layers() {
+        // One-plane NV12: both layers in object 0, chroma after the luma rows.
+        let one = [(7, PlaneLayout { offset: 0, stride: 2048, size: 2048 * 1088 * 3 / 2 })];
+        let descriptor = dmabuf_descriptor(PIX_FMT_NV12, &one, 1920, 1080, 1088).unwrap();
+        assert_eq!(descriptor.fourcc, PIX_FMT_NV12);
+        assert_eq!((descriptor.width, descriptor.height), (1920, 1080));
+        assert_eq!(descriptor.num_objects, 1);
+        assert_eq!(descriptor.objects[0].fd, 7);
+        assert_eq!(crate::dmabuf::check_nv12_layers(&descriptor), Ok(()), "the EGL importer takes this descriptor");
+        assert_eq!(descriptor.layers[1].offset[0], 2048 * 1088);
+
+        // Two-plane P010: one object per plane, R16/GR32 layers (the importer still
+        // refuses those layers today; the descriptor conversion itself is faithful).
+        let two = [
+            (8, PlaneLayout { offset: 0, stride: 3840, size: 3840 * 1088 }),
+            (9, PlaneLayout { offset: 0, stride: 3840, size: 3840 * 544 }),
+        ];
+        let descriptor = dmabuf_descriptor(PIX_FMT_P010, &two, 1920, 1080, 1088).unwrap();
+        assert_eq!(descriptor.num_objects, 2);
+        assert_eq!((descriptor.objects[0].fd, descriptor.objects[1].fd), (8, 9));
+        assert_eq!(descriptor.layers[0].drm_format, DRM_FORMAT_R16);
+        assert_eq!(descriptor.layers[1].object_index[0], 1);
+        assert!(crate::dmabuf::check_nv12_layers(&descriptor).is_err(), "P010 layers are not imported yet");
+
+        assert!(dmabuf_descriptor(fourcc(b"YUYV"), &one, 1920, 1080, 1088).is_none());
+        assert!(dmabuf_descriptor(PIX_FMT_NV12, &[], 1920, 1080, 1088).is_none());
     }
 }
