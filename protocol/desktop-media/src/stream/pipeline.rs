@@ -1017,7 +1017,11 @@ impl Decoder {
             ) {
                 // The session opens on the first access unit in `d3d12_direct`; the name
                 // is already the native decoder's.
-                let name = "h264 d3d12va (direct)".to_owned();
+                let name = match native_codec {
+                    NativeCodec::Hevc => "hevc d3d12va (direct)".to_owned(),
+                    NativeCodec::Av1 => "av1 d3d12va (direct)".to_owned(),
+                    _ => "h264 d3d12va (direct)".to_owned(),
+                };
                 eprintln!("nightjar: video decoder {name}");
                 *lock(&self.shared.decoder_name) = name;
                 *lock(&self.shared.packed_from_memory) = None;
@@ -1033,8 +1037,11 @@ impl Decoder {
                 return Ok(());
             }
             if env_on
-                && native_codec == NativeCodec::H264
-                && !ten_bit
+                && matches!(
+                    native_codec,
+                    NativeCodec::H264 | NativeCodec::Hevc | NativeCodec::Av1
+                )
+                && (!ten_bit || matches!(native_codec, NativeCodec::Hevc | NativeCodec::Av1))
                 && !chroma444
                 && setup.chroma_packing == 0
                 && !self.d3d12_refused
