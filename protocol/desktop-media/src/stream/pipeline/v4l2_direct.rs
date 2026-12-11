@@ -70,6 +70,16 @@ pub(super) fn is_hlg_transfer(transfer: Option<u32>) -> bool {
     transfer == Some(HLG_TRANSFER_CHARACTERISTICS)
 }
 
+/// The `color_trc` a V4L2 picture's meta carries for its parsed VUI transfer
+/// (mirroring the D3D12 rung): the signalled value, or 0 (unspecified) when the
+/// bitstream describes no colour. Carrying the real value keeps the presenter's
+/// HLG backstop (`hdr && color_trc == TRC_HLG`) reachable; the per-AU HLG refusal
+/// in `submit_frame_linux` is unchanged and fires first.
+#[allow(dead_code)]
+pub(super) fn meta_color_trc(transfer: Option<u32>) -> i32 {
+    transfer.map_or(0, |t| t as i32)
+}
+
 /// Arms the silent-stall clock unless it is already armed: the first submit that
 /// cannot produce output starts the 1.5 s bound, later ones do not restart it (the
 /// `vk_direct` semantics). Pure so the arming rule tests on any host.
@@ -191,6 +201,29 @@ unsafe impl Send for SendHevcParser {}
 enum Parsed {
     H264(crate::native_decode::PictureInfo),
     Hevc(crate::native_decode::HevcPictureInfo),
+}
+
+/// The parsed access unit's signalled transfer characteristics, when its colour
+/// description is present: the rung's only HLG/colour-transfer source (the
+/// negotiated `VideoSetup` carries none), used for the per-AU HLG refusal and
+/// carried into each picture's meta at drain time.
+#[cfg(target_os = "linux")]
+fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
+    match parsed {
+        Parsed::H264(info) => info
+            .params
+            .h264
+            .as_ref()
+            .and_then(|h264| h264.vui.as_ref())
+            .and_then(|vui| {
+                vui.colour_description_present_flag
+                    .then_some(u32::from(vui.transfer_characteristics))
+            }),
+        Parsed::Hevc(info) => info.params.vui.as_ref().and_then(|vui| {
+            vui.colour_description_present_flag
+                .then_some(vui.transfer_characteristics)
+        }),
+    }
 }
 
 /// An access unit queued on the OUTPUT queue and not yet matched by a dequeued
@@ -331,25 +364,12 @@ impl V4l2Direct {
             }
         };
         // HLG is refused here, before any session opens: the DMA-BUF presenter import
-        // has no HLG route (`upload_v4l2`'s HLG check reads the meta transfer this
-        // driver leaves unspecified, so the rung must name it from the parsed VUI).
-        // The negotiated `VideoSetup` carries no transfer characteristic, so the first
-        // AU's parser VUI is the source. Refusal is the sticky FFmpeg fallback.
-        let transfer_characteristics = match &parsed {
-            Parsed::H264(info) => info
-                .params
-                .h264
-                .as_ref()
-                .and_then(|h264| h264.vui.as_ref())
-                .and_then(|vui| {
-                    vui.colour_description_present_flag
-                        .then_some(u32::from(vui.transfer_characteristics))
-                }),
-            Parsed::Hevc(info) => info.params.vui.as_ref().and_then(|vui| {
-                vui.colour_description_present_flag
-                    .then_some(vui.transfer_characteristics)
-            }),
-        };
+        // has no HLG route. The negotiated `VideoSetup` carries no transfer
+        // characteristic, so the AU's parser VUI is the source. Refusal is the sticky
+        // FFmpeg fallback. (The parsed transfer also rides each picture's meta at
+        // drain time via `meta_color_trc`, keeping the presenter's HLG backstop
+        // reachable; this refusal stays first.)
+        let transfer_characteristics = parsed_transfer_characteristics(&parsed);
         if is_hlg_transfer(transfer_characteristics) {
             self.shared
                 .counters
@@ -538,22 +558,25 @@ impl V4l2Direct {
             self.stall_since_us = None;
             decoded_any = true;
 
-            let (p_display_w, p_display_h, p_coded_w, p_coded_h, sei) = match &pending.parsed {
-                Parsed::H264(info) => (
-                    info.params.display_width,
-                    info.params.display_height,
-                    info.params.coded_width,
-                    info.params.coded_height,
-                    &info.sei,
-                ),
-                Parsed::Hevc(info) => (
-                    info.params.display_width,
-                    info.params.display_height,
-                    info.params.coded_width,
-                    info.params.coded_height,
-                    &info.sei,
-                ),
-            };
+            let (p_display_w, p_display_h, p_coded_w, p_coded_h, sei, transfer) =
+                match &pending.parsed {
+                    Parsed::H264(info) => (
+                        info.params.display_width,
+                        info.params.display_height,
+                        info.params.coded_width,
+                        info.params.coded_height,
+                        &info.sei,
+                        parsed_transfer_characteristics(&pending.parsed),
+                    ),
+                    Parsed::Hevc(info) => (
+                        info.params.display_width,
+                        info.params.display_height,
+                        info.params.coded_width,
+                        info.params.coded_height,
+                        &info.sei,
+                        parsed_transfer_characteristics(&pending.parsed),
+                    ),
+                };
             let setup = self.setup;
             let pts = (i64::from(pending.number) << 32) | i64::from(pending.rtp);
             let (width, height) = (
@@ -587,7 +610,9 @@ impl V4l2Direct {
                 } else {
                     1
                 },
-                color_trc: 0,
+                // The AU's parsed VUI transfer (HLG already refused at submit), so
+                // the presenter's HLG backstop can fire; undescribed reads as 0.
+                color_trc: meta_color_trc(transfer),
                 centred_chroma: false,
                 hdr10_plus_peak: sei.hdr10_plus_peak,
                 dolby_vision: sei.dolby_vision,
@@ -788,6 +813,22 @@ mod tests {
     #[test]
     fn stall_bound_is_the_shared_one_and_a_half_seconds() {
         assert_eq!(SILENT_STALL_US, 1_500_000);
+    }
+
+    #[test]
+    fn meta_color_trc_carries_the_parsed_transfer() {
+        assert_eq!(
+            meta_color_trc(Some(18)),
+            18,
+            "HLG stays 18 so the presenter's HLG backstop (hdr && color_trc==TRC_HLG) can fire"
+        );
+        assert_eq!(meta_color_trc(Some(16)), 16, "PQ transfer 16");
+        assert_eq!(meta_color_trc(Some(1)), 1, "BT.709 transfer 1");
+        assert_eq!(
+            meta_color_trc(None),
+            0,
+            "no colour description reads as unspecified, as before"
+        );
     }
 
     #[test]
