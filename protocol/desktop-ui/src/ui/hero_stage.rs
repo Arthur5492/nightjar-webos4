@@ -404,11 +404,10 @@ impl Launcher {
                     Some(art::Source::Hero(texture.id(), texture.size_vec2()))
                 }
                 Some(Art::Missing) | None => {
-                    let pair = nightjar_policy::tile::tile_pair(
-                        nightjar_policy::tile::title_hash(&hero.title),
-                    );
+                    let hash = nightjar_policy::tile::title_hash(&hero.title);
+                    let pair = nightjar_policy::tile::tile_pair(hash);
                     let (top, bottom) = super::cards::tile_colors(pair);
-                    Some(art::Source::Tile(top, bottom))
+                    Some(art::Source::Tile(top, bottom, hash))
                 }
                 Some(Art::Loading | Art::Dropped) => None,
             },
