@@ -22,7 +22,7 @@
 //!   itself, given `VideoDecodeH265PictureInfoKHR`'s slice-segment offsets (4-byte
 //!   Annex-B start code per slice segment, the `vk_decode` H.264 packing convention)
 //!   plus `StdVideoDecodeH265PictureInfo { PicOrderCntVal, NumDeltaPocsOfRefRpsIdx,
-//!   NumBitsForSTRefPicSetInSlice, RefPicSetStCurrBefore/After/LtCurr masks }`.
+//!   NumBitsForSTRefPicSetInSlice, RefPicSetStCurrBefore/After/LtCurr slot arrays }`.
 //! - `NumBitsForSTRefPicSetInSlice` is derived here only for a non-predicted
 //!   slice-signalled short-term RPS (exact `st_ref_pic_set` ue(v) bit count from the
 //!   resolved deltas). An inter-predicted slice-signalled set cannot be counted —
@@ -1432,19 +1432,62 @@ fn long_term_poc(info: &HevcPictureInfo, index: usize) -> i32 {
     msb_lt + lsb_lt
 }
 
-/// Builds the per-picture std info from its parsed slice header: full POC, the
-/// referenced RPS size, its slice-header bit count (SPS-flag sets count 0), and the
-/// StCurrBefore/StCurrAfter/LtCurr 64-bit masks (bit `k` = the k-th entry of the
-/// combined delta list — negatives first in signalled order, then positives — for the
-/// short-term masks; long-term bits index the combined SPS+slice LT list).
-fn build_std_picture_info(info: &HevcPictureInfo) -> Result<StdVideoDecodeH265PictureInfo> {
-    let set = &info.short_term_ref_pic_set;
-    let num_negative = usize::from(set.num_negative_pics);
-    let num_positive = usize::from(set.num_positive_pics);
-    let num_delta = num_negative + num_positive;
-    if num_delta > 64 || info.used_by_curr_pic_lt.len() > 64 {
-        return bad("HEVC reference set exceeds the 64-bit StdVideo masks");
+/// One `RefPicSetStCurrBefore`/`RefPicSetStCurrAfter`/`RefPicSetLtCurr` array
+/// (`VkVideoDecodeH265PictureInfoKHR`, HEVC §8.3.2 steps 2–3): the DPB slot
+/// index of each used-by-current POC in `pocs` (already used-filtered, in
+/// signalled order), compacted — unused entries take no position — and padded
+/// with `STD_VIDEO_H265_NO_REFERENCE_PICTURE` (0xFF). These are slot indices,
+/// not bitmasks: FFmpeg's `vk_hevc_start_frame` fills them the same way
+/// (0xFF-filled, then the DPB index of each `ST_CURR_BEF`/`ST_CURR_AFT`/
+/// `LT_CURR` list entry). A used POC with no slot refuses
+/// [`VkHevcDecodeError::MissingReference`], exactly as `HevcPocDpb::resolve`
+/// refuses for the same picture; more than 8 used entries refuse `BadParams`
+/// (FFmpeg errors "Too many reference frames" past the 8-entry arrays).
+fn ref_pic_set_slots(dpb: &HevcPocDpb, pocs: impl Iterator<Item = i32>) -> Result<[u8; 8]> {
+    let mut out = [0xFFu8; 8];
+    for (count, poc) in pocs.enumerate() {
+        if count >= out.len() {
+            return bad(
+                "HEVC used-by-current reference list exceeds the 8-entry StdVideo \
+                 RefPicSet arrays",
+            );
+        }
+        let slot = dpb
+            .slot_of(poc)
+            .ok_or(VkHevcDecodeError::MissingReference(poc))?;
+        let slot = u8::try_from(slot).map_err(|_| {
+            VkHevcDecodeError::BadParams(
+                "HEVC DPB slot index does not fit the StdVideo slot arrays",
+            )
+        })?;
+        if slot == 0xFF {
+            return bad(
+                "HEVC DPB slot index 0xFF collides with STD_VIDEO_H265_NO_REFERENCE_PICTURE",
+            );
+        }
+        out[count] = slot;
     }
+    Ok(out)
+}
+
+/// Builds the per-picture std info from its parsed slice header, resolving
+/// the RefPicSet slot arrays against `dpb` (the POC table as of the
+/// pre-`apply` state `decode_picture` resolves against, so listed slots are
+/// the `pReferenceSlots` slot indices of this submit): full POC, its
+/// slice-header bit count (SPS-flag sets count 0), and the
+/// StCurrBefore/StCurrAfter/LtCurr slot arrays ([`ref_pic_set_slots`];
+/// negatives/positives/long-term used entries each compacted in signalled
+/// order). IDR pictures carry all-`NO_REFERENCE` arrays (§8.3.2 derives
+/// empty lists for an IDR), and `NumDeltaPocsOfRefRpsIdx` is 0 for every
+/// accepted picture: FFmpeg sends the referenced SPS set's delta count
+/// there only for a slice-signalled inter-predicted set (the one case this
+/// session refuses below), and 0 for SPS sets and slice-signalled
+/// non-predicted sets alike.
+fn build_std_picture_info(
+    info: &HevcPictureInfo,
+    dpb: &HevcPocDpb,
+) -> Result<StdVideoDecodeH265PictureInfo> {
+    let set = &info.short_term_ref_pic_set;
     // IDR slice headers signal no `st_ref_pic_set` syntax at all, so the count
     // is 0 even when the resolved set is non-empty.
     let num_bits = if info.is_idr || info.short_term_ref_pic_set_sps_flag {
@@ -1457,24 +1500,45 @@ fn build_std_picture_info(info: &HevcPictureInfo) -> Result<StdVideoDecodeH265Pi
     } else {
         st_ref_pic_set_bits(set)?
     };
-    let mut before: u64 = 0;
-    for (index, &used) in set.used_by_curr_pic_s0.iter().enumerate() {
-        if used {
-            before |= 1u64 << index;
-        }
-    }
-    let mut after: u64 = 0;
-    for (index, &used) in set.used_by_curr_pic_s1.iter().enumerate() {
-        if used {
-            after |= 1u64 << (num_negative + index);
-        }
-    }
-    let mut lt_curr: u64 = 0;
-    for (index, &used) in info.used_by_curr_pic_lt.iter().enumerate() {
-        if used {
-            lt_curr |= 1u64 << index;
-        }
-    }
+    let (before, after, lt_curr) = if info.is_idr {
+        ([0xFFu8; 8], [0xFFu8; 8], [0xFFu8; 8])
+    } else {
+        (
+            ref_pic_set_slots(
+                dpb,
+                set.delta_poc_s0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &delta)| {
+                        set.used_by_curr_pic_s0
+                            .get(index)
+                            .copied()
+                            .unwrap_or(false)
+                            .then_some(info.poc + delta)
+                    }),
+            )?,
+            ref_pic_set_slots(
+                dpb,
+                set.delta_poc_s1
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &delta)| {
+                        set.used_by_curr_pic_s1
+                            .get(index)
+                            .copied()
+                            .unwrap_or(false)
+                            .then_some(info.poc + delta)
+                    }),
+            )?,
+            ref_pic_set_slots(
+                dpb,
+                info.used_by_curr_pic_lt
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, &used)| used.then_some(long_term_poc(info, index))),
+            )?,
+        )
+    };
     let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeH265PictureInfoFlags>() };
     flags.set_IrapPicFlag(u32::from(info.is_irap));
     flags.set_IdrPicFlag(u32::from(info.is_idr));
@@ -1485,14 +1549,14 @@ fn build_std_picture_info(info: &HevcPictureInfo) -> Result<StdVideoDecodeH265Pi
         sps_video_parameter_set_id: info.params.video_parameter_set_id,
         pps_seq_parameter_set_id: info.params.sps_id,
         pps_pic_parameter_set_id: info.params.pps_id,
-        NumDeltaPocsOfRefRpsIdx: num_delta as u8,
+        NumDeltaPocsOfRefRpsIdx: 0,
         PicOrderCntVal: info.poc,
         NumBitsForSTRefPicSetInSlice: u16::try_from(num_bits)
             .map_err(|_| VkHevcDecodeError::Overflow)?,
         reserved: 0,
-        RefPicSetStCurrBefore: before.to_le_bytes(),
-        RefPicSetStCurrAfter: after.to_le_bytes(),
-        RefPicSetLtCurr: lt_curr.to_le_bytes(),
+        RefPicSetStCurrBefore: before,
+        RefPicSetStCurrAfter: after,
+        RefPicSetLtCurr: lt_curr,
     })
 }
 
@@ -3177,7 +3241,7 @@ impl Session {
         if fingerprint != self.fingerprint {
             return bad(self.fingerprint.refusal(&fingerprint));
         }
-        let std_picture = build_std_picture_info(info)?;
+        let std_picture = build_std_picture_info(info, &self.poc_dpb)?;
         let refs = self.poc_dpb.resolve(info)?;
         // Reference entries, deduplicated by slot (long-term marks merged),
         // short-term (signalled order) first, then long-term. Checked against
@@ -4396,6 +4460,16 @@ mod tests {
         ));
     }
 
+    /// The expected `RefPicSetStCurr*` array for used POCs: their DPB slots in
+    /// order, padded with `STD_VIDEO_H265_NO_REFERENCE_PICTURE` (0xFF).
+    fn expected_ref_set(dpb: &HevcPocDpb, used_pocs: &[i32]) -> [u8; 8] {
+        let mut out = [0xFFu8; 8];
+        for (index, &poc) in used_pocs.iter().enumerate() {
+            out[index] = dpb.slot_of(poc).expect("used POC is in the DPB") as u8;
+        }
+        out
+    }
+
     /// A synthetic picture info cloned from the clip's AU1 shape (real parameter sets,
     /// mutated picture identity) for the POC-table tests.
     fn poc_info(poc: i32, is_idr: bool, neg: &[i32], pos: &[i32]) -> HevcPictureInfo {
@@ -4586,6 +4660,164 @@ mod tests {
         }
     }
 
+    /// Regression for the laptop HEVC gate (780M, slots=3): hashes 1–2 matched
+    /// FFmpeg and 3–5 diverged. The std RefPicSet arrays were built as 64-bit
+    /// used-bit masks instead of DPB slot indices, so AU2 (the third picture,
+    /// first with two used references) carried `RefPicSetStCurrBefore = [3, 0,
+    /// …]` — slot 3 does not exist in a 3-slot session — and AU1 carried
+    /// `[1, …]`, its own setup slot. Drives the gate shape (30 AUs, 3 slots)
+    /// through resolve + std-info build + apply and pins the first pictures'
+    /// arrays exactly, then asserts the slot invariants for every picture.
+    #[test]
+    fn clip_std_ref_sets_point_at_the_referenced_slots() {
+        const NO_REF: u8 = 0xFF;
+        let samples = clip_samples();
+        let mut parser = HevcParser::new();
+        let mut dpb = HevcPocDpb::new(3);
+        for (index, au) in samples.iter().take(30).enumerate() {
+            let info = parser.parse_access_unit(au).unwrap();
+            let refs = dpb
+                .resolve(&info)
+                .unwrap_or_else(|e| panic!("AU {index} poc {} must resolve: {e}", info.poc));
+            let std_pic = build_std_picture_info(&info, &dpb)
+                .unwrap_or_else(|e| panic!("AU {index} poc {} must build: {e}", info.poc));
+            let set = &info.short_term_ref_pic_set;
+            let used_pocs = |deltas: &[i32], used: &[bool]| -> Vec<i32> {
+                deltas
+                    .iter()
+                    .zip(used.iter())
+                    .filter_map(|(&delta, &used)| used.then_some(info.poc + delta))
+                    .collect()
+            };
+            assert_eq!(
+                std_pic.RefPicSetStCurrBefore,
+                expected_ref_set(
+                    &dpb,
+                    &used_pocs(&set.delta_poc_s0, &set.used_by_curr_pic_s0),
+                ),
+                "AU {index} poc {}: StCurrBefore must carry the used negative \
+                 references' DPB slots",
+                info.poc,
+            );
+            assert_eq!(
+                std_pic.RefPicSetStCurrAfter,
+                expected_ref_set(
+                    &dpb,
+                    &used_pocs(&set.delta_poc_s1, &set.used_by_curr_pic_s1),
+                ),
+                "AU {index} poc {}: StCurrAfter must carry the used positive \
+                 references' DPB slots",
+                info.poc,
+            );
+            let lt_used: Vec<i32> = info
+                .used_by_curr_pic_lt
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &used)| used.then_some(long_term_poc(&info, i)))
+                .collect();
+            assert_eq!(
+                std_pic.RefPicSetLtCurr,
+                expected_ref_set(&dpb, &lt_used),
+                "AU {index} poc {}: LtCurr must carry the used long-term \
+                 references' DPB slots",
+                info.poc,
+            );
+            assert_eq!(
+                std_pic.NumDeltaPocsOfRefRpsIdx, 0,
+                "AU {index} poc {}: slice-signalled non-predicted sets carry no \
+                 referenced-RPS delta count",
+                info.poc,
+            );
+            // The gate's hashed pictures, pinned exactly (slots cycle
+            // 0,1,2,0,1… as the 3-slot pool evicts the lowest POC).
+            match index {
+                0 => assert_eq!(std_pic.RefPicSetStCurrBefore, [NO_REF; 8], "AU0 IDR"),
+                1 => assert_eq!(
+                    std_pic.RefPicSetStCurrBefore,
+                    [0, NO_REF, NO_REF, NO_REF, NO_REF, NO_REF, NO_REF, NO_REF],
+                    "AU1 poc 1 references POC 0 at slot 0 (the mask bug sent [1, 0, …])"
+                ),
+                2 => assert_eq!(
+                    std_pic.RefPicSetStCurrBefore,
+                    [1, 0, NO_REF, NO_REF, NO_REF, NO_REF, NO_REF, NO_REF],
+                    "AU2 poc 2 references POC 1 (slot 1) then POC 0 (slot 0); \
+                     the mask bug sent [3, 0, …], a nonexistent slot"
+                ),
+                3 => assert_eq!(
+                    std_pic.RefPicSetStCurrBefore,
+                    [2, 1, NO_REF, NO_REF, NO_REF, NO_REF, NO_REF, NO_REF],
+                    "AU3 poc 3 references POC 2 (slot 2) then POC 1 (slot 1)"
+                ),
+                4 => assert_eq!(
+                    std_pic.RefPicSetStCurrBefore,
+                    [0, 2, NO_REF, NO_REF, NO_REF, NO_REF, NO_REF, NO_REF],
+                    "AU4 poc 4 references POC 3 (slot 0) then POC 2 (slot 2)"
+                ),
+                _ => {}
+            }
+            let current = dpb.apply(&info, &refs).unwrap();
+            assert_eq!(
+                dpb.slot_of(info.poc),
+                Some(current),
+                "AU {index} poc {}: setup slot is the applied slot",
+                info.poc,
+            );
+            assert!(
+                !refs.iter().any(|reference| reference.slot == current),
+                "AU {index} poc {}: the current picture must never reuse a \
+                 referenced slot",
+                info.poc,
+            );
+        }
+    }
+
+    /// The arrays are compacted slot lists (HEVC §8.3.2 step 2 collects only
+    /// used-by-current POCs), not positions in the full delta list: an unused
+    /// entry takes no slot position in Before, After does not shift by the
+    /// negative count, and an unused long-term entry takes no LtCurr position.
+    #[test]
+    fn std_ref_sets_compact_used_entries_in_signalled_order() {
+        let mut dpb = HevcPocDpb::new(4);
+        for info in [
+            poc_info(0, true, &[], &[]),
+            poc_info(2, false, &[-2], &[]),
+            poc_info(4, false, &[-2, -4], &[]),
+            poc_info(5, false, &[-1, -3, -5], &[]),
+        ] {
+            let refs = dpb.resolve(&info).unwrap();
+            dpb.apply(&info, &refs).unwrap();
+        }
+        // Slots now hold POC 0, 2, 4, 5 at 0, 1, 2, 3.
+        let mut b_pic = poc_info(3, false, &[-1, -3], &[1, 2]);
+        b_pic.short_term_ref_pic_set.used_by_curr_pic_s0 = vec![true, false];
+        b_pic.short_term_ref_pic_set.used_by_curr_pic_s1 = vec![false, true];
+        let std_pic = build_std_picture_info(&b_pic, &dpb).unwrap();
+        assert_eq!(
+            std_pic.RefPicSetStCurrBefore,
+            [1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            "only the used negative (POC 2, slot 1) is listed, 0xFF-padded"
+        );
+        assert_eq!(
+            std_pic.RefPicSetStCurrAfter,
+            [3, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            "the used positive (POC 5, slot 3) is compacted to position 0, \
+             past the unused POC 4 entry"
+        );
+
+        let mut lt_pic = poc_info(6, false, &[], &[]);
+        lt_pic.num_long_term_pics = 2;
+        lt_pic.poc_lsb_lt = vec![0, 4];
+        lt_pic.used_by_curr_pic_lt = vec![false, true];
+        lt_pic.delta_poc_msb_present_flag = vec![false, false];
+        lt_pic.delta_poc_msb_cycle_lt = vec![0, 0];
+        let std_pic = build_std_picture_info(&lt_pic, &dpb).unwrap();
+        assert_eq!(
+            std_pic.RefPicSetLtCurr,
+            [2, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            "only the used long-term entry (POC 4, slot 2) is listed, compacted"
+        );
+    }
+
     #[test]
     fn slice_packing_rebuilds_annex_b_at_phase1_ranges() {
         let (au, info) = first_picture();
@@ -4618,7 +4850,8 @@ mod tests {
     }
 
     #[test]
-    fn std_picture_info_carries_poc_masks_and_bit_count() {
+    fn std_picture_info_carries_slot_indices_and_bit_count() {
+        let (_au0, idr) = picture_at(0);
         let (_au, info) = picture_at(1);
         let set = &info.short_term_ref_pic_set;
         eprintln!(
@@ -4636,11 +4869,19 @@ mod tests {
             info.used_by_curr_pic_lt,
             info.slice_type,
         );
-        let std_pic = build_std_picture_info(&info).unwrap();
+        // AU1 references the AU0 IDR, so seed the DPB with it first (the
+        // pre-apply state `decode_picture` builds the std info against).
+        let mut dpb = HevcPocDpb::new(3);
+        let idr_refs = dpb.resolve(&idr).unwrap();
+        dpb.apply(&idr, &idr_refs).unwrap();
+        let std_pic = build_std_picture_info(&info, &dpb).unwrap();
         assert_eq!(std_pic.PicOrderCntVal, info.poc);
+        // Not the current set's delta count: FFmpeg sends the referenced
+        // SPS set's count only for a slice-signalled inter-predicted set
+        // (refused here), and 0 for SPS and slice non-predicted sets alike.
         assert_eq!(
-            std_pic.NumDeltaPocsOfRefRpsIdx as usize,
-            set.num_negative_pics as usize + set.num_positive_pics as usize
+            std_pic.NumDeltaPocsOfRefRpsIdx, 0,
+            "no referenced-RPS delta count for a non-predicted set"
         );
         if info.short_term_ref_pic_set_sps_flag {
             assert_eq!(
@@ -4654,23 +4895,49 @@ mod tests {
             // AU1's set (one negative delta -1, used): ue(1) + ue(0) + ue(0) + 1 = 3+1+1+1.
             assert_eq!(std_pic.NumBitsForSTRefPicSetInSlice, 6);
         }
-        // Masks: bit k over negatives-then-positives for used entries.
-        let before = u64::from_le_bytes(std_pic.RefPicSetStCurrBefore);
-        let after = u64::from_le_bytes(std_pic.RefPicSetStCurrAfter);
-        for (index, &used) in set.used_by_curr_pic_s0.iter().enumerate() {
-            assert_eq!((before >> index) & 1 == 1, used, "before bit {index}");
-        }
-        for (index, &used) in set.used_by_curr_pic_s1.iter().enumerate() {
-            let bit = set.num_negative_pics as usize + index;
-            assert_eq!((after >> bit) & 1 == 1, used, "after bit {bit}");
-        }
+        // Slot arrays: the DPB slot of each used POC in signalled order,
+        // padded with 0xFF (NO_REFERENCE) — never bitmasks over the RPS.
+        let used_pocs = |deltas: &[i32], used: &[bool]| -> Vec<i32> {
+            deltas
+                .iter()
+                .zip(used.iter())
+                .filter_map(|(&delta, &used)| used.then_some(info.poc + delta))
+                .collect()
+        };
+        assert_eq!(
+            std_pic.RefPicSetStCurrBefore,
+            expected_ref_set(
+                &dpb,
+                &used_pocs(&set.delta_poc_s0, &set.used_by_curr_pic_s0)
+            ),
+            "StCurrBefore carries used negative POCs' slots"
+        );
+        assert_eq!(
+            std_pic.RefPicSetStCurrAfter,
+            expected_ref_set(
+                &dpb,
+                &used_pocs(&set.delta_poc_s1, &set.used_by_curr_pic_s1)
+            ),
+            "StCurrAfter carries used positive POCs' slots"
+        );
+        let lt_used: Vec<i32> = info
+            .used_by_curr_pic_lt
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &used)| used.then_some(long_term_poc(&info, index)))
+            .collect();
+        assert_eq!(
+            std_pic.RefPicSetLtCurr,
+            expected_ref_set(&dpb, &lt_used),
+            "LtCurr carries used long-term POCs' slots"
+        );
         eprintln!(
-            "vk_decode_hevc AU1 std pic: NumBits={} num_delta_pocs={} before={:#x} after={:#x} lt={:#x}",
+            "vk_decode_hevc AU1 std pic: NumBits={} num_delta_pocs={} before={:?} after={:?} lt={:?}",
             std_pic.NumBitsForSTRefPicSetInSlice,
             std_pic.NumDeltaPocsOfRefRpsIdx,
-            before,
-            after,
-            u64::from_le_bytes(std_pic.RefPicSetLtCurr),
+            std_pic.RefPicSetStCurrBefore,
+            std_pic.RefPicSetStCurrAfter,
+            std_pic.RefPicSetLtCurr,
         );
     }
 
@@ -4681,7 +4948,7 @@ mod tests {
         info.short_term_ref_pic_set
             .inter_ref_pic_set_prediction_flag = true;
         assert!(matches!(
-            build_std_picture_info(&info),
+            build_std_picture_info(&info, &HevcPocDpb::new(3)),
             Err(VkHevcDecodeError::BadParams(_))
         ));
     }
@@ -4783,11 +5050,17 @@ mod tests {
         info.short_term_ref_pic_set_sps_flag = false;
         info.short_term_ref_pic_set
             .inter_ref_pic_set_prediction_flag = false;
-        let std_pic = build_std_picture_info(&info).unwrap();
+        let std_pic = build_std_picture_info(&info, &HevcPocDpb::new(3)).unwrap();
         assert_eq!(
             std_pic.NumBitsForSTRefPicSetInSlice, 0,
             "IDR signals no st_ref_pic_set syntax"
         );
+        assert_eq!(
+            std_pic.RefPicSetStCurrBefore, [0xFFu8; 8],
+            "IDR derives empty reference lists"
+        );
+        assert_eq!(std_pic.RefPicSetStCurrAfter, [0xFFu8; 8]);
+        assert_eq!(std_pic.RefPicSetLtCurr, [0xFFu8; 8]);
     }
 
     #[test]
