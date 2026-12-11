@@ -23,11 +23,15 @@
 //!   Annex-B start code per slice segment, the `vk_decode` H.264 packing convention)
 //!   plus `StdVideoDecodeH265PictureInfo { PicOrderCntVal, NumDeltaPocsOfRefRpsIdx,
 //!   NumBitsForSTRefPicSetInSlice, RefPicSetStCurrBefore/After/LtCurr slot arrays }`.
-//! - `NumBitsForSTRefPicSetInSlice` is derived here only for a non-predicted
-//!   slice-signalled short-term RPS (exact `st_ref_pic_set` ue(v) bit count from the
-//!   resolved deltas). An inter-predicted slice-signalled set cannot be counted —
-//!   the per-entry `use_delta_flag` bits are not mirrored by the HEVC parser — so
-//!   that sub-case refuses `BadParams` rather than guessing the count.
+//! - `NumBitsForSTRefPicSetInSlice` is derived here for slice-signalled
+//!   short-term RPSs: a non-predicted set counts its exact `st_ref_pic_set`
+//!   ue(v) bits from the resolved deltas, an inter-predicted set counts the
+//!   inter-prediction bits plus one used-by-current bit per referenced
+//!   position and a `use_delta_flag` bit wherever the mirrored
+//!   `used_by_curr_pic_flag` is clear (the parser reconstructs both per-entry
+//!   flags from cros's resolved deltas; see `hevc.rs`). A predicted set whose
+//!   mirror flags are missing or inconsistent (directly-built picture info)
+//!   still refuses `BadParams` rather than guessing the count.
 //! - Scaling lists are handed over resolved exactly when the corresponding
 //!   `*_scaling_list_data_present_flag` is set (SPS lists when the SPS signals
 //!   data, PPS lists only when the PPS signals data); otherwise the pointers
@@ -44,17 +48,18 @@
 //!   never affect decoded pixels, the same driver-defaults treatment the
 //!   H.264 path gives unmirrored VUI HRD sets.
 //! - Short-term RPS conversion hands the driver the resolved cumulative deltas as
-//!   explicit `delta_poc_s*_minus1` differences with `use_delta_flag = 0` (every entry
-//!   explicit), preserving the signalled `inter_ref_pic_set_prediction_flag`,
-//!   `delta_idx_minus1`, sign and `abs_delta_rps_minus1`. That encoding is only
-//!   derivable for non-predicted sets: an inter-predicted set's included
-//!   entries must derive `use_delta_flag = 1` from the referenced set, and
-//!   cros-codecs discards those bits during parsing (its `ShortTermRefPicSet`
-//!   carries no per-entry flags), so SPS sets with
-//!   `inter_ref_pic_set_prediction_flag` refuse at open (`open_params`) rather
-//!   than reaching the driver in a shape it would derive differently.
-//!   Mirroring the bits properly needs a `use_delta_flag` field on
-//!   `HevcShortTermRefPicSet` (`types.rs`) threaded through `hevc.rs`.
+//!   explicit `delta_poc_s*_minus1` differences, preserving the signalled
+//!   `inter_ref_pic_set_prediction_flag`, `delta_idx_minus1`, sign and
+//!   `abs_delta_rps_minus1`. cros-codecs discards the per-entry
+//!   `used_by_curr_pic_flag`/`use_delta_flag` bits of an inter-predicted set
+//!   during parsing, so the parser reconstructs them from the resolved deltas
+//!   against the referenced set (`hevc.rs`) and this conversion mirrors them
+//!   into the std bitmasks over the referenced set's positions (§7.4.8), with
+//!   the derived-entry `used_by_curr_pic_s*_flag` masks alongside. A predicted
+//!   set whose mirror flags are missing or inconsistent (directly-built
+//!   params) refuses here rather than reaching the driver in a shape it would
+//!   derive differently; an explicit set carrying stray reference flags
+//!   refuses likewise.
 //! - `pic_output_flag` clear pictures are decoded and submitted as
 //!   references exactly like presented ones, but `decode_picture` returns
 //!   `Ok(None)` for them (no lease): the output slot returns to the pool
@@ -202,11 +207,11 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T> {
 
 /// The session-parameter checks every open runs first: 8- or 10-bit 4:2:0 at one depth
 /// for luma and chroma (the presenter samples the two-plane image of that depth; other
-/// depths and chroma are refused, never copied), no separate colour planes, no
-/// inter-predicted SPS short-term sets (their `use_delta_flag` bits are not
-/// mirrored), no SPS long-term pictures (past cros's [16] slice arrays), and a
-/// usable DPB size (the largest `max_dec_pic_buffering` over the signalled
-/// sub-layers).
+/// depths and chroma are refused, never copied), no separate colour planes,
+/// inter-predicted SPS short-term sets are handed over with their reconstructed
+/// per-reference flags (see the module header), SPS long-term counts past the
+/// std 32-entry array refuse, and a usable DPB size (the largest
+/// `max_dec_pic_buffering` over the signalled sub-layers).
 fn open_params(params: &HevcParams) -> Result<(vk::Extent2D, u32)> {
     let depth_ok = matches!(
         (params.bit_depth_luma_minus8, params.bit_depth_chroma_minus8),
@@ -225,17 +230,6 @@ fn open_params(params: &HevcParams) -> Result<(vk::Extent2D, u32)> {
         return bad(
             "HEVC separate_colour_plane_flag streams refuse in the native Vulkan \
              session (the session and presenter assume one packed 4:2:0 image)",
-        );
-    }
-    if params
-        .short_term_ref_pic_sets
-        .iter()
-        .any(|set| set.inter_ref_pic_set_prediction_flag)
-    {
-        return bad(
-            "SPS inter-predicted short-term RPS refuses in the native Vulkan session \
-             (the parser does not mirror the per-entry use_delta_flag bits, so the \
-             Std set cannot be handed over without the driver deriving it differently)",
         );
     }
     if params.long_term_ref_pics_present_flag {
@@ -718,8 +712,14 @@ fn delta_poc_minus1s(deltas: &[i32], positive: bool) -> Result<Vec<u16>> {
     Ok(out)
 }
 
-/// One resolved `HevcShortTermRefPicSet` into its std shape (explicit deltas for every
-/// entry, `use_delta_flag = 0`; see the module header).
+/// One resolved `HevcShortTermRefPicSet` into its std shape: the resolved
+/// cumulative deltas as explicit `delta_poc_s*_minus1` differences and the
+/// derived-entry used masks for every set; for an inter-predicted set the
+/// reconstructed per-reference `used_by_curr_pic_flag`/`use_delta_flag`
+/// bitmasks over the referenced set's positions (§7.4.8) replace the unified
+/// derived-entry used mask (see the module header). A predicted set without
+/// consistent mirror flags, an explicit set carrying stray reference flags,
+/// or any mask bit past the std `u16` masks refuses `BadParams`.
 fn to_std_short_term_ref_set(
     src: &HevcShortTermRefPicSet,
 ) -> Result<StdVideoH265ShortTermRefPicSet> {
@@ -735,15 +735,74 @@ fn to_std_short_term_ref_set(
     {
         return bad("HEVC short-term RPS mirror vectors disagree with its entry counts");
     }
+    // Builds a std `u16` bitmask from per-entry flags, refusing any set bit
+    // at an index the mask cannot carry instead of truncating it away.
+    let to_mask = |flags: &[bool], what: &'static str| -> Result<u16> {
+        let mut mask: u32 = 0;
+        for (index, &set) in flags.iter().enumerate() {
+            if set {
+                if index >= 16 {
+                    return bad(what);
+                }
+                mask |= 1 << index;
+            }
+        }
+        Ok(mask as u16)
+    };
+    let (use_delta_flag, used_by_curr_pic_flag) = if src.inter_ref_pic_set_prediction_flag {
+        if src.use_delta_flag.is_empty()
+            || src.use_delta_flag.len() != src.used_by_curr_pic_flag.len()
+        {
+            return bad(
+                "HEVC inter-predicted short-term RPS mirror flags are missing or \
+                 inconsistent (cannot build the StdVideoH265 set)",
+            );
+        }
+        (
+            to_mask(
+                &src.use_delta_flag,
+                "HEVC inter-predicted short-term RPS use_delta_flag exceeds the \
+                 StdVideoH265 u16 bitmask",
+            )?,
+            to_mask(
+                &src.used_by_curr_pic_flag,
+                "HEVC inter-predicted short-term RPS used_by_curr_pic_flag exceeds \
+                 the StdVideoH265 u16 bitmask",
+            )?,
+        )
+    } else {
+        if !src.use_delta_flag.is_empty() || !src.used_by_curr_pic_flag.is_empty() {
+            return bad(
+                "HEVC explicit short-term RPS carries stray per-reference flags \
+                 (cannot build the StdVideoH265 set)",
+            );
+        }
+        // Unified derived-entry mask: negatives low, positives above them.
+        let mut unified = vec![false; num_negative + num_positive];
+        for (index, &used) in src.used_by_curr_pic_s0.iter().enumerate() {
+            unified[index] = used;
+        }
+        for (index, &used) in src.used_by_curr_pic_s1.iter().enumerate() {
+            unified[num_negative + index] = used;
+        }
+        (
+            0,
+            to_mask(
+                &unified,
+                "HEVC short-term RPS used_by_curr_pic_flag exceeds the \
+                 StdVideoH265 u16 bitmask",
+            )?,
+        )
+    };
     let mut flags = unsafe { std::mem::zeroed::<StdVideoH265ShortTermRefPicSetFlags>() };
     flags.set_inter_ref_pic_set_prediction_flag(u32::from(src.inter_ref_pic_set_prediction_flag));
     flags.set_delta_rps_sign(u32::from(src.delta_rps_sign));
     let mut std_set = StdVideoH265ShortTermRefPicSet {
         flags,
         delta_idx_minus1: u32::from(src.delta_idx_minus1),
-        use_delta_flag: 0,
+        use_delta_flag,
         abs_delta_rps_minus1: src.abs_delta_rps_minus1,
-        used_by_curr_pic_flag: 0,
+        used_by_curr_pic_flag,
         used_by_curr_pic_s0_flag: 0,
         used_by_curr_pic_s1_flag: 0,
         reserved1: 0,
@@ -757,13 +816,11 @@ fn to_std_short_term_ref_set(
     for (index, &used) in src.used_by_curr_pic_s0.iter().enumerate() {
         if used {
             std_set.used_by_curr_pic_s0_flag |= 1 << index;
-            std_set.used_by_curr_pic_flag |= 1 << index;
         }
     }
     for (index, &used) in src.used_by_curr_pic_s1.iter().enumerate() {
         if used {
             std_set.used_by_curr_pic_s1_flag |= 1 << index;
-            std_set.used_by_curr_pic_flag |= 1 << (num_negative + index);
         }
     }
     for (index, value) in delta_poc_minus1s(&src.delta_poc_s0, false)?
@@ -1405,6 +1462,85 @@ fn st_ref_pic_set_bits(set: &HevcShortTermRefPicSet) -> Result<u32> {
     Ok(bits)
 }
 
+/// Bit length of an inter-predicted slice-signalled `st_ref_pic_set( )` plus
+/// the referenced SPS set's `NumDeltaPocs` (for
+/// `NumDeltaPocsOfRefRpsIdx`): the inter-prediction bit, `ue(delta_idx_minus1)`,
+/// the sign bit, `ue(abs_delta_rps_minus1)`, then per referenced position one
+/// used-by-current bit and — where that bit is clear — one `use_delta_flag`
+/// bit, all counted from the parser-reconstructed mirror flags. A missing
+/// referenced SPS set, or mirror flags that do not cover exactly the
+/// referenced set's positions, refuses `BadParams`.
+fn predicted_st_ref_pic_set_bits(info: &HevcPictureInfo) -> Result<(u32, u32)> {
+    let set = &info.short_term_ref_pic_set;
+    if info.params.num_short_term_ref_pic_sets == 0
+        || set.use_delta_flag.is_empty()
+        || set.use_delta_flag.len() != set.used_by_curr_pic_flag.len()
+    {
+        return bad(
+            "slice-signalled inter-predicted short-term RPS mirror flags are missing \
+             (NumBitsForSTRefPicSetInSlice cannot be derived)",
+        );
+    }
+    let ref_idx = u32::from(info.curr_rps_idx)
+        .checked_sub(u32::from(set.delta_idx_minus1) + 1)
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| info.params.short_term_ref_pic_sets.get(index))
+        .ok_or(VkHevcDecodeError::BadParams(
+            "slice-signalled inter-predicted short-term RPS references a missing SPS \
+             short-term set (NumBitsForSTRefPicSetInSlice cannot be derived)",
+        ))?;
+    if set.use_delta_flag.len() != ref_idx.num_delta_pocs as usize + 1 {
+        return bad(
+            "slice-signalled inter-predicted short-term RPS mirror flags do not cover \
+             the referenced set's positions (NumBitsForSTRefPicSetInSlice cannot be \
+             derived)",
+        );
+    }
+    let mut bits = 1
+        + ue_bits(u32::from(set.delta_idx_minus1))
+        + 1
+        + ue_bits(u32::from(set.abs_delta_rps_minus1));
+    for &used in &set.used_by_curr_pic_flag {
+        bits += 1 + u32::from(!used);
+    }
+    Ok((bits, ref_idx.num_delta_pocs))
+}
+
+/// The LSB of long-term entry `index` for `info`: for an SPS-indexed entry
+/// (`index < num_long_term_sps`) the SPS array value at `lt_idx_sps[index]`
+/// (HEVC §7.4.8 derives `PocLsbLt` exactly there, and parser-built pictures
+/// already carry the same value in `poc_lsb_lt`), falling back to the
+/// picture's signalled array when the SPS index cannot be resolved.
+fn long_term_lsb_lt(info: &HevcPictureInfo, index: usize) -> i32 {
+    if index < usize::from(info.num_long_term_sps)
+        && let Some(&sps_idx) = info.lt_idx_sps.get(index)
+        && let Some(&lsb) = info.params.lt_ref_pic_poc_lsb_sps.get(usize::from(sps_idx))
+    {
+        return lsb as i32;
+    }
+    info.poc_lsb_lt.get(index).copied().unwrap_or(0) as i32
+}
+
+/// Whether long-term entry `index` is used by the current picture: for an
+/// SPS-indexed entry the SPS `used_by_curr_pic_lt_sps_flag` at
+/// `lt_idx_sps[index]` (the §7.4.8 derivation source), falling back to the
+/// picture's signalled array when the SPS index cannot be resolved.
+fn long_term_used(info: &HevcPictureInfo, index: usize) -> bool {
+    if index < usize::from(info.num_long_term_sps)
+        && let Some(&sps_idx) = info.lt_idx_sps.get(index)
+        && let Some(&used) = info
+            .params
+            .used_by_curr_pic_lt_sps_flag
+            .get(usize::from(sps_idx))
+    {
+        return used;
+    }
+    info.used_by_curr_pic_lt
+        .get(index)
+        .copied()
+        .unwrap_or(false)
+}
+
 /// One long-term entry's full POC for `info` (spec §8.3.2 derivation against the
 /// current picture): MSB from `delta_poc_msb_present_flag`/`cycle` when signalled,
 /// else the wrap comparison against the current picture's LSB (the `poc.rs`
@@ -1479,11 +1615,10 @@ fn ref_pic_set_slots(dpb: &HevcPocDpb, pocs: impl Iterator<Item = i32>) -> Resul
 /// StCurrBefore/StCurrAfter/LtCurr slot arrays ([`ref_pic_set_slots`];
 /// negatives/positives/long-term used entries each compacted in signalled
 /// order). IDR pictures carry all-`NO_REFERENCE` arrays (§8.3.2 derives
-/// empty lists for an IDR), and `NumDeltaPocsOfRefRpsIdx` is 0 for every
-/// accepted picture: FFmpeg sends the referenced SPS set's delta count
-/// there only for a slice-signalled inter-predicted set (the one case this
-/// session refuses below), and 0 for SPS sets and slice-signalled
-/// non-predicted sets alike.
+/// empty lists for an IDR). `NumDeltaPocsOfRefRpsIdx` carries the referenced
+/// SPS set's delta count only for a slice-signalled inter-predicted set
+/// (FFmpeg's `vk_hevc_start_frame` does the same), and 0 for SPS sets and
+/// slice-signalled non-predicted sets alike.
 fn build_std_picture_info(
     info: &HevcPictureInfo,
     dpb: &HevcPocDpb,
@@ -1491,15 +1626,12 @@ fn build_std_picture_info(
     let set = &info.short_term_ref_pic_set;
     // IDR slice headers signal no `st_ref_pic_set` syntax at all, so the count
     // is 0 even when the resolved set is non-empty.
-    let num_bits = if info.is_idr || info.short_term_ref_pic_set_sps_flag {
-        0
+    let (num_bits, num_delta_ref) = if info.is_idr || info.short_term_ref_pic_set_sps_flag {
+        (0, 0)
     } else if set.inter_ref_pic_set_prediction_flag {
-        return bad(
-            "slice-signalled inter-predicted short-term RPS: NumBitsForSTRefPicSetInSlice \
-             cannot be derived (per-entry use_delta_flag bits are not mirrored)",
-        );
+        predicted_st_ref_pic_set_bits(info)?
     } else {
-        st_ref_pic_set_bits(set)?
+        (st_ref_pic_set_bits(set)?, 0)
     };
     let (before, after, lt_curr) = if info.is_idr {
         ([0xFFu8; 8], [0xFFu8; 8], [0xFFu8; 8])
@@ -1550,7 +1682,8 @@ fn build_std_picture_info(
         sps_video_parameter_set_id: info.params.video_parameter_set_id,
         pps_seq_parameter_set_id: info.params.sps_id,
         pps_pic_parameter_set_id: info.params.pps_id,
-        NumDeltaPocsOfRefRpsIdx: 0,
+        NumDeltaPocsOfRefRpsIdx: u8::try_from(num_delta_ref)
+            .map_err(|_| VkHevcDecodeError::Overflow)?,
         PicOrderCntVal: info.poc,
         NumBitsForSTRefPicSetInSlice: u16::try_from(num_bits)
             .map_err(|_| VkHevcDecodeError::Overflow)?,
@@ -4307,15 +4440,23 @@ mod tests {
             matches!(open_params(&separate), Err(VkHevcDecodeError::BadParams(_))),
             "separate colour planes refuse (packed 4:2:0 assumed)"
         );
+        // Inter-predicted SPS sets open: the parser reconstructs their
+        // per-reference flags and the std conversion mirrors them (a
+        // directly-built predicted set without mirror flags refuses in the
+        // conversion instead — see
+        // `short_term_ref_set_refuses_predicted_without_mirror_flags`).
         let mut inter = info.params.clone();
         inter.short_term_ref_pic_sets.push(HevcShortTermRefPicSet {
             inter_ref_pic_set_prediction_flag: true,
             ..Default::default()
         });
         assert!(
-            matches!(open_params(&inter), Err(VkHevcDecodeError::BadParams(_))),
-            "inter-predicted SPS RPS refuses (use_delta bits unmirrored)"
+            open_params(&inter).is_ok(),
+            "inter-predicted SPS RPS opens (flags mirrored by the parser)"
         );
+        // SPS long-term streams open within the std 32-entry arrays (the
+        // parser refuses only slices signalling more than cros's [16]
+        // arrays); a count past 32 is genuinely unrepresentable.
         let mut long_term = info.params.clone();
         long_term.long_term_ref_pics_present_flag = true;
         assert!(
@@ -4493,6 +4634,8 @@ mod tests {
             delta_poc_s0: vec![-1],
             delta_poc_s1: Vec::new(),
             num_delta_pocs: 1,
+            used_by_curr_pic_flag: Vec::new(),
+            use_delta_flag: Vec::new(),
         });
         seeded.num_short_term_ref_pic_sets = seeded.short_term_ref_pic_sets.len() as u8;
         let base = session_fingerprint(&seeded);
@@ -4595,6 +4738,8 @@ mod tests {
             delta_poc_s0: vec![-1, -3],
             delta_poc_s1: vec![2, 5],
             num_delta_pocs: 4,
+            used_by_curr_pic_flag: Vec::new(),
+            use_delta_flag: Vec::new(),
         };
         let std_set = to_std_short_term_ref_set(&set).unwrap();
         // Cumulative -1,-3 -> steps 1,2 -> minus1 0,1; cumulative 2,5 -> steps 2,3 -> 1,2.
@@ -4618,6 +4763,130 @@ mod tests {
             to_std_short_term_ref_set(&set),
             Err(VkHevcDecodeError::BadParams(_))
         ));
+    }
+
+    /// The synthetic inter-predicted set shared with the parser test in
+    /// `hevc.rs`: referenced set S0 [-1,-4] / S1 [2] shifted by deltaRps +1
+    /// with the zero-crossing entry dropped, the self entry unused — derived
+    /// S0 [-3] (used) / S1 [3] (unused), per-reference flags
+    /// used [0,1,0,0], use_delta [0,1,1,0] over positions (S0, S0, S1, self).
+    fn synthetic_predicted_set() -> HevcShortTermRefPicSet {
+        HevcShortTermRefPicSet {
+            inter_ref_pic_set_prediction_flag: true,
+            delta_idx_minus1: 0,
+            delta_rps_sign: false,
+            abs_delta_rps_minus1: 0,
+            num_negative_pics: 1,
+            num_positive_pics: 1,
+            used_by_curr_pic_s0: vec![true],
+            used_by_curr_pic_s1: vec![false],
+            delta_poc_s0: vec![-3],
+            delta_poc_s1: vec![3],
+            num_delta_pocs: 2,
+            used_by_curr_pic_flag: vec![false, true, false, false],
+            use_delta_flag: vec![false, true, true, false],
+        }
+    }
+
+    #[test]
+    fn predicted_short_term_ref_set_converts_reference_position_masks() {
+        let std_set = to_std_short_term_ref_set(&synthetic_predicted_set()).unwrap();
+        assert_eq!(
+            std_set.flags.inter_ref_pic_set_prediction_flag(),
+            1,
+            "inter-prediction flag preserved"
+        );
+        assert_eq!(
+            std_set.use_delta_flag, 0b0110,
+            "use_delta over ref positions"
+        );
+        assert_eq!(
+            std_set.used_by_curr_pic_flag, 0b0010,
+            "used_by_curr_pic_flag over ref positions, not derived entries"
+        );
+        assert_eq!(
+            std_set.used_by_curr_pic_s0_flag, 0b01,
+            "derived S0 used mask"
+        );
+        assert_eq!(std_set.used_by_curr_pic_s1_flag, 0, "derived S1 used mask");
+        assert_eq!(
+            std_set.delta_poc_s0_minus1[0], 2,
+            "step 3 encoded as minus1 2"
+        );
+        assert_eq!(std_set.delta_poc_s1_minus1[0], 2);
+        assert_eq!(std_set.num_negative_pics, 1);
+        assert_eq!(std_set.num_positive_pics, 1);
+    }
+
+    #[test]
+    fn short_term_ref_set_refuses_predicted_without_mirror_flags() {
+        let mut no_flags = synthetic_predicted_set();
+        no_flags.used_by_curr_pic_flag.clear();
+        no_flags.use_delta_flag.clear();
+        assert!(
+            matches!(
+                to_std_short_term_ref_set(&no_flags),
+                Err(VkHevcDecodeError::BadParams(_))
+            ),
+            "predicted set with no mirror flags refuses instead of deriving differently"
+        );
+        let mut stray = synthetic_predicted_set();
+        stray.inter_ref_pic_set_prediction_flag = false;
+        assert!(
+            matches!(
+                to_std_short_term_ref_set(&stray),
+                Err(VkHevcDecodeError::BadParams(_))
+            ),
+            "explicit set carrying stray per-reference flags refuses"
+        );
+        let mut wide = synthetic_predicted_set();
+        wide.used_by_curr_pic_flag = vec![false; 17];
+        wide.use_delta_flag = vec![false; 17];
+        wide.use_delta_flag[16] = true;
+        assert!(
+            matches!(
+                to_std_short_term_ref_set(&wide),
+                Err(VkHevcDecodeError::BadParams(_))
+            ),
+            "a use_delta bit past the u16 std mask refuses instead of truncating"
+        );
+    }
+
+    #[test]
+    fn predicted_slice_rps_bits_and_ref_delta_count_count_from_mirror_flags() {
+        let mut dpb = HevcPocDpb::new(4);
+        let poc3 = poc_info(3, false, &[], &[]);
+        let refs = dpb.resolve(&poc3).unwrap();
+        let slot3 = dpb.apply(&poc3, &refs).unwrap();
+        let mut info = poc_info(6, false, &[-3], &[3]);
+        info.params.short_term_ref_pic_sets = vec![HevcShortTermRefPicSet {
+            num_negative_pics: 2,
+            num_positive_pics: 1,
+            used_by_curr_pic_s0: vec![true, true],
+            used_by_curr_pic_s1: vec![false],
+            delta_poc_s0: vec![-1, -4],
+            delta_poc_s1: vec![2],
+            num_delta_pocs: 3,
+            ..Default::default()
+        }];
+        info.params.num_short_term_ref_pic_sets = 1;
+        info.curr_rps_idx = 1;
+        info.short_term_ref_pic_set = synthetic_predicted_set();
+        let std_pic = build_std_picture_info(&info, &dpb).unwrap();
+        // inter(1) + ue(delta_idx 0)(1) + sign(1) + ue(abs_delta 0)(1), then
+        // per ref position: unused entries cost 2 bits, the used one costs 1:
+        // 4 + 2 + 1 + 2 + 2 = 11.
+        assert_eq!(std_pic.NumBitsForSTRefPicSetInSlice, 11);
+        assert_eq!(
+            std_pic.NumDeltaPocsOfRefRpsIdx, 3,
+            "referenced SPS set carries 3 delta POCs"
+        );
+        assert_eq!(
+            std_pic.RefPicSetStCurrBefore,
+            [slot3 as u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            "the used negative (POC 3) keeps its slot; the unused positive lists nothing"
+        );
+        assert_eq!(std_pic.RefPicSetStCurrAfter, [0xFF; 8]);
     }
 
     /// The expected `RefPicSetStCurr*` array for used POCs: their DPB slots in
@@ -5037,8 +5306,8 @@ mod tests {
         let std_pic = build_std_picture_info(&info, &dpb).unwrap();
         assert_eq!(std_pic.PicOrderCntVal, info.poc);
         // Not the current set's delta count: FFmpeg sends the referenced
-        // SPS set's count only for a slice-signalled inter-predicted set
-        // (refused here), and 0 for SPS and slice non-predicted sets alike.
+        // SPS set's count only for a slice-signalled inter-predicted set,
+        // and 0 for SPS and slice non-predicted sets alike.
         assert_eq!(
             std_pic.NumDeltaPocsOfRefRpsIdx, 0,
             "no referenced-RPS delta count for a non-predicted set"
@@ -5049,8 +5318,10 @@ mod tests {
                 "SPS sets count no slice bits"
             );
         } else if set.inter_ref_pic_set_prediction_flag {
-            // build above would have refused; reaching here means the clip changed.
-            panic!("inter-predicted slice RPS must refuse in build_std_picture_info");
+            // The parser-mirrored flags count the bits (see
+            // `predicted_slice_rps_bits_and_ref_delta_count_count_from_mirror_flags`);
+            // reaching here with a predicted AU1 means the clip changed shape.
+            panic!("AU1 slice RPS predicted: pin its bit count here");
         } else {
             // AU1's set (one negative delta -1, used): ue(1) + ue(0) + ue(0) + 1 = 3+1+1+1.
             assert_eq!(std_pic.NumBitsForSTRefPicSetInSlice, 6);
@@ -5102,7 +5373,11 @@ mod tests {
     }
 
     #[test]
-    fn inter_predicted_slice_rps_refuses_at_picture_info_stage() {
+    fn inter_predicted_slice_rps_without_mirror_flags_refuses_at_picture_info_stage() {
+        // Flipping the inter flag on the clip's explicit AU1 set leaves no
+        // reconstructed per-reference flags: the bit count cannot be derived
+        // and the build refuses rather than guessing (parser-built predicted
+        // sets carry the flags and count — see the synthetic test above).
         let (_au, mut info) = picture_at(1);
         info.short_term_ref_pic_set_sps_flag = false;
         info.short_term_ref_pic_set

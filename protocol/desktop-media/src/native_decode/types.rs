@@ -277,6 +277,17 @@ pub struct HevcShortTermRefPicSet {
     pub delta_poc_s0: Vec<i32>,
     pub delta_poc_s1: Vec<i32>,
     pub num_delta_pocs: u32,
+    /// `used_by_curr_pic_flag[j]` / `use_delta_flag[j]` over the referenced
+    /// set's positions (HEVC §7.4.8 inter-predicted derivation): `j` runs over
+    /// the referenced set's negative entries, then its positive entries, then
+    /// the `deltaRps` entry itself last — length `NumDeltaPocs[ref] + 1` for an
+    /// inter-predicted set, empty otherwise. cros-codecs discards the
+    /// signalled bits, so `hevc.rs` reconstructs them from the resolved
+    /// deltas against the referenced set; a referenced entry shifted to POC
+    /// delta 0 is dropped by the derivation either way and reconstructs as
+    /// unused/unused-by-current, which derives identically.
+    pub used_by_curr_pic_flag: Vec<bool>,
+    pub use_delta_flag: Vec<bool>,
 }
 
 /// The HEVC SPS VUI scalar fields a hardware session mirrors

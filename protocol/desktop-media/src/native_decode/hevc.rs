@@ -297,7 +297,7 @@ impl HevcParser {
         // The current picture's RPS: the SPS set it names, or the set signalled
         // directly in the slice header (cros leaves the header copy unresolved
         // when the SPS flag is set, so the SPS copy is the resolved one either way).
-        let rps = if header.short_term_ref_pic_set_sps_flag {
+        let mut rps = if header.short_term_ref_pic_set_sps_flag {
             params
                 .short_term_ref_pic_sets
                 .get(usize::from(header.short_term_ref_pic_set_idx))
@@ -306,6 +306,34 @@ impl HevcParser {
         } else {
             map_rps(&header.short_term_ref_pic_set)
         };
+        if !header.short_term_ref_pic_set_sps_flag && rps.inter_ref_pic_set_prediction_flag {
+            // Reconstruct the per-reference flags against the referenced SPS
+            // set (cros resolved the deltas but dropped the bits; see
+            // `reconstruct_inter_prediction_flags`). cros already validated
+            // the reference index while parsing this header, so a missing
+            // mirror here is an internal inconsistency, refused visibly.
+            let ref_idx = u32::from(header.curr_rps_idx)
+                .checked_sub(u32::from(rps.delta_idx_minus1) + 1)
+                .ok_or_else(|| {
+                    ParseError::Malformed(
+                        "HEVC slice-signalled inter-predicted RPS references a set \
+                         before the first SPS set"
+                            .into(),
+                    )
+                })?;
+            let reference = usize::try_from(ref_idx)
+                .ok()
+                .and_then(|index| params.short_term_ref_pic_sets.get(index))
+                .cloned()
+                .ok_or_else(|| {
+                    ParseError::Malformed(
+                        "HEVC slice-signalled inter-predicted RPS references a missing \
+                         SPS short-term set"
+                            .into(),
+                    )
+                })?;
+            reconstruct_inter_prediction_flags(&mut rps, &reference)?;
+        }
         let short_term_ref_poc_deltas: Vec<i32> = rps
             .delta_poc_s0
             .iter()
@@ -322,9 +350,9 @@ impl HevcParser {
         // `types.rs`): cros measured `st_rps_bits` as the bit-consumption
         // delta around its `st_ref_pic_set` parse (emulation-prevention
         // bytes excluded), which is exactly the RBSP bit count the DXVA
-        // driver needs — recomputing it from the resolved set is
-        // impossible for an inter-predicted set, whose per-entry
-        // `use_delta_flag` bits cros does not retain. The referenced
+        // driver needs, so the measured count stays authoritative even
+        // though the per-entry `use_delta_flag` bits are now reconstructed
+        // into the mirror above. The referenced
         // set's count follows FFmpeg's `ff_hevc_decode_short_term_rps`:
         // only the predicted branch assigns it, from the SPS set at
         // `StRpsIdx - (delta_idx_minus1 + 1)` (for a slice,
@@ -861,7 +889,114 @@ fn map_rps(rps: &cros_codecs::codec::h265::parser::ShortTermRefPicSet) -> HevcSh
         delta_poc_s0: rps.delta_poc_s0.iter().take(negative).copied().collect(),
         delta_poc_s1: rps.delta_poc_s1.iter().take(positive).copied().collect(),
         num_delta_pocs: rps.num_delta_pocs,
+        // The inter-predicted per-reference flags are reconstructed against
+        // the referenced set by `reconstruct_inter_prediction_flags` (cros
+        // discards the signalled bits); they stay empty here and for
+        // explicit sets.
+        used_by_curr_pic_flag: Vec::new(),
+        use_delta_flag: Vec::new(),
     }
+}
+
+/// Reconstructs `used_by_curr_pic_flag[j]` / `use_delta_flag[j]` (over the
+/// referenced set's positions, HEVC §7.4.8) for an inter-predicted set from
+/// its resolved deltas, which came from cros-codecs: cros applies the
+/// derivation with local-only flags and never retains them
+/// (`ShortTermRefPicSet` has no such fields), but the derivation is
+/// invertible — every referenced entry (and the `deltaRps` entry itself)
+/// shifts by `deltaRps`, lands in the derived set exactly when its shifted
+/// delta is non-zero and `use_delta_flag[j]` is set, and carries the derived
+/// entry's used-by-current bit. Entries shifted to delta 0 never land, so
+/// they reconstruct as unused (which derives identically). A derived entry
+/// matching no shifted referenced entry cannot have come from this
+/// referenced set and refuses `Malformed` instead of guessing flags.
+fn reconstruct_inter_prediction_flags(
+    set: &mut HevcShortTermRefPicSet,
+    reference: &HevcShortTermRefPicSet,
+) -> Result<(), ParseError> {
+    if !set.inter_ref_pic_set_prediction_flag {
+        return Ok(());
+    }
+    let refuse = |why: &str| {
+        ParseError::Malformed(format!(
+            "HEVC inter-predicted short-term RPS refuses: {why} (referenced set has \
+             {} negative / {} positive pics)",
+            reference.num_negative_pics, reference.num_positive_pics
+        ))
+    };
+    let ref_negative = usize::from(reference.num_negative_pics);
+    let ref_positive = usize::from(reference.num_positive_pics);
+    if reference.delta_poc_s0.len() != ref_negative
+        || reference.delta_poc_s1.len() != ref_positive
+        || reference.num_delta_pocs != (ref_negative + ref_positive) as u32
+    {
+        return Err(refuse(
+            "referenced set's mirror vectors disagree with its counts",
+        ));
+    }
+    if set.delta_poc_s0.len() != usize::from(set.num_negative_pics)
+        || set.delta_poc_s1.len() != usize::from(set.num_positive_pics)
+        || set.used_by_curr_pic_s0.len() != usize::from(set.num_negative_pics)
+        || set.used_by_curr_pic_s1.len() != usize::from(set.num_positive_pics)
+    {
+        return Err(refuse(
+            "derived set's mirror vectors disagree with its counts",
+        ));
+    }
+    let delta_rps =
+        (1 - 2 * i32::from(set.delta_rps_sign)) * (i32::from(set.abs_delta_rps_minus1) + 1);
+    // Shifted delta per referenced position: negatives, positives, then the
+    // `deltaRps` entry itself (all checked against the resolved set below).
+    let mut shifted: Vec<i32> = Vec::with_capacity(ref_negative + ref_positive + 1);
+    for &delta in &reference.delta_poc_s0 {
+        shifted.push(
+            delta
+                .checked_add(delta_rps)
+                .ok_or_else(|| refuse("a referenced delta shifted by deltaRps overflows"))?,
+        );
+    }
+    for &delta in &reference.delta_poc_s1 {
+        shifted.push(
+            delta
+                .checked_add(delta_rps)
+                .ok_or_else(|| refuse("a referenced delta shifted by deltaRps overflows"))?,
+        );
+    }
+    shifted.push(delta_rps);
+    let derived_negative = set.delta_poc_s0.len();
+    let mut matched = vec![false; derived_negative + set.delta_poc_s1.len()];
+    let mut used_by_curr_pic_flag = vec![false; shifted.len()];
+    let mut use_delta_flag = vec![false; shifted.len()];
+    for (position, &value) in shifted.iter().enumerate() {
+        if value == 0 {
+            continue;
+        }
+        let (deltas, used, base) = if value < 0 {
+            (&set.delta_poc_s0, &set.used_by_curr_pic_s0, 0usize)
+        } else {
+            (
+                &set.delta_poc_s1,
+                &set.used_by_curr_pic_s1,
+                derived_negative,
+            )
+        };
+        let Some(index) = deltas.iter().enumerate().find_map(|(index, &delta)| {
+            (delta == value && !matched[base + index]).then_some(index)
+        }) else {
+            continue;
+        };
+        matched[base + index] = true;
+        use_delta_flag[position] = true;
+        used_by_curr_pic_flag[position] = used[index];
+    }
+    if matched.iter().any(|&seen| !seen) {
+        return Err(refuse(
+            "a derived entry matches no entry shifted from the referenced set",
+        ));
+    }
+    set.used_by_curr_pic_flag = used_by_curr_pic_flag;
+    set.use_delta_flag = use_delta_flag;
+    Ok(())
 }
 
 fn map_scaling_lists(lists: &cros_codecs::codec::h265::parser::ScalingLists) -> HevcScalingLists {
@@ -1054,12 +1189,40 @@ fn build_params(sps: &CrosSps, pps: &CrosPps) -> Result<HevcParams, ParseError> 
             .log2_diff_max_min_pcm_luma_coding_block_size,
         pcm_loop_filter_disabled_flag: sps.pcm_loop_filter_disabled_flag,
         num_short_term_ref_pic_sets: sps.num_short_term_ref_pic_sets,
-        short_term_ref_pic_sets: sps
-            .short_term_ref_pic_set
-            .iter()
-            .take(usize::from(sps.num_short_term_ref_pic_sets))
-            .map(map_rps)
-            .collect(),
+        short_term_ref_pic_sets: {
+            let mut sets: Vec<HevcShortTermRefPicSet> = sps
+                .short_term_ref_pic_set
+                .iter()
+                .take(usize::from(sps.num_short_term_ref_pic_sets))
+                .map(map_rps)
+                .collect();
+            // Inter-predicted SPS sets reference the preceding SPS set
+            // (`delta_idx_minus1` is slice-only syntax and reads 0 here):
+            // reconstruct their per-reference flags against it.
+            for index in 0..sets.len() {
+                if !sets[index].inter_ref_pic_set_prediction_flag {
+                    continue;
+                }
+                let ref_idx = index
+                    .checked_sub(usize::from(sets[index].delta_idx_minus1) + 1)
+                    .ok_or_else(|| {
+                        ParseError::Malformed(
+                            "HEVC SPS inter-predicted short-term RPS references a set \
+                             before the first SPS set"
+                                .into(),
+                        )
+                    })?;
+                let reference = sets.get(ref_idx).cloned().ok_or_else(|| {
+                    ParseError::Malformed(
+                        "HEVC SPS inter-predicted short-term RPS references a missing \
+                         SPS short-term set"
+                            .into(),
+                    )
+                })?;
+                reconstruct_inter_prediction_flags(&mut sets[index], &reference)?;
+            }
+            sets
+        },
         long_term_ref_pics_present_flag: sps.long_term_ref_pics_present_flag,
         num_long_term_ref_pics_sps: sps.num_long_term_ref_pics_sps,
         lt_ref_pic_poc_lsb_sps: sps
@@ -1315,9 +1478,9 @@ mod tests {
     /// builder can fill `wNumBitsForShortTermRPSInSlice` /
     /// `ucNumDeltaPocsOfRefRpsIdx` instead of refusing. For explicit sets the
     /// measured bit count is cross-checked against an independent Exp-Golomb
-    /// recount from the resolved set (an inter-predicted set cannot be
-    /// recounted — its `use_delta_flag` bits are not retained — so only its
-    /// referenced-set derivation is checked).
+    /// recount from the resolved set (the measured count stays authoritative
+    /// for inter-predicted sets, whose mirror flags the parser reconstructs
+    /// separately, so only its referenced-set derivation is checked here).
     #[test]
     fn slice_signalled_rps_fields_match_the_clip_syntax() {
         fn ue_bits(value: u32) -> u32 {
@@ -1402,6 +1565,64 @@ mod tests {
             slice_signalled > 0,
             "the clip signals its RPS in slice headers (AU1 on)"
         );
+    }
+
+    /// cros-codecs discards the inter-predicted `used_by_curr_pic_flag` /
+    /// `use_delta_flag` bits while resolving deltas, so the parser
+    /// reconstructs them against the referenced set. Synthetic pair
+    /// (hand-derived): referenced S0 [-1,-4] / S1 [2] shifted by deltaRps +1
+    /// sends -1->0 (dropped by the derivation), -4->-3, 2->3, and the self
+    /// entry to +1; signalling used [0,1,0,0] / use_delta [0,1,1,0] over
+    /// positions (S0, S0, S1, self) therefore derives S0 [-3] used and
+    /// S1 [3] unused — and the zero-crossing entry, whose signalled bits the
+    /// resolved deltas cannot distinguish, reconstructs as unused.
+    #[test]
+    fn inter_predicted_rps_flags_reconstruct_from_resolved_deltas() {
+        let reference = HevcShortTermRefPicSet {
+            num_negative_pics: 2,
+            num_positive_pics: 1,
+            used_by_curr_pic_s0: vec![true, true],
+            used_by_curr_pic_s1: vec![false],
+            delta_poc_s0: vec![-1, -4],
+            delta_poc_s1: vec![2],
+            num_delta_pocs: 3,
+            ..Default::default()
+        };
+        let mut derived = HevcShortTermRefPicSet {
+            inter_ref_pic_set_prediction_flag: true,
+            delta_rps_sign: false,
+            abs_delta_rps_minus1: 0,
+            num_negative_pics: 1,
+            num_positive_pics: 1,
+            used_by_curr_pic_s0: vec![true],
+            used_by_curr_pic_s1: vec![false],
+            delta_poc_s0: vec![-3],
+            delta_poc_s1: vec![3],
+            num_delta_pocs: 2,
+            ..Default::default()
+        };
+        reconstruct_inter_prediction_flags(&mut derived, &reference).unwrap();
+        assert_eq!(derived.used_by_curr_pic_flag, [false, true, false, false]);
+        assert_eq!(derived.use_delta_flag, [false, true, true, false]);
+
+        // A derived entry no referenced entry shifts to cannot be inverted.
+        let mut bogus = derived.clone();
+        bogus.delta_poc_s1 = vec![4];
+        bogus.used_by_curr_pic_flag.clear();
+        bogus.use_delta_flag.clear();
+        assert!(
+            matches!(
+                reconstruct_inter_prediction_flags(&mut bogus, &reference),
+                Err(ParseError::Malformed(_))
+            ),
+            "a derived delta outside the shifted referenced set refuses"
+        );
+
+        // Explicit sets keep empty mirror flags.
+        let mut explicit = reference.clone();
+        reconstruct_inter_prediction_flags(&mut explicit, &reference).unwrap();
+        assert!(explicit.used_by_curr_pic_flag.is_empty());
+        assert!(explicit.use_delta_flag.is_empty());
     }
 
     /// Bounded deterministic prefix-length sampler for the truncation fuzz
