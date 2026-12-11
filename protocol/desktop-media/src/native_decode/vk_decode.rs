@@ -66,6 +66,95 @@ pub(super) fn output_image_count(slots: u32) -> u32 {
     slots + 2
 }
 
+/// Whether the DPB must be one layered image (`arrayLayers = maxDpbSlots`, one
+/// 2D-array view, `baseArrayLayer = slot` per picture resource): exactly
+/// FFmpeg's `layered_dpb` decision (`libavcodec/vulkan_decode.c:1046-1048` in
+/// master: a dedicated DPB (`DPB_AND_OUTPUT_DISTINCT`) without
+/// `VK_VIDEO_CAPABILITY_SEPARATE_REFERENCE_IMAGES_BIT_KHR`). A coincide-only
+/// device never layers (FFmpeg forces `layered_dpb = 0` there).
+pub(super) fn layered_dpb_required(
+    capability_flags: vk::VideoCapabilityFlagsKHR,
+    decode_flags: vk::VideoDecodeCapabilityFlagsKHR,
+) -> bool {
+    decode_flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT)
+        && !capability_flags.contains(vk::VideoCapabilityFlagsKHR::SEPARATE_REFERENCE_IMAGES)
+}
+
+/// `value` rounded up to `alignment` (alignment 0 reads as 1), for sizing the
+/// bitstream allocation to `minBitstreamBufferSizeAlignment` (FFmpeg aligns
+/// the range the same way, `libavcodec/vulkan_decode.c:461-462`).
+pub(super) fn align_up_usize(value: usize, alignment: usize) -> Option<usize> {
+    let alignment = alignment.max(1);
+    value
+        .checked_add(alignment - 1)
+        .map(|padded| padded / alignment * alignment)
+}
+
+/// Whether the SPS `level_idc` (in `StdVideo` units) exceeds the decoder
+/// caps' `codec_max_level_idc` (FFmpeg refuses the same comparison,
+/// `libavcodec/vulkan_decode.c:1026-1028`). An unmapped level reports false
+/// here: `OwnedStdParams::build` refuses it as `BadParams` instead.
+pub(super) fn h264_level_exceeds_caps(level_idc: u32, codec_max_level_idc: u32) -> bool {
+    std_level_idc(level_idc).is_some_and(|level| level > codec_max_level_idc)
+}
+
+/// The POC-cycle contract the SPS std struct needs: when the cycle length is
+/// nonzero, exactly that many `offset_for_ref_frame` entries must ride along
+/// (a null/short array with a nonzero cycle is invalid input to the driver).
+pub(super) fn poc_offsets_valid(cycle: u32, poc_offsets_len: usize) -> bool {
+    cycle == 0 || poc_offsets_len == cycle as usize
+}
+
+/// Whether a DPB format's optimal-tiling features carry both video features
+/// the setup/reference image is created with (`VIDEO_DECODE_DPB` for the
+/// reference slots, `VIDEO_DECODE_OUTPUT` — the DST-side feature — because
+/// the setup slot is the reconstruction target; Vulkan has no separate
+/// DST format-feature bit).
+pub(super) fn dpb_format_features_ok(features: vk::FormatFeatureFlags) -> bool {
+    features.contains(
+        vk::FormatFeatureFlags::VIDEO_DECODE_DPB_KHR
+            | vk::FormatFeatureFlags::VIDEO_DECODE_OUTPUT_KHR,
+    )
+}
+
+/// Whether an output format's optimal-tiling features carry the decode
+/// output feature every distinct output image is created with.
+pub(super) fn output_format_features_ok(features: vk::FormatFeatureFlags) -> bool {
+    features.contains(vk::FormatFeatureFlags::VIDEO_DECODE_OUTPUT_KHR)
+}
+
+/// Output image usage with `STORAGE` added when the picked format's features
+/// allow it (FFmpeg always sets `VK_IMAGE_USAGE_STORAGE_BIT` on its decode
+/// output usage, `libavcodec/vulkan_decode.c:1241-1243`).
+pub(super) fn output_usage_with_storage(
+    base: vk::ImageUsageFlags,
+    features: vk::FormatFeatureFlags,
+) -> vk::ImageUsageFlags {
+    if features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+        base | vk::ImageUsageFlags::STORAGE
+    } else {
+        base
+    }
+}
+
+/// The first queue family decoding `operation` with a nonzero queue count
+/// (a family advertising zero queues can never carry a submit). Pure over
+/// the `(flags, operations, queue_count)` triples `queue_families` returns.
+pub(super) fn pick_decode_family(
+    families: &[(vk::QueueFlags, vk::VideoCodecOperationFlagsKHR, u32)],
+    operation: vk::VideoCodecOperationFlagsKHR,
+) -> Option<u32> {
+    families
+        .iter()
+        .enumerate()
+        .find_map(|(index, &(flags, caps, count))| {
+            (count > 0
+                && flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR)
+                && caps.contains(operation))
+            .then_some(index as u32)
+        })
+}
+
 /// Rounds `coded` UP to the driver's `pictureAccessGranularity` per dimension
 /// (granularity 0 reads as 1) and verifies the result lies within the probed
 /// coded-extent range, refusing visibly otherwise. The session's
@@ -657,18 +746,18 @@ fn apply_picture_guarded(dpb: &mut Dpb, info: &PictureInfo) -> Result<usize> {
 /// The reference slots bound at `vkCmdBeginVideoCodingKHR`: the decode's active
 /// references plus, unless the reconstructed picture's DPB slot is already active,
 /// that slot bound inactive (`slotIndex` -1) so its resource is in the coding scope
-/// before the decode activates it inside the scope (FFmpeg's `vulkan_decode.c`
-/// binds the reconstructed picture the same way). The active list itself is
-/// unchanged: an already-active setup slot is not duplicated.
-/// `null_inactive_p_next` drops the appended copy's `p_next` chain (the codec
-/// DPB-slot-info carrying the setup activation): FFmpeg keeps the chain on its
-/// inactive entry, but the H.264 session nulls it defensively — an inactive
-/// (`slotIndex` -1) entry must not present activation info for a slot that is
-/// not active, and the decode's `pSetupReferenceSlot` still carries the chain.
+/// before the decode activates it inside the scope. FFmpeg binds the
+/// reconstructed picture exactly this way (`libavcodec/vulkan_decode.c:466-478`
+/// in master: the current picture's ref slot copied with `slotIndex = -1` and
+/// appended) and — crucially — keeps the copy's codec DPB-slot-info `pNext`
+/// chain (`libavcodec/vulkan_h264.c:146-152`, `ref_slot.pNext = vkh264_ref`;
+/// the setup slot carrying the same chain is `vulkan_h264.c:492`). The chain
+/// is therefore never nulled here: an inactive entry presents the same valid
+/// chain as the setup entry, exactly as FFmpeg submits it. The active list
+/// itself is unchanged: an already-active setup slot is not duplicated.
 pub(super) fn begin_reference_slots<'a>(
     reference_slots: &[vk::VideoReferenceSlotInfoKHR<'a>],
     setup_slot: vk::VideoReferenceSlotInfoKHR<'a>,
-    null_inactive_p_next: bool,
 ) -> Vec<vk::VideoReferenceSlotInfoKHR<'a>> {
     let mut slots = reference_slots.to_vec();
     if !slots
@@ -677,9 +766,6 @@ pub(super) fn begin_reference_slots<'a>(
     {
         let mut inactive = setup_slot;
         inactive.slot_index = -1;
-        if null_inactive_p_next {
-            inactive.p_next = ptr::null_mut();
-        }
         slots.push(inactive);
     }
     slots
@@ -1121,6 +1207,18 @@ impl OwnedStdParams {
         let level_idc = std_level_idc(params.level_idc).ok_or(VkDecodeError::BadParams(
             "SPS level_idc has no StdVideo equivalent",
         ))?;
+        // The SPS std struct pairs `num_ref_frames_in_pic_order_cnt_cycle`
+        // with `pOffsetForRefFrame`: a nonzero cycle with a short/null offset
+        // array is invalid input, refused here instead of handing the driver
+        // a null-from-empty pointer (which `fixup` would otherwise produce).
+        if !poc_offsets_valid(
+            u32::from(h264.num_ref_frames_in_pic_order_cnt_cycle),
+            h264.offset_for_ref_frame.len(),
+        ) {
+            return Err(VkDecodeError::BadParams(
+                "SPS POC cycle length has no matching offset_for_ref_frame entries",
+            ));
+        }
         let to_lists = |lists_4x4: &[[u8; 16]; 6], lists_8x8: &[[u8; 64]; 6]| {
             StdVideoH264ScalingLists {
                 // Bits 0..6: the 4x4 lists, bits 6..12: the 8x8 lists (`std_video_h264.h`):
@@ -1360,7 +1458,18 @@ pub struct Session {
     copy_pool: vk::CommandPool,
     copy_commands: vk::CommandBuffer,
     fence: vk::Fence,
+    /// DPB pool images: one per slot in separate mode; exactly one layered
+    /// image (`arrayLayers = layered_array_layers`, one 2D-array view) in
+    /// layered mode, addressed per slot by `dpb_view_and_layer`.
     dpb_images: Vec<PictureSlot>,
+    /// Layered-DPB mode (see `layered_dpb_required`): the single DPB image's
+    /// `arrayLayers` is the caps' `maxDpbSlots`.
+    layered_dpb: bool,
+    layered_array_layers: u32,
+    /// The probed `VkComponentMapping`s of the DPB/output formats, applied to
+    /// every picture view of that format (never assumed identity).
+    dpb_component_mapping: vk::ComponentMapping,
+    output_component_mapping: vk::ComponentMapping,
     /// Free output slots (`Distinct` only): taken by `decode_picture`, returned by the
     /// picture lease's drop. Leased slots are absent from the pool, so session teardown
     /// (which clears the pool) cannot destroy a picture a presenter still holds.
@@ -1410,7 +1519,13 @@ unsafe impl Send for Session {}
 pub(super) struct Probe {
     pub(super) device_name: String,
     pub(super) queue_family: u32,
+    /// `queueCount` of the chosen decode family (0 is refused at the probe):
+    /// a family with no queues can never carry the decode submits.
+    pub(super) queue_count: u32,
     pub(super) decode_flags: vk::VideoDecodeCapabilityFlagsKHR,
+    /// `VkVideoCapabilitiesKHR::flags`: `SEPARATE_REFERENCE_IMAGES` decides
+    /// the layered-vs-separate DPB pool shape (see `layered_dpb_required`).
+    pub(super) capability_flags: vk::VideoCapabilityFlagsKHR,
     pub(super) max_dpb_slots: u32,
     pub(super) max_active_reference_pictures: u32,
     pub(super) min_coded: vk::Extent2D,
@@ -1434,17 +1549,23 @@ pub(super) struct Probe {
 impl Probe {
     pub(super) fn describe(&self) -> String {
         format!(
-            "device={:?} decode_family={} decode_flags=0x{:x} (DISTINCT={} COINCIDE={}) \
+            "device={:?} decode_family={} queue_count={} decode_flags=0x{:x} (DISTINCT={} COINCIDE={}) \
+             capability_flags=0x{:x} (SEPARATE_REFERENCE_IMAGES={} layered_dpb={}) \
              max_dpb_slots={} max_active_reference_pictures={} coded_extent={}x{}..{}x{} \
              granularity={}x{} bitstream_align(offset={},size={}) std_header={} v{} \
              codec_max_level_idc={} field_offset_granularity=({},{})",
             self.device_name,
             self.queue_family,
+            self.queue_count,
             self.decode_flags.as_raw(),
             self.decode_flags
                 .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT),
             self.decode_flags
                 .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE),
+            self.capability_flags.as_raw(),
+            self.capability_flags
+                .contains(vk::VideoCapabilityFlagsKHR::SEPARATE_REFERENCE_IMAGES),
+            layered_dpb_required(self.capability_flags, self.decode_flags),
             self.max_dpb_slots,
             self.max_active_reference_pictures,
             self.min_coded.width,
@@ -1696,11 +1817,63 @@ impl Session {
                      needs distinct output images",
                 );
             }
+            // Level vs caps: an SPS level above the probed codec maximum is
+            // refused visibly at open (FFmpeg `libavcodec/vulkan_decode.c:1026-1028`).
+            eprintln!(
+                "nightjar vk_decode probe: {} level_idc={} (std {:?}) vs codec_max_level_idc={}",
+                probe.device_name,
+                params.level_idc,
+                std_level_idc(params.level_idc),
+                probe.codec_max_level_idc
+            );
+            if h264_level_exceeds_caps(params.level_idc, probe.codec_max_level_idc) {
+                if owned {
+                    destroy_instance_with_validation(&instance, &mut validation);
+                }
+                return unsupported(format!(
+                    "SPS level_idc {} exceeds the device's codec_max_level_idc {}; caps were: {}",
+                    params.level_idc,
+                    probe.codec_max_level_idc,
+                    probe.describe()
+                ));
+            }
+            // Format features: the picked DPB/output formats must carry the
+            // decode usages in their optimal-tiling features, not just in the
+            // video-format properties; refuse visibly otherwise. STORAGE on
+            // the output is added only when the features allow it (FFmpeg
+            // sets it on its output usage, `libavcodec/vulkan_decode.c:1241-1243`).
+            let dpb_features = format_optimal_features(&instance, physical, dpb_props.format);
+            let output_features = format_optimal_features(&instance, physical, output_props.format);
+            eprintln!(
+                "nightjar vk_decode probe: {} dpb_format={} optimal_features=0x{:x} \
+                 output_format={} optimal_features=0x{:x} dpb_mapping={} output_mapping={}",
+                probe.device_name,
+                dpb_props.format.as_raw(),
+                dpb_features.as_raw(),
+                output_props.format.as_raw(),
+                output_features.as_raw(),
+                describe_component_mapping(dpb_props.component_mapping),
+                describe_component_mapping(output_props.component_mapping),
+            );
+            if !dpb_format_features_ok(dpb_features) || !output_format_features_ok(output_features)
+            {
+                if owned {
+                    destroy_instance_with_validation(&instance, &mut validation);
+                }
+                return unsupported(format!(
+                    "picked picture formats lack the required optimal-tiling decode features \
+                     (dpb 0x{:x} must carry VIDEO_DECODE_DPB|VIDEO_DECODE_OUTPUT, output 0x{:x} \
+                     must carry VIDEO_DECODE_OUTPUT); caps were: {}",
+                    dpb_features.as_raw(),
+                    output_features.as_raw(),
+                    probe.describe()
+                ));
+            }
             // Round the coded extent up to this device's picture-access
-            // granularity (verified within its coded-extent range): the session
-            // maxCodedExtent, every picture image and every picture resource use
-            // the rounded extent from here on (`Session::coded`); the display
-            // crop is unchanged.
+            // granularity (verified within its coded-extent range): every
+            // picture image and every picture resource use the rounded extent
+            // from here on (`Session::coded`), while the session itself is
+            // created at the caps maxima below; the display crop is unchanged.
             let coded = match align_coded_extent(
                 &coded,
                 &probe.granularity,
@@ -1815,6 +1988,11 @@ impl Session {
                 // A loader answering null for an entry point means the shared device was
                 // not created with the video decode extensions: refuse here, visibly,
                 // never call through null into the driver.
+                // Every video entry point this session (and its teardown) will
+                // call through must be present: begin/end/control coding, the
+                // decode itself, session memory query/bind, and the destroys
+                // the open guards and `Drop` run. A null here is a device made
+                // without the video extensions — refuse, never call through.
                 let missing = [
                     (
                         "vkCreateVideoSessionKHR",
@@ -1825,8 +2003,36 @@ impl Session {
                         (video_queue.create_video_session_parameters_khr as usize),
                     ),
                     (
+                        "vkCmdBeginVideoCodingKHR",
+                        (video_queue.cmd_begin_video_coding_khr as usize),
+                    ),
+                    (
+                        "vkCmdEndVideoCodingKHR",
+                        (video_queue.cmd_end_video_coding_khr as usize),
+                    ),
+                    (
+                        "vkCmdControlVideoCodingKHR",
+                        (video_queue.cmd_control_video_coding_khr as usize),
+                    ),
+                    (
                         "vkCmdDecodeVideoKHR",
                         (decode_queue.cmd_decode_video_khr as usize),
+                    ),
+                    (
+                        "vkGetVideoSessionMemoryRequirementsKHR",
+                        (video_queue.get_video_session_memory_requirements_khr as usize),
+                    ),
+                    (
+                        "vkBindVideoSessionMemoryKHR",
+                        (video_queue.bind_video_session_memory_khr as usize),
+                    ),
+                    (
+                        "vkDestroyVideoSessionKHR",
+                        (video_queue.destroy_video_session_khr as usize),
+                    ),
+                    (
+                        "vkDestroyVideoSessionParametersKHR",
+                        (video_queue.destroy_video_session_parameters_khr as usize),
                     ),
                 ]
                 .iter()
@@ -1860,24 +2066,30 @@ impl Session {
             // slots + 2 = 62 at most, strictly below the presenter's 64-image
             // wrap cache, so a huge driver-advertised DPB cannot outgrow it.
             let slots = (params.max_num_ref_frames + 2).clamp(1, dpb_slot_cap(probe.max_dpb_slots));
-            let active = params
-                .max_num_ref_frames
-                .clamp(1, probe.max_active_reference_pictures.max(1))
-                .min(slots);
+            // The session is created at the caps maxima (FFmpeg
+            // `libavcodec/vulkan_decode.c:1359-1361` in master:
+            // `maxCodedExtent`/`maxDpbSlots`/`maxActiveReferencePictures`
+            // straight from `VkVideoCapabilitiesKHR`), while the picture
+            // pools below stay sized to the stream (`slots`, stream coded
+            // extent) — a session created at stream size is exactly the
+            // shape some drivers fault on at the first decode.
+            let active = probe.max_active_reference_pictures;
             // The profile chain also goes into every picture image's
             // `VkVideoProfileListInfoKHR` (VUID-VkImageCreateInfo-usage-04815), so it
             // lives past the session creation below.
-            let (profile, mut h264_profile) = video_profile(params);
-            let profile = profile.push_next(&mut h264_profile);
+            let (profile, mut usage_info, mut h264_profile) = video_profile(params);
+            let profile = profile
+                .push_next(&mut usage_info)
+                .push_next(&mut h264_profile);
             let video_session = {
                 let create = vk::VideoSessionCreateInfoKHR::default()
                     .queue_family_index(queue_family)
                     .video_profile(&profile)
                     .picture_format(output_props.format)
-                    .max_coded_extent(coded)
+                    .max_coded_extent(probe.max_coded)
                     .reference_picture_format(dpb_props.format)
-                    .max_dpb_slots(slots)
-                    .max_active_reference_pictures(active)
+                    .max_dpb_slots(probe.max_dpb_slots)
+                    .max_active_reference_pictures(probe.max_active_reference_pictures)
                     .std_header_version(&probe.std_header);
                 let mut session = vk::VideoSessionKHR::null();
                 let result = (video_queue.create_video_session_khr)(
@@ -2154,8 +2366,16 @@ impl Session {
                 Err(e) => return Err(VkDecodeError::Vulkan(e)),
             };
             open_guard.record_fence(fence);
-            // Bitstream staging buffer (host-visible; packed AU slices land here).
+            // Bitstream staging buffer (host-visible; packed AU slices land here),
+            // sized up to the driver's size alignment so the padded
+            // `srcBufferRange` always fits the allocation (FFmpeg aligns the
+            // range the same way, `libavcodec/vulkan_decode.c:461-462,500-502`).
             // `make_bitstream_buffer` cleans up its own partial failure.
+            let bitstream_capacity = align_up_usize(
+                bitstream_capacity,
+                probe.min_bitstream_size_alignment as usize,
+            )
+            .ok_or(VkDecodeError::Overflow)?;
             let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
                 make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
             open_guard.record_bitstream(bitstream_buffer, bitstream_memory, bitstream_mapped);
@@ -2217,6 +2437,10 @@ impl Session {
                 copy_commands,
                 fence,
                 dpb_images: Vec::new(),
+                layered_dpb: layered_dpb_required(probe.capability_flags, probe.decode_flags),
+                layered_array_layers: probe.max_dpb_slots,
+                dpb_component_mapping: dpb_props.component_mapping,
+                output_component_mapping: output_props.component_mapping,
                 output_pool: Arc::new(FreeList::new(Vec::new())),
                 generation: next_session_generation(),
                 mode,
@@ -2229,24 +2453,32 @@ impl Session {
                 output_create_flags: output_props.image_create_flags
                     | vk::ImageCreateFlags::MUTABLE_FORMAT
                     | vk::ImageCreateFlags::EXTENDED_USAGE,
-                dpb_usage_flags: dpb_props.image_usage_flags
-                    & match mode {
-                        // Distinct DPB images only ever serve as reference/setup
-                        // slots; the format was probed for exactly this usage, so
-                        // the bit is present (see `probe_formats_for_profile`).
-                        OutputMode::Distinct => vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR,
-                        // Coincide images are also the output and presented picture.
-                        OutputMode::Coincide => {
-                            vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                // Distinct DPB images are reference slots *and* the setup-slot
+                // reconstruction target, so they carry DPB|DST (both verified
+                // in the format's optimal-tiling features above; the format
+                // was probed for both, see `probe_formats_for_profile`).
+                dpb_usage_flags: match mode {
+                    OutputMode::Distinct => {
+                        vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+                            | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                    }
+                    // Coincide images are also the output and presented picture
+                    // (FFmpeg `libavcodec/vulkan_decode.c:1053-1056`).
+                    OutputMode::Coincide => {
+                        dpb_props.image_usage_flags
+                            & (vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
                                 | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
                                 | vk::ImageUsageFlags::TRANSFER_SRC
-                                | vk::ImageUsageFlags::SAMPLED
-                        }
-                    },
-                output_usage_flags: output_props.image_usage_flags
-                    & (vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
-                        | vk::ImageUsageFlags::TRANSFER_SRC
-                        | vk::ImageUsageFlags::SAMPLED),
+                                | vk::ImageUsageFlags::SAMPLED)
+                    }
+                },
+                output_usage_flags: output_usage_with_storage(
+                    output_props.image_usage_flags
+                        & (vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::SAMPLED),
+                    output_features,
+                ),
                 coded,
                 display: (params.display_width, params.display_height),
                 active_reference_pictures: active,
@@ -2265,6 +2497,10 @@ impl Session {
                 bitstream_capacity,
                 min_bitstream_size_alignment: probe.min_bitstream_size_alignment.max(1),
             };
+            // First-use reset on the decode queue before any decode (FFmpeg
+            // `decode_reset`, `libavcodec/vulkan_decode.c:1468-1472` calls it
+            // at session init): begin/control(RESET)/end, submitted and waited.
+            session.reset_video_session()?;
             session.make_picture_pools(slots, &mem_props, &probe, &profile)?;
             Ok(session)
         }
@@ -2291,26 +2527,46 @@ impl Session {
                 "the probed DPB picture format does not report VIDEO_DECODE_DPB usage",
             );
         }
-        // Reference-slot views must carry the DPB usage (VUID 07245); a coincident
-        // image is also the decode destination, so its single view needs both.
-        let dpb_view_usage = if self.mode == OutputMode::Coincide {
-            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
-        } else {
-            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-        };
+        // Reference/setup-slot views carry DPB|DST in both modes: the DPB bit
+        // for the reference binding (VUID 07245), the DST bit because the
+        // setup slot is the reconstruction target — matching the DPB image
+        // usage exactly.
+        let dpb_view_usage =
+            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
         // SAFETY: handles made by this session; the transition is fenced and waited here.
         unsafe {
             let mut dpb_images = Vec::new();
-            for _ in 0..slots {
+            if self.layered_dpb && self.mode == OutputMode::Distinct {
+                // Layered DPB (FFmpeg `libavcodec/vulkan_decode.c:1410-1411,1415-1464`
+                // in master): ONE image with `arrayLayers = maxDpbSlots` from
+                // caps and a single 2D-array view; each slot's picture resource
+                // selects its layer via `baseArrayLayer = slot`
+                // (`libavcodec/vulkan_h264.c:146` in master).
                 dpb_images.push(self.make_picture_image(
                     self.format,
                     self.dpb_create_flags,
                     self.dpb_usage_flags,
                     dpb_view_usage,
+                    self.dpb_component_mapping,
+                    self.layered_array_layers,
                     mem_props,
                     profile,
                     None,
                 )?);
+            } else {
+                for _ in 0..slots {
+                    dpb_images.push(self.make_picture_image(
+                        self.format,
+                        self.dpb_create_flags,
+                        self.dpb_usage_flags,
+                        dpb_view_usage,
+                        self.dpb_component_mapping,
+                        1,
+                        mem_props,
+                        profile,
+                        None,
+                    )?);
+                }
             }
             self.dpb_images = dpb_images;
             let mut output_handles: Vec<vk::Image> = Vec::new();
@@ -2327,6 +2583,8 @@ impl Session {
                         self.output_create_flags,
                         self.output_usage_flags,
                         vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+                        self.output_component_mapping,
+                        1,
                         mem_props,
                         profile,
                         Some(Arc::clone(&self.semaphore_guard)),
@@ -2337,19 +2595,33 @@ impl Session {
             }
             eprintln!(
                 "nightjar vk_decode: session open on {:?}: mode={} dpb_format={} \
-                 output_format={} slots={} coded={}x{} caps: {}",
+                 output_format={} slots={} layered_dpb={} (array_layers={}) coded={}x{} \
+                 dpb_mapping={} output_mapping={} caps: {}",
                 probe.device_name,
                 self.mode,
                 self.format.as_raw(),
                 self.output_format.as_raw(),
                 slots,
+                self.layered_dpb && self.mode == OutputMode::Distinct,
+                if self.layered_dpb && self.mode == OutputMode::Distinct {
+                    self.layered_array_layers
+                } else {
+                    1
+                },
                 self.coded.width,
                 self.coded.height,
+                describe_component_mapping(self.dpb_component_mapping),
+                describe_component_mapping(self.output_component_mapping),
                 probe.describe()
             );
             // UNDEFINED -> VIDEO_DECODE_DPB_KHR for DPB images (bound as reference /
             // setup slots) and UNDEFINED -> VIDEO_DECODE_DST_KHR for distinct output
-            // images (bound as the decode destination), one fenced submit.
+            // images (bound as the decode destination), one fenced submit. DPB
+            // images enter with READ|WRITE decode access (FFmpeg's eager
+            // layered transition, `libavcodec/vulkan_decode.c:1441-1442` in
+            // master; separate DPB images transition the same way on first
+            // use, `:563-564`) — never WRITE-only.
+            let layered = self.layered_dpb && self.mode == OutputMode::Distinct;
             let images: Vec<(vk::Image, bool)> = self
                 .dpb_images
                 .iter()
@@ -2360,17 +2632,33 @@ impl Session {
                 let barriers: Vec<_> = images
                     .iter()
                     .map(|&(image, is_dpb)| {
+                        let range = if is_dpb && layered {
+                            vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: vk::REMAINING_ARRAY_LAYERS,
+                            }
+                        } else {
+                            color_range()
+                        };
                         vk::ImageMemoryBarrier2::default()
                             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                             .src_access_mask(vk::AccessFlags2::empty())
                             .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
-                            .dst_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
+                            .dst_access_mask(if is_dpb {
+                                vk::AccessFlags2::VIDEO_DECODE_READ_KHR
+                                    | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR
+                            } else {
+                                vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR
+                            })
                             .old_layout(vk::ImageLayout::UNDEFINED)
                             .new_layout(pool_initial_layout(is_dpb))
                             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .image(image)
-                            .subresource_range(color_range())
+                            .subresource_range(range)
                     })
                     .collect();
                 let commands = self.commands;
@@ -2408,6 +2696,8 @@ impl Session {
         create_flags: vk::ImageCreateFlags,
         usage: vk::ImageUsageFlags,
         view_usage: vk::ImageUsageFlags,
+        component_mapping: vk::ComponentMapping,
+        array_layers: u32,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         profile: &vk::VideoProfileInfoKHR<'_>,
         semaphore_guard: Option<Arc<SemaphoreGuard>>,
@@ -2432,7 +2722,7 @@ impl Session {
                     depth: 1,
                 })
                 .mip_levels(1)
-                .array_layers(1)
+                .array_layers(array_layers.max(1))
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(usage)
@@ -2441,7 +2731,15 @@ impl Session {
                 .flags(create_flags)
                 .push_next(&mut profile_list);
             let image = self.device.create_image(&info, None)?;
-            let requirements = self.device.get_image_memory_requirements(image);
+            // Requirements recomputed from the image actually created (a
+            // layered image's size is whatever the driver returns for its
+            // `arrayLayers`, never slots × an assumed per-slot size).
+            let mut requirements2 = vk::MemoryRequirements2::default();
+            self.device.get_image_memory_requirements2(
+                &vk::ImageMemoryRequirementsInfo2::default().image(image),
+                &mut requirements2,
+            );
+            let requirements = requirements2.memory_requirements;
             let Some(memory_type) = find_memory_type(
                 mem_props,
                 requirements.memory_type_bits,
@@ -2462,7 +2760,13 @@ impl Session {
                     return Err(VkDecodeError::Vulkan(e));
                 }
             };
-            if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
+            if let Err(e) = self
+                .device
+                .bind_image_memory2(&[vk::BindImageMemoryInfo::default()
+                    .image(image)
+                    .memory(memory)
+                    .memory_offset(0)])
+            {
                 self.device.destroy_image(image, None);
                 self.device.free_memory(memory, None);
                 return Err(VkDecodeError::Vulkan(e));
@@ -2472,12 +2776,32 @@ impl Session {
             // and a decode destination's VIDEO_DECODE_DST, independent of how a driver
             // inherits usage from a mutable/extended-usage image.
             let mut view_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage);
+            // Layered images get ONE 2D-array view over all layers (FFmpeg
+            // `libavcodec/vulkan_video.c:309-324` in master); slots select
+            // their layer via the picture resource's `baseArrayLayer`.
+            let layered_view = array_layers > 1;
+            let view_range = if layered_view {
+                vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: vk::REMAINING_ARRAY_LAYERS,
+                }
+            } else {
+                color_range()
+            };
             let view = match self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .view_type(if layered_view {
+                        vk::ImageViewType::TYPE_2D_ARRAY
+                    } else {
+                        vk::ImageViewType::TYPE_2D
+                    })
                     .format(format)
-                    .subresource_range(color_range())
+                    .components(component_mapping)
+                    .subresource_range(view_range)
                     .push_next(&mut view_usage_info),
                 None,
             ) {
@@ -2536,6 +2860,43 @@ impl Session {
             .coded_extent(self.coded)
             .base_array_layer(0)
             .image_view_binding(slot.view)
+    }
+
+    /// Whether this session's DPB pool is the single layered image.
+    fn is_layered(&self) -> bool {
+        self.layered_dpb && self.mode == OutputMode::Distinct
+    }
+
+    /// The `(image, layer_count)` a DPB slot's barrier covers: the one layered
+    /// image (all layers) in layered mode, the slot's own image otherwise.
+    fn dpb_image_and_layers(&self, slot: usize) -> (vk::Image, u32) {
+        if self.is_layered() {
+            (self.dpb_images[0].image, vk::REMAINING_ARRAY_LAYERS)
+        } else {
+            (self.dpb_images[slot].image, 1)
+        }
+    }
+
+    /// `(view, baseArrayLayer)` for DPB `slot`: the shared 2D-array view at
+    /// the slot's layer in layered mode, the slot image's own view at layer 0
+    /// in separate mode (FFmpeg `libavcodec/vulkan_h264.c:146` in master:
+    /// `baseArrayLayer = layered_dpb ? slot : 0`).
+    fn dpb_view_and_layer(&self, slot: usize) -> (vk::ImageView, u32) {
+        if self.is_layered() {
+            (self.dpb_images[0].view, slot as u32)
+        } else {
+            (self.dpb_images[slot].view, 0)
+        }
+    }
+
+    /// The picture resource binding DPB `slot` for a decode submit.
+    fn dpb_picture_resource(&self, slot: usize) -> vk::VideoPictureResourceInfoKHR<'static> {
+        let (view, base_array_layer) = self.dpb_view_and_layer(slot);
+        vk::VideoPictureResourceInfoKHR::default()
+            .coded_offset(vk::Offset2D { x: 0, y: 0 })
+            .coded_extent(self.coded)
+            .base_array_layer(base_array_layer)
+            .image_view_binding(view)
     }
 
     /// Decodes one access unit (`au` + its Phase-1 `info`) and waits for its timeline
@@ -2633,7 +2994,7 @@ impl Session {
         let mut resources = Vec::new();
         let mut slots = Vec::new();
         for reference in &references {
-            resources.push(self.picture_resource(&self.dpb_images[reference.slot]));
+            resources.push(self.dpb_picture_resource(reference.slot));
         }
         for (index, reference) in references.iter().enumerate() {
             let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeH264ReferenceInfoFlags>() };
@@ -2672,7 +3033,7 @@ impl Session {
         }
         // The current picture: DPB slot for references, the reserved leased output image
         // for display (Distinct only; open refuses Coincide above).
-        let dpb_resource = self.picture_resource(&self.dpb_images[slot_index]);
+        let dpb_resource = self.dpb_picture_resource(slot_index);
         let output_resource = self.picture_resource(&output_slot);
         // `vkCmdDecodeVideoKHR` requires pSetupReferenceSlot whenever `maxDpbSlots > 0`,
         // even for a picture the bitstream does not mark as a reference (the slot then
@@ -2695,7 +3056,7 @@ impl Session {
         // the decode activates its DPB slot: add it as an inactive reference
         // (slotIndex -1) unless that slot is already bound active, exactly as working
         // Vulkan decode stacks do. The decode's own active list stays `reference_slots`.
-        let begin_reference_slots = begin_reference_slots(&reference_slots, setup_slot, true);
+        let begin_reference_slots = begin_reference_slots(&reference_slots, setup_slot);
         let output_image = lease.image();
         let mut pic_flags = unsafe { std::mem::zeroed::<StdVideoDecodeH264PictureInfoFlags>() };
         pic_flags.set_is_intra(u32::from(matches!(
@@ -2727,7 +3088,19 @@ impl Session {
             .push_next(&mut h264_picture);
         decode_info.dst_picture_resource = output_resource;
         decode_info.p_setup_reference_slot = ptr::from_ref(&setup_slot);
-        self.submit_decode(&decode_info, &begin_reference_slots)?;
+        // Per-decode barrier images (FFmpeg `libavcodec/vulkan_decode.c:529-627`
+        // in master): the setup DPB image, every reference DPB image, and the
+        // distinct output image. Duplicates (the layered image, a slot that is
+        // both setup and reference) are dropped inside `submit_decode`.
+        let (setup_image, setup_layers) = self.dpb_image_and_layers(slot_index);
+        let mut barrier_images: Vec<(vk::Image, bool, u32)> =
+            vec![(setup_image, true, setup_layers)];
+        for reference in &references {
+            let (image, layers) = self.dpb_image_and_layers(reference.slot);
+            barrier_images.push((image, true, layers));
+        }
+        barrier_images.push((output_slot.image, false, 1));
+        self.submit_decode(&decode_info, &begin_reference_slots, &barrier_images)?;
         let value = self.signalled + 1;
         self.signalled = value;
         self.wait_timeline(value)?;
@@ -2739,12 +3112,53 @@ impl Session {
         })
     }
 
-    /// Records begin/decode/end on the session command buffer and submits it, signalling
-    /// the timeline semaphore one past [`Session::signalled`].
+    /// First-use reset (FFmpeg `decode_reset`,
+    /// `libavcodec/vulkan_decode.c:404-406` in master): an empty coding scope
+    /// (zero coded extent, no reference slots) with
+    /// `VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR`, submitted on the decode queue
+    /// and waited to completion before the first decode. A fresh session's
+    /// first decode is the submit some drivers fault on; the reset puts the
+    /// session into the state FFmpeg's working path starts from.
+    fn reset_video_session(&mut self) -> Result<()> {
+        // SAFETY: plain Vulkan calls on this session's handles.
+        unsafe {
+            let commands = self.commands;
+            self.device
+                .reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+            self.device.begin_command_buffer(
+                commands,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            let begin = vk::VideoBeginCodingInfoKHR::default()
+                .video_session(self.video_session)
+                .video_session_parameters(self.session_parameters);
+            (self.video_queue.cmd_begin_video_coding_khr)(commands, &begin);
+            let control = vk::VideoCodingControlInfoKHR::default()
+                .flags(vk::VideoCodingControlFlagsKHR::RESET);
+            (self.video_queue.cmd_control_video_coding_khr)(commands, &control);
+            let end = vk::VideoEndCodingInfoKHR::default();
+            (self.video_queue.cmd_end_video_coding_khr)(commands, &end);
+            self.device.end_command_buffer(commands)?;
+            let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+            let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
+            self.device.reset_fences(&[self.fence])?;
+            self.submit2(self.queue, &[submit], self.fence)?;
+            self.wait_fence()?;
+            Ok(())
+        }
+    }
+
+    /// Records barriers + begin/decode/end on the session command buffer and
+    /// submits it, signalling the timeline semaphore one past
+    /// [`Session::signalled`]. `barrier_images` are `(image, is_dpb,
+    /// layer_count)` triples (`true` = DPB-role image); duplicates by image
+    /// handle are dropped here.
     fn submit_decode(
         &mut self,
         decode_info: &vk::VideoDecodeInfoKHR<'_>,
         reference_slots: &[vk::VideoReferenceSlotInfoKHR<'_>],
+        barrier_images: &[(vk::Image, bool, u32)],
     ) -> Result<()> {
         // SAFETY: plain Vulkan calls on this session's handles; the command buffer is
         // reset and re-recorded only after the previous submit's fence completed.
@@ -2757,6 +3171,63 @@ impl Session {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            // FFmpeg's per-decode synchronization
+            // (`libavcodec/vulkan_decode.c:633-650` in master): one BY_REGION
+            // pipeline barrier whose global memory barrier orders decode-stage
+            // VIDEO_DECODE_WRITE -> VIDEO_DECODE_READ|WRITE across the DPB,
+            // plus per-image barriers — DPB images enter with READ|WRITE
+            // access, the output image WRITE-only (FFmpeg `:530-549,558-577`).
+            // Our pool images already sit in their role layouts (transitioned
+            // at open), so oldLayout == newLayout and the barriers are pure
+            // execution/memory dependencies, as FFmpeg's are after first use.
+            let mem_barrier = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+                .src_access_mask(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
+                .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+                .dst_access_mask(
+                    vk::AccessFlags2::VIDEO_DECODE_READ_KHR
+                        | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                );
+            let mut seen: Vec<vk::Image> = Vec::new();
+            let mut image_barriers: Vec<vk::ImageMemoryBarrier2<'_>> = Vec::new();
+            for &(image, is_dpb, layer_count) in barrier_images {
+                if seen.contains(&image) {
+                    continue;
+                }
+                seen.push(image);
+                let layout = pool_initial_layout(is_dpb);
+                image_barriers.push(
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+                        .src_access_mask(vk::AccessFlags2::empty())
+                        .dst_stage_mask(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+                        .dst_access_mask(if is_dpb {
+                            vk::AccessFlags2::VIDEO_DECODE_READ_KHR
+                                | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR
+                        } else {
+                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR
+                        })
+                        .old_layout(layout)
+                        .new_layout(layout)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count,
+                        }),
+                );
+            }
+            self.device.cmd_pipeline_barrier2(
+                commands,
+                &vk::DependencyInfo::default()
+                    .dependency_flags(vk::DependencyFlags::BY_REGION)
+                    .memory_barriers(std::slice::from_ref(&mem_barrier))
+                    .image_memory_barriers(&image_barriers),
+            );
             let begin = vk::VideoBeginCodingInfoKHR::default()
                 .video_session(self.video_session)
                 .video_session_parameters(self.session_parameters)
@@ -3190,6 +3661,35 @@ fn build_setup_reference_info(
     }
 }
 
+/// A probed format's optimal-tiling features (`VkFormatProperties2`):
+/// the authoritative usage support for the OPTIMAL images created here.
+///
+/// # Safety
+/// `physical` must belong to `instance`.
+pub(super) unsafe fn format_optimal_features(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    format: vk::Format,
+) -> vk::FormatFeatureFlags {
+    // SAFETY: Caller guarantees `physical` belongs to `instance`.
+    unsafe {
+        let mut props = vk::FormatProperties2::default();
+        instance.get_physical_device_format_properties2(physical, format, &mut props);
+        props.format_properties.optimal_tiling_features
+    }
+}
+
+/// A `VkComponentMapping` as `r/g/b/a` swizzle raw values, for the probe log.
+pub(super) fn describe_component_mapping(mapping: vk::ComponentMapping) -> String {
+    format!(
+        "r={} g={} b={} a={}",
+        mapping.r.as_raw(),
+        mapping.g.as_raw(),
+        mapping.b.as_raw(),
+        mapping.a.as_raw()
+    )
+}
+
 /// The first memory type in `bits` carrying every flag in `required`.
 pub(super) fn find_memory_type(
     props: &vk::PhysicalDeviceMemoryProperties,
@@ -3217,8 +3717,10 @@ unsafe fn probe_device(
 ) -> Result<Option<(u32, Probe)>> {
     // SAFETY: Caller guarantees `physical` belongs to `instance`.
     unsafe {
-        let (profile, mut h264_profile) = video_profile(params);
-        let profile = profile.push_next(&mut h264_profile);
+        let (profile, mut usage_info, mut h264_profile) = video_profile(params);
+        let profile = profile
+            .push_next(&mut usage_info)
+            .push_next(&mut h264_profile);
         probe_device_general(
             instance,
             instance_fns,
@@ -3273,13 +3775,24 @@ pub(super) unsafe fn probe_device_general(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let families = queue_families(instance, physical);
-        let Some((family, _)) = families.iter().enumerate().find(|entry| {
-            let &(flags, caps) = entry.1;
-            flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR) && caps.contains(operation)
-        }) else {
+        // A decode family advertising `queueCount` 0 can never carry a submit:
+        // refuse it visibly (logged here) and keep looking for a usable one.
+        for (index, &(flags, caps, count)) in families.iter().enumerate() {
+            if count == 0
+                && flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR)
+                && caps.contains(operation)
+            {
+                eprintln!(
+                    "nightjar vk_decode probe: {name:?} family {index} advertises video decode \
+                     for operation {:#x} with queueCount 0; refusing it",
+                    operation.as_raw()
+                );
+            }
+        }
+        let Some(family) = pick_decode_family(&families, operation) else {
             return Ok(None);
         };
-        let family = family as u32;
+        let queue_count = families[family as usize].2;
         let is_h265 = operation == vk::VideoCodecOperationFlagsKHR::DECODE_H265;
         // AV1 (the `vk_decode_av1` rung): its own caps struct, chained exactly
         // like the H.265 one; H.264/H.265 queries are unchanged.
@@ -3318,6 +3831,7 @@ pub(super) unsafe fn probe_device_general(
         let min_bitstream_offset_alignment = caps.min_bitstream_buffer_offset_alignment;
         let min_bitstream_size_alignment = caps.min_bitstream_buffer_size_alignment;
         let std_header = caps.std_header_version;
+        let capability_flags = caps.flags;
         let decode_flags = decode_caps.flags;
         let codec_max_level_idc = if is_h265 {
             h265_caps.max_level_idc
@@ -3336,7 +3850,9 @@ pub(super) unsafe fn probe_device_general(
             Probe {
                 device_name: name,
                 queue_family: family,
+                queue_count,
                 decode_flags,
+                capability_flags,
                 max_dpb_slots,
                 max_active_reference_pictures,
                 min_coded,
@@ -3357,15 +3873,16 @@ pub(super) unsafe fn probe_device_general(
     }
 }
 
-/// Each queue family's flags and video codec operations (the `vulkan_video` pattern,
-/// replicated because that helper is crate-private to its module).
+/// Each queue family's flags, video codec operations and `queueCount` (the
+/// `vulkan_video` pattern, replicated because that helper is crate-private to
+/// its module).
 ///
 /// # Safety
 /// `device` must be a physical device of `instance`.
 pub(super) unsafe fn queue_families(
     instance: &ash::Instance,
     device: vk::PhysicalDevice,
-) -> Vec<(vk::QueueFlags, vk::VideoCodecOperationFlagsKHR)> {
+) -> Vec<(vk::QueueFlags, vk::VideoCodecOperationFlagsKHR, u32)> {
     // SAFETY: Caller guarantees `device` belongs to `instance`.
     unsafe {
         let count = instance.get_physical_device_queue_family_properties2_len(device);
@@ -3375,14 +3892,20 @@ pub(super) unsafe fn queue_families(
             .map(|video| vk::QueueFamilyProperties2::default().push_next(video))
             .collect();
         instance.get_physical_device_queue_family_properties2(device, &mut families);
-        let flags: Vec<_> = families
+        let props: Vec<_> = families
             .iter()
-            .map(|family| family.queue_family_properties.queue_flags)
+            .map(|family| {
+                (
+                    family.queue_family_properties.queue_flags,
+                    family.queue_family_properties.queue_count,
+                )
+            })
             .collect();
         drop(families);
-        flags
+        props
             .into_iter()
             .zip(video.iter().map(|video| video.video_codec_operations))
+            .map(|((flags, queue_count), operations)| (flags, operations, queue_count))
             .collect()
     }
 }
@@ -3401,19 +3924,28 @@ pub(super) unsafe fn copy_queue_family(
     unsafe {
         queue_families(instance, device)
             .iter()
-            .position(|&(flags, _)| {
+            .position(|&(flags, _, _)| {
                 flags.contains(vk::QueueFlags::GRAPHICS) || flags.contains(vk::QueueFlags::TRANSFER)
             })
             .map_or(decode_family, |index| index as u32)
     }
 }
 
-/// The `VkVideoProfileInfoKHR` (+ H.264 chain) for `params`: codec, 4:2:0, bit depths from
-/// the SPS, progressive layout for frame pictures.
+/// The `VkVideoProfileInfoKHR` chain for `params`: codec, 4:2:0, bit depths from
+/// the SPS, progressive layout for frame pictures. Returns the usage-hints and
+/// H.264 profile structs alongside the profile so every caller keeps the whole
+/// chain alive: chain them (then the usage struct) via
+/// `profile.push_next(&mut usage).push_next(&mut h264_profile)`, mirroring
+/// FFmpeg (`libavcodec/vulkan_decode.c:789-794` in master:
+/// `VK_VIDEO_DECODE_USAGE_DEFAULT_KHR` hints in a `VkVideoDecodeUsageInfoKHR`
+/// between the profile and the codec profile struct). The chained profile is
+/// what the caps query, format query, session create and picture-image
+/// creation all consume.
 fn video_profile(
     params: &CodecParams,
 ) -> (
     vk::VideoProfileInfoKHR<'static>,
+    vk::VideoDecodeUsageInfoKHR<'static>,
     vk::VideoDecodeH264ProfileInfoKHR<'static>,
 ) {
     let depth = |bit_depth: u8| match bit_depth {
@@ -3438,6 +3970,8 @@ fn video_profile(
             .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
             .luma_bit_depth(depth(params.bit_depth_luma))
             .chroma_bit_depth(depth(params.bit_depth_chroma)),
+        vk::VideoDecodeUsageInfoKHR::default()
+            .video_usage_hints(vk::VideoDecodeUsageFlagsKHR::DEFAULT),
         vk::VideoDecodeH264ProfileInfoKHR::default()
             .std_profile_idc(params.profile_idc)
             .picture_layout(picture_layout),
@@ -3496,8 +4030,10 @@ unsafe fn probe_formats(
 > {
     // SAFETY: Caller guarantees `physical` belongs to the fns' instance.
     unsafe {
-        let (profile, mut h264_profile) = video_profile(params);
-        let profile = profile.push_next(&mut h264_profile);
+        let (profile, mut usage_info, mut h264_profile) = video_profile(params);
+        let profile = profile
+            .push_next(&mut usage_info)
+            .push_next(&mut h264_profile);
         probe_formats_for_profile(instance_fns, physical, &profile, decode_flags)
     }
 }
@@ -3579,15 +4115,20 @@ pub(super) unsafe fn probe_formats_for_profile(
 > {
     // SAFETY: Caller guarantees `physical` belongs to the fns' instance.
     unsafe {
-        // A DPB format is probed for DPB usage: drivers may omit usages that were not
-        // requested from `imageUsageFlags`, and a DPB image created without the DPB bit
-        // is invalid the moment it is bound as a reference slot (VUID 07245; FFmpeg
-        // queries the same way for the same reason).
+        // A DPB format is probed for DPB *and* DST usage: drivers may omit usages
+        // that were not requested from `imageUsageFlags`, the DPB image is the
+        // setup-slot reconstruction target as well as a reference (so it must
+        // carry both bits), and a DPB image created without the DPB bit is
+        // invalid the moment it is bound as a reference slot (VUID 07245).
+        // FFmpeg probes its coincide format with exactly
+        // `DPB | DST | TRANSFER_SRC | SAMPLED`
+        // (`libavcodec/vulkan_decode.c:1053-1056` in master).
         let dpb_usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+        let dpb_query_usage = dpb_usage | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
         let dst = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::TRANSFER_SRC;
         let sampled = dst | vk::ImageUsageFlags::SAMPLED;
         // Coincident images serve as DPB, output and sampled picture at once.
-        let coincide_usage = dpb_usage | sampled;
+        let coincide_usage = dpb_query_usage | sampled;
         // The DPB pick prefers the two-plane format of the profile's depth, then any
         // format carrying the required usage (a DPB image is never presented, so its
         // format may differ) — the full properties ride along (see
@@ -3620,7 +4161,7 @@ pub(super) unsafe fn probe_formats_for_profile(
         let coincide_cap =
             decode_flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
         if distinct_cap {
-            let dpb = video_formats_for_profile(instance_fns, physical, profile, dpb_usage)?;
+            let dpb = video_formats_for_profile(instance_fns, physical, profile, dpb_query_usage)?;
             let out = video_formats_for_profile(instance_fns, physical, profile, sampled)?;
             if let (Some(dpb_props), Some(out_props)) =
                 (pick(&dpb, dpb_usage), pick_output(&out, sampled))
@@ -3922,7 +4463,7 @@ mod tests {
         let mut setup = slot(3, &resources[2]);
         setup.p_next = ptr::from_ref(&marker).cast_mut().cast();
         // Not active yet: appended last, inactive (-1), same resource.
-        let appended = begin_reference_slots(&active, setup, false);
+        let appended = begin_reference_slots(&active, setup);
         assert_eq!(
             appended.iter().map(|s| s.slot_index).collect::<Vec<_>>(),
             [1, 2, -1],
@@ -3935,25 +4476,151 @@ mod tests {
         assert_eq!(resources[2].image_view_binding, view_setup);
         assert_eq!(
             appended[2].p_next, setup.p_next,
-            "without nulling, the inactive copy keeps the setup chain"
+            "the inactive copy keeps the setup DPB-slot-info chain (FFmpeg \
+             vulkan_h264.c:146-152,492 — never nulled)"
         );
-        // H.264 mode: the inactive copy's chain is nulled (resource kept).
-        let nulled = begin_reference_slots(&active, setup, true);
-        assert_eq!(nulled[2].slot_index, -1);
-        assert!(nulled[2].p_next.is_null(), "inactive p_next nulled");
-        assert!(ptr::eq(nulled[2].p_picture_resource, &resources[2]));
+        assert!(!appended[2].p_next.is_null(), "inactive p_next stays valid");
         // Already active: no duplicate, active list unchanged.
         let already = [slot(1, &resources[0]), setup];
-        let unchanged = begin_reference_slots(&already, setup, true);
+        let unchanged = begin_reference_slots(&already, setup);
         assert_eq!(
             unchanged.iter().map(|s| s.slot_index).collect::<Vec<_>>(),
             [1, 3],
             "an active setup slot is not duplicated"
         );
         // Empty active list: the setup slot alone, inactive.
-        let alone = begin_reference_slots(&[], setup, true);
+        let alone = begin_reference_slots(&[], setup);
         assert_eq!(alone.len(), 1);
         assert_eq!(alone[0].slot_index, -1);
+    }
+
+    #[test]
+    fn layered_dpb_follows_ffmpeg_distinct_without_separate_references() {
+        let distinct = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT;
+        let coincide = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE;
+        let separate = vk::VideoCapabilityFlagsKHR::SEPARATE_REFERENCE_IMAGES;
+        let none = vk::VideoCapabilityFlagsKHR::empty();
+        // FFmpeg vulkan_decode.c:1047-1048: layered iff dedicated (DISTINCT)
+        // and SEPARATE_REFERENCE_IMAGES is absent.
+        assert!(
+            layered_dpb_required(none, distinct),
+            "distinct, no separate -> layered"
+        );
+        assert!(
+            !layered_dpb_required(separate, distinct),
+            "distinct with separate reference images -> per-slot images"
+        );
+        assert!(
+            !layered_dpb_required(none, coincide),
+            "coincide-only never layers (FFmpeg forces layered_dpb = 0)"
+        );
+        assert!(
+            layered_dpb_required(none, distinct | coincide),
+            "distinct advertised alongside coincide still layers without separate"
+        );
+        assert!(
+            !layered_dpb_required(separate, distinct | coincide),
+            "separate advertised -> never layered"
+        );
+        assert!(
+            !layered_dpb_required(none, vk::VideoDecodeCapabilityFlagsKHR::empty()),
+            "no mode advertised -> not layered"
+        );
+    }
+
+    #[test]
+    fn level_above_the_caps_maximum_refuses() {
+        // Level 4.2 (idc 42, std 12) vs caps max 4.1 (std 11): refuses.
+        assert!(h264_level_exceeds_caps(42, 11));
+        assert!(!h264_level_exceeds_caps(42, 12), "equal level opens");
+        assert!(!h264_level_exceeds_caps(40, 12));
+        assert!(h264_level_exceeds_caps(62, 18 - 1));
+        assert!(!h264_level_exceeds_caps(62, 18));
+        // Unmapped levels are BadParams in build(), not a caps refusal here.
+        assert!(!h264_level_exceeds_caps(99, 0));
+    }
+
+    #[test]
+    fn poc_cycle_requires_matching_offsets() {
+        assert!(poc_offsets_valid(0, 0));
+        assert!(poc_offsets_valid(0, 3), "cycle 0 carries no requirement");
+        assert!(poc_offsets_valid(2, 2));
+        assert!(!poc_offsets_valid(2, 1), "short offsets refuse");
+        assert!(!poc_offsets_valid(2, 0), "null-from-empty refuses");
+        assert!(!poc_offsets_valid(1, 2), "long offsets refuse");
+    }
+
+    #[test]
+    fn poc_mismatch_refuses_std_params_build() {
+        let (_au, info) = first_picture();
+        let mut params = info.params.clone();
+        let h264 = params.h264.as_mut().unwrap();
+        h264.num_ref_frames_in_pic_order_cnt_cycle = 2;
+        h264.offset_for_ref_frame.clear();
+        assert!(
+            matches!(
+                OwnedStdParams::build(&params),
+                Err(VkDecodeError::BadParams(_))
+            ),
+            "nonzero cycle with no offsets refuses instead of a null pointer"
+        );
+        // Matching offsets build again.
+        let h264 = params.h264.as_mut().unwrap();
+        h264.offset_for_ref_frame = vec![0, 0];
+        assert!(OwnedStdParams::build(&params).is_ok());
+    }
+
+    #[test]
+    fn decode_family_pick_skips_zero_queue_count() {
+        let decode = vk::QueueFlags::VIDEO_DECODE_KHR;
+        let op = vk::VideoCodecOperationFlagsKHR::DECODE_H264;
+        let families = vec![
+            (decode, op, 0),
+            (decode, op, 2),
+            (vk::QueueFlags::GRAPHICS, op, 1),
+        ];
+        assert_eq!(
+            pick_decode_family(&families, op),
+            Some(1),
+            "the queueCount-0 decode family is refused, the next usable one wins"
+        );
+        let only_zero = vec![(decode, op, 0)];
+        assert_eq!(pick_decode_family(&only_zero, op), None);
+        assert_eq!(
+            pick_decode_family(&families, vk::VideoCodecOperationFlagsKHR::DECODE_H265),
+            None,
+            "a family without the operation never wins"
+        );
+    }
+
+    #[test]
+    fn format_feature_gates_and_storage_follow_the_features() {
+        let dpb = vk::FormatFeatureFlags::VIDEO_DECODE_DPB_KHR;
+        let dst = vk::FormatFeatureFlags::VIDEO_DECODE_OUTPUT_KHR;
+        assert!(!dpb_format_features_ok(dpb), "DPB-only features refuse");
+        assert!(!dpb_format_features_ok(dst), "OUTPUT-only features refuse");
+        assert!(dpb_format_features_ok(dpb | dst));
+        assert!(output_format_features_ok(dst));
+        assert!(!output_format_features_ok(dpb));
+        let base = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::SAMPLED;
+        assert!(
+            output_usage_with_storage(base, vk::FormatFeatureFlags::STORAGE_IMAGE)
+                == base | vk::ImageUsageFlags::STORAGE,
+            "STORAGE joins the output usage when the features allow it"
+        );
+        assert!(
+            output_usage_with_storage(base, dst) == base,
+            "no STORAGE feature, no STORAGE usage"
+        );
+    }
+
+    #[test]
+    fn bitstream_capacity_aligns_up_to_the_size_alignment() {
+        assert_eq!(align_up_usize(100, 64), Some(128));
+        assert_eq!(align_up_usize(128, 64), Some(128));
+        assert_eq!(align_up_usize(0, 4096), Some(0));
+        assert_eq!(align_up_usize(100, 0), Some(100), "alignment 0 reads as 1");
+        assert_eq!(align_up_usize(usize::MAX, 64), None, "overflow refuses");
     }
 
     #[test]

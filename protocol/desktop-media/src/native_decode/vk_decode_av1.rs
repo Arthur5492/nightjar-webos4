@@ -2395,7 +2395,7 @@ impl Session {
         // Bind the reconstructed picture's resource in the coding scope as an
         // inactive reference (slotIndex -1) unless already active (see the H.264
         // session); the decode activates the DPB slot inside the scope.
-        let begin_reference_slots = begin_reference_slots(&reference_slots, setup_slot, false);
+        let begin_reference_slots = begin_reference_slots(&reference_slots, setup_slot);
         let output_resource = self.picture_resource(&output_slot);
         let output_image = lease.image();
         let tile_count =
