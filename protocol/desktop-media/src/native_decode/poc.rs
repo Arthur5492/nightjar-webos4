@@ -83,8 +83,9 @@ impl PocState {
         let (prev_lsb, prev_msb) = if input.is_idr {
             (0, 0)
         } else if self.prev_ref_has_mmco_5 {
-            // After MMCO 5 the previous reference picture's POC re-bases to its top field
-            // order count (0 for a bottom field) with MSB 0.
+            // After MMCO 5 the previous reference picture is the rebased current picture
+            // stored by `advance`: prev_lsb is its rebased top field order count (0 for
+            // a bottom field) with MSB 0.
             if self.prev_ref_is_bottom_field {
                 (0, 0)
             } else {
@@ -209,7 +210,11 @@ impl PocState {
             0
         } else {
             let base = 2 * (frame_num_offset + input.frame_num as i32);
-            if input.is_reference { base } else { base - 1 }
+            if input.is_reference {
+                base
+            } else {
+                base - 1
+            }
         };
         Poc {
             lsb: picture as u32,
@@ -224,7 +229,27 @@ impl PocState {
     /// next derivation. Type 1/2 frame-num offset is recomputed from the stored values on the
     /// next call; the offset itself is re-derived there, so `advance` only records lsb/msb,
     /// the previous frame_num and this picture's offset contribution via `frame_num_offset`.
+    ///
+    /// A picture carrying MMCO op 5 is stored rebased (§8.2.5.3): after its decoding it is
+    /// inferred to have frame_num 0, and its order counts are reduced by
+    /// `tempPicOrderCnt = PicOrderCnt(curr)` (top/bottom minus that value, picture POC 0) —
+    /// the mutation cros-codecs applies in `mmco_op_5` before filling its previous-picture
+    /// state. So the stored state is frame_num 0, offset 0, POC 0, top-field POC rebased
+    /// (0 for frame/top pictures), and MSB 0.
     fn advance(&mut self, params: &H264Params, input: &PocInput, poc: &Poc) {
+        if input.current_has_mmco_5 {
+            self.prev_frame_num = 0;
+            self.prev_frame_num_offset = 0;
+            self.prev_has_mmco_5 = true;
+            if input.is_reference {
+                self.prev_ref_poc_lsb = 0;
+                self.prev_ref_poc_msb = 0;
+                self.prev_ref_top_field_order_cnt = poc.top - poc.picture;
+                self.prev_ref_is_bottom_field = input.field_pic_flag && input.bottom_field_flag;
+                self.prev_ref_has_mmco_5 = true;
+            }
+            return;
+        }
         // Recompute the offset this picture used, mirroring compute_type1/2, for the next call.
         let max_frame_num = 1i32 << (params.log2_max_frame_num_minus4 + 4);
         let prev_offset = if self.prev_has_mmco_5 {
@@ -491,6 +516,91 @@ mod tests {
         first.delta_pic_order_cnt_bottom = 1;
         let poc = state.compute(&params, first);
         assert_eq!((poc.top, poc.bottom, poc.picture), (4, 5, 4));
+    }
+
+    #[test]
+    fn mmco5_rebases_the_stored_previous_picture_state() {
+        // Type 0 (MaxPicOrderCntLsb = 16): step POC up to 14, wrap to 16 on the
+        // MMCO-5 picture, then continue from the rebased anchor at zero.
+        let type0_params = params(0);
+        let mut state = PocState::new();
+        assert_eq!(
+            state
+                .compute(&type0_params, input(0, 0, true, true))
+                .picture,
+            0
+        );
+        for frame_num in 1..8u32 {
+            let lsb = (frame_num * 2) as u16;
+            assert_eq!(
+                state
+                    .compute(&type0_params, input(frame_num, lsb, false, true))
+                    .picture,
+                i32::from(lsb)
+            );
+        }
+        let mut mmco5 = input(8, 0, false, true);
+        mmco5.current_has_mmco_5 = true;
+        assert_eq!(state.compute(&type0_params, mmco5).picture, 16);
+        assert_eq!(state.prev_frame_num, 0, "rebased frame_num (§8.2.5.3)");
+        assert_eq!(state.prev_frame_num_offset, 0, "rebased frame-num offset");
+        assert_eq!(state.prev_ref_poc_lsb, 0, "rebased POC is 0");
+        assert_eq!(
+            state.prev_ref_top_field_order_cnt, 0,
+            "rebased top field POC"
+        );
+        assert_eq!(state.prev_ref_poc_msb, 0, "rebased MSB");
+        // Following pictures derive exactly as a fresh sequence anchored at zero.
+        let mut fresh = PocState::new();
+        assert_eq!(
+            fresh
+                .compute(&type0_params, input(0, 0, true, true))
+                .picture,
+            0
+        );
+        for (frame_num, lsb) in [(9, 2u16), (10, 4)] {
+            let rebased = state.compute(&type0_params, input(frame_num, lsb, false, true));
+            let anchored = fresh.compute(&type0_params, input(frame_num, lsb, false, true));
+            assert_eq!(rebased.picture, anchored.picture);
+            assert_eq!(rebased.picture, i32::from(lsb));
+        }
+
+        // Type 2: the rebased prev frame_num (0) stops the next picture (frame_num
+        // restarted at 0) from picking up a spurious MaxFrameNum wrap offset.
+        let type2_params = params(2);
+        let mut state = PocState::new();
+        assert_eq!(
+            state
+                .compute(&type2_params, input(0, 0, true, true))
+                .picture,
+            0
+        );
+        for frame_num in 1..5u32 {
+            assert_eq!(
+                state
+                    .compute(&type2_params, input(frame_num, 0, false, true))
+                    .picture,
+                frame_num as i32 * 2
+            );
+        }
+        let mut mmco5 = input(5, 0, false, true);
+        mmco5.current_has_mmco_5 = true;
+        assert_eq!(state.compute(&type2_params, mmco5).picture, 10);
+        assert_eq!(state.prev_frame_num, 0);
+        assert_eq!(state.prev_frame_num_offset, 0);
+        assert_eq!(
+            state
+                .compute(&type2_params, input(0, 0, false, true))
+                .picture,
+            0,
+            "next picture starts from the rebased anchor, not a wrapped offset"
+        );
+        assert_eq!(
+            state
+                .compute(&type2_params, input(1, 0, false, true))
+                .picture,
+            2
+        );
     }
 
     #[test]
