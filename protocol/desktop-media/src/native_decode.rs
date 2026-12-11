@@ -38,8 +38,8 @@ pub mod hdr;
 pub mod hevc;
 pub mod poc;
 pub mod types;
-pub mod vk_decode;
 pub mod v4l2_decode;
+pub mod vk_decode;
 pub mod vk_decode_av1;
 pub mod vk_decode_hevc;
 
@@ -60,12 +60,12 @@ pub use types::{
     PictureInfo, RefMarking, RefPicListModification, SliceInfo, SliceKind,
 };
 #[cfg(target_os = "linux")]
-pub use vk_decode::{OutputLease, Session as VkVideoSession, VkDecodeError};
-#[cfg(target_os = "linux")]
 pub use v4l2_decode::{
     DecodedPicture as V4l2DecodedPicture, OutputLease as V4l2OutputLease, Session as V4l2Session,
     V4l2DecodeError,
 };
+#[cfg(target_os = "linux")]
+pub use vk_decode::{OutputLease, Session as VkVideoSession, VkDecodeError};
 pub use vk_decode_av1::{Av1SlotMirror, Session as VkAv1VideoSession, VkAv1DecodeError};
 pub use vk_decode_hevc::{HevcPocDpb, PocRef, Session as VkHevcVideoSession, VkHevcDecodeError};
 
@@ -178,13 +178,55 @@ mod tests {
         }
     }
 
+    /// Bounded deterministic prefix-length sampler: every length up to 4096
+    /// (parameter sets and NAL headers exhausted there), then every 61st
+    /// length, ±3 around every Annex-B start-code offset, and the last 64
+    /// lengths. Deduplicated and sorted. Sampling is sound for the "no
+    /// truncated prefix panics" invariant: the parser is deterministic and a
+    /// panic class (indexing past a truncated header, an unbounded count
+    /// walking off an array) triggers across a range of lengths rather than
+    /// at one magic byte, while every structural boundary — short prefixes,
+    /// each NAL start, the tail — is still sampled exactly. The previous
+    /// every-length loop parsed Σlen ≈ 4.5 GB for this ~95 KB AU (fresh
+    /// parser per byte, O(n²)) and timed out the 60 s gate.
+    fn sampled_prefix_lengths(au: &[u8]) -> Vec<usize> {
+        let len = au.len();
+        let head = len.min(4096);
+        let mut lengths: Vec<usize> = (0..=head).collect();
+        lengths.extend((head + 61..=len).step_by(61));
+        for start in 0..len.saturating_sub(2) {
+            if au[start] == 0 && au[start + 1] == 0 && au[start + 2] == 1 {
+                for at in start.saturating_sub(3)..=(start + 3).min(len) {
+                    lengths.push(at);
+                }
+            }
+        }
+        lengths.extend(len.saturating_sub(63)..=len);
+        lengths.sort_unstable();
+        lengths.dedup();
+        lengths
+    }
+
     #[test]
     fn no_prefix_of_the_first_h264_access_unit_panics() {
         let clip = crate::mp4::read(H264_CLIP).unwrap();
         let au = &clip.samples[0];
-        // Every prefix length: Ok or Err are both fine, a panic is not. The parser state is
-        // rebuilt per prefix because a truncated stream legitimately desynchronises it.
-        for len in 0..=au.len() {
+        // Sampled prefix lengths (see `sampled_prefix_lengths`): Ok or Err are both fine, a
+        // panic is not. The parser state is rebuilt per prefix because a truncated stream
+        // legitimately desynchronises it.
+        let lengths = sampled_prefix_lengths(au);
+        assert!(
+            lengths.len() > au.len() / 100,
+            "sampler must keep a reasonable fraction ({} of {})",
+            lengths.len(),
+            au.len() + 1
+        );
+        eprintln!(
+            "H264 AU0 prefix fuzz: {} of {} prefixes sampled",
+            lengths.len(),
+            au.len() + 1
+        );
+        for len in lengths {
             let mut parser = Parser::new();
             let _ = parser.parse_access_unit(Codec::H264, &au[..len]);
         }

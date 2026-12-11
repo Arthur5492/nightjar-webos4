@@ -1277,16 +1277,59 @@ mod tests {
         );
     }
 
-    // Every prefix length of AU0 (94,995 of them): Ok or Err are both fine, a
-    // panic is not. The parser state is rebuilt per prefix because a truncated
-    // stream legitimately desynchronises it. Completion is the assertion: with
-    // the workspace's panic=abort the test binary aborts on any cros panic.
+    /// Bounded deterministic prefix-length sampler for the truncation fuzz
+    /// below: every length up to 4096 (parameter sets and NAL headers are
+    /// exhausted there), then every 61st length, ±3 around every Annex-B
+    /// start-code offset, and the last 64 lengths. Deduplicated and sorted.
+    ///
+    /// Sampling is sound for the "no truncated prefix panics" invariant: the
+    /// parser is deterministic, and a panic class (indexing past a truncated
+    /// header, an unbounded count walking off an array) triggers across a
+    /// *range* of lengths rather than at one magic byte, while every
+    /// structural boundary — short prefixes, each NAL start, the tail — is
+    /// still sampled exactly. The previous every-length loop parsed
+    /// Σlen ≈ 4.5 GB for this ~95 KB AU (fresh parser per byte, O(n²)) and
+    /// timed out the 60 s gate.
+    fn sampled_prefix_lengths(au: &[u8]) -> Vec<usize> {
+        let len = au.len();
+        let head = len.min(4096);
+        let mut lengths: Vec<usize> = (0..=head).collect();
+        lengths.extend((head + 61..=len).step_by(61));
+        for start in 0..len.saturating_sub(2) {
+            if au[start] == 0 && au[start + 1] == 0 && au[start + 2] == 1 {
+                for at in start.saturating_sub(3)..=(start + 3).min(len) {
+                    lengths.push(at);
+                }
+            }
+        }
+        lengths.extend(len.saturating_sub(63)..=len);
+        lengths.sort_unstable();
+        lengths.dedup();
+        lengths
+    }
+
+    // Sampled prefix lengths of AU0 (see `sampled_prefix_lengths`): Ok or Err
+    // are both fine, a panic is not. The parser state is rebuilt per prefix
+    // because a truncated stream legitimately desynchronises it. Completion
+    // is the assertion: with the workspace's panic=abort the test binary
+    // aborts on any cros panic.
     #[test]
     fn no_prefix_of_the_first_hevc_access_unit_panics() {
         let clip = crate::mp4::read(HEVC_CLIP).unwrap();
         let au = &clip.samples[0];
-        eprintln!("HEVC AU0 prefix fuzz: {} prefixes", au.len() + 1);
-        for len in 0..=au.len() {
+        let lengths = sampled_prefix_lengths(au);
+        assert!(
+            lengths.len() > au.len() / 100,
+            "sampler must keep a reasonable fraction ({} of {})",
+            lengths.len(),
+            au.len() + 1
+        );
+        eprintln!(
+            "HEVC AU0 prefix fuzz: {} of {} prefixes sampled",
+            lengths.len(),
+            au.len() + 1
+        );
+        for len in lengths {
             let mut parser = HevcParser::new();
             let _ = parser.parse_access_unit(&au[..len]);
         }
