@@ -290,7 +290,7 @@ fn hevc_session_extent(
 /// `maxLevelIdc` (a `StdVideoH265LevelIdc` ordinal). A raw level with no std
 /// equivalent counts as exceeding: the std mirror would refuse it anyway.
 fn sps_level_exceeds(general_level_idc: u32, codec_max_level_idc: u32) -> bool {
-    std_level_idc(general_level_idc).map_or(true, |level| level > codec_max_level_idc)
+    std_level_idc(general_level_idc).is_none_or(|level| level > codec_max_level_idc)
 }
 
 /// Why the SPS DPB need refuses one probed device, if it does: the need
@@ -1296,36 +1296,21 @@ impl OwnedStdHevcParams {
     fn fixup(&mut self) {
         self.sps.pProfileTierLevel = ptr::from_ref(&self.ptl);
         self.sps.pDecPicBufMgr = ptr::from_ref(&self.mgr_sps);
-        self.sps.pScalingLists = self
-            .sps_lists
-            .as_ref()
-            .map_or(ptr::null(), |lists| ptr::from_ref(lists));
+        self.sps.pScalingLists = self.sps_lists.as_ref().map_or(ptr::null(), ptr::from_ref);
         self.sps.pShortTermRefPicSet = if self.short_term_sets.is_empty() {
             ptr::null()
         } else {
             self.short_term_sets.as_ptr()
         };
-        self.sps.pLongTermRefPicsSps = self
-            .long_term
-            .as_ref()
-            .map_or(ptr::null(), |lt| ptr::from_ref(lt));
-        self.sps.pSequenceParameterSetVui = self
-            .vui
-            .as_ref()
-            .map_or(ptr::null(), |vui| ptr::from_ref(vui));
-        self.pps.pScalingLists = self
-            .pps_lists
-            .as_ref()
-            .map_or(ptr::null(), |lists| ptr::from_ref(lists));
+        self.sps.pLongTermRefPicsSps = self.long_term.as_ref().map_or(ptr::null(), ptr::from_ref);
+        self.sps.pSequenceParameterSetVui = self.vui.as_ref().map_or(ptr::null(), ptr::from_ref);
+        self.pps.pScalingLists = self.pps_lists.as_ref().map_or(ptr::null(), ptr::from_ref);
         if let (Some(vps), Some(mgr)) = (self.vps.as_mut(), self.mgr_vps.as_ref()) {
             vps.pDecPicBufMgr = ptr::from_ref(mgr);
             // The VPS struct carries the VPS's own signalled PTL, mirrored
             // independently of the SPS PTL (encoders usually signal identical
             // values in both, but nothing here assumes it).
-            vps.pProfileTierLevel = self
-                .vps_ptl
-                .as_ref()
-                .map_or(ptr::null(), |ptl| ptr::from_ref(ptl));
+            vps.pProfileTierLevel = self.vps_ptl.as_ref().map_or(ptr::null(), ptr::from_ref);
         }
     }
 }
@@ -1444,9 +1429,7 @@ fn build_std_picture_info(info: &HevcPictureInfo) -> Result<StdVideoDecodeH265Pi
     }
     // IDR slice headers signal no `st_ref_pic_set` syntax at all, so the count
     // is 0 even when the resolved set is non-empty.
-    let num_bits = if info.is_idr {
-        0
-    } else if info.short_term_ref_pic_set_sps_flag {
+    let num_bits = if info.is_idr || info.short_term_ref_pic_set_sps_flag {
         0
     } else if set.inter_ref_pic_set_prediction_flag {
         return bad(
@@ -1641,9 +1624,7 @@ impl HevcPocDpb {
     /// re-inserting an already-held POC (a retransmit) reuses its slot.
     pub fn apply(&mut self, info: &HevcPictureInfo, refs: &[PocRef]) -> Result<usize> {
         if info.is_idr {
-            for slot in &mut self.slots {
-                *slot = None;
-            }
+            self.slots.fill(None);
         }
         for reference in refs {
             if reference.long_term
@@ -1722,6 +1703,17 @@ fn build_setup_reference_info(
         flags,
         PicOrderCntVal: poc,
     }
+}
+
+/// The format/create/view-usage bundle one pooled picture image is made with
+/// (keeps `make_picture_image` under clippy's argument limit without changing
+/// any call-site semantics).
+#[derive(Clone, Copy)]
+struct PictureImageSpec {
+    format: vk::Format,
+    create_flags: vk::ImageCreateFlags,
+    usage: vk::ImageUsageFlags,
+    view_usage: vk::ImageUsageFlags,
 }
 
 /// A live native HEVC Vulkan Video decode session: the probe's chosen device/queue,
@@ -2186,17 +2178,15 @@ impl Session {
                 let missing = [
                     (
                         "vkCreateVideoSessionKHR",
-                        std::mem::transmute::<_, usize>(video_queue.create_video_session_khr),
+                        video_queue.create_video_session_khr as usize,
                     ),
                     (
                         "vkCreateVideoSessionParametersKHR",
-                        std::mem::transmute::<_, usize>(
-                            video_queue.create_video_session_parameters_khr,
-                        ),
+                        video_queue.create_video_session_parameters_khr as usize,
                     ),
                     (
                         "vkCmdDecodeVideoKHR",
-                        std::mem::transmute::<_, usize>(decode_queue.cmd_decode_video_khr),
+                        decode_queue.cmd_decode_video_khr as usize,
                     ),
                 ]
                 .iter()
@@ -2235,7 +2225,7 @@ impl Session {
             // Cap at 60: output images are slots + 2, so at most 62 images
             // reach the presenter's 64-image native texture cache, with
             // headroom under it (see vk_decode).
-            let slots = needed_dpb.clamp(1, probe.max_dpb_slots.max(1).min(60));
+            let slots = needed_dpb.clamp(1, probe.max_dpb_slots.clamp(1, 60));
             let active = needed_dpb
                 .clamp(1, probe.max_active_reference_pictures.max(1))
                 .min(slots);
@@ -2267,12 +2257,7 @@ impl Session {
             };
             let session_parameters = {
                 let add_info = vk::VideoDecodeH265SessionParametersAddInfoKHR::default()
-                    .std_vp_ss(
-                        std_params
-                            .vps
-                            .as_ref()
-                            .map_or(&[][..], std::slice::from_ref),
-                    )
+                    .std_vp_ss(std_params.vps.as_slice())
                     .std_sp_ss(std::slice::from_ref(&std_params.sps))
                     .std_pp_ss(std::slice::from_ref(&std_params.pps));
                 let mut h265_params = vk::VideoDecodeH265SessionParametersCreateInfoKHR::default()
@@ -2403,14 +2388,14 @@ impl Session {
                 );
                 if result != vk::Result::SUCCESS {
                     bind_failed = Some(result);
-                    let _ = device.free_memory(memory, None);
+                    device.free_memory(memory, None);
                     break;
                 }
                 session_memory.push(memory);
             }
             if let Some(result) = bind_failed {
                 for memory in session_memory {
-                    let _ = device.free_memory(memory, None);
+                    device.free_memory(memory, None);
                 }
                 (video_queue.destroy_video_session_parameters_khr)(
                     device.handle(),
@@ -2437,7 +2422,7 @@ impl Session {
                 Ok(semaphore) => semaphore,
                 Err(e) => {
                     for memory in session_memory {
-                        let _ = device.free_memory(memory, None);
+                        device.free_memory(memory, None);
                     }
                     (video_queue.destroy_video_session_parameters_khr)(
                         device.handle(),
@@ -2463,7 +2448,7 @@ impl Session {
                 Err(e) => {
                     device.destroy_semaphore(semaphore, None);
                     for memory in session_memory {
-                        let _ = device.free_memory(memory, None);
+                        device.free_memory(memory, None);
                     }
                     (video_queue.destroy_video_session_parameters_khr)(
                         device.handle(),
@@ -2490,7 +2475,7 @@ impl Session {
                     device.destroy_command_pool(pool, None);
                     device.destroy_semaphore(semaphore, None);
                     for memory in session_memory {
-                        let _ = device.free_memory(memory, None);
+                        device.free_memory(memory, None);
                     }
                     (video_queue.destroy_video_session_parameters_khr)(
                         device.handle(),
@@ -2521,7 +2506,7 @@ impl Session {
                         device.destroy_command_pool(pool, None);
                         device.destroy_semaphore(semaphore, None);
                         for memory in session_memory {
-                            let _ = device.free_memory(memory, None);
+                            device.free_memory(memory, None);
                         }
                         (video_queue.destroy_video_session_parameters_khr)(
                             device.handle(),
@@ -2553,7 +2538,7 @@ impl Session {
                     device.destroy_command_pool(pool, None);
                     device.destroy_semaphore(semaphore, None);
                     for memory in session_memory {
-                        let _ = device.free_memory(memory, None);
+                        device.free_memory(memory, None);
                     }
                     (video_queue.destroy_video_session_parameters_khr)(
                         device.handle(),
@@ -2582,7 +2567,7 @@ impl Session {
                     device.destroy_command_pool(pool, None);
                     device.destroy_semaphore(semaphore, None);
                     for memory in session_memory {
-                        let _ = device.free_memory(memory, None);
+                        device.free_memory(memory, None);
                     }
                     (video_queue.destroy_video_session_parameters_khr)(
                         device.handle(),
@@ -2614,7 +2599,7 @@ impl Session {
                         device.destroy_command_pool(pool, None);
                         device.destroy_semaphore(semaphore, None);
                         for memory in session_memory {
-                            let _ = device.free_memory(memory, None);
+                            device.free_memory(memory, None);
                         }
                         (video_queue.destroy_video_session_parameters_khr)(
                             device.handle(),
@@ -2740,10 +2725,12 @@ impl Session {
             let mut dpb_images = Vec::new();
             for _ in 0..slots {
                 dpb_images.push(self.make_picture_image(
-                    self.format,
-                    self.dpb_create_flags,
-                    self.dpb_usage_flags,
-                    dpb_view_usage,
+                    PictureImageSpec {
+                        format: self.format,
+                        create_flags: self.dpb_create_flags,
+                        usage: self.dpb_usage_flags,
+                        view_usage: dpb_view_usage,
+                    },
                     mem_props,
                     profile,
                     None,
@@ -2759,10 +2746,12 @@ impl Session {
                 let mut output_slots: Vec<Arc<PictureSlot>> = Vec::new();
                 for _ in 0..outputs {
                     output_slots.push(Arc::new(self.make_picture_image(
-                        self.output_format,
-                        self.output_create_flags,
-                        self.output_usage_flags,
-                        vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+                        PictureImageSpec {
+                            format: self.output_format,
+                            create_flags: self.output_create_flags,
+                            usage: self.output_usage_flags,
+                            view_usage: vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+                        },
                         mem_props,
                         profile,
                         Some(Arc::clone(&self.semaphore_guard)),
@@ -2837,14 +2826,17 @@ impl Session {
     /// session-owned DPB slots (see `vk_decode::Session::make_picture_image`).
     fn make_picture_image(
         &self,
-        format: vk::Format,
-        create_flags: vk::ImageCreateFlags,
-        usage: vk::ImageUsageFlags,
-        view_usage: vk::ImageUsageFlags,
+        spec: PictureImageSpec,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         profile: &vk::VideoProfileInfoKHR<'_>,
         semaphore_guard: Option<Arc<SemaphoreGuard>>,
     ) -> Result<PictureSlot> {
+        let PictureImageSpec {
+            format,
+            create_flags,
+            usage,
+            view_usage,
+        } = spec;
         debug_assert!(
             usage.contains(view_usage),
             "a picture view's usage is a subset of its image's"
@@ -3263,7 +3255,7 @@ impl Session {
             let cleanup =
                 |device: &ash::Device, staging: vk::Image, memory: Option<vk::DeviceMemory>| {
                     if let Some(memory) = memory {
-                        let _ = device.free_memory(memory, None);
+                        device.free_memory(memory, None);
                     }
                     device.destroy_image(staging, None);
                 };
@@ -3445,7 +3437,7 @@ impl Session {
                 let row = std::slice::from_raw_parts(base.add(start), row_bytes);
                 plane.extend_from_slice(row);
             }
-            let _ = self.device.unmap_memory(memory);
+            self.device.unmap_memory(memory);
             cleanup(&self.device, staging, Some(memory));
             Ok(plane)
         }
@@ -3459,9 +3451,9 @@ impl Drop for Session {
         let _ = self.wait_timeline(self.signalled);
         let _ = self.wait_fence();
         unsafe {
-            let _ = self.device.unmap_memory(self.bitstream_memory);
+            self.device.unmap_memory(self.bitstream_memory);
             self.device.destroy_buffer(self.bitstream_buffer, None);
-            let _ = self.device.free_memory(self.bitstream_memory, None);
+            self.device.free_memory(self.bitstream_memory, None);
             // Session-owned DPB images and free output slots die here; leased output
             // slots survive with their leases (their images, the timeline semaphore
             // and an owned device are destroyed by their guards at the last drop).
@@ -3492,7 +3484,7 @@ impl Drop for Session {
                 ptr::null(),
             );
             for memory in &self.session_memory {
-                let _ = self.device.free_memory(*memory, None);
+                self.device.free_memory(*memory, None);
             }
             // Device/instance destruction belongs to `device_guard` (last `Arc` drop);
             // a shared session's guard destroys neither.
@@ -3901,15 +3893,21 @@ mod tests {
 
     #[test]
     fn scaling_lists_convert_dc_and_truncate_32x32() {
-        let mut lists = HevcScalingLists::default();
-        lists.scaling_list_dc_coef_minus8_16x16 = [-8, -1, 0, 1, 8, 247];
         // cros writes the two 32x32 lists at matrixId 0 and 3 only; slot 1 is
         // never written (seeded here as a decoy that must not be read).
-        lists.scaling_list_dc_coef_minus8_32x32 = [0, 99, 0, 8, 0, 0];
-        lists.scaling_list_32x32[0][0] = 11;
-        lists.scaling_list_32x32[1][0] = 99;
-        lists.scaling_list_32x32[3][0] = 22;
-        lists.scaling_list_4x4[0][1] = 44;
+        let mut lists32 = [[0u8; 64]; 6];
+        lists32[0][0] = 11;
+        lists32[1][0] = 99;
+        lists32[3][0] = 22;
+        let mut lists4 = [[0u8; 16]; 6];
+        lists4[0][1] = 44;
+        let lists = HevcScalingLists {
+            scaling_list_dc_coef_minus8_16x16: [-8, -1, 0, 1, 8, 247],
+            scaling_list_dc_coef_minus8_32x32: [0, 99, 0, 8, 0, 0],
+            scaling_list_32x32: lists32,
+            scaling_list_4x4: lists4,
+            ..Default::default()
+        };
         let std_lists = to_std_scaling_lists(&lists);
         assert_eq!(std_lists.ScalingListDCCoef16x16, [0, 7, 8, 9, 16, 255]);
         assert_eq!(std_lists.ScalingListDCCoef32x32, [8, 16]);
@@ -3948,10 +3946,12 @@ mod tests {
 
     #[test]
     fn short_term_ref_set_refuses_non_monotonic_deltas() {
-        let mut set = HevcShortTermRefPicSet::default();
-        set.num_negative_pics = 2;
-        set.delta_poc_s0 = vec![-3, -1];
-        set.used_by_curr_pic_s0 = vec![true, true];
+        let set = HevcShortTermRefPicSet {
+            num_negative_pics: 2,
+            delta_poc_s0: vec![-3, -1],
+            used_by_curr_pic_s0: vec![true, true],
+            ..Default::default()
+        };
         assert!(matches!(
             to_std_short_term_ref_set(&set),
             Err(VkHevcDecodeError::BadParams(_))
@@ -4474,17 +4474,16 @@ mod tests {
         )
         .ok()?;
         let mut hashes = Vec::new();
-        let mut pts = 0i64;
-        for sample in samples {
+        for (index, sample) in samples.iter().enumerate() {
             if hashes.len() >= count {
                 break;
             }
+            let pts = index as i64;
             let mut status = decoder.send(sample, pts);
             if status == crate::media::AGAIN {
                 while matches!(decoder.receive(), crate::media::Received::Frame(_)) {}
                 status = decoder.send(sample, pts);
             }
-            pts += 1;
             if status < 0 {
                 return None;
             }

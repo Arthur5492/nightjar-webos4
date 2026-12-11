@@ -158,11 +158,7 @@ impl HevcParser {
         let mut cursor = Cursor::new(au);
         let mut first: Option<FirstSlice> = None;
         let mut slices: Vec<HevcSliceInfo> = Vec::new();
-        loop {
-            let nalu = match Nalu::next(&mut cursor) {
-                Ok(nalu) => nalu,
-                Err(_) => break,
-            };
+        while let Ok(nalu) = Nalu::next(&mut cursor) {
             match nalu.header.type_ {
                 NaluType::VpsNut => {
                     self.cros
@@ -762,7 +758,7 @@ fn pred_weight_table(
 ) -> Option<HevcPredWeightTable> {
     let applies = (params.weighted_pred_flag && slice_type == SliceKind::P)
         || (params.weighted_bipred_flag && slice_type == SliceKind::B);
-    applies.then(|| HevcPredWeightTable {
+    applies.then_some(HevcPredWeightTable {
         luma_log2_weight_denom: table.luma_log2_weight_denom,
         delta_chroma_log2_weight_denom: table.delta_chroma_log2_weight_denom,
         chroma_log2_weight_denom: table.chroma_log2_weight_denom,
@@ -1594,7 +1590,7 @@ mod tests {
     fn pack_nal(header: [u8; 2], bits: &[bool]) -> Vec<u8> {
         let mut all: Vec<bool> = bits.to_vec();
         all.push(true);
-        while all.len() % 8 != 0 {
+        while !all.len().is_multiple_of(8) {
             all.push(false);
         }
         let mut out = header.to_vec();
@@ -1632,12 +1628,12 @@ mod tests {
         address_bits: usize,
     ) -> Vec<u8> {
         let mut bits = nal_rbsp_bits(source_nal);
-        assert_eq!(bits[0], true, "source segment starts its picture");
+        assert!(bits[0], "source segment starts its picture");
         bits[0] = false;
         // Skip the ue(v) pps id (these TRAIL sources are not IRAP: no
         // no-output bit precedes it).
         let mut at = 1;
-        while bits[at] == false {
+        while !bits[at] {
             at += 1;
         }
         at += 1; // leading zeros + the terminating 1
@@ -1724,8 +1720,8 @@ mod tests {
             "POC derives from the first segment, not an earlier mid-picture one"
         );
         assert_eq!(info.poc, expected.poc);
-        assert_eq!(
-            info.slices[0].first_slice_segment_in_pic_flag, false,
+        assert!(
+            !info.slices[0].first_slice_segment_in_pic_flag,
             "the spliced segments really are non-first in the AU"
         );
     }
