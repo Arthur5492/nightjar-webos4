@@ -260,6 +260,38 @@ fn open_params(params: &Av1SeqParams) -> Result<(vk::Extent2D, u32)> {
     ))
 }
 
+/// The session coded extent for one probed device: the sequence maximum
+/// extent rounded UP to the device's `pictureAccessGranularity` (the session
+/// extent, the picture-image extents and every picture-resource
+/// `codedExtent` use the rounded value; the render crop is unchanged),
+/// mirroring `vk_decode::align_coded_extent` and the HEVC session's
+/// `hevc_session_extent`. `None` refuses the device when the rounded extent
+/// falls outside probed `[min, max]`. Without the rounding a sequence
+/// maximum like 1920x1080 need not be a multiple of the granularity, and a
+/// picture resource bound at that extent need not be one the driver decodes
+/// into.
+fn av1_session_extent(
+    coded: vk::Extent2D,
+    min_coded: vk::Extent2D,
+    max_coded: vk::Extent2D,
+    granularity: vk::Extent2D,
+) -> Option<vk::Extent2D> {
+    let round_up = |value: u32, step: u32| -> Option<u32> {
+        let step = step.max(1);
+        value.div_ceil(step).checked_mul(step)
+    };
+    let width = round_up(coded.width, granularity.width)?;
+    let height = round_up(coded.height, granularity.height)?;
+    if width < min_coded.width
+        || height < min_coded.height
+        || width > max_coded.width
+        || height > max_coded.height
+    {
+        return None;
+    }
+    Some(vk::Extent2D { width, height })
+}
+
 /// Narrowing conversions into the std structs' field widths; values the
 /// syntax can signal fit, anything wider refuses by name instead of wrapping.
 fn u8_of(value: u32, why: &'static str) -> Result<u8> {
@@ -1492,6 +1524,39 @@ impl Session {
                      needs distinct output images",
                 );
             }
+            // Round the coded extent up to this device's picture-access
+            // granularity (verified within its coded-extent range): every
+            // picture image and every picture resource use the rounded extent
+            // from here on (`Session::coded`), while the session itself is
+            // created at the caps maxima below; the render crop is unchanged
+            // (see `vk_decode::Session::open_inner`).
+            let coded = match av1_session_extent(
+                coded,
+                probe.min_coded,
+                probe.max_coded,
+                probe.granularity,
+            ) {
+                Some(aligned) => aligned,
+                None => {
+                    if owned {
+                        destroy_instance_with_validation(&instance, &mut validation);
+                    }
+                    return unsupported(format!(
+                        "the device cannot take the AV1 sequence maximum extent \
+                         {}x{} at its picture-access granularity {}x{} within its \
+                         probed range {}x{}..{}x{}; caps were: {}",
+                        coded.width,
+                        coded.height,
+                        probe.granularity.width,
+                        probe.granularity.height,
+                        probe.min_coded.width,
+                        probe.min_coded.height,
+                        probe.max_coded.width,
+                        probe.max_coded.height,
+                        probe.describe()
+                    ));
+                }
+            };
             // Refuse visibly when the clamped active-reference count would
             // fall below what AV1 needs (see `av1_active_limit`), instead of
             // silently creating a session a multi-reference picture cannot use.
@@ -2815,17 +2880,20 @@ impl Session {
         }
     }
 
-    /// Verification-only readback (the `#[ignore]` gate): copies plane 0 of
-    /// `image` into a host-visible linear image and returns its display rows
-    /// tightly packed (`display_width` samples per row, 1 byte each at 8-bit,
-    /// 2 at 10-bit â€” see the H.264 session's copy). Mirrors the HEVC session's
-    /// copy (decode-queue submits).
+    /// Verification-only readback: copies plane 0 of `image` (a just-decoded output) into a
+    /// host-visible linear image and returns its display rows tightly packed. The image is
+    /// returned to the decode-destination layout before returning. When the copy queue is a
+    /// different family than the decode queue, the release/acquire barrier pair runs around
+    /// the copy (each half on its own queue, fenced in between). Rows are
+    /// `display_width * plane0_bytes_per_sample(output_format)` bytes: 1-byte samples for
+    /// 8-bit, 2-byte (16-bit, samples in the high bits) for 10-bit — the layout an FFmpeg
+    /// P010 software plane 0 has in memory, rows tight here, linesize-padded there.
     pub fn copy_plane0_to_host(&mut self, image: vk::Image) -> Result<Vec<u8>> {
         let (width, height) = (self.coded.width, self.coded.height);
         let (display_width, display_height) = (self.display.0 as usize, self.display.1 as usize);
         let sample_bytes = plane0_bytes_per_sample(self.output_format);
-        // SAFETY: plain Vulkan calls on this session's device; every submit
-        // is fenced.
+        let same_family = self.copy_family == self.queue_family;
+        // SAFETY: plain Vulkan calls on this session's device; every submit is fenced.
         unsafe {
             let staging = self.device.create_image(
                 &vk::ImageCreateInfo::default()
@@ -2845,12 +2913,14 @@ impl Session {
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?;
+            // Image first, then its bound memory (as `PictureSlot::drop` does):
+            // freeing the memory under a live image is invalid.
             let cleanup =
                 |device: &ash::Device, staging: vk::Image, memory: Option<vk::DeviceMemory>| {
+                    device.destroy_image(staging, None);
                     if let Some(memory) = memory {
                         device.free_memory(memory, None);
                     }
-                    device.destroy_image(staging, None);
                 };
             let requirements = self.device.get_image_memory_requirements(staging);
             let mem_props = self
@@ -2894,7 +2964,6 @@ impl Session {
                 base_array_layer: 0,
                 layer_count: 1,
             };
-            let ignored = vk::QUEUE_FAMILY_IGNORED;
             let barrier = |img: vk::Image,
                            range: vk::ImageSubresourceRange,
                            src_stage: vk::PipelineStageFlags2,
@@ -2902,7 +2971,9 @@ impl Session {
                            dst_stage: vk::PipelineStageFlags2,
                            dst_access: vk::AccessFlags2,
                            old_layout: vk::ImageLayout,
-                           new_layout: vk::ImageLayout| {
+                           new_layout: vk::ImageLayout,
+                           src_family: u32,
+                           dst_family: u32| {
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(src_stage)
                     .src_access_mask(src_access)
@@ -2910,12 +2981,14 @@ impl Session {
                     .dst_access_mask(dst_access)
                     .old_layout(old_layout)
                     .new_layout(new_layout)
-                    .src_queue_family_index(ignored)
-                    .dst_queue_family_index(ignored)
+                    .src_queue_family_index(src_family)
+                    .dst_queue_family_index(dst_family)
                     .image(img)
                     .subresource_range(range)
             };
+            let ignored = vk::QUEUE_FAMILY_IGNORED;
             let run = |commands: vk::CommandBuffer,
+                       queue: vk::Queue,
                        barriers: &[vk::ImageMemoryBarrier2<'_>],
                        copy: Option<vk::ImageCopy>| {
                 let device = &self.device;
@@ -2945,7 +3018,7 @@ impl Session {
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
                 device.reset_fences(&[self.fence])?;
-                self.submit2(self.queue, &[submit], self.fence)?;
+                self.submit2(queue, &[submit], self.fence)?;
                 self.wait_fence()
             };
             let copy = vk::ImageCopy {
@@ -2969,7 +3042,21 @@ impl Session {
                     depth: 1,
                 },
             };
-            let result = (|| -> Result<()> {
+            let staging_barrier = |old: vk::ImageLayout, new: vk::ImageLayout| {
+                barrier(
+                    staging,
+                    color_range(),
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::empty(),
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_WRITE,
+                    old,
+                    new,
+                    ignored,
+                    ignored,
+                )
+            };
+            let result = if same_family {
                 let barriers = [
                     barrier(
                         image,
@@ -2980,19 +3067,15 @@ impl Session {
                         vk::AccessFlags2::TRANSFER_READ,
                         vk::ImageLayout::VIDEO_DECODE_DST_KHR,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        ignored,
+                        ignored,
                     ),
-                    barrier(
-                        staging,
-                        color_range(),
-                        vk::PipelineStageFlags2::ALL_COMMANDS,
-                        vk::AccessFlags2::empty(),
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_WRITE,
+                    staging_barrier(
                         vk::ImageLayout::UNDEFINED,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     ),
                 ];
-                run(self.commands, &barriers, Some(copy))?;
+                run(self.copy_commands, self.copy_queue, &barriers, Some(copy))?;
                 let barriers = [barrier(
                     image,
                     plane0,
@@ -3002,9 +3085,72 @@ impl Session {
                     vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                    ignored,
+                    ignored,
                 )];
-                run(self.commands, &barriers, None)
-            })();
+                run(self.copy_commands, self.copy_queue, &barriers, None)
+            } else {
+                // Release on the decode queue, acquire + copy + release on the copy queue,
+                // acquire back on the decode queue; each submit fenced in between.
+                let barriers = [barrier(
+                    image,
+                    plane0,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.queue_family,
+                    self.copy_family,
+                )];
+                run(self.commands, self.queue, &barriers, None)?;
+                let barriers = [
+                    barrier(
+                        image,
+                        plane0,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_READ,
+                        vk::PipelineStageFlags2::COPY,
+                        vk::AccessFlags2::TRANSFER_READ,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        self.queue_family,
+                        self.copy_family,
+                    ),
+                    staging_barrier(
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    ),
+                ];
+                run(self.copy_commands, self.copy_queue, &barriers, Some(copy))?;
+                let barriers = [barrier(
+                    image,
+                    plane0,
+                    vk::PipelineStageFlags2::COPY,
+                    vk::AccessFlags2::TRANSFER_READ,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                    self.copy_family,
+                    self.queue_family,
+                )];
+                run(self.copy_commands, self.copy_queue, &barriers, None)?;
+                let barriers = [barrier(
+                    image,
+                    plane0,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
+                    self.copy_family,
+                    self.queue_family,
+                )];
+                run(self.commands, self.queue, &barriers, None)
+            };
             if let Err(e) = result {
                 cleanup(&self.device, staging, Some(memory));
                 return Err(e);
@@ -3025,9 +3171,8 @@ impl Session {
             let mut plane = Vec::with_capacity(row_bytes * display_height);
             for y in 0..display_height {
                 let start = layout.offset as usize + y * layout.row_pitch as usize;
-                // SAFETY: the staging image is HOST_COHERENT (or the fence
-                // above made the copy visible) and
-                // `start + row_bytes` is inside its allocation.
+                // SAFETY: the staging image is HOST_COHERENT (or the fence above made the
+                // copy visible) and `start + row_bytes` is inside its allocation.
                 let row = std::slice::from_raw_parts(base.add(start), row_bytes);
                 plane.extend_from_slice(row);
             }
@@ -3212,6 +3357,53 @@ mod tests {
         assert!(distinct_refs_over_limit(8, 7));
         assert!(!distinct_refs_over_limit(7, 7));
         assert!(!distinct_refs_over_limit(0, 7));
+    }
+
+    #[test]
+    fn session_extent_rounds_up_to_granularity_and_checks_the_probed_range() {
+        let extent = |width: u32, height: u32| vk::Extent2D { width, height };
+        // The clip's sequence maximum is 1920x1080: at a 16x16 access
+        // granularity the session extent rounds UP to 1920x1088 (the HEVC
+        // clip's coded height), never staying at the unaligned maximum.
+        let rounded = av1_session_extent(
+            extent(1920, 1080),
+            extent(16, 16),
+            extent(4096, 2160),
+            extent(16, 16),
+        )
+        .expect("fits the probed range");
+        assert_eq!(
+            (rounded.width, rounded.height),
+            (1920, 1088),
+            "rounded UP per dimension to the access granularity"
+        );
+        assert!(
+            av1_session_extent(
+                extent(1920, 1080),
+                extent(16, 16),
+                extent(4096, 1087),
+                extent(16, 16),
+            )
+            .is_none(),
+            "rounded-up height past max refuses the device"
+        );
+        assert!(
+            av1_session_extent(
+                extent(8, 8),
+                extent(16, 16),
+                extent(4096, 2160),
+                extent(8, 8),
+            )
+            .is_none(),
+            "below min refuses the device"
+        );
+        assert!(
+            matches!(
+                av1_session_extent(extent(100, 100), extent(1, 1), extent(4096, 4096), extent(0, 0)),
+                Some(found) if found.width == 100 && found.height == 100
+            ),
+            "zero granularity behaves as no rounding"
+        );
     }
 
     #[test]
