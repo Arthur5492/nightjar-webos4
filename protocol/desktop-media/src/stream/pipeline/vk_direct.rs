@@ -207,6 +207,51 @@ enum Parsed {
     Av1(crate::native_decode::Av1PictureInfo),
 }
 
+/// Arms the stall clock at `started_us` when it is not already running: a submit that
+/// produces no picture starts/continues the clock (never restarts it), and a successful
+/// picture clears it in `submit_frame`.
+fn arm_stall_since(stall_since_us: &mut Option<u64>, started_us: u64) {
+    if stall_since_us.is_none() {
+        *stall_since_us = Some(started_us);
+    }
+}
+
+/// `transfer_characteristics` value for HLG (ARIB STD-B67), the same constant the
+/// presenter's `shows_hdr` treats as HDR from the FFmpeg frame's `color_trc`.
+const TRANSFER_HLG: u32 = 18;
+
+/// The parsed picture's signalled transfer characteristics, when its colour
+/// description is present: H.264/HEVC from the SPS VUI, AV1 from the sequence
+/// colour config. `VideoSetup` carries no transfer (only the negotiated format
+/// mask, `color_space` = matrix, and `color_range`), so the bitstream is the
+/// rung's only HLG source — and it is authoritative: the presenter shows HDR from
+/// transfer 18 alone.
+fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
+    match parsed {
+        Parsed::H264(info) => info
+            .params
+            .h264
+            .as_ref()
+            .and_then(|h264| h264.vui.as_ref())
+            .filter(|vui| vui.colour_description_present_flag)
+            .map(|vui| u32::from(vui.transfer_characteristics)),
+        Parsed::Hevc(info) => info
+            .params
+            .vui
+            .as_ref()
+            .filter(|vui| vui.colour_description_present_flag)
+            .map(|vui| vui.transfer_characteristics),
+        Parsed::Av1(info) => info
+            .params
+            .color_description_present_flag
+            .then_some(u32::from(info.params.transfer_characteristics)),
+    }
+}
+
+fn is_hlg_transfer(transfer: Option<u32>) -> bool {
+    transfer == Some(TRANSFER_HLG)
+}
+
 /// A decode attempt's failure, normalized across the codec sessions so the
 /// submit tail (counted drop on a full ring, sticky fallback otherwise) is one path.
 enum DecodeFail {
@@ -293,9 +338,7 @@ impl VkDirect {
             Err(error) => {
                 if self.session.is_none() && frame.frame_type != FrameType::Idr {
                     // No session yet and this is not the key frame that would open one.
-                    if self.stall_since_us.is_none() {
-                        self.stall_since_us = Some(started);
-                    }
+                    arm_stall_since(&mut self.stall_since_us, started);
                     return Ok(DecodeStatus::NeedIdr);
                 }
                 self.shared
@@ -377,6 +420,23 @@ impl VkDirect {
         };
 
         if self.session.is_none() {
+            // HLG pictures cannot be presented correctly on this rung: `VkMeta`
+            // carries no transfer characteristic, so an HLG picture would be drawn
+            // as SDR/PQ. Refuse visibly (sticky FFmpeg fallback) at session open,
+            // where the first parsed picture's parameters are already in hand.
+            if is_hlg_transfer(parsed_transfer_characteristics(&parsed)) {
+                eprintln!(
+                    "nightjar: HLG native Vulkan pictures are not yet presented; falling back"
+                );
+                self.shared
+                    .counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(
+                    "HLG native Vulkan pictures are not yet presented; falling back to FFmpeg"
+                        .into(),
+                );
+            }
             // Sized for this stream's access units (the packed slices of one AU), clamped
             // so a small stream does not allocate the verification path's 8 MiB blindly.
             let capacity = (frame.data().len() * 2).clamp(1 << 20, 64 << 20);
@@ -424,9 +484,7 @@ impl VkDirect {
                 }
                 _ => return Err("native Vulkan parsed codec mismatch".to_owned()),
             };
-            if self.stall_since_us.is_none() {
-                self.stall_since_us = Some(started);
-            }
+            arm_stall_since(&mut self.stall_since_us, started);
             self.session = Some(session);
         }
 
@@ -465,6 +523,10 @@ impl VkDirect {
             Err(DecodeFail::Full) => {
                 // Every output image is shown already: drop this AU (counted), next one
                 // retries. The DPB was not touched (the reservation precedes marking).
+                // This submit produced no picture, so it arms/continues the stall
+                // clock like every other pictureless submit: a presenter that never
+                // releases a picture trips the 1.5 s bound and falls back visibly.
+                arm_stall_since(&mut self.stall_since_us, started);
                 self.shared
                     .counters
                     .replaced
@@ -629,6 +691,55 @@ mod tests {
         assert!(
             !rung_eligible(base.0, base.1, base.2, base.3, base.4, base.5, false),
             "presenter cannot sample yet"
+        );
+    }
+
+    #[test]
+    fn stall_clock_arms_once_and_keeps_running() {
+        // Pictureless submits (including the PipelineFull drop) start the clock;
+        // later ones continue it rather than restarting the 1.5 s bound.
+        let mut stall = None;
+        arm_stall_since(&mut stall, 100);
+        assert_eq!(stall, Some(100), "first pictureless submit arms the clock");
+        arm_stall_since(&mut stall, 5_000);
+        assert_eq!(stall, Some(100), "later submits do not restart it");
+        stall = None;
+        arm_stall_since(&mut stall, 9_000);
+        assert_eq!(
+            stall,
+            Some(9_000),
+            "a decoded picture cleared it; next arms fresh"
+        );
+    }
+
+    #[test]
+    fn hlg_is_exactly_transfer_18_when_described() {
+        assert!(is_hlg_transfer(Some(TRANSFER_HLG)));
+        assert!(!is_hlg_transfer(Some(16)), "PQ is not HLG");
+        assert!(!is_hlg_transfer(Some(1)), "BT.709 SDR is not HLG");
+        assert!(!is_hlg_transfer(None), "undescribed transfer is not HLG");
+    }
+
+    #[test]
+    fn hlg_detection_reads_the_parsed_transfer_characteristics() {
+        // The bundled AV1 clip is SDR: not HLG as parsed; signalling transfer 18 in
+        // its sequence colour description flips the rung's HLG refusal on.
+        let samples = crate::mp4::read(crate::latency_bench::AV1_CLIP)
+            .expect("bundled AV1 clip")
+            .samples;
+        let mut parser = Av1Parser::new();
+        let mut info = parser
+            .parse_access_unit(&samples[0])
+            .expect("first AV1 AU parses");
+        assert!(
+            !is_hlg_transfer(parsed_transfer_characteristics(&Parsed::Av1(info.clone()))),
+            "the SDR clip is not HLG"
+        );
+        info.params.color_description_present_flag = true;
+        info.params.transfer_characteristics = TRANSFER_HLG as u8;
+        assert!(
+            is_hlg_transfer(parsed_transfer_characteristics(&Parsed::Av1(info))),
+            "described transfer 18 is HLG"
         );
     }
 

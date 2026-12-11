@@ -19,8 +19,8 @@
 use std::ffi::CStr;
 use std::fmt;
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use ash::vk::{self};
@@ -31,7 +31,7 @@ use vk::native::{
     StdVideoH264SequenceParameterSetVui, StdVideoH264SpsFlags, StdVideoH264SpsVuiFlags,
 };
 
-use super::dpb::{Dpb, DpbError};
+use super::dpb::{Dpb, DpbError, RefLists};
 use super::types::{CodecParams, ParseError, PictureInfo, SliceKind};
 
 /// Device extensions the probe requires, in `vk::String` order of the enable list.
@@ -111,6 +111,12 @@ pub enum VkDecodeError {
     FenceTimeout,
     /// A size computation overflowed.
     Overflow,
+    /// `apply_picture` evicted a reference the default lists named and reused its
+    /// slot for the current picture, so submitting would decode against the wrong
+    /// image. The DPB mutation has already happened, so this is fatal to the
+    /// session (the pipeline falls back visibly) and is returned before any GPU
+    /// submit; see `listed_replaced_by_current`.
+    ReferenceEvicted,
 }
 
 impl fmt::Display for VkDecodeError {
@@ -127,6 +133,11 @@ impl fmt::Display for VkDecodeError {
             Self::Timeout => write!(f, "timeline semaphore wait timed out after {WAIT:?}"),
             Self::FenceTimeout => write!(f, "submission fence wait timed out after {WAIT:?}"),
             Self::Overflow => write!(f, "size computation overflowed"),
+            Self::ReferenceEvicted => write!(
+                f,
+                "DPB allocation replaced a listed reference picture with the current \
+                 picture (refusing to submit against the wrong reference)"
+            ),
         }
     }
 }
@@ -267,59 +278,209 @@ pub(super) fn next_session_generation() -> u64 {
     SESSION_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
 }
 
-/// A presenter's lease on one output image: while any lease of an image is alive the decode
-/// side never reuses that image, so a picture on screen cannot be overwritten under it. The
-/// lease drops the per-image outstanding count on drop, freeing the image for the ring.
-/// The semaphore is the session's timeline semaphore and `semaphore_value` the value its
-/// decode submit signalled (already waited on by the decode side).
-pub struct OutputLease {
-    image: vk::Image,
+/// Last-owner destructor for a session's logical device (and, for an owned session, its
+/// instance and loader entry). Output slots and the timeline semaphore each hold an `Arc`
+/// clone, so the device outlives the [`Session`] whenever a presenter still holds a leased
+/// picture: the session drops its own `Arc` at teardown, but `vkDestroyDevice` runs only
+/// when the last slot/semaphore guard drops — never under a live lease. A shared device
+/// ([`DeviceOwnership::Shared`]) is never destroyed here; the lender (the SDL renderer)
+/// owns it and destroys it itself. Field drops run after this `Drop` body, so the loader
+/// `Entry` (whose unload could unmap the entry points `destroy_device` calls through) is
+/// released last.
+pub(super) struct DeviceGuard {
+    /// Held for its lifetime only: dropping it unloads the Vulkan loader, which must
+    /// outlive `destroy_device` in the `Drop` body below (fields drop after the body).
+    #[allow(dead_code)]
+    entry: Option<ash::Entry>,
+    instance: Option<ash::Instance>,
+    device: ash::Device,
+    ownership: DeviceOwnership,
+}
+
+impl DeviceGuard {
+    pub(super) fn new(
+        entry: Option<ash::Entry>,
+        instance: Option<ash::Instance>,
+        device: ash::Device,
+        ownership: DeviceOwnership,
+    ) -> Self {
+        Self {
+            entry,
+            instance,
+            device,
+            ownership,
+        }
+    }
+
+    pub(super) fn handle(&self) -> vk::Device {
+        self.device.handle()
+    }
+}
+
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        if self.ownership.destroys_instance_device() {
+            // SAFETY: this guard is the device's last owner (every slot/semaphore
+            // destructor that needs the device holds an `Arc` clone and has already
+            // run), and `entry`/`instance` are still alive as fields.
+            unsafe {
+                self.device.destroy_device(None);
+                if let Some(instance) = &self.instance {
+                    instance.destroy_instance(None);
+                }
+            }
+        }
+    }
+}
+
+/// Last-owner destructor for a session's timeline semaphore: every output slot of the
+/// session shares one `Arc` clone, so the semaphore is destroyed exactly once, after the
+/// last output image that could still be sampled against it is gone, and while the
+/// [`DeviceGuard`] it holds keeps the device alive for the destroy call.
+pub(super) struct SemaphoreGuard {
     semaphore: vk::Semaphore,
+    device_guard: Arc<DeviceGuard>,
+}
+
+impl SemaphoreGuard {
+    pub(super) fn new(semaphore: vk::Semaphore, device_guard: Arc<DeviceGuard>) -> Self {
+        Self {
+            semaphore,
+            device_guard,
+        }
+    }
+
+    pub(super) fn semaphore(&self) -> vk::Semaphore {
+        self.semaphore
+    }
+}
+
+impl Drop for SemaphoreGuard {
+    fn drop(&mut self) {
+        if self.semaphore != vk::Semaphore::null() {
+            // SAFETY: the semaphore was created on `device_guard`'s device, which the
+            // guard's `Arc` keeps alive until after this body; runs exactly once.
+            unsafe {
+                self.device_guard
+                    .device
+                    .destroy_semaphore(self.semaphore, None);
+            }
+        }
+    }
+}
+
+/// A mutex-guarded free list: the decode thread takes slots under `&mut Session`, while a
+/// lease drops on whichever thread last releases the picture (usually the presenter), so
+/// the return path needs interior mutability. Generic over the slot type so the
+/// take/return/exhaustion logic is host-testable with dummy slots.
+pub(super) struct FreeList<T> {
+    free: Mutex<Vec<T>>,
+}
+
+impl<T> FreeList<T> {
+    pub(super) fn new(items: Vec<T>) -> Self {
+        Self {
+            free: Mutex::new(items),
+        }
+    }
+
+    fn lock_free(&self) -> MutexGuard<'_, Vec<T>> {
+        self.free
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Pops one free slot, or `None` when the pool is exhausted (every slot leased).
+    pub(super) fn take(&self) -> Option<T> {
+        self.lock_free().pop()
+    }
+
+    /// Returns one slot to the pool.
+    pub(super) fn give_back(&self, item: T) {
+        self.lock_free().push(item);
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.lock_free().len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.lock_free().is_empty()
+    }
+
+    /// Drops every currently-free slot (leased slots are not in the list and survive).
+    pub(super) fn clear(&self) {
+        let items = std::mem::take(&mut *self.lock_free());
+        drop(items);
+    }
+}
+
+/// The output-slot pool every Vulkan codec session shares: free slots are
+/// `Arc<PictureSlot>`s. A taken slot is owned by the picture's lease; dropping the lease
+/// returns it here. The pool itself is shared by `Arc` between the session and every
+/// lease it has handed out, so it (and the slots in it) outlive the session when a
+/// presenter still holds a picture.
+pub(super) type SlotPool = FreeList<Arc<PictureSlot>>;
+
+/// A presenter's lease on one output image: while a lease of an image is alive the decode
+/// side never reuses that image, so a picture on screen cannot be overwritten under it.
+/// Dropping the lease returns its slot to the session's [`SlotPool`] (which may then
+/// destroy the slot if the session itself is already gone). The semaphore is the session
+/// timeline semaphore held by the slot's [`SemaphoreGuard`] and `semaphore_value` the
+/// value its decode submit signalled (already waited on by the decode side).
+pub struct OutputLease {
+    /// The owned output slot this lease holds out of the pool; taken back on drop so
+    /// `Drop` can return it to `pool`. `None` only while that drop is running.
+    slot: Option<Arc<PictureSlot>>,
+    /// The pool `slot` returns to on drop, shared by `Arc` so it outlives the session
+    /// whenever a lease does: a lease dropped after its session pushes the slot into a
+    /// pool nobody will take from again, and the slot is destroyed when the pool's last
+    /// `Arc` (this lease's, dropped right after the push) goes away.
+    pool: Arc<SlotPool>,
     semaphore_value: u64,
     queue_family: u32,
     format: vk::Format,
     generation: u64,
-    /// The logical device the image and semaphore belong to: a presenter may sample the
-    /// picture only when this is its own device (images cannot cross devices).
-    device: vk::Device,
-    outstanding: Arc<AtomicUsize>,
 }
 
 impl OutputLease {
-    /// Mints a lease on one output image: the sibling codec session (`vk_decode_hevc`)
-    /// decodes into its own pool on the same lease contract, so the presenter cannot tell
-    /// the codecs' pictures apart beyond the format stamp.
-    #[allow(clippy::too_many_arguments)]
+    /// Mints a lease on one pooled output slot (already taken from `pool` by the caller):
+    /// the sibling codec sessions (`vk_decode_hevc`/`vk_decode_av1`) decode into their own
+    /// pools on the same lease contract, so the presenter cannot tell the codecs' pictures
+    /// apart beyond the format stamp.
     pub(super) fn new(
-        image: vk::Image,
-        semaphore: vk::Semaphore,
+        slot: Arc<PictureSlot>,
         semaphore_value: u64,
         queue_family: u32,
         format: vk::Format,
         generation: u64,
-        device: vk::Device,
-        outstanding: Arc<AtomicUsize>,
+        pool: Arc<SlotPool>,
     ) -> Self {
         Self {
-            image,
-            semaphore,
+            slot: Some(slot),
+            pool,
             semaphore_value,
             queue_family,
             format,
             generation,
-            device,
-            outstanding,
         }
     }
 
     /// The leased output image (its pixels are final at `semaphore_value`).
     pub fn image(&self) -> vk::Image {
-        self.image
+        self.slot
+            .as_ref()
+            .map_or(vk::Image::null(), |slot| slot.image)
     }
 
-    /// The session timeline semaphore signalling this picture.
+    /// The session timeline semaphore signalling this picture (owned by the slot's
+    /// [`SemaphoreGuard`], so it stays alive for exactly as long as the picture can be
+    /// sampled).
     pub fn semaphore(&self) -> vk::Semaphore {
-        self.semaphore
+        self.slot
+            .as_ref()
+            .and_then(|slot| slot.semaphore_guard.as_ref())
+            .map_or(vk::Semaphore::null(), |guard| guard.semaphore())
     }
 
     /// The timeline value this picture's decode submit signalled.
@@ -342,47 +503,92 @@ impl OutputLease {
         self.generation
     }
 
-    /// The logical device the leased image and semaphore belong to.
+    /// The logical device the leased image and semaphore belong to (the slot's
+    /// [`DeviceGuard`]'s device): a presenter may sample the picture only when this is
+    /// its own device (images cannot cross devices).
     pub fn device(&self) -> vk::Device {
-        self.device
-    }
-
-    /// Leases currently outstanding on this image (this one included while it lives).
-    pub fn outstanding(&self) -> usize {
-        self.outstanding.load(Ordering::Acquire)
+        self.slot
+            .as_ref()
+            .map_or(vk::Device::null(), |slot| slot.device_guard.handle())
     }
 }
 
 impl fmt::Debug for OutputLease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OutputLease")
-            .field("image", &self.image)
+            .field("image", &self.image())
             .field("semaphore_value", &self.semaphore_value)
             .field("queue_family", &self.queue_family)
             .field("format", &self.format.as_raw())
             .field("generation", &self.generation)
-            .field("device", &self.device)
-            .field("outstanding", &self.outstanding())
+            .field("device", &self.device())
             .finish()
     }
 }
 
 impl Drop for OutputLease {
     fn drop(&mut self) {
-        self.outstanding.fetch_sub(1, Ordering::AcqRel);
+        // Return the slot to the pool: if the session is alive it becomes the next
+        // decode target once taken again; if the session is gone the push is the
+        // slot's last keep-alive and it is destroyed when this lease's own `pool`
+        // `Arc` drops right after this body.
+        if let Some(slot) = self.slot.take() {
+            self.pool.give_back(slot);
+        }
     }
 }
 
-/// Round-robin scan of `counters` from `start` for one with nothing outstanding. `None` when
-/// every output image is leased (the [`VkDecodeError::PipelineFull`] outcome).
-pub(super) fn pick_free_output(counters: &[Arc<AtomicUsize>], start: usize) -> Option<usize> {
-    let count = counters.len();
-    if count == 0 {
-        return None;
+/// The distinct slot indices the default lists name, L0 first (deduplicated).
+fn listed_slots(lists: &RefLists) -> Vec<usize> {
+    let mut listed: Vec<usize> = Vec::new();
+    for reference in lists.l0.iter().chain(lists.l1.iter()) {
+        if !listed.contains(&reference.slot) {
+            listed.push(reference.slot);
+        }
     }
-    (0..count)
-        .map(|step| (start + step) % count)
-        .find(|&index| counters[index].load(Ordering::Acquire) == 0)
+    listed
+}
+
+/// Makes room for `info`'s allocation without evicting a listed slot: `Dpb::apply_picture`
+/// has no exclude-set, and its allocator evicts the lowest-POC transient, then the
+/// lowest-POC short-term picture — which may be a listed reference when the pool was
+/// clamped to the driver's `max_dpb_slots`. When the pool is full, free the lowest-POC
+/// short-term slot the lists do not name first (the same victim the allocator would
+/// choose among unlisted pictures), so the insert takes the empty slot and every listed
+/// slot survives. Long-term slots are never freed here (the allocator never evicts them
+/// either). When no unlisted short-term victim exists the allocator evicts a transient
+/// (if any) or a listed slot; [`listed_replaced_by_current`] catches the latter before
+/// submit. Pure DPB bookkeeping; no-op unless the pool is full.
+pub(super) fn make_room_for_listed(dpb: &mut Dpb, info: &PictureInfo, listed: &[usize]) {
+    if listed.is_empty() || info.is_idr || dpb.len() < dpb.capacity() {
+        return;
+    }
+    let all = dpb.default_ref_lists(info.frame_num, u32::MAX, 0);
+    let victim = all
+        .l0
+        .iter()
+        .filter(|reference| {
+            reference.long_term_frame_idx.is_none() && !listed.contains(&reference.slot)
+        })
+        .min_by_key(|reference| reference.poc);
+    if let Some(victim) = victim
+        && dpb.slot_of(victim.frame_num) == Some(victim.slot)
+    {
+        dpb.free(victim.frame_num);
+    }
+}
+
+/// Whether `apply_picture` replaced a listed reference with the current picture: the
+/// listed slot is now the current picture's slot while naming a different picture
+/// (frame number or POC). A listed slot merely marked empty by MMCO/sliding-window
+/// marking is not replaced — its image still holds the reference pixels and is not
+/// being overwritten — but a replaced slot would be decoded into as the setup
+/// reference while also read as a reference, so the caller must refuse before submit.
+fn listed_replaced_by_current(info: &PictureInfo, lists: &RefLists, slot_index: usize) -> bool {
+    lists.l0.iter().chain(lists.l1.iter()).any(|reference| {
+        reference.slot == slot_index
+            && (reference.frame_num != info.frame_num || reference.poc != info.poc)
+    })
 }
 
 /// One decoded picture: its DPB `slot` (reference bookkeeping) and the leased output image
@@ -396,11 +602,39 @@ pub struct DecodedPicture {
     pub lease: Arc<OutputLease>,
 }
 
-/// One DPB or output image with its memory and its whole-picture binding view.
+/// One DPB or output image with its memory and its whole-picture binding view, owning its
+/// Vulkan handles: dropping the slot destroys view, image and memory on its
+/// [`DeviceGuard`]'s device (which the guard's `Arc` keeps alive until after this body).
+/// DPB slots are session-owned (`semaphore_guard: None`, destroyed with the session);
+/// output slots carry the session timeline semaphore's guard and are owned by the
+/// [`SlotPool`]/[`OutputLease`] chain, so an output image is destroyed only after its
+/// last lease — never by `Session::drop` under a presenter.
 pub(super) struct PictureSlot {
     pub(super) image: vk::Image,
     pub(super) memory: vk::DeviceMemory,
     pub(super) view: vk::ImageView,
+    pub(super) semaphore_guard: Option<Arc<SemaphoreGuard>>,
+    pub(super) device_guard: Arc<DeviceGuard>,
+}
+
+impl Drop for PictureSlot {
+    fn drop(&mut self) {
+        // SAFETY: the handles were created on `device_guard`'s device, which this
+        // slot's `Arc` keeps alive across the destroys; a null handle was never
+        // created (or is a test dummy) and is skipped.
+        unsafe {
+            let device = &self.device_guard.device;
+            if self.view != vk::ImageView::null() {
+                device.destroy_image_view(self.view, None);
+            }
+            if self.image != vk::Image::null() {
+                device.destroy_image(self.image, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                let _ = device.free_memory(self.memory, None);
+            }
+        }
+    }
 }
 
 /// The SPS/PPS session data in Vulkan's `Std*` shapes, owned stably behind a `Box` so the
@@ -641,13 +875,12 @@ fn pack_slice_ranges(au: &[u8], info: &PictureInfo, out: &mut Vec<u8>) -> Result
 /// timeline semaphore signalled per picture. Not thread-safe; one session per stream,
 /// in-order submits (the verification path waits for each picture before the next).
 pub struct Session {
-    /// Kept alive for an owned session: dropping it unloads the Vulkan loader under the
-    /// device. `None` for a shared session — the lender (the SDL renderer) owns the loader.
-    #[allow(dead_code)]
-    entry: Option<ash::Entry>,
     instance: ash::Instance,
-    /// Whether this session destroys `instance`/`device` in `Drop` (see [`DeviceOwnership`]).
-    ownership: DeviceOwnership,
+    /// Last-owner device destructor (see [`DeviceGuard`]): for an owned session it holds
+    /// the loader entry and instance and destroys device+instance when its last `Arc`
+    /// drops (the session's own clone at teardown, or a surviving lease's later); for a
+    /// shared session it destroys nothing — the lender owns the device.
+    device_guard: Arc<DeviceGuard>,
     /// The shared device's queue lock (`*mut SDL_Mutex`), taken around every submit on a
     /// shared device; null for an owned session, whose queues nobody else submits on.
     queue_lock: *mut std::ffi::c_void,
@@ -663,6 +896,9 @@ pub struct Session {
     session_parameters: vk::VideoSessionParametersKHR,
     session_memory: Vec<vk::DeviceMemory>,
     semaphore: vk::Semaphore,
+    /// Owning guard for `semaphore` (shared by every output slot): destroys it when the
+    /// last slot drops, so `Drop` here never destroys it under a live lease.
+    semaphore_guard: Arc<SemaphoreGuard>,
     signalled: u64,
     pool: vk::CommandPool,
     commands: vk::CommandBuffer,
@@ -670,12 +906,10 @@ pub struct Session {
     copy_commands: vk::CommandBuffer,
     fence: vk::Fence,
     dpb_images: Vec<PictureSlot>,
-    output_images: Vec<PictureSlot>,
-    /// Per-output-image outstanding lease counts (`Distinct` only), parallel to
-    /// `output_images`; an image is reusable only at zero.
-    output_counters: Vec<Arc<AtomicUsize>>,
-    /// Round-robin cursor for the next free-output scan.
-    next_output: usize,
+    /// Free output slots (`Distinct` only): taken by `decode_picture`, returned by the
+    /// picture lease's drop. Leased slots are absent from the pool, so session teardown
+    /// (which clears the pool) cannot destroy a picture a presenter still holds.
+    output_pool: Arc<SlotPool>,
     /// This session's generation stamp ([`next_session_generation`]).
     generation: u64,
     mode: OutputMode,
@@ -1331,14 +1565,26 @@ impl Session {
             // Bitstream staging buffer (host-visible; packed AU slices land here).
             let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
                 make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
-            let mut session = Self {
+            // Ownership transfer: the loader entry (owned opens only) moves into the
+            // device guard, which destroys device+instance when its last `Arc` drops —
+            // after every leased slot that still needs the device. A shared open's guard
+            // destroys nothing. The semaphore guard likewise outlives the session in
+            // every output slot.
+            let device_guard = Arc::new(DeviceGuard::new(
                 entry,
-                instance,
-                ownership: if owned {
+                owned.then(|| instance.clone()),
+                device.clone(),
+                if owned {
                     DeviceOwnership::Owned
                 } else {
                     DeviceOwnership::Shared
                 },
+            ));
+            let semaphore_guard =
+                Arc::new(SemaphoreGuard::new(semaphore, Arc::clone(&device_guard)));
+            let mut session = Self {
+                instance,
+                device_guard,
                 queue_lock,
                 physical_device: physical,
                 device,
@@ -1352,6 +1598,7 @@ impl Session {
                 session_parameters,
                 session_memory,
                 semaphore,
+                semaphore_guard,
                 signalled: 0,
                 pool,
                 commands,
@@ -1359,9 +1606,7 @@ impl Session {
                 copy_commands,
                 fence,
                 dpb_images: Vec::new(),
-                output_images: Vec::new(),
-                output_counters: Vec::new(),
-                next_output: 0,
+                output_pool: Arc::new(FreeList::new(Vec::new())),
                 generation: next_session_generation(),
                 mode,
                 format: dpb_props.format,
@@ -1425,26 +1670,29 @@ impl Session {
                     self.dpb_create_flags,
                     self.dpb_usage_flags,
                     mem_props,
+                    None,
                 )?);
             }
             self.dpb_images = dpb_images;
+            let mut output_handles: Vec<vk::Image> = Vec::new();
             if self.mode == OutputMode::Distinct {
                 // Slots + 2: the presenter holds the shown frame while the next decodes, so
                 // the output ring must outnumber the DPB (which stays session-owned).
+                // Output slots enter the shared pool owning their image and the session
+                // semaphore guard; a slot leaves the pool only by being leased.
                 let outputs = slots + 2;
-                let mut output_images = Vec::new();
+                let mut output_slots: Vec<Arc<PictureSlot>> = Vec::new();
                 for _ in 0..outputs {
-                    output_images.push(self.make_picture_image(
+                    output_slots.push(Arc::new(self.make_picture_image(
                         self.output_format,
                         self.output_create_flags,
                         self.output_usage_flags,
                         mem_props,
-                    )?);
+                        Some(Arc::clone(&self.semaphore_guard)),
+                    )?));
                 }
-                self.output_images = output_images;
-                self.output_counters = (0..outputs)
-                    .map(|_| Arc::new(AtomicUsize::new(0)))
-                    .collect();
+                output_handles = output_slots.iter().map(|slot| slot.image).collect();
+                self.output_pool = Arc::new(FreeList::new(output_slots));
             }
             eprintln!(
                 "nightjar vk_decode: session open on {:?}: mode={} dpb_format={} \
@@ -1462,8 +1710,8 @@ impl Session {
             let images: Vec<vk::Image> = self
                 .dpb_images
                 .iter()
-                .chain(self.output_images.iter())
                 .map(|slot| slot.image)
+                .chain(output_handles.iter().copied())
                 .collect();
             if !images.is_empty() {
                 let barriers: Vec<_> = images
@@ -1506,12 +1754,16 @@ impl Session {
     }
 
     /// Creates one coded-size picture image (+ memory + whole-picture view) at `format`.
+    /// `semaphore_guard` is the session timeline semaphore for output slots, `None` for
+    /// session-owned DPB slots; either way the slot owns a [`DeviceGuard`] clone so its
+    /// handles are destroyed on a live device whenever the slot finally drops.
     fn make_picture_image(
         &self,
         format: vk::Format,
         create_flags: vk::ImageCreateFlags,
         usage: vk::ImageUsageFlags,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
+        semaphore_guard: Option<Arc<SemaphoreGuard>>,
     ) -> Result<PictureSlot> {
         // SAFETY: plain Vulkan calls on this session's device.
         unsafe {
@@ -1570,6 +1822,8 @@ impl Session {
                 image,
                 memory,
                 view,
+                semaphore_guard,
+                device_guard: Arc::clone(&self.device_guard),
             })
         }
     }
@@ -1685,36 +1939,41 @@ impl Session {
                 );
             }
         }
-        // Reserve a free output image before the DPB mutates: a [`VkDecodeError::PipelineFull`]
+        // Reserve a free output slot before the DPB mutates: a [`VkDecodeError::PipelineFull`]
         // return must leave no trace (the next access unit still finds its references), and
-        // a leased image is never a decode target. The lease's count is held from here; any
-        // error return below drops it and frees the image.
+        // a leased image is never a decode target. The lease owns the taken slot from here;
+        // any error return below drops it, which returns the slot to the pool.
         if self.mode != OutputMode::Distinct {
             return unsupported(
                 "coincident DPB output cannot be leased; distinct output images are required",
             );
         }
-        let output_index = pick_free_output(&self.output_counters, self.next_output)
-            .ok_or(VkDecodeError::PipelineFull)?;
-        self.next_output = output_index + 1;
-        let counter = self.output_counters[output_index].clone();
-        counter.fetch_add(1, Ordering::AcqRel);
-        let lease = Arc::new(OutputLease {
-            image: self.output_images[output_index].image,
-            semaphore: self.semaphore,
-            semaphore_value: self.signalled + 1,
-            queue_family: self.queue_family,
-            format: self.output_format,
-            generation: self.generation,
-            device: self.device.handle(),
-            outstanding: counter,
-        });
+        let Some(output_slot) = self.output_pool.take() else {
+            return Err(VkDecodeError::PipelineFull);
+        };
+        let lease = Arc::new(OutputLease::new(
+            Arc::clone(&output_slot),
+            self.signalled + 1,
+            self.queue_family,
+            self.output_format,
+            self.generation,
+            Arc::clone(&self.output_pool),
+        ));
         let lists = self.dpb.default_ref_lists(
             info.frame_num,
             u32::from(info.num_ref_idx_l0_active),
             u32::from(info.num_ref_idx_l1_active),
         );
+        // `apply_picture` has no exclude-set: free an unlisted victim first when the
+        // pool is full so its allocator cannot evict a listed reference, then verify
+        // post-hoc that no listed slot was replaced by the current picture. The DPB
+        // mutation has already happened if the check fires, so it is fatal to the
+        // session (visible fallback), never a silent submit against a wrong reference.
+        make_room_for_listed(&mut self.dpb, info, &listed_slots(&lists));
         let slot_index = self.dpb.apply_picture(info)?;
+        if listed_replaced_by_current(info, &lists, slot_index) {
+            return Err(VkDecodeError::ReferenceEvicted);
+        }
         // Reference entries, deduplicated by slot, L0 first (the order the lists present).
         let mut references: Vec<&super::dpb::RefFrame> = Vec::new();
         for reference in lists.l0.iter().chain(lists.l1.iter()) {
@@ -1763,7 +2022,7 @@ impl Session {
         // The current picture: DPB slot for references, the reserved leased output image
         // for display (Distinct only; open refuses Coincide above).
         let dpb_resource = self.picture_resource(&self.dpb_images[slot_index]);
-        let output_resource = self.picture_resource(&self.output_images[output_index]);
+        let output_resource = self.picture_resource(&output_slot);
         let setup_slot = info.is_reference.then(|| {
             vk::VideoReferenceSlotInfoKHR::default()
                 .slot_index(slot_index as i32)
@@ -2740,11 +2999,13 @@ impl Drop for Session {
             let _ = self.device.unmap_memory(self.bitstream_memory);
             self.device.destroy_buffer(self.bitstream_buffer, None);
             let _ = self.device.free_memory(self.bitstream_memory, None);
-            for slot in self.output_images.iter().chain(self.dpb_images.iter()) {
-                self.device.destroy_image_view(slot.view, None);
-                self.device.destroy_image(slot.image, None);
-                let _ = self.device.free_memory(slot.memory, None);
-            }
+            // DPB images are session-owned and die here (their `PictureSlot` drops
+            // destroy the handles); free output slots likewise. Leased output slots
+            // are not in the pool — they survive with their leases, and their images,
+            // the timeline semaphore and (for an owned session) the device are
+            // destroyed by their guards when the last lease drops.
+            drop(std::mem::take(&mut self.dpb_images));
+            self.output_pool.clear();
             self.device.destroy_fence(self.fence, None);
             if self.copy_pool != self.pool {
                 self.device
@@ -2757,7 +3018,8 @@ impl Drop for Session {
             self.device
                 .free_command_buffers(self.pool, &[self.commands]);
             self.device.destroy_command_pool(self.pool, None);
-            self.device.destroy_semaphore(self.semaphore, None);
+            // The timeline semaphore is destroyed by `semaphore_guard` when its last
+            // output slot drops — not here, under a possibly-live lease.
             (self.video_queue.destroy_video_session_parameters_khr)(
                 self.device.handle(),
                 self.session_parameters,
@@ -2771,11 +3033,10 @@ impl Drop for Session {
             for memory in &self.session_memory {
                 let _ = self.device.free_memory(*memory, None);
             }
-            // A shared session destroys neither: the lender owns its instance and device.
-            if self.ownership.destroys_instance_device() {
-                self.device.destroy_device(None);
-                self.instance.destroy_instance(None);
-            }
+            // Device and instance are destroyed by `device_guard` when its last `Arc`
+            // drops (after this session's other handles above and after any surviving
+            // lease's slot); a shared session's guard destroys neither — the lender
+            // owns its instance and device.
         }
     }
 }
@@ -2914,28 +3175,57 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_lease_stamps_its_device_and_frees_the_image_on_drop() {
+    /// An inert device guard for host tests: null entry points and shared ownership,
+    /// so dropping it (and the null-handle slots/semaphores built on it) never calls
+    /// into a driver. The handle still stamps leases like a real device's would.
+    fn inert_device_guard(raw: u64) -> Arc<DeviceGuard> {
         use ash::vk::Handle;
-        let counter = Arc::new(AtomicUsize::new(1));
-        let lease = OutputLease {
+        Arc::new(DeviceGuard {
+            entry: None,
+            instance: None,
+            // SAFETY: the loader returns null for every entry point; nothing on this
+            // guard is ever called (destroys is false and its handles are null).
+            device: unsafe { ash::Device::load_with(|_| ptr::null(), vk::Device::from_raw(raw)) },
+            ownership: DeviceOwnership::Shared,
+        })
+    }
+
+    /// A null-handle output slot on `guard`'s (inert) device, for pool/lease tests.
+    fn dummy_output_slot(guard: &Arc<DeviceGuard>) -> Arc<PictureSlot> {
+        Arc::new(PictureSlot {
             image: vk::Image::null(),
-            semaphore: vk::Semaphore::null(),
-            semaphore_value: 7,
-            queue_family: 2,
-            format: PREFERRED_FORMAT,
-            generation: 3,
-            device: vk::Device::from_raw(0x1234),
-            outstanding: counter.clone(),
-        };
+            memory: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+            semaphore_guard: Some(Arc::new(SemaphoreGuard {
+                semaphore: vk::Semaphore::null(),
+                device_guard: Arc::clone(guard),
+            })),
+            device_guard: Arc::clone(guard),
+        })
+    }
+
+    #[test]
+    fn a_lease_stamps_its_device_and_returns_its_slot_on_drop() {
+        use ash::vk::Handle;
+        let guard = inert_device_guard(0x1234);
+        let slot = dummy_output_slot(&guard);
+        let pool = Arc::new(FreeList::new(vec![Arc::clone(&slot)]));
+        let taken = pool.take().expect("one free slot");
+        assert!(pool.is_empty(), "the taken slot left the pool");
+        let lease = OutputLease::new(taken, 7, 2, PREFERRED_FORMAT, 3, Arc::clone(&pool));
         assert_eq!(lease.device(), vk::Device::from_raw(0x1234));
-        assert_eq!(lease.outstanding(), 1);
+        assert_eq!(lease.semaphore(), vk::Semaphore::null());
+        assert_eq!(lease.image(), vk::Image::null());
+        assert_eq!(lease.semaphore_value(), 7);
+        assert_eq!(lease.generation(), 3);
         drop(lease);
         assert_eq!(
-            counter.load(Ordering::Acquire),
-            0,
-            "dropping the lease frees its output image for the ring"
+            pool.len(),
+            1,
+            "dropping the lease returns its slot to the pool"
         );
+        let back = pool.take().expect("the returned slot");
+        assert!(Arc::ptr_eq(&back, &slot), "the same slot came back");
     }
 
     #[test]
@@ -3107,50 +3397,94 @@ mod tests {
         }
     }
 
-    fn counters(values: &[usize]) -> Vec<Arc<AtomicUsize>> {
-        values
-            .iter()
-            .map(|&value| Arc::new(AtomicUsize::new(value)))
-            .collect()
+    #[test]
+    fn free_list_takes_returns_and_exhausts() {
+        let list = FreeList::new(vec![1, 2, 3]);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list.take(), Some(3), "LIFO pop");
+        assert_eq!(list.take(), Some(2));
+        list.give_back(9);
+        assert_eq!(list.take(), Some(9), "a returned slot is taken again first");
+        assert_eq!(list.take(), Some(1));
+        assert_eq!(list.take(), None, "exhausted: the PipelineFull outcome");
+        assert!(list.is_empty());
+        list.give_back(4);
+        assert_eq!(list.len(), 1);
+        list.clear();
+        assert!(list.is_empty(), "clear drops every free slot");
     }
 
-    #[test]
-    fn free_output_scan_is_round_robin_and_skips_leased_images() {
-        let ring = counters(&[0, 1, 0]);
-        assert_eq!(pick_free_output(&ring, 0), Some(0));
-        assert_eq!(pick_free_output(&ring, 1), Some(2), "leased slot 1 skipped");
-        assert_eq!(pick_free_output(&ring, 2), Some(2));
-        assert_eq!(pick_free_output(&ring, 99), Some(0), "cursor wraps");
-        assert_eq!(
-            pick_free_output(&counters(&[1, 2]), 0),
-            None,
-            "all leased: PipelineFull"
-        );
-        assert_eq!(pick_free_output(&[], 0), None, "no outputs at all");
-    }
-
-    #[test]
-    fn lease_drop_frees_its_output_image() {
-        use ash::vk::Handle;
-        let counter = Arc::new(AtomicUsize::new(1));
-        let lease = OutputLease {
-            image: vk::Image::from_raw(0x1000),
-            semaphore: vk::Semaphore::from_raw(0x2000),
-            semaphore_value: 7,
-            queue_family: 2,
-            format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
-            generation: 3,
-            device: vk::Device::from_raw(0x3000),
-            outstanding: counter.clone(),
+    /// A synthetic reference picture cloned from the clip's shape for the DPB
+    /// eviction tests (identity and marking overridden; params are the clip's).
+    fn dpb_picture(frame_num: u32, poc: i32) -> PictureInfo {
+        use crate::native_decode::types::RefMarking;
+        let (_au, mut info) = first_picture();
+        info.frame_num = frame_num;
+        info.poc = poc;
+        info.poc_lsb = poc as u32;
+        info.poc_msb = 0;
+        info.delta_poc_bottom = 0;
+        info.is_idr = false;
+        info.is_reference = true;
+        info.nal_ref_idc = 1;
+        info.ref_marking = RefMarking {
+            adaptive: false,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            ops: Vec::new(),
         };
-        assert_eq!(lease.outstanding(), 1);
-        assert_eq!(lease.semaphore_value(), 7);
-        assert_eq!(lease.generation(), 3);
-        drop(lease);
+        info
+    }
+
+    #[test]
+    fn make_room_frees_an_unlisted_victim_so_listed_refs_survive() {
+        // Capacity-clamped pool (3 slots), full of frames 0..3; the current picture
+        // lists only frame 2. The allocator would evict the lowest-POC short-term
+        // picture — unlisted frame 0 either way — but make_room must free it (and
+        // only it) before the insert, leaving the listed frame 2 in place.
+        let mut dpb = Dpb::new(3, 16);
+        for frame_num in 0..3 {
+            dpb.apply_picture(&dpb_picture(frame_num, frame_num as i32 * 2))
+                .unwrap();
+        }
+        let current = dpb_picture(3, 6);
+        let lists = dpb.default_ref_lists(3, 1, 0);
+        assert_eq!(lists.l0.len(), 1);
+        assert_eq!(lists.l0[0].frame_num, 2, "only the newest is listed");
+        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists));
+        assert_eq!(dpb.slot_of(0), None, "the unlisted victim made room");
+        assert!(dpb.slot_of(2).is_some(), "the listed reference survived");
+        let slot = dpb.apply_picture(&current).unwrap();
+        assert!(
+            !listed_replaced_by_current(&current, &lists, slot),
+            "no listed slot was replaced by the current picture"
+        );
+        assert!(dpb.slot_of(2).is_some());
+    }
+
+    #[test]
+    fn listed_ref_replaced_by_current_is_caught_before_submit() {
+        // Capacity 2, full, and BOTH occupants are listed references: no victim can
+        // make room, so the allocator evicts the lowest-POC listed picture (frame 0)
+        // into the current picture's slot. The post-hoc check must flag it so the
+        // caller refuses (ReferenceEvicted) instead of submitting against the wrong
+        // reference image.
+        let mut dpb = Dpb::new(2, 16);
+        dpb.apply_picture(&dpb_picture(0, 0)).unwrap();
+        dpb.apply_picture(&dpb_picture(1, 2)).unwrap();
+        let current = dpb_picture(2, 4);
+        let lists = dpb.default_ref_lists(2, 2, 2);
+        assert_eq!(lists.l0.len(), 2, "both occupants listed");
+        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists));
+        let slot = dpb.apply_picture(&current).unwrap();
         assert_eq!(
-            counter.load(Ordering::Acquire),
-            0,
-            "drop frees the slot for the ring"
+            dpb.slot_of(0),
+            None,
+            "frame 0 was evicted into the current slot"
+        );
+        assert!(
+            listed_replaced_by_current(&current, &lists, slot),
+            "the evicted listed slot must be reported before any submit"
         );
     }
 
