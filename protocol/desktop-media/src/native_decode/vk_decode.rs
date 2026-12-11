@@ -690,9 +690,15 @@ fn listed_replaced_by_current(info: &PictureInfo, lists: &RefLists, slot_index: 
 /// before the decode activates it inside the scope (FFmpeg's `vulkan_decode.c`
 /// binds the reconstructed picture the same way). The active list itself is
 /// unchanged: an already-active setup slot is not duplicated.
+/// `null_inactive_p_next` drops the appended copy's `p_next` chain (the codec
+/// DPB-slot-info carrying the setup activation): FFmpeg keeps the chain on its
+/// inactive entry, but the H.264 session nulls it defensively — an inactive
+/// (`slotIndex` -1) entry must not present activation info for a slot that is
+/// not active, and the decode's `pSetupReferenceSlot` still carries the chain.
 pub(super) fn begin_reference_slots<'a>(
     reference_slots: &[vk::VideoReferenceSlotInfoKHR<'a>],
     setup_slot: vk::VideoReferenceSlotInfoKHR<'a>,
+    null_inactive_p_next: bool,
 ) -> Vec<vk::VideoReferenceSlotInfoKHR<'a>> {
     let mut slots = reference_slots.to_vec();
     if !slots
@@ -701,9 +707,36 @@ pub(super) fn begin_reference_slots<'a>(
     {
         let mut inactive = setup_slot;
         inactive.slot_index = -1;
+        if null_inactive_p_next {
+            inactive.p_next = ptr::null_mut();
+        }
         slots.push(inactive);
     }
     slots
+}
+
+/// The reference lists a picture submits against: an IDR picture decodes against
+/// an empty DPB (`apply_picture` clears it), so its lists are empty regardless of
+/// what the pre-clear DPB held — lists taken before the clear would bind stale
+/// pre-clear references (and trip the replaced-by-current check spuriously).
+fn ref_lists_for(dpb: &Dpb, info: &PictureInfo) -> RefLists {
+    if info.is_idr {
+        RefLists::default()
+    } else {
+        dpb.default_ref_lists(
+            info.frame_num,
+            u32::from(info.num_ref_idx_l0_active),
+            u32::from(info.num_ref_idx_l1_active),
+        )
+    }
+}
+
+/// Whether `params` is exactly the parameter set a session opened with. Full
+/// structural equality (dimensions, cropping, depths, scaling lists, VUI, …),
+/// not just the SPS/PPS ids: a same-id parameter-set change must refuse visibly
+/// instead of decoding against the stale session parameters.
+fn same_opened_params(opened: &CodecParams, params: &CodecParams) -> bool {
+    opened == params
 }
 
 /// Whether the owned-open validation diagnostic is requested:
@@ -927,8 +960,11 @@ impl OwnedStdParams {
         let sps_lists = h264
             .seq_scaling_matrix_present_flag
             .then(|| to_lists(&h264.scaling_lists_4x4, &h264.scaling_lists_8x8));
-        let pps_lists = (h264.pic_scaling_matrix_present_flag
-            || h264.seq_scaling_matrix_present_flag)
+        // PPS-present flag only: with it clear the PPS `pScalingLists` pointer
+        // stays null and the driver applies the SPS lists itself, instead of a
+        // duplicate PPS copy handed over under a clear present flag.
+        let pps_lists = h264
+            .pic_scaling_matrix_present_flag
             .then(|| to_lists(&h264.pps_scaling_lists_4x4, &h264.pps_scaling_lists_8x8));
         let vui = h264.vui.as_ref().map(|vui| {
             let mut flags = unsafe { std::mem::zeroed::<StdVideoH264SpsVuiFlags>() };
@@ -1099,6 +1135,8 @@ fn std_level_idc(level_idc: u32) -> Option<u32> {
         51 => 14,
         52 => 15,
         60 => 16,
+        61 => 17,
+        62 => 18,
         _ => return None,
     })
 }
@@ -1174,6 +1212,15 @@ pub struct Session {
     output_usage_flags: vk::ImageUsageFlags,
     coded: vk::Extent2D,
     display: (u32, u32),
+    /// The `maxActiveReferencePictures` this session was created with: a picture
+    /// naming more distinct active references is refused before submit.
+    active_reference_pictures: u32,
+    /// Bottom POC (`poc + delta_poc_bottom`) recorded per DPB slot when its
+    /// picture was applied, for the active-reference `PicOrderCnt` pairs.
+    slot_poc_bottom: Vec<i32>,
+    /// The full parameter set this session opened with: a picture whose
+    /// parameters differ in any field (not just the SPS/PPS ids) is refused.
+    opened_params: CodecParams,
     dpb: Dpb,
     /// Kept alive for the session: the SPS/PPS structs inside the video session point here.
     #[allow(dead_code)]
@@ -1499,6 +1546,30 @@ impl Session {
                     return Err(e);
                 }
             };
+            // Refuse visibly when the device cannot hold what the SPS needs,
+            // instead of silently clamping slots/active below `max_num_ref_frames`:
+            // the effective slot cap (driver maximum, floored at 1, capped at
+            // MAX_DPB_SLOTS) must cover max_num_ref_frames + 2 slots, and the
+            // driver's active-reference maximum must cover max_num_ref_frames.
+            let needed_slots = params.max_num_ref_frames.saturating_add(2);
+            if dpb_slot_cap(probe.max_dpb_slots) < needed_slots
+                || probe.max_active_reference_pictures < params.max_num_ref_frames
+            {
+                if owned {
+                    destroy_instance_with_validation(&instance, &mut validation);
+                }
+                return unsupported(format!(
+                    "the device offers max_dpb_slots={} (effective cap {}) and \
+                     max_active_reference_pictures={}, below the SPS needs \
+                     ({} slots, {} active references); caps were: {}",
+                    probe.max_dpb_slots,
+                    dpb_slot_cap(probe.max_dpb_slots),
+                    probe.max_active_reference_pictures,
+                    needed_slots,
+                    params.max_num_ref_frames,
+                    probe.describe()
+                ));
+            }
             let copy_family = copy_family_hint
                 .unwrap_or_else(|| copy_queue_family(&instance, physical, queue_family));
             // The logical device: created here on the decode family (and the copy family
@@ -1797,9 +1868,8 @@ impl Session {
                 session_memory.push(memory);
             }
             if let Some(result) = bind_failed {
-                for memory in session_memory {
-                    let _ = device.free_memory(memory, None);
-                }
+                // Reverse creation order: parameters and session die before the
+                // memory bound into the session is freed.
                 (video_queue.destroy_video_session_parameters_khr)(
                     device.handle(),
                     session_parameters,
@@ -1810,51 +1880,117 @@ impl Session {
                     video_session,
                     ptr::null(),
                 );
+                for memory in session_memory {
+                    let _ = device.free_memory(memory, None);
+                }
                 if owned {
                     device.destroy_device(None);
                     destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return Err(VkDecodeError::Vulkan(result));
             }
-            // Timeline semaphore, command pools, fence.
-            let mut type_info =
-                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-            let semaphore = device.create_semaphore(
-                &vk::SemaphoreCreateInfo::default().push_next(&mut type_info),
-                None,
-            )?;
-            let pool = device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(queue_family)
-                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                None,
-            )?;
-            let commands = device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )?[0];
-            let copy_pool = if copy_family == queue_family {
-                pool
-            } else {
-                device.create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(copy_family)
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                    None,
-                )?
+            // Timeline semaphore, command pools, fence, bitstream buffer. The
+            // video session/parameters/memory already exist here (and the owned
+            // device/instance), so failures return through the match below —
+            // which destroys them in reverse order — instead of leaking through
+            // `?` with no DeviceGuard built yet.
+            let created = (|| -> Result<(
+                vk::Semaphore,
+                vk::CommandPool,
+                vk::CommandBuffer,
+                vk::CommandPool,
+                vk::CommandBuffer,
+                vk::Fence,
+                vk::Buffer,
+                vk::DeviceMemory,
+                *mut u8,
+            )> {
+                // SAFETY: plain Vulkan calls on this open's device.
+                unsafe {
+                    let mut type_info = vk::SemaphoreTypeCreateInfo::default()
+                        .semaphore_type(vk::SemaphoreType::TIMELINE);
+                    let semaphore = device.create_semaphore(
+                        &vk::SemaphoreCreateInfo::default().push_next(&mut type_info),
+                        None,
+                    )?;
+                    let pool = device.create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(queue_family)
+                            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                        None,
+                    )?;
+                    let commands = device.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    )?[0];
+                    let copy_pool = if copy_family == queue_family {
+                        pool
+                    } else {
+                        device.create_command_pool(
+                            &vk::CommandPoolCreateInfo::default()
+                                .queue_family_index(copy_family)
+                                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                            None,
+                        )?
+                    };
+                    let copy_commands = device.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(copy_pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    )?[0];
+                    let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+                    // Bitstream staging buffer (host-visible; packed AU slices).
+                    let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
+                        make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
+                    Ok((
+                        semaphore,
+                        pool,
+                        commands,
+                        copy_pool,
+                        copy_commands,
+                        fence,
+                        bitstream_buffer,
+                        bitstream_memory,
+                        bitstream_mapped,
+                    ))
+                }
+            })();
+            let (
+                semaphore,
+                pool,
+                commands,
+                copy_pool,
+                copy_commands,
+                fence,
+                bitstream_buffer,
+                bitstream_memory,
+                bitstream_mapped,
+            ) = match created {
+                Ok(created) => created,
+                Err(e) => {
+                    (video_queue.destroy_video_session_parameters_khr)(
+                        device.handle(),
+                        session_parameters,
+                        ptr::null(),
+                    );
+                    (video_queue.destroy_video_session_khr)(
+                        device.handle(),
+                        video_session,
+                        ptr::null(),
+                    );
+                    for memory in &session_memory {
+                        let _ = device.free_memory(*memory, None);
+                    }
+                    if owned {
+                        device.destroy_device(None);
+                        destroy_instance_with_validation(&instance, &mut validation);
+                    }
+                    return Err(e);
+                }
             };
-            let copy_commands = device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(copy_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )?[0];
-            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
-            // Bitstream staging buffer (host-visible; packed AU slices land here).
-            let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
-                make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
             // Ownership transfer: the loader entry (owned opens only) moves into the
             // device guard, which destroys device+instance when its last `Arc` drops —
             // after every leased slot that still needs the device. A shared open's guard
@@ -1929,6 +2065,9 @@ impl Session {
                         | vk::ImageUsageFlags::SAMPLED),
                 coded,
                 display: (params.display_width, params.display_height),
+                active_reference_pictures: active,
+                slot_poc_bottom: vec![0; slots as usize],
+                opened_params: params.clone(),
                 // Capacity is the session slot count, so software-DPB slots and
                 // image-pool slots always agree (a driver advertising fewer
                 // slots than max_num_ref_frames must not index past the pools).
@@ -2217,6 +2356,13 @@ impl Session {
                 "parameter-set change needs a new video session (Phase 2 opens one per SPS/PPS)",
             ));
         }
+        if !same_opened_params(&self.opened_params, &info.params) {
+            return Err(VkDecodeError::BadParams(
+                "parameter-set content changed under the same SPS/PPS ids (dimensions, \
+                 cropping, depths, scaling lists or VUI differ from the opened set); \
+                 a new video session is needed",
+            ));
+        }
         // Pack the slices into the staging buffer and copy them to GPU-visible memory.
         let mut packed: Vec<u8> = Vec::with_capacity(self.bitstream_capacity.min(1 << 20));
         let slice_offsets = pack_slice_ranges(au, info, &mut packed)?;
@@ -2261,21 +2407,32 @@ impl Session {
             self.generation,
             Arc::clone(&self.output_pool),
         ));
-        let lists = self.dpb.default_ref_lists(
-            info.frame_num,
-            u32::from(info.num_ref_idx_l0_active),
-            u32::from(info.num_ref_idx_l1_active),
-        );
+        // IDR pictures decode against the cleared DPB: empty lists (see
+        // `ref_lists_for`), never the stale pre-clear references.
+        let lists = ref_lists_for(&self.dpb, info);
+        let distinct_active = listed_slots(&lists).len();
+        if distinct_active > self.active_reference_pictures as usize {
+            return unsupported(format!(
+                "picture names {distinct_active} distinct active references, over this \
+                 session's {} maxActiveReferencePictures",
+                self.active_reference_pictures
+            ));
+        }
         // `apply_picture` has no exclude-set: free an unlisted victim first when the
         // pool is full so its allocator cannot evict a listed reference, then verify
         // post-hoc that no listed slot was replaced by the current picture. The DPB
         // mutation has already happened if the check fires, so it is fatal to the
         // session (visible fallback), never a silent submit against a wrong reference.
+        // An IDR clears the DPB in `apply_picture`, so the check is skipped for it
+        // (its lists are empty by construction).
         make_room_for_listed(&mut self.dpb, info, &listed_slots(&lists));
         let slot_index = self.dpb.apply_picture(info)?;
-        if listed_replaced_by_current(info, &lists, slot_index) {
+        if !info.is_idr && listed_replaced_by_current(info, &lists, slot_index) {
             return Err(VkDecodeError::ReferenceEvicted);
         }
+        // Record this picture's bottom POC for later reference infos naming
+        // this slot (see the active-reference PicOrderCnt below).
+        self.slot_poc_bottom[slot_index] = info.poc + info.delta_poc_bottom;
         // Reference entries, deduplicated by slot, L0 first (the order the lists present).
         let mut references: Vec<&super::dpb::RefFrame> = Vec::new();
         for reference in lists.l0.iter().chain(lists.l1.iter()) {
@@ -2304,7 +2461,9 @@ impl Session {
                 flags,
                 FrameNum: reference.frame_num as u16,
                 reserved: 0,
-                PicOrderCnt: [reference.poc, reference.poc],
+                // The reference's own bottom POC (recorded when it was applied),
+                // matching the picture/setup pair shape `[poc, poc + delta]`.
+                PicOrderCnt: [reference.poc, self.slot_poc_bottom[reference.slot]],
             });
             dpb_slot_infos.push(vk::VideoDecodeH264DpbSlotInfoKHR::default());
             slots.push(
@@ -2348,7 +2507,7 @@ impl Session {
         // the decode activates its DPB slot: add it as an inactive reference
         // (slotIndex -1) unless that slot is already bound active, exactly as working
         // Vulkan decode stacks do. The decode's own active list stays `reference_slots`.
-        let begin_reference_slots = begin_reference_slots(&reference_slots, setup_slot);
+        let begin_reference_slots = begin_reference_slots(&reference_slots, setup_slot, true);
         let output_image = lease.image();
         let mut pic_flags = unsafe { std::mem::zeroed::<StdVideoDecodeH264PictureInfoFlags>() };
         pic_flags.set_is_intra(u32::from(matches!(
@@ -2531,12 +2690,14 @@ impl Session {
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?;
+            // Image first, then its bound memory (as `PictureSlot::drop` does):
+            // freeing the memory under a live image is invalid.
             let cleanup =
                 |device: &ash::Device, staging: vk::Image, memory: Option<vk::DeviceMemory>| {
+                    device.destroy_image(staging, None);
                     if let Some(memory) = memory {
                         let _ = device.free_memory(memory, None);
                     }
-                    device.destroy_image(staging, None);
                 };
             let requirements = self.device.get_image_memory_requirements(staging);
             let mem_props = self
@@ -2678,7 +2839,7 @@ impl Session {
                         image,
                         plane0,
                         vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_READ_KHR,
+                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
                         vk::PipelineStageFlags2::COPY,
                         vk::AccessFlags2::TRANSFER_READ,
                         vk::ImageLayout::VIDEO_DECODE_DST_KHR,
@@ -2712,7 +2873,7 @@ impl Session {
                     image,
                     plane0,
                     vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_READ_KHR,
+                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
                     vk::PipelineStageFlags2::COPY,
                     vk::AccessFlags2::TRANSFER_READ,
                     vk::ImageLayout::VIDEO_DECODE_DST_KHR,
@@ -3434,6 +3595,8 @@ mod tests {
         assert_eq!(std_level_idc(10), Some(0));
         assert_eq!(std_level_idc(42), Some(12));
         assert_eq!(std_level_idc(60), Some(16));
+        assert_eq!(std_level_idc(61), Some(17));
+        assert_eq!(std_level_idc(62), Some(18));
         assert_eq!(std_level_idc(99), None);
         assert_eq!(std_level_idc(0), None);
     }
@@ -3558,9 +3721,11 @@ mod tests {
         }
         let resources = [resource(view_a), resource(view_b), resource(view_setup)];
         let active = [slot(1, &resources[0]), slot(2, &resources[1])];
-        let setup = slot(3, &resources[2]);
+        let marker = 0u8;
+        let mut setup = slot(3, &resources[2]);
+        setup.p_next = ptr::from_ref(&marker).cast_mut().cast();
         // Not active yet: appended last, inactive (-1), same resource.
-        let appended = begin_reference_slots(&active, setup);
+        let appended = begin_reference_slots(&active, setup, false);
         assert_eq!(
             appended.iter().map(|s| s.slot_index).collect::<Vec<_>>(),
             [1, 2, -1],
@@ -3571,16 +3736,25 @@ mod tests {
             "the appended slot keeps the setup picture's resource"
         );
         assert_eq!(resources[2].image_view_binding, view_setup);
+        assert_eq!(
+            appended[2].p_next, setup.p_next,
+            "without nulling, the inactive copy keeps the setup chain"
+        );
+        // H.264 mode: the inactive copy's chain is nulled (resource kept).
+        let nulled = begin_reference_slots(&active, setup, true);
+        assert_eq!(nulled[2].slot_index, -1);
+        assert!(nulled[2].p_next.is_null(), "inactive p_next nulled");
+        assert!(ptr::eq(nulled[2].p_picture_resource, &resources[2]));
         // Already active: no duplicate, active list unchanged.
         let already = [slot(1, &resources[0]), setup];
-        let unchanged = begin_reference_slots(&already, setup);
+        let unchanged = begin_reference_slots(&already, setup, true);
         assert_eq!(
             unchanged.iter().map(|s| s.slot_index).collect::<Vec<_>>(),
             [1, 3],
             "an active setup slot is not duplicated"
         );
         // Empty active list: the setup slot alone, inactive.
-        let alone = begin_reference_slots(&[], setup);
+        let alone = begin_reference_slots(&[], setup, true);
         assert_eq!(alone.len(), 1);
         assert_eq!(alone[0].slot_index, -1);
     }
@@ -3801,7 +3975,8 @@ mod tests {
         );
         assert_eq!(
             owned.pps.pScalingLists.is_null(),
-            !(h264.pic_scaling_matrix_present_flag || h264.seq_scaling_matrix_present_flag)
+            !h264.pic_scaling_matrix_present_flag,
+            "the PPS lists gate on the pic flag only"
         );
         if let Some(lists) = owned.pps_lists.as_ref() {
             assert_eq!(lists.scaling_list_present_mask, 0x0FFF);
@@ -4018,6 +4193,79 @@ mod tests {
             listed_replaced_by_current(&current, &lists, slot),
             "the evicted listed slot must be reported before any submit"
         );
+    }
+
+    #[test]
+    fn idr_pictures_get_empty_reference_lists() {
+        let mut dpb = Dpb::new(4, 16);
+        dpb.apply_picture(&dpb_picture(0, 0)).unwrap();
+        let mut current = dpb_picture(1, 2);
+        current.num_ref_idx_l0_active = 1;
+        current.num_ref_idx_l1_active = 0;
+        let non_idr = ref_lists_for(&dpb, &current);
+        assert_eq!(non_idr.l0.len(), 1, "a normal picture lists the occupant");
+        current.is_idr = true;
+        let idr = ref_lists_for(&dpb, &current);
+        assert!(
+            idr.l0.is_empty() && idr.l1.is_empty(),
+            "an IDR decodes against the cleared DPB, never stale references"
+        );
+    }
+
+    #[test]
+    fn pps_scaling_lists_gate_on_the_pic_flag_only() {
+        let (_au, info) = first_picture();
+        let mut params = info.params.clone();
+        let h264 = params.h264.as_mut().unwrap();
+        h264.seq_scaling_matrix_present_flag = true;
+        h264.pic_scaling_matrix_present_flag = false;
+        let owned = OwnedStdParams::build(&params).unwrap();
+        assert!(owned.sps_lists.is_some(), "SPS lists follow the SPS flag");
+        assert!(
+            owned.pps_lists.is_none(),
+            "PPS lists stay null while the pic flag is clear, even with SPS lists"
+        );
+        params
+            .h264
+            .as_mut()
+            .unwrap()
+            .pic_scaling_matrix_present_flag = true;
+        let owned = OwnedStdParams::build(&params).unwrap();
+        assert!(
+            owned.pps_lists.is_some(),
+            "pic flag set hands the PPS lists over"
+        );
+    }
+
+    #[test]
+    fn opened_params_comparison_catches_same_id_content_changes() {
+        let (_au, info) = first_picture();
+        assert!(same_opened_params(&info.params, &info.params));
+        let mut coded = info.params.clone();
+        coded.coded_width += 16;
+        assert!(
+            !same_opened_params(&info.params, &coded),
+            "dimensions differ"
+        );
+        let mut cropped = info.params.clone();
+        cropped.h264.as_mut().unwrap().frame_crop_right_offset += 1;
+        assert!(
+            !same_opened_params(&info.params, &cropped),
+            "cropping differs"
+        );
+        let mut scaled = info.params.clone();
+        scaled.h264.as_mut().unwrap().scaling_lists_4x4[0][0] ^= 1;
+        assert!(
+            !same_opened_params(&info.params, &scaled),
+            "scaling lists differ"
+        );
+        let mut refs = info.params.clone();
+        refs.max_num_ref_frames += 1;
+        assert!(!same_opened_params(&info.params, &refs), "max refs differ");
+        let mut depth = info.params.clone();
+        depth.bit_depth_luma += 2;
+        depth.bit_depth_chroma += 2;
+        assert!(!same_opened_params(&info.params, &depth), "depths differ");
     }
 
     #[test]
