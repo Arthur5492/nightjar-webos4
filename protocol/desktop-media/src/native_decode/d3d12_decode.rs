@@ -31,17 +31,24 @@
 //! fence completes, and the slot is reusable the moment that copy has been submitted.
 //! The copy cannot ride the video-decode command list (the windows crate's
 //! `ID3D12VideoDecodeCommandList` vtable offers `DecodeFrame`/`ResourceBarrier` but no
-//! texture copy), so it runs on a separate direct list after a bounded CPU fence wait
-//! for the decode — the staging-reuse wait below already serializes submits on fence
-//! completion, so this adds no queue-jump a Vulkan-style session does not also pay.
+//! texture copy), so it runs on a separate direct list — ordered after the decode by
+//! a GPU-side `copy_queue.Wait(decode_fence, value)` queued before the copy list
+//! executes, never a CPU wait: submitting a picture acknowledges it and moves on.
+//! The bitstream staging buffer is a ring of three (one per in-flight decode): a
+//! buffer is overwritten only after a bounded CPU wait for *its* fence at reuse
+//! (every third submit), and submit entry polls the session fence non-blockingly
+//! to advance the confirmed-decode count pipeline stall accounting keys off.
 //! The presenter's D3D11 copy out of the transient is ordered the same way in the
 //! other direction: the presenter opens this session's shared fences as
 //! `ID3D11Fence`s (`ID3D11Device5::OpenSharedFence`), waits the decode fence on its
 //! context (`ID3D11DeviceContext4::Wait`) before copying, and signals a per-transient
-//! shared fence (`Context4::Signal`) after the copy; the session waits that fence
-//! (bounded) before reusing the transient, so the D3D12 copy-in can never overwrite
-//! a texture the D3D11 copy is still reading.
+//! shared fence (`Context4::Signal`) after the copy; the session queues a
+//! `copy_queue.Wait` on that same shared fence object before reusing the transient
+//! (it is the `ID3D12Fence` the lease exports a handle for), so the D3D12 copy-in
+//! can never overwrite a texture the D3D11 copy is still reading.
 
+#[cfg(any(windows, test))]
+use std::collections::VecDeque;
 use std::fmt;
 #[cfg(any(windows, test))]
 use std::sync::Arc;
@@ -1947,26 +1954,67 @@ fn open_params(params: &CodecParams) -> Result<(u8, u8, u32, u32, u32, u32)> {
     ))
 }
 
-/// Tracks the session fence value most recently signalled, so staging-buffer reuse can
-/// wait the previous submit before overwriting it (the single mapped upload buffer is
-/// read asynchronously by the GPU until its fence completes). Pure, so the wait-or-not
-/// decision is testable without a GPU; `None` until the first submit, when the wait is
-/// zero-cost.
+/// Tracks one staging buffer's last signalled fence value, so reusing that
+/// buffer (after the ring of three wraps) waits only its own previous submit
+/// before overwriting it — the mapped upload buffer is read asynchronously by
+/// the GPU until its fence completes. Pure, so the wait-or-not decision is
+/// testable without a GPU; `None` until the buffer's first submit, when the
+/// wait is zero-cost.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg(any(windows, test))]
 struct SubmittedFence(Option<u64>);
 
 #[cfg(any(windows, test))]
 impl SubmittedFence {
-    /// The fence value a reusing submit must wait first, or `None` if nothing is
-    /// outstanding (no submit yet).
+    /// The fence value a reusing submit must wait first, or `None` if this
+    /// buffer has never been submitted from.
     fn wait_target(self) -> Option<u64> {
         self.0
     }
 
-    /// Records a just-signalled fence value as the outstanding submit.
+    /// Records a just-signalled fence value as this buffer's outstanding submit.
     fn record(&mut self, value: u64) {
         self.0 = Some(value);
+    }
+}
+
+/// Depth of the staging bitstream ring: how many decode submits may be in
+/// flight (their buffers still being read by the GPU) before a submit must
+/// bounded-wait the buffer it is about to reuse.
+#[cfg(any(windows, test))]
+const STAGING_RING_DEPTH: usize = 3;
+
+/// Pure confirmed-decode accounting for async submission: every acknowledged
+/// picture submit records the session-fence value that completes it (the copy
+/// signal for a leased picture, the decode signal for a not-for-output one),
+/// and a non-blocking poll of the fence's completed value confirms the
+/// in-order prefix. This count — not submit returns — is what pipeline stall
+/// accounting keys off once submits no longer wait.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+struct PictureTracker {
+    confirmed: u64,
+    outstanding: VecDeque<u64>,
+}
+
+#[cfg(any(windows, test))]
+impl PictureTracker {
+    /// Records one acknowledged submit by its completing fence value.
+    fn record(&mut self, final_fence_value: u64) {
+        self.outstanding.push_back(final_fence_value);
+    }
+
+    /// Confirms every outstanding submit the fence has passed
+    /// (`completed >= value`, oldest first) and returns the confirmed count.
+    fn poll_completed(&mut self, completed: u64) -> u64 {
+        while let Some(&value) = self.outstanding.front() {
+            if value > completed {
+                break;
+            }
+            self.outstanding.pop_front();
+            self.confirmed += 1;
+        }
+        self.confirmed
     }
 }
 
@@ -2497,12 +2545,21 @@ mod session_impl {
         transient_index: Option<usize>,
     }
 
+    /// One staging bitstream buffer of the async ring: the upload-heap
+    /// resource the GPU reads while its decode runs, its mapped pointer, and
+    /// the fence value of the last submit that used it (the reuse wait).
+    struct StagingBuffer {
+        resource: ID3D12Resource,
+        mapped: *mut u8,
+        submitted: SubmittedFence,
+    }
+
     /// A live D3D12VA session (H.264 or HEVC): device + video device, video-decode queue
     /// (plus the direct queue the DPB-to-transient copy runs on), decoder + decoder heap
-    /// (DPB), slot/transient resource pools, one upload bitstream buffer and one fence
-    /// signalled per submit. Not thread-safe; one session per stream, in-order submits.
-    /// Creating the session touches the GPU driver (device/decoder creation); decoding
-    /// through it is the ignored-test path only in this wave.
+    /// (DPB), slot/transient resource pools, a staging bitstream ring of three and one
+    /// fence signalled per submit. Not thread-safe; one session per stream, in-order
+    /// submits. Creating the session touches the GPU driver (device/decoder creation);
+    /// decoding through it is the ignored-test path only in this wave.
     pub struct Session {
         #[allow(dead_code)]
         video_device: mf::ID3D12VideoDevice,
@@ -2513,9 +2570,8 @@ mod session_impl {
         decoder_heap: mf::ID3D12VideoDecoderHeap,
         fence: ID3D12Fence,
         fence_next: u64,
-        /// Last signalled fence value: the staging buffer (and, during the copy, the DPB
-        /// slot) may not be overwritten until the GPU passes it.
-        last_fence: SubmittedFence,
+        /// Confirmed-decode accounting for async submits (see `PictureTracker`).
+        tracker: PictureTracker,
         feedback: u32,
         #[allow(dead_code)]
         configuration: mf::D3D12_VIDEO_DECODE_CONFIGURATION,
@@ -2550,8 +2606,11 @@ mod session_impl {
         presenter_copied: Vec<Arc<AtomicBool>>,
         transient_count: usize,
         next_transient: usize,
-        bitstream: ID3D12Resource,
-        bitstream_mapped: *mut u8,
+        /// The staging bitstream ring (`STAGING_RING_DEPTH` mapped upload
+        /// buffers, round-robin): a buffer is overwritten only after its own
+        /// submit's fence completed (bounded wait at reuse).
+        bitstreams: Vec<StagingBuffer>,
+        next_bitstream: usize,
         format: DXGI_FORMAT,
         /// Allocators/lists of submitted-but-not-yet-pruned pictures, retired by fence value.
         retired: Vec<(ID3D12CommandAllocator, ID3D12CommandList, u64)>,
@@ -2954,49 +3013,63 @@ mod session_impl {
                     ref_only_states.push(ResourceState::Common);
                 }
             }
-            let mut bitstream: Option<ID3D12Resource> = None;
-            win(
-                unsafe {
-                    device.CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES {
-                            Type: D3D12_HEAP_TYPE_UPLOAD,
-                            ..default_heap()
-                        },
-                        D3D12_HEAP_FLAG_NONE,
-                        &D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                            Alignment: 0,
-                            Width: BITSTREAM_CAPACITY,
-                            Height: 1,
-                            DepthOrArraySize: 1,
-                            MipLevels: 1,
-                            Format: DXGI_FORMAT_UNKNOWN,
-                            SampleDesc: DXGI_SAMPLE_DESC {
-                                Count: 1,
-                                Quality: 0,
+            // The staging ring: `STAGING_RING_DEPTH` mapped upload buffers so
+            // up to that many submits can be in flight before a bounded reuse
+            // wait. A creation failure drops the partially built ring (the
+            // COM resources release with the Vec).
+            let mut bitstreams: Vec<StagingBuffer> = Vec::with_capacity(STAGING_RING_DEPTH);
+            for _ in 0..STAGING_RING_DEPTH {
+                let mut bitstream: Option<ID3D12Resource> = None;
+                win(
+                    unsafe {
+                        device.CreateCommittedResource(
+                            &D3D12_HEAP_PROPERTIES {
+                                Type: D3D12_HEAP_TYPE_UPLOAD,
+                                ..default_heap()
                             },
-                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                            Flags: D3D12_RESOURCE_FLAG_NONE,
-                        },
-                        D3D12_RESOURCE_STATE_COMMON,
-                        None,
-                        &mut bitstream,
+                            D3D12_HEAP_FLAG_NONE,
+                            &D3D12_RESOURCE_DESC {
+                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                                Alignment: 0,
+                                Width: BITSTREAM_CAPACITY,
+                                Height: 1,
+                                DepthOrArraySize: 1,
+                                MipLevels: 1,
+                                Format: DXGI_FORMAT_UNKNOWN,
+                                SampleDesc: DXGI_SAMPLE_DESC {
+                                    Count: 1,
+                                    Quality: 0,
+                                },
+                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                                Flags: D3D12_RESOURCE_FLAG_NONE,
+                            },
+                            D3D12_RESOURCE_STATE_COMMON,
+                            None,
+                            &mut bitstream,
+                        )
+                    },
+                    "CreateCommittedResource(bitstream buffer)",
+                )?;
+                let bitstream = bitstream.ok_or_else(|| {
+                    D3d12DecodeError::Windows(
+                        "bitstream buffer creation returned no resource".into(),
                     )
-                },
-                "CreateCommittedResource(bitstream buffer)",
-            )?;
-            let bitstream = bitstream.ok_or_else(|| {
-                D3d12DecodeError::Windows("bitstream buffer creation returned no resource".into())
-            })?;
-            let mut mapped: *mut std::ffi::c_void = ptr::null_mut();
-            win(
-                unsafe { bitstream.Map(0, None, Some(&mut mapped)) },
-                "Map(bitstream buffer)",
-            )?;
-            if mapped.is_null() {
-                return Err(D3d12DecodeError::Windows(
-                    "bitstream buffer mapped null".into(),
-                ));
+                })?;
+                let mut mapped: *mut std::ffi::c_void = ptr::null_mut();
+                win(
+                    unsafe { bitstream.Map(0, None, Some(&mut mapped)) },
+                    "Map(bitstream buffer)",
+                )?;
+                if mapped.is_null() {
+                    return Err(D3d12DecodeError::Windows(
+                        "bitstream buffer mapped null".into(),
+                    ));
+                }
+                bitstreams.push(StagingBuffer {
+                    resource: bitstream,
+                    mapped: mapped.cast::<u8>(),
+                    submitted: SubmittedFence::default(),
+                });
             }
             // SHARED: the presenter opens this fence as an ID3D11Fence on its device
             // and waits it (Context4::Wait) before copying a lease out.
@@ -3021,7 +3094,7 @@ mod session_impl {
                 decoder_heap,
                 fence,
                 fence_next: 0,
-                last_fence: SubmittedFence::default(),
+                tracker: PictureTracker::default(),
                 feedback: 0,
                 configuration,
                 states,
@@ -3038,8 +3111,8 @@ mod session_impl {
                 state,
                 transient_count,
                 next_transient: 0,
-                bitstream,
-                bitstream_mapped: mapped.cast::<u8>(),
+                bitstreams,
+                next_bitstream: 0,
                 format,
                 retired: Vec::new(),
             })
@@ -3054,9 +3127,21 @@ mod session_impl {
             )
         }
 
-        fn prune_retired(&mut self) {
+        /// Non-blocking health poll (submit entry): reads the session fence's
+        /// completed value, retires every allocator/list the GPU has passed,
+        /// and advances the confirmed-decode count over the submits it covers.
+        /// Returns the confirmed count.
+        fn poll_confirmed(&mut self) -> u64 {
             let completed = unsafe { self.fence.GetCompletedValue() };
             self.retired.retain(|(_, _, value)| *value > completed);
+            self.tracker.poll_completed(completed)
+        }
+
+        /// How many decodes the GPU has confirmed complete, after a
+        /// non-blocking poll. Pipeline stall accounting keys off this, not
+        /// submit returns.
+        pub fn confirmed_decoded(&mut self) -> u64 {
+            self.poll_confirmed()
         }
 
         fn transition(
@@ -3087,15 +3172,15 @@ mod session_impl {
         /// in the DPB through the DPB's protected allocation (spec default lists,
         /// MMCO-named and long-term slots protected; `Exhausted` surfaces as
         /// [`D3d12DecodeError::ReferenceEvicted`] before any submit); the submitted
-        /// `RefFrameList` then carries every post-allocation DPB reference. Two
-        /// bounded fence waits happen here, both inside the
-        /// session so callers never race its staging/slot reuse: before the new AU is
-        /// staged into the single upload buffer, the previous submit's fence is waited
-        /// (zero-cost when nothing is outstanding); after the decode submit, its fence is
-        /// waited before the DPB-to-transient copy is submitted (the copy cannot ride the
-        /// video-decode list — see the module header). The caller waits the returned
-        /// lease's fence via [`OutputLease::wait`] (the presenter does; [`Session::wait`]
-        /// stays available for fence values the session signalled).
+        /// `RefFrameList` then carries every post-allocation DPB reference. No
+        /// fence is waited on the submit path: `submit_prepared` bounded-waits
+        /// only the staging ring buffer it reuses (every third submit), polls
+        /// the session fence at entry, and GPU-orders the copy behind the
+        /// decode with `copy_queue.Wait` (the copy cannot ride the
+        /// video-decode list — see the module header). The caller waits the
+        /// returned lease's fence via [`OutputLease::wait`] (the presenter
+        /// does; [`Session::wait`] stays available for fence values the
+        /// session signalled).
         pub fn decode_picture_h264(
             &mut self,
             au: &[u8],
@@ -3146,13 +3231,8 @@ mod session_impl {
                     return Err(D3d12DecodeError::PipelineFull);
                 }
             };
-            // Serialize staging reuse on GPU completion: the previous submit may still be
-            // reading the single mapped upload buffer, so wait its fence (bounded,
-            // [`Session::wait`]) before overwriting it below. Zero-cost when no submit is
-            // outstanding (first picture).
-            if let Some(previous) = self.last_fence.wait_target() {
-                self.wait(previous)?;
-            }
+            // No staging wait here: `submit_prepared` stages into the ring and
+            // bounded-waits only the buffer it is about to reuse.
             // The DPB's protected allocation places the picture itself: every
             // slot in the spec lists `default_ref_lists_for(info)` computes, every
             // long-term slot and every MMCO-named slot is protected, eviction is
@@ -3195,18 +3275,8 @@ mod session_impl {
             // Every picture decodes into its DPB slot (the `CurrPic` surface in the pic
             // params); the lease below is the transient copied from it after decode.
             let output_index = slot_index;
-            // SAFETY: staging buffer is ours, upload-heap, mapped for the session's life; this
-            // call is the only writer.
-            unsafe {
-                ptr::copy_nonoverlapping(packed.as_ptr(), self.bitstream_mapped, packed.len());
-                if padded > packed.len() {
-                    ptr::write_bytes(
-                        self.bitstream_mapped.add(packed.len()),
-                        0,
-                        padded - packed.len(),
-                    );
-                }
-            }
+            // Staging happens in `submit_prepared` (into the claimed ring
+            // buffer, after its reuse wait) — no early copy here.
             // Barrier slots: every DPB reference surface read by this decode.
             let reference_slots: Vec<usize> =
                 all_refs.iter().map(|reference| reference.slot).collect();
@@ -3306,9 +3376,6 @@ mod session_impl {
             } else {
                 None
             };
-            if let Some(previous) = self.last_fence.wait_target() {
-                self.wait(previous)?;
-            }
             let capacity = self.state.capacity();
             let mut reference_slots: Vec<usize> = Vec::with_capacity(refs.len());
             for reference in &refs {
@@ -3369,8 +3436,9 @@ mod session_impl {
         /// for presentation — mirroring HEVC not-for-output). The AV1 slot mirror
         /// resolves the reference names before the
         /// setup image is allocated (both read-only), every derived argument is built
-        /// before the submit, and the mirror/refresh and reference sizes update only
-        /// after the decode fence completed. `show_existing_frame` pictures are
+        /// before the submit, and the mirror/refresh and reference sizes update
+        /// immediately after the submit is queued (in-order queue semantics:
+        /// the next decode records behind this one). `show_existing_frame` pictures are
         /// never submitted (no tile data/`show` field): they present the
         /// referenced slot again through the transient copy
         /// (`show_existing_av1`), leaving mirror, refresh and poison untouched.
@@ -3443,9 +3511,6 @@ mod session_impl {
             } else {
                 None
             };
-            if let Some(previous) = self.last_fence.wait_target() {
-                self.wait(previous)?;
-            }
             let capacity = self.state.capacity();
             if let Some(transient) = transient_index {
                 self.next_transient = (transient - capacity + 1) % self.transient_count;
@@ -3489,10 +3554,11 @@ mod session_impl {
 
         /// Presents a `show_existing_frame` picture again without any decode:
         /// resolves `frame_to_show_map_idx` through the slot mirror (visible
-        /// `MissingReference` when that slot was never refreshed), waits the
-        /// previous submit, then copies the referenced DPB slot into a leased
-        /// transient through the same fence/copy tail a decoded picture takes
-        /// (`copy_slot_to_transient`). The mirror, reference sizes and poison
+        /// `MissingReference` when that slot was never refreshed), then copies
+        /// the referenced DPB slot into a leased transient through the same
+        /// fence/copy tail a decoded picture takes (`copy_slot_to_transient`),
+        /// GPU-ordered behind the last signalled fence value so the slot's
+        /// decode has completed before the copy reads it. The mirror, reference sizes and poison
         /// are untouched (a full transient ring is a counted `PipelineFull`
         /// drop, never a poison: nothing was decoded or lost), and the lease
         /// returns exactly like a shown decoded picture.
@@ -3507,22 +3573,24 @@ mod session_impl {
                 Some(index) => index,
                 None => return Err(D3d12DecodeError::PipelineFull),
             };
-            if let Some(previous) = self.last_fence.wait_target() {
-                self.wait(previous)?;
-            }
             let capacity = self.state.capacity();
             self.next_transient = (transient_index - capacity + 1) % self.transient_count;
-            self.copy_slot_to_transient(referenced, transient_index)
+            self.copy_slot_to_transient(referenced, transient_index, Some(self.fence_next))
                 .map(Some)
         }
 
-        /// The shared submit tail: stages the packed access unit, records one
-        /// `DecodeFrame` with the codec's picture parameters/inverse-quantization matrix
-        /// (the latter only where the codec carries one) and slice-control array, then
-        /// either copies the decoded DPB slot into its transient lease or, for a
-        /// not-for-output picture (`transient_index` `None`), returns no lease after the
-        /// decode fence. Reference barriers are per-slot, and every argument's backing
-        /// allocation outlives the `DecodeFrame` recording by construction.
+        /// The shared submit tail: health-polls the session fence, stages the
+        /// packed access unit into the next ring buffer (bounded-waiting only
+        /// that buffer's previous submit at reuse), records one `DecodeFrame`
+        /// with the codec's picture parameters/inverse-quantization matrix
+        /// (the latter only where the codec carries one) and slice-control
+        /// array, then either copies the decoded DPB slot into its transient
+        /// lease — ordered after the decode by a GPU-side `copy_queue.Wait`,
+        /// never a CPU wait — or, for a not-for-output picture
+        /// (`transient_index` `None`), returns no lease with the decode fence
+        /// value as its confirmed-tracking completion. Reference barriers are
+        /// per-slot, and every argument's backing allocation outlives the
+        /// `DecodeFrame` recording by construction.
         fn submit_prepared(&mut self, prepared: PreparedPicture) -> Result<Option<OutputLease>> {
             let PreparedPicture {
                 packed,
@@ -3547,20 +3615,30 @@ mod session_impl {
                         .into(),
                 ));
             }
+            // Submit-entry health poll: confirms completed submits and retires
+            // their allocators/lists, so in-flight state stays bounded by the
+            // ring depth plus retired lists the GPU has not passed yet.
+            self.poll_confirmed();
+            // Claim the next staging ring buffer. Reuse waits (bounded, the
+            // session's [`WAIT`] via `wait_fence`) only this buffer's previous
+            // submit — every third submit at most; a timeout is fatal, as the
+            // old per-submit staging wait's was.
+            let staging_index = self.next_bitstream;
+            if let Some(previous) = self.bitstreams[staging_index].submitted.wait_target() {
+                Self::wait_fence(&self.fence, previous)?;
+                self.poll_confirmed();
+            }
+            self.next_bitstream = (staging_index + 1) % STAGING_RING_DEPTH;
             // SAFETY: staging buffer is ours, upload-heap, mapped for the session's life; this
-            // call is the only writer.
+            // call is the only writer, and its previous submit completed above.
             unsafe {
-                ptr::copy_nonoverlapping(packed.as_ptr(), self.bitstream_mapped, packed.len());
+                let mapped = self.bitstreams[staging_index].mapped;
+                ptr::copy_nonoverlapping(packed.as_ptr(), mapped, packed.len());
                 if padded > packed.len() {
-                    ptr::write_bytes(
-                        self.bitstream_mapped.add(packed.len()),
-                        0,
-                        padded - packed.len(),
-                    );
+                    ptr::write_bytes(mapped.add(packed.len()), 0, padded - packed.len());
                 }
             }
             // Command list + barriers (references to READ, output to WRITE).
-            self.prune_retired();
             let allocator: ID3D12CommandAllocator = win(
                 unsafe {
                     self.device
@@ -3661,7 +3739,9 @@ mod session_impl {
             };
             let mut input = mf::D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS {
                 CompressedBitstream: mf::D3D12_VIDEO_DECODE_COMPRESSED_BITSTREAM {
-                    pBuffer: std::mem::ManuallyDrop::new(Some(self.bitstream.clone())),
+                    pBuffer: std::mem::ManuallyDrop::new(Some(
+                        self.bitstreams[staging_index].resource.clone(),
+                    )),
                     Offset: 0,
                     Size: padded as u64,
                 },
@@ -3851,7 +3931,9 @@ mod session_impl {
             self.retired
                 .push((allocator, command_list, decode_fence_value));
             signal?;
-            self.last_fence.record(decode_fence_value);
+            self.bitstreams[staging_index]
+                .submitted
+                .record(decode_fence_value);
             for &slot in &reference_slots {
                 self.states[slot] = ResourceState::Common;
             }
@@ -3864,52 +3946,72 @@ mod session_impl {
                 }
                 self.ref_only_states[output_index] = ResourceState::Common;
             }
-            // A not-for-output picture has no lease to copy: wait the decode (so the
-            // staging buffer is not reused under the GPU) and hand back no picture.
-            self.wait(decode_fence_value)?;
+            // A not-for-output picture has no lease to copy: hand back no
+            // picture now. Its completion is bounded by the same machinery as
+            // every submit — the decode fence value is its confirmed-tracking
+            // completion, retired pruning at each submit entry frees its
+            // allocator once passed, and its staging buffer's reuse wait
+            // bounds how long the GPU may still read it.
             let Some(transient_index) = transient_index else {
+                self.tracker.record(decode_fence_value);
                 return Ok(None);
             };
-            self.copy_slot_to_transient(output_index, transient_index)
+            // No CPU wait for the decode: the copy queues a GPU-side
+            // `copy_queue.Wait` on `decode_fence_value` before executing.
+            self.copy_slot_to_transient(output_index, transient_index, Some(decode_fence_value))
                 .map(Some)
         }
 
         /// Copies DPB slot `output_index` into transient `transient_index` on
-        /// the direct queue (after the caller's fence wait for that slot's
-        /// last decode) and leases the transient. Shared by the decode submit
-        /// tail above and the show-existing bypass.
+        /// the direct queue and leases the transient. Ordering is GPU-side:
+        /// `decode_wait` (the session-fence value the source slot's decode
+        /// signalled; the last signalled value for the show-existing bypass)
+        /// and the transient-reuse presenter-fence wait are both queued as
+        /// `copy_queue.Wait`s before the copy list executes — no CPU wait on
+        /// either. Shared by the decode submit tail above and the
+        /// show-existing bypass.
         fn copy_slot_to_transient(
             &mut self,
             output_index: usize,
             transient_index: usize,
+            decode_wait: Option<u64>,
         ) -> Result<OutputLease> {
             let capacity = self.state.capacity();
 
+            // Submit-entry health poll (the show-existing bypass reaches here
+            // without going through `submit_prepared`'s).
+            self.poll_confirmed();
             // Transient copy (HIGH-3): the lease must never alias the DPB slot, or the
             // next allocation that evicts this slot would overwrite a picture still being
             // shown. The copy cannot ride the video-decode list (its vtable has no texture
-            // copy — see the module header), so it is submitted on the direct queue after
-            // a bounded CPU wait for the decode fence. Both resources rest in COMMON
-            // here (the decode list's post-barriers returned the slot above; the
-            // transient rests there between leases) and visit COPY_SOURCE/COPY_DEST
-            // only around the copy itself ([`COPY_PRE_TRANSITIONS`]) — a direct list
-            // must not name the VIDEO_DECODE_* layouts, which is what failed this
-            // list's Close on the laptop gates. Because the copy is submitted only once
-            // the decode fence completed, no later decode can reuse the slot before
-            // the copy has read it, and the slot is then free for DPB reuse regardless
-            // of the transient's lease.
+            // copy — see the module header), so it is submitted on the direct queue,
+            // GPU-ordered after the decode by the `copy_queue.Wait` queued below — no
+            // later decode can reuse the slot before the copy has read it (the decode
+            // queue and this copy queue both execute in submission order behind that
+            // wait), and the slot is then free for DPB reuse regardless of the
+            // transient's lease. Both resources rest in COMMON here (the decode list's
+            // post-barriers returned the slot above; the transient rests there between
+            // leases) and visit COPY_SOURCE/COPY_DEST only around the copy itself
+            // ([`COPY_PRE_TRANSITIONS`]) — a direct list must not name the
+            // VIDEO_DECODE_* layouts, which is what failed this list's Close on the
+            // laptop gates.
             // Transient reuse waits the presenter's D3D11 copy of the previous
             // lease on this transient (its Signal is queued behind that copy):
             // without it the copy-in below could overwrite the transient while
             // the D3D11 presenter still reads it. A previous lease dropped
             // without a presenter copy signalled nothing and waits nothing.
+            // The fence object is the session's per-transient `ID3D12Fence` —
+            // the very fence whose shared handle the lease exports for the
+            // presenter to open as an `ID3D11Fence` (`presenter_fence_shared_handle`,
+            // upload.rs `OpenSharedFence`), so aliasing is verified in code and
+            // the wait queues GPU-side on `copy_queue` below instead of a CPU
+            // spin. (The presenter's own bounded wait on the *session* fence in
+            // upload.rs is untouched.)
             let transient_slot = transient_index - capacity;
-            if let Some(target) = presenter_copy_wait_target(
+            let presenter_wait = presenter_copy_wait_target(
                 self.presenter_copied[transient_slot].load(Ordering::Acquire),
                 self.presenter_fence_next[transient_slot],
-            ) {
-                Self::wait_fence(&self.presenter_fences[transient_slot], target)?;
-            }
+            );
             let copy_allocator: ID3D12CommandAllocator = win(
                 unsafe {
                     self.device
@@ -3997,7 +4099,24 @@ mod session_impl {
             copy_close?;
             let copy_command_list: ID3D12CommandList =
                 win(copy_list.cast(), "cast copy list to ID3D12CommandList")?;
+            // GPU-side ordering, queued on the copy queue before the copy list
+            // executes (zero CPU block): first the decode completion this copy
+            // reads, then the presenter's finished copy out of the transient
+            // this copy overwrites.
             unsafe {
+                if let Some(value) = decode_wait {
+                    win(
+                        self.copy_queue.Wait(&self.fence, value),
+                        "copy queue Wait(decode fence)",
+                    )?;
+                }
+                if let Some(target) = presenter_wait {
+                    win(
+                        self.copy_queue
+                            .Wait(&self.presenter_fences[transient_slot], target),
+                        "copy queue Wait(presenter fence)",
+                    )?;
+                }
                 self.copy_queue
                     .ExecuteCommandLists(&[Some(copy_command_list.clone())])
             };
@@ -4012,7 +4131,8 @@ mod session_impl {
             self.retired
                 .push((copy_allocator, copy_command_list, fence_value));
             signal?;
-            self.last_fence.record(fence_value);
+            // This picture's confirmed-tracking completion is the copy signal.
+            self.tracker.record(fence_value);
             // The slot is restored to COMMON by the copy's after-barriers (already the
             // tracked state); the transient rests in COMMON for the presenter's open.
             self.states[transient_index] = ResourceState::Common;
@@ -4313,24 +4433,24 @@ mod session_impl {
         /// Decode-latency bench (timing only, no pixel assertion): opens the
         /// adapter-0 HEVC session exactly like `gpu_decode_first_hevc_au_readback`
         /// above (`Session::open_hevc`), runs one untimed full-clip warmup pass,
-        /// then times five full-clip passes. Per timed AU the interval is
+        /// then times five full-clip passes. Per timed AU it reports both
+        /// halves of the asynchronous submit: `submit_us` is the interval
         /// `Instant` immediately before `Session::decode_picture_hevc` to
-        /// immediately after it returns. On this API that interval includes:
-        /// the parameter/poison checks, slice packing, reference resolution,
-        /// pic-params/qmatrix/slice-control building, the staging wait for the
-        /// previous submit's fence (so the previous AU's transient-copy GPU
-        /// completion lands in this AU's interval), the video-decode submit,
-        /// the in-call bounded wait for the decode fence, and — for a
-        /// for-output picture — recording, executing and signalling the
-        /// DPB-to-transient copy on the direct queue. It does NOT wait the
-        /// copy's fence before returning (the lease's fence is signalled but
-        /// not waited here, unlike the readback gate; that completion is
-        /// picked up by the next AU's staging wait, and a not-for-output
-        /// picture, `Ok(None)`, has no copy at all). It excludes the Phase-1
-        /// parse (before the interval opens) and the lease drop (elapsed is
-        /// taken before the drop, which only then releases the transient). A
-        /// fresh parser per pass replays the gate's parse sequence
-        /// identically; the first AU's IDR clears the session POC table.
+        /// immediately after it returns — parameter/poison checks, slice
+        /// packing, reference resolution, pic-params/qmatrix/slice-control
+        /// building, staging-ring claim (bounded wait only at buffer reuse),
+        /// the video-decode submit, and — for a for-output picture —
+        /// recording/queueing the GPU-ordered DPB-to-transient copy on the
+        /// direct queue (no CPU fence wait any more) — and `ready_us` extends
+        /// the same start to an explicit bench-only wait for GPU completion:
+        /// the lease's fence for a for-output picture, the session's last
+        /// signalled fence value for a not-for-output `Ok(None)` picture (no
+        /// copy at all). `throughput_au_s` is the timed AUs over the wall
+        /// clock of the five timed passes. It excludes the Phase-1 parse
+        /// (before the interval opens) and the lease drop (elapsed is taken
+        /// before the drop, which only then releases the transient). A fresh
+        /// parser per pass replays the gate's parse sequence identically; the
+        /// first AU's IDR clears the session POC table.
         /// NEVER RUN on this host (see the H.264 gate).
         #[test]
         #[ignore = "GPU decode: run only on a known-good host, never the AMD Windows build host"]
@@ -4357,8 +4477,10 @@ mod session_impl {
                     drop(lease);
                 }
             }
-            let mut all = Vec::new();
-            let mut no_first = Vec::new();
+            let mut submit_all = Vec::new();
+            let mut submit_no_first = Vec::new();
+            let mut ready_all = Vec::new();
+            let timed_start = Instant::now();
             for _pass in 0..5 {
                 let mut parser = crate::native_decode::HevcParser::new();
                 for (index, au) in clip.samples.iter().enumerate() {
@@ -4369,26 +4491,45 @@ mod session_impl {
                     let lease = session
                         .decode_picture_hevc(au, &info)
                         .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
-                    let elapsed = start.elapsed();
+                    // submit_us: `decode_picture_hevc` return (async ack).
+                    let submit_elapsed = start.elapsed();
+                    // ready_us: explicit bench-only wait for GPU completion.
+                    match &lease {
+                        Some(lease) => lease
+                            .wait()
+                            .unwrap_or_else(|e| panic!("bench ready wait AU {index}: {e}")),
+                        None => session
+                            .wait(session.fence_next)
+                            .unwrap_or_else(|e| panic!("bench ready wait AU {index}: {e}")),
+                    }
+                    let ready_elapsed = start.elapsed();
                     drop(lease);
-                    all.push(elapsed);
+                    submit_all.push(submit_elapsed);
+                    ready_all.push(ready_elapsed);
                     if index > 0 {
-                        no_first.push(elapsed);
+                        submit_no_first.push(submit_elapsed);
                     }
                 }
             }
-            let (median, p95, mean) = bench_stats(&all);
-            let (median_no_first, ..) = bench_stats(&no_first);
+            let timed_wall = timed_start.elapsed();
+            let (median, p95, mean) = bench_stats(&submit_all);
+            let (median_no_first, ..) = bench_stats(&submit_no_first);
+            let (ready_median, ready_p95, ready_mean) = bench_stats(&ready_all);
+            let throughput = submit_all.len() as f64 / timed_wall.as_secs_f64();
             eprintln!(
                 "BENCH gpu_bench_hevc_d3d12_decode_latency codec=hevc api=d3d12 \
                  au_per_pass={} passes=5 au_timed={} median_ms={:.3} p95_ms={:.3} \
-                 mean_ms={:.3} median_no_first_ms={:.3}",
+                 mean_ms={:.3} median_no_first_ms={:.3} ready_median_ms={:.3} \
+                 ready_p95_ms={:.3} ready_mean_ms={:.3} throughput_au_s={throughput:.1}",
                 clip.samples.len(),
-                all.len(),
+                submit_all.len(),
                 median.as_secs_f64() * 1_000.0,
                 p95.as_secs_f64() * 1_000.0,
                 mean.as_secs_f64() * 1_000.0,
                 median_no_first.as_secs_f64() * 1_000.0,
+                ready_median.as_secs_f64() * 1_000.0,
+                ready_p95.as_secs_f64() * 1_000.0,
+                ready_mean.as_secs_f64() * 1_000.0,
             );
         }
 
@@ -4468,14 +4609,38 @@ mod tests {
 
     #[test]
     fn staging_reuse_waits_nothing_until_a_submit_is_outstanding() {
-        // HIGH-2: the first submit stages with no wait at all; every later submit waits
-        // exactly the most recently signalled fence before overwriting the staging buffer.
+        // HIGH-2 (now per ring buffer): a buffer's first submit stages with no
+        // wait at all; reusing it waits exactly its own last signalled fence.
         let mut last = SubmittedFence::default();
         assert_eq!(last.wait_target(), None, "no outstanding submit, no wait");
         last.record(1);
         assert_eq!(last.wait_target(), Some(1));
         last.record(2);
-        assert_eq!(last.wait_target(), Some(2), "tracks the latest submit only");
+        assert_eq!(
+            last.wait_target(),
+            Some(2),
+            "tracks this buffer's latest submit"
+        );
+    }
+
+    #[test]
+    fn picture_tracker_confirms_in_order_by_final_fence_value() {
+        // Async accounting: a leased picture completes at its copy signal, a
+        // not-for-output one at its decode signal; confirmation advances only
+        // over the prefix the completed fence value covers, in submit order.
+        let mut tracker = PictureTracker::default();
+        tracker.record(2); // picture 1: decode signal 1, copy signal 2
+        tracker.record(3); // picture 2 (not-for-output): decode signal 3
+        tracker.record(5); // picture 3: decode signal 4, copy signal 5
+        assert_eq!(tracker.poll_completed(0), 0, "nothing completed yet");
+        assert_eq!(tracker.poll_completed(2), 1, "picture 1's copy landed");
+        assert_eq!(tracker.poll_completed(2), 1, "polls are idempotent");
+        assert_eq!(
+            tracker.poll_completed(4),
+            2,
+            "picture 2 landed; 3 waits its copy"
+        );
+        assert_eq!(tracker.poll_completed(u64::MAX), 3);
     }
 
     #[test]
