@@ -58,7 +58,7 @@ use super::types::{
     HevcScalingLists, ParseError, PictureInfo, SliceKind,
 };
 use super::vk_decode_av1::Av1SlotMirror;
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use super::vk_decode_av1::VkAv1DecodeError;
 #[cfg(any(windows, test))]
 use super::vk_decode_hevc::HevcPocDpb;
@@ -1761,7 +1761,7 @@ fn hevc_apply_committed<T>(
 /// Maps the AV1 slot mirror's allocation failure onto this session's typed refusal:
 /// an all-referenced pool is fatal (nothing was submitted, the pipeline falls back),
 /// while a mirror parameter refusal keeps its own message. Pure.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn av1_error(error: VkAv1DecodeError) -> D3d12DecodeError {
     match error {
         VkAv1DecodeError::DpbExhausted => D3d12DecodeError::ReferenceEvicted,
@@ -5488,5 +5488,22 @@ mod tests {
             REFERENCE_ONLY_ALLOCATIONS_REQUIRED,
             "the pure gate's flag value is the pinned windows crate's"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn av1_error_maps_slot_mirror_failures() {
+        assert!(matches!(
+            av1_error(VkAv1DecodeError::DpbExhausted),
+            D3d12DecodeError::ReferenceEvicted
+        ));
+        assert!(matches!(
+            av1_error(VkAv1DecodeError::BadParams("why")),
+            D3d12DecodeError::BadParams("why")
+        ));
+        assert!(matches!(
+            av1_error(VkAv1DecodeError::Unsupported("nope".into())),
+            D3d12DecodeError::Unsupported(why) if why == "unsupported: nope"
+        ));
     }
 }
