@@ -72,6 +72,7 @@ fn pyrowave_gpu_failed(error: &dyn std::fmt::Display) -> Notice {
 /// for the 444 CVPixelBuffer fourccs, so every 444 direct picture would fail texture
 /// creation and force the sticky fallback anyway. The rung's 4:4:4 decode-side code
 /// stays for a future Metal biplanar presenter.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
 fn vt_direct_allows_format(format: u32) -> bool {
     format & VIDEO_FORMAT_MASK_YUV444 == 0
 }
