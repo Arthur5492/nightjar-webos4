@@ -964,11 +964,12 @@ mod linux {
     fn capture_format_snapshot(mp: &PixFormatMplane) -> CaptureFormatSnapshot {
         let num_planes = mp.num_planes;
         let mut planes = [(0, 0); 8];
-        for index in 0..usize::from(num_planes.min(8)) {
-            planes[index] = (
-                mp.plane_fmt[index].bytesperline,
-                mp.plane_fmt[index].sizeimage,
-            );
+        for (slot, plane_fmt) in planes
+            .iter_mut()
+            .zip(mp.plane_fmt.iter())
+            .take(usize::from(num_planes.min(8)))
+        {
+            *slot = (plane_fmt.bytesperline, plane_fmt.sizeimage);
         }
         CaptureFormatSnapshot {
             width: mp.width,
@@ -1197,16 +1198,21 @@ mod linux {
             num_planes: u8,
             sizeimage: u32,
         ) -> Result<PixFormatMplane> {
-            let mut format = Format::default();
-            format.buf_type = buf_type;
-            let mut mp = format.pix_mp;
-            mp.width = width;
-            mp.height = height;
-            mp.pixelformat = pixelformat;
-            mp.field = FIELD_NONE;
-            mp.num_planes = num_planes;
-            mp.plane_fmt[0].sizeimage = sizeimage;
-            format.pix_mp = mp;
+            let mut plane_fmt = [PlanePixFormat::default(); 8];
+            plane_fmt[0].sizeimage = sizeimage;
+            let mut format = Format {
+                buf_type,
+                pix_mp: PixFormatMplane {
+                    width,
+                    height,
+                    pixelformat,
+                    field: FIELD_NONE,
+                    num_planes,
+                    plane_fmt,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
             let op = if buf_type == BUF_TYPE_OUTPUT_MPLANE {
                 "VIDIOC_S_FMT output"
             } else {
@@ -1325,10 +1331,10 @@ mod linux {
                             state.output_free.push(buffer.index);
                         }
                     }
-                    Err(V4l2DecodeError::Io(code, _)) if code == i32::from(libc::EAGAIN) => {
+                    Err(V4l2DecodeError::Io(code, _)) if code == libc::EAGAIN => {
                         return Ok(());
                     }
-                    Err(V4l2DecodeError::Io(code, _)) if code == i32::from(libc::EINTR) => {
+                    Err(V4l2DecodeError::Io(code, _)) if code == libc::EINTR => {
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -1352,15 +1358,12 @@ mod linux {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match state.lease_counts.get_mut(index as usize) {
-                Some(count) => {
-                    let (remaining, last) = lease_count_after_drop(*count);
-                    *count = remaining;
-                    if !last {
-                        return;
-                    }
+            if let Some(count) = state.lease_counts.get_mut(index as usize) {
+                let (remaining, last) = lease_count_after_drop(*count);
+                *count = remaining;
+                if !last {
+                    return;
                 }
-                None => {}
             }
             if state.ledger.release(index).is_err() {
                 return;
@@ -1767,12 +1770,11 @@ mod linux {
                     }
                     // Semi-planar fallback: luma is `width` samples/row, chroma the same row;
                     // P010 samples are 2 bytes. Multi-plane queues report real strides.
-                    let samples = if capture == PIX_FMT_P010 {
+                    if capture == PIX_FMT_P010 {
                         cap_width.saturating_mul(2)
                     } else {
                         cap_width
-                    };
-                    samples
+                    }
                 };
                 let layouts = (0..num_planes)
                     .map(|plane| PlaneLayout {
@@ -1981,7 +1983,7 @@ mod linux {
             // wait instead of failing a dequeue a signal merely interrupted.
             let rc = loop {
                 let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                if rc < 0 && errno() == i32::from(libc::EINTR) {
+                if rc < 0 && errno() == libc::EINTR {
                     continue;
                 }
                 break rc;
@@ -1993,17 +1995,16 @@ mod linux {
                 return Err(V4l2DecodeError::Io(errno(), "poll capture queue"));
             }
             if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                return Err(V4l2DecodeError::Io(
-                    i32::from(libc::EIO),
-                    "poll capture queue",
-                ));
+                return Err(V4l2DecodeError::Io(libc::EIO, "poll capture queue"));
             }
             // Source-change detection before the DQBUF hands out a buffer: the capture
             // format read back (including plane count and per-plane stride/size) must
             // still be the one latched at open. A failed G_FMT fails the dequeue with
             // that I/O error instead of silently skipping the check.
-            let mut fmt = Format::default();
-            fmt.buf_type = BUF_TYPE_CAPTURE_MPLANE;
+            let mut fmt = Format {
+                buf_type: BUF_TYPE_CAPTURE_MPLANE,
+                ..Default::default()
+            };
             // SAFETY: `fmt` is a live v4l2_format for VIDIOC_G_FMT on this fd.
             unsafe {
                 ioctl(
@@ -2042,7 +2043,7 @@ mod linux {
                 )
             } {
                 Ok(()) => {}
-                Err(V4l2DecodeError::Io(code, _)) if code == i32::from(libc::EAGAIN) => {
+                Err(V4l2DecodeError::Io(code, _)) if code == libc::EAGAIN => {
                     return Err(V4l2DecodeError::Timeout);
                 }
                 Err(error) => return Err(error),
@@ -2067,7 +2068,7 @@ mod linux {
                     )
                 };
                 return Err(V4l2DecodeError::Io(
-                    i32::from(libc::EIO),
+                    libc::EIO,
                     "capture buffer index out of range",
                 ));
             }
@@ -2076,10 +2077,7 @@ mod linux {
                 let _ = state.ledger.mark_leased(index);
                 let _ = state.ledger.release(index);
                 let _ = self.inner.qbuf_capture(&mut state, index);
-                return Err(V4l2DecodeError::Io(
-                    i32::from(libc::EIO),
-                    "capture buffer error flag",
-                ));
+                return Err(V4l2DecodeError::Io(libc::EIO, "capture buffer error flag"));
             }
             if state.ledger.mark_leased(index).is_err() {
                 // The buffer was DQBUF'd out of the driver but the ledger refused the

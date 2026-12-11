@@ -205,12 +205,14 @@ struct SendHevcParser(HevcParser);
 // SAFETY: see `SendParser`; no `Rc` clone is ever shared across threads.
 unsafe impl Send for SendHevcParser {}
 
-/// One parsed access unit, codec-shaped as its parser produced it.
+/// One parsed access unit, codec-shaped as its parser produced it. Both payloads are
+/// boxed: the parser info structs are far larger than a pointer, and inline variants
+/// would inflate every `Parsed` (and every `Pending` carrying one) to the largest.
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 enum Parsed {
-    H264(crate::native_decode::PictureInfo),
-    Hevc(crate::native_decode::HevcPictureInfo),
+    H264(Box<crate::native_decode::PictureInfo>),
+    Hevc(Box<crate::native_decode::HevcPictureInfo>),
 }
 
 /// The parsed access unit's signalled transfer characteristics, when its colour
@@ -250,6 +252,16 @@ struct Pending {
     capture_start_host_us: u64,
 }
 
+/// The (coded size, profile/level controls) a session was opened or last flushed for;
+/// compared whole per access unit against the session's opened key.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OpenedKey {
+    size: (u32, u32),
+    profile_control: Option<i32>,
+    level_control: Option<i32>,
+}
+
 /// Live native V4L2 decoder state owned by [`super::Decoder`]. The first access unit
 /// that parses opens the session; until then non-IDR pictures are dropped asking for
 /// a key frame, as the other drivers' session-less states do.
@@ -266,7 +278,7 @@ pub(super) struct V4l2Direct {
     /// flushed for: a size change mid-stream refuses visibly, a same-size parameter
     /// change flushes.
     #[cfg(target_os = "linux")]
-    opened_key: Option<((u32, u32), Option<i32>, Option<i32>)>,
+    opened_key: Option<OpenedKey>,
     #[cfg(target_os = "linux")]
     pending: std::collections::VecDeque<Pending>,
     last_decoded_count: u64,
@@ -337,12 +349,12 @@ impl V4l2Direct {
                 .parser
                 .0
                 .parse_access_unit(Codec::H264, frame.data())
-                .map(Parsed::H264),
+                .map(|info| Parsed::H264(Box::new(info))),
             Codec::Hevc => self
                 .hevc_parser
                 .0
                 .parse_access_unit(frame.data())
-                .map(Parsed::Hevc),
+                .map(|info| Parsed::Hevc(Box::new(info))),
             Codec::Av1 => {
                 return Err(
                     "native V4L2 decoder requested but AV1 is not supported (H.264/HEVC only); falling back to FFmpeg"
@@ -429,11 +441,11 @@ impl V4l2Direct {
             Parsed::Hevc(info) => SessionParams::hevc(&info.params),
         }
         .map_err(|error| format!("native V4L2 session parameters refused: {error}"))?;
-        let key = (
-            (params.coded_width, params.coded_height),
-            params.profile_control,
-            params.level_control,
-        );
+        let key = OpenedKey {
+            size: (params.coded_width, params.coded_height),
+            profile_control: params.profile_control,
+            level_control: params.level_control,
+        };
 
         if self.session.is_none() {
             let session = Session::open_first(params)
@@ -449,27 +461,25 @@ impl V4l2Direct {
             self.opened_key = Some(key);
             self.session = Some(session);
         } else if self.opened_key != Some(key) {
-            let (size, _, _) = key;
+            let size = key.size;
             let opened = self.opened_key.expect("session open sets the key");
-            if opened.0 != size {
+            if opened.size != size {
                 self.shared
                     .counters
                     .decode_errors
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(format!(
                     "native V4L2 coded size changed mid-stream ({}x{} to {}x{}); refusing instead of rebuilding the capture queue, falling back to FFmpeg",
-                    opened.0.0, opened.0.1, size.0, size.1
+                    opened.size.0, opened.size.1, size.0, size.1
                 ));
             }
             // Same capture format, new parameters (profile/level): flush the stateful
             // session and drop the attribution FIFO with its stale pictures.
-            self.session
-                .as_ref()
-                .expect("checked above")
-                .flush()
-                .map_err(|error| {
+            if let Some(session) = self.session.as_ref() {
+                session.flush().map_err(|error| {
                     format!("native V4l2 flush on parameter change failed: {error}")
                 })?;
+            }
             self.pending.clear();
             self.opened_key = Some(key);
             eprintln!(
