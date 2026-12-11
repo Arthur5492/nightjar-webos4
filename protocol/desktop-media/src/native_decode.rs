@@ -61,6 +61,7 @@ pub use types::{
 };
 #[cfg(target_os = "linux")]
 pub use vk_decode::{OutputLease, Session as VkVideoSession, VkDecodeError};
+#[cfg(target_os = "linux")]
 pub use v4l2_decode::{
     DecodedPicture as V4l2DecodedPicture, OutputLease as V4l2OutputLease, Session as V4l2Session,
     V4l2DecodeError,
