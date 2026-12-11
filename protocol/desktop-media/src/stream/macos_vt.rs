@@ -56,17 +56,26 @@ pub const fn codec_for_format(format: u32) -> Option<VtCodec> {
 
 /// Whether a stream may open the direct VideoToolbox decode path on macOS: enabled via
 /// [`vt_direct_enabled`], hardware decoding requested (`!software_only`), and a format the
-/// [`select_pixel_format`] table covers — 4:2:0 or native 4:4:4, 8-bit or 10-bit H.264/HEVC/AV1.
-/// Packed 4:4:4 (`chroma_packing != 0`) and PyroWave stay excluded: they are not plain
-/// CVPixelBuffer surfaces. A format VideoToolbox refuses at session creation fails visibly
-/// through the caller's fallback ladder; it is never silently downconverted to 4:2:0.
+/// [`select_pixel_format`] table covers — 4:2:0, 8-bit or 10-bit H.264/HEVC/AV1.
+/// Native 4:4:4 stays excluded for now: its CVPixelBuffer fourccs (`444v`/`444f`/
+/// `x444`/`xf44`) have no texture route on SDL's Metal renderer, so every 444 direct
+/// picture would fail texture creation and force the sticky FFmpeg fallback anyway;
+/// FFmpeg handles 444, and the decode-side 4:4:4 code stays for a future Metal
+/// biplanar presenter. Packed 4:4:4 (`chroma_packing != 0`) and PyroWave stay excluded:
+/// they are not plain CVPixelBuffer surfaces. A format VideoToolbox refuses at session
+/// creation fails visibly through the caller's fallback ladder; it is never silently
+/// downconverted to 4:2:0.
 pub const fn direct_eligible(
     format: u32,
     chroma_packing: u8,
     software_only: bool,
     direct_enabled: bool,
 ) -> Option<VtCodec> {
-    if !direct_enabled || software_only || chroma_packing != 0 {
+    if !direct_enabled
+        || software_only
+        || chroma_packing != 0
+        || format & nightjar_core::sdp::VIDEO_FORMAT_MASK_YUV444 != 0
+    {
         return None;
     }
     codec_for_format(format)

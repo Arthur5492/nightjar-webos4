@@ -358,27 +358,28 @@ fn direct_vt_eligibility_filters_codecs_and_chroma_modes() {
         Some(VtCodec::Av1)
     );
 
-    // Native 4:4:4 is eligible in every codec the format table covers (the session
-    // requests the 444 CVPixelBuffer format; a refusal there falls back visibly).
+    // Native 4:4:4 is refused in every codec until a Metal presenter can create
+    // textures for the 444 fourccs; FFmpeg handles 444 (the decode-side 444 pixel
+    // format selection stays covered by the pixel-format tests below).
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_H264_HIGH8_444, 0, false, true),
-        Some(VtCodec::H264)
+        None
     );
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_H265_REXT8_444, 0, false, true),
-        Some(VtCodec::Hevc)
+        None
     );
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_H265_REXT10_444, 0, false, true),
-        Some(VtCodec::Hevc)
+        None
     );
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_AV1_HIGH8_444, 0, false, true),
-        Some(VtCodec::Av1)
+        None
     );
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_AV1_HIGH10_444, 0, false, true),
-        Some(VtCodec::Av1)
+        None
     );
 
     // Excluded modes: PyroWave (444 included), packed 4:4:4, software-only, env opt-out.
