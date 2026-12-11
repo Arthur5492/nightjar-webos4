@@ -325,7 +325,9 @@ pub struct HevcVuiParams {
     pub log2_max_mv_length_vertical: u32,
 }
 
-/// The VPS fields session/DPB sizing mirrors. Layer-set and HRD data the parser
+/// The VPS fields session/DPB sizing mirrors, plus the VPS's own
+/// profile-tier-level (cros exposes and parses it; a hardware session hands
+/// it over independently of the SPS PTL). Layer-set and HRD data the parser
 /// holds are not mirrored (see `hevc.rs` header).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HevcVpsParams {
@@ -333,6 +335,7 @@ pub struct HevcVpsParams {
     pub max_layers_minus1: u8,
     pub max_sub_layers_minus1: u8,
     pub temporal_id_nesting_flag: bool,
+    pub profile_tier_level: HevcProfileTierLevel,
     pub sub_layer_ordering_info_present_flag: bool,
     pub max_dec_pic_buffering_minus1: [u32; 7],
     pub max_num_reorder_pics: [u32; 7],

@@ -78,8 +78,10 @@
 //!   module surfaces as `Malformed`.
 //! - SCC palette predictor initializers (SPS and PPS): exposed by cros but not
 //!   mirrored; palette-mode streams are refused by construction, not guessed.
-//! - VPS layer sets and VPS HRD: not mirrored (only the buffering/reorder arrays in
-//!   `HevcVpsParams`); slice long-term arrays are cros's 16-entry ones, where
+//! - VPS layer sets and VPS HRD: not mirrored (only the buffering/reorder arrays
+//!   and the profile-tier-level in `HevcVpsParams` — cros exposes and parses
+//!   the VPS PTL, and it is mirrored independently of the SPS PTL); slice
+//!   long-term arrays are cros's 16-entry ones, where
 //!   `StdVideoH265SliceHeader` carries 32 — a builder zero-fills the remainder.
 //!   Slices whose SPS signals `long_term_ref_pics_present_flag` are refused
 //!   before cros slice parsing (see the residual-risk note above).
@@ -1134,6 +1136,7 @@ fn map_vps(vps: &CrosVps) -> HevcVpsParams {
         max_layers_minus1: vps.max_layers_minus1,
         max_sub_layers_minus1: vps.max_sub_layers_minus1,
         temporal_id_nesting_flag: vps.temporal_id_nesting_flag,
+        profile_tier_level: map_profile_tier_level(&vps.profile_tier_level),
         sub_layer_ordering_info_present_flag: vps.sub_layer_ordering_info_present_flag,
         max_dec_pic_buffering_minus1: vps.max_dec_pic_buffering_minus1,
         max_num_reorder_pics: vps.max_num_reorder_pics,
@@ -1509,6 +1512,25 @@ mod tests {
             slice_pps_id(&[0, 1], false),
             None,
             "truncated RBSP passes through"
+        );
+    }
+
+    #[test]
+    fn the_clip_vps_ptl_is_mirrored_from_cros() {
+        let clip = crate::mp4::read(HEVC_CLIP).unwrap();
+        let mut parser = HevcParser::new();
+        let info = parser.parse_access_unit(&clip.samples[0]).unwrap();
+        let vps = info.params.vps.expect("clip AU0 carries a VPS");
+        // cros parses the VPS PTL itself; the clip signals the same values in
+        // VPS and SPS, and both mirrors must carry them.
+        assert_eq!(vps.profile_tier_level.general_profile_idc, 1);
+        assert_eq!(
+            vps.profile_tier_level.general_level_idc,
+            info.params.profile_tier_level.general_level_idc
+        );
+        assert_eq!(
+            vps.profile_tier_level.general_tier_flag,
+            info.params.profile_tier_level.general_tier_flag
         );
     }
 }

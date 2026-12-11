@@ -35,11 +35,14 @@
 //!   the SPS lists), which is what an absent scaling-list set means.
 //! - SPS/PPS palette predictor initializer entries are not mirrored by Phase 1, so a
 //!   stream signalling them refuses `BadParams` (palette mode is never guessed).
-//! - VPS profile-tier-level and timing/HRD fields are not mirrored in
-//!   `HevcVpsParams`: the VPS struct reuses the SPS profile-tier-level (encoders
-//!   signal the identical PTL in VPS and SPS; the clip's do) and clears the timing
-//!   flag with null HRD — timing/HRD never affect decoded pixels, the same
-//!   driver-defaults treatment the H.264 path gives unmirrored VUI HRD sets.
+//! - The VPS profile-tier-level is mirrored independently: cros exposes and
+//!   parses it, `HevcVpsParams` carries it, and the Std VPS struct points at
+//!   its own owned `StdVideoH265ProfileTierLevel` (encoders usually signal the
+//!   identical PTL in VPS and SPS, but nothing here assumes it — a differing
+//!   VPS PTL reaches the driver as signalled). VPS timing/HRD fields are not
+//!   mirrored and the timing flag stays clear with null HRD — timing/HRD
+//!   never affect decoded pixels, the same driver-defaults treatment the
+//!   H.264 path gives unmirrored VUI HRD sets.
 //! - Short-term RPS conversion hands the driver the resolved cumulative deltas as
 //!   explicit `delta_poc_s*_minus1` differences with `use_delta_flag = 0` (every entry
 //!   explicit), preserving the signalled `inter_ref_pic_set_prediction_flag`,
@@ -58,11 +61,6 @@
 //!   cannot be expressed until that shared type (and its presenter caller)
 //!   gains a not-for-output signal. Deferred, not silent: see the counter
 //!   log line in `decode_picture`.
-//! - The VPS PTL reuse above is a known gap, not a mirror: if a stream ever
-//!   signals a VPS PTL different from the SPS PTL this session hands the SPS
-//!   PTL over under the VPS struct. Proper mirroring needs a
-//!   `profile_tier_level` field on `HevcVpsParams` (`types.rs`) mapped in
-//!   `hevc.rs`; until then there is no data here to refuse on.
 //!
 //! The `#[ignore]` GPU test at the bottom mirrors the H.264 gate and must not be run
 //! on this host either — Vulkan decode execution here is banned for this work (the
@@ -86,7 +84,8 @@ use vk::native::{
 };
 
 use super::types::{
-    HevcParams, HevcPictureInfo, HevcProfileTierLevel, HevcScalingLists, HevcShortTermRefPicSet,
+    HevcParams, HevcPictureInfo, HevcPpsRangeExtension, HevcPpsSccExtension, HevcProfileTierLevel,
+    HevcScalingLists, HevcShortTermRefPicSet, HevcSpsRangeExtension, HevcSpsSccExtension,
     HevcVpsParams, HevcVuiParams,
 };
 use super::vk_decode::{
@@ -318,16 +317,118 @@ fn dpb_need_refusal(
     None
 }
 
-/// The open-time identity of one VPS/SPS/PPS combination. Same-id
-/// redefinitions (coded size, depths, chroma, separate colour planes, PTL —
-/// anything the session and its images were built from) must never be
-/// decoded against stale session state, so `decode_picture` compares this
-/// fingerprint on every picture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The PPS fields the std PPS froze at open (every PPS field
+/// `OwnedStdHevcParams::build` reads, compared directly — no hashing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HevcPpsFingerprint {
+    dependent_slice_segments_enabled_flag: bool,
+    output_flag_present_flag: bool,
+    num_extra_slice_header_bits: u8,
+    sign_data_hiding_enabled_flag: bool,
+    cabac_init_present_flag: bool,
+    num_ref_idx_l0_default_active_minus1: u8,
+    num_ref_idx_l1_default_active_minus1: u8,
+    init_qp_minus26: i8,
+    constrained_intra_pred_flag: bool,
+    transform_skip_enabled_flag: bool,
+    cu_qp_delta_enabled_flag: bool,
+    diff_cu_qp_delta_depth: u8,
+    cb_qp_offset: i8,
+    cr_qp_offset: i8,
+    slice_chroma_qp_offsets_present_flag: bool,
+    weighted_pred_flag: bool,
+    weighted_bipred_flag: bool,
+    transquant_bypass_enabled_flag: bool,
+    tiles_enabled_flag: bool,
+    entropy_coding_sync_enabled_flag: bool,
+    num_tile_columns_minus1: u8,
+    num_tile_rows_minus1: u8,
+    uniform_spacing_flag: bool,
+    column_width_minus1: Vec<u32>,
+    row_height_minus1: Vec<u32>,
+    loop_filter_across_tiles_enabled_flag: bool,
+    loop_filter_across_slices_enabled_flag: bool,
+    deblocking_filter_control_present_flag: bool,
+    deblocking_filter_override_enabled_flag: bool,
+    deblocking_filter_disabled_flag: bool,
+    beta_offset_div2: i8,
+    tc_offset_div2: i8,
+    pps_scaling_list_data_present_flag: bool,
+    pps_scaling_lists: HevcScalingLists,
+    lists_modification_present_flag: bool,
+    log2_parallel_merge_level_minus2: u8,
+    slice_segment_header_extension_present_flag: bool,
+    pps_extension_present_flag: bool,
+    pps_range_extension: Option<HevcPpsRangeExtension>,
+    pps_scc_extension_flag: bool,
+    pps_scc_extension: Option<HevcPpsSccExtension>,
+}
+
+fn pps_fingerprint(params: &HevcParams) -> HevcPpsFingerprint {
+    HevcPpsFingerprint {
+        dependent_slice_segments_enabled_flag: params.dependent_slice_segments_enabled_flag,
+        output_flag_present_flag: params.output_flag_present_flag,
+        num_extra_slice_header_bits: params.num_extra_slice_header_bits,
+        sign_data_hiding_enabled_flag: params.sign_data_hiding_enabled_flag,
+        cabac_init_present_flag: params.cabac_init_present_flag,
+        num_ref_idx_l0_default_active_minus1: params.num_ref_idx_l0_default_active_minus1,
+        num_ref_idx_l1_default_active_minus1: params.num_ref_idx_l1_default_active_minus1,
+        init_qp_minus26: params.init_qp_minus26,
+        constrained_intra_pred_flag: params.constrained_intra_pred_flag,
+        transform_skip_enabled_flag: params.transform_skip_enabled_flag,
+        cu_qp_delta_enabled_flag: params.cu_qp_delta_enabled_flag,
+        diff_cu_qp_delta_depth: params.diff_cu_qp_delta_depth,
+        cb_qp_offset: params.cb_qp_offset,
+        cr_qp_offset: params.cr_qp_offset,
+        slice_chroma_qp_offsets_present_flag: params.slice_chroma_qp_offsets_present_flag,
+        weighted_pred_flag: params.weighted_pred_flag,
+        weighted_bipred_flag: params.weighted_bipred_flag,
+        transquant_bypass_enabled_flag: params.transquant_bypass_enabled_flag,
+        tiles_enabled_flag: params.tiles_enabled_flag,
+        entropy_coding_sync_enabled_flag: params.entropy_coding_sync_enabled_flag,
+        num_tile_columns_minus1: params.num_tile_columns_minus1,
+        num_tile_rows_minus1: params.num_tile_rows_minus1,
+        uniform_spacing_flag: params.uniform_spacing_flag,
+        column_width_minus1: params.column_width_minus1.clone(),
+        row_height_minus1: params.row_height_minus1.clone(),
+        loop_filter_across_tiles_enabled_flag: params.loop_filter_across_tiles_enabled_flag,
+        loop_filter_across_slices_enabled_flag: params.loop_filter_across_slices_enabled_flag,
+        deblocking_filter_control_present_flag: params.deblocking_filter_control_present_flag,
+        deblocking_filter_override_enabled_flag: params.deblocking_filter_override_enabled_flag,
+        deblocking_filter_disabled_flag: params.deblocking_filter_disabled_flag,
+        beta_offset_div2: params.beta_offset_div2,
+        tc_offset_div2: params.tc_offset_div2,
+        pps_scaling_list_data_present_flag: params.pps_scaling_list_data_present_flag,
+        pps_scaling_lists: params.pps_scaling_lists.clone(),
+        lists_modification_present_flag: params.lists_modification_present_flag,
+        log2_parallel_merge_level_minus2: params.log2_parallel_merge_level_minus2,
+        slice_segment_header_extension_present_flag: params
+            .slice_segment_header_extension_present_flag,
+        pps_extension_present_flag: params.pps_extension_present_flag,
+        pps_range_extension: params.pps_range_extension.clone(),
+        pps_scc_extension_flag: params.pps_scc_extension_flag,
+        pps_scc_extension: params.pps_scc_extension.clone(),
+    }
+}
+
+/// The open-time identity of one VPS/SPS/PPS combination: every
+/// `HevcParams` field `OwnedStdHevcParams::build` froze into the std
+/// session (ids, sizes, depths, chroma, PTLs, POC/DPB sizing scalars, the
+/// SPS short-term sets as stored — predicted ones included — scaling lists,
+/// long-term SPS arrays, extensions, VUI, and the PPS projection above),
+/// compared directly with derived equality. Same-id redefinitions of any of
+/// these must never decode against the open-time std sets while the parser
+/// resolves references from new ones, so `decode_picture` compares this
+/// fingerprint on every picture. Not fingerprinted, because the mirror does
+/// not carry them: palette predictor initializer *entries* (streams
+/// signalling them refuse in `build`) and VUI HRD sets (the builder clears
+/// the HRD flag, so nothing frozen depends on them).
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct HevcSessionFingerprint {
     vps_id: Option<u8>,
     sps_id: u8,
     pps_id: u8,
+    video_parameter_set_id: u8,
     coded_width: u32,
     coded_height: u32,
     display_width: u32,
@@ -335,11 +436,78 @@ struct HevcSessionFingerprint {
     bit_depth_luma_minus8: u8,
     bit_depth_chroma_minus8: u8,
     chroma_format_idc: u8,
+    chroma_array_type: u8,
     separate_colour_plane_flag: bool,
+    temporal_id_nesting_flag: bool,
+    conformance_window_flag: bool,
+    conf_win_left_offset: u32,
+    conf_win_right_offset: u32,
+    conf_win_top_offset: u32,
+    conf_win_bottom_offset: u32,
     general_profile_space: u8,
     general_profile_idc: u8,
     general_level_idc: u32,
     general_tier_flag: bool,
+    vps_general_level_idc: Option<u32>,
+    vps_general_tier_flag: Option<bool>,
+    log2_max_pic_order_cnt_lsb_minus4: u8,
+    max_sub_layers_minus1: u8,
+    sub_layer_ordering_info_present_flag: bool,
+    max_dec_pic_buffering_minus1: [u8; 7],
+    max_num_reorder_pics: [u8; 7],
+    max_latency_increase_plus1: [u8; 7],
+    log2_min_luma_coding_block_size_minus3: u8,
+    log2_diff_max_min_luma_coding_block_size: u8,
+    log2_min_luma_transform_block_size_minus2: u8,
+    log2_diff_max_min_luma_transform_block_size: u8,
+    max_transform_hierarchy_depth_inter: u8,
+    max_transform_hierarchy_depth_intra: u8,
+    amp_enabled_flag: bool,
+    sample_adaptive_offset_enabled_flag: bool,
+    pcm_enabled_flag: bool,
+    pcm_sample_bit_depth_luma_minus1: u8,
+    pcm_sample_bit_depth_chroma_minus1: u8,
+    log2_min_pcm_luma_coding_block_size_minus3: u8,
+    log2_diff_max_min_pcm_luma_coding_block_size: u8,
+    pcm_loop_filter_disabled_flag: bool,
+    temporal_mvp_enabled_flag: bool,
+    strong_intra_smoothing_enabled_flag: bool,
+    extension_present_flag: bool,
+    scc_extension_flag: bool,
+    range_extension: Option<HevcSpsRangeExtension>,
+    scc_extension: Option<HevcSpsSccExtension>,
+    vui: Option<HevcVuiParams>,
+    scaling_list_enabled_flag: bool,
+    scaling_list_data_present_flag: bool,
+    scaling_lists: HevcScalingLists,
+    num_short_term_ref_pic_sets: u8,
+    short_term_ref_pic_sets: Vec<HevcShortTermRefPicSet>,
+    long_term_ref_pics_present_flag: bool,
+    num_long_term_ref_pics_sps: u8,
+    lt_ref_pic_poc_lsb_sps: Vec<u32>,
+    used_by_curr_pic_lt_sps_flag: Vec<bool>,
+    pps: HevcPpsFingerprint,
+}
+
+impl HevcSessionFingerprint {
+    /// Which parameter set's redefinition a mismatch names (checked VPS,
+    /// then PPS, then SPS — a picture whose ids already matched the session
+    /// can only differ inside one set's frozen contents).
+    fn refusal(&self, other: &Self) -> &'static str {
+        if self.vps_id != other.vps_id
+            || self.vps_general_level_idc != other.vps_general_level_idc
+            || self.vps_general_tier_flag != other.vps_general_tier_flag
+        {
+            "VPS parameter-set redefinition needs a new video session \
+             (the VPS frozen into this session differs)"
+        } else if self.pps_id != other.pps_id || self.pps != other.pps {
+            "PPS parameter-set redefinition needs a new video session \
+             (the PPS frozen into this session differs)"
+        } else {
+            "SPS parameter-set redefinition needs a new video session \
+             (the SPS frozen into this session differs)"
+        }
+    }
 }
 
 fn session_fingerprint(params: &HevcParams) -> HevcSessionFingerprint {
@@ -348,6 +516,7 @@ fn session_fingerprint(params: &HevcParams) -> HevcSessionFingerprint {
         vps_id: params.vps.as_ref().map(|vps| vps.video_parameter_set_id),
         sps_id: params.sps_id,
         pps_id: params.pps_id,
+        video_parameter_set_id: params.video_parameter_set_id,
         coded_width: params.coded_width,
         coded_height: params.coded_height,
         display_width: params.display_width,
@@ -355,11 +524,66 @@ fn session_fingerprint(params: &HevcParams) -> HevcSessionFingerprint {
         bit_depth_luma_minus8: params.bit_depth_luma_minus8,
         bit_depth_chroma_minus8: params.bit_depth_chroma_minus8,
         chroma_format_idc: params.chroma_format_idc,
+        chroma_array_type: params.chroma_array_type,
         separate_colour_plane_flag: params.separate_colour_plane_flag,
+        temporal_id_nesting_flag: params.temporal_id_nesting_flag,
+        conformance_window_flag: params.conformance_window_flag,
+        conf_win_left_offset: params.conf_win_left_offset,
+        conf_win_right_offset: params.conf_win_right_offset,
+        conf_win_top_offset: params.conf_win_top_offset,
+        conf_win_bottom_offset: params.conf_win_bottom_offset,
         general_profile_space: ptl.general_profile_space,
         general_profile_idc: ptl.general_profile_idc,
         general_level_idc: ptl.general_level_idc,
         general_tier_flag: ptl.general_tier_flag,
+        vps_general_level_idc: params
+            .vps
+            .as_ref()
+            .map(|vps| vps.profile_tier_level.general_level_idc),
+        vps_general_tier_flag: params
+            .vps
+            .as_ref()
+            .map(|vps| vps.profile_tier_level.general_tier_flag),
+        log2_max_pic_order_cnt_lsb_minus4: params.log2_max_pic_order_cnt_lsb_minus4,
+        max_sub_layers_minus1: params.max_sub_layers_minus1,
+        sub_layer_ordering_info_present_flag: params.sub_layer_ordering_info_present_flag,
+        max_dec_pic_buffering_minus1: params.max_dec_pic_buffering_minus1,
+        max_num_reorder_pics: params.max_num_reorder_pics,
+        max_latency_increase_plus1: params.max_latency_increase_plus1,
+        log2_min_luma_coding_block_size_minus3: params.log2_min_luma_coding_block_size_minus3,
+        log2_diff_max_min_luma_coding_block_size: params.log2_diff_max_min_luma_coding_block_size,
+        log2_min_luma_transform_block_size_minus2: params.log2_min_luma_transform_block_size_minus2,
+        log2_diff_max_min_luma_transform_block_size: params
+            .log2_diff_max_min_luma_transform_block_size,
+        max_transform_hierarchy_depth_inter: params.max_transform_hierarchy_depth_inter,
+        max_transform_hierarchy_depth_intra: params.max_transform_hierarchy_depth_intra,
+        amp_enabled_flag: params.amp_enabled_flag,
+        sample_adaptive_offset_enabled_flag: params.sample_adaptive_offset_enabled_flag,
+        pcm_enabled_flag: params.pcm_enabled_flag,
+        pcm_sample_bit_depth_luma_minus1: params.pcm_sample_bit_depth_luma_minus1,
+        pcm_sample_bit_depth_chroma_minus1: params.pcm_sample_bit_depth_chroma_minus1,
+        log2_min_pcm_luma_coding_block_size_minus3: params
+            .log2_min_pcm_luma_coding_block_size_minus3,
+        log2_diff_max_min_pcm_luma_coding_block_size: params
+            .log2_diff_max_min_pcm_luma_coding_block_size,
+        pcm_loop_filter_disabled_flag: params.pcm_loop_filter_disabled_flag,
+        temporal_mvp_enabled_flag: params.temporal_mvp_enabled_flag,
+        strong_intra_smoothing_enabled_flag: params.strong_intra_smoothing_enabled_flag,
+        extension_present_flag: params.extension_present_flag,
+        scc_extension_flag: params.scc_extension_flag,
+        range_extension: params.range_extension.clone(),
+        scc_extension: params.scc_extension.clone(),
+        vui: params.vui.clone(),
+        scaling_list_enabled_flag: params.scaling_list_enabled_flag,
+        scaling_list_data_present_flag: params.scaling_list_data_present_flag,
+        scaling_lists: params.scaling_lists.clone(),
+        num_short_term_ref_pic_sets: params.num_short_term_ref_pic_sets,
+        short_term_ref_pic_sets: params.short_term_ref_pic_sets.clone(),
+        long_term_ref_pics_present_flag: params.long_term_ref_pics_present_flag,
+        num_long_term_ref_pics_sps: params.num_long_term_ref_pics_sps,
+        lt_ref_pic_poc_lsb_sps: params.lt_ref_pic_poc_lsb_sps.clone(),
+        used_by_curr_pic_lt_sps_flag: params.used_by_curr_pic_lt_sps_flag.clone(),
+        pps: pps_fingerprint(params),
     }
 }
 
@@ -648,6 +872,9 @@ struct OwnedStdHevcParams {
     sps: StdVideoH265SequenceParameterSet,
     pps: StdVideoH265PictureParameterSet,
     ptl: StdVideoH265ProfileTierLevel,
+    /// The VPS's own signalled PTL, mirrored independently of the SPS PTL
+    /// (inline in this `Box`, so its fixed-up pointer is stable like `ptl`).
+    vps_ptl: Option<StdVideoH265ProfileTierLevel>,
     mgr_sps: StdVideoH265DecPicBufMgr,
     mgr_vps: Option<StdVideoH265DecPicBufMgr>,
     sps_lists: Option<StdVideoH265ScalingLists>,
@@ -901,6 +1128,11 @@ impl OwnedStdHevcParams {
                 *slot = clamp_i8(value);
             }
         }
+        let vps_ptl = params
+            .vps
+            .as_ref()
+            .map(|vps_params| to_std_ptl(&vps_params.profile_tier_level))
+            .transpose()?;
         let (mgr_vps, vps) = match params.vps.as_ref() {
             Some(vps_params) => {
                 let mut vps_flags = unsafe { std::mem::zeroed::<StdVideoH265VpsFlags>() };
@@ -1041,6 +1273,7 @@ impl OwnedStdHevcParams {
                 pPredictorPaletteEntries: ptr::null(),
             },
             ptl,
+            vps_ptl,
             mgr_sps,
             mgr_vps,
             sps_lists,
@@ -1085,10 +1318,13 @@ impl OwnedStdHevcParams {
             .map_or(ptr::null(), |lists| ptr::from_ref(lists));
         if let (Some(vps), Some(mgr)) = (self.vps.as_mut(), self.mgr_vps.as_ref()) {
             vps.pDecPicBufMgr = ptr::from_ref(mgr);
-            // The VPS PTL is not mirrored separately; reuse the SPS PTL (module
-            // header — known gap: mirroring needs a `HevcVpsParams` field in
-            // `types.rs`, outside this module's scope).
-            vps.pProfileTierLevel = ptr::from_ref(&self.ptl);
+            // The VPS struct carries the VPS's own signalled PTL, mirrored
+            // independently of the SPS PTL (encoders usually signal identical
+            // values in both, but nothing here assumes it).
+            vps.pProfileTierLevel = self
+                .vps_ptl
+                .as_ref()
+                .map_or(ptr::null(), |ptl| ptr::from_ref(ptl));
         }
     }
 }
@@ -2717,10 +2953,10 @@ impl Session {
     pub fn decode_picture(&mut self, au: &[u8], info: &HevcPictureInfo) -> Result<DecodedPicture> {
         // The fingerprint covers the ids and every field the session/images
         // were built from, so a same-id redefinition refuses too (see
-        // `HevcSessionFingerprint`).
-        if session_fingerprint(&info.params) != self.fingerprint {
-            return bad("parameter-set change or same-id redefinition needs a new \
-                 video session (this phase opens one per VPS/SPS/PPS)");
+        // `HevcSessionFingerprint`); the refusal names the set that changed.
+        let fingerprint = session_fingerprint(&info.params);
+        if fingerprint != self.fingerprint {
+            return bad(self.fingerprint.refusal(&fingerprint));
         }
         let std_picture = build_std_picture_info(info)?;
         let refs = self.poc_dpb.resolve(info)?;
@@ -3550,6 +3786,79 @@ mod tests {
         let mut level = info.params.clone();
         level.profile_tier_level.general_level_idc = 120;
         assert_ne!(base, session_fingerprint(&level), "PTL level");
+        let mut vps_level = info.params.clone();
+        let current = vps_level
+            .vps
+            .as_ref()
+            .expect("clip carries a VPS")
+            .profile_tier_level
+            .general_level_idc;
+        vps_level
+            .vps
+            .as_mut()
+            .expect("clip carries a VPS")
+            .profile_tier_level
+            .general_level_idc = if current == 120 { 123 } else { 120 };
+        assert_ne!(base, session_fingerprint(&vps_level), "VPS PTL level");
+    }
+
+    /// The reviewer's three same-id mutations: only an RPS delta value, only
+    /// `log2_max_pic_order_cnt_lsb_minus4`, only a PPS flag. `decode_picture`
+    /// refuses on any fingerprint mismatch (its first check, before any std
+    /// conversion), and the refusal names the SPS/PPS that changed.
+    #[test]
+    fn fingerprint_refuses_rps_delta_log2_and_pps_only_redefinitions() {
+        let (_au, info) = first_picture();
+        // Seed one SPS short-term set so a delta-only mutation is possible
+        // regardless of the clip's own SPS sets.
+        let mut seeded = info.params.clone();
+        seeded.short_term_ref_pic_sets.push(HevcShortTermRefPicSet {
+            inter_ref_pic_set_prediction_flag: false,
+            delta_idx_minus1: 0,
+            delta_rps_sign: false,
+            abs_delta_rps_minus1: 0,
+            num_negative_pics: 1,
+            num_positive_pics: 0,
+            used_by_curr_pic_s0: vec![true],
+            used_by_curr_pic_s1: Vec::new(),
+            delta_poc_s0: vec![-1],
+            delta_poc_s1: Vec::new(),
+            num_delta_pocs: 1,
+        });
+        seeded.num_short_term_ref_pic_sets = seeded.short_term_ref_pic_sets.len() as u8;
+        let base = session_fingerprint(&seeded);
+
+        let mut rps_delta = seeded.clone();
+        rps_delta.short_term_ref_pic_sets[0].delta_poc_s0[0] = -2;
+        let mutated = session_fingerprint(&rps_delta);
+        assert_ne!(base, mutated, "RPS delta value only, same SPS id");
+        assert!(
+            base.refusal(&mutated).starts_with("SPS parameter-set"),
+            "refusal names the SPS: {}",
+            base.refusal(&mutated)
+        );
+
+        let mut log2_lsb = seeded.clone();
+        log2_lsb.log2_max_pic_order_cnt_lsb_minus4 ^= 1;
+        let mutated = session_fingerprint(&log2_lsb);
+        assert_ne!(base, mutated, "log2 POC LSB only, same SPS id");
+        assert!(base.refusal(&mutated).starts_with("SPS parameter-set"));
+
+        let mut pps_flag = seeded.clone();
+        pps_flag.weighted_pred_flag = !pps_flag.weighted_pred_flag;
+        let mutated = session_fingerprint(&pps_flag);
+        assert_ne!(base, mutated, "PPS weighted-pred flag only, same PPS id");
+        assert!(
+            base.refusal(&mutated).starts_with("PPS parameter-set"),
+            "refusal names the PPS: {}",
+            base.refusal(&mutated)
+        );
+
+        let mut pps_payload = seeded.clone();
+        pps_payload.num_tile_columns_minus1 = pps_payload.num_tile_columns_minus1.wrapping_add(1);
+        let mutated = session_fingerprint(&pps_payload);
+        assert_ne!(base, mutated, "PPS tile payload only, same PPS id");
+        assert!(base.refusal(&mutated).starts_with("PPS parameter-set"));
     }
 
     #[test]
@@ -3944,6 +4253,44 @@ mod tests {
         assert!(
             !owned.pps.pScalingLists.is_null(),
             "PPS flag set: the PPS lists are handed over"
+        );
+    }
+
+    #[test]
+    fn vps_ptl_mirrors_independently_of_the_sps_ptl() {
+        let (_au, info) = first_picture();
+        let mut params = info.params.clone();
+        let sps_level = params.profile_tier_level.general_level_idc;
+        let vps_level = if sps_level == 120 { 123 } else { 120 };
+        let vps_tier = !params.profile_tier_level.general_tier_flag;
+        {
+            let vps = params.vps.as_mut().expect("clip carries a VPS");
+            vps.profile_tier_level.general_level_idc = vps_level;
+            vps.profile_tier_level.general_tier_flag = vps_tier;
+        }
+        let owned = OwnedStdHevcParams::build(&params).unwrap();
+        assert_eq!(
+            owned.ptl.general_level_idc,
+            std_level_idc(sps_level).unwrap(),
+            "the SPS std PTL still carries the SPS values"
+        );
+        let std_vps = owned.vps.as_ref().expect("clip VPS mirrored");
+        assert!(!std_vps.pProfileTierLevel.is_null(), "VPS PTL fixed up");
+        assert!(
+            !ptr::eq(std_vps.pProfileTierLevel, ptr::from_ref(&owned.ptl)),
+            "the VPS PTL is its own storage, not the SPS PTL aliased"
+        );
+        // SAFETY: fixed up by `build` to point at the boxed `vps_ptl` field.
+        let vps_ptl = unsafe { &*std_vps.pProfileTierLevel };
+        assert_eq!(
+            vps_ptl.general_level_idc,
+            std_level_idc(vps_level).unwrap(),
+            "the Std VPS carries the signalled VPS level"
+        );
+        assert_eq!(vps_ptl.flags.general_tier_flag(), u32::from(vps_tier));
+        assert_eq!(
+            owned.vps_ptl.expect("owned VPS PTL").general_level_idc,
+            std_level_idc(vps_level).unwrap()
         );
     }
 
