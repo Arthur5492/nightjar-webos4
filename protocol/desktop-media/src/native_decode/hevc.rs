@@ -76,12 +76,13 @@
 //! - HRD parameter sets (VPS/VUI): parsed by cros, only the present flags mirrored.
 //! - Multilayer / 3D SPS/PPS extensions: cros rejects them with an error, which this
 //!   module surfaces as `Malformed`.
-//! - SCC palette predictor initializers (SPS and PPS): exposed by cros but not
-//!   mirrored; palette-mode streams are refused by construction, not guessed.
+//! - SCC palette predictor initializers (SPS and PPS): mirrored from cros
+//!   (`[[u32; 128]; 3]` / `[[u8; 128]; 3]`) into the SCC extension structs, so
+//!   session builders hand the signalled entries to the driver instead of
+//!   refusing palette streams.
 //! - VPS layer sets and VPS HRD: not mirrored (only the buffering/reorder arrays
 //!   and the profile-tier-level in `HevcVpsParams` — cros exposes and parses
 //!   the VPS PTL, and it is mirrored independently of the SPS PTL); slice
-//!   long-term arrays are cros's 16-entry ones, where
 //!   `StdVideoH265SliceHeader` carries 32 — a builder zero-fills the remainder.
 //!   Slices whose SPS signals `long_term_ref_pics_present_flag` are refused
 //!   before cros slice parsing (see the residual-risk note above).
@@ -1105,6 +1106,7 @@ fn build_params(sps: &CrosSps, pps: &CrosPps) -> Result<HevcParams, ParseError> 
             palette_predictor_initializers_present_flag: ext
                 .palette_predictor_initializers_present_flag,
             num_palette_predictor_initializer_minus1: ext.num_palette_predictor_initializer_minus1,
+            palette_predictor_initializer: ext.palette_predictor_initializer,
             motion_vector_resolution_control_idc: ext.motion_vector_resolution_control_idc,
             intra_boundary_filtering_disabled_flag: ext.intra_boundary_filtering_disabled_flag,
         }
@@ -1140,6 +1142,7 @@ fn build_params(sps: &CrosSps, pps: &CrosPps) -> Result<HevcParams, ParseError> 
             monochrome_palette_flag: ext.monochrome_palette_flag,
             luma_bit_depth_entry_minus8: ext.luma_bit_depth_entry_minus8,
             chroma_bit_depth_entry_minus8: ext.chroma_bit_depth_entry_minus8,
+            palette_predictor_initializer: ext.palette_predictor_initializer,
         }
     });
     Ok(HevcParams {

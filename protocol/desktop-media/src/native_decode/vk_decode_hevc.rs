@@ -37,8 +37,11 @@
 //!   data, PPS lists only when the PPS signals data); otherwise the pointers
 //!   stay null and the driver applies the spec default matrices (for the PPS,
 //!   the SPS lists), which is what an absent scaling-list set means.
-//! - SPS/PPS palette predictor initializer entries are not mirrored by Phase 1, so a
-//!   stream signalling them refuses `BadParams` (palette mode is never guessed).
+//! - SPS/PPS palette predictor initializer entries are mirrored by the parser
+//!   (cros exposes both arrays) and handed over in
+//!   `StdVideoH265PredictorPaletteEntries` whenever the corresponding
+//!   present flag is set; a stream whose entries do not fit the std `u16`
+//!   entries (or the 128-entry arrays) refuses `BadParams`.
 //! - The VPS profile-tier-level is mirrored independently: cros exposes and
 //!   parses it, `HevcVpsParams` carries it, and the Std VPS struct points at
 //!   its own owned `StdVideoH265ProfileTierLevel` (encoders usually signal the
@@ -80,8 +83,8 @@ use vk::native::{
     StdVideoDecodeH265PictureInfo, StdVideoDecodeH265PictureInfoFlags,
     StdVideoDecodeH265ReferenceInfo, StdVideoDecodeH265ReferenceInfoFlags,
     StdVideoH265DecPicBufMgr, StdVideoH265LongTermRefPicsSps, StdVideoH265PictureParameterSet,
-    StdVideoH265PpsFlags, StdVideoH265ProfileTierLevel, StdVideoH265ProfileTierLevelFlags,
-    StdVideoH265ScalingLists, StdVideoH265SequenceParameterSet,
+    StdVideoH265PpsFlags, StdVideoH265PredictorPaletteEntries, StdVideoH265ProfileTierLevel,
+    StdVideoH265ProfileTierLevelFlags, StdVideoH265ScalingLists, StdVideoH265SequenceParameterSet,
     StdVideoH265SequenceParameterSetVui, StdVideoH265ShortTermRefPicSet,
     StdVideoH265ShortTermRefPicSetFlags, StdVideoH265SpsFlags, StdVideoH265SpsVuiFlags,
     StdVideoH265VideoParameterSet, StdVideoH265VpsFlags,
@@ -415,10 +418,10 @@ fn pps_fingerprint(params: &HevcParams) -> HevcPpsFingerprint {
 /// compared directly with derived equality. Same-id redefinitions of any of
 /// these must never decode against the open-time std sets while the parser
 /// resolves references from new ones, so `decode_picture` compares this
-/// fingerprint on every picture. Not fingerprinted, because the mirror does
-/// not carry them: palette predictor initializer *entries* (streams
-/// signalling them refuse in `build`) and VUI HRD sets (the builder clears
-/// the HRD flag, so nothing frozen depends on them).
+/// fingerprint on every picture (the SCC extension structs carry the palette
+/// predictor initializer entries, so those fingerprint with the extensions).
+/// Not fingerprinted, because the mirror does not carry them: VUI HRD sets
+/// (the builder clears the HRD flag, so nothing frozen depends on them).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HevcSessionFingerprint {
     vps_id: Option<u8>,
@@ -859,6 +862,59 @@ fn to_std_long_term_sps(params: &HevcParams) -> Result<StdVideoH265LongTermRefPi
     })
 }
 
+/// The SPS palette predictor initializer entries into their std shape
+/// (`[[u16; 128]; 3]`): the first `num_palette_predictor_initializer_minus1 + 1`
+/// entries per component, zero elsewhere. An entry past the std `u16` range
+/// or a count past the 128-entry arrays refuses `BadParams` (parser-built
+/// counts are bounded by `palette_max_size + delta` in cros already).
+fn to_std_sps_palette(ext: &HevcSpsSccExtension) -> Result<StdVideoH265PredictorPaletteEntries> {
+    let count = usize::from(ext.num_palette_predictor_initializer_minus1) + 1;
+    if count > 128 {
+        return bad("HEVC SPS palette predictor initializer count exceeds the StdVideoH265 array");
+    }
+    let mut entries = [[0u16; 128]; 3];
+    for (component, slot) in entries.iter_mut().enumerate() {
+        for (index, &value) in ext.palette_predictor_initializer[component][..count]
+            .iter()
+            .enumerate()
+        {
+            *slot.get_mut(index).expect("count checked against 128") = u16::try_from(value)
+                .map_err(|_| {
+                    VkHevcDecodeError::BadParams(
+                        "HEVC SPS palette predictor initializer entry exceeds the \
+                         StdVideoH265 u16 entries",
+                    )
+                })?;
+        }
+    }
+    Ok(StdVideoH265PredictorPaletteEntries {
+        PredictorPaletteEntries: entries,
+    })
+}
+
+/// The PPS palette predictor initializer entries into their std shape: the
+/// first `num_palette_predictor_initializers` entries per component (cros
+/// stores `u8`, so every entry fits the std `u16` shape; a count past the
+/// 128-entry arrays refuses `BadParams`).
+fn to_std_pps_palette(ext: &HevcPpsSccExtension) -> Result<StdVideoH265PredictorPaletteEntries> {
+    let count = usize::from(ext.num_palette_predictor_initializers);
+    if count > 128 {
+        return bad("HEVC PPS palette predictor initializer count exceeds the StdVideoH265 array");
+    }
+    let mut entries = [[0u16; 128]; 3];
+    for (component, slot) in entries.iter_mut().enumerate() {
+        for (index, &value) in ext.palette_predictor_initializer[component][..count]
+            .iter()
+            .enumerate()
+        {
+            slot[index] = u16::from(value);
+        }
+    }
+    Ok(StdVideoH265PredictorPaletteEntries {
+        PredictorPaletteEntries: entries,
+    })
+}
+
 /// The SPS VUI scalars into the std shape. HRD parameter sets stay in the parser
 /// mirror, so the HRD present flag stays clear (the H.264 path's treatment).
 fn to_std_vui(vui: &HevcVuiParams) -> StdVideoH265SequenceParameterSetVui {
@@ -933,6 +989,8 @@ struct OwnedStdHevcParams {
     short_term_sets: Vec<StdVideoH265ShortTermRefPicSet>,
     long_term: Option<StdVideoH265LongTermRefPicsSps>,
     vui: Option<StdVideoH265SequenceParameterSetVui>,
+    sps_palette: Option<StdVideoH265PredictorPaletteEntries>,
+    pps_palette: Option<StdVideoH265PredictorPaletteEntries>,
 }
 
 /// Whether the SPS signalled short-term RPS count matches the resolved sets
@@ -948,29 +1006,8 @@ fn hevc_short_term_sets_valid(num_short_term_ref_pic_sets: u8, sets_len: usize) 
 
 impl OwnedStdHevcParams {
     /// Mirrors `params` (VPS/SPS/PPS) into the `Std*` structs. Refusals name the exact
-    /// unmirrored field at the stage that needs it (palette predictor initializers are
-    /// the present-but-unmirrored case; see the module header).
+    /// field that cannot be represented at the stage that needs it.
     fn build(params: &HevcParams) -> Result<Box<Self>> {
-        if params
-            .scc_extension
-            .as_ref()
-            .is_some_and(|ext| ext.palette_predictor_initializers_present_flag)
-        {
-            return bad(
-                "SPS palette predictor initializers are not mirrored by the HEVC parser \
-                 (StdVideoH265PredictorPaletteEntries cannot be built)",
-            );
-        }
-        if params
-            .pps_scc_extension
-            .as_ref()
-            .is_some_and(|ext| ext.palette_predictor_initializers_present_flag)
-        {
-            return bad(
-                "PPS palette predictor initializers are not mirrored by the HEVC parser \
-                 (StdVideoH265PredictorPaletteEntries cannot be built)",
-            );
-        }
         if !hevc_short_term_sets_valid(
             params.num_short_term_ref_pic_sets,
             params.short_term_ref_pic_sets.len(),
@@ -999,6 +1036,21 @@ impl OwnedStdHevcParams {
         let long_term = params
             .long_term_ref_pics_present_flag
             .then(|| to_std_long_term_sps(params))
+            .transpose()?;
+        // Palette predictor initializers ride along exactly when the
+        // corresponding present flag is set; otherwise the SPS/PPS pointers
+        // stay null and the driver applies the spec zero/SPS derivation.
+        let sps_palette = params
+            .scc_extension
+            .as_ref()
+            .filter(|ext| ext.palette_predictor_initializers_present_flag)
+            .map(to_std_sps_palette)
+            .transpose()?;
+        let pps_palette = params
+            .pps_scc_extension
+            .as_ref()
+            .filter(|ext| ext.palette_predictor_initializers_present_flag)
+            .map(to_std_pps_palette)
             .transpose()?;
         let vui = params.vui.as_ref().map(to_std_vui);
         let range = params.range_extension.as_ref();
@@ -1351,6 +1403,8 @@ impl OwnedStdHevcParams {
             short_term_sets,
             long_term,
             vui,
+            sps_palette,
+            pps_palette,
         };
         // Box first, fix up second: the internal pointers must address the boxed
         // allocation, never the stack local they were built in.
@@ -1373,7 +1427,11 @@ impl OwnedStdHevcParams {
         };
         self.sps.pLongTermRefPicsSps = self.long_term.as_ref().map_or(ptr::null(), ptr::from_ref);
         self.sps.pSequenceParameterSetVui = self.vui.as_ref().map_or(ptr::null(), ptr::from_ref);
+        self.sps.pPredictorPaletteEntries =
+            self.sps_palette.as_ref().map_or(ptr::null(), ptr::from_ref);
         self.pps.pScalingLists = self.pps_lists.as_ref().map_or(ptr::null(), ptr::from_ref);
+        self.pps.pPredictorPaletteEntries =
+            self.pps_palette.as_ref().map_or(ptr::null(), ptr::from_ref);
         if let (Some(vps), Some(mgr)) = (self.vps.as_mut(), self.mgr_vps.as_ref()) {
             vps.pDecPicBufMgr = ptr::from_ref(mgr);
             // The VPS struct carries the VPS's own signalled PTL, mirrored
@@ -4722,6 +4780,112 @@ mod tests {
             "second list is slot [3]"
         );
         assert_eq!(std_lists.ScalingList4x4[0][1], 44);
+    }
+
+    /// Palette fixtures: SPS entries are cros `u32`, PPS entries cros `u8`;
+    /// only the signalled count per component converts, the rest stay zero.
+    fn sps_palette_ext(count_minus1: u8) -> HevcSpsSccExtension {
+        let mut entries = [[0u32; 128]; 3];
+        entries[0][0] = 7;
+        entries[0][1] = 8;
+        entries[1][0] = 9;
+        entries[1][1] = 10;
+        entries[2][0] = 11;
+        HevcSpsSccExtension {
+            curr_pic_ref_enabled_flag: false,
+            palette_mode_enabled_flag: true,
+            palette_max_size: 4,
+            delta_palette_max_predictor_size: 0,
+            palette_predictor_initializers_present_flag: true,
+            num_palette_predictor_initializer_minus1: count_minus1,
+            palette_predictor_initializer: entries,
+            motion_vector_resolution_control_idc: 0,
+            intra_boundary_filtering_disabled_flag: false,
+        }
+    }
+
+    fn pps_palette_ext(count: u8) -> HevcPpsSccExtension {
+        let mut entries = [[0u8; 128]; 3];
+        entries[0][0] = 1;
+        entries[0][1] = 2;
+        entries[1][0] = 3;
+        entries[1][1] = 4;
+        entries[2][0] = 5;
+        HevcPpsSccExtension {
+            curr_pic_ref_enabled_flag: false,
+            residual_adaptive_colour_transform_enabled_flag: false,
+            slice_act_qp_offsets_present_flag: false,
+            act_y_qp_offset_plus5: 0,
+            act_cb_qp_offset_plus5: 0,
+            act_cr_qp_offset_plus3: 0,
+            palette_predictor_initializers_present_flag: true,
+            num_palette_predictor_initializers: count,
+            monochrome_palette_flag: false,
+            luma_bit_depth_entry_minus8: 0,
+            chroma_bit_depth_entry_minus8: 0,
+            palette_predictor_initializer: entries,
+        }
+    }
+
+    #[test]
+    fn palette_initializers_convert_to_std_entries() {
+        let sps = to_std_sps_palette(&sps_palette_ext(1)).unwrap();
+        assert_eq!(sps.PredictorPaletteEntries[0][..3], [7, 8, 0]);
+        assert_eq!(sps.PredictorPaletteEntries[1][..3], [9, 10, 0]);
+        assert_eq!(sps.PredictorPaletteEntries[2][..3], [11, 0, 0]);
+        let mut wide = sps_palette_ext(1);
+        wide.palette_predictor_initializer[0][1] = 70_000;
+        assert!(
+            matches!(
+                to_std_sps_palette(&wide),
+                Err(VkHevcDecodeError::BadParams(_))
+            ),
+            "an SPS entry past the std u16 range refuses instead of truncating"
+        );
+        let pps = to_std_pps_palette(&pps_palette_ext(2)).unwrap();
+        assert_eq!(pps.PredictorPaletteEntries[0][..3], [1, 2, 0]);
+        assert_eq!(pps.PredictorPaletteEntries[1][..3], [3, 4, 0]);
+        assert_eq!(pps.PredictorPaletteEntries[2][..3], [5, 0, 0]);
+    }
+
+    #[test]
+    fn palette_pointers_follow_the_present_flags_in_the_built_params() {
+        let (_au, info) = first_picture();
+        let mut params = info.params.clone();
+        params.scc_extension = Some(sps_palette_ext(1));
+        params.pps_scc_extension = Some(pps_palette_ext(2));
+        let owned = OwnedStdHevcParams::build(&params).unwrap();
+        assert!(
+            !owned.sps.pPredictorPaletteEntries.is_null(),
+            "SPS present flag set: entries handed over"
+        );
+        // SAFETY: fixed up by `build` to point at the boxed `sps_palette`.
+        let sps_entries = unsafe { &*owned.sps.pPredictorPaletteEntries };
+        assert_eq!(sps_entries.PredictorPaletteEntries[1][1], 10);
+        assert!(
+            !owned.pps.pPredictorPaletteEntries.is_null(),
+            "PPS present flag set: entries handed over"
+        );
+        // SAFETY: fixed up by `build` to point at the boxed `pps_palette`.
+        let pps_entries = unsafe { &*owned.pps.pPredictorPaletteEntries };
+        assert_eq!(pps_entries.PredictorPaletteEntries[2][0], 5);
+
+        let mut params = info.params.clone();
+        let mut sps_ext = sps_palette_ext(1);
+        sps_ext.palette_predictor_initializers_present_flag = false;
+        params.scc_extension = Some(sps_ext);
+        let mut pps_ext = pps_palette_ext(2);
+        pps_ext.palette_predictor_initializers_present_flag = false;
+        params.pps_scc_extension = Some(pps_ext);
+        let owned = OwnedStdHevcParams::build(&params).unwrap();
+        assert!(
+            owned.sps.pPredictorPaletteEntries.is_null(),
+            "SPS present flag clear: null pointer (driver zero derivation)"
+        );
+        assert!(
+            owned.pps.pPredictorPaletteEntries.is_null(),
+            "PPS present flag clear: null pointer (driver SPS derivation)"
+        );
     }
 
     #[test]

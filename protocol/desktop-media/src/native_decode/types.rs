@@ -367,9 +367,12 @@ pub struct HevcSpsRangeExtension {
     pub cabac_bypass_alignment_enabled_flag: bool,
 }
 
-/// SPS SCC extension scalars. The palette predictor initializers the parser
-/// holds are deliberately not mirrored (screen-content streams only; a
-/// session builder refuses palette-mode streams rather than guessing).
+/// SPS SCC extension scalars, including the palette predictor initializer
+/// entries cros-codecs exposes (`[[u32; 128]; 3]`, one array per component).
+/// The first `num_palette_predictor_initializer_minus1 + 1` entries per
+/// component are meaningful when
+/// `palette_predictor_initializers_present_flag` is set; the rest are the
+/// parser's zero defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HevcSpsSccExtension {
     pub curr_pic_ref_enabled_flag: bool,
@@ -378,6 +381,7 @@ pub struct HevcSpsSccExtension {
     pub delta_palette_max_predictor_size: u8,
     pub palette_predictor_initializers_present_flag: bool,
     pub num_palette_predictor_initializer_minus1: u8,
+    pub palette_predictor_initializer: [[u32; 128]; 3],
     pub motion_vector_resolution_control_idc: u8,
     pub intra_boundary_filtering_disabled_flag: bool,
 }
@@ -395,8 +399,11 @@ pub struct HevcPpsRangeExtension {
     pub log2_sao_offset_scale_chroma: u32,
 }
 
-/// PPS SCC extension scalars (palette predictor initializers not mirrored,
-/// as in `HevcSpsSccExtension`).
+/// PPS SCC extension scalars, including the palette predictor initializer
+/// entries cros-codecs exposes. cros stores them as `u8` (an entry whose
+/// value exceeds `u8` fails its parse with an error, never a truncation);
+/// the first `num_palette_predictor_initializers` entries per component are
+/// meaningful when `palette_predictor_initializers_present_flag` is set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HevcPpsSccExtension {
     pub curr_pic_ref_enabled_flag: bool,
@@ -410,6 +417,7 @@ pub struct HevcPpsSccExtension {
     pub monochrome_palette_flag: bool,
     pub luma_bit_depth_entry_minus8: u8,
     pub chroma_bit_depth_entry_minus8: u8,
+    pub palette_predictor_initializer: [[u8; 128]; 3],
 }
 
 /// The HEVC SPS/PPS fields a hardware session is created from
