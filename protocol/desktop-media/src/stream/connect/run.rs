@@ -449,6 +449,7 @@ pub(crate) fn connect(
         Box::new(
             pipeline::Decoder::new(shared.clone(), plan.hardware)
                 .with_early_decode(early)
+                .with_native_decoders(plan.settings.native_decoders)
                 .with_gpu_decoder(plan.gpu_decoder)
                 .with_dmabuf(plan.dmabuf)
                 .with_kms_planes(plan.kms_planes)

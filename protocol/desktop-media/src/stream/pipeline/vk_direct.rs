@@ -1,4 +1,5 @@
-//! Native Vulkan Video (H.264/HEVC/AV1) pipeline driver (`NIGHTJAR_NATIVE_DECODER=1` only):
+//! Native Vulkan Video (H.264/HEVC/AV1) pipeline driver (only when native decoders are
+//! enabled — the `native_decoders` setting, with `NIGHTJAR_NATIVE_DECODER` overriding):
 //! the synchronous counterpart of `macos_vt_direct` — access units go through Phase 1's
 //! parser into the Phase 2 `vk_decode`/`vk_decode_hevc`/`vk_decode_av1` session, and each decoded picture is queued as
 //! [`Picture::VkVideo`] with its output lease. The session opens lazily on the first
@@ -14,9 +15,9 @@
 //! elsewhere [`presenter_wired`] stays false, the rung refuses visibly at setup, and no
 //! GPU decode runs.
 
-use std::ffi::{OsStr, c_void};
+use std::ffi::c_void;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use nightjar_core::sdp::COLOR_RANGE_FULL;
 use nightjar_core::session::{self, DecodeStatus, VideoSetup};
@@ -35,34 +36,9 @@ use crate::native_decode::{Av1Parser, Codec, HevcParser, Parser};
 #[cfg(target_os = "linux")]
 use crate::stream::pyrowave_sdk::zero_copy::{self, SdlVulkan};
 
-/// The environment switch for the native rung: exact value `"1"` only.
-pub(super) const ENVIRONMENT: &str = "NIGHTJAR_NATIVE_DECODER";
-
 /// Maximum time without any decoded output while frames are being submitted before declaring
 /// the native session stalled and falling back to FFmpeg (the VT direct bound).
 const SILENT_STALL_US: u64 = 1_500_000;
-
-/// Whether `value` switches the native rung on: exactly `"1"`.
-pub(super) fn env_enabled(value: Option<&OsStr>) -> bool {
-    value == Some(OsStr::new("1"))
-}
-
-/// Runs `read` at most once across calls sharing `cell` and returns the cached
-/// value thereafter: the pure core of [`env_on`]'s caching, testable with a
-/// counting source.
-fn env_on_cached(cell: &OnceLock<bool>, read: impl FnOnce() -> bool) -> bool {
-    *cell.get_or_init(read)
-}
-
-/// Whether the environment switches the native rung on, read once and cached
-/// (the `vt_direct_enabled` pattern): the switch is a process-lifetime opt-in,
-/// and re-reading it per call only costs an environment lookup.
-pub(super) fn env_on() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    env_on_cached(&ENABLED, || {
-        env_enabled(std::env::var_os(ENVIRONMENT).as_deref())
-    })
-}
 
 /// Whether the presenter can sample native Vulkan pictures: the decode session opens on
 /// the renderer's Vulkan device ([`Session::open_on_device`] on the pipeline's GPU
@@ -141,7 +117,9 @@ unsafe fn shared_device(_gpu: *mut c_void, _codec: Codec) -> Result<SharedDevice
     Err("native Vulkan device sharing is Linux-only (presenter not wired here)".into())
 }
 
-/// The native rung's pure gate: env on, a capable codec (H.264, HEVC or AV1,
+/// The native rung's pure gate: native decoders on (the shared resolver's verdict:
+/// the `native_decoders` setting, overridden by `NIGHTJAR_NATIVE_DECODER`), a capable
+/// codec (H.264, HEVC or AV1,
 /// at 8 or 10 bits — the presenter samples the two-plane 4:2:0 image of the
 /// session's chosen depth, `native_vk_sampleable`, and the session's probe
 /// refuses visibly when the driver does not offer that format, so depth alone
@@ -151,7 +129,7 @@ unsafe fn shared_device(_gpu: *mut c_void, _codec: Codec) -> Result<SharedDevice
 /// depths are eligible for every codec here.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rung_eligible(
-    env_on: bool,
+    native_on: bool,
     codec: Codec,
     _ten_bit: bool,
     chroma444: bool,
@@ -159,7 +137,7 @@ pub(super) fn rung_eligible(
     refused: bool,
     presenter_ready: bool,
 ) -> bool {
-    env_on
+    native_on
         && matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1)
         && !chroma444
         && chroma_packing == 0
@@ -690,41 +668,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn env_switch_is_exactly_one() {
-        assert!(env_enabled(Some(OsStr::new("1"))));
+    fn env_override_is_tri_state() {
+        use std::ffi::OsStr;
+        assert_eq!(super::super::native_env_override(Some(OsStr::new("1"))), Some(true), "\"1\" forces the rung on");
+        assert_eq!(super::super::native_env_override(Some(OsStr::new("0"))), Some(false), "\"0\" forces the rung off");
         for value in [
             None,
             Some(OsStr::new("")),
-            Some(OsStr::new("0")),
             Some(OsStr::new("true")),
             Some(OsStr::new("01")),
             Some(OsStr::new("1 ")),
             Some(OsStr::new(" 1")),
         ] {
-            assert!(!env_enabled(value), "{value:?} must not switch the rung on");
+            assert_eq!(super::super::native_env_override(value), None, "{value:?} defers to the setting");
         }
+        // The environment wins over the setting both ways; silence defers to it.
+        assert!(super::super::resolve_native_decoders(Some(true), false));
+        assert!(!super::super::resolve_native_decoders(Some(false), true));
+        assert!(super::super::resolve_native_decoders(None, true));
+        assert!(!super::super::resolve_native_decoders(None, false));
     }
 
     #[test]
     fn env_read_is_cached_after_the_first_read() {
         use std::cell::Cell;
+        use std::sync::OnceLock;
         let cell = OnceLock::new();
         let reads = Cell::new(0u32);
-        assert!(
-            env_on_cached(&cell, || {
+        assert_eq!(
+            super::super::native_env_cached(&cell, || {
                 reads.set(reads.get() + 1);
-                true
+                Some(true)
             }),
+            Some(true),
             "the first read's value is the cached one"
         );
         // A second read must neither run its source nor change the value: this
-        // fails if the caching cell is ever bypassed (the old env_on() ==
-        // env_on() assertion passed either way).
-        assert!(
-            env_on_cached(&cell, || {
+        // fails if the caching cell is ever bypassed.
+        assert_eq!(
+            super::super::native_env_cached(&cell, || {
                 reads.set(reads.get() + 1);
-                false
+                Some(false)
             }),
+            Some(true),
             "the cached value survives a later differing source"
         );
         assert_eq!(reads.get(), 1, "the environment source ran exactly once");
@@ -732,7 +718,7 @@ mod tests {
 
     #[test]
     fn rung_gate_needs_every_condition() {
-        // (env, codec, ten_bit, chroma444, packing, refused, presenter_ready)
+        // (native_on, codec, ten_bit, chroma444, packing, refused, presenter_ready)
         let base = (true, Codec::H264, false, false, 0u8, false, true);
         let run = |gate: &dyn Fn(bool, Codec, bool, bool, u8, bool, bool) -> bool| {
             gate(base.0, base.1, base.2, base.3, base.4, base.5, base.6)
@@ -744,7 +730,7 @@ mod tests {
         );
         assert!(
             !rung_eligible(false, base.1, base.2, base.3, base.4, base.5, base.6),
-            "env off"
+            "native decoders off"
         );
         assert!(
             rung_eligible(base.0, Codec::Av1, base.2, base.3, base.4, base.5, base.6),

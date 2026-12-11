@@ -3,8 +3,9 @@
 //! the UI thread through [`Shared`].
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Monotonic generation bumped whenever a video decoder (or `DecodeBridge`) is rebuilt or
 /// replaced so presentation passes (`Direct`, `PlanesPass`) drop stale COM texture caches at once.
@@ -77,6 +78,48 @@ fn vt_direct_allows_format(format: u32) -> bool {
     format & VIDEO_FORMAT_MASK_YUV444 == 0
 }
 
+/// The environment override for the native decoder rungs: exact values `"1"` and `"0"` only.
+pub(super) const NATIVE_DECODER_ENVIRONMENT: &str = "NIGHTJAR_NATIVE_DECODER";
+
+/// The environment's say on the native rungs, tri-state: `"1"` forces them on, `"0"` forces
+/// them off, and anything else (unset, empty, or any other value) leaves the choice to the
+/// `native_decoders` setting. Pure so the mapping tests on any host.
+pub(super) fn native_env_override(value: Option<&OsStr>) -> Option<bool> {
+    match value {
+        Some(value) if value == OsStr::new("1") => Some(true),
+        Some(value) if value == OsStr::new("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// Runs `read` at most once across calls sharing `cell` and returns the cached value
+/// thereafter: the pure core of the environment override's caching, testable with a counting
+/// source. Only the environment part is cached; the setting resolves per stream.
+fn native_env_cached(cell: &OnceLock<Option<bool>>, read: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    *cell.get_or_init(read)
+}
+
+/// The process's cached environment override for the native rungs (read once, like the old
+/// env-only switch): `Some(true)`/`Some(false)` force the rungs on/off, `None` defers to
+/// the setting.
+fn native_env_override_cached() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    native_env_cached(&OVERRIDE, || {
+        native_env_override(std::env::var_os(NATIVE_DECODER_ENVIRONMENT).as_deref())
+    })
+}
+
+/// One stream's native-rung verdict: the environment override when it speaks, else the
+/// `native_decoders` setting the decoder was built with.
+pub(super) fn resolve_native_decoders(env_override: Option<bool>, setting: bool) -> bool {
+    env_override.unwrap_or(setting)
+}
+
+/// Whether the native rungs may open for a stream built with `setting` (`Decoder::native_decoders`).
+pub(super) fn native_decoders_enabled(setting: bool) -> bool {
+    resolve_native_decoders(native_env_override_cached(), setting)
+}
+
 /// Decodes with FFmpeg on the session's decoder thread.
 pub struct Decoder {
     pub shared: Arc<Shared>,
@@ -86,6 +129,9 @@ pub struct Decoder {
     setup: Option<VideoSetup>,
     pyrowave: Option<super::pyrowave::Pyrowave>,
     early: bool,
+    /// The `native_decoders` setting: the built-in hardware decoders may replace FFmpeg
+    /// where a rung can run (still subject to the `NIGHTJAR_NATIVE_DECODER` override).
+    native_decoders: bool,
     /// The renderer's GPU device when PyroWave is to be decoded on the GPU (`pyrowave_decoder = gpu`).
     gpu: Option<GpuDevice>,
     /// The presenter imports VAAPI pictures as DMA-BUFs (`crate::dmabuf`).
@@ -159,21 +205,21 @@ pub struct Decoder {
     /// note is re-entered on fallback setups, so it must not repeat).
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     vt_direct_444_noted: bool,
-    /// Native Vulkan Video H.264 decoder (bypasses FFmpeg; `NIGHTJAR_NATIVE_DECODER=1` only).
+    /// Native Vulkan Video H.264 decoder (bypasses FFmpeg; only when native decoders are enabled).
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     vk_direct: Option<vk_direct::VkDirect>,
     /// Native Vulkan video failed or was refused for this stream: fall back to FFmpeg for the
     /// remainder of the stream (sticky, like `vt_direct_refused`).
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     vk_refused: bool,
-    /// Native D3D12VA H.264 decoder (bypasses FFmpeg; `NIGHTJAR_NATIVE_DECODER=1` only, Windows).
+    /// Native D3D12VA H.264 decoder (bypasses FFmpeg; only when native decoders are enabled, Windows).
     #[cfg(windows)]
     d3d12_direct: Option<d3d12_direct::D3d12Direct>,
     /// Native D3D12VA failed or was refused for this stream: fall back to FFmpeg for the
     /// remainder of the stream (sticky, like `vk_refused`).
     #[cfg(windows)]
     d3d12_refused: bool,
-    /// Native V4L2 M2M H.264/HEVC decoder (bypasses FFmpeg; `NIGHTJAR_NATIVE_DECODER=1` only, Linux).
+    /// Native V4L2 M2M H.264/HEVC decoder (bypasses FFmpeg; only when native decoders are enabled, Linux).
     #[cfg(target_os = "linux")]
     v4l2_direct: Option<v4l2_direct::V4l2Direct>,
     /// Native V4L2 failed or was refused for this stream: fall back to FFmpeg for the
@@ -201,6 +247,7 @@ impl Decoder {
             setup: None,
             pyrowave: None,
             early: false,
+            native_decoders: false,
             gpu: None,
             dmabuf: false,
             kms_planes: false,
@@ -653,6 +700,13 @@ impl Decoder {
         self
     }
 
+    /// The built-in hardware decoders may replace FFmpeg where a native rung can run
+    /// (`Settings::native_decoders`, subject to the `NIGHTJAR_NATIVE_DECODER` override).
+    pub fn with_native_decoders(mut self, native_decoders: bool) -> Self {
+        self.native_decoders = native_decoders;
+        self
+    }
+
     /// VAAPI pictures go to the presenter as DMA-BUFs, which it imports into its textures.
     pub fn with_dmabuf(mut self, dmabuf: bool) -> Self {
         self.dmabuf = dmabuf;
@@ -980,8 +1034,10 @@ impl Decoder {
             self.installed_us = session::now_us();
             return Ok(());
         }
-        // Native D3D12VA (default off, Windows): only `NIGHTJAR_NATIVE_DECODER=1` (the same
-        // switch as the Vulkan rung below), only 8-bit 4:2:0 unpacked H.264 the session
+        // Native D3D12VA (Windows): only when native decoders are enabled (the
+        // `native_decoders` setting, with `NIGHTJAR_NATIVE_DECODER=1` forcing on and `=0`
+        // forcing off — the same switch as the Vulkan rung below), and only for the
+        // 4:2:0 unpacked streams the session
         // opens, and only once the presenter can show its pictures — it waits each
         // lease's fence, opens the shared handle on the presenter D3D11 device and
         // copies slice 0 into the video texture (`upload_d3d12`;
@@ -994,7 +1050,7 @@ impl Decoder {
         #[cfg(windows)]
         {
             use crate::native_decode::Codec as NativeCodec;
-            let env_on = vk_direct::env_on();
+            let native_on = native_decoders_enabled(self.native_decoders);
             let native_codec = match codec_of(setup) {
                 media::Codec::H264 => NativeCodec::H264,
                 media::Codec::Hevc => NativeCodec::Hevc,
@@ -1007,7 +1063,7 @@ impl Decoder {
                 _ => std::ptr::null_mut(),
             };
             if d3d12_direct::rung_eligible(
-                env_on,
+                native_on,
                 native_codec,
                 ten_bit,
                 chroma444,
@@ -1036,7 +1092,7 @@ impl Decoder {
                 self.installed_us = session::now_us();
                 return Ok(());
             }
-            if env_on
+            if native_on
                 && matches!(
                     native_codec,
                     NativeCodec::H264 | NativeCodec::Hevc | NativeCodec::Av1
@@ -1048,19 +1104,19 @@ impl Decoder {
             {
                 if d3d12_direct::d3d12_presenter_wired() {
                     eprintln!(
-                        "nightjar: native D3D12VA decoder requested ({}=1) but this renderer has no Direct3D 11 device to decode beside; falling back to FFmpeg",
-                        vk_direct::ENVIRONMENT
+                        "nightjar: native D3D12VA decoder requested but this renderer has no Direct3D 11 device to decode beside; falling back to FFmpeg"
                     );
                 } else {
                     eprintln!(
-                        "nightjar: native D3D12VA decoder requested ({}=1) but the presenter cannot show native D3D12VA pictures on this platform; falling back to FFmpeg",
-                        vk_direct::ENVIRONMENT
+                        "nightjar: native D3D12VA decoder requested but the presenter cannot show native D3D12VA pictures on this platform; falling back to FFmpeg"
                     );
                 }
             }
         }
-        // Native V4L2 M2M (default off, Linux): only `NIGHTJAR_NATIVE_DECODER=1` (the
-        // same switch as the Vulkan rung below), only 8-bit 4:2:0 unpacked H.264/HEVC
+        // Native V4L2 M2M (Linux): only when native decoders are enabled (the
+        // `native_decoders` setting, with `NIGHTJAR_NATIVE_DECODER=1` forcing on and `=0`
+        // forcing off — the same switch as the Vulkan rung below), and only for 8-bit
+        // 4:2:0 unpacked H.264/HEVC
         // (the session opens no other codec — AV1 refuses visibly below — and the EGL
         // importer takes NV12 layers only, so 10-bit P010 refuses visibly too), only
         // when a probe finds a V4L2 decoder node offering the codec, and only once the
@@ -1074,7 +1130,7 @@ impl Decoder {
         #[cfg(target_os = "linux")]
         {
             use crate::native_decode::Codec as NativeCodec;
-            let env_on = v4l2_direct::env_on();
+            let native_on = native_decoders_enabled(self.native_decoders);
             let native_codec = match codec_of(setup) {
                 media::Codec::H264 => NativeCodec::H264,
                 media::Codec::Hevc => NativeCodec::Hevc,
@@ -1082,7 +1138,7 @@ impl Decoder {
             };
             let ten_bit = setup.format & VIDEO_FORMAT_MASK_10BIT != 0;
             let chroma444 = setup.format & VIDEO_FORMAT_MASK_YUV444 != 0;
-            let device_found = env_on
+            let device_found = native_on
                 && matches!(native_codec, NativeCodec::H264 | NativeCodec::Hevc)
                 && !ten_bit
                 && !chroma444
@@ -1091,7 +1147,7 @@ impl Decoder {
                 && self.dmabuf
                 && v4l2_direct::probe_found(native_codec);
             if v4l2_direct::rung_eligible(
-                env_on,
+                native_on,
                 native_codec,
                 ten_bit,
                 chroma444,
@@ -1117,21 +1173,18 @@ impl Decoder {
                 self.installed_us = session::now_us();
                 return Ok(());
             }
-            if env_on && !self.v4l2_refused && setup.chroma_packing == 0 && !chroma444 {
+            if native_on && !self.v4l2_refused && setup.chroma_packing == 0 && !chroma444 {
                 if native_codec == NativeCodec::Av1 {
                     eprintln!(
-                        "nightjar: native V4L2 decoder requested ({}=1) but AV1 is not supported by it (H.264/HEVC only); falling back to FFmpeg",
-                        v4l2_direct::ENVIRONMENT
+                        "nightjar: native V4L2 decoder requested but AV1 is not supported by it (H.264/HEVC only); falling back to FFmpeg"
                     );
                 } else if ten_bit {
                     eprintln!(
-                        "nightjar: native V4L2 decoder requested ({}=1) but this stream is 10-bit and the DMA-BUF importer takes NV12 pictures only; falling back to FFmpeg",
-                        v4l2_direct::ENVIRONMENT
+                        "nightjar: native V4L2 decoder requested but this stream is 10-bit and the DMA-BUF importer takes NV12 pictures only; falling back to FFmpeg"
                     );
                 } else if !self.dmabuf {
                     eprintln!(
-                        "nightjar: native V4L2 decoder requested ({}=1) but this renderer does not import DMA-BUF pictures ({}); falling back to FFmpeg",
-                        v4l2_direct::ENVIRONMENT,
+                        "nightjar: native V4L2 decoder requested but this renderer does not import DMA-BUF pictures ({}); falling back to FFmpeg",
                         if v4l2_direct::presenter_wired() {
                             "the GPU renderer has no EGL DMA-BUF import"
                         } else {
@@ -1140,18 +1193,18 @@ impl Decoder {
                     );
                 } else if !matches!(self.hardware, Hardware::Auto(..)) {
                     eprintln!(
-                        "nightjar: native V4L2 decoder requested ({}=1) but a specific hardware decoder was requested, which the native rung does not override; falling back to FFmpeg",
-                        v4l2_direct::ENVIRONMENT
+                        "nightjar: native V4L2 decoder requested but a specific hardware decoder was requested, which the native rung does not override; falling back to FFmpeg"
                     );
                 } else if !device_found {
                     eprintln!(
-                        "nightjar: native V4L2 decoder requested ({}=1) but no V4L2 M2M decoder node offers this codec as NV12; falling back to FFmpeg",
-                        v4l2_direct::ENVIRONMENT
+                        "nightjar: native V4L2 decoder requested but no V4L2 M2M decoder node offers this codec as NV12; falling back to FFmpeg"
                     );
                 }
             }
         }
-        // Native Vulkan Video (default off): only `NIGHTJAR_NATIVE_DECODER=1`, unpacked
+        // Native Vulkan Video: only when native decoders are enabled (the
+        // `native_decoders` setting, with `NIGHTJAR_NATIVE_DECODER=1` forcing on and `=0`
+        // forcing off), for unpacked
         // 4:2:0 H.264/HEVC/AV1 at 8 or 10 bits — 10-bit is admitted wherever the presenter
         // matrix accepts the session's two-plane depth (`vk_direct::rung_eligible` no
         // longer gates on depth; the session probe refuses visibly where the driver does
@@ -1164,7 +1217,7 @@ impl Decoder {
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             use crate::native_decode::Codec as NativeCodec;
-            let env_on = vk_direct::env_on();
+            let native_on = native_decoders_enabled(self.native_decoders);
             let native_codec = match codec_of(setup) {
                 media::Codec::H264 => NativeCodec::H264,
                 media::Codec::Hevc => NativeCodec::Hevc,
@@ -1181,7 +1234,7 @@ impl Decoder {
                 _ => std::ptr::null_mut(),
             };
             if vk_direct::rung_eligible(
-                env_on,
+                native_on,
                 native_codec,
                 ten_bit,
                 chroma444,
@@ -1210,7 +1263,7 @@ impl Decoder {
                 self.installed_us = session::now_us();
                 return Ok(());
             }
-            if env_on
+            if native_on
                 && supported
                 && !chroma444
                 && setup.chroma_packing == 0
@@ -1218,13 +1271,11 @@ impl Decoder {
             {
                 if vk_direct::presenter_wired() {
                     eprintln!(
-                        "nightjar: native Vulkan video decoder requested ({}=1) but this renderer has no GPU Vulkan device to decode on; falling back to FFmpeg",
-                        vk_direct::ENVIRONMENT
+                        "nightjar: native Vulkan video decoder requested but this renderer has no GPU Vulkan device to decode on; falling back to FFmpeg"
                     );
                 } else {
                     eprintln!(
-                        "nightjar: native Vulkan video decoder requested ({}=1) but the presenter cannot sample native Vulkan pictures on this platform; falling back to FFmpeg",
-                        vk_direct::ENVIRONMENT
+                        "nightjar: native Vulkan video decoder requested but the presenter cannot sample native Vulkan pictures on this platform; falling back to FFmpeg"
                     );
                 }
             }
@@ -1519,6 +1570,15 @@ mod tests;
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
+
+    #[test]
+    fn native_decoders_default_off_and_the_builder_sets_them() {
+        let shared = Shared::new(Arc::new(|| {}), 8);
+        let decoder = Decoder::new(shared.clone(), Hardware::None);
+        assert!(!decoder.native_decoders, "native decoders are off until the setting is wired in");
+        let decoder = Decoder::new(shared, Hardware::None).with_native_decoders(true);
+        assert!(decoder.native_decoders, "the builder stores the setting for the rungs' resolver");
+    }
 
     #[test]
     fn decoder_cleanup_drains_frames_and_pacer_backlog() {

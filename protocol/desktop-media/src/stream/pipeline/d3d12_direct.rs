@@ -1,4 +1,5 @@
-//! Native D3D12VA (H.264/HEVC/AV1) pipeline driver (`NIGHTJAR_NATIVE_DECODER=1` only,
+//! Native D3D12VA (H.264/HEVC/AV1) pipeline driver (only when native decoders are
+//! enabled — the `native_decoders` setting, with `NIGHTJAR_NATIVE_DECODER` overriding;
 //! Windows): the synchronous counterpart of `vk_direct` — access units go through Phase
 //! 1's parser into the Phase 3 `d3d12_decode` session, and each decoded picture is queued
 //! as [`Picture::D3d12Video`] with its output lease. The session opens lazily on the
@@ -63,8 +64,9 @@ pub(super) fn d3d12_presenter_wired() -> bool {
     cfg!(windows) && UPLOAD_D3D12_WIRED
 }
 
-/// The native rung's pure gate: env on (the shared `NIGHTJAR_NATIVE_DECODER` switch,
-/// `vk_direct::env_on`), one of the codecs the session opens, a depth the session
+/// The native rung's pure gate: native decoders on (the shared resolver,
+/// `pipeline::native_decoders_enabled`: the `native_decoders` setting, overridden by
+/// `NIGHTJAR_NATIVE_DECODER`), one of the codecs the session opens, a depth the session
 /// presents (8-bit for every codec; 10-bit only for HEVC/AV1, whose P010 pictures the
 /// presenter shows — 10-bit H.264 and any 12-bit stream the setup flags as 10-bit are
 /// refused at the session open below and fall back stickily), not 4:4:4, unpacked, not
@@ -72,7 +74,7 @@ pub(super) fn d3d12_presenter_wired() -> bool {
 /// presenter D3D11 device.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rung_eligible(
-    env_on: bool,
+    native_on: bool,
     codec: Codec,
     ten_bit: bool,
     chroma444: bool,
@@ -80,7 +82,7 @@ pub(super) fn rung_eligible(
     refused: bool,
     presenter_ready: bool,
 ) -> bool {
-    env_on
+    native_on
         && matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1)
         && (!ten_bit || matches!(codec, Codec::Hevc | Codec::Av1))
         && !chroma444
