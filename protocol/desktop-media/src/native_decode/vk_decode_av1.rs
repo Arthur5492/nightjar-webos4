@@ -1,8 +1,8 @@
 //! Phase 2 AV1 of the native FFmpeg-free desktop decoders: a standalone native AV1
 //! Vulkan Video decode session (`VK_KHR_video_decode_queue` + `VK_KHR_video_decode_av1`)
 //! fed by Phase 1's `av1::Av1Parser` (`Av1PictureInfo`). It mirrors `vk_decode`'s
-//! H.264 / `vk_decode_hevc`'s HEVC session shape — probe, DPB/output pools,
-//! distinct-output leasing, timeline submits — and hands out the same
+//! H.264 / `vk_decode_hevc`'s HEVC session shape â€” probe, DPB/output pools,
+//! distinct-output leasing, timeline submits â€” and hands out the same
 //! `vk_decode::OutputLease`/`DecodedPicture` types, so the presenter's in-place
 //! sampling (`Planes::sample_vk_image`, Linux) works unchanged.
 //!
@@ -18,7 +18,7 @@
 //!
 //! # Ash 0.38 `StdVideoDecodeAV1*` audit (field-by-field against the mirrors)
 //!
-//! `StdVideoAV1SequenceHeader` is fully covered by `Av1SeqParams` as-is —
+//! `StdVideoAV1SequenceHeader` is fully covered by `Av1SeqParams` as-is â€”
 //! flags, profile, size bits, `max_frame_*_minus_1` (mirror stores +1),
 //! frame-id lengths, order-hint bits, forced-tools fields, `pColorConfig`
 //! (all fields) and `pTimingInfo`. It carries **no operating-point array and
@@ -27,10 +27,10 @@
 //! decoder-model sequences are already rejected by `av1.rs`'s panic guard.
 //!
 //! `StdVideoDecodeAV1PictureInfo` needed the Phase-1 mirror widened (all from
-//! cros fields the parser already parses — see `types.rs`/`av1.rs`): the misc
+//! cros fields the parser already parses â€” see `types.rs`/`av1.rs`): the misc
 //! picture flags (`use_superres`, filter/motion switchables, `reference_select`,
 //! `skip_mode_present`, `delta_q/lf_*`, segmentation and loop-restoration
-//! flags, `buffer_removal_time_present_flag` — the std struct carries only the
+//! flags, `buffer_removal_time_present_flag` â€” the std struct carries only the
 //! flag), `interpolation_filter`/`TxMode`/`SkipModeFrame`/`coded_denom`,
 //! `ref_frame_sign_bias` per reference name, the whole `pQuantization` deltas,
 //! and the `pLoopFilter`/`pSegmentation`/`pCDEF`/`pLoopRestoration`/
@@ -40,7 +40,7 @@
 //! The one std field cros computes but does not expose is `expectedFrameId[8]`
 //! (a local in cros's frame-id check, never stored on its frame header).
 //! Sequences signalling `frame_id_numbers_present_flag` therefore refuse
-//! `BadParams` at open naming `expectedFrameId` — never zero-guessed. With
+//! `BadParams` at open naming `expectedFrameId` â€” never zero-guessed. With
 //! frame ids absent the spec value is all-zero, which is what is sent.
 //!
 //! `StdVideoDecodeAV1ReferenceInfo` per DPB slot comes from this module's
@@ -57,7 +57,7 @@
 //! *data* inside the packed buffer, in raster order.
 //!
 //! The `#[ignore]` GPU test at the bottom mirrors the H.264/HEVC gates and
-//! must not be run on this host either — Vulkan decode execution here is
+//! must not be run on this host either â€” Vulkan decode execution here is
 //! banned for this work (see `vk_decode.rs`'s header).
 
 use std::ffi::CStr;
@@ -79,11 +79,12 @@ use vk::native::{
 use super::types::{Av1FrameInfo, Av1FrameType, Av1PictureInfo, Av1SeqParams};
 use super::vk_decode::{
     DecodedPicture, DeviceGuard, DeviceOwnership, FreeList, OpenSource, OutputLease, OutputMode,
-    PictureSlot, Probe, SemaphoreGuard, SharedDevice, SlotPool, ValidationDiagnostic,
-    VkDecodeError, WAIT, begin_reference_slots, color_range, copy_queue_family,
-    destroy_instance_with_validation, dpb_slot_cap, find_memory_type, make_bitstream_buffer,
-    next_session_generation, output_image_count, plane0_bytes_per_sample, plane0_staging_format,
-    probe_device_general, probe_formats_for_profile, vk_validation_extension_listed,
+    PictureSlot, Probe, SemaphoreGuard, SessionOpenGuard, SessionOpenParts, SharedDevice, SlotPool,
+    ValidationDiagnostic, VkDecodeError, WAIT, begin_reference_slots, color_range,
+    copy_queue_family, destroy_instance_with_validation, dpb_slot_cap, find_memory_type,
+    make_bitstream_buffer, next_session_generation, output_image_count, plane0_bytes_per_sample,
+    plane0_staging_format, probe_device_general, probe_formats_for_profile,
+    vk_validation_extension_listed,
 };
 
 /// Device extensions an owned AV1 session is created with.
@@ -186,7 +187,7 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T> {
 /// The session-parameter checks every open runs first: 8- or 10-bit 4:2:0 (the
 /// presenter samples the two-plane image of that depth; 12-bit and non-420
 /// chroma are refused, never copied), a usable coded extent, a std-mappable
-/// profile, and no frame-id numbers (`expectedFrameId` is not exposed by cros —
+/// profile, and no frame-id numbers (`expectedFrameId` is not exposed by cros â€”
 /// module header).
 fn open_params(params: &Av1SeqParams) -> Result<(vk::Extent2D, u32)> {
     if !matches!(params.bit_depth, 8 | 10)
@@ -250,7 +251,7 @@ fn frame_type_raw(frame_type: Av1FrameType) -> u8 {
 }
 
 /// The std `OrderHints[8]`: the low byte of each tracked slot hint in the
-/// pre-refresh snapshot (`None` — never refreshed — reads 0).
+/// pre-refresh snapshot (`None` â€” never refreshed â€” reads 0).
 fn order_hints_u8(frame: &Av1FrameInfo) -> [u8; 8] {
     std::array::from_fn(|slot| frame.slot_order_hints[slot].map_or(0, |hint| hint as u8))
 }
@@ -887,7 +888,7 @@ fn check_picture_submittable(info: &Av1PictureInfo, au_len: usize) -> Result<()>
         return bad(
             "AV1 show_existing_frame pictures are not submitted to the Vulkan decode \
              queue (StdVideoDecodeAV1PictureInfo carries no show flag and there is no \
-             tile data) — refused visibly",
+             tile data) â€” refused visibly",
         );
     }
     let range = &info.frame.header_obu_range;
@@ -927,7 +928,7 @@ fn pack_av1_bitstream(au: &[u8], info: &Av1PictureInfo, out: &mut Vec<u8>) -> Re
     let frame_header_offset = u32::try_from(out.len()).map_err(|_| VkAv1DecodeError::Overflow)?;
     out.extend_from_slice(header_bytes);
     // Frame-OBU form: the single tile group's range sits inside the header
-    // OBU, so nothing more is packed — tile offsets address the OBU itself.
+    // OBU, so nothing more is packed â€” tile offsets address the OBU itself.
     let embedded = info.tile_groups.len() == 1
         && info.tile_groups[0].obu_range.start >= header_range.start
         && info.tile_groups[0].obu_range.end <= header_range.end;
@@ -1034,7 +1035,7 @@ impl Av1SlotMirror {
     }
 
     /// `reference_name_slot_indices` for `frame`: reference name 0..7
-    /// (LAST..ALTREF) → DPB image, or -1 when that name's AV1 slot was never
+    /// (LAST..ALTREF) â†’ DPB image, or -1 when that name's AV1 slot was never
     /// refreshed. Read-only.
     pub fn resolve_ref_names(&self, frame: &Av1FrameInfo) -> [i32; 7] {
         std::array::from_fn(|name| {
@@ -1058,9 +1059,9 @@ impl Av1SlotMirror {
     /// The DPB image the current picture should be set up into: the lowest
     /// image that is neither a current reference nor held by a non-refreshed
     /// slot (an image only refreshed slots name is reused). A picture that
-    /// refreshes nothing still needs a reconstructed picture image — every
+    /// refreshes nothing still needs a reconstructed picture image â€” every
     /// decode operation requires `pSetupReferenceSlot` and drivers may use it
-    /// as temporary storage — so it takes any image no AV1 slot names (the
+    /// as temporary storage â€” so it takes any image no AV1 slot names (the
     /// session reserves one more image than there are slots, so one always
     /// exists). `Err(DpbExhausted)` when every image is still a live
     /// reference. Read-only.
@@ -1523,7 +1524,16 @@ impl Session {
                 (device, video_queue, decode_queue, queue, copy_queue)
             };
             let mem_props = instance.get_physical_device_memory_properties(physical);
-            let std_params = OwnedStdAv1Params::build(params)?;
+            let std_params = match OwnedStdAv1Params::build(params) {
+                Ok(std_params) => std_params,
+                Err(e) => {
+                    if owned {
+                        device.destroy_device(None);
+                        destroy_instance_with_validation(&instance, &mut validation);
+                    }
+                    return Err(e);
+                }
+            };
             // AV1 signals no max DPB: the need is the fixed 8 reference slots
             // (module header) plus one transient image for pictures that refresh
             // nothing but still need a reconstructed-picture DPB image, clamped to
@@ -1709,9 +1719,8 @@ impl Session {
                 session_memory.push(memory);
             }
             if let Some(result) = bind_failed {
-                for memory in session_memory {
-                    let _ = device.free_memory(memory, None);
-                }
+                // Reverse creation order: parameters and session die before the
+                // memory bound into the session is freed.
                 (video_queue.destroy_video_session_parameters_khr)(
                     device.handle(),
                     session_parameters,
@@ -1722,51 +1731,128 @@ impl Session {
                     video_session,
                     ptr::null(),
                 );
+                for memory in session_memory {
+                    let _ = device.free_memory(memory, None);
+                }
                 if owned {
                     device.destroy_device(None);
                     destroy_instance_with_validation(&instance, &mut validation);
                 }
                 return Err(VkAv1DecodeError::Vulkan(result));
             }
-            // Timeline semaphore, command pools, fence.
+            // Timeline semaphore, command pools, fence, bitstream buffer. The
+            // video session/parameters/memory already exist here (and the owned
+            // device/instance), so every handle is recorded into the armed
+            // SessionOpenGuard as it is created: any failure return below runs
+            // its Drop, which destroys exactly what exists, in reverse order.
+            // On success `disarm` transfers ownership to the Session.
+            let mut open_guard = SessionOpenGuard::new(
+                &device,
+                &video_queue,
+                &instance,
+                std::mem::take(&mut validation),
+                owned,
+                video_session,
+                session_parameters,
+                session_memory,
+            );
             let mut type_info =
                 vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-            let semaphore = device.create_semaphore(
+            let semaphore = match device.create_semaphore(
                 &vk::SemaphoreCreateInfo::default().push_next(&mut type_info),
                 None,
-            )?;
-            let pool = device.create_command_pool(
+            ) {
+                Ok(semaphore) => semaphore,
+                Err(e) => return Err(VkAv1DecodeError::Vulkan(e)),
+            };
+            open_guard.record_semaphore(semaphore);
+            let pool = match device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
                     .queue_family_index(queue_family)
                     .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
-            )?;
-            let commands = device.allocate_command_buffers(
+            ) {
+                Ok(pool) => pool,
+                Err(e) => return Err(VkAv1DecodeError::Vulkan(e)),
+            };
+            open_guard.record_pool(pool);
+            let commands = match device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(1),
-            )?[0];
+            ) {
+                Ok(buffers) => match buffers.first() {
+                    Some(&commands) => commands,
+                    None => {
+                        return unsupported(
+                            "the driver allocated no command buffer for the decode pool",
+                        );
+                    }
+                },
+                Err(e) => return Err(VkAv1DecodeError::Vulkan(e)),
+            };
+            open_guard.record_commands(commands);
             let copy_pool = if copy_family == queue_family {
                 pool
             } else {
-                device.create_command_pool(
+                match device.create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
                         .queue_family_index(copy_family)
                         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                     None,
-                )?
+                ) {
+                    Ok(copy_pool) => copy_pool,
+                    Err(e) => return Err(VkAv1DecodeError::Vulkan(e)),
+                }
             };
-            let copy_commands = device.allocate_command_buffers(
+            open_guard.record_copy_pool(copy_pool);
+            let copy_commands = match device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(copy_pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(1),
-            )?[0];
-            let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            ) {
+                Ok(buffers) => match buffers.first() {
+                    Some(&copy_commands) => copy_commands,
+                    None => {
+                        return unsupported(
+                            "the driver allocated no command buffer for the copy pool",
+                        );
+                    }
+                },
+                Err(e) => return Err(VkAv1DecodeError::Vulkan(e)),
+            };
+            open_guard.record_copy_commands(copy_commands);
+            let fence = match device.create_fence(&vk::FenceCreateInfo::default(), None) {
+                Ok(fence) => fence,
+                Err(e) => return Err(VkAv1DecodeError::Vulkan(e)),
+            };
+            open_guard.record_fence(fence);
             // Bitstream staging buffer (host-visible; packed AU tiles land here).
+            // `make_bitstream_buffer` cleans up its own partial failure.
             let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
-                make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
+                match make_bitstream_buffer(&device, &mem_props, bitstream_capacity) {
+                    Ok(created) => created,
+                    Err(e) => return Err(e.into()),
+                };
+            open_guard.record_bitstream(bitstream_buffer, bitstream_memory, bitstream_mapped);
+            // Every queue object exists: transfer ownership to the Session
+            // (whose Drop and guards own teardown from here). The disarmed
+            // guard's own drop destroys nothing.
+            let SessionOpenParts {
+                validation,
+                session_memory,
+                semaphore,
+                pool,
+                commands,
+                copy_pool,
+                copy_commands,
+                fence,
+                bitstream_buffer,
+                bitstream_memory,
+                bitstream_mapped,
+            } = open_guard.disarm();
             // Ownership transfer (see `vk_decode::Session::open_inner`): the loader
             // entry moves into the device guard for an owned session; a shared
             // session's guard destroys nothing. Output slots share the semaphore guard.
@@ -2044,14 +2130,14 @@ impl Session {
                 }
             };
             if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
-                self.device.free_memory(memory, None);
                 self.device.destroy_image(image, None);
+                let _ = self.device.free_memory(memory, None);
                 return Err(VkAv1DecodeError::Vulkan(e));
             }
             // A reference slot's view must carry VIDEO_DECODE_DPB (VUID 07245) and a
             // destination's VIDEO_DECODE_DST, stated explicitly on the view.
             let mut view_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage);
-            let view = self.device.create_image_view(
+            let view = match self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
@@ -2059,7 +2145,15 @@ impl Session {
                     .subresource_range(color_range())
                     .push_next(&mut view_usage_info),
                 None,
-            )?;
+            ) {
+                Ok(view) => view,
+                Err(e) => {
+                    // Image first, then its bound memory (nothing else owns them yet).
+                    self.device.destroy_image(image, None);
+                    let _ = self.device.free_memory(memory, None);
+                    return Err(VkAv1DecodeError::Vulkan(e));
+                }
+            };
             Ok(PictureSlot {
                 image,
                 memory,
@@ -2383,7 +2477,7 @@ impl Session {
     /// Verification-only readback (the `#[ignore]` gate): copies plane 0 of
     /// `image` into a host-visible linear image and returns its display rows
     /// tightly packed (`display_width` samples per row, 1 byte each at 8-bit,
-    /// 2 at 10-bit — see the H.264 session's copy). Mirrors the HEVC session's
+    /// 2 at 10-bit â€” see the H.264 session's copy). Mirrors the HEVC session's
     /// copy (decode-queue submits).
     pub fn copy_plane0_to_host(&mut self, image: vk::Image) -> Result<Vec<u8>> {
         let (width, height) = (self.coded.width, self.coded.height);
@@ -2739,7 +2833,7 @@ mod tests {
         let entry = mirror.entry(2).expect("the picture refreshed slot 2");
         assert_eq!(entry.ref_frame_sign_bias_mask, 0b0000_0100);
         // A later current frame whose own bias for name 2 is clear still reads
-        // the reference's stored bit — the entry, not the current frame.
+        // the reference's stored bit â€” the entry, not the current frame.
         let mut later = info.frame.clone();
         later.ref_frame_sign_bias = [false; 8];
         assert_eq!(stored_sign_bias(entry.ref_frame_sign_bias_mask, 2), 1);
@@ -2938,7 +3032,7 @@ mod tests {
         assert_eq!(mirror.resolve_ref_names(&key.frame), [dpb0 as i32; 7]);
 
         // Inter (clip AU1): every name resolves to the keyframe image; the
-        // clip refreshes a subset — tweak to refresh slot 0 only and check
+        // clip refreshes a subset â€” tweak to refresh slot 0 only and check
         // only that slot moves, with the pre-refresh snapshot saved.
         inter.frame.refresh_frame_flags = 0b1;
         inter.frame.order_hint = 1;
@@ -3006,7 +3100,7 @@ mod tests {
         // A refreshing picture reuses the refreshed-only image when no image is
         // free: slot 0 -> dpb1 refreshed, everything else -> dpb0, then a
         // picture refreshing only slot 0's holders can take dpb1 only if it
-        // is not a current reference — with names pointing at slot 1 (dpb0)
+        // is not a current reference â€” with names pointing at slot 1 (dpb0)
         // dpb1 is refreshed-only and is reused.
         inter.frame.refresh_frame_flags = 0b1;
         let dpb1 = mirror
@@ -3085,7 +3179,7 @@ mod tests {
     /// and compare the luma hash of the first complete pictures against the
     /// software FFmpeg path (`media::VideoDecoder` with no hardware,
     /// `Codec::Av1`). A device without video decode reports its caps and
-    /// returns — that is a probe result, not a pass. NEVER RUN HERE: this
+    /// returns â€” that is a probe result, not a pass. NEVER RUN HERE: this
     /// host is banned from Vulkan decode execution.
     #[test]
     #[ignore = "needs a GPU with VK_KHR_video_decode_queue + VK_KHR_video_decode_av1; \

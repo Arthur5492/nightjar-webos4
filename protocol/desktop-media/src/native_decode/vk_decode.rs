@@ -875,6 +875,211 @@ pub(super) fn destroy_instance_with_validation(
     }
 }
 
+/// The handles an open has built after its video session exists, handed to
+/// [`Session`] once every creation succeeded (see [`SessionOpenGuard::disarm`]).
+pub(super) struct SessionOpenParts {
+    pub(super) validation: Option<ValidationDiagnostic>,
+    pub(super) session_memory: Vec<vk::DeviceMemory>,
+    pub(super) semaphore: vk::Semaphore,
+    pub(super) pool: vk::CommandPool,
+    pub(super) commands: vk::CommandBuffer,
+    pub(super) copy_pool: vk::CommandPool,
+    pub(super) copy_commands: vk::CommandBuffer,
+    pub(super) fence: vk::Fence,
+    pub(super) bitstream_buffer: vk::Buffer,
+    pub(super) bitstream_memory: vk::DeviceMemory,
+    pub(super) bitstream_mapped: *mut u8,
+}
+
+/// RAII teardown for the open segment between "video session exists" and
+/// "Session constructed": it owns the video session and parameters, their bound
+/// memory, and every queue object created after them (timeline semaphore,
+/// command pools/buffers, fence, bitstream staging buffer), plus the device and
+/// instance for an owned open. While armed, dropping it — on any early return
+/// or panic — destroys exactly the handles recorded so far, in reverse creation
+/// order. [`SessionOpenGuard::disarm`] transfers ownership to the caller (the
+/// `Session` being built, whose own `Drop` then owns teardown) and makes the
+/// guard's later drop a no-op, so nothing is ever destroyed twice.
+pub(super) struct SessionOpenGuard {
+    device: ash::Device,
+    video_queue: ash::khr::video_queue::DeviceFn,
+    instance: ash::Instance,
+    validation: Option<ValidationDiagnostic>,
+    owned: bool,
+    armed: bool,
+    video_session: vk::VideoSessionKHR,
+    session_parameters: vk::VideoSessionParametersKHR,
+    session_memory: Vec<vk::DeviceMemory>,
+    semaphore: vk::Semaphore,
+    pool: vk::CommandPool,
+    commands: vk::CommandBuffer,
+    copy_pool: vk::CommandPool,
+    copy_commands: vk::CommandBuffer,
+    fence: vk::Fence,
+    bitstream_buffer: vk::Buffer,
+    bitstream_memory: vk::DeviceMemory,
+    bitstream_mapped: *mut u8,
+}
+
+impl SessionOpenGuard {
+    pub(super) fn new(
+        device: &ash::Device,
+        video_queue: &ash::khr::video_queue::DeviceFn,
+        instance: &ash::Instance,
+        validation: Option<ValidationDiagnostic>,
+        owned: bool,
+        video_session: vk::VideoSessionKHR,
+        session_parameters: vk::VideoSessionParametersKHR,
+        session_memory: Vec<vk::DeviceMemory>,
+    ) -> Self {
+        Self {
+            device: device.clone(),
+            video_queue: video_queue.clone(),
+            instance: instance.clone(),
+            validation,
+            owned,
+            armed: true,
+            video_session,
+            session_parameters,
+            session_memory,
+            semaphore: vk::Semaphore::null(),
+            pool: vk::CommandPool::null(),
+            commands: vk::CommandBuffer::null(),
+            copy_pool: vk::CommandPool::null(),
+            copy_commands: vk::CommandBuffer::null(),
+            fence: vk::Fence::null(),
+            bitstream_buffer: vk::Buffer::null(),
+            bitstream_memory: vk::DeviceMemory::null(),
+            bitstream_mapped: ptr::null_mut(),
+        }
+    }
+
+    /// Records a created handle. Handles start null, so a failure before the
+    /// next record never destroys (or double-destroys) anything.
+    pub(super) fn record_semaphore(&mut self, semaphore: vk::Semaphore) {
+        self.semaphore = semaphore;
+    }
+
+    pub(super) fn record_pool(&mut self, pool: vk::CommandPool) {
+        self.pool = pool;
+    }
+
+    pub(super) fn record_commands(&mut self, commands: vk::CommandBuffer) {
+        self.commands = commands;
+    }
+
+    pub(super) fn record_copy_pool(&mut self, copy_pool: vk::CommandPool) {
+        self.copy_pool = copy_pool;
+    }
+
+    pub(super) fn record_copy_commands(&mut self, copy_commands: vk::CommandBuffer) {
+        self.copy_commands = copy_commands;
+    }
+
+    pub(super) fn record_fence(&mut self, fence: vk::Fence) {
+        self.fence = fence;
+    }
+
+    pub(super) fn record_bitstream(
+        &mut self,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+        mapped: *mut u8,
+    ) {
+        self.bitstream_buffer = buffer;
+        self.bitstream_memory = memory;
+        self.bitstream_mapped = mapped;
+    }
+
+    /// Transfers every recorded handle to the caller and disarms the guard:
+    /// its subsequent drop destroys nothing (the `Session` under construction
+    /// owns teardown from here, via its own `Drop` and guards).
+    pub(super) fn disarm(&mut self) -> SessionOpenParts {
+        self.armed = false;
+        SessionOpenParts {
+            validation: self.validation.take(),
+            session_memory: std::mem::take(&mut self.session_memory),
+            semaphore: std::mem::replace(&mut self.semaphore, vk::Semaphore::null()),
+            pool: std::mem::replace(&mut self.pool, vk::CommandPool::null()),
+            commands: std::mem::replace(&mut self.commands, vk::CommandBuffer::null()),
+            copy_pool: std::mem::replace(&mut self.copy_pool, vk::CommandPool::null()),
+            copy_commands: std::mem::replace(&mut self.copy_commands, vk::CommandBuffer::null()),
+            fence: std::mem::replace(&mut self.fence, vk::Fence::null()),
+            bitstream_buffer: std::mem::replace(&mut self.bitstream_buffer, vk::Buffer::null()),
+            bitstream_memory: std::mem::replace(
+                &mut self.bitstream_memory,
+                vk::DeviceMemory::null(),
+            ),
+            bitstream_mapped: std::mem::replace(&mut self.bitstream_mapped, ptr::null_mut()),
+        }
+    }
+}
+
+impl Drop for SessionOpenGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // SAFETY: every non-null handle was created on `device` by this open
+        // and is recorded exactly once; destruction runs in reverse creation
+        // order, each handle at most once (nulls are skipped).
+        unsafe {
+            if !self.bitstream_mapped.is_null() {
+                let _ = self.device.unmap_memory(self.bitstream_memory);
+            }
+            if self.bitstream_buffer != vk::Buffer::null() {
+                self.device.destroy_buffer(self.bitstream_buffer, None);
+            }
+            if self.bitstream_memory != vk::DeviceMemory::null() {
+                let _ = self.device.free_memory(self.bitstream_memory, None);
+            }
+            if self.fence != vk::Fence::null() {
+                self.device.destroy_fence(self.fence, None);
+            }
+            if self.copy_commands != vk::CommandBuffer::null()
+                && self.copy_pool != vk::CommandPool::null()
+            {
+                self.device
+                    .free_command_buffers(self.copy_pool, &[self.copy_commands]);
+            }
+            if self.copy_pool != vk::CommandPool::null() && self.copy_pool != self.pool {
+                self.device.destroy_command_pool(self.copy_pool, None);
+            }
+            if self.commands != vk::CommandBuffer::null() && self.pool != vk::CommandPool::null() {
+                self.device
+                    .free_command_buffers(self.pool, &[self.commands]);
+            }
+            if self.pool != vk::CommandPool::null() {
+                self.device.destroy_command_pool(self.pool, None);
+            }
+            if self.semaphore != vk::Semaphore::null() {
+                self.device.destroy_semaphore(self.semaphore, None);
+            }
+            if self.session_parameters != vk::VideoSessionParametersKHR::null() {
+                (self.video_queue.destroy_video_session_parameters_khr)(
+                    self.device.handle(),
+                    self.session_parameters,
+                    ptr::null(),
+                );
+            }
+            if self.video_session != vk::VideoSessionKHR::null() {
+                (self.video_queue.destroy_video_session_khr)(
+                    self.device.handle(),
+                    self.video_session,
+                    ptr::null(),
+                );
+            }
+            for memory in &self.session_memory {
+                let _ = self.device.free_memory(*memory, None);
+            }
+            if self.owned {
+                self.device.destroy_device(None);
+                destroy_instance_with_validation(&self.instance, &mut self.validation);
+            }
+        }
+    }
+}
+
 /// One decoded picture: its DPB `slot` (reference bookkeeping) and the leased output image
 /// holding its pixels. `semaphore_value` duplicates `lease.semaphore_value()` for the
 /// verification readback path; `output_image` duplicates `lease.image()`.
@@ -1679,7 +1884,16 @@ impl Session {
             let mem_props = instance.get_physical_device_memory_properties(physical);
             // Session parameters first: the memory requirements below are queried against
             // the session that carries them.
-            let std_params = OwnedStdParams::build(params)?;
+            let std_params = match OwnedStdParams::build(params) {
+                Ok(std_params) => std_params,
+                Err(e) => {
+                    if owned {
+                        device.destroy_device(None);
+                        destroy_instance_with_validation(&instance, &mut validation);
+                    }
+                    return Err(e);
+                }
+            };
             // Cap at MAX_DPB_SLOTS (60, see its doc): distinct outputs are
             // slots + 2 = 62 at most, strictly below the presenter's 64-image
             // wrap cache, so a huge driver-advertised DPB cannot outgrow it.
@@ -1891,74 +2105,107 @@ impl Session {
             }
             // Timeline semaphore, command pools, fence, bitstream buffer. The
             // video session/parameters/memory already exist here (and the owned
-            // device/instance), so failures return through the match below —
-            // which destroys them in reverse order — instead of leaking through
-            // `?` with no DeviceGuard built yet.
-            let created = (|| -> Result<(
-                vk::Semaphore,
-                vk::CommandPool,
-                vk::CommandBuffer,
-                vk::CommandPool,
-                vk::CommandBuffer,
-                vk::Fence,
-                vk::Buffer,
-                vk::DeviceMemory,
-                *mut u8,
-            )> {
-                // SAFETY: plain Vulkan calls on this open's device.
-                unsafe {
-                    let mut type_info = vk::SemaphoreTypeCreateInfo::default()
-                        .semaphore_type(vk::SemaphoreType::TIMELINE);
-                    let semaphore = device.create_semaphore(
-                        &vk::SemaphoreCreateInfo::default().push_next(&mut type_info),
-                        None,
-                    )?;
-                    let pool = device.create_command_pool(
-                        &vk::CommandPoolCreateInfo::default()
-                            .queue_family_index(queue_family)
-                            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                        None,
-                    )?;
-                    let commands = device.allocate_command_buffers(
-                        &vk::CommandBufferAllocateInfo::default()
-                            .command_pool(pool)
-                            .level(vk::CommandBufferLevel::PRIMARY)
-                            .command_buffer_count(1),
-                    )?[0];
-                    let copy_pool = if copy_family == queue_family {
-                        pool
-                    } else {
-                        device.create_command_pool(
-                            &vk::CommandPoolCreateInfo::default()
-                                .queue_family_index(copy_family)
-                                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                            None,
-                        )?
-                    };
-                    let copy_commands = device.allocate_command_buffers(
-                        &vk::CommandBufferAllocateInfo::default()
-                            .command_pool(copy_pool)
-                            .level(vk::CommandBufferLevel::PRIMARY)
-                            .command_buffer_count(1),
-                    )?[0];
-                    let fence = device.create_fence(&vk::FenceCreateInfo::default(), None)?;
-                    // Bitstream staging buffer (host-visible; packed AU slices).
-                    let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
-                        make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
-                    Ok((
-                        semaphore,
-                        pool,
-                        commands,
-                        copy_pool,
-                        copy_commands,
-                        fence,
-                        bitstream_buffer,
-                        bitstream_memory,
-                        bitstream_mapped,
-                    ))
+            // device/instance), so every handle is recorded into the armed
+            // SessionOpenGuard as it is created: any failure return below runs
+            // its Drop, which destroys exactly what exists, in reverse order.
+            // On success `disarm` transfers ownership to the Session.
+            let mut open_guard = SessionOpenGuard::new(
+                &device,
+                &video_queue,
+                &instance,
+                std::mem::take(&mut validation),
+                owned,
+                video_session,
+                session_parameters,
+                session_memory,
+            );
+            let mut type_info =
+                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let semaphore = match device.create_semaphore(
+                &vk::SemaphoreCreateInfo::default().push_next(&mut type_info),
+                None,
+            ) {
+                Ok(semaphore) => semaphore,
+                Err(e) => return Err(VkDecodeError::Vulkan(e)),
+            };
+            open_guard.record_semaphore(semaphore);
+            let pool = match device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            ) {
+                Ok(pool) => pool,
+                Err(e) => return Err(VkDecodeError::Vulkan(e)),
+            };
+            open_guard.record_pool(pool);
+            let commands = match device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            ) {
+                Ok(buffers) => match buffers.first() {
+                    Some(&commands) => commands,
+                    None => {
+                        return unsupported(
+                            "the driver allocated no command buffer for the decode pool",
+                        );
+                    }
+                },
+                Err(e) => return Err(VkDecodeError::Vulkan(e)),
+            };
+            open_guard.record_commands(commands);
+            let copy_pool = if copy_family == queue_family {
+                pool
+            } else {
+                match device.create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(copy_family)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                ) {
+                    Ok(copy_pool) => copy_pool,
+                    Err(e) => return Err(VkDecodeError::Vulkan(e)),
                 }
-            })();
-            let (
+            };
+            open_guard.record_copy_pool(copy_pool);
+            let copy_commands = match device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(copy_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            ) {
+                Ok(buffers) => match buffers.first() {
+                    Some(&copy_commands) => copy_commands,
+                    None => {
+                        return unsupported(
+                            "the driver allocated no command buffer for the copy pool",
+                        );
+                    }
+                },
+                Err(e) => return Err(VkDecodeError::Vulkan(e)),
+            };
+            open_guard.record_copy_commands(copy_commands);
+            let fence = match device.create_fence(&vk::FenceCreateInfo::default(), None) {
+                Ok(fence) => fence,
+                Err(e) => return Err(VkDecodeError::Vulkan(e)),
+            };
+            open_guard.record_fence(fence);
+            // Bitstream staging buffer (host-visible; packed AU slices land here).
+            // `make_bitstream_buffer` cleans up its own partial failure.
+            let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
+                match make_bitstream_buffer(&device, &mem_props, bitstream_capacity) {
+                    Ok(created) => created,
+                    Err(e) => return Err(e),
+                };
+            open_guard.record_bitstream(bitstream_buffer, bitstream_memory, bitstream_mapped);
+            // Every queue object exists: transfer ownership to the Session
+            // (whose Drop and guards own teardown from here). The disarmed
+            // guard's own drop destroys nothing.
+            let SessionOpenParts {
+                validation,
+                session_memory,
                 semaphore,
                 pool,
                 commands,
@@ -1968,29 +2215,7 @@ impl Session {
                 bitstream_buffer,
                 bitstream_memory,
                 bitstream_mapped,
-            ) = match created {
-                Ok(created) => created,
-                Err(e) => {
-                    (video_queue.destroy_video_session_parameters_khr)(
-                        device.handle(),
-                        session_parameters,
-                        ptr::null(),
-                    );
-                    (video_queue.destroy_video_session_khr)(
-                        device.handle(),
-                        video_session,
-                        ptr::null(),
-                    );
-                    for memory in &session_memory {
-                        let _ = device.free_memory(*memory, None);
-                    }
-                    if owned {
-                        device.destroy_device(None);
-                        destroy_instance_with_validation(&instance, &mut validation);
-                    }
-                    return Err(e);
-                }
-            };
+            } = open_guard.disarm();
             // Ownership transfer: the loader entry (owned opens only) moves into the
             // device guard, which destroys device+instance when its last `Arc` drops —
             // after every leased slot that still needs the device. A shared open's guard
@@ -2277,8 +2502,8 @@ impl Session {
                 }
             };
             if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
-                self.device.free_memory(memory, None);
                 self.device.destroy_image(image, None);
+                let _ = self.device.free_memory(memory, None);
                 return Err(VkDecodeError::Vulkan(e));
             }
             // The view states the usage it is bound for: a reference slot's view must
@@ -2286,7 +2511,7 @@ impl Session {
             // and a decode destination's VIDEO_DECODE_DST, independent of how a driver
             // inherits usage from a mutable/extended-usage image.
             let mut view_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage);
-            let view = self.device.create_image_view(
+            let view = match self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
@@ -2294,7 +2519,15 @@ impl Session {
                     .subresource_range(color_range())
                     .push_next(&mut view_usage_info),
                 None,
-            )?;
+            ) {
+                Ok(view) => view,
+                Err(e) => {
+                    // Image first, then its bound memory (nothing else owns them yet).
+                    self.device.destroy_image(image, None);
+                    let _ = self.device.free_memory(memory, None);
+                    return Err(VkDecodeError::Vulkan(e));
+                }
+            };
             Ok(PictureSlot {
                 image,
                 memory,
@@ -3512,11 +3745,19 @@ pub(super) unsafe fn make_bitstream_buffer(
             }
         };
         if let Err(e) = device.bind_buffer_memory(buffer, memory, 0) {
-            device.free_memory(memory, None);
             device.destroy_buffer(buffer, None);
+            let _ = device.free_memory(memory, None);
             return Err(VkDecodeError::Vulkan(e));
         }
-        let mapped = device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())?;
+        let mapped = match device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        {
+            Ok(mapped) => mapped,
+            Err(e) => {
+                device.destroy_buffer(buffer, None);
+                let _ = device.free_memory(memory, None);
+                return Err(VkDecodeError::Vulkan(e));
+            }
+        };
         Ok((buffer, memory, mapped.cast::<u8>()))
     }
 }
@@ -3862,6 +4103,37 @@ mod tests {
             matches!(open_params(&not420), Err(VkDecodeError::BadParams(_))),
             "10-bit non-4:2:0 refuses"
         );
+    }
+
+    #[test]
+    fn session_open_guard_disarm_transfers_without_teardown() {
+        use ash::vk::Handle as _;
+        // Inert handles: every entry point is the loader's panic stub, so any
+        // Vulkan call from the guard's drop fails this test loudly.
+        let device = unsafe { ash::Device::load_with(|_| ptr::null(), vk::Device::from_raw(0x1)) };
+        let instance =
+            unsafe { ash::Instance::load_with(|_| ptr::null(), vk::Instance::from_raw(0x1)) };
+        let video_queue = ash::khr::video_queue::DeviceFn::load(|_| ptr::null());
+        let mut guard = SessionOpenGuard::new(
+            &device,
+            &video_queue,
+            &instance,
+            None,
+            false,
+            vk::VideoSessionKHR::null(),
+            vk::VideoSessionParametersKHR::null(),
+            Vec::new(),
+        );
+        guard.record_semaphore(vk::Semaphore::from_raw(0x1234));
+        let parts = guard.disarm();
+        assert_eq!(
+            parts.semaphore,
+            vk::Semaphore::from_raw(0x1234),
+            "disarm hands the recorded handle to the caller"
+        );
+        // Disarmed: dropping the guard must not call into the (stub) device —
+        // the Session under construction owns teardown from here.
+        drop(guard);
     }
 
     #[test]
