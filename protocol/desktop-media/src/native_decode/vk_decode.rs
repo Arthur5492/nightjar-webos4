@@ -31,8 +31,8 @@ use vk::native::{
     StdVideoH264SequenceParameterSetVui, StdVideoH264SpsFlags, StdVideoH264SpsVuiFlags,
 };
 
-use super::dpb::{Dpb, DpbError, RefLists};
-use super::types::{CodecParams, ParseError, PictureInfo, SliceKind};
+use super::dpb::{Dpb, DpbError, RefFrame, RefLists};
+use super::types::{CodecParams, ParseError, PictureInfo, RefPicListModification, SliceKind};
 
 /// Device extensions the probe requires, in `vk::String` order of the enable list.
 const EXTENSIONS: [&CStr; 3] = [
@@ -642,32 +642,147 @@ fn listed_slots(lists: &RefLists) -> Vec<usize> {
     listed
 }
 
-/// Makes room for `info`'s allocation without evicting a listed slot: `Dpb::apply_picture`
-/// has no exclude-set, and its allocator evicts the lowest-POC transient, then the
-/// lowest-POC short-term picture — which may be a listed reference when the pool was
-/// clamped to the driver's `max_dpb_slots`. When the pool is full, free the lowest-POC
-/// short-term slot the lists do not name first (the same victim the allocator would
-/// choose among unlisted pictures), so the insert takes the empty slot and every listed
-/// slot survives. Long-term slots are never freed here (the allocator never evicts them
-/// either). When no unlisted short-term victim exists the allocator evicts a transient
-/// (if any) or a listed slot; [`listed_replaced_by_current`] catches the latter before
-/// submit. Pure DPB bookkeeping; no-op unless the pool is full.
-pub(super) fn make_room_for_listed(dpb: &mut Dpb, info: &PictureInfo, listed: &[usize]) {
-    if listed.is_empty() || info.is_idr || dpb.len() < dpb.capacity() {
-        return;
+/// The DPB slots one list's `ref_pic_list_modification` entries name for `info`,
+/// resolved against `all_refs` (every short- and long-term DPB reference) per
+/// H.264 §8.2.4.3 on a frame picture: `pred` starts at the current picture number
+/// and each idc 0/1 entry steps it by `abs_diff_pic_num_minus1 + 1` (modulo
+/// `MaxFrameNum`) to the short-term picture it names, idc 2 names the long-term
+/// picture with that `long_term_pic_num`, idc 3 ends the list. `None` when any
+/// entry cannot be resolved to a slot (unknown idc, over-range step, or a named
+/// picture absent from the DPB): the caller then refuses visibly instead of
+/// guessing a victim. Pure. (Ported from the D3D12 session's identical helper.)
+fn modification_target_slots(
+    mods: &[RefPicListModification],
+    info: &PictureInfo,
+    all_refs: &[RefFrame],
+    max_frame_num: u32,
+) -> Option<Vec<usize>> {
+    let mask = max_frame_num - 1;
+    let mut pred = info.frame_num & mask;
+    let mut targets: Vec<usize> = Vec::new();
+    for modification in mods {
+        match modification.modification_of_pic_nums_idc {
+            0 | 1 => {
+                let diff = modification.abs_diff_pic_num_minus1.checked_add(1)?;
+                if diff > max_frame_num {
+                    return None;
+                }
+                pred = if modification.modification_of_pic_nums_idc == 0 {
+                    pred.wrapping_sub(diff) & mask
+                } else {
+                    pred.wrapping_add(diff) & mask
+                };
+                let slot = all_refs
+                    .iter()
+                    .find(|reference| {
+                        reference.long_term_frame_idx.is_none() && reference.frame_num == pred
+                    })?
+                    .slot;
+                if !targets.contains(&slot) {
+                    targets.push(slot);
+                }
+            }
+            2 => {
+                let slot = all_refs
+                    .iter()
+                    .find(|reference| {
+                        reference.long_term_frame_idx == Some(modification.long_term_pic_num)
+                    })?
+                    .slot;
+                if !targets.contains(&slot) {
+                    targets.push(slot);
+                }
+            }
+            3 => break,
+            _ => return None,
+        }
     }
-    let all = dpb.default_ref_lists(info.frame_num, u32::MAX, 0);
+    Some(targets)
+}
+
+/// Every slot `info`'s slice-header ref-list modifications (L0 and L1) name, or
+/// `None` when any entry cannot be resolved against `all_refs`. Pure.
+fn modification_slots(info: &PictureInfo, all_refs: &[RefFrame]) -> Option<Vec<usize>> {
+    if info.ref_list_modification_l0.is_empty() && info.ref_list_modification_l1.is_empty() {
+        return Some(Vec::new());
+    }
+    let max_frame_num = 1u32
+        .checked_shl(u32::from(info.params.h264.as_ref()?.log2_max_frame_num_minus4) + 4)
+        .filter(|max| *max >= 2)?;
+    let mut slots = modification_target_slots(
+        &info.ref_list_modification_l0,
+        info,
+        all_refs,
+        max_frame_num,
+    )?;
+    for slot in modification_target_slots(
+        &info.ref_list_modification_l1,
+        info,
+        all_refs,
+        max_frame_num,
+    )? {
+        if !slots.contains(&slot) {
+            slots.push(slot);
+        }
+    }
+    Some(slots)
+}
+
+/// Makes room for `info`'s allocation without evicting a protected slot,
+/// mirroring `Dpb::allocate`'s eviction order exactly (`Dpb::apply_picture`
+/// has no exclude-set of its own — the DPB owner is teaching it the same
+/// protection internally, and this caller-side guard stays correct alongside
+/// that, redundant protection being fine where a wrong free is not):
+///
+/// - With a transient occupant present, do nothing: the allocator itself evicts
+///   a transient, which no default list and no modification can name, so every
+///   protected reference survives untouched. Pre-freeing a short-term picture
+///   here would free a still-referenced picture the allocator would have kept.
+/// - With no transient, free the lowest-POC short-term slot that is neither
+///   listed (`listed`) nor named by this picture's ref-list modifications, so
+///   the insert takes the empty slot exactly as the allocator would have chosen.
+/// - With neither a transient nor an unprotected short-term slot (or a
+///   modification that cannot be resolved), refuse with
+///   [`VkDecodeError::ReferenceEvicted`] before any DPB mutation.
+///
+/// Pure DPB bookkeeping; no-op unless the pool is full (an IDR clears the pool
+/// in `apply_picture` regardless).
+pub(super) fn make_room_for_listed(
+    dpb: &mut Dpb,
+    info: &PictureInfo,
+    listed: &[usize],
+) -> Result<()> {
+    if info.is_idr || dpb.len() < dpb.capacity() {
+        return Ok(());
+    }
+    let all = dpb.default_ref_lists(info.frame_num, u32::MAX, u32::MAX);
+    if dpb.len() > all.l0.len() {
+        // Occupied slots beyond every short-/long-term reference are transients:
+        // `Dpb::allocate` evicts one before any short-term picture, so no
+        // listed or modification-targeted reference can be replaced.
+        return Ok(());
+    }
+    let mut protected: Vec<usize> = listed.to_vec();
+    for slot in modification_slots(info, &all.l0).ok_or(VkDecodeError::ReferenceEvicted)? {
+        if !protected.contains(&slot) {
+            protected.push(slot);
+        }
+    }
     let victim = all
         .l0
         .iter()
         .filter(|reference| {
-            reference.long_term_frame_idx.is_none() && !listed.contains(&reference.slot)
+            reference.long_term_frame_idx.is_none() && !protected.contains(&reference.slot)
         })
         .min_by_key(|reference| reference.poc);
-    if let Some(victim) = victim
-        && dpb.slot_of(victim.frame_num) == Some(victim.slot)
-    {
-        dpb.free(victim.frame_num);
+    let Some(victim) = victim else {
+        return Err(VkDecodeError::ReferenceEvicted);
+    };
+    let victim = *victim;
+    if dpb.slot_of(victim.frame_num) == Some(victim.slot) && dpb.free(victim.frame_num) {
+        Ok(())
+    } else {
+        Err(VkDecodeError::ReferenceEvicted)
     }
 }
 
@@ -1097,8 +1212,10 @@ pub struct DecodedPicture {
 /// DPB slots are session-owned (`semaphore_guard: None`, destroyed with the session);
 /// output slots carry the session timeline semaphore's guard and are owned by the
 /// [`SlotPool`]/[`OutputLease`] chain, so an output image is destroyed only after its
-/// last lease — never by `Session::drop` under a presenter.
-pub(crate) struct PictureSlot {
+/// last lease — never by `Session::drop` under a presenter. The type is `pub`
+/// because [`OutputLease::slot_handle`] hands it to presenters as a keep-alive
+/// token (its fields stay `pub(super)` internal handles).
+pub struct PictureSlot {
     pub(super) image: vk::Image,
     pub(super) memory: vk::DeviceMemory,
     pub(super) view: vk::ImageView,
@@ -2651,14 +2768,13 @@ impl Session {
                 self.active_reference_pictures
             ));
         }
-        // `apply_picture` has no exclude-set: free an unlisted victim first when the
-        // pool is full so its allocator cannot evict a listed reference, then verify
-        // post-hoc that no listed slot was replaced by the current picture. The DPB
-        // mutation has already happened if the check fires, so it is fatal to the
-        // session (visible fallback), never a silent submit against a wrong reference.
-        // An IDR clears the DPB in `apply_picture`, so the check is skipped for it
-        // (its lists are empty by construction).
-        make_room_for_listed(&mut self.dpb, info, &listed_slots(&lists));
+        // Make room without evicting a protected slot (see `make_room_for_listed`
+        // for the transient-first policy): a refusal propagates fatally before
+        // any DPB mutation, and the post-hoc replaced check below stays as a
+        // redundant guard alongside the DPB's own internal protection. An IDR
+        // clears the DPB in `apply_picture`, so both checks skip it (its lists
+        // are empty by construction).
+        make_room_for_listed(&mut self.dpb, info, &listed_slots(&lists))?;
         let slot_index = self.dpb.apply_picture(info)?;
         if !info.is_idr && listed_replaced_by_current(info, &lists, slot_index) {
             return Err(VkDecodeError::ReferenceEvicted);
@@ -4418,9 +4534,9 @@ mod tests {
     #[test]
     fn make_room_frees_an_unlisted_victim_so_listed_refs_survive() {
         // Capacity-clamped pool (3 slots), full of frames 0..3; the current picture
-        // lists only frame 2. The allocator would evict the lowest-POC short-term
-        // picture — unlisted frame 0 either way — but make_room must free it (and
-        // only it) before the insert, leaving the listed frame 2 in place.
+        // lists only frame 2. With no transient present, make_room must free the
+        // lowest-POC unlisted victim (frame 0) before the insert — the allocator's
+        // own second choice — leaving the listed frame 2 in place.
         let mut dpb = Dpb::new(3, 16);
         for frame_num in 0..3 {
             dpb.apply_picture(&dpb_picture(frame_num, frame_num as i32 * 2))
@@ -4430,7 +4546,7 @@ mod tests {
         let lists = dpb.default_ref_lists(3, 1, 0);
         assert_eq!(lists.l0.len(), 1);
         assert_eq!(lists.l0[0].frame_num, 2, "only the newest is listed");
-        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists));
+        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
         assert_eq!(dpb.slot_of(0), None, "the unlisted victim made room");
         assert!(dpb.slot_of(2).is_some(), "the listed reference survived");
         let slot = dpb.apply_picture(&current).unwrap();
@@ -4442,29 +4558,108 @@ mod tests {
     }
 
     #[test]
-    fn listed_ref_replaced_by_current_is_caught_before_submit() {
-        // Capacity 2, full, and BOTH occupants are listed references: no victim can
-        // make room, so the allocator evicts the lowest-POC listed picture (frame 0)
-        // into the current picture's slot. The post-hoc check must flag it so the
-        // caller refuses (ReferenceEvicted) instead of submitting against the wrong
-        // reference image.
+    fn make_room_prefers_the_transient_victim_the_allocator_would_evict() {
+        // Full pool: a high-POC transient plus two short-term references. The
+        // allocator evicts the transient first regardless of POC, so make_room
+        // must free nothing itself — pre-freeing the lowest-POC short-term
+        // picture (frame 1, the old behaviour) would evict a still-referenced
+        // picture the allocator would have kept.
+        let mut dpb = Dpb::new(3, 16);
+        let mut transient = dpb_picture(0, 100);
+        transient.is_reference = false;
+        transient.nal_ref_idc = 0;
+        dpb.apply_picture(&transient).unwrap();
+        dpb.apply_picture(&dpb_picture(1, 0)).unwrap();
+        dpb.apply_picture(&dpb_picture(2, 2)).unwrap();
+        let current = dpb_picture(3, 6);
+        let lists = dpb.default_ref_lists(3, 1, 0);
+        assert_eq!(lists.l0[0].frame_num, 2, "only frame 2 is listed");
+        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
+        assert!(
+            dpb.slot_of(1).is_some(),
+            "no short-term picture is pre-freed while a transient can go"
+        );
+        let slot = dpb.apply_picture(&current).unwrap();
+        assert_eq!(dpb.slot_of(0), None, "the allocator evicted the transient");
+        assert!(dpb.slot_of(1).is_some() && dpb.slot_of(2).is_some());
+        assert!(!listed_replaced_by_current(&current, &lists, slot));
+    }
+
+    #[test]
+    fn make_room_with_all_short_term_listed_frees_the_transient() {
+        // Every short-term occupant is listed, but a transient is present: the
+        // allocator's transient-first eviction makes room without touching a
+        // listed reference, so make_room succeeds (no ReferenceEvicted).
+        let mut dpb = Dpb::new(3, 16);
+        dpb.apply_picture(&dpb_picture(0, 0)).unwrap();
+        dpb.apply_picture(&dpb_picture(1, 2)).unwrap();
+        let mut transient = dpb_picture(2, 4);
+        transient.is_reference = false;
+        transient.nal_ref_idc = 0;
+        dpb.apply_picture(&transient).unwrap();
+        let current = dpb_picture(3, 6);
+        let lists = dpb.default_ref_lists(3, 2, 0);
+        assert_eq!(lists.l0.len(), 2, "both short-term occupants are listed");
+        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
+        let slot = dpb.apply_picture(&current).unwrap();
+        assert_eq!(dpb.slot_of(2), None, "the transient made room");
+        assert!(dpb.slot_of(0).is_some() && dpb.slot_of(1).is_some());
+        assert!(!listed_replaced_by_current(&current, &lists, slot));
+    }
+
+    #[test]
+    fn make_room_protects_a_ref_list_modification_target() {
+        // No transient; frame 2 is listed, and an L0 modification (idc 0,
+        // abs_diff 3 from the current frame 3) names frame 0 — unlisted but
+        // modification-targeted, so the victim must be frame 1, not frame 0.
+        let mut dpb = Dpb::new(3, 16);
+        for frame_num in 0..3 {
+            dpb.apply_picture(&dpb_picture(frame_num, frame_num as i32 * 2))
+                .unwrap();
+        }
+        let mut current = dpb_picture(3, 6);
+        current.ref_list_modification_l0 = vec![RefPicListModification {
+            modification_of_pic_nums_idc: 0,
+            abs_diff_pic_num_minus1: 2,
+            long_term_pic_num: 0,
+        }];
+        let lists = dpb.default_ref_lists(3, 1, 0);
+        assert_eq!(lists.l0[0].frame_num, 2, "only frame 2 is listed");
+        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)).unwrap();
+        assert_eq!(
+            dpb.slot_of(1),
+            None,
+            "the unprotected short-term victim went"
+        );
+        assert!(dpb.slot_of(0).is_some(), "the modification target survived");
+        assert!(dpb.slot_of(2).is_some(), "the listed reference survived");
+        let slot = dpb.apply_picture(&current).unwrap();
+        assert!(dpb.slot_of(0).is_some() && dpb.slot_of(2).is_some());
+        assert!(!listed_replaced_by_current(&current, &lists, slot));
+    }
+
+    #[test]
+    fn make_room_with_no_safe_victim_refuses_before_any_mutation() {
+        // Capacity 2, full, both occupants listed references, no transient: no
+        // safe victim exists, so make_room refuses with ReferenceEvicted before
+        // `apply_picture` can evict a listed picture into the current slot —
+        // the caller never submits against a replaced reference, and the DPB
+        // is left exactly as it was.
         let mut dpb = Dpb::new(2, 16);
         dpb.apply_picture(&dpb_picture(0, 0)).unwrap();
         dpb.apply_picture(&dpb_picture(1, 2)).unwrap();
         let current = dpb_picture(2, 4);
         let lists = dpb.default_ref_lists(2, 2, 2);
         assert_eq!(lists.l0.len(), 2, "both occupants listed");
-        make_room_for_listed(&mut dpb, &current, &listed_slots(&lists));
-        let slot = dpb.apply_picture(&current).unwrap();
-        assert_eq!(
-            dpb.slot_of(0),
-            None,
-            "frame 0 was evicted into the current slot"
-        );
         assert!(
-            listed_replaced_by_current(&current, &lists, slot),
-            "the evicted listed slot must be reported before any submit"
+            matches!(
+                make_room_for_listed(&mut dpb, &current, &listed_slots(&lists)),
+                Err(VkDecodeError::ReferenceEvicted)
+            ),
+            "no safe victim must refuse fatally"
         );
+        assert_eq!(dpb.len(), 2, "the refusal mutates nothing");
+        assert!(dpb.slot_of(0).is_some() && dpb.slot_of(1).is_some());
     }
 
     #[test]
