@@ -190,6 +190,14 @@ fn open_params(params: &CodecParams) -> Result<(u8, u8, vk::Extent2D, u32)> {
     let h264 = params.h264.as_ref().ok_or(VkDecodeError::BadParams(
         "H.264 session parameters are missing",
     ))?;
+    // The picture info this session builds carries no field flags (a progressive
+    // frame picture has both clear), so field-coded streams are refused visibly
+    // rather than decoded with frame semantics.
+    if !h264.frame_mbs_only_flag || h264.mb_adaptive_frame_field_flag {
+        return Err(VkDecodeError::BadParams(
+            "only progressive frame H.264 opens in Phase 2 (field/MBAFF coding is refused)",
+        ));
+    }
     Ok((
         h264.sps_id,
         h264.pps_id,
@@ -964,6 +972,11 @@ pub(super) struct Probe {
     pub(super) min_bitstream_size_alignment: u64,
     pub(super) std_header_version: u32,
     pub(super) std_header_name: String,
+    /// The driver's own `VkExtensionProperties` answer, passed verbatim as
+    /// `VkVideoSessionCreateInfoKHR::pStdHeaderVersion`: the spec allows NULL (the
+    /// driver then picks its highest), but passing the driver's answer is what
+    /// working Vulkan decode stacks do and keeps every driver on its supported path.
+    pub(super) std_header: vk::ExtensionProperties,
     /// The codec segment's max level idc as answered for the probed profile
     /// (H.264 or H.265, per [`probe_device_general`]'s operation).
     pub(super) codec_max_level_idc: u32,
@@ -1337,14 +1350,18 @@ impl Session {
             // Cap at 62: the presenter wraps at most 64 output images as textures
             // (WRAPPED_LIMIT in vulkan_video/sample.rs), leaving headroom so a
             // huge driver-advertised DPB cannot outgrow the wrap cache.
-            let slots = (params.max_num_ref_frames + 2).clamp(1, probe.max_dpb_slots.max(1).min(62));
+            let slots =
+                (params.max_num_ref_frames + 2).clamp(1, probe.max_dpb_slots.max(1).min(62));
             let active = params
                 .max_num_ref_frames
                 .clamp(1, probe.max_active_reference_pictures.max(1))
                 .min(slots);
+            // The profile chain also goes into every picture image's
+            // `VkVideoProfileListInfoKHR` (VUID-VkImageCreateInfo-usage-04815), so it
+            // lives past the session creation below.
+            let (profile, mut h264_profile) = video_profile(params);
+            let profile = profile.push_next(&mut h264_profile);
             let video_session = {
-                let (profile, mut h264_profile) = video_profile(params);
-                let profile = profile.push_next(&mut h264_profile);
                 let create = vk::VideoSessionCreateInfoKHR::default()
                     .queue_family_index(queue_family)
                     .video_profile(&profile)
@@ -1352,7 +1369,8 @@ impl Session {
                     .max_coded_extent(coded)
                     .reference_picture_format(dpb_props.format)
                     .max_dpb_slots(slots)
-                    .max_active_reference_pictures(active);
+                    .max_active_reference_pictures(active)
+                    .std_header_version(&probe.std_header);
                 let mut session = vk::VideoSessionKHR::null();
                 let result = (video_queue.create_video_session_khr)(
                     device.handle(),
@@ -1622,19 +1640,20 @@ impl Session {
                 mode,
                 format: dpb_props.format,
                 output_format: output_props.format,
-                dpb_create_flags: dpb_props.image_create_flags
-                    | vk::ImageCreateFlags::MUTABLE_FORMAT
-                    | vk::ImageCreateFlags::EXTENDED_USAGE,
+                // Reference images are never viewed in another format: only the
+                // probed must-include flags (FFmpeg likewise leaves DPB-only images
+                // without MUTABLE_FORMAT/EXTENDED_USAGE).
+                dpb_create_flags: dpb_props.image_create_flags,
                 output_create_flags: output_props.image_create_flags
                     | vk::ImageCreateFlags::MUTABLE_FORMAT
                     | vk::ImageCreateFlags::EXTENDED_USAGE,
                 dpb_usage_flags: dpb_props.image_usage_flags
                     & match mode {
-                        OutputMode::Distinct => {
-                            vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
-                                | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-                                | vk::ImageUsageFlags::TRANSFER_SRC
-                        }
+                        // Distinct DPB images only ever serve as reference/setup
+                        // slots; the format was probed for exactly this usage, so
+                        // the bit is present (see `probe_formats_for_profile`).
+                        OutputMode::Distinct => vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR,
+                        // Coincide images are also the output and presented picture.
                         OutputMode::Coincide => {
                             vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
                                 | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
@@ -1661,7 +1680,7 @@ impl Session {
                 bitstream_capacity,
                 min_bitstream_size_alignment: probe.min_bitstream_size_alignment.max(1),
             };
-            session.make_picture_pools(slots, &mem_props, &probe)?;
+            session.make_picture_pools(slots, &mem_props, &probe, &profile)?;
             Ok(session)
         }
     }
@@ -1674,7 +1693,26 @@ impl Session {
         slots: u32,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         probe: &Probe,
+        profile: &vk::VideoProfileInfoKHR<'_>,
     ) -> Result<()> {
+        // A DPB image without the DPB usage would violate
+        // VUID-VkVideoBeginCodingInfoKHR-slotIndex-07245 at the first reference bind;
+        // the probe now guarantees the bit, and this refuses visibly if it ever stops.
+        if !self
+            .dpb_usage_flags
+            .contains(vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR)
+        {
+            return unsupported(
+                "the probed DPB picture format does not report VIDEO_DECODE_DPB usage",
+            );
+        }
+        // Reference-slot views must carry the DPB usage (VUID 07245); a coincident
+        // image is also the decode destination, so its single view needs both.
+        let dpb_view_usage = if self.mode == OutputMode::Coincide {
+            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+        } else {
+            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+        };
         // SAFETY: handles made by this session; the transition is fenced and waited here.
         unsafe {
             let mut dpb_images = Vec::new();
@@ -1683,7 +1721,9 @@ impl Session {
                     self.format,
                     self.dpb_create_flags,
                     self.dpb_usage_flags,
+                    dpb_view_usage,
                     mem_props,
+                    profile,
                     None,
                 )?);
             }
@@ -1701,7 +1741,9 @@ impl Session {
                         self.output_format,
                         self.output_create_flags,
                         self.output_usage_flags,
+                        vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
                         mem_props,
+                        profile,
                         Some(Arc::clone(&self.semaphore_guard)),
                     )?));
                 }
@@ -1778,11 +1820,22 @@ impl Session {
         format: vk::Format,
         create_flags: vk::ImageCreateFlags,
         usage: vk::ImageUsageFlags,
+        view_usage: vk::ImageUsageFlags,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
+        profile: &vk::VideoProfileInfoKHR<'_>,
         semaphore_guard: Option<Arc<SemaphoreGuard>>,
     ) -> Result<PictureSlot> {
+        debug_assert!(
+            usage.contains(view_usage),
+            "a picture view's usage is a subset of its image's"
+        );
         // SAFETY: plain Vulkan calls on this session's device.
         unsafe {
+            // Every image used as a video picture must carry the profile it belongs
+            // to (VUID-VkImageCreateInfo-usage-04815); drivers look the profile up to
+            // pick their decode paths, and an unprofiled image is undefined there.
+            let mut profile_list =
+                vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
             let info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(format)
@@ -1798,7 +1851,8 @@ impl Session {
                 .usage(usage)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
-                .flags(create_flags);
+                .flags(create_flags)
+                .push_next(&mut profile_list);
             let image = self.device.create_image(&info, None)?;
             let requirements = self.device.get_image_memory_requirements(image);
             let Some(memory_type) = find_memory_type(
@@ -1826,12 +1880,18 @@ impl Session {
                 self.device.destroy_image(image, None);
                 return Err(VkDecodeError::Vulkan(e));
             }
+            // The view states the usage it is bound for: a reference slot's view must
+            // carry VIDEO_DECODE_DPB (VUID-VkVideoBeginCodingInfoKHR-slotIndex-07245)
+            // and a decode destination's VIDEO_DECODE_DST, independent of how a driver
+            // inherits usage from a mutable/extended-usage image.
+            let mut view_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage);
             let view = self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(format)
-                    .subresource_range(color_range()),
+                    .subresource_range(color_range())
+                    .push_next(&mut view_usage_info),
                 None,
             )?;
             Ok(PictureSlot {
@@ -1970,8 +2030,10 @@ impl Session {
         }
         for (index, reference) in references.iter().enumerate() {
             let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeH264ReferenceInfoFlags>() };
-            flags.set_top_field_flag(1);
-            flags.set_bottom_field_flag(1);
+            // Frame pictures: both field flags stay clear. Setting both would tell the
+            // driver this entry is a complementary field pair (it then counts as two
+            // active reference pictures and is read with field semantics), while our
+            // DPB slots are whole frames.
             flags.set_used_for_long_term_reference(u32::from(
                 reference.long_term_frame_idx.is_some(),
             ));
@@ -2003,27 +2065,35 @@ impl Session {
         // for display (Distinct only; open refuses Coincide above).
         let dpb_resource = self.picture_resource(&self.dpb_images[slot_index]);
         let output_resource = self.picture_resource(&output_slot);
-        // The setup slot carries the current picture's reference info in its pNext
-        // chain (long-term state read back after `apply_picture`), as the reference
-        // slots above carry theirs.
-        let setup_reference = info.is_reference.then(|| {
-            build_setup_reference_info(
-                info.frame_num,
-                info.poc,
-                info.delta_poc_bottom,
-                self.dpb.is_long_term_pinned(info.frame_num),
-            )
-        });
-        let setup_dpb_slot_info = setup_reference.as_ref().map(|reference| {
-            vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(reference)
-        });
-        let mut setup_slot = info.is_reference.then(|| {
-            vk::VideoReferenceSlotInfoKHR::default()
-                .slot_index(slot_index as i32)
-                .picture_resource(&dpb_resource)
-        });
-        if let (Some(slot), Some(slot_info)) = (setup_slot.as_mut(), setup_dpb_slot_info.as_ref()) {
-            slot.p_next = ptr::from_ref(slot_info).cast_mut().cast();
+        // `vkCmdDecodeVideoKHR` requires pSetupReferenceSlot whenever `maxDpbSlots > 0`,
+        // even for a picture the bitstream does not mark as a reference (the slot then
+        // serves only reconstruction), and always wants the reconstructed picture's
+        // reference info chained. The slot is activated only when the codec semantics
+        // request reference picture setup (is_reference, from nal_ref_idc).
+        let setup_reference = build_setup_reference_info(
+            info.frame_num,
+            info.poc,
+            info.delta_poc_bottom,
+            info.is_reference && self.dpb.is_long_term_pinned(info.frame_num),
+        );
+        let setup_dpb_slot_info =
+            vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(&setup_reference);
+        let mut setup_slot = vk::VideoReferenceSlotInfoKHR::default()
+            .slot_index(slot_index as i32)
+            .picture_resource(&dpb_resource);
+        setup_slot.p_next = ptr::from_ref(&setup_dpb_slot_info).cast_mut().cast();
+        // The reconstructed picture's resource must be bound in the coding scope before
+        // the decode activates its DPB slot: add it as an inactive reference
+        // (slotIndex -1) unless that slot is already bound active, exactly as working
+        // Vulkan decode stacks do. The decode's own active list stays `reference_slots`.
+        let mut begin_reference_slots = reference_slots.clone();
+        if !begin_reference_slots
+            .iter()
+            .any(|slot| slot.slot_index == slot_index as i32)
+        {
+            let mut inactive = setup_slot;
+            inactive.slot_index = -1;
+            begin_reference_slots.push(inactive);
         }
         let output_image = lease.image();
         let mut pic_flags = unsafe { std::mem::zeroed::<StdVideoDecodeH264PictureInfoFlags>() };
@@ -2055,8 +2125,8 @@ impl Session {
             .reference_slots(&reference_slots)
             .push_next(&mut h264_picture);
         decode_info.dst_picture_resource = output_resource;
-        decode_info.p_setup_reference_slot = setup_slot.as_ref().map_or(ptr::null(), ptr::from_ref);
-        self.submit_decode(&decode_info, &reference_slots)?;
+        decode_info.p_setup_reference_slot = ptr::from_ref(&setup_slot);
+        self.submit_decode(&decode_info, &begin_reference_slots)?;
         let value = self.signalled + 1;
         self.signalled = value;
         self.wait_timeline(value)?;
@@ -2505,8 +2575,8 @@ fn build_setup_reference_info(
     used_for_long_term_reference: bool,
 ) -> StdVideoDecodeH264ReferenceInfo {
     let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeH264ReferenceInfoFlags>() };
-    flags.set_top_field_flag(1);
-    flags.set_bottom_field_flag(1);
+    // A progressive frame picture has both field flags clear (see the reference-slot
+    // builder above); both set would mean an interlaced complementary field pair.
     flags.set_used_for_long_term_reference(u32::from(used_for_long_term_reference));
     flags.set_is_non_existing(0);
     StdVideoDecodeH264ReferenceInfo {
@@ -2676,6 +2746,7 @@ pub(super) unsafe fn probe_device_general(
                     .extension_name_as_c_str()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default(),
+                std_header,
                 codec_max_level_idc,
                 field_offset_granularity,
             },
@@ -2871,8 +2942,19 @@ fn pick_preferred_format(
 ) -> Option<vk::VideoFormatPropertiesKHR<'static>> {
     formats
         .iter()
-        .find(|format| format.format == preferred && format.image_usage_flags.contains(required))
+        .find(|format| {
+            format.format == preferred
+                && picture_image_shape(format)
+                && format.image_usage_flags.contains(required)
+        })
         .map(owned_format_properties)
+}
+
+/// Whether a probed format describes the 2D optimal-tiling images the session and the
+/// presenter create: the spec requires `VkImageCreateInfo` to match the format
+/// properties' `imageType`/`imageTiling`, and every later stage here assumes them.
+fn picture_image_shape(format: &vk::VideoFormatPropertiesKHR<'_>) -> bool {
+    format.image_type == vk::ImageType::TYPE_2D && format.image_tiling == vk::ImageTiling::OPTIMAL
 }
 
 /// [`probe_formats`] for an already-built `profile` (the HEVC/AV1 sessions' open).
@@ -2893,8 +2975,15 @@ pub(super) unsafe fn probe_formats_for_profile(
 > {
     // SAFETY: Caller guarantees `physical` belongs to the fns' instance.
     unsafe {
+        // A DPB format is probed for DPB usage: drivers may omit usages that were not
+        // requested from `imageUsageFlags`, and a DPB image created without the DPB bit
+        // is invalid the moment it is bound as a reference slot (VUID 07245; FFmpeg
+        // queries the same way for the same reason).
+        let dpb_usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
         let dst = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::TRANSFER_SRC;
         let sampled = dst | vk::ImageUsageFlags::SAMPLED;
+        // Coincident images serve as DPB, output and sampled picture at once.
+        let coincide_usage = dpb_usage | sampled;
         // The DPB pick prefers the two-plane format of the profile's depth, then any
         // format carrying the required usage (a DPB image is never presented, so its
         // format may differ) — the full properties ride along (see
@@ -2907,12 +2996,14 @@ pub(super) unsafe fn probe_formats_for_profile(
             formats
                 .iter()
                 .find(|format| {
-                    preferred == Some(format.format) && format.image_usage_flags.contains(required)
+                    preferred == Some(format.format)
+                        && picture_image_shape(format)
+                        && format.image_usage_flags.contains(required)
                 })
                 .or_else(|| {
-                    formats
-                        .iter()
-                        .find(|format| format.image_usage_flags.contains(required))
+                    formats.iter().find(|format| {
+                        picture_image_shape(format) && format.image_usage_flags.contains(required)
+                    })
                 })
                 .map(owned_format_properties)
         };
@@ -2925,10 +3016,10 @@ pub(super) unsafe fn probe_formats_for_profile(
         let coincide_cap =
             decode_flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
         if distinct_cap {
-            let dpb = video_formats_for_profile(instance_fns, physical, profile, dst)?;
+            let dpb = video_formats_for_profile(instance_fns, physical, profile, dpb_usage)?;
             let out = video_formats_for_profile(instance_fns, physical, profile, sampled)?;
             if let (Some(dpb_props), Some(out_props)) =
-                (pick(&dpb, dst), pick_output(&out, sampled))
+                (pick(&dpb, dpb_usage), pick_output(&out, sampled))
             {
                 return Ok(Some((dpb_props, out_props, OutputMode::Distinct)));
             }
@@ -2941,8 +3032,8 @@ pub(super) unsafe fn probe_formats_for_profile(
         }
         if coincide_cap {
             let sampled_formats =
-                video_formats_for_profile(instance_fns, physical, profile, sampled)?;
-            if let Some(props) = pick_output(&sampled_formats, sampled) {
+                video_formats_for_profile(instance_fns, physical, profile, coincide_usage)?;
+            if let Some(props) = pick_output(&sampled_formats, coincide_usage) {
                 return Ok(Some((props, props, OutputMode::Coincide)));
             }
             eprintln!(
@@ -3110,8 +3201,11 @@ mod tests {
         let info = build_setup_reference_info(0x1234, 12, -2, true);
         assert_eq!(info.FrameNum, 0x1234);
         assert_eq!(info.PicOrderCnt, [12, 10]);
-        assert_eq!(info.flags.top_field_flag(), 1);
-        assert_eq!(info.flags.bottom_field_flag(), 1);
+        assert_eq!(
+            (info.flags.top_field_flag(), info.flags.bottom_field_flag()),
+            (0, 0),
+            "a progressive frame picture is not a field pair"
+        );
         assert_eq!(info.flags.used_for_long_term_reference(), 1);
         assert_eq!(info.flags.is_non_existing(), 0);
         let short_term = build_setup_reference_info(3, 4, 0, false);
@@ -3162,6 +3256,9 @@ mod tests {
             let mut p = vk::VideoFormatPropertiesKHR::default();
             p.format = format;
             p.image_usage_flags = usage;
+            // The probe pick also requires the 2D optimal-tiling picture shape.
+            p.image_type = vk::ImageType::TYPE_2D;
+            p.image_tiling = vk::ImageTiling::OPTIMAL;
             p
         };
         let sampled = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR

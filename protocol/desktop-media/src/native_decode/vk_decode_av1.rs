@@ -1025,16 +1025,16 @@ impl Av1SlotMirror {
         dpbs
     }
 
-    /// The DPB image the current picture should be set up into: `None` when
-    /// the picture refreshes nothing, else the lowest image that is neither
-    /// a current reference nor held by a non-refreshed slot (an image only
-    /// refreshed slots name is reused). `Err(DpbExhausted)` when every image
-    /// is still a live reference. Read-only.
-    pub fn allocate(&self, frame: &Av1FrameInfo, refs: &[usize]) -> Result<Option<usize>> {
-        if frame.refresh_frame_flags == 0 {
-            return Ok(None);
-        }
-        let refresh = frame.refresh_frame_flags;
+    /// The DPB image the current picture should be set up into: the lowest
+    /// image that is neither a current reference nor held by a non-refreshed
+    /// slot (an image only refreshed slots name is reused). A picture that
+    /// refreshes nothing still needs a reconstructed picture image — every
+    /// decode operation requires `pSetupReferenceSlot` and drivers may use it
+    /// as temporary storage — so it takes any image no AV1 slot names (the
+    /// session reserves one more image than there are slots, so one always
+    /// exists). `Err(DpbExhausted)` when every image is still a live
+    /// reference. Read-only.
+    pub fn allocate(&self, frame: &Av1FrameInfo, refs: &[usize]) -> Result<usize> {
         let holders = |dpb: usize| -> Vec<usize> {
             self.slots
                 .iter()
@@ -1047,6 +1047,12 @@ impl Av1SlotMirror {
                 })
                 .collect()
         };
+        if frame.refresh_frame_flags == 0 {
+            return (0..self.capacity)
+                .find(|&dpb| holders(dpb).is_empty())
+                .ok_or(VkAv1DecodeError::DpbExhausted);
+        }
+        let refresh = frame.refresh_frame_flags;
         let free = (0..self.capacity).find(|&dpb| !refs.contains(&dpb) && holders(dpb).is_empty());
         let refreshed_only = (0..self.capacity).find(|&dpb| {
             !refs.contains(&dpb)
@@ -1054,7 +1060,6 @@ impl Av1SlotMirror {
                 && holders(dpb).iter().all(|&slot| (refresh >> slot) & 1 == 1)
         });
         free.or(refreshed_only)
-            .map(Some)
             .ok_or(VkAv1DecodeError::DpbExhausted)
     }
 
@@ -1479,16 +1484,20 @@ impl Session {
             };
             let mem_props = instance.get_physical_device_memory_properties(physical);
             let std_params = OwnedStdAv1Params::build(params)?;
-            // AV1 signals no max DPB: the need is the fixed 8 reference
-            // slots (module header), clamped to what the device offers.
-            // Cap at 62: presenter wrap cache holds at most 64 images (see vk_decode).
-            let slots = needed_dpb.clamp(1, probe.max_dpb_slots.max(1).min(62));
+            // AV1 signals no max DPB: the need is the fixed 8 reference slots
+            // (module header) plus one transient image for pictures that refresh
+            // nothing but still need a reconstructed-picture DPB image, clamped to
+            // what the device offers. Cap at 62: presenter wrap cache holds at
+            // most 64 images (see vk_decode).
+            let slots = (needed_dpb + 1).clamp(1, probe.max_dpb_slots.max(1).min(62));
             let active = needed_dpb
                 .clamp(1, probe.max_active_reference_pictures.max(1))
                 .min(slots);
+            // The profile chain also goes into every picture image's
+            // `VkVideoProfileListInfoKHR` (VUID-VkImageCreateInfo-usage-04815).
+            let (profile, mut av1_profile) = video_profile_av1(params)?;
+            let profile = profile.push_next(&mut av1_profile);
             let video_session = {
-                let (profile, mut av1_profile) = video_profile_av1(params)?;
-                let profile = profile.push_next(&mut av1_profile);
                 let create = vk::VideoSessionCreateInfoKHR::default()
                     .queue_family_index(queue_family)
                     .video_profile(&profile)
@@ -1496,7 +1505,8 @@ impl Session {
                     .max_coded_extent(coded)
                     .reference_picture_format(dpb_props.format)
                     .max_dpb_slots(slots)
-                    .max_active_reference_pictures(active);
+                    .max_active_reference_pictures(active)
+                    .std_header_version(&probe.std_header);
                 let mut session = vk::VideoSessionKHR::null();
                 let result = (video_queue.create_video_session_khr)(
                     device.handle(),
@@ -1760,19 +1770,18 @@ impl Session {
                 mode,
                 format: dpb_props.format,
                 output_format: output_props.format,
-                dpb_create_flags: dpb_props.image_create_flags
-                    | vk::ImageCreateFlags::MUTABLE_FORMAT
-                    | vk::ImageCreateFlags::EXTENDED_USAGE,
+                // Reference images are never viewed in another format: only the
+                // probed must-include flags (FFmpeg likewise leaves DPB-only images
+                // without MUTABLE_FORMAT/EXTENDED_USAGE).
+                dpb_create_flags: dpb_props.image_create_flags,
                 output_create_flags: output_props.image_create_flags
                     | vk::ImageCreateFlags::MUTABLE_FORMAT
                     | vk::ImageCreateFlags::EXTENDED_USAGE,
                 dpb_usage_flags: dpb_props.image_usage_flags
                     & match mode {
-                        OutputMode::Distinct => {
-                            vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
-                                | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-                                | vk::ImageUsageFlags::TRANSFER_SRC
-                        }
+                        // Distinct DPB images only serve as reference/setup slots.
+                        OutputMode::Distinct => vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR,
+                        // Coincide images are also the output and sampled picture.
                         OutputMode::Coincide => {
                             vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
                                 | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
@@ -1799,7 +1808,7 @@ impl Session {
                 bitstream_capacity,
                 min_bitstream_size_alignment: probe.min_bitstream_size_alignment.max(1),
             };
-            session.make_picture_pools(slots, &mem_props, &probe)?;
+            session.make_picture_pools(slots, &mem_props, &probe, &profile)?;
             Ok(session)
         }
     }
@@ -1812,7 +1821,25 @@ impl Session {
         slots: u32,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         probe: &Probe,
+        profile: &vk::VideoProfileInfoKHR<'_>,
     ) -> Result<()> {
+        // A DPB image without the DPB usage would violate VUID 07245 at the first
+        // reference bind; the probe guarantees the bit, this refuses visibly if not.
+        if !self
+            .dpb_usage_flags
+            .contains(vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR)
+        {
+            return unsupported(
+                "the probed DPB picture format does not report VIDEO_DECODE_DPB usage",
+            );
+        }
+        // Reference-slot views must carry the DPB usage (VUID 07245); a coincident
+        // image is also the decode destination, so its single view needs both.
+        let dpb_view_usage = if self.mode == OutputMode::Coincide {
+            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+        } else {
+            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+        };
         // SAFETY: handles made by this session; the transition is fenced and
         // waited here.
         unsafe {
@@ -1822,7 +1849,9 @@ impl Session {
                     self.format,
                     self.dpb_create_flags,
                     self.dpb_usage_flags,
+                    dpb_view_usage,
                     mem_props,
+                    profile,
                     None,
                 )?);
             }
@@ -1839,7 +1868,9 @@ impl Session {
                         self.output_format,
                         self.output_create_flags,
                         self.output_usage_flags,
+                        vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
                         mem_props,
+                        profile,
                         Some(Arc::clone(&self.semaphore_guard)),
                     )?));
                 }
@@ -1916,11 +1947,21 @@ impl Session {
         format: vk::Format,
         create_flags: vk::ImageCreateFlags,
         usage: vk::ImageUsageFlags,
+        view_usage: vk::ImageUsageFlags,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
+        profile: &vk::VideoProfileInfoKHR<'_>,
         semaphore_guard: Option<Arc<SemaphoreGuard>>,
     ) -> Result<PictureSlot> {
+        debug_assert!(
+            usage.contains(view_usage),
+            "a picture view's usage is a subset of its image's"
+        );
         // SAFETY: plain Vulkan calls on this session's device.
         unsafe {
+            // Picture images must carry their video profile
+            // (VUID-VkImageCreateInfo-usage-04815).
+            let mut profile_list =
+                vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
             let info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(format)
@@ -1936,7 +1977,8 @@ impl Session {
                 .usage(usage)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
-                .flags(create_flags);
+                .flags(create_flags)
+                .push_next(&mut profile_list);
             let image = self.device.create_image(&info, None)?;
             let requirements = self.device.get_image_memory_requirements(image);
             let Some(memory_type) = find_memory_type(
@@ -1964,12 +2006,16 @@ impl Session {
                 self.device.destroy_image(image, None);
                 return Err(VkAv1DecodeError::Vulkan(e));
             }
+            // A reference slot's view must carry VIDEO_DECODE_DPB (VUID 07245) and a
+            // destination's VIDEO_DECODE_DST, stated explicitly on the view.
+            let mut view_usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage);
             let view = self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(format)
-                    .subresource_range(color_range()),
+                    .subresource_range(color_range())
+                    .push_next(&mut view_usage_info),
                 None,
             )?;
             Ok(PictureSlot {
@@ -2134,20 +2180,29 @@ impl Session {
             chained.p_next = ptr::from_ref(&dpb_slot_infos[index]).cast_mut().cast();
             reference_slots.push(chained);
         }
-        let setup_resource = setup_dpb.map(|dpb| self.picture_resource(&self.dpb_images[dpb]));
-        // The setup slot carries the current picture's reference info in its pNext
-        // chain, as the reference slots above carry theirs.
-        let setup_reference = setup_dpb.map(|_| build_setup_reference_info(&info.frame));
-        let setup_dpb_slot_info = setup_reference.as_ref().map(|reference| {
-            vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(reference)
-        });
-        let mut setup_slot = setup_dpb.map(|dpb| {
-            vk::VideoReferenceSlotInfoKHR::default()
-                .slot_index(dpb as i32)
-                .picture_resource(setup_resource.as_ref().expect("mapped above"))
-        });
-        if let (Some(slot), Some(slot_info)) = (setup_slot.as_mut(), setup_dpb_slot_info.as_ref()) {
-            slot.p_next = ptr::from_ref(slot_info).cast_mut().cast();
+        // `vkCmdDecodeVideoKHR` requires pSetupReferenceSlot whenever
+        // `maxDpbSlots > 0`; the setup DPB image above is always allocated (a
+        // transient one for pictures that refresh nothing). The slot is activated
+        // only if the frame's refresh flags request reference picture setup.
+        let setup_resource = self.picture_resource(&self.dpb_images[setup_dpb]);
+        let setup_reference = build_setup_reference_info(&info.frame);
+        let setup_dpb_slot_info =
+            vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(&setup_reference);
+        let mut setup_slot = vk::VideoReferenceSlotInfoKHR::default()
+            .slot_index(setup_dpb as i32)
+            .picture_resource(&setup_resource);
+        setup_slot.p_next = ptr::from_ref(&setup_dpb_slot_info).cast_mut().cast();
+        // Bind the reconstructed picture's resource in the coding scope as an
+        // inactive reference (slotIndex -1) unless already active (see the H.264
+        // session); the decode activates the DPB slot inside the scope.
+        let mut begin_reference_slots = reference_slots.clone();
+        if !begin_reference_slots
+            .iter()
+            .any(|slot| slot.slot_index == setup_dpb as i32)
+        {
+            let mut inactive = setup_slot;
+            inactive.slot_index = -1;
+            begin_reference_slots.push(inactive);
         }
         let output_resource = self.picture_resource(&output_slot);
         let output_image = lease.image();
@@ -2167,21 +2222,18 @@ impl Session {
             .reference_slots(&reference_slots)
             .push_next(&mut av1_picture);
         decode_info.dst_picture_resource = output_resource;
-        decode_info.p_setup_reference_slot = setup_slot.as_ref().map_or(ptr::null(), ptr::from_ref);
-        self.submit_decode(&decode_info, &reference_slots)?;
+        decode_info.p_setup_reference_slot = ptr::from_ref(&setup_slot);
+        self.submit_decode(&decode_info, &begin_reference_slots)?;
         let value = self.signalled + 1;
         self.signalled = value;
         self.wait_timeline(value)?;
         // The driver now holds the picture in the setup slot: apply the
-        // refresh to the mirror (and learn the render size for readback).
-        if let Some(dpb) = setup_dpb {
-            self.slot_mirror.apply_refresh(&info.frame, dpb);
-        }
+        // refresh to the mirror (a no-op for a picture that refreshes nothing)
+        // and learn the render size for readback.
+        self.slot_mirror.apply_refresh(&info.frame, setup_dpb);
         self.display = (info.frame.render_width, info.frame.render_height);
         Ok(DecodedPicture {
-            // Non-refreshing pictures report slot 0 (unused by the pipeline,
-            // which presents through the lease).
-            slot: setup_dpb.unwrap_or(0),
+            slot: setup_dpb,
             output_image,
             semaphore_value: value,
             lease,
@@ -2805,7 +2857,6 @@ mod tests {
         assert_eq!(mirror.resolve_ref_names(&key.frame), [-1; 7]);
         let dpb0 = mirror
             .allocate(&key.frame, &[])
-            .unwrap()
             .expect("keyframe refreshes");
         mirror.apply_refresh(&key.frame, dpb0);
         for slot in 0..8 {
@@ -2822,7 +2873,6 @@ mod tests {
         assert_eq!(mirror.reference_dpbs(&inter.frame), vec![dpb0]);
         let dpb1 = mirror
             .allocate(&inter.frame, &mirror.reference_dpbs(&inter.frame))
-            .unwrap()
             .expect("slot-0 refresh allocates");
         assert_ne!(
             dpb1, dpb0,
@@ -2852,7 +2902,7 @@ mod tests {
         // An inter picture referencing it (as all names do) and refreshing
         // slot 0 cannot allocate: the setup slot may not alias a reference.
         let mut mirror = Av1SlotMirror::new(1);
-        let dpb0 = mirror.allocate(&key.frame, &[]).unwrap().unwrap();
+        let dpb0 = mirror.allocate(&key.frame, &[]).unwrap();
         mirror.apply_refresh(&key.frame, dpb0);
         inter.frame.refresh_frame_flags = 0b1;
         let refs = mirror.reference_dpbs(&inter.frame);
@@ -2861,28 +2911,41 @@ mod tests {
             mirror.allocate(&inter.frame, &refs),
             Err(VkAv1DecodeError::DpbExhausted)
         );
-        // Refreshing nothing needs no allocation and never exhausts.
+        // Refreshing nothing still needs a reconstructed-picture image, so a pool
+        // whose only image every slot names has none to give...
         inter.frame.refresh_frame_flags = 0;
-        assert_eq!(mirror.allocate(&inter.frame, &refs), Ok(None));
-        // A two-image pool reuses the refreshed-only image when no image is
+        assert_eq!(
+            mirror.allocate(&inter.frame, &refs),
+            Err(VkAv1DecodeError::DpbExhausted)
+        );
+        // ...while a pool with one more image than slots always has one (the
+        // session sizes it that way): the unnamed image is taken.
+        let mut mirror = Av1SlotMirror::new(2);
+        let dpb0 = mirror.allocate(&key.frame, &[]).unwrap();
+        mirror.apply_refresh(&key.frame, dpb0);
+        inter.frame.refresh_frame_flags = 0;
+        assert_eq!(
+            mirror.allocate(&inter.frame, &refs),
+            Ok(1),
+            "a non-refreshing picture takes the unnamed transient image"
+        );
+        mirror.apply_refresh(&inter.frame, 1);
+        assert_eq!(mirror.dpb_of(0), Some(dpb0), "no slot refreshed");
+        // A refreshing picture reuses the refreshed-only image when no image is
         // free: slot 0 -> dpb1 refreshed, everything else -> dpb0, then a
         // picture refreshing only slot 0's holders can take dpb1 only if it
         // is not a current reference — with names pointing at slot 1 (dpb0)
         // dpb1 is refreshed-only and is reused.
-        let mut mirror = Av1SlotMirror::new(2);
-        let dpb0 = mirror.allocate(&key.frame, &[]).unwrap().unwrap();
-        mirror.apply_refresh(&key.frame, dpb0);
         inter.frame.refresh_frame_flags = 0b1;
         let dpb1 = mirror
             .allocate(&inter.frame, &mirror.reference_dpbs(&inter.frame))
-            .unwrap()
             .unwrap();
         mirror.apply_refresh(&inter.frame, dpb1);
         // Names now resolve via slot 1 (dpb0) for LAST if we point it there.
         inter.frame.ref_frame_indices = [1; 7];
         let refs = mirror.reference_dpbs(&inter.frame);
         assert_eq!(refs, vec![dpb0]);
-        let reused = mirror.allocate(&inter.frame, &refs).unwrap().unwrap();
+        let reused = mirror.allocate(&inter.frame, &refs).unwrap();
         assert_eq!(reused, dpb1, "refreshed-only image is reused");
     }
 
