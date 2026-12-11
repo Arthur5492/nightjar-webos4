@@ -596,8 +596,9 @@ impl VideoTexture {
     /// The Linux native Vulkan picture: sampled in place by the presenter's planes
     /// (`Planes::sample_vk_image`, which refuses a picture on another device or of
     /// another shape) and drawn by the plane pass over the RGBA64F texture, with the
-    /// colour constants the picture's metadata gives (8-bit 4:2:0, so no 10-bit or
-    /// packed-chroma flags; the vulkan flag 256 as for Vulkan-video pictures).
+    /// colour constants the picture's metadata gives (8/10-bit 4:2:0 — the ten-bit
+    /// flag bit 4 as for FFmpeg Vulkan-video pictures, no packed-chroma flag; the
+    /// vulkan flag 256 as for Vulkan-video pictures).
     #[cfg(target_os = "linux")]
     fn upload_vk_linux(
         &mut self,
@@ -644,7 +645,11 @@ impl VideoTexture {
             9 | 10 => 2,
             _ => 1,
         };
-        let flags = u32::from(meta.color_range == 2) | (u32::from(hdr) << 1) | (matrix << 2) | 256;
+        let flags = u32::from(meta.color_range == 2)
+            | (u32::from(hdr) << 1)
+            | (matrix << 2)
+            | (u32::from(meta.ten_bit) << 4)
+            | 256;
         let parameters = [
             coded_width,
             coded_height,
@@ -687,7 +692,7 @@ impl VideoTexture {
                     device.cast(),
                     coded_width,
                     coded_height,
-                    false,
+                    meta.ten_bit,
                     false,
                 )
             } {

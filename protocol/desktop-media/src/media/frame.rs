@@ -670,8 +670,8 @@ impl Drop for Frame {
 
 /// Picture metadata for a native Vulkan Video picture: sizes and colour facts the presenter
 /// needs, plus the dynamic HDR metadata of its access unit (`native_decode::hdr`, cheap
-/// because the parser already extracted it). `ten_bit` is always false in the wired rung
-/// (8-bit 4:2:0 only) and carried so the presenter branch is format-shaped like the others.
+/// because the parser already extracted it). `ten_bit` mirrors the session's negotiated
+/// depth (8- or 10-bit 4:2:0); the presenter branch is format-shaped like the others.
 #[derive(Clone, Copy, PartialEq)]
 pub struct VkMeta {
     /// Display size (after SPS cropping): what is shown.
