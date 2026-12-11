@@ -87,9 +87,6 @@ typedef struct {
     aaudio_result_t (*AAudioStream_requestStop)(AAudioStream*);
     aaudio_result_t (*AAudioStream_close)(AAudioStream*);
     aaudio_result_t (*AAudioStream_waitForStateChange)(AAudioStream*, aaudio_stream_state_t, aaudio_stream_state_t*, int64_t);
-    // Optional like waitForStateChange, and absent from libaaudio.so on current Android (no such
-    // symbol in the NDK 27/29 <aaudio/AAudio.h>): dlsym yields NULL and the query answers 0.
-    int32_t (*AAudioStream_getLatencyMillis)(AAudioStream*);
     AudioQueue queue;
     atomic_bool stopped;
     uint32_t rate;
@@ -288,7 +285,6 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeOpenAudio(JNIEnv* en
     AUDIO_FUNCTIONS(AUDIO_LOAD)
 #undef AUDIO_LOAD
     output->AAudioStream_waitForStateChange = dlsym(output->library, "AAudioStream_waitForStateChange");
-    output->AAudioStream_getLatencyMillis = dlsym(output->library, "AAudioStream_getLatencyMillis");
     // API 32: without it AAudio cannot place surround channels, and AudioTrack plays the stream.
     void (*setChannelMask)(AAudioStreamBuilder*, int32_t) = dlsym(output->library, "AAudioStreamBuilder_setChannelMask");
     if (channels != 2 && (!setChannelMask || channelMask <= 0)) goto failed;
@@ -465,18 +461,18 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(JNIEnv* e
 }
 
 // The stream's measured output latency in milliseconds, for the Java side's Bluetooth A/V-sync
-// offset. 0 whenever it is unavailable (no such symbol in libaaudio, no stream, or a non-positive
-// answer): the caller treats 0 as unknown and delays video by nothing. NOTE: this symbol does not
-// exist in public NDK 27/29 headers; the declared signature below is an unverified guess, loaded
-// optionally so a future libaaudio exporting a different ABI under this name is the only risk.
+// offset. Always 0 (unknown) today: there is no AAudio latency query with a published prototype
+// in the NDK 27/29 <aaudio/AAudio.h>, and the caller treats 0 as unknown and delays video by
+// nothing. Do not resolve a same-named symbol under a guessed signature (a future libaaudio
+// could export that name with a different ABI, e.g. a result plus an out-parameter); reintroduce
+// a real query only behind the prototype the target NDK actually declares. The JNI entry stays
+// so the Java side's contract (0 = unmeasured) is unchanged.
 JNIEXPORT jint JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioLatencyMillis(JNIEnv* env, jclass clazz, jlong handle) {
     (void)env;
     (void)clazz;
-    AudioOutput* output = (AudioOutput*)(intptr_t)handle;
-    if (!output || !output->stream || !output->AAudioStream_getLatencyMillis) return 0;
-    int32_t latency = output->AAudioStream_getLatencyMillis(output->stream);
-    return latency > 0 ? latency : 0;
+    (void)handle;
+    return 0;
 }
 
 // The device buffer, sized for hardware xruns only: the callback keeps it full, with silence if it must,
