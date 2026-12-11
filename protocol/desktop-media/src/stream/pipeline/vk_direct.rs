@@ -46,12 +46,21 @@ pub(super) fn env_enabled(value: Option<&OsStr>) -> bool {
     value == Some(OsStr::new("1"))
 }
 
+/// Runs `read` at most once across calls sharing `cell` and returns the cached
+/// value thereafter: the pure core of [`env_on`]'s caching, testable with a
+/// counting source.
+fn env_on_cached(cell: &OnceLock<bool>, read: impl FnOnce() -> bool) -> bool {
+    *cell.get_or_init(read)
+}
+
 /// Whether the environment switches the native rung on, read once and cached
 /// (the `vt_direct_enabled` pattern): the switch is a process-lifetime opt-in,
 /// and re-reading it per call only costs an environment lookup.
 pub(super) fn env_on() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_enabled(std::env::var_os(ENVIRONMENT).as_deref()))
+    env_on_cached(&ENABLED, || {
+        env_enabled(std::env::var_os(ENVIRONMENT).as_deref())
+    })
 }
 
 /// Whether the presenter can sample native Vulkan pictures: the decode session opens on
@@ -255,6 +264,16 @@ fn is_hlg_transfer(transfer: Option<u32>) -> bool {
     transfer == Some(TRANSFER_HLG)
 }
 
+/// Whether an AU with this transfer must refuse on this rung. `session_open` is
+/// deliberately ignored: HLG refuses on every AU, including mid-stream after the
+/// session opened — the pre-hoist code checked HLG only behind
+/// `session.is_none()`, so a mid-stream switch to transfer 18 was silently
+/// presented as SDR/PQ. Pure so the session-open case is unit-testable without a
+/// live Vulkan session.
+fn hlg_refused(transfer: Option<u32>, _session_open: bool) -> bool {
+    is_hlg_transfer(transfer)
+}
+
 /// A decode attempt's failure, normalized across the codec sessions so the
 /// submit tail (counted drop on a full ring, sticky fallback otherwise) is one path.
 enum DecodeFail {
@@ -428,7 +447,10 @@ impl VkDirect {
         // unit, not only while no session exists: a mid-stream VUI switch to
         // HLG must not be silently presented after the session opened
         // (mirroring the D3D12/V4L2 rungs).
-        if is_hlg_transfer(parsed_transfer_characteristics(&parsed)) {
+        if hlg_refused(
+            parsed_transfer_characteristics(&parsed),
+            self.session.is_some(),
+        ) {
             eprintln!("nightjar: HLG native Vulkan pictures are not yet presented; falling back");
             self.shared
                 .counters
@@ -647,10 +669,28 @@ mod tests {
     }
 
     #[test]
-    fn env_on_is_cached_and_stable() {
-        // The environment is read once into a OnceLock (the vt_direct_enabled
-        // pattern); repeated calls return the cached value.
-        assert_eq!(env_on(), env_on());
+    fn env_read_is_cached_after_the_first_read() {
+        use std::cell::Cell;
+        let cell = OnceLock::new();
+        let reads = Cell::new(0u32);
+        assert!(
+            env_on_cached(&cell, || {
+                reads.set(reads.get() + 1);
+                true
+            }),
+            "the first read's value is the cached one"
+        );
+        // A second read must neither run its source nor change the value: this
+        // fails if the caching cell is ever bypassed (the old env_on() ==
+        // env_on() assertion passed either way).
+        assert!(
+            env_on_cached(&cell, || {
+                reads.set(reads.get() + 1);
+                false
+            }),
+            "the cached value survives a later differing source"
+        );
+        assert_eq!(reads.get(), 1, "the environment source ran exactly once");
     }
 
     #[test]
@@ -728,6 +768,31 @@ mod tests {
         assert!(!is_hlg_transfer(Some(16)), "PQ is not HLG");
         assert!(!is_hlg_transfer(Some(1)), "BT.709 SDR is not HLG");
         assert!(!is_hlg_transfer(None), "undescribed transfer is not HLG");
+    }
+
+    #[test]
+    fn hlg_refuses_with_the_session_already_open() {
+        // The regression this pins: mid-stream, after the session opened, an AU
+        // whose VUI switches to transfer 18 must still refuse (sticky FFmpeg
+        // fallback) instead of being presented as SDR/PQ.
+        for session_open in [true, false] {
+            assert!(
+                hlg_refused(Some(TRANSFER_HLG), session_open),
+                "HLG refuses regardless of session state (open={session_open})"
+            );
+            assert!(
+                !hlg_refused(Some(16), session_open),
+                "PQ is not refused (open={session_open})"
+            );
+            assert!(
+                !hlg_refused(Some(1), session_open),
+                "SDR is not refused (open={session_open})"
+            );
+            assert!(
+                !hlg_refused(None, session_open),
+                "undescribed is not refused (open={session_open})"
+            );
+        }
     }
 
     #[test]

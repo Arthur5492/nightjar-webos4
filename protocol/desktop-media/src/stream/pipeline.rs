@@ -1728,4 +1728,24 @@ mod rung_frame_failed_tests {
             |decoder| decoder.d3d12_direct.is_none() && decoder.d3d12_refused,
         );
     }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn v4l2_direct_give_up_falls_back_instead_of_ending_the_stream() {
+        // Linux mirror of the vk/d3d12 tests above: the v4l2 arm of
+        // `frame_failed` is `#[cfg(target_os = "linux")]`, so this only
+        // compiles/runs in the Linux suite.
+        let shared = Shared::new(Arc::new(|| {}), 8);
+        let mut decoder = Decoder::new(shared.clone(), Hardware::None);
+        let setup = rung_setup();
+        decoder.setup(&setup).unwrap();
+        decoder.decoder = None;
+        decoder.v4l2_direct = Some(v4l2_direct::V4l2Direct::new(setup, shared.clone()));
+        assert_run_keeps_rung_then_falls_back(
+            &mut decoder,
+            &shared,
+            |decoder| decoder.v4l2_direct.is_some(),
+            |decoder| decoder.v4l2_direct.is_none() && decoder.v4l2_refused,
+        );
+    }
 }

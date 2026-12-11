@@ -93,13 +93,23 @@ pub(super) fn env_enabled(value: Option<&OsStr>) -> bool {
     value == Some(OsStr::new("1"))
 }
 
+/// Runs `read` at most once across calls sharing `cell` and returns the cached
+/// value thereafter: the pure core of [`env_on`]'s caching, testable with a
+/// counting source.
+#[allow(dead_code)]
+fn env_on_cached(cell: &OnceLock<bool>, read: impl FnOnce() -> bool) -> bool {
+    *cell.get_or_init(read)
+}
+
 /// Whether the environment switches the native rung on, read once and cached
 /// (the `vt_direct_enabled` pattern): the switch is a process-lifetime opt-in,
 /// and re-reading it per call only costs an environment lookup.
 #[allow(dead_code)]
 pub(super) fn env_on() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_enabled(std::env::var_os(ENVIRONMENT).as_deref()))
+    env_on_cached(&ENABLED, || {
+        env_enabled(std::env::var_os(ENVIRONMENT).as_deref())
+    })
 }
 
 /// Whether the presenter can import native V4L2 pictures: `upload_v4l2` in the
@@ -669,10 +679,28 @@ mod tests {
     }
 
     #[test]
-    fn env_on_is_cached_and_stable() {
-        // The environment is read once into a OnceLock (the vt_direct_enabled
-        // pattern); repeated calls return the cached value.
-        assert_eq!(env_on(), env_on());
+    fn env_read_is_cached_after_the_first_read() {
+        use std::cell::Cell;
+        let cell = OnceLock::new();
+        let reads = Cell::new(0u32);
+        assert!(
+            env_on_cached(&cell, || {
+                reads.set(reads.get() + 1);
+                true
+            }),
+            "the first read's value is the cached one"
+        );
+        // A second read must neither run its source nor change the value: this
+        // fails if the caching cell is ever bypassed (the old env_on() ==
+        // env_on() assertion passed either way).
+        assert!(
+            env_on_cached(&cell, || {
+                reads.set(reads.get() + 1);
+                false
+            }),
+            "the cached value survives a later differing source"
+        );
+        assert_eq!(reads.get(), 1, "the environment source ran exactly once");
     }
 
     #[test]

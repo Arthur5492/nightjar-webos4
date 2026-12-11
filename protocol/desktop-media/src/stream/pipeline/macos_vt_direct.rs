@@ -23,6 +23,16 @@ use crate::media::Picture;
 /// direct VideoToolbox stalled and falling back to FFmpeg.
 const SILENT_STALL_US: u64 = 1_500_000;
 
+/// Arms the stall clock at `started_us` when it is not already running: a submit
+/// that produces no picture starts/continues the clock (never restarts it), and a
+/// decoded picture clears it in the sink submit path. Pure (mirroring
+/// `vk_direct::arm_stall_since`) so the arming rule tests without a VT session.
+fn arm_stall_since(stall_since_us: &mut Option<u64>, started_us: u64) {
+    if stall_since_us.is_none() {
+        *stall_since_us = Some(started_us);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct VtInFlight {
     number: u32,
@@ -238,9 +248,7 @@ impl VtDirect {
         }
         match session.decode(frame.data(), seq) {
             Ok(true) => {
-                if self.stall_since_us.is_none() {
-                    self.stall_since_us = Some(started);
-                }
+                arm_stall_since(&mut self.stall_since_us, started);
                 Ok(DecodeStatus::Ok)
             }
             Ok(false) => {
@@ -249,9 +257,7 @@ impl VtDirect {
                 // stall clock like the Ok(true) path, though: a stream that becomes
                 // parameter-set-only pictures must still trip the 1.5 s bound and fall
                 // back instead of freezing forever.
-                if self.stall_since_us.is_none() {
-                    self.stall_since_us = Some(started);
-                }
+                arm_stall_since(&mut self.stall_since_us, started);
                 let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
                 if flight.back().is_some_and(|&(s, _)| s == seq) {
                     flight.pop_back();
@@ -372,5 +378,30 @@ impl VtDirect {
             };
             shared.queue(decoded);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stall_arming_starts_once_and_never_restarts() {
+        let mut stall_since_us = None;
+        arm_stall_since(&mut stall_since_us, 100);
+        assert_eq!(stall_since_us, Some(100), "first pictureless submit arms");
+        arm_stall_since(&mut stall_since_us, 5_000);
+        assert_eq!(
+            stall_since_us,
+            Some(100),
+            "a later pictureless submit must not restart the 1.5 s bound"
+        );
+        arm_stall_since(&mut stall_since_us, 9_000);
+        assert_eq!(stall_since_us, Some(100));
+    }
+
+    #[test]
+    fn stall_bound_is_the_shared_one_and_a_half_seconds() {
+        assert_eq!(SILENT_STALL_US, 1_500_000);
     }
 }
