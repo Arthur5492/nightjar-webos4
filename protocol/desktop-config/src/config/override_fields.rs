@@ -171,6 +171,7 @@ settings_fields!(
     bool hdr_desktop_brightness,
     bool prefer_yuv444,
     bool sdr_10bit,
+    bool native_decoders,
     bool play_audio_on_host,
     bool mute_audio,
     bool mute_on_focus_loss,

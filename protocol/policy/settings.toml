@@ -4550,6 +4550,13 @@ scope = "layer"
 override_allowed = true
 
 [[desktop_setting]]
+key = "native_decoders"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+
+[[desktop_setting]]
 key = "renderer"
 rust_type = "Renderer"
 default_expr = "Renderer::Auto"

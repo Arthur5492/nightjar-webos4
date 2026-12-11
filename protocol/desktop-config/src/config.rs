@@ -74,6 +74,9 @@ pub struct Settings {
     pub prefer_yuv444: bool,
     /// "10-bit color (SDR)" (Experimental): offers Main10 without asking for HDR.
     pub sdr_10bit: bool,
+    /// "Native decoders": decode with the built-in hardware decoders instead of
+    /// FFmpeg where available (the native rungs in `stream::pipeline`).
+    pub native_decoders: bool,
     pub audio: AudioChannels,
     /// Preferred SDL playback device name; empty uses the OS default audio output.
     pub audio_output_device: String,
