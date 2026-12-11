@@ -39,6 +39,7 @@ pub mod hevc;
 pub mod poc;
 pub mod types;
 pub mod vk_decode;
+pub mod v4l2_decode;
 pub mod vk_decode_av1;
 pub mod vk_decode_hevc;
 
@@ -60,6 +61,10 @@ pub use types::{
 };
 #[cfg(target_os = "linux")]
 pub use vk_decode::{OutputLease, Session as VkVideoSession, VkDecodeError};
+pub use v4l2_decode::{
+    DecodedPicture as V4l2DecodedPicture, OutputLease as V4l2OutputLease, Session as V4l2Session,
+    V4l2DecodeError,
+};
 pub use vk_decode_av1::{Av1SlotMirror, Session as VkAv1VideoSession, VkAv1DecodeError};
 pub use vk_decode_hevc::{HevcPocDpb, PocRef, Session as VkHevcVideoSession, VkHevcDecodeError};
 
