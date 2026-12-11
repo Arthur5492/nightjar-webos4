@@ -32,22 +32,28 @@
 //! bounds (SPS: `palette_max_size <= 64` plus a delta bounded by `128 - that`;
 //! PPS: the count is bounded by their sum and indexed exclusively), `segment_address`
 //! is bounds-checked by cros against the picture size, and the SPS long-term arrays
-//! are `[32]` read under a 32 cap. What remains unguarded is the slice long-term
-//! class: cros's slice-header long-term arrays hold 16 entries (`[16]`) while its
-//! reads allow `num_long_term_sps + num_long_term_pics` up to 32, so a crafted slice
-//! header signalling more than 16 long-term pictures panics inside cros. There is no
-//! slice-header walker in this module to pre-scan it (reaching that field needs the
-//! SPS/PPS-resolved slice-header state), so this class is documented, not guarded.
-//! Arbitrary adversarial streams are outside the proven envelope; the bundled clips
-//! and Rubylight's own encodes are inside it.
+//! are `[32]` read under a 32 cap. The slice long-term class is now guarded by
+//! refusal: cros's slice-header long-term arrays hold 16 entries (`[16]`) while
+//! its reads allow `num_long_term_sps + num_long_term_pics` up to 32, so a
+//! crafted slice header signalling more than 16 long-term pictures would panic
+//! inside cros. Both counts are zero unless the SPS signals
+//! `long_term_ref_pics_present_flag`, so before every cros slice-header parse
+//! this module reads only the slice's `pic_parameter_set_id` (a three-field
+//! mini-walk: first-slice bit, IRAP no-output bit, ue(v)) and refuses the
+//! access unit when that PPS's SPS signals long-term pictures. The Vulkan
+//! session open refuses the same streams again (defence in depth for
+//! directly-built `HevcParams`). Arbitrary adversarial streams are outside
+//! the proven envelope beyond these guards; the bundled clips and
+//! Rubylight's own encodes are inside it.
 //!
 //! Malformed-stream abort risk: this parser runs only when a native rung that uses
 //! it is enabled by the environment (`NIGHTJAR_NATIVE_DECODER=1`, opt-in; the
 //! default FFmpeg path never reaches cros HEVC parsing). The workspace builds with
-//! `panic = "abort"`, so any residual cros panic above — in practice the slice
-//! long-term `[16]` class — aborts the client process instead of falling back to
-//! FFmpeg. That abort-on-crafted-stream behaviour is the stated residual risk of
-//! enabling the native HEVC rung.
+//! `panic = "abort"`, so any residual cros panic not covered by the guards above
+//! would abort the client process instead of falling back to FFmpeg. That
+//! abort-on-crafted-stream behaviour is the stated residual risk of enabling
+//! the native HEVC rung; the known slice long-term `[16]` class is refused
+//! before cros sees the slice, so it can no longer abort the process.
 //!
 //! # What Vulkan needs that cros-codecs does not expose (Phase 2 gaps)
 //!
@@ -75,6 +81,8 @@
 //! - VPS layer sets and VPS HRD: not mirrored (only the buffering/reorder arrays in
 //!   `HevcVpsParams`); slice long-term arrays are cros's 16-entry ones, where
 //!   `StdVideoH265SliceHeader` carries 32 — a builder zero-fills the remainder.
+//!   Slices whose SPS signals `long_term_ref_pics_present_flag` are refused
+//!   before cros slice parsing (see the residual-risk note above).
 
 use std::io::Cursor;
 
@@ -202,6 +210,17 @@ impl HevcParser {
                     // Sub-layer non-reference NAL types (TRAIL_N et al.) are the
                     // pictures HEVC does not keep for reference.
                     let is_reference = !nalu.header.type_.is_slnr();
+                    // Slice long-term panic guard (module header): never hand
+                    // cros a slice whose SPS signals long-term pictures — its
+                    // [16] slice arrays panic past 16 entries (panic=abort).
+                    if slice_uses_long_term_sps(&self.cros, &au[nal_range.clone()], is_irap) {
+                        return Err(ParseError::Malformed(
+                            "HEVC slice refuses: its SPS signals \
+                             long_term_ref_pics_present_flag (cros slice \
+                             long-term arrays hold 16 entries)"
+                                .into(),
+                        ));
+                    }
                     let slice = match self.cros.parse_slice_header(nalu) {
                         Ok(slice) => slice,
                         Err(e) => {
@@ -405,7 +424,7 @@ impl HevcParser {
             .cros
             .get_pps(pps_id)
             .ok_or(ParseError::MissingParameterSets)?;
-        let params = build_params(&pps.sps, pps);
+        let params = build_params(&pps.sps, pps)?;
         if self.sequence_sps_id != Some(params.sps_id) {
             self.poc.reset();
             self.sequence_sps_id = Some(params.sps_id);
@@ -613,6 +632,92 @@ fn validate_pps_tile_counts(payload: &[u8]) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// The `pic_parameter_set_id` a slice segment header signals, read by the
+/// smallest possible walk (HEVC §7.3.6 order, mirroring cros's
+/// `parse_slice_header` head): `first_slice_segment_in_pic_flag`, then
+/// `no_output_of_prior_pics_flag` for IRAP pictures, then the ue(v) id. `None`
+/// when the RBSP ends first — the caller then passes the NAL through so cros
+/// returns its own truncated-stream error.
+fn slice_pps_id(payload: &[u8], is_irap: bool) -> Option<u32> {
+    let mut r = RbspBits::new(payload);
+    r.bit()?; // first_slice_segment_in_pic_flag
+    if is_irap {
+        r.bit()?; // no_output_of_prior_pics_flag
+    }
+    r.ue()
+}
+
+/// Whether the slice segment in `payload` belongs to an SPS signalling
+/// `long_term_ref_pics_present_flag` (resolvable only once its PPS was parsed,
+/// which the access-unit loop guarantees for slices after the parameter
+/// sets). Both slice long-term counts are zero without that flag, so this is
+/// the cheap exact pre-check for cros's `[16]` slice long-term panic class.
+fn slice_uses_long_term_sps(cros: &CrosParser, payload: &[u8], is_irap: bool) -> bool {
+    let Some(pps_id) = slice_pps_id(payload, is_irap) else {
+        return false;
+    };
+    let Ok(pps_id) = u8::try_from(pps_id) else {
+        return false;
+    };
+    cros.get_pps(pps_id)
+        .is_some_and(|pps| pps.sps.long_term_ref_pics_present_flag)
+}
+
+/// Display size from coded size minus conformance crops, with checked
+/// arithmetic throughout. cros's `visible_rectangle()` subtracts the
+/// unbounded `read_ue` conformance offsets unchecked (panic in debug, wrap
+/// to huge dimensions in release on a crafted SPS), and this module never
+/// calls it: crop units follow the spec table by `chroma_array_type`
+/// (mirroring cros's constants), and any overflow, underflow or zero result
+/// is a typed `Malformed` refusal instead.
+fn display_size(
+    coded_width: u32,
+    coded_height: u32,
+    chroma_array_type: u8,
+    conf_win_left_offset: u32,
+    conf_win_right_offset: u32,
+    conf_win_top_offset: u32,
+    conf_win_bottom_offset: u32,
+) -> Result<(u32, u32), ParseError> {
+    const SUB_WIDTH_C: [u32; 5] = [1, 2, 2, 1, 1];
+    const SUB_HEIGHT_C: [u32; 5] = [1, 2, 1, 1, 1];
+    let refuse = |why: &str| {
+        ParseError::Malformed(format!(
+            "HEVC conformance window refuses: {why} (coded {coded_width}x{coded_height}, \
+             chroma_array_type {chroma_array_type}, offsets left {conf_win_left_offset} \
+             right {conf_win_right_offset} top {conf_win_top_offset} \
+             bottom {conf_win_bottom_offset})"
+        ))
+    };
+    let unit_x = SUB_WIDTH_C
+        .get(usize::from(chroma_array_type))
+        .copied()
+        .ok_or_else(|| refuse("chroma_array_type has no crop-unit entry"))?;
+    let unit_y = SUB_HEIGHT_C
+        .get(usize::from(chroma_array_type))
+        .copied()
+        .ok_or_else(|| refuse("chroma_array_type has no crop-unit entry"))?;
+    let crop = |unit: u32, first: u32, second: u32| -> Option<u32> {
+        unit.checked_mul(first).and_then(|value| {
+            unit.checked_mul(second)
+                .and_then(|other| value.checked_add(other))
+        })
+    };
+    let horizontal = crop(unit_x, conf_win_left_offset, conf_win_right_offset)
+        .ok_or_else(|| refuse("horizontal crop overflows"))?;
+    let vertical = crop(unit_y, conf_win_top_offset, conf_win_bottom_offset)
+        .ok_or_else(|| refuse("vertical crop overflows"))?;
+    let width = coded_width
+        .checked_sub(horizontal)
+        .filter(|&value| value > 0)
+        .ok_or_else(|| refuse("horizontal crop consumes the coded width"))?;
+    let height = coded_height
+        .checked_sub(vertical)
+        .filter(|&value| value > 0)
+        .ok_or_else(|| refuse("vertical crop consumes the coded height"))?;
+    Ok((width, height))
+}
+
 /// The sub-layer ordering slot for a picture: its temporal id when the SPS signals
 /// per-sub-layer values, else the highest slot (whose values then apply to every
 /// sub-layer). Clamped to the arrays the parser stored.
@@ -776,8 +881,18 @@ fn map_profile_tier_level(
 
 /// Mirrors the active SPS/PPS into `HevcParams` (owned copies; the cros types stay
 /// in the parser's registry).
-fn build_params(sps: &CrosSps, pps: &CrosPps) -> HevcParams {
-    let visible = sps.visible_rectangle();
+fn build_params(sps: &CrosSps, pps: &CrosPps) -> Result<HevcParams, ParseError> {
+    // Checked display size (see `display_size`): the `read_ue` conformance
+    // offsets are unbounded, so cros's unchecked rectangle must not be used.
+    let (display_width, display_height) = display_size(
+        u32::from(sps.pic_width_in_luma_samples),
+        u32::from(sps.pic_height_in_luma_samples),
+        sps.chroma_array_type,
+        sps.conf_win_left_offset,
+        sps.conf_win_right_offset,
+        sps.conf_win_top_offset,
+        sps.conf_win_bottom_offset,
+    )?;
     let vps = sps.vps.as_ref().map(|vps| map_vps(vps));
     let sps_range_extension = sps.range_extension_flag.then(|| {
         let ext = &sps.range_extension;
@@ -840,7 +955,7 @@ fn build_params(sps: &CrosSps, pps: &CrosPps) -> HevcParams {
             chroma_bit_depth_entry_minus8: ext.chroma_bit_depth_entry_minus8,
         }
     });
-    HevcParams {
+    Ok(HevcParams {
         vps,
         video_parameter_set_id: sps.video_parameter_set_id,
         sps_id: sps.seq_parameter_set_id,
@@ -853,8 +968,8 @@ fn build_params(sps: &CrosSps, pps: &CrosPps) -> HevcParams {
         separate_colour_plane_flag: sps.separate_colour_plane_flag,
         coded_width: u32::from(sps.pic_width_in_luma_samples),
         coded_height: u32::from(sps.pic_height_in_luma_samples),
-        display_width: visible.max.x - visible.min.x,
-        display_height: visible.max.y - visible.min.y,
+        display_width,
+        display_height,
         conformance_window_flag: sps.conformance_window_flag,
         conf_win_left_offset: sps.conf_win_left_offset,
         conf_win_right_offset: sps.conf_win_right_offset,
@@ -1010,7 +1125,7 @@ fn build_params(sps: &CrosSps, pps: &CrosPps) -> HevcParams {
         pps_range_extension,
         pps_scc_extension_flag: pps.scc_extension_flag,
         pps_scc_extension,
-    }
+    })
 }
 
 fn map_vps(vps: &CrosVps) -> HevcVpsParams {
@@ -1323,5 +1438,77 @@ mod tests {
             .expect("AU0 reparse parses");
         assert!(info.is_idr);
         assert_eq!(info.poc, 0);
+    }
+
+    #[test]
+    fn conformance_crops_are_checked_not_subtracted_unchecked() {
+        // Valid cropped window, 4:2:0 units (2, 2): 1920-2*(1+2) x 1088-2*(3+4).
+        assert_eq!(display_size(1920, 1088, 1, 1, 2, 3, 4), Ok((1914, 1074)));
+        assert_eq!(display_size(1920, 1080, 1, 0, 0, 0, 0), Ok((1920, 1080)));
+        // Monochrome/separate units (1, 1).
+        assert_eq!(display_size(100, 100, 0, 10, 10, 5, 5), Ok((80, 90)));
+        // Oversize offsets on any side refuse with a typed error.
+        for (left, right, top, bottom) in [
+            (2000, 0, 0, 0),
+            (0, 2000, 0, 0),
+            (0, 0, 2000, 0),
+            (0, 0, 0, 2000),
+        ] {
+            assert!(
+                matches!(
+                    display_size(1920, 1080, 1, left, right, top, bottom),
+                    Err(ParseError::Malformed(_))
+                ),
+                "oversize offsets {left}/{right}/{top}/{bottom} must refuse"
+            );
+        }
+        // Absurd (overflow-sized) offsets refuse instead of wrapping.
+        assert!(matches!(
+            display_size(1920, 1080, 1, 0, u32::MAX, 0, 0),
+            Err(ParseError::Malformed(_))
+        ));
+        // A crop consuming the whole picture refuses (zero display).
+        assert!(matches!(
+            display_size(100, 100, 1, 25, 25, 0, 0),
+            Err(ParseError::Malformed(_))
+        ));
+        // Unknown chroma array type refuses.
+        assert!(matches!(
+            display_size(100, 100, 5, 0, 0, 0, 0),
+            Err(ParseError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn slice_pps_id_mini_walk_reads_the_clip_slices() {
+        let clip = crate::mp4::read(HEVC_CLIP).unwrap();
+        let mut parser = HevcParser::new();
+        let first = parser.parse_access_unit(&clip.samples[0]).unwrap();
+        let first_payload = &clip.samples[0][first.slices[0].nal_range.clone()];
+        assert_eq!(
+            slice_pps_id(first_payload, first.is_irap),
+            Some(u32::from(first.params.pps_id)),
+            "AU0 IDR slice: first bit, IRAP bit, ue pps id"
+        );
+        assert!(
+            !slice_uses_long_term_sps(&parser.cros, first_payload, first.is_irap),
+            "the clip SPS signals no long-term pictures"
+        );
+        let second = parser.parse_access_unit(&clip.samples[1]).unwrap();
+        let second_payload = &clip.samples[1][second.slices[0].nal_range.clone()];
+        assert_eq!(
+            slice_pps_id(second_payload, second.is_irap),
+            Some(u32::from(second.params.pps_id)),
+            "AU1 trail slice: first bit, ue pps id (no IRAP bit)"
+        );
+        assert!(
+            !slice_uses_long_term_sps(&parser.cros, second_payload, second.is_irap),
+            "AU1 also resolves against the clip's non-long-term SPS"
+        );
+        assert_eq!(
+            slice_pps_id(&[0, 1], false),
+            None,
+            "truncated RBSP passes through"
+        );
     }
 }
