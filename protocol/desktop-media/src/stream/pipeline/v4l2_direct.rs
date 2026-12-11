@@ -103,7 +103,10 @@ pub(super) fn presenter_wired() -> bool {
 /// H.264 or HEVC (the V4L2 session opens no other codec — AV1 stays refused visibly),
 /// 8-bit (the EGL importer takes NV12 layers only, see the header), not 4:4:4,
 /// unpacked, not refused this stream, a presenter that can import the session's
-/// pictures, and a probed V4L2 decoder node offering the codec.
+/// pictures, a probed V4L2 decoder node offering the codec, and no specific hardware
+/// decoder requested (`Hardware::Auto`): an explicit VAAPI/Software (or any other
+/// single-backend) choice is the user's selection and this rung must never override
+/// it, mirroring the Vulkan rung's `Auto` requirement in `setup_with_notice`.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub(super) fn rung_eligible(
     env_on: bool,
@@ -114,6 +117,7 @@ pub(super) fn rung_eligible(
     refused: bool,
     presenter_ready: bool,
     device_found: bool,
+    auto_hardware: bool,
 ) -> bool {
     env_on
         && matches!(codec, Codec::H264 | Codec::Hevc)
@@ -123,6 +127,7 @@ pub(super) fn rung_eligible(
         && !refused
         && presenter_ready
         && device_found
+        && auto_hardware
 }
 
 /// The decoder name the rung announces.
@@ -637,11 +642,21 @@ mod tests {
 
     #[test]
     fn rung_gate_needs_every_condition() {
-        // (env, codec, ten_bit, chroma444, packing, refused, presenter_ready, device_found)
-        let base = (true, Codec::H264, false, false, 0u8, false, true, true);
-        let run = |gate: &dyn Fn(bool, Codec, bool, bool, u8, bool, bool, bool) -> bool| {
+        // (env, codec, ten_bit, chroma444, packing, refused, presenter_ready, device_found, auto_hardware)
+        let base = (
+            true,
+            Codec::H264,
+            false,
+            false,
+            0u8,
+            false,
+            true,
+            true,
+            true,
+        );
+        let run = |gate: &dyn Fn(bool, Codec, bool, bool, u8, bool, bool, bool, bool) -> bool| {
             gate(
-                base.0, base.1, base.2, base.3, base.4, base.5, base.6, base.7,
+                base.0, base.1, base.2, base.3, base.4, base.5, base.6, base.7, base.8,
             )
         };
         assert!(run(&rung_eligible), "all conditions met opens the rung");
@@ -654,13 +669,14 @@ mod tests {
                 base.4,
                 base.5,
                 base.6,
-                base.7
+                base.7,
+                base.8
             ),
             "HEVC 8-bit opens the rung like H.264"
         );
         assert!(
             !rung_eligible(
-                false, base.1, base.2, base.3, base.4, base.5, base.6, base.7
+                false, base.1, base.2, base.3, base.4, base.5, base.6, base.7, base.8
             ),
             "env off"
         );
@@ -673,37 +689,52 @@ mod tests {
                 base.4,
                 base.5,
                 base.6,
-                base.7
+                base.7,
+                base.8
             ),
             "AV1: the V4L2 session opens H.264/HEVC only"
         );
         assert!(
-            !rung_eligible(base.0, base.1, true, base.3, base.4, base.5, base.6, base.7),
+            !rung_eligible(
+                base.0, base.1, true, base.3, base.4, base.5, base.6, base.7, base.8
+            ),
             "10-bit: the EGL importer takes NV12 layers only (P010 refused at the rung)"
         );
         assert!(
-            !rung_eligible(base.0, base.1, base.2, true, base.4, base.5, base.6, base.7),
+            !rung_eligible(
+                base.0, base.1, base.2, true, base.4, base.5, base.6, base.7, base.8
+            ),
             "4:4:4"
         );
         assert!(
-            !rung_eligible(base.0, base.1, base.2, base.3, 1, base.5, base.6, base.7),
+            !rung_eligible(
+                base.0, base.1, base.2, base.3, 1, base.5, base.6, base.7, base.8
+            ),
             "packed"
         );
         assert!(
-            !rung_eligible(base.0, base.1, base.2, base.3, base.4, true, base.6, base.7),
+            !rung_eligible(
+                base.0, base.1, base.2, base.3, base.4, true, base.6, base.7, base.8
+            ),
             "refused this stream"
         );
         assert!(
             !rung_eligible(
-                base.0, base.1, base.2, base.3, base.4, base.5, false, base.7
+                base.0, base.1, base.2, base.3, base.4, base.5, false, base.7, base.8
             ),
             "presenter cannot import yet"
         );
         assert!(
             !rung_eligible(
-                base.0, base.1, base.2, base.3, base.4, base.5, base.6, false
+                base.0, base.1, base.2, base.3, base.4, base.5, base.6, false, base.8
             ),
             "no probed V4L2 decoder node"
+        );
+        assert!(
+            !rung_eligible(
+                base.0, base.1, base.2, base.3, base.4, base.5, base.6, base.7, false
+            ),
+            "a specific hardware decoder was requested: the rung must not override the user's selection"
         );
     }
 

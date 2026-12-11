@@ -1057,6 +1057,7 @@ impl Decoder {
                 self.v4l2_refused,
                 v4l2_direct::presenter_wired() && self.dmabuf,
                 device_found,
+                matches!(self.hardware, Hardware::Auto(..)),
             ) {
                 // The session opens on the first access unit in `v4l2_direct`; the
                 // name is already the native decoder's.
@@ -1094,6 +1095,11 @@ impl Decoder {
                         } else {
                             "the presenter cannot import native V4L2 pictures on this platform"
                         }
+                    );
+                } else if !matches!(self.hardware, Hardware::Auto(..)) {
+                    eprintln!(
+                        "nightjar: native V4L2 decoder requested ({}=1) but a specific hardware decoder was requested, which the native rung does not override; falling back to FFmpeg",
+                        v4l2_direct::ENVIRONMENT
                     );
                 } else if !device_found {
                     eprintln!(
