@@ -27,9 +27,11 @@
 //!
 //! A capture-format change mid-stream (resolution or bit depth moving after open) is not
 //! rebuilt under leased pictures and not hidden: this module subscribes to no events, but
-//! every dequeue first compares a `VIDIOC_G_FMT` capture read with the format latched at
-//! open (poll also wakes on `POLLPRI`, where source-change events arrive); a mismatch is
-//! [`V4l2DecodeError::SourceChanged`], and a capture buffer the driver flags in error fails
+//! every dequeue first compares a `VIDIOC_G_FMT` capture read (size, pixelformat, plane
+//! count and per-plane stride/size) with the format latched at open, and a failed read
+//! fails the dequeue (poll also wakes on `POLLPRI`, where source-change events arrive); a
+//! mismatch is [`V4l2DecodeError::SourceChanged`], and a capture buffer the driver flags
+//! in error fails
 //! the dequeue likewise. The caller refuses the rung visibly (sticky FFmpeg fallback)
 //! instead of decoding garbage or reinitialising silently.
 //!
@@ -300,10 +302,70 @@ pub fn dmabuf_layers(
     Some([luma_layer, chroma_layer])
 }
 
-/// Whether a capture format read back at dequeue (width, height, pixelformat) differs from
-/// the format latched at open: the source-change decision [`Session::next_picture`] makes
-/// before every `DQBUF` (see the module header). Pure so the decision tests on any host.
-pub fn capture_format_changed(expected: (u32, u32, u32), actual: (u32, u32, u32)) -> bool {
+/// The capture format latched at open and read back at dequeue: size, pixelformat, plane
+/// count and each plane's `(bytesperline, sizeimage)` (`v4l2_plane_pix_format`, slots at or
+/// after `num_planes` zeroed). Pure data so the validation and source-change decisions test
+/// on any host without the Linux-only UAPI structs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureFormatSnapshot {
+    pub width: u32,
+    pub height: u32,
+    pub pixelformat: u32,
+    pub num_planes: u8,
+    pub planes: [(u32, u32); 8],
+}
+
+/// Validates the `VIDIOC_S_FMT` capture answer against the request and returns the snapshot
+/// to latch. The driver may adjust dimensions and plane layout, so the returned values rule
+/// — but only when the returned pixelformat is the requested NV12/P010, width/height are
+/// non-zero, and the layout is the one this session can lease (one or two planes, each with
+/// a non-zero `sizeimage`). Anything else is [`V4l2DecodeError::Unsupported`]: refusing
+/// visibly beats leasing a picture whose layout nobody checked.
+pub fn validated_capture_format(
+    requested_pixelformat: u32,
+    returned: CaptureFormatSnapshot,
+) -> Result<CaptureFormatSnapshot> {
+    if returned.pixelformat != requested_pixelformat {
+        return Err(V4l2DecodeError::Unsupported(format!(
+            "capture S_FMT returned pixelformat {:#x}, expected requested {:#x}",
+            returned.pixelformat, requested_pixelformat
+        )));
+    }
+    if returned.width == 0 || returned.height == 0 {
+        return Err(V4l2DecodeError::Unsupported(format!(
+            "capture S_FMT returned zero size {}x{}",
+            returned.width, returned.height
+        )));
+    }
+    if !(1..=2).contains(&returned.num_planes) {
+        return Err(V4l2DecodeError::Unsupported(format!(
+            "capture S_FMT returned {} planes, expected 1 or 2",
+            returned.num_planes
+        )));
+    }
+    if returned.planes[..usize::from(returned.num_planes)]
+        .iter()
+        .any(|&(_, sizeimage)| sizeimage == 0)
+    {
+        return Err(V4l2DecodeError::Unsupported(
+            "capture S_FMT returned a plane with zero sizeimage".to_owned(),
+        ));
+    }
+    let mut accepted = returned;
+    for slot in &mut accepted.planes[usize::from(returned.num_planes)..] {
+        *slot = (0, 0);
+    }
+    Ok(accepted)
+}
+
+/// Whether a capture format read back at dequeue differs from the format latched at open —
+/// width, height, pixelformat, plane count or any plane's stride/size: the source-change
+/// decision [`Session::next_picture`] makes before every `DQBUF` (see the module header).
+/// Pure so the decision tests on any host.
+pub fn capture_format_changed(
+    expected: &CaptureFormatSnapshot,
+    actual: &CaptureFormatSnapshot,
+) -> bool {
     expected != actual
 }
 
@@ -871,6 +933,26 @@ mod linux {
         std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
     }
 
+    /// Snapshots a `v4l2_pix_format_mplane` into the pure [`CaptureFormatSnapshot`] the
+    /// S_FMT validation and dequeue source-change check compare.
+    fn capture_format_snapshot(mp: &PixFormatMplane) -> CaptureFormatSnapshot {
+        let num_planes = mp.num_planes;
+        let mut planes = [(0, 0); 8];
+        for index in 0..usize::from(num_planes.min(8)) {
+            planes[index] = (
+                mp.plane_fmt[index].bytesperline,
+                mp.plane_fmt[index].sizeimage,
+            );
+        }
+        CaptureFormatSnapshot {
+            width: mp.width,
+            height: mp.height,
+            pixelformat: mp.pixelformat,
+            num_planes,
+            planes,
+        }
+    }
+
     /// One ioctl; `arg` is a live kernel UAPI struct for the request's size class.
     ///
     /// # Safety
@@ -1033,9 +1115,9 @@ mod linux {
         encoded: u32,
         capture: u32,
         capture_height: u32,
-        /// (width, height, pixelformat) the capture queue was granted at open; a dequeue
-        /// whose `VIDIOC_G_FMT` differs is a source change (see the module header).
-        expected_capture: (u32, u32, u32),
+        /// The capture format the driver granted at open ([`validated_capture_format`]);
+        /// a dequeue whose `VIDIOC_G_FMT` differs is a source change (see module header).
+        expected_capture: CaptureFormatSnapshot,
         num_planes: usize,
         outputs: Vec<OutputBuffer>,
         captures: Vec<CaptureBuffer>,
@@ -1220,6 +1302,9 @@ mod linux {
                     Err(V4l2DecodeError::Io(code, _)) if code == i32::from(libc::EAGAIN) => {
                         return Ok(());
                     }
+                    Err(V4l2DecodeError::Io(code, _)) if code == i32::from(libc::EINTR) => {
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -1349,8 +1434,11 @@ mod linux {
         /// The importer's descriptor for this picture (see [`dmabuf_descriptor`]): the
         /// dup'd fds stay this lease's, so the descriptor is only valid while it lives.
         pub fn descriptor(&self) -> Option<crate::dmabuf::Descriptor> {
-            let planes: Vec<(i32, PlaneLayout)> =
-                self.planes.iter().map(|plane| (plane.fd, plane.layout)).collect();
+            let planes: Vec<(i32, PlaneLayout)> = self
+                .planes
+                .iter()
+                .map(|plane| (plane.fd, plane.layout))
+                .collect();
             let (width, height) = self.coded_size();
             dmabuf_descriptor(
                 self.inner.capture,
@@ -1524,7 +1612,7 @@ mod linux {
                 path: path.to_owned(),
                 generation: next_session_generation(),
                 capture_height: coded_height,
-                expected_capture: (0, 0, 0),
+                expected_capture: CaptureFormatSnapshot::default(),
                 params,
                 encoded,
                 capture,
@@ -1559,11 +1647,17 @@ mod linux {
                 1,
                 0,
             )?;
-            let (cap_width, cap_height, num_planes) = {
-                let mp = capture_fmt;
-                (mp.width, mp.height, usize::from(mp.num_planes.max(1)))
-            };
-            inner.expected_capture = (cap_width, cap_height, capture);
+            // The driver may adjust S_FMT; latch the returned format, refusing visibly
+            // unless it is the requested pixelformat at a non-zero size with a 1- or
+            // 2-plane layout whose planes carry a size.
+            let expected =
+                validated_capture_format(capture, capture_format_snapshot(&capture_fmt))?;
+            let (cap_width, cap_height, num_planes) = (
+                expected.width,
+                expected.height,
+                usize::from(expected.num_planes),
+            );
+            inner.expected_capture = expected;
             inner.capture_height = cap_height;
             inner.num_planes = num_planes;
             let capture_count = inner.reqbufs(
@@ -1735,6 +1829,11 @@ mod linux {
         /// buffers first; `PipelineFull` when none is free, `AuTooLarge` when the AU does
         /// not fit the buffer the driver granted — both visible, never a silent truncation.
         pub fn queue_picture(&self, au: &[u8], timestamp_us: i64) -> Result<()> {
+            if au.is_empty() {
+                // `bytesused = 0` on an OUTPUT QBUF means the whole plane, not an empty
+                // AU, so an empty AU is refused instead of queued as a full buffer.
+                return Err(V4l2DecodeError::BadParams("empty access unit"));
+            }
             let _guard = self
                 .inner
                 .io_lock
@@ -1763,8 +1862,18 @@ mod linux {
                     std::ptr::copy_nonoverlapping(au.as_ptr(), output.ptr as *mut u8, au.len())
                 };
             }
-            self.inner
+            // On QBUF error the buffer never entered the driver, so the popped index goes
+            // back to the free pool (like `AuTooLarge` above) instead of being lost.
+            match self
+                .inner
                 .qbuf_output(&mut state, index, au.len() as u32, timestamp_us)
+            {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    state.output_free.push(index);
+                    Err(error)
+                }
+            }
         }
 
         /// Flushes the decoder: STREAMOFF both queues (in-flight decode is discarded),
@@ -1787,7 +1896,10 @@ mod linux {
             self.inner.stream(BUF_TYPE_CAPTURE_MPLANE, false)?;
             self.inner.stream(BUF_TYPE_OUTPUT_MPLANE, false)?;
             state.ledger.reset_unleased();
-            state.output_in_driver.iter_mut().for_each(|in_driver| *in_driver = false);
+            state
+                .output_in_driver
+                .iter_mut()
+                .for_each(|in_driver| *in_driver = false);
             state.output_free = (0..state.output_in_driver.len() as u32).collect();
             self.inner.stream(BUF_TYPE_CAPTURE_MPLANE, true)?;
             self.inner.stream(BUF_TYPE_OUTPUT_MPLANE, true)?;
@@ -1839,8 +1951,15 @@ mod linux {
                 events: libc::POLLIN | libc::POLLPRI,
                 revents: 0,
             };
-            // SAFETY: `pfd` is a live pollfd for this session's fd.
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            // SAFETY: `pfd` is a live pollfd for this session's fd. EINTR retries the
+            // wait instead of failing a dequeue a signal merely interrupted.
+            let rc = loop {
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc < 0 && errno() == i32::from(libc::EINTR) {
+                    continue;
+                }
+                break rc;
+            };
             if rc == 0 {
                 return Err(V4l2DecodeError::Timeout);
             }
@@ -1854,19 +1973,24 @@ mod linux {
                 ));
             }
             // Source-change detection before the DQBUF hands out a buffer: the capture
-            // format read back must still be the one latched at open. A driver that
-            // cannot answer G_FMT mid-stream just skips the check (its DQBUF error flag
-            // below still refuses the picture visibly).
+            // format read back (including plane count and per-plane stride/size) must
+            // still be the one latched at open. A failed G_FMT fails the dequeue with
+            // that I/O error instead of silently skipping the check.
             let mut fmt = Format::default();
             fmt.buf_type = BUF_TYPE_CAPTURE_MPLANE;
             // SAFETY: `fmt` is a live v4l2_format for VIDIOC_G_FMT on this fd.
-            if unsafe { ioctl(self.inner.fd(), VIDIOC_G_FMT, &mut fmt, "VIDIOC_G_FMT capture") }
-                .is_ok()
-                && capture_format_changed(
-                    self.inner.expected_capture,
-                    (fmt.pix_mp.width, fmt.pix_mp.height, fmt.pix_mp.pixelformat),
+            unsafe {
+                ioctl(
+                    self.inner.fd(),
+                    VIDIOC_G_FMT,
+                    &mut fmt,
+                    "VIDIOC_G_FMT capture",
                 )
-            {
+            }?;
+            if capture_format_changed(
+                &self.inner.expected_capture,
+                &capture_format_snapshot(&fmt.pix_mp),
+            ) {
                 return Err(V4l2DecodeError::SourceChanged);
             }
             if pfd.revents & libc::POLLIN == 0 {
@@ -1931,10 +2055,14 @@ mod linux {
                     "capture buffer error flag",
                 ));
             }
-            state
-                .ledger
-                .mark_leased(index)
-                .map_err(|_| V4l2DecodeError::Io(-1, "capture ledger"))?;
+            if state.ledger.mark_leased(index).is_err() {
+                // The buffer was DQBUF'd out of the driver but the ledger refused the
+                // lease: requeue it best-effort (like the error-flag path above) so the
+                // driver's ring does not shrink, then fail visibly.
+                let _ = state.ledger.release(index);
+                let _ = self.inner.qbuf_capture(&mut state, index);
+                return Err(V4l2DecodeError::Io(-1, "capture ledger"));
+            }
 
             let mut lease_planes: Vec<LeasePlane> =
                 Vec::with_capacity(self.inner.captures[index as usize].export_fds.len());
@@ -2306,11 +2434,146 @@ mod tests {
 
     #[test]
     fn source_change_is_any_capture_format_mismatch() {
-        let expected = (1920, 1080, PIX_FMT_NV12);
-        assert!(!capture_format_changed(expected, (1920, 1080, PIX_FMT_NV12)));
-        assert!(capture_format_changed(expected, (1280, 720, PIX_FMT_NV12)), "resolution moved");
-        assert!(capture_format_changed(expected, (1920, 1080, PIX_FMT_P010)), "bit depth moved");
-        assert!(capture_format_changed(expected, (0, 0, 0)), "a zeroed read-back is a change, not a match");
+        let expected = CaptureFormatSnapshot {
+            width: 1920,
+            height: 1080,
+            pixelformat: PIX_FMT_NV12,
+            num_planes: 2,
+            planes: [
+                (1920, 1920 * 1080),
+                (1920, 1920 * 540),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+            ],
+        };
+        assert!(!capture_format_changed(&expected, &expected));
+        let mut moved = expected;
+        moved.width = 1280;
+        moved.height = 720;
+        assert!(
+            capture_format_changed(&expected, &moved),
+            "resolution moved"
+        );
+        let mut moved = expected;
+        moved.pixelformat = PIX_FMT_P010;
+        assert!(capture_format_changed(&expected, &moved), "bit depth moved");
+        let mut moved = expected;
+        moved.planes[0].0 = 2048;
+        assert!(
+            capture_format_changed(&expected, &moved),
+            "stride moved at identical dimensions"
+        );
+        let mut moved = expected;
+        moved.planes[1].1 = 1920 * 544;
+        assert!(
+            capture_format_changed(&expected, &moved),
+            "plane size moved at identical dimensions"
+        );
+        let mut moved = expected;
+        moved.num_planes = 1;
+        assert!(
+            capture_format_changed(&expected, &moved),
+            "plane count moved"
+        );
+        assert!(
+            capture_format_changed(&expected, &CaptureFormatSnapshot::default()),
+            "a zeroed read-back is a change, not a match"
+        );
+    }
+
+    #[test]
+    fn capture_s_fmt_validation_latches_only_the_requested_layout() {
+        // The driver aligned the height and split the planes; the returned values latch,
+        // and garbage past `num_planes` drops out of the snapshot.
+        let returned = CaptureFormatSnapshot {
+            width: 1920,
+            height: 1088,
+            pixelformat: PIX_FMT_NV12,
+            num_planes: 2,
+            planes: [
+                (2048, 2048 * 1088),
+                (2048, 2048 * 544),
+                (9, 9),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+            ],
+        };
+        let accepted = validated_capture_format(PIX_FMT_NV12, returned).unwrap();
+        assert_eq!(
+            (accepted.width, accepted.height),
+            (1920, 1088),
+            "returned size latches"
+        );
+        assert_eq!(
+            accepted.planes[2],
+            (0, 0),
+            "slots past num_planes are zeroed"
+        );
+
+        let one_plane = CaptureFormatSnapshot {
+            num_planes: 1,
+            pixelformat: PIX_FMT_P010,
+            width: 1280,
+            height: 720,
+            planes: [
+                (2560, 2560 * 720 * 3 / 2),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+            ],
+        };
+        assert!(validated_capture_format(PIX_FMT_P010, one_plane).is_ok());
+
+        let mut refused = returned;
+        refused.pixelformat = PIX_FMT_P010;
+        assert!(
+            matches!(
+                validated_capture_format(PIX_FMT_NV12, refused),
+                Err(V4l2DecodeError::Unsupported(_))
+            ),
+            "a substituted pixelformat refuses"
+        );
+        let mut refused = returned;
+        refused.width = 0;
+        assert!(
+            validated_capture_format(PIX_FMT_NV12, refused).is_err(),
+            "zero width refuses"
+        );
+        let mut refused = returned;
+        refused.height = 0;
+        assert!(
+            validated_capture_format(PIX_FMT_NV12, refused).is_err(),
+            "zero height refuses"
+        );
+        let mut refused = returned;
+        refused.num_planes = 0;
+        assert!(
+            validated_capture_format(PIX_FMT_NV12, refused).is_err(),
+            "zero planes refuse"
+        );
+        let mut refused = returned;
+        refused.num_planes = 3;
+        assert!(
+            validated_capture_format(PIX_FMT_NV12, refused).is_err(),
+            "three planes refuse"
+        );
+        let mut refused = returned;
+        refused.planes[1].1 = 0;
+        assert!(
+            validated_capture_format(PIX_FMT_NV12, refused).is_err(),
+            "a zero-size plane refuses"
+        );
     }
 
     #[test]
@@ -2321,38 +2584,81 @@ mod tests {
         }
         assert!(ledger.mark_leased(1).is_ok());
         assert!(ledger.mark_leased(3).is_ok());
-        assert_eq!(ledger.reset_unleased(), 2, "the two driver-owned buffers reset");
+        assert_eq!(
+            ledger.reset_unleased(),
+            2,
+            "the two driver-owned buffers reset"
+        );
         assert_eq!(ledger.free_count(), 2);
-        assert_eq!(ledger.leased_count(), 2, "shown pictures keep their buffers");
+        assert_eq!(
+            ledger.leased_count(),
+            2,
+            "shown pictures keep their buffers"
+        );
         assert_eq!(ledger.state(1), Some(BufferState::Leased));
-        assert!(ledger.mark_queued(0).is_ok(), "a reset buffer queues again after STREAMON");
-        assert_eq!(ledger.reset_unleased(), 2, "re-flushing already-free buffers still counts them free");
+        assert!(
+            ledger.mark_queued(0).is_ok(),
+            "a reset buffer queues again after STREAMON"
+        );
+        assert_eq!(
+            ledger.reset_unleased(),
+            2,
+            "re-flushing already-free buffers still counts them free"
+        );
     }
 
     #[test]
     fn dmabuf_descriptor_carries_the_lease_planes_and_layers() {
         // One-plane NV12: both layers in object 0, chroma after the luma rows.
-        let one = [(7, PlaneLayout { offset: 0, stride: 2048, size: 2048 * 1088 * 3 / 2 })];
+        let one = [(
+            7,
+            PlaneLayout {
+                offset: 0,
+                stride: 2048,
+                size: 2048 * 1088 * 3 / 2,
+            },
+        )];
         let descriptor = dmabuf_descriptor(PIX_FMT_NV12, &one, 1920, 1080, 1088).unwrap();
         assert_eq!(descriptor.fourcc, PIX_FMT_NV12);
         assert_eq!((descriptor.width, descriptor.height), (1920, 1080));
         assert_eq!(descriptor.num_objects, 1);
         assert_eq!(descriptor.objects[0].fd, 7);
-        assert_eq!(crate::dmabuf::check_nv12_layers(&descriptor), Ok(()), "the EGL importer takes this descriptor");
+        assert_eq!(
+            crate::dmabuf::check_nv12_layers(&descriptor),
+            Ok(()),
+            "the EGL importer takes this descriptor"
+        );
         assert_eq!(descriptor.layers[1].offset[0], 2048 * 1088);
 
         // Two-plane P010: one object per plane, R16/GR32 layers (the importer still
         // refuses those layers today; the descriptor conversion itself is faithful).
         let two = [
-            (8, PlaneLayout { offset: 0, stride: 3840, size: 3840 * 1088 }),
-            (9, PlaneLayout { offset: 0, stride: 3840, size: 3840 * 544 }),
+            (
+                8,
+                PlaneLayout {
+                    offset: 0,
+                    stride: 3840,
+                    size: 3840 * 1088,
+                },
+            ),
+            (
+                9,
+                PlaneLayout {
+                    offset: 0,
+                    stride: 3840,
+                    size: 3840 * 544,
+                },
+            ),
         ];
         let descriptor = dmabuf_descriptor(PIX_FMT_P010, &two, 1920, 1080, 1088).unwrap();
         assert_eq!(descriptor.num_objects, 2);
         assert_eq!((descriptor.objects[0].fd, descriptor.objects[1].fd), (8, 9));
         assert_eq!(descriptor.layers[0].drm_format, DRM_FORMAT_R16);
         assert_eq!(descriptor.layers[1].object_index[0], 1);
-        assert!(crate::dmabuf::check_nv12_layers(&descriptor).is_err(), "P010 layers are not imported yet");
+        assert!(
+            crate::dmabuf::check_nv12_layers(&descriptor).is_err(),
+            "P010 layers are not imported yet"
+        );
 
         assert!(dmabuf_descriptor(fourcc(b"YUYV"), &one, 1920, 1080, 1088).is_none());
         assert!(dmabuf_descriptor(PIX_FMT_NV12, &[], 1920, 1080, 1088).is_none());
