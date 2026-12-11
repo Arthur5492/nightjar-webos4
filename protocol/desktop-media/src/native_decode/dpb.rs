@@ -478,8 +478,13 @@ impl Dpb {
                 }
             }
             4 => {
+                // §8.2.5.3: only long-term pictures whose LongTermFrameIdx is at or
+                // beyond the new bound are marked unused for reference; lower
+                // indices stay pinned.
                 for slot in &mut self.slots {
-                    if slot.state == SlotState::LongTerm {
+                    if slot.state == SlotState::LongTerm
+                        && slot.long_term_frame_idx >= op.max_long_term_frame_idx_plus1
+                    {
                         *slot = Slot::EMPTY;
                     }
                 }
@@ -722,6 +727,41 @@ mod tests {
         assert_eq!(dpb.slot_of(3), Some(slot));
         assert!(dpb.is_long_term_pinned(3));
         assert_eq!(dpb.slot_of(0), None);
+        assert_eq!(dpb.max_long_term_frame_idx_plus1(), 1);
+    }
+
+    #[test]
+    fn mmco_op4_unmarks_only_long_term_indices_at_or_beyond_the_new_bound() {
+        let mut dpb = Dpb::new(8, 16);
+        for frame_num in 0..3 {
+            dpb.apply_picture(&info(frame_num, frame_num as i32))
+                .unwrap();
+        }
+        assert!(dpb.mark_long_term(0, 0));
+        assert!(dpb.mark_long_term(1, 1));
+        assert!(dpb.mark_long_term(2, 3));
+        // Op 4 with max_long_term_frame_idx_plus1 = 1: index 0 stays pinned, indices
+        // 1 and 3 are unmarked (§8.2.5.3).
+        let marking = RefMarking {
+            adaptive: true,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            ops: vec![MmcoOp {
+                operation: 4,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 0,
+                max_long_term_frame_idx_plus1: 1,
+            }],
+        };
+        dpb.apply_picture(&info_marked(3, 3, marking)).unwrap();
+        assert!(dpb.is_long_term_pinned(0), "LT0 survives op 4 with bound 1");
+        assert_eq!(dpb.slot_of(1), None, "LT1 is at the bound and is unmarked");
+        assert_eq!(
+            dpb.slot_of(2),
+            None,
+            "LT3 is beyond the bound and is unmarked"
+        );
         assert_eq!(dpb.max_long_term_frame_idx_plus1(), 1);
     }
 
