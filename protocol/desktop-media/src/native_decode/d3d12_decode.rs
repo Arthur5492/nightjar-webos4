@@ -1138,12 +1138,12 @@ fn av1_frame_type_raw(frame_type: Av1FrameType) -> u8 {
     }
 }
 
-/// Whether an AV1 picture refreshes every reference slot (its `refresh_frame_flags`
-/// covers all eight), which is the recovery point that clears a poisoned session. A
-/// key frame always refreshes all slots; the fallback also honours an all-ones flag on
-/// any other frame type. Pure.
+/// Whether an AV1 picture is the recovery point that clears a poisoned session:
+/// only a key frame, which refreshes every reference slot and predicts from
+/// nothing. An inter frame refreshing all slots (`refresh_frame_flags == 0xFF`)
+/// still predicts from the possibly-holed DPB, so it must not clear poison. Pure.
 fn av1_is_key_frame(frame: &Av1FrameInfo) -> bool {
-    matches!(frame.frame_type, Av1FrameType::KeyFrame) || frame.refresh_frame_flags == 0xFF
+    matches!(frame.frame_type, Av1FrameType::KeyFrame)
 }
 
 fn set_u32_bit(bits: &mut u32, bit: u32, value: bool) {
@@ -4994,6 +4994,24 @@ mod tests {
         assert_eq!(
             log2_sizes, [8; 3],
             "no loop restoration keeps the DXVA default"
+        );
+    }
+
+    #[test]
+    fn av1_poison_recovery_is_key_frames_only() {
+        let pictures = av1_clip_pictures();
+        let mut frame = pictures[0].1.frame.clone();
+        frame.frame_type = Av1FrameType::KeyFrame;
+        frame.refresh_frame_flags = 0xFF;
+        assert!(
+            av1_is_key_frame(&frame),
+            "a key frame is the poison recovery point"
+        );
+        frame.frame_type = Av1FrameType::InterFrame;
+        assert!(
+            !av1_is_key_frame(&frame),
+            "an inter frame refreshing every slot still predicts from the holed DPB \
+             and must not clear poison"
         );
     }
 
