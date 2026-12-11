@@ -473,6 +473,16 @@ impl Dpb {
             3 => {
                 let target = current_pic_num - op.difference_of_pic_nums_minus1 as i32 - 1;
                 if let Some(i) = by_pic_num(self, target) {
+                    // §8.2.5.3: a previous holder of the same LongTermFrameIdx is
+                    // marked unused for reference first, so an index stays unique.
+                    for (j, slot) in self.slots.iter_mut().enumerate() {
+                        if j != i
+                            && slot.state == SlotState::LongTerm
+                            && slot.long_term_frame_idx == op.long_term_frame_idx
+                        {
+                            *slot = Slot::EMPTY;
+                        }
+                    }
                     self.slots[i].state = SlotState::LongTerm;
                     self.slots[i].long_term_frame_idx = op.long_term_frame_idx;
                 }
@@ -728,6 +738,36 @@ mod tests {
         assert!(dpb.is_long_term_pinned(3));
         assert_eq!(dpb.slot_of(0), None);
         assert_eq!(dpb.max_long_term_frame_idx_plus1(), 1);
+    }
+
+    #[test]
+    fn mmco_op3_clears_the_previous_holder_of_its_long_term_index() {
+        let mut dpb = Dpb::new(8, 16);
+        for frame_num in 0..2 {
+            dpb.apply_picture(&info(frame_num, frame_num as i32))
+                .unwrap();
+        }
+        assert!(dpb.mark_long_term(0, 0));
+        // Op 3 on frame 2: PicNum 2-(0+1)=1 (frame 1) takes LT index 0 from frame 0.
+        let marking = RefMarking {
+            adaptive: true,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            ops: vec![mmco(3, 0, 0, 0)],
+        };
+        dpb.apply_picture(&info_marked(2, 2, marking)).unwrap();
+        assert_eq!(
+            dpb.slot_of(0),
+            None,
+            "previous LT0 holder is cleared so the index stays unique"
+        );
+        assert!(dpb.is_long_term_pinned(1), "frame 1 now holds LT0");
+        let holders = dpb
+            .slots
+            .iter()
+            .filter(|s| s.state == SlotState::LongTerm && s.long_term_frame_idx == 0)
+            .count();
+        assert_eq!(holders, 1, "exactly one holder of LT0 remains");
     }
 
     #[test]
