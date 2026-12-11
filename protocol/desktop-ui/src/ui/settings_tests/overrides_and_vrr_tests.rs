@@ -409,6 +409,11 @@ fn ios_settings_hides_desktop_rows_and_shows_mobile_rows() {
     f.settle();
     open_folds(&mut f);
     assert!(!shows(&f, "Minimize to system tray"), "{:?}", f.drawn);
+
+    f.l.settings_view.section = "Video";
+    f.settle();
+    open_folds(&mut f);
+    assert!(!shows(&f, "Native decoders"), "{:?}", f.drawn);
 }
 
 /// When Nightjar opens is one choice for Home and the start screen; A chosen game is listed once a

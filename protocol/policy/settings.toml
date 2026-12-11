@@ -4552,7 +4552,7 @@ override_allowed = true
 [[desktop_setting]]
 key = "native_decoders"
 rust_type = "bool"
-default_expr = "false"
+default_expr = "true"
 scope = "layer"
 override_allowed = true
 

@@ -2156,4 +2156,4 @@
 ["pmset could not put this Mac to sleep.", "pmset はこの Mac をスリープできませんでした。"]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "このネットワークに表示されませんか？両方のデバイスが同じネットワーク上にあるか確認するか、PC のアドレスを入力して PC を追加してください。"]
 ["Native decoders", "ネイティブデコーダー"]
-["Uses the built-in hardware decoders instead of FFmpeg where available, and falls back to FFmpeg automatically for a stream they cannot decode. Leave it off unless you want to try them; the change applies from the next stream.", "利用可能な場合は FFmpeg の代わりに組み込みハードウェアデコーダーを使い、デコードできないストリームでは自動的に FFmpeg にフォールバックします。試したい場合以外はオフのままにしてください。変更は次のストリームから適用されます。"]
+["Uses the built-in hardware decoders instead of FFmpeg where available, and falls back to FFmpeg automatically when a stream cannot use it. Turn this off if playback glitches on your GPU; the change applies from the next stream.", "利用可能な場合は FFmpeg の代わりに組み込みハードウェアデコーダーを使い、デコードできないストリームでは自動的に FFmpeg にフォールバックします。GPU で再生に不具合が出る場合はオフにしてください。変更は次のストリームから適用されます。"]
