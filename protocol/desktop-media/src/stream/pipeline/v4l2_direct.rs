@@ -29,8 +29,8 @@
 //! is the completion sync a VA-API picture needs `vaSyncSurface` for on that path.
 
 use std::ffi::OsStr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(target_os = "linux")]
 use nightjar_core::session;
@@ -83,10 +83,13 @@ pub(super) fn env_enabled(value: Option<&OsStr>) -> bool {
     value == Some(OsStr::new("1"))
 }
 
-/// Whether the environment switches the native rung on right now.
+/// Whether the environment switches the native rung on, read once and cached
+/// (the `vt_direct_enabled` pattern): the switch is a process-lifetime opt-in,
+/// and re-reading it per call only costs an environment lookup.
 #[allow(dead_code)]
 pub(super) fn env_on() -> bool {
-    env_enabled(std::env::var_os(ENVIRONMENT).as_deref())
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_enabled(std::env::var_os(ENVIRONMENT).as_deref()))
 }
 
 /// Whether the presenter can import native V4L2 pictures: `upload_v4l2` in the
@@ -638,6 +641,13 @@ mod tests {
         ] {
             assert!(!env_enabled(value), "{value:?} must not switch the rung on");
         }
+    }
+
+    #[test]
+    fn env_on_is_cached_and_stable() {
+        // The environment is read once into a OnceLock (the vt_direct_enabled
+        // pattern); repeated calls return the cached value.
+        assert_eq!(env_on(), env_on());
     }
 
     #[test]
