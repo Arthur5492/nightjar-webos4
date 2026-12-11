@@ -11,9 +11,9 @@
 //! enabled `Win32_Graphics_Dxgi_Common`. The crate carries *no* `DXVA_PicParams_H264` /
 //! `DXVA_PicParams_HEVC` types at all (verified by grepping the vendored 0.62.2 sources), so the
 //! packed DXVA mirrors below are defined locally from the SDK `dxva.h` layout
-//! (`#[repr(C, packed(1))]`, matching its `#pragma pack(1)`). HEVC pic-params are therefore also
-//! absent as crate types; this wave is H.264-only (HEVC `HevcPictureInfo` + a HEVC DPB slot mapping
-//! are future work, and the HEVC-Vulkan worker owns that surface today).
+//! (`#[repr(C, packed(1))]`, matching its `#pragma pack(1)`). The sessions cover H.264
+//! (8-bit NV12), HEVC Main/Main10 and AV1 Profile 0 (NV12 at 8 bits, P010 at 10 bits);
+//! 12-bit and 10-bit H.264 refuse visibly at open (see [`decode_output_format`]).
 //!
 //! Presenter bridge: the D3D11 presenter path consumes
 //! `media::Frame::from_shared(d3d11::SharedFrame, …)`, and `SharedFrame` is D3D11VA-specific — it
@@ -54,8 +54,14 @@ use super::dpb::{DpbError, RefFrame};
 #[cfg(any(windows, test))]
 use super::types::Codec;
 use super::types::{
-    CodecParams, HevcParams, HevcPictureInfo, HevcScalingLists, ParseError, PictureInfo, SliceKind,
+    Av1FrameInfo, Av1FrameType, Av1PictureInfo, Av1SeqParams, CodecParams, HevcParams,
+    HevcPictureInfo, HevcScalingLists, ParseError, PictureInfo, SliceKind,
 };
+use super::vk_decode_av1::Av1SlotMirror;
+#[cfg(any(windows, test))]
+use super::vk_decode_av1::VkAv1DecodeError;
+#[cfg(any(windows, test))]
+use super::vk_decode_hevc::VkHevcDecodeError;
 use super::vk_decode_hevc::{HevcPocDpb, PocRef};
 
 /// Why a D3D12VA session could not be opened or a picture could not be decoded. The `Windows`
@@ -883,22 +889,22 @@ const HEVC_DEFAULT_SCALING_LIST_INTER: [u8; 64] = [
 /// `ScalingLists::default()` is all-zero (cros fills defaults only per signalled
 /// matrix), so the builder must supply these itself.
 fn hevc_default_scaling_lists() -> HevcScalingLists {
-    let mut lists = HevcScalingLists::default();
-    lists.scaling_list_4x4 = [HEVC_DEFAULT_SCALING_LIST_4X4; 6];
-    for matrix in 0..6 {
-        let table = if matrix < 3 {
+    let table_for = |matrix: usize| {
+        if matrix < 3 {
             HEVC_DEFAULT_SCALING_LIST_INTRA
         } else {
             HEVC_DEFAULT_SCALING_LIST_INTER
-        };
-        lists.scaling_list_8x8[matrix] = table;
-        lists.scaling_list_16x16[matrix] = table;
-        lists.scaling_list_32x32[matrix] = table;
-    }
+        }
+    };
     // Every default list's inferred DC coefficient is 16 (`- 8` = 8).
-    lists.scaling_list_dc_coef_minus8_16x16 = [8; 6];
-    lists.scaling_list_dc_coef_minus8_32x32 = [8; 6];
-    lists
+    HevcScalingLists {
+        scaling_list_dc_coef_minus8_16x16: [8; 6],
+        scaling_list_dc_coef_minus8_32x32: [8; 6],
+        scaling_list_4x4: [HEVC_DEFAULT_SCALING_LIST_4X4; 6],
+        scaling_list_8x8: std::array::from_fn(table_for),
+        scaling_list_16x16: std::array::from_fn(table_for),
+        scaling_list_32x32: std::array::from_fn(table_for),
+    }
 }
 
 /// Pure `DXVA_Qmatrix_HEVC` builder from the active scaling lists (PPS lists when the
@@ -945,9 +951,627 @@ pub fn build_hevc_qmatrix(params: &HevcParams) -> Result<QmatrixHevc> {
     })
 }
 
+/// One `DXVA_PicEntry_AV1` (SDK `dxva.h`, packed-1, 36 bytes): the surface index of
+/// one reference name (`Index`, 0xFF when that AV1 slot holds no picture), the
+/// referenced picture's extent, and the current picture's global-motion parameters for
+/// that name. `GlobalMotionFlags` packs bit 0 `wminvalid` (identity/absent motion, as
+/// FFmpeg's `gm_invalid`) and bits 1..2 `wmtype`.
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Default)]
+pub struct PicEntryAv1 {
+    pub width: u32,
+    pub height: u32,
+    pub wmmat: [i32; 6],
+    pub global_motion_flags: u8,
+    pub index: u8,
+    pub reserved16_bits: u16,
+}
+
+/// `DXVA_PicParams_AV1` loop-filter block (SDK `dxva.h`, packed-1, 28 bytes): the
+/// per-plane levels and sharpness, the mode/reference delta flags and tables, and the
+/// loop-restoration types/sizes (`log2` units, 8 when no restoration is used).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Default)]
+pub struct LoopFilterAv1 {
+    pub filter_level: [u8; 2],
+    pub filter_level_u: u8,
+    pub filter_level_v: u8,
+    pub sharpness_level: u8,
+    pub control_flags: u8,
+    pub ref_deltas: [i8; 8],
+    pub mode_deltas: [i8; 2],
+    pub delta_lf_res: u8,
+    pub frame_restoration_type: [u8; 3],
+    pub log2_restoration_unit_size: [u16; 3],
+    pub reserved16_bits: u16,
+}
+
+/// `DXVA_PicParams_AV1` quantization block (SDK `dxva.h`, packed-1, 12 bytes):
+/// `ControlFlags` packs bit 0 `delta_q_present` and bits 1..2 `delta_q_res`; the QM
+/// indices are 0xFF when the frame does not use a quantizer matrix.
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Default)]
+pub struct QuantizationAv1 {
+    pub control_flags: u8,
+    pub base_qindex: u8,
+    pub y_dc_delta_q: i8,
+    pub u_dc_delta_q: i8,
+    pub v_dc_delta_q: i8,
+    pub u_ac_delta_q: i8,
+    pub v_ac_delta_q: i8,
+    pub qm_y: u8,
+    pub qm_u: u8,
+    pub qm_v: u8,
+    pub reserved16_bits: u16,
+}
+
+/// `DXVA_PicParams_AV1` CDEF block (SDK `dxva.h`, packed-1, 17 bytes): `ControlFlags`
+/// packs bits 0..1 `damping` (minus 3) and bits 2..3 `bits`; each strength packs the
+/// 6-bit primary and 2-bit secondary value.
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Default)]
+pub struct CdefAv1 {
+    pub control_flags: u8,
+    pub y_strengths: [u8; 8],
+    pub uv_strengths: [u8; 8],
+}
+
+/// `DXVA_PicParams_AV1` segmentation block (SDK `dxva.h`, packed-1, 140 bytes):
+/// `ControlFlags` carries the four segmentation flags, `feature_mask[i]` bit `j` is
+/// `feature_enabled[i][j]`, and `feature_data` is the signalled value table.
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Default)]
+pub struct SegmentationAv1 {
+    pub control_flags: u8,
+    pub reserved24_bits: [u8; 3],
+    pub feature_mask: [u8; 8],
+    pub feature_data: [[i16; 8]; 8],
+}
+
+/// `DXVA_PicParams_AV1` film-grain block (SDK `dxva.h`, packed-1, 158 bytes). This
+/// wave refuses `apply_grain` pictures before building the parameters, so the block is
+/// always submitted zeroed; the field layout is kept so the struct size/offsets are the
+/// SDK's and a later grain wave has the mirror in place.
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Default)]
+pub struct FilmGrainAv1 {
+    pub control_flags: u16,
+    pub grain_seed: u16,
+    pub scaling_points_y: [[u8; 2]; 14],
+    pub num_y_points: u8,
+    pub scaling_points_cb: [[u8; 2]; 10],
+    pub num_cb_points: u8,
+    pub scaling_points_cr: [[u8; 2]; 10],
+    pub num_cr_points: u8,
+    pub ar_coeffs_y: [u8; 24],
+    pub ar_coeffs_cb: [u8; 25],
+    pub ar_coeffs_cr: [u8; 25],
+    pub cb_mult: u8,
+    pub cb_luma_mult: u8,
+    pub cr_mult: u8,
+    pub cr_luma_mult: u8,
+    pub reserved8_bits: u8,
+    pub cb_offset: i16,
+    pub cr_offset: i16,
+}
+
+/// `DXVA_PicParams_AV1` (SDK `dxva.h`, packed-1, 912 bytes). Local mirror: the pinned
+/// windows crate ships no DXVA picture-parameter types. The unions are kept as raw
+/// words (`coding`, `format`, the sub-blocks' `control_flags`); bit positions are built
+/// in [`build_av1_pic_params`] exactly as the header declares them.
+#[repr(C, packed(1))]
+#[derive(Clone, Copy)]
+pub struct PicParamsAv1 {
+    pub width: u32,
+    pub height: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub curr_pic_texture_index: u8,
+    pub superres_denom: u8,
+    pub bitdepth: u8,
+    pub seq_profile: u8,
+    pub tiles_cols: u8,
+    pub tiles_rows: u8,
+    pub tiles_context_update_id: u16,
+    pub tiles_widths: [u16; 64],
+    pub tiles_heights: [u16; 64],
+    pub coding: u32,
+    pub format: u8,
+    pub primary_ref_frame: u8,
+    pub order_hint: u8,
+    pub order_hint_bits: u8,
+    pub frame_refs: [PicEntryAv1; 7],
+    pub ref_frame_map_texture_index: [u8; 8],
+    pub loop_filter: LoopFilterAv1,
+    pub quantization: QuantizationAv1,
+    pub cdef: CdefAv1,
+    pub interp_filter: u8,
+    pub segmentation: SegmentationAv1,
+    pub film_grain: FilmGrainAv1,
+    pub reserved32_bits: u32,
+    pub status_report_feedback_number: u32,
+}
+
+impl Default for PicParamsAv1 {
+    fn default() -> Self {
+        // SAFETY: all-zero is the DXVA default for every field of this packed struct.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+/// `DXVA_Tile_AV1` (SDK `dxva.h`, packed-1, 16 bytes): where one tile's bytes sit in
+/// the concatenated tile-group buffer, its raster position, and the anchor frame
+/// (0xFF for a normal picture).
+#[repr(C, packed(1))]
+#[derive(Clone, Copy, Default)]
+pub struct DxvaTileAv1 {
+    pub data_offset: u32,
+    pub data_size: u32,
+    pub row: u16,
+    pub column: u16,
+    pub reserved16_bits: u16,
+    pub anchor_frame: u8,
+    pub reserved8_bits: u8,
+}
+
+/// The concatenated tile-group data one AV1 submit feeds the driver, with one
+/// [`DxvaTileAv1`] per raster tile pointing into it.
+pub struct PackedAv1Tiles {
+    pub packed: Vec<u8>,
+    pub tiles: Vec<DxvaTileAv1>,
+}
+
+fn av1_u8(value: u32, why: &'static str) -> Result<u8> {
+    u8::try_from(value).map_err(|_| D3d12DecodeError::BadParams(why))
+}
+
+fn av1_i8(value: i32, why: &'static str) -> Result<i8> {
+    i8::try_from(value).map_err(|_| D3d12DecodeError::BadParams(why))
+}
+
+fn av1_frame_type_raw(frame_type: Av1FrameType) -> u8 {
+    match frame_type {
+        Av1FrameType::KeyFrame => 0,
+        Av1FrameType::InterFrame => 1,
+        Av1FrameType::IntraOnlyFrame => 2,
+        Av1FrameType::SwitchFrame => 3,
+    }
+}
+
+/// Whether an AV1 picture refreshes every reference slot (its `refresh_frame_flags`
+/// covers all eight), which is the recovery point that clears a poisoned session. A
+/// key frame always refreshes all slots; the fallback also honours an all-ones flag on
+/// any other frame type. Pure.
+fn av1_is_key_frame(frame: &Av1FrameInfo) -> bool {
+    matches!(frame.frame_type, Av1FrameType::KeyFrame) || frame.refresh_frame_flags == 0xFF
+}
+
+fn set_u32_bit(bits: &mut u32, bit: u32, value: bool) {
+    if value {
+        *bits |= 1 << bit;
+    }
+}
+
+/// The AV1 open checks: this wave presents Profile-0 4:2:0 at 8 bits (NV12) or
+/// 10 bits (P010) only (`seq_profile != 0`, 12-bit and every other chroma refuse
+/// visibly), frame-id sequences refuse because `expectedFrameId` is not exposed by
+/// the parser, and the DPB is the fixed 8 reference slots plus the current picture's
+/// setup image. The full sequence parameters are kept as the session identity, so
+/// any sequence change refuses at decode instead of decoding into the open-time pools.
+fn av1_capacity(params: &Av1SeqParams) -> Result<usize> {
+    if params.seq_profile != 0 {
+        return Err(D3d12DecodeError::BadParams(
+            "only AV1 seq_profile 0 opens in this wave (profiles 1/2 need the 4:4:4/12-bit \
+             paths this session does not present)",
+        ));
+    }
+    if params.bit_depth != 8 && params.bit_depth != 10 {
+        return Err(D3d12DecodeError::BadParams(
+            "only 8-bit (NV12) and 10-bit (P010) AV1 open in this wave (12-bit AV1 \
+             refuses visibly, never downconverted)",
+        ));
+    }
+    if params.mono_chrome || !params.chroma_subsampling_x || !params.chroma_subsampling_y {
+        return Err(D3d12DecodeError::BadParams(
+            "only 4:2:0 AV1 opens in the D3D12VA session (mono and other chroma refuse here)",
+        ));
+    }
+    if params.max_frame_width == 0 || params.max_frame_height == 0 {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 maximum frame size is zero",
+        ));
+    }
+    if params.frame_id_numbers_present_flag {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 frame_id_numbers_present_flag: expectedFrameId[8] is not exposed by the \
+             parser, so frame-id streams are refused rather than zero-guessed",
+        ));
+    }
+    // NUM_REF_FRAMES (8) plus one setup image for pictures that refresh nothing.
+    Ok(9)
+}
+
+/// Pure `DXVA_PicParams_AV1` builder, mirroring FFmpeg's `dxva2_av1.c` field mapping:
+/// `mirror` maps AV1 slots to DPB images (the `RefFrameMapTextureIndex` table and each
+/// name's surface index), `ref_sizes` keeps each DPB image's coded extent so a
+/// reference entry carries the referenced picture's size, and `curr_slot` is the DPB
+/// image this picture decodes into. Surface indices are 0xFF when an AV1 slot has
+/// never been refreshed. Global motion is the current frame's per-reference-name
+/// `gm_type`/`gm_params` (the parser's mirror of FFmpeg's `cur_frame.gm_*`);
+/// `wminvalid` is set for the identity entry, matching FFmpeg's `gm_invalid`.
+/// `StatusReportFeedbackNumber` stays 0: FFmpeg leaves it 0 too (a non-zero value is
+/// documented to break decoding on some drivers).
+pub fn build_av1_pic_params(
+    info: &Av1PictureInfo,
+    mirror: &Av1SlotMirror,
+    ref_sizes: &[(u32, u32)],
+    curr_slot: usize,
+) -> Result<PicParamsAv1> {
+    let frame = &info.frame;
+    let params = &info.params;
+    if frame.show_existing_frame {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 show_existing_frame pictures carry no tile data for D3D12VA and are \
+             refused visibly",
+        ));
+    }
+    if frame.film_grain.apply_grain {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 film-grain application is not presented by this wave; the picture is \
+             refused rather than decoded without its grain",
+        ));
+    }
+    if params.frame_id_numbers_present_flag {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 frame_id_numbers_present_flag is not representable (expectedFrameId is \
+             not exposed) and refuses at decode too",
+        ));
+    }
+    if curr_slot >= mirror.capacity() {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 current DPB slot outside the session pool cannot be CurrPic",
+        ));
+    }
+    if frame.frame_width == 0 || frame.frame_height == 0 {
+        return Err(D3d12DecodeError::BadParams("AV1 frame size is zero"));
+    }
+    let tile = &frame.tile_info;
+    if tile.tile_cols == 0 || tile.tile_rows == 0 || tile.tile_cols > 64 || tile.tile_rows > 64 {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 tile grid is empty or exceeds the DXVA 64x64 tile arrays",
+        ));
+    }
+    let columns = tile.tile_cols as usize;
+    let rows = tile.tile_rows as usize;
+    if tile.width_in_sbs_minus_1.len() < columns || tile.height_in_sbs_minus_1.len() < rows {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 tile grid is missing its superblock extents",
+        ));
+    }
+    let mut tiles_widths = [0u16; 64];
+    let mut tiles_heights = [0u16; 64];
+    for (index, &value) in tile.width_in_sbs_minus_1.iter().take(columns).enumerate() {
+        tiles_widths[index] = u16::try_from(value + 1).map_err(|_| D3d12DecodeError::Overflow)?;
+    }
+    for (index, &value) in tile.height_in_sbs_minus_1.iter().take(rows).enumerate() {
+        tiles_heights[index] = u16::try_from(value + 1).map_err(|_| D3d12DecodeError::Overflow)?;
+    }
+    let mut coding: u32 = 0;
+    set_u32_bit(&mut coding, 0, params.use_128x128_superblock);
+    set_u32_bit(&mut coding, 1, params.enable_intra_edge_filter);
+    set_u32_bit(&mut coding, 2, params.enable_interintra_compound);
+    set_u32_bit(&mut coding, 3, params.enable_masked_compound);
+    set_u32_bit(&mut coding, 4, frame.allow_warped_motion);
+    set_u32_bit(&mut coding, 5, params.enable_dual_filter);
+    set_u32_bit(&mut coding, 6, params.enable_jnt_comp);
+    set_u32_bit(&mut coding, 7, frame.allow_screen_content_tools != 0);
+    set_u32_bit(&mut coding, 8, frame.force_integer_mv != 0);
+    set_u32_bit(&mut coding, 9, params.enable_cdef);
+    set_u32_bit(&mut coding, 10, params.enable_restoration);
+    set_u32_bit(&mut coding, 11, params.film_grain_params_present);
+    set_u32_bit(&mut coding, 12, frame.allow_intrabc);
+    set_u32_bit(&mut coding, 13, frame.allow_high_precision_mv);
+    set_u32_bit(&mut coding, 14, frame.is_motion_mode_switchable);
+    set_u32_bit(&mut coding, 15, params.enable_filter_intra);
+    set_u32_bit(&mut coding, 16, frame.disable_frame_end_update_cdf);
+    set_u32_bit(&mut coding, 17, frame.disable_cdf_update);
+    set_u32_bit(&mut coding, 18, frame.reference_select);
+    set_u32_bit(&mut coding, 19, frame.skip_mode_present);
+    set_u32_bit(&mut coding, 20, frame.reduced_tx_set);
+    set_u32_bit(&mut coding, 21, frame.use_superres);
+    coding |= (frame.tx_mode & 0b11) << 22;
+    set_u32_bit(&mut coding, 24, frame.use_ref_frame_mvs);
+    set_u32_bit(&mut coding, 25, params.enable_ref_frame_mvs);
+    set_u32_bit(&mut coding, 26, true); // reference_frame_update
+    let format = (av1_frame_type_raw(frame.frame_type) & 0b11)
+        | u8::from(frame.show_frame) << 2
+        | u8::from(frame.showable_frame) << 3
+        | u8::from(params.chroma_subsampling_x) << 4
+        | u8::from(params.chroma_subsampling_y) << 5
+        | u8::from(params.mono_chrome) << 6;
+    let mut frame_refs = [PicEntryAv1::default(); 7];
+    for (name, entry) in frame_refs.iter_mut().enumerate() {
+        let slot = usize::from(frame.ref_frame_indices[name]);
+        let resolved = mirror.dpb_of(slot);
+        let (index, width, height) = match resolved {
+            Some(dpb) => {
+                let (width, height) = ref_sizes.get(dpb).copied().unwrap_or((0, 0));
+                (frame.ref_frame_indices[name], width, height)
+            }
+            None => (0xFF, 0, 0),
+        };
+        // gm arrays are indexed by reference type: INTRA (0), LAST (1) .. ALTREF (7).
+        let gm_index = 1 + name;
+        let gm_type = frame.global_motion.gm_type[gm_index];
+        if gm_type > 3 {
+            return Err(D3d12DecodeError::BadParams(
+                "AV1 global-motion type exceeds the DXVA 2-bit field",
+            ));
+        }
+        *entry = PicEntryAv1 {
+            width,
+            height,
+            wmmat: frame.global_motion.gm_params[gm_index],
+            global_motion_flags: u8::from(gm_type == 0) | ((gm_type as u8) << 1),
+            index,
+            reserved16_bits: 0,
+        };
+    }
+    let mut ref_frame_map_texture_index = [0xFFu8; 8];
+    for (slot, entry) in ref_frame_map_texture_index.iter_mut().enumerate() {
+        if let Some(dpb) = mirror.dpb_of(slot) {
+            *entry = u8::try_from(dpb).map_err(|_| D3d12DecodeError::Overflow)?;
+        }
+    }
+    let loop_filter_info = &frame.loop_filter;
+    let mut loop_control: u8 = 0;
+    if loop_filter_info.loop_filter_delta_enabled {
+        loop_control |= 1;
+    }
+    if loop_filter_info.loop_filter_delta_update {
+        loop_control |= 2;
+    }
+    if loop_filter_info.delta_lf_multi {
+        loop_control |= 4;
+    }
+    if loop_filter_info.delta_lf_present {
+        loop_control |= 8;
+    }
+    let mut restoration_types = [0u8; 3];
+    for (entry, &value) in restoration_types
+        .iter_mut()
+        .zip(frame.loop_restoration.frame_restoration_type.iter())
+    {
+        if value > 3 {
+            return Err(D3d12DecodeError::BadParams(
+                "AV1 loop-restoration type exceeds the DXVA enum (0..3)",
+            ));
+        }
+        *entry = value as u8;
+    }
+    let uses_lr = frame.loop_restoration.uses_lr;
+    let log2_restoration_unit_size = if uses_lr {
+        frame.loop_restoration.loop_restoration_size
+    } else {
+        [8; 3]
+    };
+    let loop_filter = LoopFilterAv1 {
+        filter_level: [
+            loop_filter_info.loop_filter_level[0],
+            loop_filter_info.loop_filter_level[1],
+        ],
+        filter_level_u: loop_filter_info.loop_filter_level[2],
+        filter_level_v: loop_filter_info.loop_filter_level[3],
+        sharpness_level: loop_filter_info.loop_filter_sharpness,
+        control_flags: loop_control,
+        ref_deltas: loop_filter_info.loop_filter_ref_deltas,
+        mode_deltas: loop_filter_info.loop_filter_mode_deltas,
+        delta_lf_res: loop_filter_info.delta_lf_res,
+        frame_restoration_type: restoration_types,
+        log2_restoration_unit_size,
+        reserved16_bits: 0,
+    };
+    let mut quant_control: u8 = 0;
+    if frame.delta_q_present {
+        quant_control |= 1;
+    }
+    quant_control |= ((frame.delta_q_res & 0b11) as u8) << 1;
+    let quantization = QuantizationAv1 {
+        control_flags: quant_control,
+        base_qindex: u8::try_from(frame.base_q_idx).map_err(|_| D3d12DecodeError::Overflow)?,
+        y_dc_delta_q: av1_i8(frame.delta_q_y_dc, "AV1 delta_q_y_dc out of i8 range")?,
+        u_dc_delta_q: av1_i8(frame.delta_q_u_dc, "AV1 delta_q_u_dc out of i8 range")?,
+        v_dc_delta_q: av1_i8(frame.delta_q_v_dc, "AV1 delta_q_v_dc out of i8 range")?,
+        u_ac_delta_q: av1_i8(frame.delta_q_u_ac, "AV1 delta_q_u_ac out of i8 range")?,
+        v_ac_delta_q: av1_i8(frame.delta_q_v_ac, "AV1 delta_q_v_ac out of i8 range")?,
+        qm_y: if frame.using_qmatrix {
+            av1_u8(frame.qm_y, "AV1 qm_y exceeds u8")?
+        } else {
+            0xFF
+        },
+        qm_u: if frame.using_qmatrix {
+            av1_u8(frame.qm_u, "AV1 qm_u exceeds u8")?
+        } else {
+            0xFF
+        },
+        qm_v: if frame.using_qmatrix {
+            av1_u8(frame.qm_v, "AV1 qm_v exceeds u8")?
+        } else {
+            0xFF
+        },
+        reserved16_bits: 0,
+    };
+    let damping_minus_3 = frame
+        .cdef
+        .cdef_damping
+        .checked_sub(3)
+        .filter(|value| *value <= 3)
+        .ok_or(D3d12DecodeError::BadParams(
+            "AV1 cdef_damping leaves the DXVA 2-bit minus-3 field",
+        ))?;
+    if frame.cdef.cdef_bits > 3 {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 cdef_bits exceeds the DXVA 2-bit field",
+        ));
+    }
+    let strength = |primary: u32, secondary: u32| -> Result<u8> {
+        if primary > 0x3F || secondary > 0x3 {
+            return Err(D3d12DecodeError::BadParams(
+                "AV1 CDEF strength exceeds its 6-/2-bit DXVA packing",
+            ));
+        }
+        Ok((primary | (secondary << 6)) as u8)
+    };
+    let mut y_strengths = [0u8; 8];
+    let mut uv_strengths = [0u8; 8];
+    for index in 0..8 {
+        y_strengths[index] = strength(
+            frame.cdef.cdef_y_pri_strength[index],
+            frame.cdef.cdef_y_sec_strength[index],
+        )?;
+        uv_strengths[index] = strength(
+            frame.cdef.cdef_uv_pri_strength[index],
+            frame.cdef.cdef_uv_sec_strength[index],
+        )?;
+    }
+    let cdef = CdefAv1 {
+        control_flags: (damping_minus_3 as u8) | ((frame.cdef.cdef_bits as u8) << 2),
+        y_strengths,
+        uv_strengths,
+    };
+    let mut segmentation_control: u8 = 0;
+    if frame.segmentation.segmentation_enabled {
+        segmentation_control |= 1;
+    }
+    if frame.segmentation.segmentation_update_map {
+        segmentation_control |= 2;
+    }
+    if frame.segmentation.segmentation_update_data {
+        segmentation_control |= 4;
+    }
+    if frame.segmentation.segmentation_temporal_update {
+        segmentation_control |= 8;
+    }
+    let mut feature_mask = [0u8; 8];
+    for (segment, mask) in feature_mask.iter_mut().enumerate() {
+        for (feature, &enabled) in frame.segmentation.feature_enabled[segment]
+            .iter()
+            .enumerate()
+        {
+            if enabled {
+                *mask |= 1 << feature;
+            }
+        }
+    }
+    let segmentation = SegmentationAv1 {
+        control_flags: segmentation_control,
+        reserved24_bits: [0; 3],
+        feature_mask,
+        feature_data: frame.segmentation.feature_data,
+    };
+    Ok(PicParamsAv1 {
+        width: frame.frame_width,
+        height: frame.frame_height,
+        max_width: params.max_frame_width,
+        max_height: params.max_frame_height,
+        curr_pic_texture_index: u8::try_from(curr_slot).map_err(|_| D3d12DecodeError::Overflow)?,
+        superres_denom: u8::try_from(frame.superres_denom)
+            .map_err(|_| D3d12DecodeError::Overflow)?,
+        bitdepth: av1_u8(params.bit_depth, "AV1 bit depth exceeds u8")?,
+        seq_profile: params.seq_profile,
+        tiles_cols: u8::try_from(tile.tile_cols).map_err(|_| D3d12DecodeError::Overflow)?,
+        tiles_rows: u8::try_from(tile.tile_rows).map_err(|_| D3d12DecodeError::Overflow)?,
+        tiles_context_update_id: u16::try_from(tile.context_update_tile_id)
+            .map_err(|_| D3d12DecodeError::Overflow)?,
+        tiles_widths,
+        tiles_heights,
+        coding,
+        format,
+        primary_ref_frame: av1_u8(frame.primary_ref_frame, "AV1 primary_ref_frame exceeds u8")?,
+        order_hint: av1_u8(frame.order_hint, "AV1 order_hint exceeds u8")?,
+        order_hint_bits: if params.enable_order_hint {
+            u8::try_from(params.order_hint_bits)
+                .map_err(|_| D3d12DecodeError::BadParams("AV1 order_hint_bits out of u8 range"))?
+        } else {
+            0
+        },
+        frame_refs,
+        ref_frame_map_texture_index,
+        loop_filter,
+        quantization,
+        cdef,
+        interp_filter: av1_u8(
+            frame.interpolation_filter,
+            "AV1 interpolation_filter exceeds u8",
+        )?,
+        segmentation,
+        film_grain: FilmGrainAv1::default(),
+        reserved32_bits: 0,
+        status_report_feedback_number: 0,
+    })
+}
+
+/// Concatenates one access unit's tile-group data (the parser's per-group OBU ranges,
+/// which for a frame OBU are the tile-data subrange) and builds one [`DxvaTileAv1`]
+/// per raster tile pointing into it. Tiles must arrive in raster order — the driver's
+/// slice-control array addresses them by position — and every tile range must sit in
+/// its tile group. Pure.
+pub fn pack_av1_tiles(au: &[u8], info: &Av1PictureInfo) -> Result<PackedAv1Tiles> {
+    let expected_tiles = info
+        .frame
+        .tile_info
+        .tile_cols
+        .checked_mul(info.frame.tile_info.tile_rows)
+        .ok_or(D3d12DecodeError::Overflow)?;
+    let mut packed = Vec::new();
+    let mut tiles = Vec::new();
+    let mut expect_index: u32 = 0;
+    for group in &info.tile_groups {
+        let group_bytes = au
+            .get(group.obu_range.clone())
+            .ok_or(D3d12DecodeError::Overflow)?;
+        let group_base = u32::try_from(packed.len()).map_err(|_| D3d12DecodeError::Overflow)?;
+        packed.extend_from_slice(group_bytes);
+        for tile in &group.tiles {
+            if tile.tile_index != expect_index {
+                return Err(D3d12DecodeError::BadParams(
+                    "AV1 tile groups are not in raster order (the DXVA tile array \
+                     would address tiles out of position)",
+                ));
+            }
+            expect_index += 1;
+            if tile.range.start < group.obu_range.start || tile.range.end > group.obu_range.end {
+                return Err(D3d12DecodeError::BadParams(
+                    "AV1 tile range lies outside its tile-group data",
+                ));
+            }
+            let within = u32::try_from(tile.range.start - group.obu_range.start)
+                .map_err(|_| D3d12DecodeError::Overflow)?;
+            tiles.push(DxvaTileAv1 {
+                data_offset: group_base
+                    .checked_add(within)
+                    .ok_or(D3d12DecodeError::Overflow)?,
+                data_size: u32::try_from(tile.range.end - tile.range.start)
+                    .map_err(|_| D3d12DecodeError::Overflow)?,
+                row: u16::try_from(tile.tile_row).map_err(|_| D3d12DecodeError::Overflow)?,
+                column: u16::try_from(tile.tile_col).map_err(|_| D3d12DecodeError::Overflow)?,
+                reserved16_bits: 0,
+                anchor_frame: 0xFF,
+                reserved8_bits: 0,
+            });
+        }
+    }
+    if expect_index != expected_tiles {
+        return Err(D3d12DecodeError::BadParams(
+            "AV1 tile groups do not cover the frame's tile grid",
+        ));
+    }
+    Ok(PackedAv1Tiles { packed, tiles })
+}
+
 /// The `D3D12_VIDEO_DECODE_PROFILE_*` GUID for a codec/bit-depth pair, or `None` where this
-/// phase accepts no profile (H.264 is 8-bit 4:2:0 only here; HEVC GUIDs are mapped for the
-/// probe record but `Session` refuses HEVC pictures — see the module header).
+/// wave accepts no profile (H.264 is 8-bit 4:2:0 only here; HEVC Main/Main10 and AV1
+/// Profile 0 at 8 or 10 bits open; 12-bit and any 10-bit H.264 refuse visibly).
 #[cfg(windows)]
 pub fn decode_profile_guid(codec: Codec, bit_depth_luma: u8) -> Option<windows_core::GUID> {
     use windows::Win32::Media::MediaFoundation as mf;
@@ -955,17 +1579,46 @@ pub fn decode_profile_guid(codec: Codec, bit_depth_luma: u8) -> Option<windows_c
         (Codec::H264, 8) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_H264),
         (Codec::Hevc, 8) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN),
         (Codec::Hevc, 10) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10),
+        (Codec::Av1, 8 | 10) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0),
         _ => None,
     }
 }
 
+/// `DXGI_FORMAT_NV12`'s value (the 8-bit output format), kept numeric so the format
+/// selection below stays pure.
+pub const DECODE_FORMAT_NV12: u32 = 103;
+/// `DXGI_FORMAT_P010`'s value (the 10-bit output format), kept numeric so the format
+/// selection below stays pure.
+pub const DECODE_FORMAT_P010: u32 = 104;
+
+/// The pure output-format selection for a session: 8-bit NV12 for every codec this wave
+/// opens, 10-bit P010 for HEVC Main10 and AV1 Profile 0 only. Everything else — 12-bit
+/// HEVC/AV1, any 10-bit H.264, other depths — refuses visibly: there is no downconvert
+/// path, so a heap must never be created in a format the presenter cannot show. Pure.
+pub fn decode_output_format(codec: Codec, bit_depth_luma: u8) -> Result<u32> {
+    match (codec, bit_depth_luma) {
+        (Codec::H264, 8) | (Codec::Hevc, 8) | (Codec::Av1, 8) => Ok(DECODE_FORMAT_NV12),
+        (Codec::Hevc, 10) | (Codec::Av1, 10) => Ok(DECODE_FORMAT_P010),
+        _ => Err(D3d12DecodeError::BadParams(
+            "no D3D12VA output format for this codec/bit-depth (only 8-bit NV12 and \
+             HEVC/AV1 10-bit P010 open; 12-bit and 10-bit H.264 refuse visibly)",
+        )),
+    }
+}
+
 /// The sizing parameters a session's pools/heaps/DPB are created with, stored at open:
-/// the SPS/PPS ids plus the coded extent, `max_num_ref_frames`, and the frame-number
-/// width. A later same-id SPS with different sizing would decode into old-sized
-/// textures/heap, so [`SessionSizing::check`] refuses any mismatch — ids alone are
-/// not the session identity. Pure.
+/// the SPS/PPS ids plus the coded extent, `max_num_ref_frames`, the frame-number
+/// width, and the codec identity (codec, bit depths and chroma format — they select
+/// the heap format, so a same-id depth/chroma/codec change must refuse too). A later
+/// same-id SPS with different sizing would decode into old-sized textures/heap, so
+/// [`SessionSizing::check`] refuses any mismatch — ids alone are not the session
+/// identity. Pure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionSizing {
+    pub codec: Codec,
+    pub chroma_format_idc: u8,
+    pub bit_depth_luma: u8,
+    pub bit_depth_chroma: u8,
     pub sps_id: u8,
     pub pps_id: u8,
     pub coded_width: u32,
@@ -980,6 +1633,10 @@ impl SessionSizing {
             "H.264 session parameters are missing",
         ))?;
         Ok(Self {
+            codec: params.codec,
+            chroma_format_idc: params.chroma_format_idc,
+            bit_depth_luma: params.bit_depth_luma,
+            bit_depth_chroma: params.bit_depth_chroma,
             sps_id: h264.sps_id,
             pps_id: h264.pps_id,
             coded_width: params.coded_width,
@@ -994,7 +1651,8 @@ impl SessionSizing {
         if Self::from_params(params)? != *self {
             return Err(D3d12DecodeError::BadParams(
                 "parameter-set sizing change needs a new D3D12VA session \
-                 (coded size / max_num_ref_frames / log2_max_frame_num changed)",
+                 (codec / bit depth / chroma / coded size / max_num_ref_frames / \
+                  log2_max_frame_num changed)",
             ));
         }
         Ok(())
@@ -1026,11 +1684,37 @@ fn decode_tier_refusal(decode_tier: i32, configuration_flags: i32) -> Option<&'s
     }
 }
 
-/// Whether a poisoned session must refuse this picture: poisoned and not an IDR
+/// Why a poisoned session must refuse this picture: poisoned and not an IDR
 /// (an IDR clears the DPB in `apply_picture`, so it reopens the session). Pure.
 #[cfg(any(windows, test))]
 fn poisoned_blocks(poisoned: bool, is_idr: bool) -> bool {
     poisoned && !is_idr
+}
+
+/// Maps the shared HEVC POC-table failures onto this session's typed refusals:
+/// a missing used reference and an all-long-term table are both fatal to the
+/// session (the pipeline falls back visibly, nothing was submitted), while the
+/// table's parameter refusal keeps its own message. Pure.
+#[cfg(any(windows, test))]
+fn hevc_error(error: VkHevcDecodeError) -> D3d12DecodeError {
+    match error {
+        VkHevcDecodeError::MissingReference(_) => D3d12DecodeError::MissingReference,
+        VkHevcDecodeError::DpbExhausted => D3d12DecodeError::ReferenceEvicted,
+        VkHevcDecodeError::BadParams(why) => D3d12DecodeError::BadParams(why),
+        other => D3d12DecodeError::Unsupported(other.to_string()),
+    }
+}
+
+/// Maps the AV1 slot mirror's allocation failure onto this session's typed refusal:
+/// an all-referenced pool is fatal (nothing was submitted, the pipeline falls back),
+/// while a mirror parameter refusal keeps its own message. Pure.
+#[cfg(any(windows, test))]
+fn av1_error(error: VkAv1DecodeError) -> D3d12DecodeError {
+    match error {
+        VkAv1DecodeError::DpbExhausted => D3d12DecodeError::ReferenceEvicted,
+        VkAv1DecodeError::BadParams(why) => D3d12DecodeError::BadParams(why),
+        other => D3d12DecodeError::Unsupported(other.to_string()),
+    }
 }
 
 /// The session parameters every open checks first: H.264, 8-bit 4:2:0, frame pictures only
@@ -1204,8 +1888,7 @@ mod session_impl {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL,
-        DXGI_SAMPLE_DESC,
+        DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
     use windows::Win32::Media::MediaFoundation as mf;
@@ -1456,11 +2139,24 @@ mod session_impl {
             poisoned: bool,
         },
         Hevc {
-            /// Open-time parameter sets; a same-id redefinition is refused.
-            params: HevcParams,
+            /// Open-time parameter sets; a same-id redefinition is refused. Boxed: the
+            /// resolved lists make it several KiB, which would bloat every variant.
+            params: Box<HevcParams>,
             dpb: HevcPocDpb,
             /// See the H.264 variant: dropped references poison the session until an
             /// IDR clears the DPB.
+            poisoned: bool,
+        },
+        Av1 {
+            /// Open-time sequence header; any sequence change is refused. Boxed with
+            /// the HEVC arm so no variant dominates the enum.
+            params: Box<Av1SeqParams>,
+            /// AV1 slot (0..8) to DPB-image mapping, refreshed after each submit.
+            mirror: Av1SlotMirror,
+            /// Coded extent of each DPB image (the `frame_refs[i]` width/height).
+            ref_sizes: Vec<(u32, u32)>,
+            /// See the H.264 variant: a dropped key frame poisons the session until
+            /// the next key frame refreshes every reference slot.
             poisoned: bool,
         },
     }
@@ -1471,6 +2167,7 @@ mod session_impl {
             match self {
                 Self::H264 { dpb, .. } => dpb.capacity(),
                 Self::Hevc { dpb, .. } => dpb.capacity(),
+                Self::Av1 { mirror, .. } => mirror.capacity(),
             }
         }
 
@@ -1478,13 +2175,17 @@ mod session_impl {
         /// [`poisoned_blocks`]).
         fn poisoned(&self) -> bool {
             match self {
-                Self::H264 { poisoned, .. } | Self::Hevc { poisoned, .. } => *poisoned,
+                Self::H264 { poisoned, .. }
+                | Self::Hevc { poisoned, .. }
+                | Self::Av1 { poisoned, .. } => *poisoned,
             }
         }
 
         fn set_poisoned(&mut self, value: bool) {
             match self {
-                Self::H264 { poisoned, .. } | Self::Hevc { poisoned, .. } => *poisoned = value,
+                Self::H264 { poisoned, .. }
+                | Self::Hevc { poisoned, .. }
+                | Self::Av1 { poisoned, .. } => *poisoned = value,
             }
         }
     }
@@ -1495,6 +2196,7 @@ mod session_impl {
     enum PicParamsArg {
         H264(PicParamsH264),
         Hevc(PicParamsHevc),
+        Av1(PicParamsAv1),
     }
 
     impl PicParamsArg {
@@ -1509,6 +2211,10 @@ mod session_impl {
                     ptr::addr_of_mut!(*params).cast(),
                     std::mem::size_of::<PicParamsHevc>() as u32,
                 ),
+                Self::Av1(params) => (
+                    ptr::addr_of_mut!(*params).cast(),
+                    std::mem::size_of::<PicParamsAv1>() as u32,
+                ),
             }
         }
     }
@@ -1516,8 +2222,10 @@ mod session_impl {
     /// The optional inverse-quantization-matrix argument (H.264 always carries one;
     /// HEVC only when the SPS enables scaling lists), as its raw bytes stay typed.
     enum AuxArg {
-        H264(QmatrixH264),
-        Hevc(QmatrixHevc),
+        // Both boxed: the HEVC matrix is 1000 bytes and would dominate the enum
+        // (clippy::large_enum_variant); boxing both keeps the variants even.
+        H264(Box<QmatrixH264>),
+        Hevc(Box<QmatrixHevc>),
     }
 
     impl AuxArg {
@@ -1535,10 +2243,12 @@ mod session_impl {
         }
     }
 
-    /// The slice-control argument: H.264/HEVC short slice arrays (one entry per NAL).
+    /// The slice-control argument: H.264/HEVC short slice arrays (one entry per NAL)
+    /// or the AV1 `DXVA_Tile_AV1` array (one entry per raster tile).
     enum ControlArg {
         H264(Vec<SliceH264Short>),
         Hevc(Vec<SliceHevcShort>),
+        Av1(Vec<DxvaTileAv1>),
     }
 
     impl ControlArg {
@@ -1552,23 +2262,28 @@ mod session_impl {
                     entries.as_mut_ptr().cast(),
                     (entries.len() * std::mem::size_of::<SliceHevcShort>()) as u32,
                 ),
+                Self::Av1(entries) => (
+                    entries.as_mut_ptr().cast(),
+                    (entries.len() * std::mem::size_of::<DxvaTileAv1>()) as u32,
+                ),
             }
         }
     }
 
     /// One prepared picture waiting for the shared submit tail: bitstream bytes and
-    /// frame arguments (alive until the decode fence is waited inside
-    /// [`Session::submit_prepared`]), the DPB slot it decodes into, the reference slots
-    /// its decode reads, the transient it is copied to, and whether it is presented.
+    /// frame arguments (alive until every argument has been copied into the command
+    /// recording), the DPB slot it decodes into, the reference slots its decode reads,
+    /// and the transient it is copied to (`None` for a decoded-but-not-for-output
+    /// HEVC reference picture, which is submitted but never leased).
     struct PreparedPicture {
         packed: Vec<u8>,
+        padded: usize,
         pic_params: Box<PicParamsArg>,
         aux: Option<Box<AuxArg>>,
         control: Box<ControlArg>,
         output_index: usize,
         reference_slots: Vec<usize>,
-        transient_index: usize,
-        present: bool,
+        transient_index: Option<usize>,
     }
 
     /// A live D3D12VA session (H.264 or HEVC): device + video device, video-decode queue
@@ -1647,27 +2362,91 @@ mod session_impl {
         }
     }
 
+    /// A D3D12 device on adapter 0: the ignored GPU gates' and measurements' open path.
+    fn adapter_zero_device() -> Result<ID3D12Device> {
+        let factory: IDXGIFactory1 = win(unsafe { CreateDXGIFactory1() }, "CreateDXGIFactory1")?;
+        let adapter: IDXGIAdapter1 = win(unsafe { factory.EnumAdapters1(0) }, "EnumAdapters1(0)")?;
+        let adapter_unknown: IUnknown = win(adapter.cast(), "adapter QI to IUnknown")?;
+        let mut device: Option<ID3D12Device> = None;
+        win(
+            unsafe { D3D12CreateDevice(&adapter_unknown, D3D_FEATURE_LEVEL_11_0, &mut device) },
+            "D3D12CreateDevice(adapter 0)",
+        )?;
+        device
+            .ok_or_else(|| D3d12DecodeError::Windows("D3D12CreateDevice returned no device".into()))
+    }
+
+    /// What a codec-specific open hands the shared device/queue/pool setup: the coded
+    /// extent, the surface format and decode profile, the DPB slot count its indices
+    /// address, and the codec state (DPB, POC table or slot mirror) the session keeps.
+    struct OpenPlan {
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        profile: windows_core::GUID,
+        capacity: usize,
+        state: SessionState,
+        label: &'static str,
+    }
+
+    /// The HEVC open checks: 4:2:0 frame pictures at 8 bits (NV12) or 10 bits
+    /// (Main10/P010) this wave (12-bit and mismatched luma/chroma depths refuse
+    /// visibly), a usable coded extent, and the SPS DPB bound — the highest sub-layer's
+    /// `sps_max_dec_pic_buffering_minus1` plus one, which must fit the DXVA 16-slot
+    /// surface-index range. The full `HevcParams` is kept in the state so a same-id SPS
+    /// redefinition (size, bound, depth or chroma) refuses at decode instead of decoding
+    /// into the open-time pools. `scaling_list_data` and tile data are expressed by the
+    /// picture-parameter/qmatrix builders.
+    fn hevc_capacity(params: &HevcParams) -> Result<usize> {
+        if params.chroma_format_idc != 1 || params.separate_colour_plane_flag {
+            return Err(D3d12DecodeError::BadParams(
+                "only 4:2:0 HEVC without separate colour planes opens in the D3D12VA \
+                 session (other chroma refuses here, never copied)",
+            ));
+        }
+        if params.bit_depth_luma_minus8 != 0 && params.bit_depth_luma_minus8 != 2
+            || params.bit_depth_chroma_minus8 != params.bit_depth_luma_minus8
+        {
+            return Err(D3d12DecodeError::BadParams(
+                "only 8-bit (NV12) and 10-bit (Main10/P010) HEVC with equal luma/chroma \
+                 depths open in this wave (12-bit HEVC refuses visibly, never \
+                 downconverted)",
+            ));
+        }
+        if params.coded_width == 0 || params.coded_height == 0 {
+            return Err(D3d12DecodeError::BadParams("HEVC SPS coded size is zero"));
+        }
+        if let Some(vui) = params.vui.as_ref()
+            && vui.field_seq_flag
+        {
+            return Err(D3d12DecodeError::BadParams(
+                "HEVC field_seq_flag (field-coded) streams are not supported: DXVA \
+                 decodes frame pictures only",
+            ));
+        }
+        let capacity = usize::from(hevc_max_dec_pic_buffering_minus1(params)) + 1;
+        if capacity == 0 || capacity > 16 {
+            return Err(D3d12DecodeError::BadParams(
+                "HEVC DPB need exceeds the DXVA 1..=16 slot range",
+            ));
+        }
+        Ok(capacity)
+    }
+
     impl Session {
         /// Opens a session on a device this session creates on adapter 0 (the ignored-test and
         /// measurement path; a presenter-lent device goes through [`Session::open_on_device`]).
         pub fn open(params: &CodecParams) -> Result<Self> {
-            let factory: IDXGIFactory1 =
-                win(unsafe { CreateDXGIFactory1() }, "CreateDXGIFactory1")?;
-            let adapter: IDXGIAdapter1 =
-                win(unsafe { factory.EnumAdapters1(0) }, "EnumAdapters1(0)")?;
-            let adapter_unknown: IUnknown = win(adapter.cast(), "adapter QI to IUnknown")?;
-            let mut device: Option<ID3D12Device> = None;
-            win(
-                unsafe { D3D12CreateDevice(&adapter_unknown, D3D_FEATURE_LEVEL_11_0, &mut device) },
-                "D3D12CreateDevice(adapter 0)",
-            )?;
-            let device = device.ok_or_else(|| {
-                D3d12DecodeError::Windows("D3D12CreateDevice returned no device".into())
-            })?;
-            Self::open_on_device(device, params)
+            Self::open_on_device(adapter_zero_device()?, params)
         }
 
-        /// Opens a session on `device` (the presenter's adapter device: QI'd to
+        /// Adapter-0 HEVC open for the ignored GPU gate and measurements (a presenter
+        /// goes through [`Session::open_on_device_hevc`]).
+        pub fn open_hevc(params: &HevcParams) -> Result<Self> {
+            Self::open_on_device_hevc(adapter_zero_device()?, params)
+        }
+
+        /// Opens an H.264 session on `device` (the presenter's adapter device: QI'd to
         /// `ID3D12VideoDevice`, probed, and given a video-decode queue/decoder/heap/pools).
         /// Refuses visibly when the configuration is unsupported.
         pub fn open_on_device(device: ID3D12Device, params: &CodecParams) -> Result<Self> {
@@ -1681,14 +2460,103 @@ mod session_impl {
                 bottom_poc_by_slot: vec![None; capacity],
                 poisoned: false,
             };
-            let format = if params.bit_depth_luma > 8 {
-                DXGI_FORMAT_P010
-            } else {
-                DXGI_FORMAT_NV12
-            };
+            let format =
+                DXGI_FORMAT(decode_output_format(params.codec, params.bit_depth_luma)? as i32);
             let profile = decode_profile_guid(params.codec, params.bit_depth_luma).ok_or(
                 D3d12DecodeError::BadParams("no D3D12 decode profile for these parameters"),
             )?;
+            Self::open_with_plan(
+                device,
+                OpenPlan {
+                    width,
+                    height,
+                    format,
+                    profile,
+                    capacity,
+                    state,
+                    label: "H.264",
+                },
+            )
+        }
+
+        /// Opens an HEVC session on `device`: 8-bit Main (NV12) or 10-bit Main10
+        /// (P010) this wave (the profile GUID and heap format come from the parsed
+        /// depth), with the SPS DPB bound as the pool size and the parsed SPS/PPS
+        /// kept as the session identity.
+        pub fn open_on_device_hevc(device: ID3D12Device, params: &HevcParams) -> Result<Self> {
+            let capacity = hevc_capacity(params)?;
+            let bit_depth = params
+                .bit_depth_luma_minus8
+                .checked_add(8)
+                .ok_or(D3d12DecodeError::Overflow)?;
+            let format = DXGI_FORMAT(decode_output_format(Codec::Hevc, bit_depth)? as i32);
+            let profile = decode_profile_guid(Codec::Hevc, bit_depth).ok_or(
+                D3d12DecodeError::BadParams("no D3D12 decode profile for these HEVC parameters"),
+            )?;
+            Self::open_with_plan(
+                device,
+                OpenPlan {
+                    width: params.coded_width,
+                    height: params.coded_height,
+                    format,
+                    profile,
+                    capacity,
+                    state: SessionState::Hevc {
+                        params: Box::new(params.clone()),
+                        dpb: HevcPocDpb::new(capacity),
+                        poisoned: false,
+                    },
+                    label: "HEVC",
+                },
+            )
+        }
+
+        /// Opens an adapter-0 AV1 session for the ignored GPU gate and measurements
+        /// (a presenter goes through [`Session::open_on_device_av1`]).
+        pub fn open_av1(params: &Av1SeqParams) -> Result<Self> {
+            Self::open_on_device_av1(adapter_zero_device()?, params)
+        }
+
+        /// Opens an AV1 session on `device`: Profile 0 4:2:0 at 8 bits (NV12) or
+        /// 10 bits (P010) this wave (the profile GUID and heap format come from the
+        /// parsed depth), with the fixed 8-reference-plus-setup DPB and the sequence
+        /// header kept as the session identity.
+        pub fn open_on_device_av1(device: ID3D12Device, params: &Av1SeqParams) -> Result<Self> {
+            let capacity = av1_capacity(params)?;
+            let format =
+                DXGI_FORMAT(decode_output_format(Codec::Av1, params.bit_depth as u8)? as i32);
+            let profile = decode_profile_guid(Codec::Av1, params.bit_depth as u8).ok_or(
+                D3d12DecodeError::BadParams("no D3D12 decode profile for these AV1 parameters"),
+            )?;
+            Self::open_with_plan(
+                device,
+                OpenPlan {
+                    width: params.max_frame_width,
+                    height: params.max_frame_height,
+                    format,
+                    profile,
+                    capacity,
+                    state: SessionState::Av1 {
+                        params: Box::new(params.clone()),
+                        mirror: Av1SlotMirror::new(capacity),
+                        ref_sizes: vec![(0, 0); capacity],
+                        poisoned: false,
+                    },
+                    label: "AV1",
+                },
+            )
+        }
+
+        fn open_with_plan(device: ID3D12Device, plan: OpenPlan) -> Result<Self> {
+            let OpenPlan {
+                width,
+                height,
+                format,
+                profile,
+                capacity,
+                state,
+                label,
+            } = plan;
             let configuration = mf::D3D12_VIDEO_DECODE_CONFIGURATION {
                 DecodeProfile: profile,
                 BitstreamEncryption: mf::D3D12_BITSTREAM_ENCRYPTION_TYPE_NONE,
@@ -1701,7 +2569,7 @@ mod session_impl {
                 let mf::D3D12_VIDEO_DECODE_SUPPORT_FLAGS(flags) = probe.support_flags;
                 let mf::D3D12_VIDEO_DECODE_TIER(tier) = probe.decode_tier;
                 return unsupported(format!(
-                    "D3D12VA H.264 decode unsupported on this adapter (support_flags={flags:#x}, tier={tier}, configuration_flags={:?})",
+                    "D3D12VA {label} decode unsupported on this adapter (support_flags={flags:#x}, tier={tier}, configuration_flags={:?})",
                     probe.configuration_flags.0
                 ));
             }
@@ -1711,7 +2579,7 @@ mod session_impl {
             if let Some(why) = decode_tier_refusal(probe.decode_tier.0, probe.configuration_flags.0)
             {
                 return unsupported(format!(
-                    "D3D12VA H.264 decode refused on this adapter ({why}; tier={}, configuration_flags={:#x})",
+                    "D3D12VA {label} decode refused on this adapter ({why}; tier={}, configuration_flags={:#x})",
                     probe.decode_tier.0, probe.configuration_flags.0
                 ));
             }
@@ -1747,7 +2615,7 @@ mod session_impl {
                         Configuration: configuration,
                     })
                 },
-                "CreateVideoDecoder(H264)",
+                "CreateVideoDecoder({label})",
             )?;
             let decoder_heap: mf::ID3D12VideoDecoderHeap = win(
                 unsafe {
@@ -1954,7 +2822,11 @@ mod session_impl {
         /// video-decode list — see the module header). The caller waits the returned
         /// lease's fence via [`OutputLease::wait`] (the presenter does; [`Session::wait`]
         /// stays available for fence values the session signalled).
-        pub fn decode_picture(&mut self, au: &[u8], info: &PictureInfo) -> Result<OutputLease> {
+        pub fn decode_picture_h264(
+            &mut self,
+            au: &[u8],
+            info: &PictureInfo,
+        ) -> Result<OutputLease> {
             let h264 = info
                 .params
                 .h264
@@ -2045,7 +2917,9 @@ mod session_impl {
                     all_refs_after_insert(dpb, info, slot_index),
                     bottom_poc_by_slot.as_slice(),
                 ),
-                SessionState::Hevc { .. } => unreachable!("state matched H.264 above"),
+                SessionState::Hevc { .. } | SessionState::Av1 { .. } => {
+                    unreachable!("state matched H.264 above")
+                }
             };
             let capacity = self.state.capacity();
             self.next_transient = (transient_index - capacity + 1) % self.transient_count;
@@ -2068,7 +2942,7 @@ mod session_impl {
             let reference_slots: Vec<usize> =
                 all_refs.iter().map(|reference| reference.slot).collect();
             self.feedback = self.feedback.wrapping_add(1);
-            let mut pic_params = build_h264_pic_params(
+            let pic_params = build_h264_pic_params(
                 info,
                 &all_refs,
                 slot_index,
@@ -2076,8 +2950,268 @@ mod session_impl {
                 bottom_poc_by_slot,
                 self.feedback,
             )?;
-            let mut qmatrix = build_h264_qmatrix(info)?;
+            let qmatrix = build_h264_qmatrix(info)?;
             let slice_control = build_h264_slice_control(&ranges);
+            let prepared = PreparedPicture {
+                packed,
+                padded,
+                pic_params: Box::new(PicParamsArg::H264(pic_params)),
+                aux: Some(Box::new(AuxArg::H264(Box::new(qmatrix)))),
+                control: Box::new(ControlArg::H264(slice_control)),
+                output_index,
+                reference_slots,
+                transient_index: Some(transient_index),
+            };
+            self.submit_prepared(prepared)?
+                .ok_or_else(|| D3d12DecodeError::Windows("H.264 submit produced no lease".into()))
+        }
+
+        /// Decodes one HEVC access unit (`au` + its Phase-1 `info`) and submits it,
+        /// returning its transient lease when the bitstream marks it for output and
+        /// `Ok(None)` when `pic_output_flag` is clear (decoded and kept as a reference,
+        /// counted decoded by the caller, never queued for presentation). The session
+        /// parameters are compared in full at every picture (ids, coded size, DPB bound,
+        /// bit depth and chroma included), so a same-id SPS redefinition refuses instead
+        /// of decoding into the pools the session was opened with. References resolve
+        /// against the POC DPB before allocation and every bitstream-derived argument is
+        /// built before the DPB mutates, so `PipelineFull`/`MissingReference` leave no
+        /// trace.
+        pub fn decode_picture_hevc(
+            &mut self,
+            au: &[u8],
+            info: &HevcPictureInfo,
+        ) -> Result<Option<OutputLease>> {
+            let SessionState::Hevc {
+                params, poisoned, ..
+            } = &self.state
+            else {
+                return Err(D3d12DecodeError::BadParams(
+                    "HEVC picture submitted to a non-HEVC session",
+                ));
+            };
+            if info.params != *params.as_ref() {
+                return Err(D3d12DecodeError::BadParams(
+                    "HEVC parameter-set change needs a new D3D12VA session (the SPS/PPS \
+                     sizing, DPB bound or depth differs from open)",
+                ));
+            }
+            if poisoned_blocks(*poisoned, info.is_idr) {
+                return Err(D3d12DecodeError::Poisoned);
+            }
+            if info.is_idr {
+                // An IDR clears the POC table in `apply`; a PipelineFull below
+                // re-poisons before anything is marked.
+                self.state.set_poisoned(false);
+            }
+            let (packed, ranges) = pack_hevc_slices(au, info)?;
+            let padded = packed.len().div_ceil(256) * 256;
+            if padded as u64 > BITSTREAM_CAPACITY {
+                return unsupported(format!(
+                    "access unit packs to {padded} bytes, over the {BITSTREAM_CAPACITY}-byte bitstream buffer"
+                ));
+            }
+            // Read-only resolution first: a missing reference refuses fatally before
+            // any transient is taken or the POC table mutates.
+            let refs = match &self.state {
+                SessionState::Hevc { dpb, .. } => dpb.resolve(info).map_err(hevc_error)?,
+                _ => unreachable!("state matched HEVC above"),
+            };
+            // Reserve the transient output only for a picture the bitstream marks for
+            // output; a not-for-output reference needs no lease, so a full ring cannot
+            // drop it (nothing would be shown for it anyway).
+            let transient_index = if info.pic_output_flag {
+                match self.pick_transient() {
+                    Some(index) => Some(index),
+                    None => {
+                        self.state.set_poisoned(true);
+                        return Err(D3d12DecodeError::PipelineFull);
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(previous) = self.last_fence.wait_target() {
+                self.wait(previous)?;
+            }
+            let slot_index = match &mut self.state {
+                SessionState::Hevc { dpb, .. } => dpb.apply(info, &refs).map_err(hevc_error)?,
+                _ => unreachable!("state matched HEVC above"),
+            };
+            let capacity = self.state.capacity();
+            if let Some(transient) = transient_index {
+                self.next_transient = (transient - capacity + 1) % self.transient_count;
+            }
+            let mut reference_slots: Vec<usize> = Vec::with_capacity(refs.len());
+            for reference in &refs {
+                if !reference_slots.contains(&reference.slot) {
+                    reference_slots.push(reference.slot);
+                }
+            }
+            self.feedback = self.feedback.wrapping_add(1);
+            let pic_params =
+                build_hevc_pic_params(info, &refs, slot_index, capacity, self.feedback)?;
+            let aux = if hevc_uses_qmatrix(&info.params) {
+                Some(Box::new(AuxArg::Hevc(Box::new(build_hevc_qmatrix(
+                    &info.params,
+                )?))))
+            } else {
+                None
+            };
+            let control = build_hevc_slice_control(&ranges);
+            let prepared = PreparedPicture {
+                packed,
+                padded,
+                pic_params: Box::new(PicParamsArg::Hevc(pic_params)),
+                aux,
+                control: Box::new(ControlArg::Hevc(control)),
+                output_index: slot_index,
+                reference_slots,
+                transient_index,
+            };
+            self.submit_prepared(prepared)
+        }
+
+        /// Decodes one AV1 access unit (`au` + its Phase-1 `info`) and returns its
+        /// transient lease. The AV1 slot mirror resolves the reference names before the
+        /// setup image is allocated (both read-only), every derived argument is built
+        /// before the submit, and the mirror/refresh and reference sizes update only
+        /// after the decode fence completed. Shapes this wave cannot represent refuse
+        /// visibly: `show_existing_frame` (no tile data/`show` field), `apply_grain`
+        /// (no grain block is filled) and frame-id sequences (`expectedFrameId` is not
+        /// exposed).
+        pub fn decode_picture_av1(
+            &mut self,
+            au: &[u8],
+            info: &Av1PictureInfo,
+        ) -> Result<OutputLease> {
+            let SessionState::Av1 {
+                params, poisoned, ..
+            } = &self.state
+            else {
+                return Err(D3d12DecodeError::BadParams(
+                    "AV1 picture submitted to a non-AV1 session",
+                ));
+            };
+            if info.params != *params.as_ref() {
+                return Err(D3d12DecodeError::BadParams(
+                    "AV1 sequence parameter change needs a new D3D12VA session",
+                ));
+            }
+            let key_frame = av1_is_key_frame(&info.frame);
+            if poisoned_blocks(*poisoned, key_frame) {
+                return Err(D3d12DecodeError::Poisoned);
+            }
+            if key_frame {
+                self.state.set_poisoned(false);
+            }
+            if info.frame.show_existing_frame {
+                return Err(D3d12DecodeError::BadParams(
+                    "AV1 show_existing_frame pictures carry no tile data for D3D12VA",
+                ));
+            }
+            if info.frame.film_grain.apply_grain {
+                return Err(D3d12DecodeError::BadParams(
+                    "AV1 film-grain pictures are not presented by this wave",
+                ));
+            }
+            let packed_tiles = pack_av1_tiles(au, info)?;
+            let packed = packed_tiles.packed;
+            let padded = packed.len().div_ceil(256) * 256;
+            if padded as u64 > BITSTREAM_CAPACITY {
+                return unsupported(format!(
+                    "access unit packs to {padded} bytes, over the {BITSTREAM_CAPACITY}-byte bitstream buffer"
+                ));
+            }
+            let (reference_dpbs, setup_dpb) = match &self.state {
+                SessionState::Av1 { mirror, .. } => {
+                    let references = mirror.reference_dpbs(&info.frame);
+                    if references.len() > 7 {
+                        return Err(D3d12DecodeError::BadParams(
+                            "AV1 picture names more than the seven reference names DXVA \
+                             carries",
+                        ));
+                    }
+                    let setup = mirror
+                        .allocate(&info.frame, &references)
+                        .map_err(av1_error)?;
+                    (references, setup)
+                }
+                _ => unreachable!("state matched AV1 above"),
+            };
+            let transient_index = match self.pick_transient() {
+                Some(index) => index,
+                None => {
+                    self.state.set_poisoned(true);
+                    return Err(D3d12DecodeError::PipelineFull);
+                }
+            };
+            if let Some(previous) = self.last_fence.wait_target() {
+                self.wait(previous)?;
+            }
+            let capacity = self.state.capacity();
+            self.next_transient = (transient_index - capacity + 1) % self.transient_count;
+            let pic_params = match &self.state {
+                SessionState::Av1 {
+                    mirror, ref_sizes, ..
+                } => build_av1_pic_params(info, mirror, ref_sizes, setup_dpb)?,
+                _ => unreachable!("state matched AV1 above"),
+            };
+            let prepared = PreparedPicture {
+                packed,
+                padded,
+                pic_params: Box::new(PicParamsArg::Av1(pic_params)),
+                aux: None,
+                control: Box::new(ControlArg::Av1(packed_tiles.tiles)),
+                output_index: setup_dpb,
+                reference_slots: reference_dpbs,
+                transient_index: Some(transient_index),
+            };
+            let lease = self
+                .submit_prepared(prepared)?
+                .ok_or_else(|| D3d12DecodeError::Windows("AV1 submit produced no lease".into()))?;
+            match &mut self.state {
+                SessionState::Av1 {
+                    mirror, ref_sizes, ..
+                } => {
+                    ref_sizes[setup_dpb] = (info.frame.frame_width, info.frame.frame_height);
+                    mirror.apply_refresh(&info.frame, setup_dpb);
+                }
+                _ => unreachable!("state matched AV1 above"),
+            }
+            Ok(lease)
+        }
+
+        /// The shared submit tail: stages the packed access unit, records one
+        /// `DecodeFrame` with the codec's picture parameters/inverse-quantization matrix
+        /// (the latter only where the codec carries one) and slice-control array, then
+        /// either copies the decoded DPB slot into its transient lease or, for a
+        /// not-for-output picture (`transient_index` `None`), returns no lease after the
+        /// decode fence. Reference barriers are per-slot, and every argument's backing
+        /// allocation outlives the `DecodeFrame` recording by construction.
+        fn submit_prepared(&mut self, prepared: PreparedPicture) -> Result<Option<OutputLease>> {
+            let PreparedPicture {
+                packed,
+                padded,
+                mut pic_params,
+                mut aux,
+                mut control,
+                output_index,
+                reference_slots,
+                transient_index,
+            } = prepared;
+            let capacity = self.state.capacity();
+            // SAFETY: staging buffer is ours, upload-heap, mapped for the session's life; this
+            // call is the only writer.
+            unsafe {
+                ptr::copy_nonoverlapping(packed.as_ptr(), self.bitstream_mapped, packed.len());
+                if padded > packed.len() {
+                    ptr::write_bytes(
+                        self.bitstream_mapped.add(packed.len()),
+                        0,
+                        padded - packed.len(),
+                    );
+                }
+            }
             // Command list + barriers (references to READ, output to WRITE).
             self.prune_retired();
             let allocator: ID3D12CommandAllocator = win(
@@ -2154,25 +3288,34 @@ mod session_impl {
                 argument.Size = size;
                 argument.pData = data;
             };
+            let mut arguments = 0;
+            let (pic_data, pic_size) = pic_params.as_argument();
             frame_argument(
-                &mut input.FrameArguments[0],
+                &mut input.FrameArguments[arguments],
                 mf::D3D12_VIDEO_DECODE_ARGUMENT_TYPE_PICTURE_PARAMETERS,
-                ptr::addr_of_mut!(pic_params).cast::<std::ffi::c_void>(),
-                std::mem::size_of::<PicParamsH264>() as u32,
+                pic_data,
+                pic_size,
             );
+            arguments += 1;
+            if let Some(aux) = aux.as_mut() {
+                let (aux_data, aux_size) = aux.as_argument();
+                frame_argument(
+                    &mut input.FrameArguments[arguments],
+                    mf::D3D12_VIDEO_DECODE_ARGUMENT_TYPE_INVERSE_QUANTIZATION_MATRIX,
+                    aux_data,
+                    aux_size,
+                );
+                arguments += 1;
+            }
+            let (control_data, control_size) = control.as_argument();
             frame_argument(
-                &mut input.FrameArguments[1],
-                mf::D3D12_VIDEO_DECODE_ARGUMENT_TYPE_INVERSE_QUANTIZATION_MATRIX,
-                ptr::addr_of_mut!(qmatrix).cast::<std::ffi::c_void>(),
-                std::mem::size_of::<QmatrixH264>() as u32,
-            );
-            frame_argument(
-                &mut input.FrameArguments[2],
+                &mut input.FrameArguments[arguments],
                 mf::D3D12_VIDEO_DECODE_ARGUMENT_TYPE_SLICE_CONTROL,
-                slice_control.as_ptr().cast_mut().cast::<std::ffi::c_void>(),
-                (slice_control.len() * std::mem::size_of::<SliceH264Short>()) as u32,
+                control_data,
+                control_size,
             );
-            input.NumFrameArguments = 3;
+            arguments += 1;
+            input.NumFrameArguments = arguments as u32;
             let mut output = mf::D3D12_VIDEO_DECODE_OUTPUT_STREAM_ARGUMENTS {
                 pOutputTexture2D: std::mem::ManuallyDrop::new(Some(
                     self.resources[output_index].clone(),
@@ -2227,17 +3370,28 @@ mod session_impl {
             };
             self.fence_next += 1;
             let decode_fence_value = self.fence_next;
-            win(
+            // The list is already executed, so its allocator must stay alive until the
+            // GPU finishes it: retire it on the session list before propagating a
+            // Signal failure (dropping it here would free the allocator under the
+            // GPU). The retired fence value is the one the failed Signal targeted.
+            let signal = win(
                 unsafe { self.queue.Signal(&self.fence, decode_fence_value) },
                 "queue Signal",
-            )?;
-            self.last_fence.record(decode_fence_value);
+            );
             self.retired
                 .push((allocator, command_list, decode_fence_value));
+            signal?;
+            self.last_fence.record(decode_fence_value);
             for &slot in &reference_slots {
                 self.states[slot] = ResourceState::DecodeRead;
             }
             self.states[output_index] = after;
+            // A not-for-output picture has no lease to copy: wait the decode (so the
+            // staging buffer is not reused under the GPU) and hand back no picture.
+            self.wait(decode_fence_value)?;
+            let Some(transient_index) = transient_index else {
+                return Ok(None);
+            };
 
             // Transient copy (HIGH-3): the lease must never alias the DPB slot, or the
             // next allocation that evicts this slot would overwrite a picture still being
@@ -2253,7 +3407,6 @@ mod session_impl {
             // submitted only once the decode fence completed, no later decode can reuse
             // the slot before the copy has read it, and the slot is then free for DPB
             // reuse regardless of the transient's lease.
-            self.wait(decode_fence_value)?;
             // Transient reuse waits the presenter's D3D11 copy of the previous
             // lease on this transient (its Signal is queued behind that copy):
             // without it the copy-in below could overwrite the transient while
@@ -2359,13 +3512,16 @@ mod session_impl {
             };
             self.fence_next += 1;
             let fence_value = self.fence_next;
-            win(
+            // Same allocator-lifetime rule as the decode submit above: the executed
+            // copy list's allocator retires before a Signal failure propagates.
+            let signal = win(
                 unsafe { self.copy_queue.Signal(&self.fence, fence_value) },
                 "copy queue Signal",
-            )?;
-            self.last_fence.record(fence_value);
+            );
             self.retired
                 .push((copy_allocator, copy_command_list, fence_value));
+            signal?;
+            self.last_fence.record(fence_value);
             // The slot is restored to DecodeRead by the copy's after-barriers (already the
             // tracked state); the transient rests in COMMON for the presenter's open.
             self.states[transient_index] = ResourceState::Common;
@@ -2378,7 +3534,7 @@ mod session_impl {
             self.presenter_copied[transient_slot] = presenter_copied.clone();
             // SAFETY: the transient resource is live on this device; GetDesc is a plain read.
             let desc = unsafe { self.resources[transient_index].GetDesc() };
-            Ok(OutputLease {
+            Ok(Some(OutputLease {
                 resource: self.resources[transient_index].clone(),
                 device: self.device.clone(),
                 fence: self.fence.clone(),
@@ -2390,7 +3546,7 @@ mod session_impl {
                 width: desc.Width.min(u64::from(u32::MAX)) as u32,
                 height: desc.Height,
                 format: self.format,
-            })
+            }))
         }
 
         /// Waits (bounded, [`WAIT`]) until `fence` reaches `value`.
@@ -2434,12 +3590,17 @@ mod session_impl {
                 .parse_access_unit(Codec::H264, au)
                 .expect("first AU parses");
             let mut session = Session::open(&info.params).expect("adapter 0 D3D12VA session");
-            let lease = session.decode_picture(au, &info).expect("decode first AU");
+            let lease = session
+                .decode_picture_h264(au, &info)
+                .expect("decode first AU");
             session.wait(lease.fence_value()).expect("decode fence");
+            assert_lease_readback(&session, &lease);
+        }
 
-            // SAFETY: the pool resource is live on the session device.
-            let pool_desc = unsafe { session.resources[0].GetDesc() };
-            let desc = texture_desc(pool_desc.Width as u32, pool_desc.Height, session.format);
+        /// Copies the lease's transient to a readback buffer on a direct queue and
+        /// asserts non-zero pixels at the leased extent. Shared by the ignored GPU gates.
+        fn assert_lease_readback(session: &Session, lease: &OutputLease) {
+            let desc = texture_desc(lease.width(), lease.height(), lease.format());
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut total: u64 = 0;
             unsafe {
@@ -2575,8 +3736,83 @@ mod session_impl {
             unsafe { readback.Unmap(0, None) };
             assert!(
                 nonzero > 0,
-                "decoded IDR readback is all zero ({total} bytes)"
+                "decoded picture readback is all zero ({total} bytes)"
             );
+        }
+
+        /// NEVER RUN on this host (see the H.264 gate): the HEVC equivalent for the
+        /// bundled clip's first (IDR) access unit.
+        #[test]
+        #[ignore = "GPU decode: run only on a known-good host, never the AMD Windows build host"]
+        fn gpu_decode_first_hevc_au_readback() {
+            let clip =
+                crate::mp4::read(crate::latency_bench::HEVC_CLIP).expect("bundled HEVC clip");
+            let au = &clip.samples[0];
+            let mut parser = crate::native_decode::HevcParser::new();
+            let info = parser.parse_access_unit(au).expect("first AU parses");
+            let mut session =
+                Session::open_hevc(&info.params).expect("adapter 0 D3D12VA HEVC session");
+            let lease = session
+                .decode_picture_hevc(au, &info)
+                .expect("decode first AU")
+                .expect("the IDR is marked for output");
+            session.wait(lease.fence_value()).expect("decode fence");
+            assert_lease_readback(&session, &lease);
+        }
+
+        #[test]
+        fn hevc_open_admits_8_and_10_bit_and_refuses_12_bit() {
+            let clip =
+                crate::mp4::read(crate::latency_bench::HEVC_CLIP).expect("bundled HEVC clip");
+            let mut parser = crate::native_decode::HevcParser::new();
+            let info = parser
+                .parse_access_unit(&clip.samples[0])
+                .expect("first AU parses");
+            assert!(
+                hevc_capacity(&info.params).is_ok(),
+                "the bundled clip opens"
+            );
+            let mut ten_bit = info.params.clone();
+            ten_bit.bit_depth_luma_minus8 = 2;
+            ten_bit.bit_depth_chroma_minus8 = 2;
+            assert!(
+                hevc_capacity(&ten_bit).is_ok(),
+                "10-bit Main10 (P010) opens"
+            );
+            let mut twelve_bit = info.params.clone();
+            twelve_bit.bit_depth_luma_minus8 = 4;
+            twelve_bit.bit_depth_chroma_minus8 = 4;
+            assert!(
+                matches!(
+                    hevc_capacity(&twelve_bit),
+                    Err(D3d12DecodeError::BadParams(_))
+                ),
+                "12-bit HEVC refuses visibly"
+            );
+            let mut mismatched = info.params.clone();
+            mismatched.bit_depth_luma_minus8 = 2;
+            assert!(
+                hevc_capacity(&mismatched).is_err(),
+                "luma/chroma depth mismatch refuses (no single heap format)"
+            );
+        }
+
+        /// NEVER RUN on this host (see the H.264 gate): the AV1 equivalent for the
+        /// bundled clip's first access unit.
+        #[test]
+        #[ignore = "GPU decode: run only on a known-good host, never the AMD Windows build host"]
+        fn gpu_decode_first_av1_au_readback() {
+            let clip = crate::mp4::read(crate::latency_bench::AV1_CLIP).expect("bundled AV1 clip");
+            let au = &clip.samples[0];
+            let mut parser = crate::native_decode::Av1Parser::new();
+            let info = parser.parse_access_unit(au).expect("first AU parses");
+            let mut session =
+                Session::open_av1(&info.params).expect("adapter 0 D3D12VA AV1 session");
+            let lease = session
+                .decode_picture_av1(au, &info)
+                .expect("decode first AU");
+            session.wait(lease.fence_value()).expect("decode fence");
+            assert_lease_readback(&session, &lease);
         }
     }
 }
@@ -2655,18 +3891,72 @@ mod tests {
         assert_eq!(std::mem::size_of::<QmatrixHevc>(), 1000);
         assert_eq!(std::mem::size_of::<SliceHevcShort>(), 10);
         assert_eq!(std::mem::align_of::<PicParamsHevc>(), 1);
+        assert_eq!(std::mem::offset_of!(PicParamsHevc, curr_pic), 6);
         assert_eq!(
             std::mem::offset_of!(PicParamsHevc, dw_coding_param_tool_flags),
             24
         );
         assert_eq!(std::mem::offset_of!(PicParamsHevc, column_width_minus1), 36);
         assert_eq!(
+            std::mem::offset_of!(PicParamsHevc, curr_pic_order_cnt_val),
+            120
+        );
+        assert_eq!(std::mem::offset_of!(PicParamsHevc, ref_pic_list), 124);
+        assert_eq!(
             std::mem::offset_of!(PicParamsHevc, pic_order_cnt_val_list),
             140
         );
         assert_eq!(
+            std::mem::offset_of!(PicParamsHevc, ref_pic_set_st_curr_before),
+            200
+        );
+        assert_eq!(
+            std::mem::offset_of!(PicParamsHevc, ref_pic_set_st_curr_after),
+            208
+        );
+        assert_eq!(
+            std::mem::offset_of!(PicParamsHevc, ref_pic_set_lt_curr),
+            216
+        );
+        assert_eq!(
             std::mem::offset_of!(PicParamsHevc, status_report_feedback_number),
             228
+        );
+        // AV1 mirrors (dxva.h, packed-1): picture entry 36B, tile 16B, params 912B.
+        assert_eq!(std::mem::size_of::<PicEntryAv1>(), 36);
+        assert_eq!(std::mem::align_of::<PicEntryAv1>(), 1);
+        assert_eq!(std::mem::offset_of!(PicEntryAv1, width), 0);
+        assert_eq!(std::mem::offset_of!(PicEntryAv1, wmmat), 8);
+        assert_eq!(std::mem::offset_of!(PicEntryAv1, global_motion_flags), 32);
+        assert_eq!(std::mem::offset_of!(PicEntryAv1, index), 33);
+        assert_eq!(std::mem::size_of::<DxvaTileAv1>(), 16);
+        assert_eq!(std::mem::offset_of!(DxvaTileAv1, row), 8);
+        assert_eq!(std::mem::offset_of!(DxvaTileAv1, column), 10);
+        assert_eq!(std::mem::offset_of!(DxvaTileAv1, anchor_frame), 14);
+        assert_eq!(std::mem::size_of::<PicParamsAv1>(), 912);
+        assert_eq!(std::mem::align_of::<PicParamsAv1>(), 1);
+        assert_eq!(
+            std::mem::offset_of!(PicParamsAv1, curr_pic_texture_index),
+            16
+        );
+        assert_eq!(std::mem::offset_of!(PicParamsAv1, tiles_cols), 20);
+        assert_eq!(std::mem::offset_of!(PicParamsAv1, coding), 280);
+        assert_eq!(std::mem::offset_of!(PicParamsAv1, format), 284);
+        assert_eq!(std::mem::offset_of!(PicParamsAv1, frame_refs), 288);
+        assert_eq!(
+            std::mem::offset_of!(PicParamsAv1, ref_frame_map_texture_index),
+            540
+        );
+        assert_eq!(std::mem::offset_of!(PicParamsAv1, loop_filter), 548);
+        assert_eq!(std::mem::offset_of!(PicParamsAv1, quantization), 576);
+        assert_eq!(std::mem::offset_of!(PicParamsAv1, cdef), 588);
+        assert_eq!(std::mem::offset_of!(PicParamsAv1, interp_filter), 605);
+        assert_eq!(std::mem::offset_of!(PicParamsAv1, segmentation), 606);
+        assert_eq!(std::mem::offset_of!(PicParamsAv1, film_grain), 746);
+        assert_eq!(std::mem::offset_of!(PicParamsAv1, reserved32_bits), 904);
+        assert_eq!(
+            std::mem::offset_of!(PicParamsAv1, status_report_feedback_number),
+            908
         );
     }
 
@@ -3042,9 +4332,24 @@ mod tests {
             sizing.check(&wider_frame_num.params).is_err(),
             "log2_max_frame_num changed"
         );
-        let mut other_sps = info;
+        let mut other_sps = info.clone();
         other_sps.params.h264.as_mut().unwrap().sps_id = 9;
         assert!(sizing.check(&other_sps.params).is_err(), "sps id changed");
+        // The fingerprint carries the heap-format identity too: a same-id depth,
+        // chroma or codec change would decode into the wrong-format heap.
+        let mut ten_bit = info.clone();
+        ten_bit.params.bit_depth_luma = 10;
+        ten_bit.params.bit_depth_chroma = 10;
+        assert!(sizing.check(&ten_bit.params).is_err(), "bit depth changed");
+        let mut other_chroma = info.clone();
+        other_chroma.params.chroma_format_idc = 0;
+        assert!(
+            sizing.check(&other_chroma.params).is_err(),
+            "chroma changed"
+        );
+        let mut other_codec = info;
+        other_codec.params.codec = Codec::Hevc;
+        assert!(sizing.check(&other_codec.params).is_err(), "codec changed");
     }
 
     #[test]
@@ -3399,6 +4704,291 @@ mod tests {
         );
     }
 
+    /// Parses the bundled AV1 clip's access units with Phase 1's AV1 parser.
+    fn av1_clip_pictures() -> Vec<(Vec<u8>, Av1PictureInfo)> {
+        let clip = crate::mp4::read(crate::latency_bench::AV1_CLIP).unwrap();
+        let mut parser = crate::native_decode::Av1Parser::new();
+        clip.samples
+            .iter()
+            .map(|au| {
+                let info = parser
+                    .parse_access_unit(au)
+                    .unwrap_or_else(|e| panic!("AV1 AU parses: {e}"));
+                (au.clone(), info)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn av1_pic_params_mirror_the_clip_sequence_and_frame() {
+        let pictures = av1_clip_pictures();
+        let (_, info0) = &pictures[0];
+        assert_eq!(info0.params.seq_profile, 0);
+        assert_eq!(info0.params.bit_depth, 8);
+        let mut mirror = Av1SlotMirror::new(9);
+        let refs = mirror.reference_dpbs(&info0.frame);
+        let slot = mirror.allocate(&info0.frame, &refs).unwrap();
+        let sizes = vec![(0u32, 0u32); 9];
+        let pp = build_av1_pic_params(info0, &mirror, &sizes, slot).unwrap();
+        // Packed-struct fields are copied to locals before asserting (no references).
+        let (
+            width,
+            height,
+            max_width,
+            max_height,
+            tiles_cols,
+            tiles_rows,
+            coding,
+            format,
+            curr,
+            map,
+            status,
+            qm_y,
+        ) = (
+            pp.width,
+            pp.height,
+            pp.max_width,
+            pp.max_height,
+            pp.tiles_cols,
+            pp.tiles_rows,
+            pp.coding,
+            pp.format,
+            pp.curr_pic_texture_index,
+            pp.ref_frame_map_texture_index,
+            pp.status_report_feedback_number,
+            pp.quantization.qm_y,
+        );
+        assert_eq!(width, info0.frame.frame_width);
+        assert_eq!(height, info0.frame.frame_height);
+        assert_eq!(max_width, info0.params.max_frame_width);
+        assert_eq!(max_height, info0.params.max_frame_height);
+        assert_eq!(tiles_cols, info0.frame.tile_info.tile_cols as u8);
+        assert_eq!(tiles_rows, info0.frame.tile_info.tile_rows as u8);
+        assert_eq!(coding & (1 << 26), 1 << 26, "reference_frame_update");
+        assert_eq!(
+            coding & (1 << 9),
+            (1 << 9) * u32::from(info0.params.enable_cdef)
+        );
+        assert_eq!(
+            coding & (1 << 10),
+            (1 << 10) * u32::from(info0.params.enable_restoration)
+        );
+        assert_eq!(format & 0b11, 0, "AU0 is a key frame");
+        assert_eq!(
+            format & (1 << 4),
+            (1 << 4) * u8::from(info0.params.chroma_subsampling_x)
+        );
+        assert_eq!(
+            format & (1 << 5),
+            (1 << 5) * u8::from(info0.params.chroma_subsampling_y)
+        );
+        assert_eq!(curr, slot as u8);
+        assert_eq!(map, [0xFF; 8], "no AV1 slot has been refreshed yet");
+        assert_eq!(status, 0, "status reporting stays off (FFmpeg leaves it 0)");
+        assert_eq!(
+            qm_y,
+            if info0.frame.using_qmatrix {
+                info0.frame.qm_y as u8
+            } else {
+                0xFF
+            }
+        );
+        for entry in &pp.frame_refs {
+            let entry = *entry;
+            assert_eq!(entry.index, 0xFF, "a key frame names no reference picture");
+            assert_eq!((entry.width, entry.height), (0, 0));
+        }
+
+        // Refresh the key frame's slots, then map an inter picture's references.
+        mirror.apply_refresh(&info0.frame, slot);
+        let (_, info1) = &pictures[1];
+        let refs1 = mirror.reference_dpbs(&info1.frame);
+        let slot1 = mirror.allocate(&info1.frame, &refs1).unwrap();
+        let mut sizes = vec![(0u32, 0u32); 9];
+        sizes[slot] = (info0.frame.frame_width, info0.frame.frame_height);
+        let pp1 = build_av1_pic_params(info1, &mirror, &sizes, slot1).unwrap();
+        let map1 = pp1.ref_frame_map_texture_index;
+        assert_eq!(map1, mirror_refreshed_slots(&mirror));
+        for name in 0..7 {
+            let av1_slot = info1.frame.ref_frame_indices[name] as usize;
+            let entry = pp1.frame_refs[name];
+            match mirror.dpb_of(av1_slot) {
+                Some(dpb) => {
+                    // Packed fields are copied to locals first (no unaligned refs).
+                    let (entry_index, entry_width, entry_height) =
+                        (entry.index, entry.width, entry.height);
+                    assert_eq!(entry_index, av1_slot as u8);
+                    assert_eq!(entry_width, sizes[dpb].0);
+                    assert_eq!(entry_height, sizes[dpb].1);
+                }
+                None => {
+                    assert_eq!(entry.index, 0xFF, "an unrefreshed slot reads 0xFF");
+                    assert_eq!((entry.width, entry.height), (0, 0));
+                }
+            }
+            let gm_type = info1.frame.global_motion.gm_type[1 + name] as u8;
+            assert_eq!(
+                entry.global_motion_flags & 0b110,
+                (gm_type & 0b11) << 1,
+                "the current frame's gm type is carried verbatim"
+            );
+        }
+        let _ = info1;
+    }
+
+    /// The `RefFrameMapTextureIndex` table for the mirror's current state.
+    fn mirror_refreshed_slots(mirror: &Av1SlotMirror) -> [u8; 8] {
+        std::array::from_fn(|slot| mirror.dpb_of(slot).map_or(0xFF, |dpb| dpb as u8))
+    }
+
+    #[test]
+    fn av1_tile_packing_addresses_every_tile() {
+        let pictures = av1_clip_pictures();
+        for (au, info) in &pictures {
+            if info.frame.show_existing_frame {
+                continue;
+            }
+            let packed = pack_av1_tiles(au, info).unwrap();
+            let expected: Vec<u8> = info
+                .tile_groups
+                .iter()
+                .flat_map(|group| au[group.obu_range.clone()].iter().copied())
+                .collect();
+            assert_eq!(
+                packed.packed, expected,
+                "tile-group data concatenated in AU order"
+            );
+            assert_eq!(
+                packed.tiles.len() as u32,
+                info.frame.tile_info.tile_cols * info.frame.tile_info.tile_rows
+            );
+            for (tile, entry) in info
+                .tile_groups
+                .iter()
+                .flat_map(|group| group.tiles.iter())
+                .zip(&packed.tiles)
+            {
+                let entry = *entry;
+                let at = entry.data_offset as usize;
+                let end = at + entry.data_size as usize;
+                assert_eq!(
+                    &packed.packed[at..end],
+                    &au[tile.range.clone()],
+                    "each tile entry addresses its tile data"
+                );
+                assert_eq!(u32::from(entry.row), tile.tile_row);
+                assert_eq!(u32::from(entry.column), tile.tile_col);
+                assert_eq!(entry.anchor_frame, 0xFF);
+            }
+        }
+    }
+
+    #[test]
+    fn av1_open_refuses_unrepresentable_sequences() {
+        let pictures = av1_clip_pictures();
+        let params = &pictures[0].1.params;
+        assert!(av1_capacity(params).is_ok(), "the bundled clip opens");
+        let mut profile1 = params.clone();
+        profile1.seq_profile = 1;
+        assert!(matches!(
+            av1_capacity(&profile1),
+            Err(D3d12DecodeError::BadParams(reason)) if reason.contains("seq_profile")
+        ));
+        let mut ten_bit = params.clone();
+        ten_bit.bit_depth = 10;
+        assert!(
+            av1_capacity(&ten_bit).is_ok(),
+            "10-bit Profile 0 (P010) opens"
+        );
+        let mut twelve_bit = params.clone();
+        twelve_bit.bit_depth = 12;
+        assert!(
+            matches!(
+                av1_capacity(&twelve_bit),
+                Err(D3d12DecodeError::BadParams(_))
+            ),
+            "12-bit AV1 refuses visibly"
+        );
+        let mut frame_ids = params.clone();
+        frame_ids.frame_id_numbers_present_flag = true;
+        assert!(matches!(
+            av1_capacity(&frame_ids),
+            Err(D3d12DecodeError::BadParams(reason)) if reason.contains("frame_id")
+        ));
+        let mut mono = params.clone();
+        mono.mono_chrome = true;
+        assert!(av1_capacity(&mono).is_err());
+    }
+
+    #[test]
+    fn av1_picture_shapes_refuse_visibly() {
+        let pictures = av1_clip_pictures();
+        let (_, info) = &pictures[0];
+        let mirror = Av1SlotMirror::new(9);
+        let sizes = vec![(0u32, 0u32); 9];
+        let slot = mirror.allocate(&info.frame, &[]).unwrap();
+        let mut show_existing = info.clone();
+        show_existing.frame.show_existing_frame = true;
+        assert!(matches!(
+            build_av1_pic_params(&show_existing, &mirror, &sizes, slot),
+            Err(D3d12DecodeError::BadParams(reason)) if reason.contains("show_existing_frame")
+        ));
+        let mut grain = info.clone();
+        grain.frame.film_grain.apply_grain = true;
+        assert!(matches!(
+            build_av1_pic_params(&grain, &mirror, &sizes, slot),
+            Err(D3d12DecodeError::BadParams(reason)) if reason.contains("film-grain")
+        ));
+        assert!(matches!(
+            build_av1_pic_params(info, &mirror, &sizes, 9),
+            Err(D3d12DecodeError::BadParams(reason)) if reason.contains("current DPB slot")
+        ));
+    }
+
+    #[test]
+    fn decode_output_format_selects_nv12_or_p010_and_refuses_the_rest() {
+        assert_eq!(
+            decode_output_format(Codec::H264, 8).ok(),
+            Some(103),
+            "H.264 8-bit"
+        );
+        assert_eq!(
+            decode_output_format(Codec::Hevc, 8).ok(),
+            Some(103),
+            "HEVC 8-bit"
+        );
+        assert_eq!(
+            decode_output_format(Codec::Av1, 8).ok(),
+            Some(103),
+            "AV1 8-bit"
+        );
+        assert_eq!(
+            decode_output_format(Codec::Hevc, 10).ok(),
+            Some(104),
+            "HEVC 10-bit"
+        );
+        assert_eq!(
+            decode_output_format(Codec::Av1, 10).ok(),
+            Some(104),
+            "AV1 10-bit"
+        );
+        for (codec, depth) in [
+            (Codec::H264, 10),
+            (Codec::Hevc, 12),
+            (Codec::Av1, 12),
+            (Codec::H264, 12),
+            (Codec::Hevc, 9),
+            (Codec::Av1, 0),
+        ] {
+            assert!(
+                decode_output_format(codec, depth).is_err(),
+                "{codec:?} {depth}-bit refuses visibly (no downconvert)"
+            );
+        }
+        assert_eq!(DECODE_FORMAT_NV12, 103);
+        assert_eq!(DECODE_FORMAT_P010, 104);
+    }
+
     #[cfg(windows)]
     #[test]
     fn decode_profile_guid_mappings() {
@@ -3420,7 +5010,29 @@ mod tests {
             None,
             "Phase 3 is 8-bit H.264 only"
         );
-        assert_eq!(decode_profile_guid(Codec::Av1, 8), None);
+        assert_eq!(
+            decode_profile_guid(Codec::Av1, 8),
+            Some(mf::D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0)
+        );
+        assert_eq!(
+            decode_profile_guid(Codec::Av1, 10),
+            Some(mf::D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0),
+            "10-bit Profile 0 keeps the PROFILE0 GUID (the heap carries P010)"
+        );
+        assert_eq!(
+            decode_profile_guid(Codec::Av1, 12),
+            None,
+            "12-bit AV1 refuses"
+        );
+        assert_eq!(
+            decode_profile_guid(Codec::Hevc, 12),
+            None,
+            "12-bit HEVC refuses"
+        );
+        // The pure format values are the pinned DXGI enums' numbers.
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
+        assert_eq!(DECODE_FORMAT_NV12, DXGI_FORMAT_NV12.0 as u32);
+        assert_eq!(DECODE_FORMAT_P010, DXGI_FORMAT_P010.0 as u32);
         assert_eq!(
             mf::D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED.0,
             REFERENCE_ONLY_ALLOCATIONS_REQUIRED,
