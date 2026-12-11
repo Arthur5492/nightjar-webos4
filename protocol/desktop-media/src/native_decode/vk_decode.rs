@@ -5148,6 +5148,113 @@ mod tests {
         }
     }
 
+    /// Median/p95/mean of bench durations (p95 nearest-rank: `ceil(0.95 * n)`th
+    /// smallest). Empty input reads as zero so a degenerate clip cannot panic
+    /// the timing print.
+    fn bench_stats(
+        durations: &[std::time::Duration],
+    ) -> (
+        std::time::Duration,
+        std::time::Duration,
+        std::time::Duration,
+    ) {
+        use std::time::Duration;
+        if durations.is_empty() {
+            return (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        }
+        let mut sorted = durations.to_vec();
+        sorted.sort();
+        let median = if sorted.len() % 2 == 1 {
+            sorted[sorted.len() / 2]
+        } else {
+            (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2
+        };
+        let p95 = sorted[(sorted.len() * 95).div_ceil(100).saturating_sub(1)];
+        let mean = durations.iter().copied().sum::<Duration>()
+            / u32::try_from(durations.len()).unwrap_or(u32::MAX);
+        (median, p95, mean)
+    }
+
+    /// Decode-latency bench (timing only, no pixel/hash assertion): opens the
+    /// session exactly like the gate above, runs one untimed full-clip warmup
+    /// pass, then times five full-clip passes. Per timed AU the interval is
+    /// `Instant` immediately before `Session::decode_picture` to immediately
+    /// after it returns, so on this API it includes everything that call does —
+    /// parameter check, slice packing/staging copy, command recording, the
+    /// video-decode submit and its in-call timeline-semaphore wait
+    /// (`wait_timeline`) — i.e. submit-to-completion. It excludes the Phase-1
+    /// parse (before the interval opens), the gate's plane-0 host copy (not
+    /// done here) and the lease drop (elapsed is taken before the drop, which
+    /// only then recycles the output slot as in the gate). A fresh parser per
+    /// pass replays the gate's parse sequence identically; the first AU's IDR
+    /// clears the session DPB. NEVER RUN HERE: this host is banned from Vulkan
+    /// decode execution (see the module header).
+    #[test]
+    #[ignore = "needs a GPU with VK_KHR_video_decode_queue + VK_KHR_video_decode_h264; \
+                run with --ignored --nocapture on a suitable host (never the banned one)"]
+    fn gpu_bench_h264_vk_decode_latency() {
+        use std::time::Instant;
+        let clip = crate::mp4::read(H264_CLIP).expect("bundled H.264 clip");
+        let mut parser = Parser::new();
+        let first = parser
+            .parse_access_unit(Codec::H264, &clip.samples[0])
+            .expect("first AU parses");
+        let params = first.params.clone();
+        let mut session = match Session::open(&params, 8 << 20) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("BENCH gpu_bench_h264_vk_decode_latency unsupported: {error}");
+                return;
+            }
+        };
+        // Warmup: one full untimed pass (fresh parser, like each timed pass).
+        {
+            let mut parser = Parser::new();
+            for (index, au) in clip.samples.iter().enumerate() {
+                let info = parser
+                    .parse_access_unit(Codec::H264, au)
+                    .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+                let decoded = session
+                    .decode_picture(au, &info)
+                    .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
+                drop(decoded);
+            }
+        }
+        let mut all = Vec::new();
+        let mut no_first = Vec::new();
+        for _pass in 0..5 {
+            let mut parser = Parser::new();
+            for (index, au) in clip.samples.iter().enumerate() {
+                let info = parser
+                    .parse_access_unit(Codec::H264, au)
+                    .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+                let start = Instant::now();
+                let decoded = session
+                    .decode_picture(au, &info)
+                    .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
+                let elapsed = start.elapsed();
+                drop(decoded);
+                all.push(elapsed);
+                if index > 0 {
+                    no_first.push(elapsed);
+                }
+            }
+        }
+        let (median, p95, mean) = bench_stats(&all);
+        let (median_no_first, ..) = bench_stats(&no_first);
+        eprintln!(
+            "BENCH gpu_bench_h264_vk_decode_latency codec=h264 api=vk au_per_pass={} \
+             passes=5 au_timed={} median_ms={:.3} p95_ms={:.3} mean_ms={:.3} \
+             median_no_first_ms={:.3}",
+            clip.samples.len(),
+            all.len(),
+            median.as_secs_f64() * 1_000.0,
+            p95.as_secs_f64() * 1_000.0,
+            mean.as_secs_f64() * 1_000.0,
+            median_no_first.as_secs_f64() * 1_000.0,
+        );
+    }
+
     #[test]
     fn free_list_takes_returns_and_exhausts() {
         let list = FreeList::new(vec![1, 2, 3]);

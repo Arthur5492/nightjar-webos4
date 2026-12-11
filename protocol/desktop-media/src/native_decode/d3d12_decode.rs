@@ -4096,6 +4096,115 @@ mod session_impl {
             assert_lease_readback(&session, &lease);
         }
 
+        /// Median/p95/mean of bench durations (p95 nearest-rank:
+        /// `ceil(0.95 * n)`th smallest). Empty input reads as zero so a
+        /// degenerate clip cannot panic the timing print.
+        fn bench_stats(
+            durations: &[std::time::Duration],
+        ) -> (
+            std::time::Duration,
+            std::time::Duration,
+            std::time::Duration,
+        ) {
+            use std::time::Duration;
+            if durations.is_empty() {
+                return (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+            }
+            let mut sorted = durations.to_vec();
+            sorted.sort();
+            let median = if sorted.len() % 2 == 1 {
+                sorted[sorted.len() / 2]
+            } else {
+                (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2
+            };
+            let p95 = sorted[(sorted.len() * 95).div_ceil(100).saturating_sub(1)];
+            let mean = durations.iter().copied().sum::<Duration>()
+                / u32::try_from(durations.len()).unwrap_or(u32::MAX);
+            (median, p95, mean)
+        }
+
+        /// Decode-latency bench (timing only, no pixel assertion): opens the
+        /// adapter-0 HEVC session exactly like `gpu_decode_first_hevc_au_readback`
+        /// above (`Session::open_hevc`), runs one untimed full-clip warmup pass,
+        /// then times five full-clip passes. Per timed AU the interval is
+        /// `Instant` immediately before `Session::decode_picture_hevc` to
+        /// immediately after it returns. On this API that interval includes:
+        /// the parameter/poison checks, slice packing, reference resolution,
+        /// pic-params/qmatrix/slice-control building, the staging wait for the
+        /// previous submit's fence (so the previous AU's transient-copy GPU
+        /// completion lands in this AU's interval), the video-decode submit,
+        /// the in-call bounded wait for the decode fence, and — for a
+        /// for-output picture — recording, executing and signalling the
+        /// DPB-to-transient copy on the direct queue. It does NOT wait the
+        /// copy's fence before returning (the lease's fence is signalled but
+        /// not waited here, unlike the readback gate; that completion is
+        /// picked up by the next AU's staging wait, and a not-for-output
+        /// picture, `Ok(None)`, has no copy at all). It excludes the Phase-1
+        /// parse (before the interval opens) and the lease drop (elapsed is
+        /// taken before the drop, which only then releases the transient). A
+        /// fresh parser per pass replays the gate's parse sequence
+        /// identically; the first AU's IDR clears the session POC table.
+        /// NEVER RUN on this host (see the H.264 gate).
+        #[test]
+        #[ignore = "GPU decode: run only on a known-good host, never the AMD Windows build host"]
+        fn gpu_bench_hevc_d3d12_decode_latency() {
+            use std::time::Instant;
+            let clip =
+                crate::mp4::read(crate::latency_bench::HEVC_CLIP).expect("bundled HEVC clip");
+            let mut parser = crate::native_decode::HevcParser::new();
+            let info = parser
+                .parse_access_unit(&clip.samples[0])
+                .expect("first AU parses");
+            let mut session =
+                Session::open_hevc(&info.params).expect("adapter 0 D3D12VA HEVC session");
+            // Warmup: one full untimed pass (fresh parser, like each timed pass).
+            {
+                let mut parser = crate::native_decode::HevcParser::new();
+                for (index, au) in clip.samples.iter().enumerate() {
+                    let info = parser
+                        .parse_access_unit(au)
+                        .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+                    let lease = session
+                        .decode_picture_hevc(au, &info)
+                        .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
+                    drop(lease);
+                }
+            }
+            let mut all = Vec::new();
+            let mut no_first = Vec::new();
+            for _pass in 0..5 {
+                let mut parser = crate::native_decode::HevcParser::new();
+                for (index, au) in clip.samples.iter().enumerate() {
+                    let info = parser
+                        .parse_access_unit(au)
+                        .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+                    let start = Instant::now();
+                    let lease = session
+                        .decode_picture_hevc(au, &info)
+                        .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
+                    let elapsed = start.elapsed();
+                    drop(lease);
+                    all.push(elapsed);
+                    if index > 0 {
+                        no_first.push(elapsed);
+                    }
+                }
+            }
+            let (median, p95, mean) = bench_stats(&all);
+            let (median_no_first, ..) = bench_stats(&no_first);
+            eprintln!(
+                "BENCH gpu_bench_hevc_d3d12_decode_latency codec=hevc api=d3d12 \
+                 au_per_pass={} passes=5 au_timed={} median_ms={:.3} p95_ms={:.3} \
+                 mean_ms={:.3} median_no_first_ms={:.3}",
+                clip.samples.len(),
+                all.len(),
+                median.as_secs_f64() * 1_000.0,
+                p95.as_secs_f64() * 1_000.0,
+                mean.as_secs_f64() * 1_000.0,
+                median_no_first.as_secs_f64() * 1_000.0,
+            );
+        }
+
         #[test]
         fn hevc_open_admits_8_and_10_bit_and_refuses_12_bit() {
             let clip =
