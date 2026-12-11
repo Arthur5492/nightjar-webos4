@@ -790,11 +790,13 @@ fn hdr10_plus_peak_from_sei(payload: &[u8]) -> Option<f32> {
             // user_data_registered_itu_t_t35: HDR10+ is country US, provider 0x003C,
             // provider-oriented code 0x0001, application identifier 4.
             let start = reader.consumed;
-            if let Some(peak) = hdr10_plus_peak_from_t35(&mut reader) {
+            // Bound every T.35 read to this message's declared payload end, so a
+            // truncated or short payload can never borrow bits from the next message.
+            let end = start.checked_add((payload_size as usize).checked_mul(8)?)?;
+            if let Some(peak) = hdr10_plus_peak_from_t35(&mut reader, end) {
                 return Some(peak);
             }
             // Not HDR10+ (or malformed): resync at this message's end.
-            let end = start.checked_add((payload_size as usize).checked_mul(8)?)?;
             if reader.consumed > end {
                 return None;
             }
@@ -820,25 +822,85 @@ fn sei_varlen(reader: &mut RbspReader<'_>, first: u8) -> Option<u32> {
     }
 }
 
-/// The HDR10+ peak from one T.35 payload at the reader's byte-aligned start, or `None` when
-/// the payload is not HDR10+ (or is truncated): 6 header bytes, application version, then
-/// `num_windows` (2 bits), the targeted-display luminance (27 bits) and its flag, and the
-/// first window's three 17-bit MaxSCL values.
-fn hdr10_plus_peak_from_t35(reader: &mut RbspReader<'_>) -> Option<f32> {
+/// Whether `count` more bits fit before `end` (the payload's declared end in reader bits).
+fn t35_fits(reader: &RbspReader<'_>, end: usize, count: usize) -> bool {
+    reader
+        .consumed
+        .checked_add(count)
+        .is_some_and(|stop| stop <= end)
+}
+
+/// Bounded RBSP byte read for the T.35 walk: `None` without consuming past `end`.
+fn t35_byte(reader: &mut RbspReader<'_>, end: usize) -> Option<u8> {
+    if !t35_fits(reader, end, 8) {
+        return None;
+    }
+    reader.byte()
+}
+
+/// Bounded RBSP bit read for the T.35 walk: `None` without consuming past `end`.
+fn t35_bits(reader: &mut RbspReader<'_>, end: usize, count: u32) -> Option<u32> {
+    if !t35_fits(reader, end, count as usize) {
+        return None;
+    }
+    reader.bits(count)
+}
+
+/// Bounded RBSP skip for the T.35 walk: `None` without consuming past `end`.
+fn t35_skip(reader: &mut RbspReader<'_>, end: usize, count: usize) -> Option<()> {
+    if !t35_fits(reader, end, count) {
+        return None;
+    }
+    reader.skip(count)
+}
+
+/// The HDR10+ peak from one T.35 payload at the reader's byte-aligned start, bounded to
+/// `end` (the payload's declared end), or `None` when the payload is not HDR10+ or is
+/// truncated within its declared size. Field order mirrors FFmpeg's
+/// `av_dynamic_hdr_plus_from_t35`: 6 header bytes, application version, `num_windows`
+/// (2 bits), per-extra-window geometry (153 bits each, windows >= 2), targeted-display
+/// luminance (27 bits) and its flag, the optional targeted actual-peak matrix
+/// (5-bit rows/cols, then rows*cols 4-bit values, rows/cols in 2..=25) when the flag is
+/// set, then the first window's three 17-bit MaxSCL values.
+fn hdr10_plus_peak_from_t35(reader: &mut RbspReader<'_>, end: usize) -> Option<f32> {
     const HEADER: [u8; 6] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
     for want in HEADER {
-        if reader.byte()? != want {
+        if t35_byte(reader, end)? != want {
             return None;
         }
     }
-    reader.byte()?; // application_version
-    if reader.bits(2)? == 0 {
-        return None; // num_windows
+    t35_byte(reader, end)?; // application_version
+    let num_windows = t35_bits(reader, end, 2)?;
+    if num_windows == 0 {
+        return None;
     }
-    reader.skip(27 + 1)?;
+    for _ in 1..num_windows {
+        // Extra-window geometry, in FFmpeg's field order (153 bits total).
+        t35_skip(reader, end, 16)?; // window_upper_left_corner_x
+        t35_skip(reader, end, 16)?; // window_upper_left_corner_y
+        t35_skip(reader, end, 16)?; // window_lower_right_corner_x
+        t35_skip(reader, end, 16)?; // window_lower_right_corner_y
+        t35_skip(reader, end, 16)?; // center_of_ellipse_x
+        t35_skip(reader, end, 16)?; // center_of_ellipse_y
+        t35_skip(reader, end, 8)?; // rotation_angle
+        t35_skip(reader, end, 16)?; // semimajor_axis_internal_ellipse
+        t35_skip(reader, end, 16)?; // semimajor_axis_external_ellipse
+        t35_skip(reader, end, 16)?; // semiminor_axis_external_ellipse
+        t35_skip(reader, end, 1)?; // overlap_process_option
+    }
+    t35_skip(reader, end, 27)?; // targeted_system_display_maximum_luminance
+    if t35_bits(reader, end, 1)? == 1 {
+        // targeted_system_display_actual_peak_luminance_flag: matrix follows.
+        let rows = t35_bits(reader, end, 5)?;
+        let cols = t35_bits(reader, end, 5)?;
+        if !(2..=25).contains(&rows) || !(2..=25).contains(&cols) {
+            return None;
+        }
+        t35_skip(reader, end, (rows * cols * 4) as usize)?;
+    }
     let mut peak = 0u32;
     for _ in 0..3 {
-        peak = peak.max(reader.bits(17)?);
+        peak = peak.max(t35_bits(reader, end, 17)?);
     }
     (peak > 0).then_some(peak as f32 / 10.0)
 }
@@ -1933,5 +1995,164 @@ pub mod native {
                 self.raw = std::ptr::null_mut();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VtCodec, extract_dynamic_metadata};
+
+    #[derive(Default)]
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit_pos: usize,
+    }
+
+    impl BitWriter {
+        fn write_bits(&mut self, value: u32, count: usize) {
+            for i in (0..count).rev() {
+                let bit = ((value >> i) & 1) as u8;
+                if self.bit_pos % 8 == 0 {
+                    self.bytes.push(0);
+                }
+                let shift = 7 - (self.bit_pos % 8);
+                *self.bytes.last_mut().expect("fresh byte") |= bit << shift;
+                self.bit_pos += 1;
+            }
+        }
+
+        fn write_bool(&mut self, value: bool) {
+            self.write_bits(u32::from(value), 1);
+        }
+    }
+
+    /// Inserts emulation-prevention bytes the way an encoder would, so crafted RBSP
+    /// payloads (long zero runs from HDR10+ targeted-luminance fields) survive Annex-B
+    /// scanning.
+    fn escape_rbsp(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(raw.len() + 8);
+        let mut zeros = 0u8;
+        for &byte in raw {
+            if zeros >= 2 && byte <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(byte);
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+        }
+        out
+    }
+
+    /// One HDR10+ T.35 RBSP payload (after SEI type/size framing) in FFmpeg's field order:
+    /// extra-window geometry, targeted luminance + flag, optional targeted-peak matrix,
+    /// then the first window's MaxSCL triple.
+    fn hdr10plus_payload(
+        num_windows: u32,
+        targeted_matrix: Option<(u32, u32)>,
+        maxscl: [u32; 3],
+    ) -> Vec<u8> {
+        let mut bits = BitWriter::default();
+        bits.bytes
+            .extend_from_slice(&[0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01]);
+        bits.bit_pos = 7 * 8;
+        bits.write_bits(num_windows, 2);
+        for _ in 1..num_windows {
+            bits.write_bits(100, 16); // window_upper_left_corner_x
+            bits.write_bits(120, 16); // window_upper_left_corner_y
+            bits.write_bits(500, 16); // window_lower_right_corner_x
+            bits.write_bits(520, 16); // window_lower_right_corner_y
+            bits.write_bits(300, 16); // center_of_ellipse_x
+            bits.write_bits(320, 16); // center_of_ellipse_y
+            bits.write_bits(45, 8); // rotation_angle
+            bits.write_bits(200, 16); // semimajor_axis_internal_ellipse
+            bits.write_bits(210, 16); // semimajor_axis_external_ellipse
+            bits.write_bits(190, 16); // semiminor_axis_external_ellipse
+            bits.write_bool(true); // overlap_process_option
+        }
+        bits.write_bits(0, 27); // targeted_system_display_maximum_luminance
+        bits.write_bool(targeted_matrix.is_some());
+        if let Some((rows, cols)) = targeted_matrix {
+            bits.write_bits(rows, 5);
+            bits.write_bits(cols, 5);
+            for i in 0..rows * cols {
+                bits.write_bits((i + 1) % 16, 4);
+            }
+        }
+        for value in maxscl {
+            bits.write_bits(value, 17);
+        }
+        bits.bytes
+    }
+
+    /// Wraps an HDR10+ payload in one prefix-SEI NAL (type 39) in an Annex-B access unit
+    /// with `declared_size` as the SEI payloadSize (the real size when `None`).
+    fn hdr10plus_au(payload: &[u8], declared_size: Option<u8>) -> Vec<u8> {
+        let size = declared_size.unwrap_or_else(|| {
+            u8::try_from(payload.len()).expect("crafted payload fits in one size byte")
+        });
+        let mut message = vec![0x04, size];
+        message.extend_from_slice(payload);
+        message.push(0x80); // rbsp_trailing_bits
+        let mut au = vec![0x00, 0x00, 0x00, 0x01, 39 << 1, 0x01];
+        au.extend(escape_rbsp(&message));
+        au.extend_from_slice(&[0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x02]);
+        au
+    }
+
+    #[test]
+    fn hdr10plus_one_window_flag0_extracts_first_window_peak() {
+        // FFmpeg maps MaxSCL raw/100000 back with 10000 * num/den: raw 9000 is 900 nits.
+        let au = hdr10plus_au(&hdr10plus_payload(1, None, [4000, 9000, 2500]), None);
+        assert_eq!(
+            extract_dynamic_metadata(VtCodec::Hevc, &au).hdr10_plus_peak,
+            Some(900.0)
+        );
+    }
+
+    #[test]
+    fn hdr10plus_two_windows_skips_extra_window_geometry() {
+        // The 153-bit geometry of window 1 precedes the targeted fields; reading MaxSCL
+        // without skipping it fabricates a peak from geometry bits.
+        let au = hdr10plus_au(&hdr10plus_payload(2, None, [1000, 5000, 2000]), None);
+        assert_eq!(
+            extract_dynamic_metadata(VtCodec::Hevc, &au).hdr10_plus_peak,
+            Some(500.0)
+        );
+    }
+
+    #[test]
+    fn hdr10plus_targeted_actual_peak_matrix_is_skipped() {
+        // Flag set: 5-bit rows/cols plus rows*cols 4-bit values precede MaxSCL.
+        let au = hdr10plus_au(
+            &hdr10plus_payload(1, Some((2, 3)), [3000, 8000, 1000]),
+            None,
+        );
+        assert_eq!(
+            extract_dynamic_metadata(VtCodec::Hevc, &au).hdr10_plus_peak,
+            Some(800.0)
+        );
+    }
+
+    #[test]
+    fn hdr10plus_truncated_payload_yields_no_peak() {
+        // Physically truncated mid-MaxSCL: malformed safely to None, never a partial peak.
+        let mut truncated = hdr10plus_au(&hdr10plus_payload(1, None, [4000, 9000, 2500]), None);
+        let slice_at = truncated
+            .windows(4)
+            .position(|w| w == [0x00, 0x00, 0x01, 0x26])
+            .expect("slice start code");
+        truncated.truncate(slice_at - 3);
+        assert_eq!(
+            extract_dynamic_metadata(VtCodec::Hevc, &truncated).hdr10_plus_peak,
+            None
+        );
+
+        // Declared payloadSize (8 bytes) ends mid targeted-luminance while the MaxSCL
+        // bytes still follow in the stream: the bounded parser must not borrow them.
+        let short = hdr10plus_au(&hdr10plus_payload(1, None, [4000, 9000, 2500]), Some(8));
+        assert_eq!(
+            extract_dynamic_metadata(VtCodec::Hevc, &short).hdr10_plus_peak,
+            None
+        );
     }
 }
