@@ -106,6 +106,22 @@ impl PictureDecoder for media::SwHevc {
     }
 }
 
+/// The openh264 software H.264 floor (`media::SwH264`) behind the same seam, so what feeds a
+/// `VideoDecoder` feeds it unchanged; in the stream it stands inside one (the H.264 software
+/// rung, `media::VideoDecoder::open_for`), never in place of the FFmpeg rung order.
+impl PictureDecoder for media::SwH264 {
+    type Picture = media::Frame;
+    fn send(&mut self, data: &[u8], pts: i64) -> i32 {
+        media::SwH264::send(self, data, pts)
+    }
+    fn receive(&mut self) -> Received {
+        media::SwH264::receive(self)
+    }
+    fn asynchronous(&self) -> bool {
+        media::SwH264::asynchronous(self)
+    }
+}
+
 impl DecodedPicture for media::Frame {
     fn pts(&self) -> i64 {
         self.info().pts

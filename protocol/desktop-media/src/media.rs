@@ -31,6 +31,7 @@ mod decoder_io;
 mod frame;
 mod hardware;
 mod sw_av1;
+mod sw_h264;
 mod sw_hevc;
 pub(crate) mod wavelet_pool;
 
@@ -54,6 +55,7 @@ pub use hardware::{
     EXTRA_HW_FRAMES, HELD_BEYOND_WAITING,
 };
 pub(crate) use sw_av1::SwAv1;
+pub(crate) use sw_h264::SwH264;
 pub(crate) use sw_hevc::SwHevc;
 
 #[cfg(all(test, target_os = "linux"))]
