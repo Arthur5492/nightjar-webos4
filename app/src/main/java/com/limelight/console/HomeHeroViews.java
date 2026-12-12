@@ -21,10 +21,9 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
- * A hero's views for its game. On a portrait phone the upper viewport showcases unobstructed sharp full-bleed hero art
- * melting directly into the 3-across Recently Played row where the active card reveals its bold title and circular
- * Rubylight Ruby quick-play button; on a landscape handheld the hero art fills the viewport behind the left-anchored
- * title, Play/Favourite actions, and bottom horizontal cover strip. The active game hangs on the item as a tag, where
+ * A hero's views for its game. On a portrait phone a banner sits above the quick-play cards when available.
+ * On a landscape handheld the art fills the viewport behind the title, Play/Favourite and the other games.
+ * The active game hangs on the item as a tag, where
  * {@link HomeHeroStage} finds whose art to show.
  */
 abstract class HomeHeroViews {
@@ -89,6 +88,16 @@ abstract class HomeHeroViews {
             return PlayedWhen.of(context, card.lastPlayed * 1000L, now);
         }
         return ShelfAdapter.CardHolder.whereOf(context, card);
+    }
+
+    /** The store is already on the card as a glyph. Name the PC alongside the last session. */
+    static CharSequence cardLineOf(Context context, HomeModel.GameCard card, long now) {
+        CharSequence availability = ShelfAdapter.CardHolder.availabilityOf(context, card);
+        if (availability != null) return availability;
+        CharSequence when = lineOf(context, card, now);
+        if (card.lastPlayed == null || card.lastPlayed <= 0) return when;
+        String pc = card.hostCount > 1 ? ShelfAdapter.CardHolder.whereOf(context, card) : card.hostName;
+        return when + " · " + pc;
     }
 
     /** Concise single-line metadata for wide hero: store · last played (or host), avoiding floating chip clutter. */
@@ -168,6 +177,13 @@ abstract class HomeHeroViews {
                 View target = layout.findViewByPosition(position);
                 if (target == null) {
                     layout.scrollToPositionWithOffset(position, 0);
+                } else if (!cards.isComputingLayout() && !target.isFocused()) {
+                    // A tap on the glimpse of the next cover should bring its actions under the finger.
+                    int left = target.getLeft() - cards.getPaddingLeft();
+                    int right = target.getRight() - cards.getWidth() + cards.getPaddingRight();
+                    int distance = left < 0 ? left : Math.max(0, right);
+                    if (Motion.reduced(context)) cards.scrollBy(distance, 0);
+                    else cards.smoothScrollBy(distance, 0);
                 }
             }
         }

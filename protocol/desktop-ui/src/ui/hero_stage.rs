@@ -42,18 +42,6 @@ const FOOT: f32 = 10.0;
 /// A stage without games: of the room around its line and its way to games, the share above them.
 const EMPTY_ABOVE: f32 = 0.45;
 
-/// One item in the leading Continue / Recently played cover shelf beneath the hero.
-pub(super) struct RailLine {
-    pub key: String,
-    pub game: Option<String>,
-    pub host: u64,
-    pub app: u32,
-    pub title: String,
-    pub running: bool,
-    /// Its game has a cover to ask the PC for.
-    pub has_cover: bool,
-}
-
 /// What the page keeps for the hero's art: a slot painted before anything else on the page, and
 /// where the page starts, which is where the art starts.
 #[derive(Clone, Copy)]

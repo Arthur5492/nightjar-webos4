@@ -16,8 +16,10 @@ import android.content.ServiceConnection;
 import android.os.Looper;
 import android.preference.PreferenceManager;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.widget.TextView;
 
 import androidx.recyclerview.widget.RecyclerView;
 
@@ -45,6 +47,7 @@ import org.robolectric.annotation.Config;
 import org.robolectric.util.ReflectionHelpers;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -62,6 +65,9 @@ public class HomeHeroTouchTest {
     /** Home without the computer manager service; a start is written down instead of streamed. */
     public static class Home extends ConsoleHomeActivity {
         final List<String> played = new ArrayList<>();
+        String menu;
+
+        @Override void askFavourite(HomeModel.GameCard card) { menu = card.title; }
 
         /** The real check would ask GitHub. */
         @Override protected void checkForUpdates() { }
@@ -122,6 +128,35 @@ public class HomeHeroTouchTest {
     }
 
     @Test
+    @Config(qualifiers = "w360dp-h800dp-port-xhdpi")
+    public void theNextCardsActionsWorkBeforeAndAfterItGetsFocus() throws Exception {
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            RecyclerView list = show(home, 12);
+            RecyclerView cards = list.getLayoutManager().findViewByPosition(0).findViewById(R.id.shelf_cards);
+            cards.scrollBy(cards.getChildAt(0).getWidth(), 0);
+            layOut(home);
+            View next = cards.getLayoutManager().findViewByPosition(1);
+            String title = ((TextView) next.findViewById(R.id.hero_card_title)).getText().toString();
+            tapButton(home, next.findViewById(R.id.hero_card_more));
+            assertEquals(title, home.menu);
+            assertTrue(home.played.isEmpty());
+            tapButton(home, next.findViewById(R.id.hero_card_play));
+            assertEquals(Collections.singletonList(title), home.played);
+            assertFalse(next.findViewById(R.id.console_cover_frame).isActivated());
+            assertTrue(next.requestFocusFromTouch());
+            assertTrue(next.findViewById(R.id.console_cover_frame).isActivated());
+            assertTrue(next.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_START)));
+            assertEquals(1, home.played.size());
+            assertTrue(next.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BUTTON_START)));
+            assertEquals(Arrays.asList(title, title), home.played);
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
     public void aTapOnPlayRightAfterThePadStartsTheGameOnce() throws Exception {
         ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
         try {
@@ -150,10 +185,7 @@ public class HomeHeroTouchTest {
             assertEquals("nothing starts to scroll under the finger", RecyclerView.SCROLL_STATE_IDLE, list.getScrollState());
             assertEquals("the list stays where it was", offset, list.computeVerticalScrollOffset());
 
-            int[] at = new int[2];
-            play.getLocationInWindow(at);
-            tap(home, at[0] + play.getWidth() / 2f, at[1] + play.getHeight() / 2f);
-            shadowOf(Looper.getMainLooper()).idle();
+            tapButton(home, play);
 
             assertEquals("the first tap starts the hero's game, once",
                     Collections.singletonList(shelves.heroItem().game.title), home.played);
@@ -185,7 +217,11 @@ public class HomeHeroTouchTest {
         }
     }
 
-    private static void tap(Home home, float x, float y) {
+    private static void tapButton(Home home, View button) {
+        int[] at = new int[2];
+        button.getLocationInWindow(at);
+        float x = at[0] + button.getWidth() / 2f;
+        float y = at[1] + button.getHeight() / 2f;
         long now = android.os.SystemClock.uptimeMillis();
         for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
             MotionEvent event = MotionEvent.obtain(now, now, action, x, y, 0);
@@ -193,6 +229,7 @@ public class HomeHeroTouchTest {
             home.dispatchTouchEvent(event);
             event.recycle();
         }
+        shadowOf(Looper.getMainLooper()).idle();
     }
 
     private static void layOut(Home home) {
