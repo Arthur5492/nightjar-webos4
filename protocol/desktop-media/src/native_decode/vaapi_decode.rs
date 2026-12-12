@@ -220,10 +220,6 @@ fn bad_params<T>(why: &'static str) -> Result<T> {
     Err(VaapiDecodeError::BadParams(why))
 }
 
-fn overflow<T>() -> Result<T> {
-    Err(VaapiDecodeError::Overflow)
-}
-
 // ---- checked-in VA structs (repr(C), layouts from the fetched headers) ----
 
 /// `VAConfigAttrib` (va.h): attribute type + 32-bit value (an RT-format mask or a max
@@ -1719,7 +1715,7 @@ mod linux {
     }
 
     fn libva_fns() -> Result<&'static LibvaFns> {
-        static FNS: OnceLock<Result<LibvaFns, String>> = OnceLock::new();
+        static FNS: OnceLock<std::result::Result<LibvaFns, String>> = OnceLock::new();
         FNS.get_or_init(|| unsafe {
             // SAFETY: libva's exported functions, with their va.h signatures.
             let library = libloading::Library::new("libva.so.2")
@@ -1847,7 +1843,7 @@ mod linux {
                 .into_owned()
         };
         let mut profiles = [0i32; 64];
-        let mut num_profiles = 0c_int;
+        let mut num_profiles: c_int = 0;
         // SAFETY: buffers sized for the query (libva caps at the array length).
         check(
             unsafe {
@@ -1867,7 +1863,7 @@ mod linux {
                 continue;
             }
             let mut entrypoints = [0i32; 16];
-            let mut num_entrypoints = 0c_int;
+            let mut num_entrypoints: c_int = 0;
             // SAFETY: `profile` is in the queried list; buffers sized for the query.
             check(
                 unsafe {
@@ -2068,7 +2064,7 @@ mod linux {
         slot: usize,
         surface: u32,
         generation: u64,
-        exported: std::cell::OnceCell<Result<crate::dmabuf::Descriptor, String>>,
+        exported: std::cell::OnceCell<std::result::Result<crate::dmabuf::Descriptor, String>>,
     }
 
     impl OutputLease {
@@ -2090,7 +2086,7 @@ mod linux {
 
         /// The surface's DMA-BUF descriptor (sync first), exported on first use and
         /// cached: the fds stay this lease's until it drops.
-        pub fn descriptor(&self) -> Result<&crate::dmabuf::Descriptor, String> {
+        pub fn descriptor(&self) -> std::result::Result<&crate::dmabuf::Descriptor, String> {
             // SAFETY: the lease's inner keeps the display alive; the surface is this
             // lease's pool slot, finished decoding (decode is synchronous per picture).
             self.exported
@@ -2240,7 +2236,7 @@ mod linux {
                 }
             };
             let mut profiles = [0i32; 64];
-            let mut num_profiles = 0c_int;
+            let mut num_profiles: c_int = 0;
             // SAFETY: buffers sized for the query.
             check(
                 unsafe {
@@ -2256,7 +2252,7 @@ mod linux {
                 ));
             }
             let mut entrypoints = [0i32; 16];
-            let mut num_entrypoints = 0c_int;
+            let mut num_entrypoints: c_int = 0;
             // SAFETY: `params.profile` is in the queried list; buffers sized.
             check(
                 unsafe {
@@ -2858,8 +2854,9 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    DecodedPicture as VaapiDecodedPicture, OutputLease as VaapiOutputLease, ProbeInfo,
-    Session as VaapiSession, probe_device as vaapi_probe_device, probe_found as vaapi_probe_found,
+    DecodedPicture, DecodedPicture as VaapiDecodedPicture, OutputLease,
+    OutputLease as VaapiOutputLease, ProbeInfo, Session, Session as VaapiSession,
+    probe_device as vaapi_probe_device, probe_found as vaapi_probe_found,
     render_node_paths as vaapi_render_node_paths,
 };
 
@@ -3209,6 +3206,25 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod linux_gpu_tests {
     use super::*;
+
+    /// Compile regression for the Linux-only surface paths (the first NUC clippy
+    /// failure): the session types live at the `vaapi_decode` root (mirroring
+    /// `v4l2_decode`), under the `Vaapi*` aliases at the `native_decode` root and
+    /// at this module's root, and `vaapi_probe_found` at the `native_decode`
+    /// root — the paths `media::frame`, `stream::pipeline::vaapi_direct` and
+    /// the presenter use. Type references only: no device is touched.
+    #[test]
+    fn linux_session_paths_resolve_at_module_roots() {
+        use crate::native_decode::vaapi_decode::{DecodedPicture, OutputLease, Session};
+        let _picture: Option<DecodedPicture> = None;
+        let _lease: Option<OutputLease> = None;
+        let _session: Option<Session> = None;
+        let _alias_picture: Option<crate::native_decode::VaapiDecodedPicture> = _picture;
+        let _alias_lease: Option<crate::native_decode::VaapiOutputLease> = _lease;
+        let _alias_session: Option<crate::native_decode::VaapiSession> = _session;
+        let _root_alias: Option<crate::native_decode::vaapi_decode::VaapiSession> = _alias_session;
+        let _probe: fn(Codec) -> bool = crate::native_decode::vaapi_probe_found;
+    }
 
     /// First-AU decode + DMA-BUF export readback on real VA-API hardware. Ignored:
     /// needs a Linux host with a render node and libva (the NUC) — run explicitly

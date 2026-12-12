@@ -68,7 +68,7 @@ pub use v4l2_decode::{
 #[cfg(target_os = "linux")]
 pub use vaapi_decode::{
     DecodedPicture as VaapiDecodedPicture, OutputLease as VaapiOutputLease,
-    Session as VaapiSession, VaapiDecodeError,
+    Session as VaapiSession, VaapiDecodeError, vaapi_probe_found,
 };
 #[cfg(target_os = "linux")]
 pub use vk_decode::{OutputLease, Session as VkVideoSession, VkDecodeError};
