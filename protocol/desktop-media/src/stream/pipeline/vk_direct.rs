@@ -245,16 +245,13 @@ fn arm_stall_since(stall_since_us: &mut Option<u64>, started_us: u64) {
     }
 }
 
-/// `transfer_characteristics` value for HLG (ARIB STD-B67), the same constant the
-/// presenter's `shows_hdr` treats as HDR from the FFmpeg frame's `color_trc`.
-const TRANSFER_HLG: u32 = 18;
-
 /// The parsed picture's signalled transfer characteristics, when its colour
 /// description is present: H.264/HEVC from the SPS VUI, AV1 from the sequence
 /// colour config. `VideoSetup` carries no transfer (only the negotiated format
 /// mask, `color_space` = matrix, and `color_range`), so the bitstream is the
-/// rung's only HLG source — and it is authoritative: the presenter shows HDR from
-/// transfer 18 alone.
+/// rung's only colour-transfer source — carried into each picture's `VkMeta`
+/// (`meta_color_trc`), where the presenter routes transfer 18 (HLG) to its HLG
+/// plane-shader draw.
 fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
     match parsed {
         Parsed::H264(info) => info
@@ -277,18 +274,13 @@ fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
     }
 }
 
-fn is_hlg_transfer(transfer: Option<u32>) -> bool {
-    transfer == Some(TRANSFER_HLG)
-}
-
-/// Whether an AU with this transfer must refuse on this rung. `session_open` is
-/// deliberately ignored: HLG refuses on every AU, including mid-stream after the
-/// session opened — the pre-hoist code checked HLG only behind
-/// `session.is_none()`, so a mid-stream switch to transfer 18 was silently
-/// presented as SDR/PQ. Pure so the session-open case is unit-testable without a
-/// live Vulkan session.
-fn hlg_refused(transfer: Option<u32>, _session_open: bool) -> bool {
-    is_hlg_transfer(transfer)
+/// The `color_trc` a Vulkan picture's meta carries for its parsed transfer
+/// (mirroring the D3D12/V4L2 rungs): the signalled value — 18 for HLG, so the
+/// presenter's HLG route fires — or 0 (unspecified) when the bitstream
+/// describes no colour. Every picture carries it, including a mid-stream
+/// switch to transfer 18 after the session opened.
+fn meta_color_trc(transfer: Option<u32>) -> i32 {
+    transfer.map_or(0, |t| t as i32)
 }
 
 /// A decode attempt's failure, normalized across the codec sessions so the
@@ -487,6 +479,7 @@ impl VkDirect {
         let mut supported_420: bool;
         let mut ten_bit: bool;
         let mut sei: crate::native_decode::SeiMetadata;
+        let mut transfer: Option<u32>;
         let decoded = loop {
             let parsed_result: Result<Parsed, crate::native_decode::ParseError> = match self.codec {
                 Codec::H264 => self
@@ -601,28 +594,11 @@ impl VkDirect {
                 Parsed::Av1(info) => info.sei,
             };
 
-            // HLG pictures cannot be presented correctly on this rung: `VkMeta`
-            // carries no transfer characteristic, so an HLG picture would be drawn
-            // as SDR/PQ. Refuse visibly (sticky FFmpeg fallback) on every access
-            // unit, not only while no session exists: a mid-stream VUI switch to
-            // HLG must not be silently presented after the session opened
-            // (mirroring the D3D12/V4L2 rungs).
-            if hlg_refused(
-                parsed_transfer_characteristics(&parsed),
-                self.session.is_some(),
-            ) {
-                eprintln!(
-                    "nightjar: HLG native Vulkan pictures are not yet presented; falling back"
-                );
-                self.shared
-                    .counters
-                    .decode_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(
-                    "HLG native Vulkan pictures are not yet presented; falling back to FFmpeg"
-                        .into(),
-                );
-            }
+            // The AU's parsed transfer rides the picture's `VkMeta` below
+            // (`meta_color_trc`): 18 for HLG, which the presenter routes to its
+            // HLG plane-shader draw — accepted on every access unit, including
+            // a mid-stream switch after the session opened, never refused here.
+            transfer = parsed_transfer_characteristics(&parsed);
 
             if self.session.is_none() {
                 // Sized for this stream's access units (the packed slices of one AU), clamped
@@ -849,6 +825,7 @@ impl VkDirect {
             } else {
                 1
             },
+            color_trc: meta_color_trc(transfer),
             hdr10_plus_peak: sei.hdr10_plus_peak,
             dolby_vision: sei.dolby_vision,
             session_generation: decoded.lease.generation(),
@@ -1221,42 +1198,26 @@ mod tests {
     }
 
     #[test]
-    fn hlg_is_exactly_transfer_18_when_described() {
-        assert!(is_hlg_transfer(Some(TRANSFER_HLG)));
-        assert!(!is_hlg_transfer(Some(16)), "PQ is not HLG");
-        assert!(!is_hlg_transfer(Some(1)), "BT.709 SDR is not HLG");
-        assert!(!is_hlg_transfer(None), "undescribed transfer is not HLG");
+    fn meta_color_trc_carries_the_parsed_transfer() {
+        // HLG is accepted on this rung and carried as 18 so the presenter's
+        // HLG plane-shader route fires; PQ/SDR keep their values and an
+        // undescribed transfer reads as 0, exactly as before.
+        assert_eq!(meta_color_trc(Some(18)), 18, "HLG transfer 18");
+        assert_eq!(meta_color_trc(Some(16)), 16, "PQ transfer 16");
+        assert_eq!(meta_color_trc(Some(1)), 1, "BT.709 transfer 1");
+        assert_eq!(
+            meta_color_trc(None),
+            0,
+            "no colour description reads as unspecified, as before"
+        );
     }
 
     #[test]
-    fn hlg_refuses_with_the_session_already_open() {
-        // The regression this pins: mid-stream, after the session opened, an AU
-        // whose VUI switches to transfer 18 must still refuse (sticky FFmpeg
-        // fallback) instead of being presented as SDR/PQ.
-        for session_open in [true, false] {
-            assert!(
-                hlg_refused(Some(TRANSFER_HLG), session_open),
-                "HLG refuses regardless of session state (open={session_open})"
-            );
-            assert!(
-                !hlg_refused(Some(16), session_open),
-                "PQ is not refused (open={session_open})"
-            );
-            assert!(
-                !hlg_refused(Some(1), session_open),
-                "SDR is not refused (open={session_open})"
-            );
-            assert!(
-                !hlg_refused(None, session_open),
-                "undescribed is not refused (open={session_open})"
-            );
-        }
-    }
-
-    #[test]
-    fn hlg_detection_reads_the_parsed_transfer_characteristics() {
-        // The bundled AV1 clip is SDR: not HLG as parsed; signalling transfer 18 in
-        // its sequence colour description flips the rung's HLG refusal on.
+    fn hlg_is_carried_into_meta_from_the_parsed_transfer_characteristics() {
+        // The bundled AV1 clip is SDR; signalling transfer 18 in its sequence
+        // colour description makes the picture HLG, and that 18 is what the
+        // meta carries (the presenter routing decision is pinned in
+        // `present::tests`).
         let samples = crate::mp4::read(crate::latency_bench::AV1_CLIP)
             .expect("bundled AV1 clip")
             .samples;
@@ -1264,19 +1225,24 @@ mod tests {
         let mut info = parser
             .parse_access_unit(&samples[0])
             .expect("first AV1 AU parses");
-        assert!(
-            !is_hlg_transfer(parsed_transfer_characteristics(&Parsed::Av1(Box::new(
+        assert_eq!(
+            meta_color_trc(parsed_transfer_characteristics(&Parsed::Av1(Box::new(
                 info.clone()
             )))),
-            "the SDR clip is not HLG"
+            info.params
+                .color_description_present_flag
+                .then_some(u32::from(info.params.transfer_characteristics))
+                .map_or(0, |t| t as i32),
+            "the SDR clip carries its own parsed transfer"
         );
         info.params.color_description_present_flag = true;
-        info.params.transfer_characteristics = TRANSFER_HLG as u8;
-        assert!(
-            is_hlg_transfer(parsed_transfer_characteristics(&Parsed::Av1(Box::new(
+        info.params.transfer_characteristics = 18;
+        assert_eq!(
+            meta_color_trc(parsed_transfer_characteristics(&Parsed::Av1(Box::new(
                 info
             )))),
-            "described transfer 18 is HLG"
+            18,
+            "described transfer 18 (HLG) is carried into the meta"
         );
     }
 

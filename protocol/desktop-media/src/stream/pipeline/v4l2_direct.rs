@@ -56,25 +56,10 @@ use crate::native_decode::{Codec, HevcParser, Parser};
 #[allow(dead_code)]
 const SILENT_STALL_US: u64 = 1_500_000;
 
-/// H.273 `transfer_characteristics` value for HLG (ARIB STD-B67; FFmpeg's
-/// `AVCOL_TRC_ARIB_STD_B67`): the DMA-BUF import path cannot draw an HLG picture
-/// (it has no plane-shader HLG route), so the rung refuses it visibly instead of
-/// presenting it through the import.
-#[allow(dead_code)]
-const HLG_TRANSFER_CHARACTERISTICS: u32 = 18;
-
-/// Whether a parsed stream's VUI/sequence transfer characteristics are HLG. `None`
-/// (no colour description signalled) is not HLG.
-#[allow(dead_code)]
-pub(super) fn is_hlg_transfer(transfer: Option<u32>) -> bool {
-    transfer == Some(HLG_TRANSFER_CHARACTERISTICS)
-}
-
 /// The `color_trc` a V4L2 picture's meta carries for its parsed VUI transfer
-/// (mirroring the D3D12 rung): the signalled value, or 0 (unspecified) when the
-/// bitstream describes no colour. Carrying the real value keeps the presenter's
-/// HLG backstop (`hdr && color_trc == TRC_HLG`) reachable; the per-AU HLG refusal
-/// in `submit_frame_linux` is unchanged and fires first.
+/// (mirroring the D3D12 rung): the signalled value — 18 for HLG (ARIB STD-B67),
+/// so the presenter's HLG route (`hdr && color_trc == TRC_HLG`) fires — or 0
+/// (unspecified) when the bitstream describes no colour.
 #[allow(dead_code)]
 pub(super) fn meta_color_trc(transfer: Option<u32>) -> i32 {
     transfer.map_or(0, |t| t as i32)
@@ -212,9 +197,9 @@ enum Parsed {
 }
 
 /// The parsed access unit's signalled transfer characteristics, when its colour
-/// description is present: the rung's only HLG/colour-transfer source (the
-/// negotiated `VideoSetup` carries none), used for the per-AU HLG refusal and
-/// carried into each picture's meta at drain time.
+/// description is present: the rung's only colour-transfer source (the
+/// negotiated `VideoSetup` carries none), carried into each picture's meta at
+/// drain time (`meta_color_trc`).
 #[cfg(target_os = "linux")]
 fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
     match parsed {
@@ -438,24 +423,9 @@ impl V4l2Direct {
                     ));
                 }
             };
-            // HLG is refused here, before any session opens: the DMA-BUF presenter import
-            // has no HLG route. The negotiated `VideoSetup` carries no transfer
-            // characteristic, so the AU's parser VUI is the source. Refusal is the sticky
-            // FFmpeg fallback. (The parsed transfer also rides each picture's meta at
-            // drain time via `meta_color_trc`, keeping the presenter's HLG backstop
-            // reachable; this refusal stays first.)
-            let transfer_characteristics = parsed_transfer_characteristics(&parsed);
-            if is_hlg_transfer(transfer_characteristics) {
-                self.shared
-                    .counters
-                    .decode_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(
-                    "native V4L2 cannot present HLG (transfer_characteristics 18, ARIB STD-B67): \
-                 the DMA-BUF import has no HLG route; falling back to FFmpeg"
-                        .to_owned(),
-                );
-            }
+            // HLG (transfer 18) is accepted here: the parsed transfer rides each
+            // picture's meta at drain time via `meta_color_trc`, where the
+            // presenter's HLG route (`hdr && color_trc == TRC_HLG`) draws it.
             // 8-bit 4:2:0 only: the rung admits nothing else (the EGL importer takes NV12
             // layers), so a stream outside that shape parsed here refuses visibly and is
             // never copied through another path.
@@ -726,8 +696,8 @@ impl V4l2Direct {
                     } else {
                         1
                     },
-                    // The AU's parsed VUI transfer (HLG already refused at submit), so
-                    // the presenter's HLG backstop can fire; undescribed reads as 0.
+                    // The AU's parsed VUI transfer (18 for HLG), so the presenter's
+                    // HLG route can fire; undescribed reads as 0.
                     color_trc: meta_color_trc(transfer),
                     centred_chroma: false,
                     hdr10_plus_peak: sei.hdr10_plus_peak,
@@ -918,27 +888,27 @@ mod tests {
     }
 
     #[test]
-    fn meta_color_trc_carries_the_parsed_transfer() {
+    fn meta_color_trc_carries_the_parsed_transfer_including_hlg() {
+        // HLG is accepted on this rung and carried as 18 so the presenter's
+        // HLG route (`hdr && color_trc == TRC_HLG`) fires; PQ/SDR keep their
+        // values and no colour description reads as unspecified, as before.
         assert_eq!(
             meta_color_trc(Some(18)),
             18,
-            "HLG stays 18 so the presenter's HLG backstop (hdr && color_trc==TRC_HLG) can fire"
+            "ARIB STD-B67 (HLG) transfer 18 is carried into the meta, not refused"
         );
-        assert_eq!(meta_color_trc(Some(16)), 16, "PQ transfer 16");
-        assert_eq!(meta_color_trc(Some(1)), 1, "BT.709 transfer 1");
+        assert_eq!(meta_color_trc(Some(16)), 16, "PQ transfer 16 is not HLG");
+        assert_eq!(meta_color_trc(Some(1)), 1, "BT.709 transfer 1 is not HLG");
         assert_eq!(
             meta_color_trc(None),
             0,
             "no colour description reads as unspecified, as before"
         );
-    }
-
-    #[test]
-    fn hlg_transfer_characteristics_are_refused_by_name() {
-        assert!(is_hlg_transfer(Some(18)), "ARIB STD-B67 (HLG) transfer 18");
-        assert!(!is_hlg_transfer(Some(16)), "PQ transfer 16 is not HLG");
-        assert!(!is_hlg_transfer(Some(0)), "unspecified is not HLG");
-        assert!(!is_hlg_transfer(None), "no colour description is not HLG");
+        assert_eq!(
+            meta_color_trc(Some(0)),
+            0,
+            "signalled unspecified reads as 0"
+        );
     }
 
     #[test]

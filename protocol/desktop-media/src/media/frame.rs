@@ -687,6 +687,10 @@ pub struct VkMeta {
     pub pts: i64,
     pub color_space: i32,
     pub color_range: i32,
+    /// The AU's parsed VUI/sequence transfer characteristics (`AVCOL_TRC_*` values, as
+    /// `FrameInfo` carries): 18 for HLG, 16 for PQ, 0 when the bitstream describes no
+    /// colour. The presenter routes transfer 18 to its HLG plane-shader draw.
+    pub color_trc: i32,
     /// HDR10+ first-window peak in nits, from the AU's SEI (`native_decode::hdr`).
     pub hdr10_plus_peak: Option<f32>,
     /// Dolby Vision RPU summary, from the AU's RPU (`native_decode::hdr`).
@@ -710,6 +714,7 @@ impl std::fmt::Debug for VkMeta {
             .field("pts", &self.pts)
             .field("color_space", &self.color_space)
             .field("color_range", &self.color_range)
+            .field("color_trc", &self.color_trc)
             .field("hdr10_plus_peak", &self.hdr10_plus_peak)
             .field("dolby_vision", &self.dolby_vision)
             .field("session_generation", &self.session_generation)

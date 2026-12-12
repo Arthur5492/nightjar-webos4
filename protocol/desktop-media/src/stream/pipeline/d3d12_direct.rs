@@ -46,10 +46,6 @@ use crate::native_decode::{Av1FrameType, Av1Parser, Codec, HevcParser, ParseErro
 /// declaring the native session stalled and falling back to FFmpeg (the VT/Vulkan bound).
 const SILENT_STALL_US: u64 = 1_500_000;
 
-/// `transfer_characteristics` value for HLG (ARIB STD-B67), the same constant the
-/// presenter's `shows_hdr` treats as HDR from the frame's `color_trc`.
-const TRANSFER_HLG: u32 = 18;
-
 /// Arms the silent-stall clock for a submit that produced no picture (here: a
 /// `PipelineFull` drop) unless it is already running: the 1.5 s bound runs from the
 /// first picture-less submit, and repeated drops must not restart it or the stall
@@ -130,8 +126,10 @@ enum Parsed {
 /// The parsed picture's signalled transfer characteristics, when its colour
 /// description is present: H.264/HEVC from the SPS VUI, AV1 from the sequence colour
 /// config. `VideoSetup` carries no transfer (only the negotiated format mask,
-/// `color_space` = matrix, and `color_range`), so the bitstream is the rung's only HLG
-/// source — and it is authoritative: the presenter shows HDR from transfer 18 alone.
+/// `color_space` = matrix, and `color_range`), so the bitstream is the rung's only
+/// colour-transfer source — carried into each picture's `D3d12Meta`
+/// (`meta_color_trc`), where the presenter's `shows_hdr`/`picture_transfer` read
+/// transfer 18 (HLG) as HLG.
 fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
     match parsed {
         Parsed::H264(info) => info
@@ -154,8 +152,12 @@ fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
     }
 }
 
-fn is_hlg_transfer(transfer: Option<u32>) -> bool {
-    transfer == Some(TRANSFER_HLG)
+/// The `color_trc` a D3D12VA picture's meta carries for its parsed VUI transfer
+/// (mirroring the V4L2 rung): the signalled value — 18 for HLG, so the presenter's
+/// HLG draw (`hlg_frame` -> `picture_transfer`) fires on the copied texture — or
+/// 0 (unspecified) when the bitstream describes no colour.
+fn meta_color_trc(transfer: Option<u32>) -> i32 {
+    transfer.map_or(0, |t| t as i32)
 }
 
 /// The Phase 1 parser behind a sole-owner move: its cros-codecs SPS/PPS cache is `Rc`, so
@@ -429,21 +431,11 @@ impl D3d12Direct {
                 Parsed::Hevc(info) => info.sei,
                 Parsed::Av1(info) => info.sei,
             };
-            // HLG: the parsed VUI transfer is authoritative (the presenter shows HDR
-            // from transfer 18 alone) and this rung's presenter treats pictures as
-            // PQ/SDR — refuse HLG visibly (sticky FFmpeg fallback) instead of
-            // silently tone-mapping it as PQ, on every access unit (a mid-stream
-            // colour-description switch included), mirroring the Vulkan/V4L2 rungs.
+            // The AU's parsed transfer rides the picture's `D3d12Meta` below
+            // (`meta_color_trc`): 18 for HLG, which the presenter draws as HLG
+            // on the copied texture — accepted on every access unit, including
+            // a mid-stream colour-description switch, never refused here.
             transfer = parsed_transfer_characteristics(&parsed);
-            if is_hlg_transfer(transfer) {
-                self.shared
-                    .counters
-                    .decode_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(
-                    "HLG native D3D12VA pictures are not yet presented; falling back".to_owned(),
-                );
-            }
 
             if self.session.is_none() {
                 // The session decodes beside the presenter device, so the presenter can open
@@ -662,9 +654,10 @@ impl D3d12Direct {
             } else {
                 1
             },
-            // VUI transfer when the bitstream describes colour (HLG already
-            // refused above); unspecified reads through the presenter as before.
-            color_trc: transfer.map_or(0, |t| t as i32),
+            // The AU's parsed VUI transfer when the bitstream describes colour
+            // (18 for HLG, drawn as HLG by the presenter); unspecified reads
+            // through the presenter as before.
+            color_trc: meta_color_trc(transfer),
             centred_chroma: false,
             hdr10_plus_peak: sei.hdr10_plus_peak,
             dolby_vision: sei.dolby_vision,
@@ -812,6 +805,21 @@ mod tests {
     #[test]
     fn stall_bound_is_the_shared_one_and_a_half_seconds() {
         assert_eq!(SILENT_STALL_US, 1_500_000);
+    }
+
+    #[test]
+    fn meta_color_trc_carries_the_parsed_transfer_including_hlg() {
+        // HLG is accepted on this rung and carried as 18 so the presenter's
+        // HLG draw on the copied texture fires; PQ/SDR keep their values and
+        // an undescribed transfer reads as 0, exactly as before.
+        assert_eq!(meta_color_trc(Some(18)), 18, "HLG transfer 18");
+        assert_eq!(meta_color_trc(Some(16)), 16, "PQ transfer 16");
+        assert_eq!(meta_color_trc(Some(1)), 1, "BT.709 transfer 1");
+        assert_eq!(
+            meta_color_trc(None),
+            0,
+            "no colour description reads as unspecified, as before"
+        );
     }
 
     #[test]
