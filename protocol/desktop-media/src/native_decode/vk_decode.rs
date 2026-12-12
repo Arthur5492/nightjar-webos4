@@ -360,18 +360,6 @@ impl RingTracker {
         }
         self.confirmed
     }
-
-    /// Records a submit that completed synchronously on the CPU (the AV1
-    /// show-existing copy, whose submits are fence-waited in place): its
-    /// timeline `value` is the next confirmed count, with nothing outstanding.
-    pub(super) fn note_synchronous(&mut self, value: u64) {
-        debug_assert!(
-            self.outstanding.is_empty(),
-            "synchronous completion with ring submits outstanding"
-        );
-        debug_assert_eq!(value, self.confirmed + 1);
-        self.confirmed = value;
-    }
 }
 
 /// Allocates the async decode ring on `pool`: `DECODE_RING_DEPTH` command
@@ -4931,10 +4919,6 @@ mod tests {
         // All remaining signal, in order: confirmation catches up fully.
         assert_eq!(tracker.advance(&[true, true, true]), 4);
         assert_eq!(tracker.outstanding_len(), 0);
-
-        // A synchronous completion (AV1 show-existing) confirms in place.
-        tracker.note_synchronous(5);
-        assert_eq!(tracker.confirmed(), 5);
     }
 
     #[test]

@@ -16,13 +16,16 @@
 //! distinct output images only. `show_existing_frame` pictures carry no tile
 //! data and the std picture info has no show flag, so they are not submitted:
 //! the session resolves `frame_to_show_map_idx` through the slot mirror and
-//! materialises that DPB slot into a pooled output image (see
-//! `Session::decode_show_existing`): 8-bit pictures copy image→image, while
-//! 10-bit pictures copy DPB→staging, software-unpack the packed
-//! transfer-read stream and upload expanded planes — on the laptop AMD
-//! driver a transfer copy out of a 10-bit DPB image returns packed bytes,
-//! not the format's expanded texels (see `show_existing_copy_gate`). The
-//! referenced frame is presented again without touching DPB/mirror state.
+//! re-leases the retained DST output of the picture that refreshed that
+//! slot (see `Session::decode_show_existing`/`Session::retained_dst`) —
+//! FFmpeg's own shape (`av1dec.c` re-emits the referenced frame's DST
+//! `AVFrame` directly and never copies out of its DPB pool). A transfer
+//! copy out of a DPB-usage image returns bytes matching FFmpeg on no rows
+//! on the laptop AMD driver (hardware reference reads and DST readbacks
+//! are correct), and no packed interpretation matched the lease, so there
+//! is deliberately no DPB copy-out (image→image or staging-unpack) left.
+//! The referenced frame is presented again without touching DPB/mirror
+//! state, and its DST slot cannot be reused while a slot still names it.
 //!
 //! # Ash 0.38 `StdVideoDecodeAV1*` audit (field-by-field against the mirrors)
 //!
@@ -95,8 +98,7 @@ use super::vk_decode::{
     dpb_slot_cap, find_memory_type, format_optimal_features, layered_dpb_required,
     make_bitstream_buffer, make_decode_ring, next_session_generation, output_format_features_ok,
     output_image_count, output_usage_with_storage, plane0_bytes_per_sample, plane0_staging_format,
-    probe_device_general, probe_formats_for_profile, ten_bit_two_plane_format,
-    vk_validation_extension_listed,
+    probe_device_general, probe_formats_for_profile, vk_validation_extension_listed,
 };
 
 /// Device extensions an owned AV1 session is created with.
@@ -1011,70 +1013,20 @@ fn video_profile_av1(
     ))
 }
 
-/// Whether a show-existing copy (referenced DPB slot into a pooled output
-/// image) can run on this session's picked formats: identical
-/// source/destination formats (the DPB copy-out and the output upload both
-/// speak one two-plane format), `TRANSFER_SRC` on the DPB format (the
-/// copy-out reads the slot) and `TRANSFER_DST` on the output format (the
-/// upload writes it) — both granted at pool creation only when the probed
-/// format features carry them, so ordinary decode never regresses on a
-/// driver lacking them. A refusal names the exact missing piece. Pure.
-///
-/// The 10-bit two-plane format cannot take a plain `vkCmdCopyImage` out of
-/// the DPB: the format's specified texel layout is expanded — plane 0 has
-/// each 10-bit sample in the top 10 bits of a 16-bit word (`code << 6`,
-/// bottom 6 bits unused), plane 1 likewise per B/R word — and DST-side
-/// transfer reads conform to it, but on the laptop AMD (780M) driver a
-/// transfer copy out of a DPB-usage image returns the hardware's packed
-/// stream instead (row 0 begins `41 10 04 41 04…` where the lease's
-/// expanded samples are `65, 65, 65…`), so a copy would present packed
-/// bytes as samples. The earlier blit route through the texture path is
-/// removed: the AMD driver advertises neither `BLIT_SRC` nor `BLIT_DST`
-/// for this format (the `vk_decode` probe prints the full per-role caps
-/// entries), so that route is dead there. 10-bit show-existing therefore
-/// software-unpacks (see `unpack_dpb_packed12_plane`): copy the DPB planes
-/// to LINEAR staging, unpack the packed stream on the CPU to the expanded
-/// words, upload buffer→output. Show-existing is a rare alt-ref
-/// presentation, so the CPU cost is acceptable and correctness comes
-/// first. FFmpeg needs none of this because it never copies out of the
-/// DPB: its AV1 `show_existing_frame` handling re-emits the referenced
-/// frame's DST output image directly (`av1dec.c` `show_existing_frame`),
-/// with one format serving both session roles
-/// (`vulkan_decode.c`: `pictureFormat == referencePictureFormat`) — our
-/// lease contract (an output slot returns to the pool when its lease
-/// drops) cannot re-lease that DST image, hence the materialising copy.
-/// 8-bit sessions keep the proven image→image copy path (one byte per
-/// sample: packed and expanded coincide).
-fn show_existing_copy_gate(
-    dpb_format: vk::Format,
-    output_format: vk::Format,
-    dpb_transfer_src: bool,
-    output_transfer_dst: bool,
-) -> Result<()> {
-    if dpb_format != output_format {
-        return unsupported(format!(
-            "AV1 show_existing_frame cannot copy the referenced DPB slot into the \
-             output pool: DPB format {} differs from output format {} \
-             (the copy-out and upload need one two-plane format)",
-            dpb_format.as_raw(),
-            output_format.as_raw()
-        ));
-    }
-    if !dpb_transfer_src {
-        return unsupported(
-            "AV1 show_existing_frame cannot copy the referenced DPB slot: the DPB \
-             format features lack TRANSFER_SRC",
-        );
-    }
-    if !output_transfer_dst {
-        return unsupported(
-            "AV1 show_existing_frame cannot copy the referenced DPB slot: the output \
-             format features lack TRANSFER_DST",
-        );
-    }
-    Ok(())
-}
-
+// Show-existing has no DPB copy-out: transfer copies out of a DPB-usage
+// image do not return the format's specified texels on the laptop AMD
+// driver (every picture, keyframe included, while hardware reference
+// reads and DST output readbacks are correct), and no probed packed
+// interpretation matched the lease (packed12 scored ~1% sample-for-sample
+// on hint 0). FFmpeg never copies out of its DPB either: AV1
+// show_existing_frame re-emits the referenced frame's DST AVFrame
+// (av1dec.c) from a separate DST pool, with the session format serving
+// both roles (vulkan_decode.c pictureFormat == referencePictureFormat)
+// and the DPB pool created DPB-usage only (vulkan_video.c
+// dpb_image_init, flags 0). This session now does the same by retaining
+// an Arc<OutputLease> clone for each refreshed DPB slot (see
+// Session::retained_dst): re-presenting clones that lease, so the
+// presenter samples the DST image exactly like a coded picture.
 /// The create flags DPB pool images are created with: the probed DPB
 /// format's flags with `DISJOINT` stripped, plus `MUTABLE_FORMAT |
 /// EXTENDED_USAGE` — the same shape the output pool is created with.
@@ -1094,185 +1046,39 @@ fn dpb_create_flags_for(probed: vk::ImageCreateFlags) -> vk::ImageCreateFlags {
         & !vk::ImageCreateFlags::DISJOINT
 }
 
-/// The subresource range a show-existing copy transitions on the DPB side:
-/// exactly the one layer being copied. Transitioning the whole layered DPB
-/// image (`layer_count = REMAINING_ARRAY_LAYERS`) is not what reference
-/// implementations do (FFmpeg's layered copy-out and RetroArch both scope
-/// the barrier to the copied layer), and on layered drivers a whole-image
-/// layout flip is the part the copy cannot rely on — the copy must name the
-/// layer it reads. Pure.
-fn show_existing_src_range(layer: u32) -> vk::ImageSubresourceRange {
-    vk::ImageSubresourceRange {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
-        base_mip_level: 0,
-        level_count: 1,
-        base_array_layer: layer,
-        layer_count: 1,
+/// The distinct DPB images any refreshed AV1 slot currently names, in slot
+/// order. A retained DST lease (see `Session::retained_dst`) is reachable
+/// exactly while its DPB image appears here: `show_existing_frame`
+/// resolves through a slot, never through a bare DPB index. Pure.
+fn slot_dpb_names(mirror: &Av1SlotMirror) -> Vec<usize> {
+    let mut names: Vec<usize> = Vec::new();
+    for slot in 0..8 {
+        if let Some(dpb) = mirror.dpb_of(slot)
+            && !names.contains(&dpb)
+        {
+            names.push(dpb);
+        }
     }
+    names
 }
 
-/// The `vkCmdCopyImage` regions a show-existing copy records: one region
-/// per plane (luma at the coded extent, chroma at the 4:2:0 half extent —
-/// both session formats are 2-plane 420, whose plane 1 is `w/2 x h/2`
-/// texels), from DPB `layer` into output layer 0. A single `COLOR`-aspect
-/// region is not what reference implementations record for a layered DPB
-/// copy-out (FFmpeg and RetroArch both copy per plane); on the 10-bit
-/// 2-plane format the single-region form is what the laptop AV1-10 gate
-/// hashes wrong at exactly the show-existing pictures, while every coded
-/// picture (read back per-plane by `copy_plane0_to_host`) matches. Pure.
-fn show_existing_copy_regions(layer: u32, coded: vk::Extent2D) -> [vk::ImageCopy; 2] {
-    let region = |aspect: vk::ImageAspectFlags, extent: vk::Extent2D| vk::ImageCopy {
-        src_subresource: vk::ImageSubresourceLayers {
-            aspect_mask: aspect,
-            mip_level: 0,
-            base_array_layer: layer,
-            layer_count: 1,
-        },
-        dst_subresource: vk::ImageSubresourceLayers {
-            aspect_mask: aspect,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        },
-        src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-        dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-        extent: vk::Extent3D {
-            width: extent.width,
-            height: extent.height,
-            depth: 1,
-        },
-    };
-    [
-        region(vk::ImageAspectFlags::PLANE_0, coded),
-        region(
-            vk::ImageAspectFlags::PLANE_1,
-            vk::Extent2D {
-                width: coded.width.div_ceil(2),
-                height: coded.height.div_ceil(2),
-            },
-        ),
-    ]
-}
-
-/// Bytes one packed row of `samples_per_row` samples occupies in the DPB
-/// transfer-read stream: 12 bits per sample, rounded up to whole bytes.
+/// The retained DPB indices a sweep must release: retained indices no
+/// refreshed slot names any more (their content can never be resolved by
+/// a show-existing picture again, so holding their DST slot out of the
+/// output pool would only starve later decodes into `PipelineFull`).
 /// Pure.
-fn packed12_row_bytes(samples_per_row: usize) -> usize {
-    samples_per_row.saturating_mul(12).div_ceil(8)
-}
-
-/// Unpacks one DPB plane's transfer-read staging rows to the format's
-/// specified expanded layout: each row of `packed` (strided by `pitch`
-/// bytes, the LINEAR staging pitch) holds `texels_per_row *
-/// components_per_texel` samples as continuous LSB-first 12-bit fields;
-/// each field masked to 10 bits is the sample code, written back expanded
-/// (`code << 6`, little-endian — plane 0's top-10-bits-of-u16 layout, and
-/// plane 1's per-B/R-word layout in texel order). Rows are independent
-/// bitstreams (field alignment resets at every row start, matching how
-/// the copy engine writes packed rows into the staging pitch).
-///
-/// Identification (laptop AMD 780M, format
-/// `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`): row 0 staging bytes begin
-/// `41 10 04 41 04…` while the same picture's DST lease samples begin
-/// `65, 65, 65…`; the first three samples decode exactly under this
-/// layout (`41 10 04 41 …` → masked codes 65, 65, 65), where LSB-first
-/// continuous 10-bit packing gives `[65, 260, 16, 17]` and the specified
-/// expanded-u16 read gives ~0% (see the probe's candidate scoring, which
-/// prints every interpretation's match rate on the laptop run and gates
-/// this unpack against the lease). A row too short for its samples is a
-/// visible `Overflow`, never silently zero-padded. Pure CPU logic.
-fn unpack_dpb_packed12_plane(
-    packed: &[u8],
-    pitch: usize,
-    texels_per_row: usize,
-    rows: usize,
-    components_per_texel: usize,
-) -> Result<Vec<u8>> {
-    let samples_per_row = texels_per_row
-        .checked_mul(components_per_texel)
-        .ok_or(VkAv1DecodeError::Overflow)?;
-    let needed = packed12_row_bytes(samples_per_row);
-    let mut out = Vec::with_capacity(
-        samples_per_row
-            .checked_mul(rows)
-            .and_then(|count| count.checked_mul(2))
-            .ok_or(VkAv1DecodeError::Overflow)?,
-    );
-    for y in 0..rows {
-        let start = y.checked_mul(pitch).ok_or(VkAv1DecodeError::Overflow)?;
-        let end = start
-            .checked_add(needed)
-            .filter(|end| *end <= packed.len())
-            .ok_or(VkAv1DecodeError::Overflow)?;
-        let row = &packed[start..end];
-        let mut acc: u32 = 0;
-        let mut bits: u32 = 0;
-        let mut decoded = 0usize;
-        for &byte in row {
-            if decoded >= samples_per_row {
-                break;
-            }
-            acc |= u32::from(byte) << bits;
-            bits += 8;
-            while bits >= 12 && decoded < samples_per_row {
-                let code = (acc & 0xFFF) & 0x3FF;
-                out.extend_from_slice(&((code as u16) << 6).to_le_bytes());
-                acc >>= 12;
-                bits -= 12;
-                decoded += 1;
-            }
-        }
-        if decoded != samples_per_row {
-            return Err(VkAv1DecodeError::Overflow);
-        }
-    }
-    Ok(out)
-}
-
-/// The `vkCmdCopyBufferToImage` regions the 10-bit show-existing upload
-/// records: tight expanded plane 0 at the coded extent, then tight
-/// expanded plane 1 (B/R words interleaved per texel) at the 4:2:0 half
-/// extent, both from the one staging buffer (`plane1_offset` = plane 0's
-/// expanded byte length). Pure.
-fn show_existing_upload_regions(
-    plane1_offset: u64,
-    coded: vk::Extent2D,
-) -> [vk::BufferImageCopy; 2] {
-    let region =
-        |aspect: vk::ImageAspectFlags, offset: u64, extent: vk::Extent2D| vk::BufferImageCopy {
-            buffer_offset: offset,
-            buffer_row_length: 0,
-            buffer_image_height: 0,
-            image_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: aspect,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-            image_extent: vk::Extent3D {
-                width: extent.width,
-                height: extent.height,
-                depth: 1,
-            },
-        };
-    [
-        region(vk::ImageAspectFlags::PLANE_0, 0, coded),
-        region(
-            vk::ImageAspectFlags::PLANE_1,
-            plane1_offset,
-            vk::Extent2D {
-                width: coded.width.div_ceil(2),
-                height: coded.height.div_ceil(2),
-            },
-        ),
-    ]
+fn retained_dpbs_to_release(named: &[usize], retained: &[usize]) -> Vec<usize> {
+    retained
+        .iter()
+        .copied()
+        .filter(|dpb| !named.contains(dpb))
+        .collect()
 }
 
 /// Pure per-picture submit gates that need no session: show-existing
 /// pictures carry no tile data and the std struct has no show flag, so they
 /// refuse visibly here (the decode submit path); `Session::decode_picture`
-/// routes them to the show-existing copy before this gate. The tile grid
+/// routes them to the retained-DST re-presentation before this gate. The tile grid
 /// must agree with the walked tile ranges.
 fn check_picture_submittable(info: &Av1PictureInfo, au_len: usize) -> Result<()> {
     if info.frame.show_existing_frame {
@@ -1415,6 +1221,15 @@ impl Av1SlotMirror {
             .get(slot)
             .and_then(|entry| entry.as_ref())
             .map(|entry| entry.dpb)
+    }
+
+    /// Whether any refreshed AV1 slot currently names DPB image `dpb`.
+    /// A retained DST lease for `dpb` is only reachable (by a
+    /// show-existing resolve) while this holds. Read-only.
+    pub fn names_dpb(&self, dpb: usize) -> bool {
+        self.slots
+            .iter()
+            .any(|entry| entry.as_ref().is_some_and(|held| held.dpb == dpb))
     }
 
     /// The tracked order hint of AV1 slot `slot`, if refreshed.
@@ -1589,7 +1404,7 @@ pub struct Session {
     signalled: u64,
     pool: vk::CommandPool,
     /// Synchronous auxiliary command buffer (session reset, pool transitions,
-    /// verify copy, show-existing copy): fence-waited in place, never decodes.
+    /// verify copy): fence-waited in place, never decodes.
     commands: vk::CommandBuffer,
     copy_pool: vk::CommandPool,
     copy_commands: vk::CommandBuffer,
@@ -1623,9 +1438,13 @@ pub struct Session {
     /// The mode's usage intersected with what the chosen formats actually support.
     dpb_usage_flags: vk::ImageUsageFlags,
     output_usage_flags: vk::ImageUsageFlags,
-    /// Whether the show-existing DPB->output copy can run (each pool was
-    /// created with the matching transfer usage only when the probed format
-    /// features carried it; see `show_existing_copy_gate`).
+    /// Whether each pool was created with its transfer usage (the probed
+    /// format features carried it): the DPB pool's `TRANSFER_SRC` keeps the
+    /// ignored probe's DPB-direct staging reads possible, and the output
+    /// pool's `TRANSFER_DST` is granted symmetrically. Production
+    /// show-existing never copies out of the DPB (see `retained_dst`), so
+    /// these no longer gate any presentation route; the session-open log
+    /// prints them with the picked format features.
     dpb_transfer_src: bool,
     output_transfer_dst: bool,
     coded: vk::Extent2D,
@@ -1634,6 +1453,27 @@ pub struct Session {
     /// picture naming more distinct active references is refused before submit.
     active_reference_pictures: u32,
     slot_mirror: Av1SlotMirror,
+    /// Retained DST leases by DPB index: `retained_dst[dpb]` is this
+    /// session's own `Arc<OutputLease>` clone for the last picture that
+    /// refreshed a slot naming `dpb`, so that picture's DST output slot
+    /// stays out of the output pool (its `Drop` returns the slot only at
+    /// the last `Arc`) until the session releases it. This is the
+    /// FFmpeg shape: `av1dec.c`'s show-existing path re-emits the
+    /// referenced frame's DST `AVFrame` (refcounted), never a DPB copy.
+    /// A coded picture stores its clone only when it refreshes a slot
+    /// (`refresh_frame_flags != 0` — a transient picture is never a
+    /// show-existing target). The clone for a DPB index is released
+    /// before that index is reallocated as a setup slot, and a sweep
+    /// after every refresh releases indices no slot names any more
+    /// (`retained_dpbs_to_release`); release drops only the session's
+    /// clone, so a presenter-held lease keeps the image alive and
+    /// un-reused regardless. `show_existing_frame` re-leases the retained
+    /// clone: same image, format and already-signalled timeline value,
+    /// so the presenter's DST-layout sampling and `copy_plane0_to_host`
+    /// readback work unchanged in layered and separate DPB modes alike.
+    /// Indexed by DPB image (`0..slot_mirror.capacity()`), `None` until a
+    /// picture refreshing that index has decoded.
+    retained_dst: Vec<Option<Arc<OutputLease>>>,
     /// The setup DPB index of the most recent coded submit, read back from the
     /// submitted `pSetupReferenceSlot.slotIndex` — the exact index the mirror
     /// refresh was applied with — plus that setup image and the output-pool
@@ -2065,6 +1905,36 @@ impl Session {
                     probe.describe()
                 ));
             }
+            // Caps evidence for the DPB byte-layout investigation (the
+            // ignored probe reads the same lines on its open): the picked
+            // formats' optimal-tiling `formatFeatures` broken out by the
+            // bits the presentation routes care about — in particular
+            // whether a DPB-pool image could take `SAMPLED` usage at all.
+            // Production show-existing re-leases retained DST images (see
+            // `Session::retained_dst`), so no route depends on DPB
+            // `SAMPLED`; the line exists so the laptop probe run records
+            // the answer instead of leaving it to inference.
+            eprintln!(
+                "nightjar vk_decode_av1 probe: picked formatFeatures \
+                 dpb_format={} dpb_features=0x{:x} dpb_sampled={} dpb_transfer_src={} \
+                 dpb_video_decode_dpb={} dpb_video_decode_output={} \
+                 output_format={} output_features=0x{:x} output_sampled={} \
+                 output_transfer_src={} output_transfer_dst={} output_storage={} \
+                 output_video_decode_output={}",
+                dpb_props.format.as_raw(),
+                dpb_features.as_raw(),
+                dpb_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+                dpb_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
+                dpb_features.contains(vk::FormatFeatureFlags::VIDEO_DECODE_DPB_KHR),
+                dpb_features.contains(vk::FormatFeatureFlags::VIDEO_DECODE_OUTPUT_KHR),
+                output_props.format.as_raw(),
+                output_features.as_raw(),
+                output_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+                output_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
+                output_features.contains(vk::FormatFeatureFlags::TRANSFER_DST),
+                output_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE),
+                output_features.contains(vk::FormatFeatureFlags::VIDEO_DECODE_OUTPUT_KHR),
+            );
             let std_params = match OwnedStdAv1Params::build(params) {
                 Ok(std_params) => std_params,
                 Err(e) => {
@@ -2422,11 +2292,13 @@ impl Session {
             ));
             let semaphore_guard =
                 Arc::new(SemaphoreGuard::new(semaphore, Arc::clone(&device_guard)));
-            // Show-existing copies read the DPB pool and write the output pool
-            // (`Session::decode_show_existing`): grant each pool its transfer
-            // usage only when the probed optimal-tiling features carry it, so
-            // pool creation never regresses on a driver lacking them (the
-            // show-existing copy then refuses visibly instead).
+            // Grant each pool its transfer usage only when the probed
+            // optimal-tiling features carry it, so pool creation never
+            // regresses on a driver lacking them: the DPB pool's
+            // TRANSFER_SRC keeps the ignored probe's DPB-direct staging
+            // reads possible (production show-existing re-leases retained
+            // DST images and never copies out of the DPB), and the output
+            // pool's TRANSFER_DST is granted symmetrically.
             let dpb_transfer_src = dpb_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC);
             let output_transfer_dst =
                 output_features.contains(vk::FormatFeatureFlags::TRANSFER_DST);
@@ -2522,6 +2394,9 @@ impl Session {
                 // Capacity is the session slot count, so mirror slots and
                 // image-pool slots always agree.
                 slot_mirror: Av1SlotMirror::new(slots as usize),
+                // One retained-DST slot per DPB image (see `retained_dst`):
+                // empty until a picture refreshing that index decodes.
+                retained_dst: vec![None; slots as usize],
                 last_setup_dpb: None,
                 last_setup_image: vk::Image::default(),
                 last_output_image: vk::Image::default(),
@@ -2633,6 +2508,7 @@ impl Session {
             eprintln!(
                 "nightjar vk_decode_av1: session open on {:?}: mode={} dpb_format={} \
                  output_format={} dpb_create_flags={:#x} output_create_flags={:#x} \
+                 dpb_transfer_src={} output_transfer_dst={} \
                  slots={} layered_dpb={} (array_layers={}) coded={}x{} \
                  dpb_mapping={} output_mapping={} caps: {}",
                 probe.device_name,
@@ -2641,6 +2517,8 @@ impl Session {
                 self.output_format.as_raw(),
                 self.dpb_create_flags.as_raw(),
                 self.output_create_flags.as_raw(),
+                self.dpb_transfer_src,
+                self.output_transfer_dst,
                 slots,
                 self.is_layered(),
                 if self.is_layered() {
@@ -2941,8 +2819,8 @@ impl Session {
             ));
         }
         // Show-existing pictures are never submitted (no tile data, no std
-        // show flag): present the referenced DPB slot again through the
-        // output pool instead (see `decode_show_existing`).
+        // show flag): re-present the referenced picture's retained DST
+        // output instead (see `decode_show_existing`).
         if info.frame.show_existing_frame {
             return self.decode_show_existing(info);
         }
@@ -3009,6 +2887,19 @@ impl Session {
             ));
         }
         let setup_dpb = plan.setup_dpb;
+        // Release the retained DST lease this setup index held from the
+        // picture it replaces (see `retained_dst`): the mirror allocation
+        // above proved no slot that is not refreshed by this picture names
+        // the index any more, so its old content is unreachable by a
+        // show-existing resolve, and its DST slot may return to the pool
+        // (only the session's clone drops here — a presenter-held lease of
+        // the same image keeps it out of the pool until it goes). Releasing
+        // only after a successful plan keeps a `DpbExhausted` refusal
+        // state-free; a submit failure after this point is fatal to the
+        // session either way.
+        if let Some(retained) = self.retained_dst.get_mut(setup_dpb) {
+            *retained = None;
+        }
         // Reference infos, one per distinct DPB image, in name order, each
         // from the reference picture's tracked entry — including its whole
         // stored sign-bias mask (see `build_reference_info`).
@@ -3125,6 +3016,30 @@ impl Session {
         self.last_output_image = output_slot.image;
         self.slot_mirror
             .apply_refresh(&info.frame, submitted_setup_dpb);
+        // Retain this picture's DST lease under its setup DPB index when
+        // it refreshes a slot (see `retained_dst`), then sweep retained
+        // indices this refresh left unnamed by every slot: their DST
+        // slots return to the output pool instead of starving later
+        // decodes into `PipelineFull`. A transient picture
+        // (`refresh_frame_flags == 0`) is never a show-existing target,
+        // so nothing is retained for it.
+        if info.frame.refresh_frame_flags != 0
+            && let Some(retained) = self.retained_dst.get_mut(submitted_setup_dpb)
+        {
+            *retained = Some(Arc::clone(&lease));
+        }
+        let named = slot_dpb_names(&self.slot_mirror);
+        let retained_indices: Vec<usize> = self
+            .retained_dst
+            .iter()
+            .enumerate()
+            .filter_map(|(dpb, retained)| retained.is_some().then_some(dpb))
+            .collect();
+        for dpb in retained_dpbs_to_release(&named, &retained_indices) {
+            if let Some(retained) = self.retained_dst.get_mut(dpb) {
+                *retained = None;
+            }
+        }
         self.display = (info.frame.render_width, info.frame.render_height);
         Ok(DecodedPicture {
             slot: submitted_setup_dpb,
@@ -3136,84 +3051,69 @@ impl Session {
 
     /// Presents a `show_existing_frame` picture again: resolves
     /// `frame_to_show_map_idx` through the slot mirror (visible
-    /// `MissingReference` when that slot was never refreshed), copies the
-    /// referenced DPB slot into a pooled output image on the copy queue and
-    /// leases that output exactly like a decoded picture (new timeline
-    /// value; the copy submits themselves are waited in place, after draining
-    /// the decode ring). No decode is submitted, the mirror and
-    /// DPB assignments never change, and no refresh is applied, so a later
-    /// picture still resolves the same slot to the same image. The copy
-    /// (rather than leasing the DPB image itself) keeps the presenter's
-    /// contract: pooled outputs are mutable/sampled images resting in
-    /// `VIDEO_DECODE_DST_KHR`, are never overwritten while leased, and the
-    /// DPB slot stays available as a reference/setup slot.
+    /// `MissingReference` when that slot was never refreshed) and
+    /// re-leases the retained DST output of the picture that refreshed
+    /// that slot, exactly like FFmpeg's AV1 path (`av1dec.c` replaces the
+    /// current frame with the referenced frame and emits its DST
+    /// `AVFrame`; no decode, no copy). There is no DPB copy-out and no
+    /// new timeline value: the retained lease carries the original
+    /// picture's format, image (resting in `VIDEO_DECODE_DST_KHR`,
+    /// sampled by the presenter unchanged) and already-signalled
+    /// timeline value, so the presenter's semaphore wait and the gate's
+    /// `copy_plane0_to_host` readback observe the same pixels the coded
+    /// picture produced. No decode is submitted, the mirror and DPB
+    /// assignments never change, and no refresh is applied, so a later
+    /// picture still resolves the same slot to the same image. The
+    /// retained lease is released only when its DPB index is
+    /// reallocated as a setup slot or no slot names it (see
+    /// `retained_dst`), so the DST image can never be overwritten under
+    /// this lease while the slot still resolves to it; output-pool
+    /// exhaustion elsewhere surfaces as the usual `PipelineFull` drop on
+    /// the coded path, never as a poisoned offer here.
     fn decode_show_existing(&mut self, info: &Av1PictureInfo) -> Result<DecodedPicture> {
         let dpb = self.slot_mirror.resolve_show_existing(&info.frame)?;
-        show_existing_copy_gate(
-            self.format,
-            self.output_format,
-            self.dpb_transfer_src,
-            self.output_transfer_dst,
-        )?;
         if self.mode != OutputMode::Distinct {
             return unsupported(
                 "coincident DPB output cannot be leased; distinct output images are required",
             );
         }
-        let Some(output_slot) = self.output_pool.take() else {
-            return Err(VkAv1DecodeError::PipelineFull);
+        let Some(lease) = self.retained_dst.get(dpb).and_then(Option::as_ref) else {
+            // Unreachable while the retain/release invariant holds (a
+            // slot naming `dpb` was refreshed by a retained picture);
+            // refuse visibly rather than fall back to copying out of the
+            // DPB image, whose transfer-read bytes are not the format's
+            // texels on this driver class.
+            return unsupported(
+                "AV1 show_existing_frame resolves a DPB slot with no retained DST \
+                 output to re-present; refusing to copy out of the DPB image",
+            );
         };
-        let value = self.signalled + 1;
-        let lease = Arc::new(OutputLease::new(
-            Arc::clone(&output_slot),
-            value,
-            self.queue_family,
-            self.output_format,
-            self.generation,
-            Arc::clone(&self.output_pool),
-        ));
-        let output_image = output_slot.image;
-        // The copy reads the referenced DPB slot: drain any still-outstanding
-        // ring decodes first (bounded fence waits), so the slot's last decode
-        // has completed before the copy's barriers observe it — exactly the
-        // ordering the synchronous session got from its per-picture waits.
-        self.drain_ring()?;
-        // Any error below drops `lease` (and with it the output slot back to
-        // the pool); the copy helper best-effort restores pool layouts and
-        // has already advanced `signalled` if its timeline signal landed.
-        // 10-bit pictures software-unpack through staging (a plain copy
-        // would present the DPB's packed transfer-read stream as expanded
-        // samples — see `show_existing_copy_gate`); 8-bit pictures keep the
-        // direct image→image copy (packed and expanded coincide).
-        if ten_bit_two_plane_format(self.format) {
-            self.copy_dpb_slot_to_output_unpacked(dpb, output_image, value)?;
-        } else {
-            self.copy_dpb_slot_to_output(dpb, output_image, value)?;
-        }
-        debug_assert_eq!(self.signalled, value, "the copy signalled the timeline");
-        // The copy's submits are fence-waited in place (`run_copy_submit`), so
-        // the timeline signal has landed by here: confirm synchronously
-        // instead of tracker-recording a ring submit that never happened.
-        self.tracker.note_synchronous(value);
+        let lease = Arc::clone(lease);
+        let output_image = lease.image();
+        let semaphore_value = lease.semaphore_value();
         if info.frame.render_width > 0 && info.frame.render_height > 0 {
             self.display = (info.frame.render_width, info.frame.render_height);
         }
         Ok(DecodedPicture {
             slot: dpb,
             output_image,
-            semaphore_value: value,
+            semaphore_value,
             lease,
         })
     }
 
-    /// One fenced copy-queue/decode-queue submit for the show-existing copy:
-    /// pre-copy barriers, the optional `vkCmdCopyImage`, post-copy barriers,
-    /// end, submit (signalling the session timeline at `signal` when given,
-    /// at the COPY stage), fence wait. Every submit in this session is
-    /// synchronous, so the shared fence is free once the previous run waited.
+    /// One fenced copy-queue/decode-queue submit for the probe's host
+    /// copies: pre-copy barriers, the optional `vkCmdCopyImage`, post-copy
+    /// barriers, end, submit (signalling the session timeline at `signal`
+    /// when given, at the COPY stage), fence wait. Every submit in this
+    /// session is synchronous, so the shared fence is free once the
+    /// previous run waited. Test-only since production show-existing
+    /// stopped copying out of the DPB (see `decode_show_existing`); the
+    /// verification readback (`copy_plane0_to_host`) runs its own shape.
     // Every parameter is a distinct submit input (command buffer, queue,
     // images, both barrier batches, the copy, the signal); bundling them
     // would hide the submit shape callers must stage by hand.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn run_copy_submit(
         &self,
@@ -3271,1217 +3171,6 @@ impl Session {
             device.reset_fences(&[self.fence])?;
             self.submit2(queue, &[submit], self.fence)?;
             self.wait_fence()
-        }
-    }
-
-    /// The buffer-upload twin of `run_copy_submit` (same barrier/submit
-    /// shape, signal at the COPY stage): records `vkCmdCopyBufferToImage`
-    /// between the transfer layouts. The 10-bit show-existing unpack path
-    /// uploads its CPU-expanded planes through here (see
-    /// `copy_dpb_slot_to_output_unpacked`); with empty `regions` it is a
-    /// barrier-only submit (the family hand-off halves).
-    #[allow(clippy::too_many_arguments)]
-    fn run_buffer_submit(
-        &self,
-        commands: vk::CommandBuffer,
-        queue: vk::Queue,
-        buffer: vk::Buffer,
-        dst_image: vk::Image,
-        pre: &[vk::ImageMemoryBarrier2<'_>],
-        regions: &[vk::BufferImageCopy],
-        post: &[vk::ImageMemoryBarrier2<'_>],
-        signal: Option<u64>,
-    ) -> Result<()> {
-        // SAFETY: plain Vulkan calls on this session's handles; see
-        // `run_copy_submit`'s identical run shape.
-        unsafe {
-            let device = &self.device;
-            device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
-            device.begin_command_buffer(
-                commands,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-            if !pre.is_empty() {
-                device.cmd_pipeline_barrier2(
-                    commands,
-                    &vk::DependencyInfo::default().image_memory_barriers(pre),
-                );
-            }
-            if !regions.is_empty() {
-                device.cmd_copy_buffer_to_image(
-                    commands,
-                    buffer,
-                    dst_image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    regions,
-                );
-            }
-            if !post.is_empty() {
-                device.cmd_pipeline_barrier2(
-                    commands,
-                    &vk::DependencyInfo::default().image_memory_barriers(post),
-                );
-            }
-            device.end_command_buffer(commands)?;
-            let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
-            let signals = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(self.semaphore)
-                .value(signal.unwrap_or(0))
-                .stage_mask(vk::PipelineStageFlags2::COPY)];
-            let mut submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-            if signal.is_some() {
-                submit = submit.signal_semaphore_infos(&signals);
-            }
-            device.reset_fences(&[self.fence])?;
-            self.submit2(queue, &[submit], self.fence)?;
-            self.wait_fence()
-        }
-    }
-
-    /// The 8-bit show-existing copy: copies DPB slot `dpb` into pooled
-    /// output `dst_image` and signals the session timeline at `value` from
-    /// the copying submit (10-bit pictures take
-    /// `copy_dpb_slot_to_output_unpacked` instead). Both pools rest
-    /// in their decode layouts (`VIDEO_DECODE_DPB_KHR` / `VIDEO_DECODE_DST_KHR`,
-    /// decode-family owned) and are returned there: on the copy queue when it
-    /// shares the decode family, otherwise behind the same release/acquire
-    /// family hand-off `copy_plane0_to_host` runs (each submit fenced, so the
-    /// hand-off stages are exact). `self.signalled` advances the moment the
-    /// signalling submit completes, so a later hand-off failure cannot make
-    /// the next submit re-signal the same timeline value. A failure after
-    /// the images left their pool layouts gets one best-effort restore
-    /// toward them (secondary errors ignored): the caller treats any error
-    /// here as fatal to the session, which is then dropped.
-    fn copy_dpb_slot_to_output(
-        &mut self,
-        dpb: usize,
-        dst_image: vk::Image,
-        value: u64,
-    ) -> Result<()> {
-        let (src_image, _) = self.dpb_image_and_layers(dpb);
-        let (_, src_layer) = self.dpb_view_and_layer(dpb);
-        // Per-layer barrier range and per-plane copy regions (see
-        // `show_existing_src_range`/`show_existing_copy_regions`): the
-        // whole-image `REMAINING_ARRAY_LAYERS` transition plus a single
-        // COLOR-aspect region is the form the laptop AV1-10 gate hashes
-        // wrong at exactly the show-existing pictures.
-        let src_range = show_existing_src_range(src_layer);
-        let dst_range = color_range();
-        let copy_regions = show_existing_copy_regions(src_layer, self.coded);
-        // 8-bit only: `decode_show_existing` routes 10-bit pictures to the
-        // staging-unpack path (see `copy_dpb_slot_to_output_unpacked`),
-        // because a copy out of a 10-bit DPB image returns packed bytes,
-        // not the format's expanded texels (see `show_existing_copy_gate`).
-        let barrier = |img: vk::Image,
-                       range: vk::ImageSubresourceRange,
-                       src_stage: vk::PipelineStageFlags2,
-                       src_access: vk::AccessFlags2,
-                       dst_stage: vk::PipelineStageFlags2,
-                       dst_access: vk::AccessFlags2,
-                       old_layout: vk::ImageLayout,
-                       new_layout: vk::ImageLayout,
-                       src_family: u32,
-                       dst_family: u32| {
-            vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(src_stage)
-                .src_access_mask(src_access)
-                .dst_stage_mask(dst_stage)
-                .dst_access_mask(dst_access)
-                .old_layout(old_layout)
-                .new_layout(new_layout)
-                .src_queue_family_index(src_family)
-                .dst_queue_family_index(dst_family)
-                .image(img)
-                .subresource_range(range)
-        };
-        const DECODE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::VIDEO_DECODE_KHR;
-        let read_write =
-            vk::AccessFlags2::VIDEO_DECODE_READ_KHR | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR;
-        const WRITE: vk::AccessFlags2 = vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR;
-        const COPY_STAGE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::COPY;
-        const TREAD: vk::AccessFlags2 = vk::AccessFlags2::TRANSFER_READ;
-        const TWRITE: vk::AccessFlags2 = vk::AccessFlags2::TRANSFER_WRITE;
-        let dpb_layout = pool_initial_layout(true);
-        let dst_layout = pool_initial_layout(false);
-        let ignored = vk::QUEUE_FAMILY_IGNORED;
-        // Hand-off progress for the best-effort restore: 0 = pool layouts,
-        // 1 = released to the copy family, 2 = copied and released back,
-        // 3 = acquired back on the decode family (done).
-        let mut stage = 0u8;
-        let result = if self.copy_family == self.queue_family {
-            let pre = [
-                barrier(
-                    src_image,
-                    src_range,
-                    DECODE,
-                    read_write,
-                    COPY_STAGE,
-                    TREAD,
-                    dpb_layout,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    ignored,
-                    ignored,
-                ),
-                barrier(
-                    dst_image,
-                    dst_range,
-                    DECODE,
-                    WRITE,
-                    COPY_STAGE,
-                    TWRITE,
-                    dst_layout,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    ignored,
-                    ignored,
-                ),
-            ];
-            let post = [
-                barrier(
-                    src_image,
-                    src_range,
-                    COPY_STAGE,
-                    TREAD,
-                    DECODE,
-                    read_write,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    dpb_layout,
-                    ignored,
-                    ignored,
-                ),
-                barrier(
-                    dst_image,
-                    dst_range,
-                    COPY_STAGE,
-                    TWRITE,
-                    DECODE,
-                    WRITE,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    dst_layout,
-                    ignored,
-                    ignored,
-                ),
-            ];
-            let done = self.run_copy_submit(
-                self.copy_commands,
-                self.copy_queue,
-                src_image,
-                dst_image,
-                &pre,
-                &copy_regions,
-                &post,
-                Some(value),
-            );
-            if done.is_ok() {
-                stage = 3;
-                self.signalled = value;
-            }
-            done
-        } else {
-            let release = [
-                barrier(
-                    src_image,
-                    src_range,
-                    DECODE,
-                    read_write,
-                    COPY_STAGE,
-                    TREAD,
-                    dpb_layout,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.queue_family,
-                    self.copy_family,
-                ),
-                barrier(
-                    dst_image,
-                    dst_range,
-                    DECODE,
-                    WRITE,
-                    COPY_STAGE,
-                    TWRITE,
-                    dst_layout,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    self.queue_family,
-                    self.copy_family,
-                ),
-            ];
-            let mut done = self.run_copy_submit(
-                self.commands,
-                self.queue,
-                src_image,
-                dst_image,
-                &release,
-                &[],
-                &[],
-                None,
-            );
-            if done.is_ok() {
-                stage = 1;
-                let acquire = [
-                    barrier(
-                        src_image,
-                        src_range,
-                        COPY_STAGE,
-                        TREAD,
-                        COPY_STAGE,
-                        TREAD,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        self.queue_family,
-                        self.copy_family,
-                    ),
-                    barrier(
-                        dst_image,
-                        dst_range,
-                        COPY_STAGE,
-                        TWRITE,
-                        COPY_STAGE,
-                        TWRITE,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        self.queue_family,
-                        self.copy_family,
-                    ),
-                ];
-                let release_back = [
-                    barrier(
-                        src_image,
-                        src_range,
-                        COPY_STAGE,
-                        TREAD,
-                        DECODE,
-                        read_write,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        dpb_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    ),
-                    barrier(
-                        dst_image,
-                        dst_range,
-                        COPY_STAGE,
-                        TWRITE,
-                        DECODE,
-                        WRITE,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        dst_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    ),
-                ];
-                done = self.run_copy_submit(
-                    self.copy_commands,
-                    self.copy_queue,
-                    src_image,
-                    dst_image,
-                    &acquire,
-                    &copy_regions,
-                    &release_back,
-                    Some(value),
-                );
-                if done.is_ok() {
-                    stage = 2;
-                    self.signalled = value;
-                }
-            }
-            if done.is_ok() {
-                let acquire_back = [
-                    barrier(
-                        src_image,
-                        src_range,
-                        DECODE,
-                        read_write,
-                        DECODE,
-                        read_write,
-                        dpb_layout,
-                        dpb_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    ),
-                    barrier(
-                        dst_image,
-                        dst_range,
-                        DECODE,
-                        WRITE,
-                        DECODE,
-                        WRITE,
-                        dst_layout,
-                        dst_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    ),
-                ];
-                done = self.run_copy_submit(
-                    self.commands,
-                    self.queue,
-                    src_image,
-                    dst_image,
-                    &acquire_back,
-                    &[],
-                    &[],
-                    None,
-                );
-                if done.is_ok() {
-                    stage = 3;
-                }
-            }
-            done
-        };
-        if result.is_err() && stage == 1 {
-            // Best-effort: release both images back toward their pool layouts
-            // on the copy queue, then acquire on the decode queue. Secondary
-            // errors are ignored; the session is fatal either way.
-            let release_back = [
-                barrier(
-                    src_image,
-                    src_range,
-                    COPY_STAGE,
-                    TREAD,
-                    DECODE,
-                    read_write,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    dpb_layout,
-                    self.copy_family,
-                    self.queue_family,
-                ),
-                barrier(
-                    dst_image,
-                    dst_range,
-                    COPY_STAGE,
-                    TWRITE,
-                    DECODE,
-                    WRITE,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    dst_layout,
-                    self.copy_family,
-                    self.queue_family,
-                ),
-            ];
-            if self
-                .run_copy_submit(
-                    self.copy_commands,
-                    self.copy_queue,
-                    src_image,
-                    dst_image,
-                    &release_back,
-                    &[],
-                    &[],
-                    None,
-                )
-                .is_ok()
-            {
-                let acquire_back = [
-                    barrier(
-                        src_image,
-                        src_range,
-                        DECODE,
-                        read_write,
-                        DECODE,
-                        read_write,
-                        dpb_layout,
-                        dpb_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    ),
-                    barrier(
-                        dst_image,
-                        dst_range,
-                        DECODE,
-                        WRITE,
-                        DECODE,
-                        WRITE,
-                        dst_layout,
-                        dst_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    ),
-                ];
-                let _ = self.run_copy_submit(
-                    self.commands,
-                    self.queue,
-                    src_image,
-                    dst_image,
-                    &acquire_back,
-                    &[],
-                    &[],
-                    None,
-                );
-            }
-        } else if result.is_err() && stage == 2 {
-            let acquire_back = [
-                barrier(
-                    src_image,
-                    src_range,
-                    DECODE,
-                    read_write,
-                    DECODE,
-                    read_write,
-                    dpb_layout,
-                    dpb_layout,
-                    self.copy_family,
-                    self.queue_family,
-                ),
-                barrier(
-                    dst_image,
-                    dst_range,
-                    DECODE,
-                    WRITE,
-                    DECODE,
-                    WRITE,
-                    dst_layout,
-                    dst_layout,
-                    self.copy_family,
-                    self.queue_family,
-                ),
-            ];
-            let _ = self.run_copy_submit(
-                self.commands,
-                self.queue,
-                src_image,
-                dst_image,
-                &acquire_back,
-                &[],
-                &[],
-                None,
-            );
-        }
-        result
-    }
-
-    /// The 10-bit show-existing copy: materialises DPB slot `dpb` into
-    /// pooled output `dst_image` through host staging and signals the
-    /// session timeline at `value` from the upload submit. Each submit is
-    /// fence-waited in place:
-    ///
-    /// 1. copy both DPB planes into a LINEAR same-format staging image
-    ///    (the transfer-read bytes are the driver's packed stream — see
-    ///    `show_existing_copy_gate` — so the staging holds packed rows at
-    ///    its LINEAR pitch);
-    /// 2. unpack each plane on the CPU to the format's expanded words
-    ///    (`unpack_dpb_packed12_plane`);
-    /// 3. upload the expanded planes tight into `dst_image`
-    ///    (`vkCmdCopyBufferToImage`, `show_existing_upload_regions`).
-    ///
-    /// Both pool images rest in their decode layouts and are returned
-    /// there, behind the same release/acquire family hand-off
-    /// `copy_dpb_slot_to_output` runs when the copy family differs from
-    /// the decode family. `self.signalled` advances the moment the
-    /// signalling upload completes, so a later hand-off failure cannot
-    /// re-signal the same timeline value. A failure after an image left
-    /// its pool layout gets the same best-effort restore as the copy
-    /// path; the caller treats any error here as fatal to the session.
-    /// Show-existing pictures are rare (alt-ref re-presentations), so the
-    /// staging round-trip and CPU unpack are an acceptable price for
-    /// presenting the referenced frame correctly.
-    fn copy_dpb_slot_to_output_unpacked(
-        &mut self,
-        dpb: usize,
-        dst_image: vk::Image,
-        value: u64,
-    ) -> Result<()> {
-        let (src_image, _) = self.dpb_image_and_layers(dpb);
-        let (_, src_layer) = self.dpb_view_and_layer(dpb);
-        let src_range = show_existing_src_range(src_layer);
-        let dst_range = color_range();
-        let copy_regions = show_existing_copy_regions(src_layer, self.coded);
-        let half = vk::Extent2D {
-            width: self.coded.width.div_ceil(2),
-            height: self.coded.height.div_ceil(2),
-        };
-        let barrier = |img: vk::Image,
-                       range: vk::ImageSubresourceRange,
-                       src_stage: vk::PipelineStageFlags2,
-                       src_access: vk::AccessFlags2,
-                       dst_stage: vk::PipelineStageFlags2,
-                       dst_access: vk::AccessFlags2,
-                       old_layout: vk::ImageLayout,
-                       new_layout: vk::ImageLayout,
-                       src_family: u32,
-                       dst_family: u32| {
-            vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(src_stage)
-                .src_access_mask(src_access)
-                .dst_stage_mask(dst_stage)
-                .dst_access_mask(dst_access)
-                .old_layout(old_layout)
-                .new_layout(new_layout)
-                .src_queue_family_index(src_family)
-                .dst_queue_family_index(dst_family)
-                .image(img)
-                .subresource_range(range)
-        };
-        const DECODE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::VIDEO_DECODE_KHR;
-        let read_write =
-            vk::AccessFlags2::VIDEO_DECODE_READ_KHR | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR;
-        const WRITE: vk::AccessFlags2 = vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR;
-        const COPY_STAGE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::COPY;
-        const TREAD: vk::AccessFlags2 = vk::AccessFlags2::TRANSFER_READ;
-        const TWRITE: vk::AccessFlags2 = vk::AccessFlags2::TRANSFER_WRITE;
-        let dpb_layout = pool_initial_layout(true);
-        let dst_layout = pool_initial_layout(false);
-        let ignored = vk::QUEUE_FAMILY_IGNORED;
-        // SAFETY: plain Vulkan calls on this session's handles; every
-        // submit below is fence-waited in place, and the staging image /
-        // upload buffer are destroyed here before their memory is freed.
-        unsafe {
-            // ---- LINEAR staging image (packed copy-out destination) ----
-            let staging = self.device.create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(self.format)
-                    .extent(vk::Extent3D {
-                        width: self.coded.width,
-                        height: self.coded.height,
-                        depth: 1,
-                    })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::LINEAR)
-                    .usage(vk::ImageUsageFlags::TRANSFER_DST)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                    .initial_layout(vk::ImageLayout::UNDEFINED),
-                None,
-            )?;
-            let cleanup_staging =
-                |device: &ash::Device, staging: vk::Image, memory: Option<vk::DeviceMemory>| {
-                    device.destroy_image(staging, None);
-                    if let Some(memory) = memory {
-                        device.free_memory(memory, None);
-                    }
-                };
-            let requirements = self.device.get_image_memory_requirements(staging);
-            let mem_props = self
-                .instance
-                .get_physical_device_memory_properties(self.physical_device);
-            let Some(memory_type) = find_memory_type(
-                &mem_props,
-                requirements.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )
-            .or_else(|| {
-                find_memory_type(
-                    &mem_props,
-                    requirements.memory_type_bits,
-                    vk::MemoryPropertyFlags::HOST_VISIBLE,
-                )
-            }) else {
-                cleanup_staging(&self.device, staging, None);
-                return unsupported(
-                    "no host-visible memory type for the show-existing unpack staging image",
-                );
-            };
-            let staging_coherent = mem_props.memory_types[memory_type as usize]
-                .property_flags
-                .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
-            let staging_memory = match self.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(requirements.size)
-                    .memory_type_index(memory_type),
-                None,
-            ) {
-                Ok(memory) => memory,
-                Err(e) => {
-                    cleanup_staging(&self.device, staging, None);
-                    return Err(VkAv1DecodeError::Vulkan(e));
-                }
-            };
-            if let Err(e) = self.device.bind_image_memory(staging, staging_memory, 0) {
-                cleanup_staging(&self.device, staging, Some(staging_memory));
-                return Err(VkAv1DecodeError::Vulkan(e));
-            }
-            let staging_pre = barrier(
-                staging,
-                dst_range,
-                vk::PipelineStageFlags2::ALL_COMMANDS,
-                vk::AccessFlags2::empty(),
-                COPY_STAGE,
-                TWRITE,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                ignored,
-                ignored,
-            );
-            // ---- copy-out: DPB planes -> staging (packed rows) ----
-            // Hand-off progress mirrors `copy_dpb_slot_to_output`:
-            // 0 = pool layout, 1 = released to the copy family,
-            // 2 = copied and released back, 3 = acquired back (done).
-            let mut stage = 0u8;
-            let copied = if self.copy_family == self.queue_family {
-                let pre = [
-                    barrier(
-                        src_image,
-                        src_range,
-                        DECODE,
-                        read_write,
-                        COPY_STAGE,
-                        TREAD,
-                        dpb_layout,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        ignored,
-                        ignored,
-                    ),
-                    staging_pre,
-                ];
-                let post = [barrier(
-                    src_image,
-                    src_range,
-                    COPY_STAGE,
-                    TREAD,
-                    DECODE,
-                    read_write,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    dpb_layout,
-                    ignored,
-                    ignored,
-                )];
-                let done = self.run_copy_submit(
-                    self.copy_commands,
-                    self.copy_queue,
-                    src_image,
-                    staging,
-                    &pre,
-                    &copy_regions,
-                    &post,
-                    None,
-                );
-                if done.is_ok() {
-                    stage = 3;
-                }
-                done
-            } else {
-                let release = [barrier(
-                    src_image,
-                    src_range,
-                    DECODE,
-                    read_write,
-                    COPY_STAGE,
-                    TREAD,
-                    dpb_layout,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.queue_family,
-                    self.copy_family,
-                )];
-                let mut done = self.run_copy_submit(
-                    self.commands,
-                    self.queue,
-                    src_image,
-                    staging,
-                    &release,
-                    &[],
-                    &[],
-                    None,
-                );
-                if done.is_ok() {
-                    stage = 1;
-                    let acquire = [
-                        barrier(
-                            src_image,
-                            src_range,
-                            COPY_STAGE,
-                            TREAD,
-                            COPY_STAGE,
-                            TREAD,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            self.queue_family,
-                            self.copy_family,
-                        ),
-                        staging_pre,
-                    ];
-                    let release_back = [barrier(
-                        src_image,
-                        src_range,
-                        COPY_STAGE,
-                        TREAD,
-                        DECODE,
-                        read_write,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        dpb_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    done = self.run_copy_submit(
-                        self.copy_commands,
-                        self.copy_queue,
-                        src_image,
-                        staging,
-                        &acquire,
-                        &copy_regions,
-                        &release_back,
-                        None,
-                    );
-                    if done.is_ok() {
-                        stage = 2;
-                    }
-                }
-                if done.is_ok() {
-                    let acquire_back = [barrier(
-                        src_image,
-                        src_range,
-                        DECODE,
-                        read_write,
-                        DECODE,
-                        read_write,
-                        dpb_layout,
-                        dpb_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    done = self.run_copy_submit(
-                        self.commands,
-                        self.queue,
-                        src_image,
-                        staging,
-                        &acquire_back,
-                        &[],
-                        &[],
-                        None,
-                    );
-                    if done.is_ok() {
-                        stage = 3;
-                    }
-                }
-                done
-            };
-            if copied.is_err() && stage == 1 {
-                // Best-effort: release back toward the pool layout on the
-                // copy queue, then acquire on the decode queue.
-                let release_back = [barrier(
-                    src_image,
-                    src_range,
-                    COPY_STAGE,
-                    TREAD,
-                    DECODE,
-                    read_write,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    dpb_layout,
-                    self.copy_family,
-                    self.queue_family,
-                )];
-                if self
-                    .run_copy_submit(
-                        self.copy_commands,
-                        self.copy_queue,
-                        src_image,
-                        staging,
-                        &release_back,
-                        &[],
-                        &[],
-                        None,
-                    )
-                    .is_ok()
-                {
-                    let acquire_back = [barrier(
-                        src_image,
-                        src_range,
-                        DECODE,
-                        read_write,
-                        DECODE,
-                        read_write,
-                        dpb_layout,
-                        dpb_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    let _ = self.run_copy_submit(
-                        self.commands,
-                        self.queue,
-                        src_image,
-                        staging,
-                        &acquire_back,
-                        &[],
-                        &[],
-                        None,
-                    );
-                }
-            } else if copied.is_err() && stage == 2 {
-                let acquire_back = [barrier(
-                    src_image,
-                    src_range,
-                    DECODE,
-                    read_write,
-                    DECODE,
-                    read_write,
-                    dpb_layout,
-                    dpb_layout,
-                    self.copy_family,
-                    self.queue_family,
-                )];
-                let _ = self.run_copy_submit(
-                    self.commands,
-                    self.queue,
-                    src_image,
-                    staging,
-                    &acquire_back,
-                    &[],
-                    &[],
-                    None,
-                );
-            }
-            if let Err(e) = copied {
-                cleanup_staging(&self.device, staging, Some(staging_memory));
-                return Err(e);
-            }
-            // ---- CPU unpack of the packed staging rows ----
-            let layout0 = self.device.get_image_subresource_layout(
-                staging,
-                vk::ImageSubresource {
-                    aspect_mask: vk::ImageAspectFlags::PLANE_0,
-                    mip_level: 0,
-                    array_layer: 0,
-                },
-            );
-            let layout1 = self.device.get_image_subresource_layout(
-                staging,
-                vk::ImageSubresource {
-                    aspect_mask: vk::ImageAspectFlags::PLANE_1,
-                    mip_level: 0,
-                    array_layer: 0,
-                },
-            );
-            let expanded = (|| -> Result<(Vec<u8>, Vec<u8>)> {
-                let mapped = self.device.map_memory(
-                    staging_memory,
-                    0,
-                    vk::WHOLE_SIZE,
-                    vk::MemoryMapFlags::empty(),
-                )?;
-                let invalidated = if staging_coherent {
-                    Ok(())
-                } else {
-                    self.device
-                        .invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
-                            .memory(staging_memory)
-                            .offset(0)
-                            .size(requirements.size)])
-                };
-                // SAFETY: the staging allocation is requirements.size
-                // bytes, host-visible, and the fenced copy-out made its
-                // contents visible (invalidated above when the memory is
-                // not coherent).
-                let bytes =
-                    std::slice::from_raw_parts(mapped.cast::<u8>(), requirements.size as usize);
-                let plane0 = unpack_dpb_packed12_plane(
-                    bytes,
-                    layout0.row_pitch as usize,
-                    self.coded.width as usize,
-                    self.coded.height as usize,
-                    1,
-                );
-                // Plane 0's packed rows may be followed by plane 1 at its
-                // own LINEAR offset (get_image_subresource_layout); unpack
-                // plane 1 from that offset at its own pitch. Its samples
-                // are B/R component pairs per texel, in order.
-                let plane1 = bytes
-                    .get(layout1.offset as usize..)
-                    .ok_or(VkAv1DecodeError::Overflow)
-                    .and_then(|plane1_bytes| {
-                        unpack_dpb_packed12_plane(
-                            plane1_bytes,
-                            layout1.row_pitch as usize,
-                            half.width as usize,
-                            half.height as usize,
-                            2,
-                        )
-                    });
-                self.device.unmap_memory(staging_memory);
-                invalidated?;
-                Ok((plane0?, plane1?))
-            })();
-            let (expanded0, expanded1) = match expanded {
-                Ok(pair) => pair,
-                Err(e) => {
-                    cleanup_staging(&self.device, staging, Some(staging_memory));
-                    return Err(e);
-                }
-            };
-            cleanup_staging(&self.device, staging, Some(staging_memory));
-            // ---- upload buffer (expanded planes tight) ----
-            let upload_len = expanded0
-                .len()
-                .checked_add(expanded1.len())
-                .ok_or(VkAv1DecodeError::Overflow)?;
-            let buffer_size = u64::try_from(upload_len).map_err(|_| VkAv1DecodeError::Overflow)?;
-            let buffer = self.device.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(buffer_size)
-                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )?;
-            let cleanup_buffer =
-                |device: &ash::Device, buffer: vk::Buffer, memory: Option<vk::DeviceMemory>| {
-                    device.destroy_buffer(buffer, None);
-                    if let Some(memory) = memory {
-                        device.free_memory(memory, None);
-                    }
-                };
-            let buffer_requirements = self.device.get_buffer_memory_requirements(buffer);
-            let Some(buffer_memory_type) = find_memory_type(
-                &mem_props,
-                buffer_requirements.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            ) else {
-                cleanup_buffer(&self.device, buffer, None);
-                return unsupported(
-                    "no host-coherent memory type for the show-existing unpack \
-                     upload buffer",
-                );
-            };
-            let buffer_memory = match self.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(buffer_requirements.size)
-                    .memory_type_index(buffer_memory_type),
-                None,
-            ) {
-                Ok(memory) => memory,
-                Err(e) => {
-                    cleanup_buffer(&self.device, buffer, None);
-                    return Err(VkAv1DecodeError::Vulkan(e));
-                }
-            };
-            if let Err(e) = self.device.bind_buffer_memory(buffer, buffer_memory, 0) {
-                cleanup_buffer(&self.device, buffer, Some(buffer_memory));
-                return Err(VkAv1DecodeError::Vulkan(e));
-            }
-            let fill = (|| -> Result<()> {
-                let mapped = self.device.map_memory(
-                    buffer_memory,
-                    0,
-                    vk::WHOLE_SIZE,
-                    vk::MemoryMapFlags::empty(),
-                )?;
-                let base = mapped.cast::<u8>();
-                // SAFETY: the buffer allocation is buffer_size bytes
-                // (host-visible and coherent) and the two planes exactly
-                // fill it.
-                std::ptr::copy_nonoverlapping(expanded0.as_ptr(), base, expanded0.len());
-                std::ptr::copy_nonoverlapping(
-                    expanded1.as_ptr(),
-                    base.add(expanded0.len()),
-                    expanded1.len(),
-                );
-                self.device.unmap_memory(buffer_memory);
-                Ok(())
-            })();
-            if let Err(e) = fill {
-                cleanup_buffer(&self.device, buffer, Some(buffer_memory));
-                return Err(e);
-            }
-            // ---- upload: buffer -> output planes, signal, restore ----
-            let regions = show_existing_upload_regions(expanded0.len() as u64, self.coded);
-            // Hand-off progress mirrors the copy-out above (dst side):
-            // 0 = pool layout, 1 = released to the copy family,
-            // 2 = uploaded and released back, 3 = acquired back (done).
-            let mut ustage = 0u8;
-            let result = if self.copy_family == self.queue_family {
-                let pre = [barrier(
-                    dst_image,
-                    dst_range,
-                    DECODE,
-                    WRITE,
-                    COPY_STAGE,
-                    TWRITE,
-                    dst_layout,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    ignored,
-                    ignored,
-                )];
-                let post = [barrier(
-                    dst_image,
-                    dst_range,
-                    COPY_STAGE,
-                    TWRITE,
-                    DECODE,
-                    WRITE,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    dst_layout,
-                    ignored,
-                    ignored,
-                )];
-                let done = self.run_buffer_submit(
-                    self.copy_commands,
-                    self.copy_queue,
-                    buffer,
-                    dst_image,
-                    &pre,
-                    &regions,
-                    &post,
-                    Some(value),
-                );
-                if done.is_ok() {
-                    ustage = 3;
-                    self.signalled = value;
-                }
-                done
-            } else {
-                let release = [barrier(
-                    dst_image,
-                    dst_range,
-                    DECODE,
-                    WRITE,
-                    COPY_STAGE,
-                    TWRITE,
-                    dst_layout,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    self.queue_family,
-                    self.copy_family,
-                )];
-                let mut done = self.run_buffer_submit(
-                    self.commands,
-                    self.queue,
-                    buffer,
-                    dst_image,
-                    &release,
-                    &[],
-                    &[],
-                    None,
-                );
-                if done.is_ok() {
-                    ustage = 1;
-                    let acquire = [barrier(
-                        dst_image,
-                        dst_range,
-                        COPY_STAGE,
-                        TWRITE,
-                        COPY_STAGE,
-                        TWRITE,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        self.queue_family,
-                        self.copy_family,
-                    )];
-                    let release_back = [barrier(
-                        dst_image,
-                        dst_range,
-                        COPY_STAGE,
-                        TWRITE,
-                        DECODE,
-                        WRITE,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        dst_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    done = self.run_buffer_submit(
-                        self.copy_commands,
-                        self.copy_queue,
-                        buffer,
-                        dst_image,
-                        &acquire,
-                        &regions,
-                        &release_back,
-                        Some(value),
-                    );
-                    if done.is_ok() {
-                        ustage = 2;
-                        self.signalled = value;
-                    }
-                }
-                if done.is_ok() {
-                    let acquire_back = [barrier(
-                        dst_image,
-                        dst_range,
-                        DECODE,
-                        WRITE,
-                        DECODE,
-                        WRITE,
-                        dst_layout,
-                        dst_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    done = self.run_buffer_submit(
-                        self.commands,
-                        self.queue,
-                        buffer,
-                        dst_image,
-                        &acquire_back,
-                        &[],
-                        &[],
-                        None,
-                    );
-                    if done.is_ok() {
-                        ustage = 3;
-                    }
-                }
-                done
-            };
-            if result.is_err() && ustage == 1 {
-                let release_back = [barrier(
-                    dst_image,
-                    dst_range,
-                    COPY_STAGE,
-                    TWRITE,
-                    DECODE,
-                    WRITE,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    dst_layout,
-                    self.copy_family,
-                    self.queue_family,
-                )];
-                if self
-                    .run_buffer_submit(
-                        self.copy_commands,
-                        self.copy_queue,
-                        buffer,
-                        dst_image,
-                        &release_back,
-                        &[],
-                        &[],
-                        None,
-                    )
-                    .is_ok()
-                {
-                    let acquire_back = [barrier(
-                        dst_image,
-                        dst_range,
-                        DECODE,
-                        WRITE,
-                        DECODE,
-                        WRITE,
-                        dst_layout,
-                        dst_layout,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    let _ = self.run_buffer_submit(
-                        self.commands,
-                        self.queue,
-                        buffer,
-                        dst_image,
-                        &acquire_back,
-                        &[],
-                        &[],
-                        None,
-                    );
-                }
-            } else if result.is_err() && ustage == 2 {
-                let acquire_back = [barrier(
-                    dst_image,
-                    dst_range,
-                    DECODE,
-                    WRITE,
-                    DECODE,
-                    WRITE,
-                    dst_layout,
-                    dst_layout,
-                    self.copy_family,
-                    self.queue_family,
-                )];
-                let _ = self.run_buffer_submit(
-                    self.commands,
-                    self.queue,
-                    buffer,
-                    dst_image,
-                    &acquire_back,
-                    &[],
-                    &[],
-                    None,
-                );
-            }
-            cleanup_buffer(&self.device, buffer, Some(buffer_memory));
-            result
         }
     }
 
@@ -4566,8 +3255,8 @@ impl Session {
     }
 
     /// Bounded-wait every outstanding ring fence, oldest first, confirming
-    /// each as it signals. The verification readback and the show-existing
-    /// copy run synchronously and drain first (see the H.264 session).
+    /// each as it signals. The verification readback runs synchronously
+    /// and drains first (see the H.264 session).
     fn drain_ring(&mut self) -> Result<()> {
         while let Some((_, slot)) = self.tracker.front() {
             self.wait_ring_fence(slot)?;
@@ -5492,52 +4181,6 @@ mod tests {
         );
     }
 
-    /// The show-existing copy records one layer-scoped barrier range and
-    /// one copy region per plane (FFmpeg's layered copy-out shape), not a
-    /// whole-image `REMAINING_ARRAY_LAYERS` transition with a single
-    /// COLOR-aspect region — the form the laptop AV1-10 gate hashed wrong
-    /// at exactly the show-existing pictures.
-    #[test]
-    fn show_existing_copy_is_per_layer_and_per_plane() {
-        let range = show_existing_src_range(4);
-        assert_eq!(range.base_array_layer, 4);
-        assert_eq!(range.layer_count, 1);
-        assert!(range.aspect_mask == vk::ImageAspectFlags::COLOR);
-        let regions = show_existing_copy_regions(
-            4,
-            vk::Extent2D {
-                width: 1920,
-                height: 1088,
-            },
-        );
-        assert!(regions[0].src_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_0);
-        assert_eq!(regions[0].src_subresource.base_array_layer, 4);
-        assert_eq!(regions[0].src_subresource.layer_count, 1);
-        assert!(regions[0].dst_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_0);
-        assert_eq!(regions[0].dst_subresource.base_array_layer, 0);
-        assert_eq!(
-            (regions[0].extent.width, regions[0].extent.height),
-            (1920, 1088),
-            "plane 0 copies the coded extent"
-        );
-        assert!(regions[1].src_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_1);
-        assert_eq!(regions[1].src_subresource.base_array_layer, 4);
-        assert_eq!(
-            (regions[1].extent.width, regions[1].extent.height),
-            (960, 544),
-            "plane 1 copies the 4:2:0 half extent"
-        );
-        // Odd coded extents round the chroma extent up, never down.
-        let odd = show_existing_copy_regions(
-            0,
-            vk::Extent2D {
-                width: 1919,
-                height: 1079,
-            },
-        );
-        assert_eq!((odd[1].extent.width, odd[1].extent.height), (960, 540));
-    }
-
     /// DPB pool images must never be created disjoint: they are bound with
     /// one whole-image memory, and a disjoint create flag in the probed
     /// supported-flags mask makes transfer copies out of the DPB read
@@ -5563,6 +4206,171 @@ mod tests {
         );
         assert!(probed.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
         assert!(probed.contains(vk::ImageCreateFlags::EXTENDED_USAGE));
+    }
+
+    /// The retained-DST release rule (`Session::retained_dst`): a retained
+    /// lease stays reachable exactly while a refreshed slot names its DPB
+    /// index, and becomes sweepable the moment the last naming slot is
+    /// refreshed onto another image. Mirrors the session's sweep inputs.
+    #[test]
+    fn retained_dst_release_follows_slot_naming() {
+        let (_au0, key) = first_picture();
+        let (_au1, mut inter) = picture_at(1);
+        let mut mirror = Av1SlotMirror::new(9);
+        let dpb0 = mirror
+            .allocate(&key.frame, &[])
+            .expect("keyframe allocates");
+        mirror.apply_refresh(&key.frame, dpb0);
+        assert!(mirror.names_dpb(dpb0));
+        assert_eq!(slot_dpb_names(&mirror), vec![dpb0]);
+        assert!(
+            retained_dpbs_to_release(&slot_dpb_names(&mirror), &[dpb0]).is_empty(),
+            "the keyframe's retained DST is still reachable by every slot"
+        );
+
+        // Inter refreshes slot 0 onto a fresh image; slots 1..8 still name
+        // the keyframe image, so both retained leases stay reachable.
+        inter.frame.refresh_frame_flags = 0b1;
+        let dpb1 = mirror
+            .allocate(&inter.frame, &mirror.reference_dpbs(&inter.frame))
+            .expect("slot-0 refresh allocates");
+        assert_ne!(dpb1, dpb0);
+        mirror.apply_refresh(&inter.frame, dpb1);
+        assert!(mirror.names_dpb(dpb0) && mirror.names_dpb(dpb1));
+        assert!(
+            retained_dpbs_to_release(&slot_dpb_names(&mirror), &[dpb0, dpb1]).is_empty(),
+            "both images are still named by some slot"
+        );
+
+        // Refreshing every remaining slot onto dpb1 leaves dpb0 unnamed:
+        // its retained lease is the sweep's only release.
+        let mut rest = inter.frame.clone();
+        rest.refresh_frame_flags = 0b1111_1110;
+        mirror.apply_refresh(&rest, dpb1);
+        assert!(!mirror.names_dpb(dpb0));
+        assert_eq!(
+            retained_dpbs_to_release(&slot_dpb_names(&mirror), &[dpb0, dpb1]),
+            vec![dpb0]
+        );
+        assert!(
+            !mirror.names_dpb(8),
+            "a never-refreshed index names nothing"
+        );
+    }
+
+    /// Deterministic distinct-per-row lease codes for the permutation
+    /// scorer fixtures (no two rows share a code multiset by accident:
+    /// the row term dominates the low bits the hashes see).
+    fn perm_fixture_codes(rows: usize, samples: usize) -> Vec<Vec<u16>> {
+        (0..rows)
+            .map(|y| {
+                (0..samples)
+                    .map(|x| ((x * 7 + y * 131 + (x >> 4) * 3) % 1024) as u16)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn perm_lease_bytes(codes: &[Vec<u16>]) -> Vec<u8> {
+        codes
+            .iter()
+            .flatten()
+            .flat_map(|code| (code << 6).to_le_bytes())
+            .collect()
+    }
+
+    /// LSB-first 12-bit-field packer for the scorer fixtures (sample in
+    /// the low 10 bits of each field), the inverse of the scorer's
+    /// packed12 candidate. Test-only.
+    fn pack12_row_probe(samples: &[u16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &sample in samples {
+            acc |= u32::from(sample & 0x3FF) << bits;
+            bits += 12;
+            while bits >= 8 {
+                out.push((acc & 0xFF) as u8);
+                acc >>= 8;
+                bits -= 8;
+            }
+        }
+        if bits > 0 {
+            out.push((acc & 0xFF) as u8);
+        }
+        out
+    }
+
+    /// Row-permutation identification fixture: packed12 rows stored in
+    /// 8-row blocks reversed (the row order a tile-swizzled surface
+    /// produces at row granularity) must score 100% permuted-exact under
+    /// the packed12 candidate and 0% under the expanded candidate, with
+    /// the identity comparison failing — the discrimination the laptop
+    /// probe prints per candidate.
+    #[test]
+    fn probe_permutation_identifies_packed12_row_blocks() {
+        let (rows, samples) = (16usize, 256usize);
+        let codes = perm_fixture_codes(rows, samples);
+        let lease = perm_lease_bytes(&codes);
+        let pitch = samples * 12 / 8 + 16;
+        let mut dpb: Vec<u8> = Vec::new();
+        for block in 0..rows / 8 {
+            for row in (0..8).rev() {
+                let mut packed = pack12_row_probe(&codes[block * 8 + row]);
+                packed.resize(pitch, 0xEE);
+                dpb.extend_from_slice(&packed);
+            }
+        }
+        let scores = probe_permutation_scores(&dpb, pitch, &lease, samples * 2, samples)
+            .expect("fixture shapes score");
+        let by_name = |name: &str| {
+            scores
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("candidate {name} scored"))
+        };
+        let packed = by_name("packed12_mask_row");
+        assert_eq!(packed.permuted_exact_rows, rows, "every row found permuted");
+        assert_eq!(packed.identity_exact_rows, 0, "no row stays at its index");
+        assert_eq!(packed.seg128_hit_pct, 100);
+        let expanded = by_name("spec3pack16_expanded_le");
+        assert_eq!(expanded.permuted_exact_rows, 0);
+        assert!(expanded.seg128_hit_pct < 100);
+    }
+
+    /// Tile-segment fixture: expanded rows with their two 128-sample
+    /// segments swapped must fail every full-row comparison yet score
+    /// 100% segment hits under the expanded candidate — the signature
+    /// the laptop probe uses to separate a tile swizzle from a packed
+    /// bitstream.
+    #[test]
+    fn probe_permutation_identifies_expanded_tile_segments() {
+        let (rows, samples) = (16usize, 256usize);
+        let codes = perm_fixture_codes(rows, samples);
+        let lease = perm_lease_bytes(&codes);
+        let mut dpb: Vec<u8> = Vec::new();
+        for row in &codes {
+            let swapped: Vec<u16> = row[128..].iter().chain(&row[..128]).copied().collect();
+            dpb.extend(swapped.iter().flat_map(|code| (code << 6).to_le_bytes()));
+        }
+        let scores = probe_permutation_scores(&dpb, samples * 2, &lease, samples * 2, samples)
+            .expect("fixture shapes score");
+        let expanded = scores
+            .iter()
+            .find(|s| s.name == "spec3pack16_expanded_le")
+            .expect("expanded candidate scored");
+        assert_eq!(expanded.permuted_exact_rows, 0, "no full row survives");
+        assert_eq!(expanded.identity_exact_rows, 0);
+        assert_eq!(expanded.seg128_hit_pct, 100, "every segment found");
+        assert_eq!(expanded.seg64_hit_pct, 100);
+        let packed = scores
+            .iter()
+            .find(|s| s.name == "packed12_mask_row")
+            .expect("packed12 candidate scored");
+        assert!(
+            packed.seg128_hit_pct < 100,
+            "packed12 must not also claim the expanded fixture"
+        );
     }
 
     #[test]
@@ -6129,163 +4937,6 @@ mod tests {
         assert_eq!(after, snapshot, "show-existing resolution never mutates");
     }
 
-    #[test]
-    fn show_existing_copy_gate_names_the_exact_missing_piece() {
-        let fmt = vk::Format::G8_B8R8_2PLANE_420_UNORM;
-        let other = vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
-        assert!(
-            show_existing_copy_gate(fmt, fmt, true, true).is_ok(),
-            "matching 8-bit formats with both transfer usages copy"
-        );
-        assert!(matches!(
-            show_existing_copy_gate(fmt, other, true, true),
-            Err(VkAv1DecodeError::Unsupported(why)) if why.contains("format")
-        ));
-        assert!(matches!(
-            show_existing_copy_gate(fmt, fmt, false, true),
-            Err(VkAv1DecodeError::Unsupported(why)) if why.contains("TRANSFER_SRC")
-        ));
-        assert!(matches!(
-            show_existing_copy_gate(fmt, fmt, true, false),
-            Err(VkAv1DecodeError::Unsupported(why)) if why.contains("TRANSFER_DST")
-        ));
-        // 10-bit: the staging-unpack route needs only the transfer usages
-        // (copy-out reads the DPB through TRANSFER_SRC, the upload writes
-        // through TRANSFER_DST) — no blit features, which the AMD driver
-        // does not advertise for this format at all.
-        assert!(
-            show_existing_copy_gate(other, other, true, true).is_ok(),
-            "matching 10-bit formats with both transfer usages unpack through staging"
-        );
-        assert!(matches!(
-            show_existing_copy_gate(other, other, false, true),
-            Err(VkAv1DecodeError::Unsupported(why)) if why.contains("TRANSFER_SRC")
-        ));
-        assert!(matches!(
-            show_existing_copy_gate(other, other, true, false),
-            Err(VkAv1DecodeError::Unsupported(why)) if why.contains("TRANSFER_DST")
-        ));
-    }
-
-    /// LSB-first 12-bit-field writer for the production-unpack fixtures:
-    /// the exact inverse of `unpack_dpb_packed12_plane` per row (fields
-    /// are the sample codes themselves, below 1024).
-    fn pack_packed12_row(samples: &[u16]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut acc: u32 = 0;
-        let mut bits: u32 = 0;
-        for &sample in samples {
-            acc |= u32::from(sample & 0xFFF) << bits;
-            bits += 12;
-            while bits >= 8 {
-                out.push((acc & 0xFF) as u8);
-                acc >>= 8;
-                bits -= 8;
-            }
-        }
-        if bits > 0 {
-            out.push((acc & 0xFF) as u8);
-        }
-        out
-    }
-
-    #[test]
-    fn dpb_packed12_unpack_recovers_the_laptop_fixture_and_expands() {
-        // The laptop row-0 fixture `41 10 04 41 04`: masked 12-bit fields
-        // decode to the lease's first samples 65, 65, 65 (LSB-first
-        // 10-bit packing of the same bytes gives [65, 260, 16, 17]).
-        let expanded = unpack_dpb_packed12_plane(&[0x41, 0x10, 0x04, 0x41, 0x04], 5, 3, 1, 1)
-            .expect("fixture row unpacks");
-        let expected: Vec<u8> = [65u16, 65, 65]
-            .iter()
-            .flat_map(|code| (code << 6).to_le_bytes())
-            .collect();
-        assert_eq!(expanded, expected);
-
-        // Synthetic round-trip with pitch padding between rows (garbage
-        // in the padding must not leak into the samples), plane 0 shape.
-        let (width, height) = (4usize, 2usize);
-        let samples: Vec<u16> = vec![0, 1, 65, 1023, 512, 300, 42, 777];
-        let pitch = 8usize; // packed row is 6 bytes; 2 bytes of padding
-        let mut packed = Vec::new();
-        for row in samples.chunks_exact(width) {
-            let mut p = pack_packed12_row(row);
-            p.resize(pitch, 0xEE);
-            packed.extend_from_slice(&p);
-        }
-        let expanded = unpack_dpb_packed12_plane(&packed, pitch, width, height, 1)
-            .expect("padded rows unpack");
-        let expected: Vec<u8> = samples
-            .iter()
-            .flat_map(|code| (code << 6).to_le_bytes())
-            .collect();
-        assert_eq!(expanded, expected);
-
-        // Plane 1 shape: two components (B, R) per texel, interleaved in
-        // the packed row in texel order.
-        let texels: Vec<(u16, u16)> = vec![(10, 900), (1023, 0), (511, 512)];
-        let row_samples: Vec<u16> = texels.iter().flat_map(|(b, r)| [*b, *r]).collect();
-        let packed1 = pack_packed12_row(&row_samples);
-        let expanded1 = unpack_dpb_packed12_plane(&packed1, packed1.len(), texels.len(), 1, 2)
-            .expect("plane 1 row unpacks");
-        let expected1: Vec<u8> = row_samples
-            .iter()
-            .flat_map(|code| (code << 6).to_le_bytes())
-            .collect();
-        assert_eq!(expanded1, expected1);
-
-        // A staging slice too short for the claimed rows refuses visibly
-        // instead of zero-padding samples into existence.
-        assert_eq!(
-            unpack_dpb_packed12_plane(&packed, pitch, width, height + 1, 1),
-            Err(VkAv1DecodeError::Overflow)
-        );
-        assert_eq!(packed12_row_bytes(4), 6);
-        assert_eq!(packed12_row_bytes(3), 5);
-    }
-
-    #[test]
-    fn show_existing_upload_regions_are_tight_per_plane() {
-        let coded = vk::Extent2D {
-            width: 1920,
-            height: 1088,
-        };
-        let plane0_len = 1920u64 * 1088 * 2;
-        let regions = show_existing_upload_regions(plane0_len, coded);
-        assert!(regions[0].image_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_0);
-        assert_eq!(regions[0].buffer_offset, 0);
-        assert_eq!(
-            (
-                regions[0].image_extent.width,
-                regions[0].image_extent.height
-            ),
-            (1920, 1088),
-            "plane 0 uploads the coded extent tight"
-        );
-        assert!(regions[1].image_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_1);
-        assert_eq!(regions[1].buffer_offset, plane0_len);
-        assert_eq!(
-            (
-                regions[1].image_extent.width,
-                regions[1].image_extent.height
-            ),
-            (960, 544),
-            "plane 1 uploads the 4:2:0 half extent tight"
-        );
-        let odd = show_existing_upload_regions(
-            0,
-            vk::Extent2D {
-                width: 1919,
-                height: 1079,
-            },
-        );
-        assert_eq!(
-            (odd[1].image_extent.width, odd[1].image_extent.height),
-            (960, 540),
-            "odd coded extents round the chroma extent up, never down"
-        );
-    }
-
     /// LSB-first packed-10 writer for the probe-identification fixtures:
     /// the exact inverse of `unpack_lsb_packed10`.
     fn pack_lsb_packed10(samples: &[u16]) -> Vec<u8> {
@@ -6670,8 +5321,8 @@ mod tests {
     /// resting role (DPB `VIDEO_DECODE_DPB_KHR`/READ|WRITE vs output pool's
     /// `VIDEO_DECODE_DST_KHR`/WRITE) so the range/access and restore barriers
     /// match it. Submits reuse the session's fenced `run_copy_submit` on the
-    /// copy queue with the same release/acquire hand-off
-    /// `copy_dpb_slot_to_output` runs when the copy family differs. With
+    /// copy queue with the same release/acquire family hand-off the old
+    /// show-existing copy ran when the copy family differs. With
     /// `whole_image` the source aspect is COLOR into same-format staging and
     /// the extraction is plane 0 of that staging read at its LINEAR pitch
     /// (packed bytes, full pitch rows, bounded by the allocation) instead of
@@ -7591,6 +6242,265 @@ mod tests {
         );
     }
 
+    /// Row/segment permutation identification scores for one candidate
+    /// interpretation of the DPB staging bytes, over the first 128 rows:
+    /// exact-row matches at the same index (`identity_exact_rows`), exact
+    /// rows found at any lease row (`permuted_exact_rows` — a pure row
+    /// permutation scores here), the best-over-lease-rows sample match
+    /// (subsampled every 16th sample so the 128x128 comparison stays
+    /// cheap; 100 means every DPB row matches some lease row), and
+    /// 64/128-sample segment hash hit rates (a tile-block swizzle that
+    /// permutes row segments scores here even when no full row matches).
+    /// Diagnostic only; independent of any production transform (there is
+    /// no production DPB transform left to agree with).
+    struct ProbePermutationScore {
+        name: &'static str,
+        rows: usize,
+        identity_exact_rows: usize,
+        permuted_exact_rows: usize,
+        best_row_match_pct: usize,
+        seg64_hit_pct: usize,
+        seg128_hit_pct: usize,
+    }
+
+    /// Decodes one DPB staging row under one candidate interpretation to
+    /// 10-bit codes. `kind` indexes the candidate table in
+    /// `probe_permutation_scores`; the continuous packed12 candidate is
+    /// decoded by the caller over the concatenated stripped rows and
+    /// never reaches here. Diagnostic only.
+    fn probe_decode_row_candidate(kind: u8, row: &[u8], samples: usize) -> Vec<u16> {
+        let fields12 = |bytes: &[u8]| -> Vec<u16> {
+            probe_decode_lsb_fields(bytes, 12, samples)
+                .iter()
+                .map(|field| field & 0x3FF)
+                .collect()
+        };
+        match kind {
+            // The format's specified layout (spec 3PACK16: each 10-bit
+            // sample in the top 10 bits of a 16-bit word), LE and BE.
+            0 => row
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(samples)
+                .map(|word| u16::from_le_bytes(*word) >> 6)
+                .collect(),
+            1 => row
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(samples)
+                .map(|word| u16::from_be_bytes(*word) >> 6)
+                .collect(),
+            // Adjacent u16 words swapped, then the specified layout.
+            2 => (0..samples)
+                .map(|j| {
+                    let src = j ^ 1;
+                    row.as_chunks::<2>()
+                        .0
+                        .get(src)
+                        .map_or(0, |word| u16::from_le_bytes(*word) >> 6)
+                })
+                .collect(),
+            3 => fields12(row),
+            4 => probe_decode_lsb_fields(row, 12, samples)
+                .iter()
+                .map(|field| field >> 2)
+                .collect(),
+            5 => probe_decode_lsb_fields(row, 10, samples),
+            6 => probe_decode_msb10(row, samples),
+            7 => {
+                let reversed: Vec<u8> = row.iter().map(|b| b.reverse_bits()).collect();
+                fields12(&reversed)
+            }
+            _ => {
+                // Byte order reversed within the row's packed span.
+                let needed = samples.saturating_mul(12).div_ceil(8);
+                let mut reversed: Vec<u8> = row.iter().take(needed).copied().collect();
+                reversed.reverse();
+                fields12(&reversed)
+            }
+        }
+    }
+
+    fn probe_code_hash(codes: &[u16]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        for code in codes {
+            digest.update(code.to_le_bytes());
+        }
+        digest.finalize().into()
+    }
+
+    /// Scores every candidate interpretation of `dpb` (staging bytes at
+    /// `dpb_pitch`, plane 0) against the lease plane's `>> 6` codes over
+    /// the first 128 rows. Any candidate hitting 100% segment or
+    /// permuted-row scores names a definite layout (packed form or
+    /// swizzle); all-low scores across the board are the evidence that
+    /// the DPB transfer-read layout is driver-private. Diagnostic only.
+    fn probe_permutation_scores(
+        dpb: &[u8],
+        dpb_pitch: usize,
+        lease: &[u8],
+        lease_row_bytes: usize,
+        samples_per_row: usize,
+    ) -> Option<Vec<ProbePermutationScore>> {
+        use std::collections::HashSet;
+        if dpb_pitch == 0 || lease_row_bytes == 0 || samples_per_row == 0 {
+            return None;
+        }
+        let lease_rows_total = lease.len() / lease_row_bytes;
+        let dpb_rows_total = dpb.len() / dpb_pitch;
+        let rows = lease_rows_total.min(dpb_rows_total).min(128);
+        if rows == 0 {
+            return None;
+        }
+        let lease_codes: Vec<Vec<u16>> = (0..rows)
+            .map(|y| {
+                lease[y * lease_row_bytes..(y + 1) * lease_row_bytes]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .take(samples_per_row)
+                    .map(|word| u16::from_le_bytes(*word) >> 6)
+                    .collect()
+            })
+            .collect();
+        if lease_codes.iter().any(|row| row.len() < samples_per_row) {
+            return None;
+        }
+        let lease_row_hashes: HashSet<[u8; 32]> =
+            lease_codes.iter().map(|row| probe_code_hash(row)).collect();
+        let segment_hashes = |seg: usize| -> HashSet<[u8; 32]> {
+            let mut set = HashSet::new();
+            if samples_per_row.is_multiple_of(seg) {
+                for row in &lease_codes {
+                    for chunk in row.chunks_exact(seg) {
+                        set.insert(probe_code_hash(chunk));
+                    }
+                }
+            }
+            set
+        };
+        let lease_seg64 = segment_hashes(64);
+        let lease_seg128 = segment_hashes(128);
+        let packed_row_needed = samples_per_row.saturating_mul(12).div_ceil(8);
+        let candidates: [(&str, u8); 9] = [
+            ("spec3pack16_expanded_le", 0),
+            ("expanded_be", 1),
+            ("wordswap_expanded_le", 2),
+            ("packed12_mask_row", 3),
+            ("packed12_top10_row", 4),
+            ("packed10_row", 5),
+            ("msb10_row", 6),
+            ("packed12_mask_bitrev_row", 7),
+            ("packed12_mask_bytereverse_row", 8),
+        ];
+        let decode_rows = |kind: u8| -> Vec<Vec<u16>> {
+            (0..rows)
+                .map(|y| {
+                    let row = &dpb[y * dpb_pitch..(y + 1) * dpb_pitch];
+                    probe_decode_row_candidate(kind, row, samples_per_row)
+                })
+                .collect()
+        };
+        let score = |name: &'static str, decoded: &[Vec<u16>]| -> ProbePermutationScore {
+            let mut identity_exact = 0usize;
+            let mut permuted_exact = 0usize;
+            for (y, row) in decoded.iter().enumerate() {
+                let hash = probe_code_hash(row);
+                if hash == probe_code_hash(&lease_codes[y]) {
+                    identity_exact += 1;
+                }
+                if lease_row_hashes.contains(&hash) {
+                    permuted_exact += 1;
+                }
+            }
+            // Best lease row per DPB row over every 16th sample.
+            let sub: Vec<usize> = (0..samples_per_row).step_by(16).collect();
+            let mut best_matches = 0usize;
+            for row in decoded {
+                let mut best = 0usize;
+                for lease_row in &lease_codes {
+                    let matches = sub
+                        .iter()
+                        .filter(|&&x| row.get(x) == lease_row.get(x))
+                        .count();
+                    best = best.max(matches);
+                }
+                best_matches += best;
+            }
+            let seg_pct = |seg: usize, lease_set: &HashSet<[u8; 32]>| -> usize {
+                if !samples_per_row.is_multiple_of(seg) || lease_set.is_empty() {
+                    return 0;
+                }
+                let mut hits = 0usize;
+                let mut total = 0usize;
+                for row in decoded {
+                    for chunk in row.chunks_exact(seg) {
+                        total += 1;
+                        if lease_set.contains(&probe_code_hash(chunk)) {
+                            hits += 1;
+                        }
+                    }
+                }
+                hits.checked_mul(100)
+                    .and_then(|scaled| scaled.checked_div(total))
+                    .unwrap_or(0)
+            };
+            ProbePermutationScore {
+                name,
+                rows,
+                identity_exact_rows: identity_exact,
+                permuted_exact_rows: permuted_exact,
+                best_row_match_pct: best_matches * 100 / (rows * sub.len().max(1)),
+                seg64_hit_pct: seg_pct(64, &lease_seg64),
+                seg128_hit_pct: seg_pct(128, &lease_seg128),
+            }
+        };
+        let mut scores: Vec<ProbePermutationScore> = candidates
+            .iter()
+            .map(|&(name, kind)| {
+                let decoded = decode_rows(kind);
+                score(name, &decoded)
+            })
+            .collect();
+        // Continuous packed12: one bitstream over the pitch-stripped
+        // packed rows concatenated (differs from the per-row form only
+        // when a row's packed span is not byte-aligned to a field
+        // boundary; scored anyway so the print is complete).
+        let mut stream: Vec<u8> = Vec::with_capacity(rows * packed_row_needed);
+        for y in 0..rows {
+            let row = &dpb[y * dpb_pitch..(y + 1) * dpb_pitch];
+            stream.extend_from_slice(&row[..packed_row_needed.min(row.len())]);
+        }
+        let flat = probe_decode_lsb_fields(&stream, 12, rows * samples_per_row);
+        let continuous: Vec<Vec<u16>> = flat
+            .chunks_exact(samples_per_row)
+            .map(|chunk| chunk.iter().map(|field| field & 0x3FF).collect())
+            .collect();
+        if continuous.len() == rows {
+            scores.push(score("packed12_mask_continuous", &continuous));
+        }
+        Some(scores)
+    }
+
+    fn probe_print_permutation_scores(tag: &str, scores: &[ProbePermutationScore]) {
+        for s in scores {
+            eprintln!(
+                "probe-perm {tag} {}: rows={} identity_exact={} permuted_exact={} \
+                 best_row_pct={} seg64_pct={} seg128_pct={}",
+                s.name,
+                s.rows,
+                s.identity_exact_rows,
+                s.permuted_exact_rows,
+                s.best_row_match_pct,
+                s.seg64_hit_pct,
+                s.seg128_hit_pct,
+            );
+        }
+    }
+
     /// Sample-for-sample match counts between a DPB-direct plane read under
     /// three packed-10 interpretations and the lease's expanded samples
     /// (`>> 6`): per-row packed (each tight row an independent bitstream of
@@ -7786,6 +6696,22 @@ mod tests {
                  lease_row_bytes={lease_row_bytes})"
             ),
         }
+        // Row/segment permutation identification over the first 128 rows
+        // (independent decoders above): a 100% permuted/segment score
+        // under one candidate names a packed layout or a tile swizzle;
+        // all-low scores are the driver-private-layout evidence. This is
+        // the R16-staging extraction; the hint-0 whole-image same-format
+        // read scores separately in the probe body.
+        match probe_permutation_scores(
+            dpb_plane,
+            dpb_row_bytes,
+            lease_plane,
+            lease_row_bytes,
+            lease_row_bytes / 2,
+        ) {
+            Some(scores) => probe_print_permutation_scores(tag, &scores),
+            None => eprintln!("probe-perm {tag}: SKIPPED (plane shapes differ)"),
+        }
     }
 
     /// Creation/memory facts for one picture image: `get_image_memory_
@@ -7917,20 +6843,24 @@ mod tests {
     /// image and identifies which hint each holds. It asserts (aggregated,
     /// after the full trace prints): the recorded submitted setup index
     /// equals the plan for every coded picture, and for every show-existing
-    /// picture (hints 2/4) the lease hash equals FFmpeg while the packed
-    /// DPB-direct read unpacks sample-for-sample onto that lease under the
-    /// production unpack (`unpack_dpb_packed12_plane` — the expanded
-    /// direct hash cannot match by construction). The per-candidate match
-    /// rates (`probe-cand` lines, rows 0..2, plus plane 1 at hint 0 when
-    /// plane 0 identifies) stay diagnostic prints for naming the layout
-    /// if the production interpretation is wrong.
+    /// picture (hints 2/4) the lease hash equals FFmpeg and the lease is
+    /// the retained DST output of the referenced picture (never the DPB
+    /// image itself). The DPB byte-layout identification stays diagnostic
+    /// print: per-candidate match rates (`probe-cand` lines, rows 0..2),
+    /// the row/segment permutation scores (`probe-perm` lines, first 128
+    /// rows, on both the R16-staging extraction and the whole-image
+    /// same-format staging read at hint 0), and the picked formatFeatures
+    /// breakdown printed at session open. Any candidate hitting 100%
+    /// names the layout; all-low scores alongside a correct coded
+    /// reference read confirm a driver-private DPB surface layout, which
+    /// is why production re-presents the retained DST instead of copying
+    /// out of the DPB at all.
     ///
     /// Code-reading verdicts this probe tests (vk_decode_av1.rs):
-    /// - REFUTED layer suspect: `copy_dpb_slot_to_output` derives the layer
-    ///   via `dpb_view_and_layer` (slot only when layered, else 0) and the
-    ///   image via `dpb_image_and_layers`, so `show_existing_src_range`/
-    ///   `show_existing_copy_regions` never name a nonexistent layer in
-    ///   either mode; the pre-80ed85e780 form used the same derivation.
+    /// - REFUTED layer suspect: the old copy derived its layer via
+    ///   `dpb_view_and_layer` (slot only when layered, else 0) and its
+    ///   image via `dpb_image_and_layers`; production no longer copies
+    ///   out of the DPB in either mode.
     /// - REFUTED allocation-authority suspect at the CPU level:
     ///   `decode_picture`/planner, the submitted `pSetupReferenceSlot`, and
     ///   `apply_refresh` already shared one index, and the output pool is a
@@ -7938,11 +6868,12 @@ mod tests {
     ///   submitted index from the slot struct itself and asserts the
     ///   planner agreement on the laptop, so any runtime divergence (or a
     ///   future regression) is visible per picture.
-    /// - REFUTED for the gate sync suspect: the copy signals the timeline at
-    ///   the COPY stage (`run_copy_submit`) but every copy submit is
+    /// - REFUTED for the gate sync suspect: the old copy signalled the
+    ///   timeline at the COPY stage but every copy submit was
     ///   fence-waited in place, and `copy_plane0_to_host` never waits the
-    ///   timeline (it drains the ring, already empty post-copy), so a
-    ///   stage/value gap cannot change gate hashes.
+    ///   timeline (it drains the ring), so a stage/value gap cannot
+    ///   change gate hashes. Production show-existing now submits
+    ///   nothing and reuses the coded picture's already-signalled value.
     /// - Remaining, discriminated by this trace: (1) the setup write never
     ///   lands in the planned DPB image (immediate setup hash already wrong
     ///   while the coded dst/lease hash matches — hidden pictures' dst is
@@ -8221,6 +7152,39 @@ mod tests {
                                             .and_then(|f| f.get(hint as usize))
                                             .map(Vec::as_slice),
                                     );
+                                    // Same permutation identification on
+                                    // the whole-image same-format staging
+                                    // read (the extraction a same-format
+                                    // copy-out would consume), scored
+                                    // against the lease-probe plane.
+                                    // Diagnostic only.
+                                    match probe_whole_color_from_dpb_to_host(
+                                        &mut session,
+                                        plan.setup_dpb,
+                                    ) {
+                                        Ok((whole, _off, whole_pitch, _rb)) => {
+                                            match probe_permutation_scores(
+                                                &whole,
+                                                whole_pitch as usize,
+                                                &lease_probe_plane,
+                                                lease_rb,
+                                                lease_rb / 2,
+                                            ) {
+                                                Some(scores) => probe_print_permutation_scores(
+                                                    "hint0-whole",
+                                                    &scores,
+                                                ),
+                                                None => eprintln!(
+                                                    "probe-perm hint0-whole: SKIPPED \
+                                                     (plane shapes differ)"
+                                                ),
+                                            }
+                                        }
+                                        Err(e) => eprintln!(
+                                            "probe-perm hint0-whole read FAILED \
+                                             (diagnostic only): {e:?}"
+                                        ),
+                                    }
                                     // Plane-1 scoring, only when a plane-0
                                     // interpretation already hits 100% over
                                     // rows 0..2 (the packed layout then
@@ -8308,29 +7272,23 @@ mod tests {
                             .unwrap_or_else(|e| panic!("probe direct DPB copy AU {index}: {e}"));
                         let direct_hash =
                             format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&direct_plane)));
-                        // The DPB-direct read returns the packed hardware
-                        // layout, so its expanded hash cannot match FFmpeg
-                        // by construction: the production checks are the
-                        // lease (show-existing output) hash == FFmpeg and
-                        // the production unpack
-                        // (`unpack_dpb_packed12_plane`, the same function
-                        // the production path runs) landing
-                        // sample-for-sample on that lease — the gate is
-                        // the assertion, the candidate scores above stay
-                        // diagnostic for identifying the layout if the
-                        // production interpretation is wrong.
-                        let packed_row_bytes = session.display.0 as usize * 2;
-                        let unpacked_ok = lease_plane.as_ref().is_some_and(|lease| {
-                            unpack_dpb_packed12_plane(
-                                &direct_plane,
-                                packed_row_bytes,
-                                session.display.0 as usize,
-                                session.display.1 as usize,
-                                1,
-                            )
-                            .is_ok_and(|unpacked| &unpacked == lease)
-                        });
-                        show_existing_ok &= lease_hash == expected && unpacked_ok;
+                        // The DPB-direct read's expanded hash cannot match
+                        // FFmpeg by construction (its bytes are not the
+                        // format's texels on this driver), so identification
+                        // stays diagnostic. The production checks are the
+                        // lease hash == FFmpeg and that the show-existing
+                        // lease is the retained DST output of the referenced
+                        // picture (never the DPB image itself): the gate's
+                        // copy_plane0_to_host readback on that DST image is
+                        // the honest pixel verification, independent of any
+                        // DPB-stage interpretation.
+                        let dst_retained_ok = session
+                            .retained_dst
+                            .get(dpb)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|retained| retained.image() == decoded.output_image)
+                            && decoded.output_image != src_image;
+                        show_existing_ok &= lease_hash == expected && dst_retained_ok;
                         // What every DPB image actually holds right now,
                         // identified by hint against the FFmpeg hashes.
                         let mut contents: Vec<String> = Vec::new();
@@ -8368,9 +7326,10 @@ mod tests {
                             contents.join(","),
                         );
                         // Byte-level diagnostics for hint 2 (AU 1
-                        // show-existing): post-copy DPB-direct vs the
-                        // show-existing lease of the same picture — these
-                        // should be identical after the DPB->output copy.
+                        // show-existing): DPB-direct vs the show-existing
+                        // lease (the retained DST output) of the same
+                        // picture — the identification contrast, now that
+                        // production never copies between them.
                         if hint == 2 {
                             if let Some(prod_lease) = &lease_plane {
                                 eprintln!(
@@ -8436,10 +7395,9 @@ mod tests {
         if ffmpeg_hashes.is_some() && any_show_existing {
             assert!(
                 show_existing_ok,
-                "a show-existing lease hash != FFmpeg, or its packed DPB-direct \
-                 read does not probe-unpack sample-for-sample onto the lease \
-                 under the production unpack (see the trace and probe-cand \
-                 lines above)"
+                "a show-existing lease hash != FFmpeg, or the show-existing lease \
+                 is not the referenced picture's retained DST output (see the \
+                 trace and probe-perm lines above)"
             );
         }
     }
