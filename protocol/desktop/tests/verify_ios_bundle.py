@@ -138,6 +138,8 @@ def verify_app(app_path, *, platform, arch, max_minos=(16, 0, 0)):
         "Nightjar-GPL-3.0.txt",
         "Figtree-OFL.txt",
         "NOTICE-SONORA.txt",
+        "NOTICE-DECODERS.txt",
+        "libde265/COPYING",
         "pyrowave_notices.txt",
         "NOTICE-FSR1.txt",
         "NOTICE-SGSR1.txt",

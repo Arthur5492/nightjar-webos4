@@ -1,6 +1,7 @@
 """Cross-platform unit tests for iOS packaging metadata, storyboard XML, icons, and verifier checks."""
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -19,6 +20,20 @@ verify_ios_bundle = _load_module("verify_ios_bundle", DESKTOP / "tests/verify_io
 
 
 class IosPackagingTests(unittest.TestCase):
+    def test_static_decoder_notices_ship_with_the_bundle(self):
+        with tempfile.TemporaryDirectory() as work:
+            prefix = Path(work) / "prefix"
+            notices = Path(work) / "Nightjar.app/Licenses"
+            codec = prefix / "licenses/libde265/COPYING"
+            codec.parent.mkdir(parents=True)
+            codec.write_bytes(b"libde265 license")
+            package_ios.copy_licenses(notices, prefix)
+            self.assertEqual((notices / "libde265/COPYING").read_bytes(), codec.read_bytes())
+            text = (notices / "NOTICE-DECODERS.txt").read_text(encoding="utf-8")
+            self.assertEqual(text, (DESKTOP / "assets/NOTICE-DECODERS.txt").read_text(encoding="utf-8"))
+            for author in ("The ChromiumOS Authors", "Internet Security Research Group", "Cisco Systems", "Ralf Biedert"):
+                self.assertIn(author, text)
+
     def test_only_intel_simulator_needs_portable_openh264(self):
         base = {"PATH": "/usr/bin"}
         intel = package_ios.ios_build_env(base, "x86_64-apple-ios", "16.0")

@@ -194,6 +194,7 @@ def main():
         shutil.copy2(DESKTOP / "assets/Figtree-OFL.txt", notices)
         # sonora (BSD-3-Clause): the microphone's noise suppression and automatic gain.
         shutil.copy2(DESKTOP / "assets/NOTICE-SONORA.txt", notices)
+        shutil.copy2(DESKTOP / "assets/NOTICE-DECODERS.txt", notices)
         shutil.copy2(ROOT / "app/src/main/assets/pyrowave_notices.txt", notices)
         # The upscaling pass (metal/upscale.metal) carries AMD FSR 1 and Qualcomm SGSR 1 code.
         for notice in ("NOTICE-FSR1.txt", "NOTICE-SGSR1.txt"):

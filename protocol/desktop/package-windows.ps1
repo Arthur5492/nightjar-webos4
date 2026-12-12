@@ -186,6 +186,8 @@ New-Item -ItemType Directory -Force $nightjarLicences | Out-Null
 Copy-Item (Join-Path $clientRoot 'LICENSE.txt') (Join-Path $nightjarLicences 'Nightjar-GPL-3.0.txt')
 Copy-Item (Join-Path $clientRoot 'CONTRIBUTORS.md') $nightjarLicences
 Copy-Item (Join-Path $PSScriptRoot 'assets\Figtree-OFL.txt') $nightjarLicences
+$decoderNotice = Join-Path $PSScriptRoot 'assets\NOTICE-DECODERS.txt'
+Copy-Item $decoderNotice $nightjarLicences
 foreach ($notice in 'pyrowave_notices.txt', 'NOTICE-FSR1.txt', 'NOTICE-SGSR1.txt') {
     Copy-Item (Join-Path $clientRoot "app\src\main\assets\$notice") $nightjarLicences
 }
@@ -230,6 +232,9 @@ if (-not $runs) {
 $unpacked = Join-Path ([IO.Path]::GetTempPath()) 'nightjar-smoke'
 if (Test-Path $unpacked) { Remove-Item -Recurse -Force $unpacked }
 Expand-Archive -Path $zip -DestinationPath $unpacked
+if ((Get-FileHash "$unpacked\licenses-nightjar\NOTICE-DECODERS.txt").Hash -ne (Get-FileHash $decoderNotice).Hash) {
+    throw 'The packaged decoder notices differ from the source.'
+}
 $savedPath = $env:PATH
 $env:PATH = "$env:WINDIR\System32;$env:WINDIR"
 $env:NIGHTJAR_CONFIG_DIR = Join-Path $unpacked 'config'

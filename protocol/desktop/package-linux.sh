@@ -97,6 +97,7 @@ client_root=$(cd "$here/../.." && pwd)
 install -Dm644 "$client_root/LICENSE.txt" "$stage/licenses-nightjar/Nightjar-GPL-3.0.txt"
 install -Dm644 "$client_root/CONTRIBUTORS.md" "$stage/licenses-nightjar/CONTRIBUTORS.md"
 install -Dm644 "$here/assets/Figtree-OFL.txt" "$stage/licenses-nightjar/Figtree-OFL.txt"
+install -Dm644 "$here/assets/NOTICE-DECODERS.txt" "$stage/licenses-nightjar/NOTICE-DECODERS.txt"
 for notice in pyrowave_notices.txt NOTICE-FSR1.txt NOTICE-SGSR1.txt; do
 	install -Dm644 "$client_root/app/src/main/assets/$notice" "$stage/licenses-nightjar/$notice"
 done
@@ -179,6 +180,7 @@ tar -C "$out" -czf "$out/$name.tar.gz" "$name"
 # nothing may be missing. ldd follows the run paths, as the loader does.
 unpacked=$(mktemp -d)
 tar -C "$unpacked" -xzf "$out/$name.tar.gz"
+cmp "$here/assets/NOTICE-DECODERS.txt" "$unpacked/$name/licenses-nightjar/NOTICE-DECODERS.txt"
 resolved=$(ldd "$unpacked/$name/nightjar")
 if grep -q 'not found' <<<"$resolved"; then
 	echo "error: nightjar from the archive has libraries that are not found:" >&2

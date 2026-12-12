@@ -124,6 +124,9 @@ def verify_app(app_source, *, arch, kosmickrisp, inspect_only):
                    if not (contents / "Resources/Licenses/FFmpeg" / change.name).is_file()]
         if missing:
             raise ValueError(f"FFmpeg is bundled without its patches: {', '.join(missing)}")
+        for notice in ("NOTICE-DECODERS.txt", "libde265/COPYING"):
+            if not (contents / "Resources/Licenses" / notice).is_file():
+                raise ValueError(f"{contents} is missing Resources/Licenses/{notice}")
         if kosmickrisp:
             # macos-vulkan.sh copies these from the sources it builds; the app must carry them.
             missing = [name for name in (
