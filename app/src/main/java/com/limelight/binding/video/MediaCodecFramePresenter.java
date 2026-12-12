@@ -360,9 +360,7 @@ final class MediaCodecFramePresenter {
                     r.frameLatencyStats.onOutputDropped(lastIndex, "debt", r.nowNs(), reportsRenderTimes());
                     r.videoDecoder.releaseOutputBuffer(lastIndex, false);
                     r.debt.onDropped();
-                    if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED) {
-                        r.refreshSlots.reset();
-                    }
+                    resetSlotsAfterDrop();
                     return outIndex;
                 }
                 if (depth >= 1) {
@@ -379,9 +377,7 @@ final class MediaCodecFramePresenter {
                         r.frameLatencyStats.onOutputDropped(lastIndex, "debt", nowNs, reportsRenderTimes());
                         r.videoDecoder.releaseOutputBuffer(lastIndex, false);
                         r.debt.onDropped();
-                        if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED) {
-                            r.refreshSlots.reset();
-                        }
+                        resetSlotsAfterDrop();
                         r.numFramesOut++;
                         lastIndex = newer;
                         lastPtsUs = info.presentationTimeUs;
@@ -409,7 +405,7 @@ final class MediaCodecFramePresenter {
             } else if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS ||
                     r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
                 displayAtNs = r.vsyncPacer.smoothDisplayNs(releaseNs);
-                handoffAtNs = displayAtNs;
+                handoffAtNs = r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
             } else if (r.hostFrameTimes) {
                 displayAtNs = r.hostFrameClock.presentNs(lastPtsUs, releaseNs);
                 handoffAtNs = displayAtNs;
@@ -509,7 +505,12 @@ final class MediaCodecFramePresenter {
     void dropForDisplayQueue(int index, long nowNs) {
         r.frameLatencyStats.onOutputDropped(index, "display_queue", nowNs, reportsRenderTimes());
         r.videoDecoder.releaseOutputBuffer(index, false);
-        if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED) {
+        resetSlotsAfterDrop();
+    }
+
+    private void resetSlotsAfterDrop() {
+        if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED ||
+                r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS) {
             r.refreshSlots.reset();
         }
     }

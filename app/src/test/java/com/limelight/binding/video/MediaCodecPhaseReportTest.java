@@ -165,8 +165,8 @@ public class MediaCodecPhaseReportTest {
     /**
      * Smoothest video and Balanced with FPS limit at 60 fps on 120 Hz, Fractional V-Sync off: each frame is
      * stamped half a refresh ahead of its own turn, up to a stream frame past the first refresh it can make,
-     * while Lowest latency's hold follows the setting and releases at once. At the stream's rate, with VRR or
-     * before a vsync they are released with no time, which the compositor never drops, as before.
+     * while Lowest latency's hold follows the setting and releases at once. A disabled refresh grid,
+     * VRR or a missing vsync keeps the untimed release at the stream's rate.
      */
     @Test public void smoothPacingHoldsAnEarlyFrameForItsTurnWhateverFractionalVsyncSays() {
         long interval = 8_333_333L;
@@ -178,6 +178,7 @@ public class MediaCodecPhaseReportTest {
                 PreferenceConfiguration prefs = ReflectionHelpers.getField(renderer, "prefs");
                 prefs.framePacing = mode;
                 prefs.fractionalVsync = false;
+                renderer.refreshSlotsEnabled = true;
                 renderer.setStreamFrameRateMilliHz(60_000);
                 ReflectionHelpers.setField(renderer, "outputHasArrSupport", false);
                 ReflectionHelpers.setField(renderer, "vsyncTimeNs", VSYNC_NS);
@@ -195,68 +196,95 @@ public class MediaCodecPhaseReportTest {
                         ReflectionHelpers.ClassParameter.from(long.class, release));
                 assertEquals(name + ": Lowest latency's hold follows the setting", release, lowest);
 
-                ReflectionHelpers.setField(renderer, "vsyncIntervalNs", 16_666_667L);
-                assertEquals(name + " at 60 Hz", 0L, smoothDisplayNs(renderer, release));
-                ReflectionHelpers.setField(renderer, "vsyncIntervalNs", interval);
+                renderer.vsyncIntervalNs = 16_666_667L;
+                renderer.refreshSlotsEnabled = false;
+                assertEquals(name + " without refresh slots", 0L, smoothDisplayNs(renderer, release));
+                renderer.refreshSlotsEnabled = true;
                 prefs.vrr = true;
                 assertEquals(name + " with VRR", 0L, smoothDisplayNs(renderer, release));
                 prefs.vrr = false;
-                ReflectionHelpers.setField(renderer, "vsyncTimeNs", 0L);
+                renderer.hostFrameTimes = true;
+                assertEquals(name + " with host frame times", 0L, smoothDisplayNs(renderer, release));
+                renderer.hostFrameTimes = false;
+                if (mode == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
+                    assertEquals("FPS limit keeps its untimed release", 0L, smoothDisplayNs(renderer, release));
+                }
+                renderer.vsyncTimeNs = 0L;
                 assertEquals(name + " before a vsync", 0L, smoothDisplayNs(renderer, release));
+                renderer.vsyncIntervalNs = interval;
+                assertEquals(name + " before a 120 Hz vsync", 0L, smoothDisplayNs(renderer, release));
+                renderer.vsyncTimeNs = VSYNC_NS;
+                prefs.vrr = true;
+                assertEquals(name + " with VRR at 120 Hz", 0L, smoothDisplayNs(renderer, release));
             }
         }
     }
 
-    /** The release path stamps a Smoothest frame on a screen at twice the stream's rate, and none at its rate. */
-    @Test public void smoothestReleasesTheFrameStampedForItsTurn() {
+    /** A burst on a 60 Hz TV fills two consecutive refreshes, with at most one extra refresh of delay. */
+    @Test public void smoothestAtPanelRateStampsTheCodecAndAccountsOnlyForTheExtraHold() throws Exception {
+        long interval = 16_666_667L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = smoothRenderer(controller.get(), interval);
+            renderer.refreshSlotsEnabled = true;
+            renderer.prefs.fractionalVsync = false;
+            renderer.vsyncPresentationDeadlineNs = 15_666_667L;
+            renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
+            try {
+                long release = VSYNC_NS + 3_000_000L;
+                long first = VSYNC_NS + 2 * interval - interval / 2;
+                assertEquals(first, releaseSmoothOutput(renderer, 0, release));
+                assertEquals("first available refresh", release, renderer.frameLatencyStats.lastCaptureSubmitNs);
+                long second = release + 1_000_000L;
+                assertEquals(first + interval, releaseSmoothOutput(renderer, 1, second));
+                assertEquals("one extra refresh", second + interval, renderer.frameLatencyStats.lastCaptureSubmitNs);
+                assertEquals("the third frame shares the second's refresh", first + interval,
+                        releaseSmoothOutput(renderer, 2, release + 2_000_000L));
+                assertEquals("a later frame resumes at the first available refresh", first + 5 * interval,
+                        releaseSmoothOutput(renderer, 3, release + 5 * interval));
+            } finally {
+                renderer.videoDecoder.release();
+            }
+        }
+    }
+
+    /** The codec receives a timestamp at 1:1 and 2:1, and an immediate release above the screen rate. */
+    @Test public void smoothestReleasesTheFrameStampedForItsTurn() throws Exception {
         long interval = 8_333_333L;
         try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
-            for (int fps : new int[] {60, 120}) {
-                MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
-                PreferenceConfiguration prefs = ReflectionHelpers.getField(renderer, "prefs");
-                prefs.framePacing = PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS;
+            for (int fps : new int[] {60, 120, 144}) {
+                MediaCodecDecoderRenderer renderer = smoothRenderer(controller.get(), interval);
+                renderer.refreshSlotsEnabled = true;
                 renderer.setStreamFrameRateMilliHz(fps * 1000);
-                ReflectionHelpers.setField(renderer, "outputHasArrSupport", false);
-                long vsyncNs = System.nanoTime();
-                ReflectionHelpers.setField(renderer, "vsyncTimeNs", vsyncNs);
-                ReflectionHelpers.setField(renderer, "vsyncIntervalNs", interval);
-                ReflectionHelpers.setField(renderer, "vsyncPresentationDeadlineNs", DEADLINE_NS);
-                OneFrameCodec.renderer = renderer;
-                OneFrameCodec.stats = ReflectionHelpers.getField(renderer, "frameLatencyStats");
-                OneFrameCodec.dequeues = OneFrameCodec.dropped = 0;
-                OneFrameCodec.releasedAtNs = OneFrameCodec.dueNs = -1;
-                MediaCodec codec;
+                renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
                 try {
-                    codec = MediaCodec.createDecoderByType("video/avc");
-                } catch (java.io.IOException e) {
-                    throw new AssertionError(e);
-                }
-                try {
-                    ReflectionHelpers.setField(renderer, "videoDecoder", codec);
-                    long beforeReleaseNs = System.nanoTime();
-                    ReflectionHelpers.callInstanceMethod(renderer, "releaseNewestOutput",
-                            ReflectionHelpers.ClassParameter.from(int.class, 0),
-                            ReflectionHelpers.ClassParameter.from(long.class, 1L),
-                            ReflectionHelpers.ClassParameter.from(MediaCodec.BufferInfo.class, new MediaCodec.BufferInfo()),
-                            ReflectionHelpers.ClassParameter.from(long.class, android.os.SystemClock.elapsedRealtimeNanos()));
-                    assertEquals(0, OneFrameCodec.dropped);
+                    long release = VSYNC_NS + 3_000_000L;
+                    long expected = fps > 120 ? release : VSYNC_NS + interval - interval / 2;
+                    assertEquals(fps + " fps on 120 Hz", expected, releaseSmoothOutput(renderer, 0, release));
                     if (fps == 120) {
-                        assertEquals("at the screen's rate: no time", 0L, OneFrameCodec.dueNs);
-                    } else {
-                        long dueNs = OneFrameCodec.dueNs;
-                        assertTrue("stamped " + dueNs, dueNs > 0);
-                        assertEquals("half a refresh ahead of a refresh", 0,
-                                Math.floorMod(dueNs + interval / 2 - vsyncNs, interval));
-                        // Compare against pre-call nanoTime so a >2 ms JVM/GC pause between
-                        // smoothDisplayNs(nowNs) and OneFrameCodec.releaseOutputBuffer cannot flake.
-                        assertTrue("for a refresh to come", dueNs + interval / 2 > beforeReleaseNs);
+                        renderer.refreshSlotsEnabled = false;
+                        assertEquals("debug switch restores untimed release", 0L,
+                                releaseSmoothOutput(renderer, 1, release + interval));
                     }
                 } finally {
-                    ReflectionHelpers.setField(renderer, "stopping", true);
-                    codec.release();
+                    renderer.videoDecoder.release();
                 }
             }
         }
+    }
+
+    private static long releaseSmoothOutput(MediaCodecDecoderRenderer renderer, int index, long nowNs) {
+        renderer.testClockNs = nowNs;
+        long ptsUs = index + 1L;
+        long inputNs = nowNs - 1_000_000L;
+        renderer.frameLatencyStats.onDecoderInput(index + 1, ptsUs, inputNs, inputNs, inputNs, (char) 0);
+        renderer.frameLatencyStats.onDecoderOutput(index, ptsUs, nowNs);
+        renderer.numFramesIn = renderer.numFramesOut = index + 1;
+        OneFrameCodec.dequeues = 1; // No newer output to poll.
+        OneFrameCodec.dropped = 0;
+        OneFrameCodec.dueNs = -1;
+        renderer.framePresenter.releaseNewestOutput(index, ptsUs, new MediaCodec.BufferInfo(), nowNs);
+        assertEquals(0, OneFrameCodec.dropped);
+        return OneFrameCodec.dueNs;
     }
 
     /**
