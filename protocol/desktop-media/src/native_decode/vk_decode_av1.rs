@@ -147,8 +147,14 @@ pub enum VkAv1DecodeError {
     /// A Vulkan call failed.
     Vulkan(vk::Result),
     /// Session parameters this phase refuses (not 8-/10-bit 4:2:0, unmirrored
-    /// fields a struct needs, sequence change).
+    /// fields a struct needs).
     BadParams(&'static str),
+    /// The picture's sequence identity differs from the session's open-time
+    /// sequence: a fresh session would accept this picture. Kept distinct from
+    /// [`Self::BadParams`] so the pipeline can classify a rebuild without
+    /// matching on the message text; the Display text is the same refusal
+    /// wording `BadParams` carried.
+    ParameterChange(&'static str),
     /// A picture (a reference name, or a `show_existing_frame`'s
     /// `frame_to_show_map_idx`) names an AV1 slot this session never
     /// refreshed: the access unit carrying it was dropped or never decoded.
@@ -175,7 +181,9 @@ impl fmt::Display for VkAv1DecodeError {
         match self {
             Self::Unsupported(why) => write!(f, "unsupported: {why}"),
             Self::Vulkan(result) => write!(f, "Vulkan call failed: {result}"),
-            Self::BadParams(why) => write!(f, "session parameters refused: {why}"),
+            Self::BadParams(why) | Self::ParameterChange(why) => {
+                write!(f, "session parameters refused: {why}")
+            }
             Self::MissingReference => write!(
                 f,
                 "a referenced AV1 slot was never refreshed in this session \
@@ -211,6 +219,7 @@ impl From<VkDecodeError> for VkAv1DecodeError {
             VkDecodeError::Parse(error) => Self::Unsupported(error.to_string()),
             VkDecodeError::Dpb(_) => Self::DpbExhausted,
             VkDecodeError::BadParams(why) => Self::BadParams(why),
+            VkDecodeError::ParameterChange(why) => Self::ParameterChange(why),
             VkDecodeError::PipelineFull => Self::PipelineFull,
             VkDecodeError::Timeout => Self::Timeout,
             VkDecodeError::FenceTimeout => Self::FenceTimeout,
@@ -2652,8 +2661,10 @@ impl Session {
     /// post-wait refresh observed.
     pub fn decode_picture(&mut self, au: &[u8], info: &Av1PictureInfo) -> Result<DecodedPicture> {
         if info.params != self.seq_params {
-            return bad("sequence parameter change needs a new video session \
-                 (this phase opens one per AV1 sequence)");
+            return Err(VkAv1DecodeError::ParameterChange(
+                "sequence parameter change needs a new video session \
+                 (this phase opens one per AV1 sequence)",
+            ));
         }
         // Show-existing pictures are never submitted (no tile data, no std
         // show flag): present the referenced DPB slot again through the

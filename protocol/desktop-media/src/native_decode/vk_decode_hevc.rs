@@ -12,7 +12,7 @@
 //! 10-bit 4:2:0 Main10 (the two-plane `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`
 //! image, sampled as `R16`/`R16G16` planes; other depths and chroma are refused here
 //! and at the rung, not copied), one SPS/PPS/VPS set
-//! per session (a parameter-set change is `BadParams`, as in the H.264 path), and
+//! per session (a parameter-set change is `ParameterChange`, as in the H.264 path), and
 //! distinct output images only (coincident DPB output cannot be leased).
 //!
 //! Audit notes against the Phase 1 mirrors (`types.rs`) and ash 0.38's `Std*` structs:
@@ -123,8 +123,14 @@ pub enum VkHevcDecodeError {
     /// A Vulkan call failed.
     Vulkan(vk::Result),
     /// Session parameters this phase refuses (not 8-/10-bit 4:2:0, unmirrored fields a
-    /// struct needs, parameter-set change).
+    /// struct needs).
     BadParams(&'static str),
+    /// The picture's parameter-set fingerprint differs from the session's
+    /// open-time fingerprint (a VPS/PPS/SPS redefinition): a fresh session
+    /// would accept this picture. Kept distinct from [`Self::BadParams`] so the
+    /// pipeline can classify a rebuild without matching on the message text;
+    /// the Display text is the same refusal wording `BadParams` carried.
+    ParameterChange(&'static str),
     /// Every output image is leased to a presenter-held picture: the caller drops this
     /// access unit (counted) and retries with the next one. Nothing was decoded or
     /// marked in the POC table.
@@ -148,7 +154,9 @@ impl fmt::Display for VkHevcDecodeError {
         match self {
             Self::Unsupported(why) => write!(f, "unsupported: {why}"),
             Self::Vulkan(result) => write!(f, "Vulkan call failed: {result}"),
-            Self::BadParams(why) => write!(f, "session parameters refused: {why}"),
+            Self::BadParams(why) | Self::ParameterChange(why) => {
+                write!(f, "session parameters refused: {why}")
+            }
             Self::PipelineFull => write!(f, "every output image is leased to a shown picture"),
             Self::Timeout => write!(f, "timeline semaphore wait timed out after {WAIT:?}"),
             Self::FenceTimeout => write!(f, "submission fence wait timed out after {WAIT:?}"),
@@ -185,6 +193,7 @@ impl From<VkDecodeError> for VkHevcDecodeError {
             VkDecodeError::Parse(error) => Self::Unsupported(error.to_string()),
             VkDecodeError::Dpb(_) => Self::DpbExhausted,
             VkDecodeError::BadParams(why) => Self::BadParams(why),
+            VkDecodeError::ParameterChange(why) => Self::ParameterChange(why),
             VkDecodeError::PipelineFull => Self::PipelineFull,
             VkDecodeError::Timeout => Self::Timeout,
             VkDecodeError::FenceTimeout => Self::FenceTimeout,
@@ -3497,7 +3506,9 @@ impl Session {
         // `HevcSessionFingerprint`); the refusal names the set that changed.
         let fingerprint = session_fingerprint(&info.params);
         if fingerprint != self.fingerprint {
-            return bad(self.fingerprint.refusal(&fingerprint));
+            return Err(VkHevcDecodeError::ParameterChange(
+                self.fingerprint.refusal(&fingerprint),
+            ));
         }
         let std_picture = build_std_picture_info(info, &self.poc_dpb)?;
         let refs = self.poc_dpb.resolve(info)?;

@@ -87,9 +87,15 @@ pub enum D3d12DecodeError {
     Parse(ParseError),
     /// The software DPB could not place the picture.
     Dpb(DpbError),
-    /// Session parameters this phase refuses (non-H.264, non-8-bit-4:2:0, field pictures,
-    /// parameter-set change).
+    /// Session parameters this phase refuses (non-H.264, non-8-bit-4:2:0, field pictures).
     BadParams(&'static str),
+    /// The picture's parameter identity differs from the session's open-time
+    /// identity (H.264 sizing, an HEVC parameter-set redefinition, or an AV1
+    /// sequence change): a fresh session would accept this picture. Kept
+    /// distinct from [`Self::BadParams`] so the pipeline can classify a rebuild
+    /// without matching on the message text; the Display text is the same
+    /// refusal wording `BadParams` carried.
+    ParameterChange(&'static str),
     /// Every transient output resource is leased to a shown picture: decoding this access unit
     /// would overwrite a picture still on screen, so the caller drops it. Nothing was marked
     /// — but the dropped access unit may have been a reference picture the DPB never saw
@@ -124,7 +130,9 @@ impl fmt::Display for D3d12DecodeError {
             Self::Windows(why) => write!(f, "windows/d3d12 call failed: {why}"),
             Self::Parse(error) => write!(f, "access unit parse failed: {error}"),
             Self::Dpb(error) => write!(f, "DPB placement failed: {error}"),
-            Self::BadParams(why) => write!(f, "session parameters refused: {why}"),
+            Self::BadParams(why) | Self::ParameterChange(why) => {
+                write!(f, "session parameters refused: {why}")
+            }
             Self::PipelineFull => write!(f, "every output resource is leased to a shown picture"),
             Self::Poisoned => write!(
                 f,
@@ -1818,7 +1826,7 @@ impl SessionSizing {
     /// Refuses `params` when any sizing parameter differs from the open-time ones.
     pub fn check(&self, params: &CodecParams) -> Result<()> {
         if Self::from_params(params)? != *self {
-            return Err(D3d12DecodeError::BadParams(
+            return Err(D3d12DecodeError::ParameterChange(
                 "parameter-set sizing change needs a new D3D12VA session \
                  (codec / bit depth / chroma / coded size / max_num_ref_frames / \
                   log2_max_frame_num changed)",
@@ -1884,6 +1892,7 @@ fn hevc_error(error: VkHevcDecodeError) -> D3d12DecodeError {
         VkHevcDecodeError::MissingReference(_) => D3d12DecodeError::MissingReference,
         VkHevcDecodeError::DpbExhausted => D3d12DecodeError::ReferenceEvicted,
         VkHevcDecodeError::BadParams(why) => D3d12DecodeError::BadParams(why),
+        VkHevcDecodeError::ParameterChange(why) => D3d12DecodeError::ParameterChange(why),
         other => D3d12DecodeError::Unsupported(other.to_string()),
     }
 }
@@ -1917,6 +1926,7 @@ fn av1_error(error: VkAv1DecodeError) -> D3d12DecodeError {
         VkAv1DecodeError::DpbExhausted => D3d12DecodeError::ReferenceEvicted,
         VkAv1DecodeError::MissingReference => D3d12DecodeError::MissingReference,
         VkAv1DecodeError::BadParams(why) => D3d12DecodeError::BadParams(why),
+        VkAv1DecodeError::ParameterChange(why) => D3d12DecodeError::ParameterChange(why),
         other => D3d12DecodeError::Unsupported(other.to_string()),
     }
 }
@@ -3341,7 +3351,7 @@ mod session_impl {
                 ));
             };
             if info.params != *params.as_ref() {
-                return Err(D3d12DecodeError::BadParams(
+                return Err(D3d12DecodeError::ParameterChange(
                     "HEVC parameter-set change needs a new D3D12VA session (the SPS/PPS \
                      sizing, DPB bound or depth differs from open)",
                 ));
@@ -3459,7 +3469,7 @@ mod session_impl {
                 ));
             };
             if info.params != *params.as_ref() {
-                return Err(D3d12DecodeError::BadParams(
+                return Err(D3d12DecodeError::ParameterChange(
                     "AV1 sequence parameter change needs a new D3D12VA session",
                 ));
             }
@@ -5115,9 +5125,17 @@ mod tests {
         assert!(
             matches!(
                 sizing.check(&wider.params),
-                Err(D3d12DecodeError::BadParams(_))
+                Err(D3d12DecodeError::ParameterChange(_))
             ),
-            "same ids, wider coded size: refused"
+            "same ids, wider coded size: refused as a parameter change"
+        );
+        assert!(
+            sizing
+                .check(&wider.params)
+                .unwrap_err()
+                .to_string()
+                .contains("parameter-set sizing change"),
+            "the typed refusal keeps the session's message text"
         );
         let mut more_refs = info.clone();
         more_refs.params.max_num_ref_frames += 1;
@@ -6234,6 +6252,10 @@ mod tests {
         assert!(matches!(
             av1_error(VkAv1DecodeError::BadParams("why")),
             D3d12DecodeError::BadParams("why")
+        ));
+        assert!(matches!(
+            av1_error(VkAv1DecodeError::ParameterChange("changed")),
+            D3d12DecodeError::ParameterChange("changed")
         ));
         assert!(matches!(
             av1_error(VkAv1DecodeError::Unsupported("nope".into())),

@@ -494,8 +494,14 @@ pub enum VkDecodeError {
     Parse(ParseError),
     /// The software DPB could not place the picture.
     Dpb(DpbError),
-    /// Session parameters this phase refuses (non-H.264, not 8-/10-bit 4:2:0, parameter-set change).
+    /// Session parameters this phase refuses (non-H.264, not 8-/10-bit 4:2:0).
     BadParams(&'static str),
+    /// The picture's parameter-set identity differs from the session's open-time
+    /// set (new SPS/PPS ids, or new contents under the same ids): a fresh session
+    /// would accept this picture. Kept distinct from [`Self::BadParams`] so the
+    /// pipeline can classify a rebuild without matching on the message text;
+    /// the Display text is the same refusal wording `BadParams` carried.
+    ParameterChange(&'static str),
     /// Every output image is leased to a presenter-held picture: decoding this access unit
     /// would overwrite a picture still on screen, so the caller drops it and retries with the
     /// next one (the pipeline's replaced-count semantics). Nothing was decoded or marked in
@@ -523,7 +529,9 @@ impl fmt::Display for VkDecodeError {
             Self::Vulkan(result) => write!(f, "Vulkan call failed: {result}"),
             Self::Parse(error) => write!(f, "access unit parse failed: {error}"),
             Self::Dpb(error) => write!(f, "DPB placement failed: {error}"),
-            Self::BadParams(why) => write!(f, "session parameters refused: {why}"),
+            Self::BadParams(why) | Self::ParameterChange(why) => {
+                write!(f, "session parameters refused: {why}")
+            }
             Self::PipelineFull => {
                 write!(f, "every output image is leased to a shown picture")
             }
@@ -3186,12 +3194,12 @@ impl Session {
             "picture carries no H.264 session parameters",
         ))?;
         if h264.sps_id != self.sps_id || h264.pps_id != self.pps_id {
-            return Err(VkDecodeError::BadParams(
+            return Err(VkDecodeError::ParameterChange(
                 "parameter-set change needs a new video session (Phase 2 opens one per SPS/PPS)",
             ));
         }
         if !same_opened_params(&self.opened_params, &info.params) {
-            return Err(VkDecodeError::BadParams(
+            return Err(VkDecodeError::ParameterChange(
                 "parameter-set content changed under the same SPS/PPS ids (dimensions, \
                  cropping, depths, scaling lists or VUI differ from the opened set); \
                  a new video session is needed",
