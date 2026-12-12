@@ -3,9 +3,12 @@
 //! the UI thread through [`Shared`].
 
 use std::collections::VecDeque;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use std::ffi::OsStr;
+use std::sync::Arc;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// Monotonic generation bumped whenever a video decoder (or `DecodeBridge`) is rebuilt or
 /// replaced so presentation passes (`Direct`, `PlanesPass`) drop stale COM texture caches at once.
@@ -70,11 +73,13 @@ fn pyrowave_gpu_failed(error: &dyn std::fmt::Display) -> Notice {
 }
 
 /// The environment override for the native decoder rungs: exact values `"1"` and `"0"` only.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(super) const NATIVE_DECODER_ENVIRONMENT: &str = "NIGHTJAR_NATIVE_DECODER";
 
 /// The environment's say on the native rungs, tri-state: `"1"` forces them on, `"0"` forces
 /// them off, and anything else (unset, empty, or any other value) leaves the choice to the
 /// `native_decoders` setting. Pure so the mapping tests on any host.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(super) fn native_env_override(value: Option<&OsStr>) -> Option<bool> {
     match value {
         Some(value) if value == OsStr::new("1") => Some(true),
@@ -86,6 +91,7 @@ pub(super) fn native_env_override(value: Option<&OsStr>) -> Option<bool> {
 /// Runs `read` at most once across calls sharing `cell` and returns the cached value
 /// thereafter: the pure core of the environment override's caching, testable with a counting
 /// source. Only the environment part is cached; the setting resolves per stream.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn native_env_cached(cell: &OnceLock<Option<bool>>, read: impl FnOnce() -> Option<bool>) -> Option<bool> {
     *cell.get_or_init(read)
 }
@@ -93,6 +99,7 @@ fn native_env_cached(cell: &OnceLock<Option<bool>>, read: impl FnOnce() -> Optio
 /// The process's cached environment override for the native rungs (read once, like the old
 /// env-only switch): `Some(true)`/`Some(false)` force the rungs on/off, `None` defers to
 /// the setting.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn native_env_override_cached() -> Option<bool> {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     native_env_cached(&OVERRIDE, || {
@@ -102,11 +109,13 @@ fn native_env_override_cached() -> Option<bool> {
 
 /// One stream's native-rung verdict: the environment override when it speaks, else the
 /// `native_decoders` setting the decoder was built with.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(super) fn resolve_native_decoders(env_override: Option<bool>, setting: bool) -> bool {
     env_override.unwrap_or(setting)
 }
 
 /// Whether the native rungs may open for a stream built with `setting` (`Decoder::native_decoders`).
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(super) fn native_decoders_enabled(setting: bool) -> bool {
     resolve_native_decoders(native_env_override_cached(), setting)
 }
@@ -140,6 +149,7 @@ pub(super) enum RebuildKind {
 /// reconfigures at every IDR (resolution/format switching at each keyframe)
 /// is served by rebuilds that succeed — capping successes would re-break
 /// exactly that stream. The rebuild count is kept for the log line instead.
+#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
 pub(super) fn rebuild_decision(kind: RebuildKind, is_keyframe: bool) -> bool {
     kind == RebuildKind::ParameterChange && is_keyframe
 }
