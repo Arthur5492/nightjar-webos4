@@ -36,6 +36,11 @@ cros-codecs = "=0.0.6"
 # its default features (asm, bitdepth_8, bitdepth_16) are kept, so 8- and
 # 10-bit decoding both work. The x86 asm kernels build with nasm.
 rav1d = "=1.1.0"
+# Software H.264 floor (media/sw_h264.rs): the openh264 crate's default `source`
+# feature compiles the bundled Cisco OpenH264 C++ from source (cc + nasm-rs when
+# nasm is on PATH, ~2x faster with it; never the `libloading` prebuilt binary).
+# Pinned: 0.9.10 is the current release.
+openh264 = "=0.9.10"
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 rusb = { version = "0.9", features = ["vendored"] }
