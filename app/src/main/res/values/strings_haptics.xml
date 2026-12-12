@@ -34,7 +34,7 @@
         <item>both</item>
     </string-array>
     <string name="title_seekbar_audio_haptics_intensity">Audio-to-haptics intensity</string>
-    <string name="summary_seekbar_audio_haptics_intensity">Scales vibration strength from 10% to 200%.</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">Scales vibration strength from 10% to 200%.</string>
     <string name="title_seekbar_audio_haptics_noise_gate">Audio-to-haptics noise gate</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">Ignores quiet background audio below this threshold so dialogue and ambience stay calm.</string>
     <string name="stream_audio_haptics_menu">Audio-to-haptics</string>
