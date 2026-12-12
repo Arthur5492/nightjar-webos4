@@ -262,6 +262,24 @@ impl CachedImport {
                 vulkan.modifier_plan(format, modifier, false).map_err(|why| format!("layer {index}: {why}"))?;
                 vulkan.check_importable(format, modifier, vk::ImageUsageFlags::TRANSFER_SRC)?;
                 let (w, h) = layer_extent(index, width, height);
+                // Shown by the mapped-VAAPI test (`stream::vulkan_tests_unix`): the descriptor
+                // values this image is created from, against FFmpeg's
+                // `vulkan_map_from_drm_frame_desc`, which receives the same numbers.
+                #[cfg(test)]
+                eprintln!(
+                    "nightjar-diag: VAAPI import layer {index}: descriptor num_objects={} num_layers={} layer.object_index[0]={} offset={} pitch={} object.fd={} object.size={} layer_modifier={modifier:#x} objects0_modifier={:#x} vk_format={} extent={w}x{h} layout_offset={} row_pitch={} sampled={sampled} usage={usage:?}",
+                    descriptor.num_objects,
+                    descriptor.num_layers,
+                    descriptor.layers[index].object_index[0],
+                    descriptor.layers[index].offset[0],
+                    descriptor.layers[index].pitch[0],
+                    descriptor.objects[object].fd,
+                    descriptor.objects[object].size,
+                    descriptor.objects[0].drm_format_modifier,
+                    format.as_raw(),
+                    layout.offset,
+                    layout.row_pitch,
+                );
                 let layouts = [layout];
                 let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
                     .drm_format_modifier(modifier)
@@ -330,6 +348,16 @@ impl CachedImport {
                 device
                     .bind_image_memory(image, memory, 0)
                     .map_err(|e| format!("layer {index}'s imported memory cannot be bound ({e})"))?;
+                #[cfg(test)]
+                eprintln!(
+                    "nightjar-diag: VAAPI import layer {index}: allocation_size={} memory_type={kind} types={:?} fd_type_bits={:#x} image_type_bits={:#x} dedicated_prefers={} dedicated_requires={}",
+                    requirements.size,
+                    vulkan.memory_types[kind as usize],
+                    fd_properties.memory_type_bits,
+                    requirements.memory_type_bits,
+                    dedicated.prefers_dedicated_allocation != vk::FALSE,
+                    dedicated.requires_dedicated_allocation != vk::FALSE,
+                );
 
                 let mut timeline = vk::SemaphoreTypeCreateInfo::default()
                     .semaphore_type(vk::SemaphoreType::TIMELINE)
@@ -638,5 +666,150 @@ unsafe fn lend(target: *mut AVFrame, source: *const AVFrame, frames: *mut AVBuff
             return Err("FFmpeg cannot reference the Vulkan frames context".into());
         }
         Ok(())
+    }
+}
+
+/// Test-only: copies plane 0 of `import`'s image straight to a tightly packed host buffer
+/// (`width` samples a row, 1 or 2 bytes a sample), bypassing the presenter's plane copy and
+/// draw, so `stream::vulkan_tests_unix` can tell a wrong import layout from wrong pixels
+/// downstream of it. The image is acquired and released back to VA-API as the presenter's copy
+/// acquires and releases it (`sample_state::acquire`/`release`), and the frame's stored layout
+/// is left at the release's GENERAL, across the fence wait. The AVVkFrame semaphores are not
+/// touched: the surface was synced on export and this runs on the test's thread.
+#[cfg(test)]
+pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten_bit: bool) -> Result<Vec<u8>, String> {
+    use ash::vk::Handle;
+    // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device and `import`'s
+    // picture is not being copied or sampled concurrently (the mapped test's own thread).
+    unsafe {
+        let sdl = SdlVulkan::of_device(gpu)?;
+        let instance = ash::Instance::load(
+            &ash::StaticFn {
+                get_instance_proc_addr: zero_copy::get_instance_proc_addr()?,
+            },
+            sdl.instance,
+        );
+        let device = ash::Device::load(instance.fp_v1_0(), sdl.device);
+        let (width, height) = import.size();
+        let row_bytes = width as usize * if ten_bit { 2 } else { 1 };
+        let size = row_bytes * height as usize;
+        let now = frame_now(import.0.frame);
+        let image = now.img[0];
+        if image == vk::Image::null() {
+            return Err("the import has no plane-0 image".into());
+        }
+        let external = now.queue_family[0] == vk::QUEUE_FAMILY_EXTERNAL;
+        let (src_queue, dst_queue) = if external {
+            (vk::QUEUE_FAMILY_EXTERNAL, sdl.family)
+        } else {
+            (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+        };
+        let after_layout = if external { vk::ImageLayout::GENERAL } else { vk::ImageLayout::TRANSFER_SRC_OPTIMAL };
+        let pool = device
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(sdl.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .map_err(|e| format!("a diagnostic command pool cannot be created ({e})"))?;
+        let commands = device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+            )
+            .map_err(|e| format!("a diagnostic command buffer cannot be allocated ({e})"))?[0];
+        let fence = device
+            .create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)
+            .map_err(|e| format!("a diagnostic fence cannot be created ({e})"))?;
+        let buffer = device
+            .create_buffer(
+                &vk::BufferCreateInfo::default().size(size as u64).usage(vk::BufferUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+            .map_err(|e| format!("a diagnostic staging buffer cannot be created ({e})"))?;
+        let requirements = device.get_buffer_memory_requirements(buffer);
+        let memory_types = instance.get_physical_device_memory_properties(sdl.physical_device);
+        let usable = |index: &usize| requirements.memory_type_bits & (1 << index) != 0;
+        let kind = (0..memory_types.memory_type_count as usize)
+            .filter(usable)
+            .find(|&index| {
+                memory_types.memory_types[index]
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
+            })
+            .ok_or("no host-visible coherent memory type holds the diagnostic staging buffer")?;
+        let memory = device
+            .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind as u32), None)
+            .map_err(|e| format!("diagnostic staging memory cannot be allocated ({e})"))?;
+        device.bind_buffer_memory(buffer, memory, 0).map_err(|e| format!("diagnostic staging memory cannot be bound ({e})"))?;
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        device.wait_for_fences(&[fence], true, COPY_WAIT.as_nanos() as u64).map_err(|e| format!("waiting for the diagnostic fence failed ({e})"))?;
+        device.reset_fences(&[fence]).map_err(|e| format!("the diagnostic fence cannot be reset ({e})"))?;
+        device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty()).map_err(|e| format!("the diagnostic command buffer cannot be reset ({e})"))?;
+        device
+            .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+            .map_err(|e| format!("the diagnostic command buffer cannot be begun ({e})"))?;
+        device.cmd_pipeline_barrier2(
+            commands,
+            &vk::DependencyInfo::default().image_memory_barriers(&[vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(now.access[0])
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(now.layout[0])
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(src_queue)
+                .dst_queue_family_index(dst_queue)
+                .image(image)
+                .subresource_range(range)]),
+        );
+        device.cmd_copy_image_to_buffer(
+            commands,
+            image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            buffer,
+            &[vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D { width, height, depth: 1 })],
+        );
+        device.cmd_pipeline_barrier2(
+            commands,
+            &vk::DependencyInfo::default().image_memory_barriers(&[vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+                .dst_access_mask(vk::AccessFlags2::NONE)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(after_layout)
+                .src_queue_family_index(dst_queue)
+                .dst_queue_family_index(src_queue)
+                .image(image)
+                .subresource_range(range)]),
+        );
+        device.end_command_buffer(commands).map_err(|e| format!("the diagnostic command buffer cannot be ended ({e})"))?;
+        let submit = vk::SubmitInfo::default().command_buffers(&[commands]);
+        SDL_LockMutex(sdl.lock);
+        let submitted = device.queue_submit(sdl.queue, &[submit], fence);
+        SDL_UnlockMutex(sdl.lock);
+        submitted.map_err(|e| format!("the diagnostic copy cannot be submitted ({e})"))?;
+        device.wait_for_fences(&[fence], true, COPY_WAIT.as_nanos() as u64).map_err(|e| format!("the diagnostic copy did not finish ({e})"))?;
+        frame_fields(import.0.frame).layout[0] = after_layout;
+        let mapped = device.map_memory(memory, 0, size as u64, vk::MemoryMapFlags::empty()).map_err(|e| format!("diagnostic staging memory cannot be mapped ({e})"))?;
+        let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
+        device.unmap_memory(memory);
+        device.free_memory(memory, None);
+        device.destroy_buffer(buffer, None);
+        device.destroy_fence(fence, None);
+        device.destroy_command_pool(pool, None);
+        Ok(bytes)
     }
 }

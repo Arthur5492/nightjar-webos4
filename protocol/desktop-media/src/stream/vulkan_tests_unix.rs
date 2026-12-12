@@ -589,6 +589,115 @@ fn mapped_vaapi(rig: &Rig, case: &Case, look: Look) -> Result<(VideoDecoder, med
     Ok((decoder, frame))
 }
 
+/// Diagnostic only (prints, no assert): copies plane 0 of `frame`'s imported VkImage straight to
+/// host memory (`vulkan_video::diagnostic_plane0`, bypassing the presenter's copy and draw) and
+/// compares its rows with the software decoder's plane 0 of the same fixture, so the next NUC run
+/// can tell a wrong import layout (descriptor printed at import creation in
+/// `vulkan_video::imports`) from wrong pixels made downstream of a correct one.
+#[cfg(target_os = "linux")]
+fn diagnostic_mapped_plane0(rig: &Rig, frame: &media::Frame, case: &Case, look: Look) {
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().take(128).map(|byte| format!("{byte:02x}")).collect()
+    }
+    fn row_hash(row: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in row {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+    let Some(raw) = frame.raw_ptr() else {
+        println!("{}: diagnostic: the mapped picture has no AVFrame", case.name);
+        return;
+    };
+    // SAFETY: `raw` is the mapped test's live Vulkan picture, owned by `frame`.
+    let Some(import) = (unsafe { crate::vulkan_video::import_of(raw) }) else {
+        println!("{}: diagnostic: the mapped picture is not one of the kept VAAPI imports", case.name);
+        return;
+    };
+    println!(
+        "{}: diagnostic: mapped import size={:?} sampled={}",
+        case.name,
+        import.size(),
+        import.sampled()
+    );
+    let gpu: *mut SDL_GPUDevice = rig.device().cast();
+    // SAFETY: `gpu` is the rig's live renderer device; nothing else uses the picture here.
+    let mapped = match unsafe { crate::vulkan_video::diagnostic_plane0(&import, gpu, case.ten) } {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            println!("{}: diagnostic: plane 0 cannot be copied to host memory: {error}", case.name);
+            return;
+        }
+    };
+    let (_decoder, software) = match decode(case, Hardware::None, look) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            println!("{}: diagnostic: the software picture cannot be decoded: {error}", case.name);
+            return;
+        }
+    };
+    let Some(raw_software) = software.raw_ptr() else {
+        println!("{}: diagnostic: the software picture has no AVFrame", case.name);
+        return;
+    };
+    let row_bytes = case.size as usize * if case.ten { 2 } else { 1 };
+    let height = case.size as usize;
+    // SAFETY: `raw_software` is the live software picture owned by `software`, kept alive here.
+    let (data, linesize) = unsafe { ((*raw_software).data[0], (*raw_software).linesize[0]) };
+    if data.is_null() || linesize <= 0 || mapped.len() < row_bytes * height {
+        println!(
+            "{}: diagnostic: unusable software plane 0 (data {data:p}, linesize {linesize}) or mapped copy ({} bytes)",
+            case.name,
+            mapped.len()
+        );
+        return;
+    }
+    let software_rows: Vec<Vec<u8>> = (0..height)
+        .map(|y| {
+            // SAFETY: Row `y` of a `case.size`-high picture at its linesize; read within the call.
+            unsafe { std::slice::from_raw_parts(data.add(y * linesize as usize), row_bytes) }.to_vec()
+        })
+        .collect();
+    let mut matches = 0usize;
+    let mut first_mismatch: Option<usize> = None;
+    for (y, software_row) in software_rows.iter().enumerate() {
+        let mapped_row = &mapped[y * row_bytes..(y + 1) * row_bytes];
+        if mapped_row == software_row.as_slice() {
+            matches += 1;
+        } else if first_mismatch.is_none() {
+            first_mismatch = Some(y);
+        }
+    }
+    println!(
+        "{}: diagnostic: imported plane 0 rows matching software plane 0: {matches}/{height} (first mismatch row {first_mismatch:?})",
+        case.name
+    );
+    if height > 0 {
+        let mapped_row = &mapped[..row_bytes];
+        println!(
+            "{}: diagnostic: plane 0 row 0 hash {:#018x} software {:#018x}",
+            case.name,
+            row_hash(mapped_row),
+            row_hash(&software_rows[0])
+        );
+        println!("{}: diagnostic: plane 0 row 0 first 128 bytes: {}", case.name, hex(mapped_row));
+        println!("{}: diagnostic: software row 0 first 128 bytes: {}", case.name, hex(&software_rows[0]));
+    }
+    if let Some(y) = first_mismatch {
+        let mapped_row = &mapped[y * row_bytes..(y + 1) * row_bytes];
+        println!(
+            "{}: diagnostic: plane 0 row {y} hash {:#018x} software {:#018x}",
+            case.name,
+            row_hash(mapped_row),
+            row_hash(&software_rows[y])
+        );
+        println!("{}: diagnostic: plane 0 row {y} first 128 bytes: {}", case.name, hex(mapped_row));
+        println!("{}: diagnostic: software row {y} first 128 bytes: {}", case.name, hex(&software_rows[y]));
+    }
+}
+
 /// More mapped VAAPI pictures than the decoder's pool has surfaces, from one decoder through one
 /// texture as in a stream: each surface's DMA-BUFs are imported into Vulkan once and kept, its
 /// later pictures copied from the kept images (acquired from VA-API and released back to it each
@@ -636,6 +745,9 @@ fn a_sequence_of_mapped_vaapi_pictures_reuses_each_surfaces_import_and_stays_the
                 "{} picture {round}: not a mapped Vulkan picture (the map failed and went through memory)",
                 case.name
             );
+            if round == 0 {
+                diagnostic_mapped_plane0(&rig, &frame, case, look);
+            }
             let (max, rms, mean) = compare(
                 &software,
                 &present(&rig, &mut texture, &decoded(frame, case)),

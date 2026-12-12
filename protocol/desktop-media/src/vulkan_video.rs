@@ -80,6 +80,9 @@ pub use vaapi_cuda::{cuda_plan, same_gpu, CudaMap, VaapiMap};
 // Linux: `stream::vulkan_tests_unix` reads this test counter.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use vaapi_cuda::mapped_pictures;
+// Linux: `stream::vulkan_tests_unix` copies a mapped import's plane 0 straight to host memory.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use imports::{diagnostic_plane0, import_of};
 
 // Re-exports for existing `imports`, `sample`, `tests`, and `sample_tests` submodules (`use super::*`).
 #[cfg(target_os = "linux")]

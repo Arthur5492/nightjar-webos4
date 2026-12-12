@@ -166,6 +166,32 @@ mod modifier_import_tests {
         assert!(modifier_layer_import(0, Some(1), false, true, false).is_err(), "no transfer out of the image");
     }
 
+    /// `Descriptor` is handed to libva's `vaExportSurfaceHandle` as a
+    /// `VADRMPRIMESurfaceDescriptor` (va_drmcommon.h): the field order below is that struct's,
+    /// so a swapped `offset`/`pitch` (or a wrong layer stride) would silently read garbage
+    /// plane layouts where they are consumed (`layer_attributes`, `layer_layout`).
+    #[test]
+    fn descriptor_layout_is_va_drmcommon_s() {
+        use std::mem::offset_of;
+        assert_eq!(offset_of!(Object, fd), 0);
+        assert_eq!(offset_of!(Object, size), 4);
+        assert_eq!(offset_of!(Object, drm_format_modifier), 8);
+        assert_eq!(std::mem::size_of::<Object>(), 16);
+        assert_eq!(offset_of!(Layer, drm_format), 0);
+        assert_eq!(offset_of!(Layer, num_planes), 4);
+        assert_eq!(offset_of!(Layer, object_index), 8);
+        assert_eq!(offset_of!(Layer, offset), 24);
+        assert_eq!(offset_of!(Layer, pitch), 40);
+        assert_eq!(std::mem::size_of::<Layer>(), 56);
+        assert_eq!(offset_of!(Descriptor, fourcc), 0);
+        assert_eq!(offset_of!(Descriptor, width), 4);
+        assert_eq!(offset_of!(Descriptor, height), 8);
+        assert_eq!(offset_of!(Descriptor, num_objects), 12);
+        assert_eq!(offset_of!(Descriptor, objects), 16);
+        assert_eq!(offset_of!(Descriptor, num_layers), 80);
+        assert_eq!(offset_of!(Descriptor, layers), 84);
+    }
+
     #[test]
     fn modifier_layer_import_samples_only_where_verified() {
         assert_eq!(modifier_layer_import(0, Some(1), true, true, true).unwrap(), LayerImport::Sample, "linear, sampled, wanted");
