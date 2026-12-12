@@ -958,6 +958,38 @@ fn diagnostic_mapped_plane1_meta(rig: &Rig, frame: &media::Frame, case: &Case, l
         }
         Err(error) => println!("nightjar-diag2: {}: raw plane 1 cannot be read: {error}", case.name),
     }
+    // mmap ground truth: the object mapped directly, independent of pread (which
+    // fails ESPIPE on DMA-BUF fds) and of ANV's copy-out. Correct mmap bytes with a
+    // black/garbled ANV copy-out convict ANV's layout handling; mmap bytes already
+    // garbled convict the memory iHD wrote.
+    match import.diagnostic_mmap_plane(1, row_bytes, height) {
+        Ok(mmap_tight) => {
+            let mmap_scores = score_plane_strides(&mmap_tight, &software_flat, row_bytes, height);
+            let mmap_vs_anv = mmap_tight.iter().zip(mapped.iter()).filter(|(a, b)| a == b).count();
+            println!(
+                "nightjar-diag2: {}: mmap plane 1 ({} bytes): hash {:#018x} nonzero={} first 128 bytes: {}",
+                case.name,
+                mmap_tight.len(),
+                row_hash(&mmap_tight),
+                mmap_tight.iter().filter(|&&byte| byte != 0).count(),
+                hex(&mmap_tight)
+            );
+            println!(
+                "nightjar-diag2: {}: mmap plane 1 against software plane 1 ({} bytes): exact={} even_stride2={} byte_swapped={} row_stride{}_deinterleave={}; mmap vs ANV copy-out equal={}/{} (ANV exact above was {})",
+                case.name,
+                software_flat.len(),
+                mmap_scores.exact,
+                mmap_scores.even,
+                mmap_scores.byte_swapped,
+                row_bytes * 2,
+                mmap_scores.deinterleaved,
+                mmap_vs_anv,
+                mapped.len().min(mmap_tight.len()),
+                scores.exact,
+            );
+        }
+        Err(error) => println!("nightjar-diag2: {}: mmap plane 1 cannot be read: {error}", case.name),
+    }
     if let Some(&(plane1_offset, _)) = import.layouts().get(1) {
         match import.diagnostic_pread(plane1_offset, 256) {
             Ok(span) => println!(
@@ -991,6 +1023,20 @@ fn diagnostic_mapped_plane1_meta(rig: &Rig, frame: &media::Frame, case: &Case, l
                 hex(&raw0)
             ),
             Err(error) => println!("nightjar-diag2: {}: raw plane 0 cannot be read: {error}", case.name),
+        }
+        // mmap control, same read as plane 1 above: bit-perfect here with a garbled
+        // mmap plane 1 isolates the chroma plane's memory from the read path itself.
+        match import.diagnostic_mmap_plane(0, row0_bytes, height0) {
+            Ok(mmap0) => println!(
+                "nightjar-diag2: {}: mmap plane 0 against software plane 0: exact={}/{} hash {:#018x} nonzero={} first 128 bytes: {}",
+                case.name,
+                mmap0.iter().zip(software0_flat.iter()).filter(|(a, b)| a == b).count(),
+                software0_flat.len(),
+                row_hash(&mmap0),
+                mmap0.iter().filter(|&&byte| byte != 0).count(),
+                hex(&mmap0)
+            ),
+            Err(error) => println!("nightjar-diag2: {}: mmap plane 0 cannot be read: {error}", case.name),
         }
     }
 }
@@ -1066,6 +1112,53 @@ fn diagnostic_presenter_output(software: &[f32], mapped: &[f32], case: &Case) {
     println!("nightjar-diag2: {}: presenter software row 0 encoded first 128 bytes: {}", case.name, hex(&encode_row(&software[..row_floats])));
 }
 
+/// Diagnostic only (prints, no assert): hash-copies the SOURCE plane 0 the presenter is
+/// about to read — the import's one combined image at its `PLANE_0` aspect, acquired and
+/// released as the presenter's copy acquires and releases it (`vulkan_video::diagnostic_plane0`),
+/// immediately before the draw that follows in the test loop. Returns the image handle
+/// (against the presenter copy/acquire/wrap lines printed during the draw) and the
+/// whole-plane hash and nonzero count, for the trace table printed after the draw: a
+/// correct bound-source hash with a black presenter output convicts the draw's binding
+/// or the copy/sample read itself, a black bound-source hash convicts the state the
+/// presenter inherits, not its draw.
+#[cfg(target_os = "linux")]
+fn diagnostic_bound_source_before_draw(rig: &Rig, frame: &media::Frame, case: &Case) -> Option<(usize, u64, usize)> {
+    fn row_hash(row: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in row {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+    let raw = frame.raw_ptr()?;
+    // SAFETY: `raw` is the mapped test's live Vulkan picture, owned by `frame`.
+    let import = unsafe { crate::vulkan_video::import_of(raw) }?;
+    let gpu: *mut SDL_GPUDevice = rig.device().cast();
+    // SAFETY: `gpu` is the rig's live renderer device; nothing else uses the picture here.
+    let bytes = match unsafe { crate::vulkan_video::diagnostic_plane0(&import, gpu, case.ten, 0) } {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            println!("nightjar-diag2: {}: presenter trace: bound source plane 0 cannot be copied before the draw: {error}", case.name);
+            return None;
+        }
+    };
+    use ash::vk::Handle as _;
+    let image = import.image().as_raw() as usize;
+    let hash = row_hash(&bytes);
+    let nonzero = bytes.iter().filter(|&&byte| byte != 0).count();
+    println!(
+        "nightjar-diag2: {}: presenter trace: bound source plane 0 immediately before draw: image {:#x} hash {:#018x} nonzero={}/{} sampled={}",
+        case.name,
+        image,
+        hash,
+        nonzero,
+        bytes.len(),
+        import.sampled(),
+    );
+    Some((image, hash, nonzero))
+}
+
 /// More mapped VAAPI pictures than the decoder's pool has surfaces, from one decoder through one
 /// texture as in a stream: each surface's DMA-BUFs are imported into Vulkan once and kept, its
 /// later pictures copied from the kept images (acquired from VA-API and released back to it each
@@ -1117,9 +1210,25 @@ fn a_sequence_of_mapped_vaapi_pictures_reuses_each_surfaces_import_and_stays_the
                 diagnostic_mapped_plane0(&rig, &frame, case, look);
                 diagnostic_mapped_plane1_meta(&rig, &frame, case, look);
             }
+            // The bound source, hash-copied immediately before the draw below reads it.
+            let bound = if round == 0 {
+                diagnostic_bound_source_before_draw(&rig, &frame, case)
+            } else {
+                None
+            };
             let presented = present(&rig, &mut texture, &decoded(frame, case));
             if round == 0 {
                 diagnostic_presenter_output(&software, &presented, case);
+                // Trace table, log-joined: the bound-source hash above and the presenter
+                // lines printed during the draw (copy regions / sampled acquire / wrap)
+                // against the presenter output stats just printed.
+                match bound {
+                    Some((image, hash, nonzero)) => println!(
+                        "nightjar-diag2: {}: presenter trace table: bound_source_image={image:#x} bound_plane0_hash={hash:#018x} bound_nonzero={nonzero} (presenter output: see presenter diagnostic above; bound images/regions: presenter copy/acquire/wrap lines during the draw)",
+                        case.name
+                    ),
+                    None => println!("nightjar-diag2: {}: presenter trace table: no bound source hash (see above)", case.name),
+                }
             }
             let (max, rms, mean) = compare(
                 &software,

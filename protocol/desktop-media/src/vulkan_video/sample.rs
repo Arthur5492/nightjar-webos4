@@ -402,6 +402,27 @@ impl SampleGpu for Queue<'_> {
             // multiplanar Vulkan-video picture; two only for a split per-plane frame.
             let sources = vk_video_sources(source.img[1] != vk::Image::null());
             let barriers: Vec<_> = (0..sources).map(|index| sampled_acquire(source, index, self.family)).collect();
+            // Presenter trace (test builds): the bound source image and the acquire
+            // barrier the sampled draw actually submits — against the import's stored
+            // state its diagnostic copy reads, so the NUC log can tell a sampler bound
+            // to a different image (or claiming a different layout) from one reading
+            // the same image the same way and still getting black.
+            #[cfg(test)]
+            for barrier in &barriers {
+                eprintln!(
+                    "nightjar-diag: presenter sampled acquire barrier: image {:#x} old_layout={} new_layout={} src_stage={:#x} dst_stage={:#x} src_access={:#x} dst_access={:#x} src_qf={} dst_qf={} aspect={:#x}",
+                    barrier.image.as_raw(),
+                    barrier.old_layout.as_raw(),
+                    barrier.new_layout.as_raw(),
+                    barrier.src_stage_mask.as_raw(),
+                    barrier.dst_stage_mask.as_raw(),
+                    barrier.src_access_mask.as_raw(),
+                    barrier.dst_access_mask.as_raw(),
+                    barrier.src_queue_family_index,
+                    barrier.dst_queue_family_index,
+                    barrier.subresource_range.aspect_mask.as_raw(),
+                );
+            }
             let waits: Vec<_> = (0..sources)
                 .map(|index| {
                     vk::SemaphoreSubmitInfo::default()
@@ -1708,6 +1729,15 @@ impl Planes {
                     },
                 );
                 SDL_DestroyProperties(props);
+                // Presenter trace (test builds): which image each plane texture is
+                // bound to, at what size — the sampled draw reads through these SDL
+                // textures, not through the import handle directly.
+                #[cfg(test)]
+                eprintln!(
+                    "nightjar-diag: presenter sampled wrap plane {plane}: image {:#x} -> texture {:p} size {width}x{height}",
+                    image.as_raw(),
+                    *texture,
+                );
             }
             if textures.iter().any(|texture| texture.is_null()) {
                 let error = crate::sdl::error();

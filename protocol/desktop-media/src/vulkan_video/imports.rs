@@ -36,6 +36,12 @@ struct ImportDevice {
     memory_fd: ash::khr::external_memory_fd::Device,
     /// The property flags of each of the device's memory types.
     memory_types: Vec<vk::MemoryPropertyFlags>,
+    /// The renderer's queue, its family and the lock SDL holds around it: the queue the
+    /// map-time transition (`transition_imported`) is submitted on, under the lock as
+    /// every other queue use of this device (FFmpeg submits at map on its compute queue).
+    queue: vk::Queue,
+    family: u32,
+    lock: *mut SDL_Mutex,
 }
 
 // SAFETY: `ImportDevice` is built once by `of` and only ever used through `&self` — no
@@ -74,6 +80,9 @@ impl ImportDevice {
                 device,
                 memory_fd,
                 memory_types,
+                queue: sdl.queue,
+                family: sdl.family,
+                lock: sdl.lock,
             })
         }
     }
@@ -180,6 +189,73 @@ impl ImportDevice {
             }
             .is_ok()
     }
+
+    /// Executes the map-time transition FFmpeg's DMA-BUF sync mapping executes on a
+    /// freshly imported image (`sample_state::import_map_transition`, read-only):
+    /// one submit on the renderer's queue, under SDL's queue lock, waited for on a
+    /// fence — so the transition to GENERAL has actually happened, and been honoured
+    /// for the imported memory, before any copy or sampler reads the picture
+    /// (FFmpeg submits it on its compute queue at map and tracks GENERAL thereafter).
+    ///
+    /// # Safety
+    /// `image` is a live image of `self.device`, freshly created in UNDEFINED and bound
+    /// to its imported memory, not yet read or sampled.
+    unsafe fn transition_imported(&self, image: vk::Image) -> Result<(), String> {
+        // SAFETY: Caller guarantees `image` is a fresh import of this device.
+        unsafe {
+            let pool = self
+                .device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(self.family),
+                    None,
+                )
+                .map_err(|e| format!("a command pool for the import's map-time transition cannot be created ({e})"))?;
+            let run = |device: &ash::Device| -> Result<(), String> {
+                let commands = device
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+                    )
+                    .map_err(|e| format!("a command buffer for the import's map-time transition cannot be allocated ({e})"))?[0];
+                let fence = device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .map_err(|e| format!("a fence for the import's map-time transition cannot be created ({e})"))?;
+                let barrier = super::sample_state::import_map_transition(image);
+                let recorded = (|| -> Result<(), String> {
+                    device
+                        .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                        .map_err(|e| format!("the import's map-time transition cannot be recorded ({e})"))?;
+                    device.cmd_pipeline_barrier2(commands, &vk::DependencyInfo::default().image_memory_barriers(&[barrier]));
+                    device
+                        .end_command_buffer(commands)
+                        .map_err(|e| format!("the import's map-time transition cannot be recorded ({e})"))?;
+                    let buffers = [commands];
+                    let submit = vk::SubmitInfo::default().command_buffers(&buffers);
+                    SDL_LockMutex(self.lock);
+                    let submitted = device.queue_submit(self.queue, &[submit], fence);
+                    SDL_UnlockMutex(self.lock);
+                    submitted.map_err(|e| format!("the import's map-time transition cannot be submitted ({e})"))?;
+                    device
+                        .wait_for_fences(&[fence], true, COPY_WAIT.as_nanos() as u64)
+                        .map_err(|e| format!("the import's map-time transition did not finish ({e})"))
+                })();
+                // A failed wait may leave the submit still pending: its fence (and below,
+                // the pool holding its command buffer) then stays allocated.
+                if recorded.is_ok() {
+                    device.destroy_fence(fence, None);
+                } else {
+                    std::mem::forget(fence);
+                }
+                recorded
+            };
+            let result = run(&self.device);
+            if result.is_ok() {
+                self.device.destroy_command_pool(pool, None);
+            } else {
+                std::mem::forget(pool);
+            }
+            result
+        }
+    }
 }
 
 /// The Vulkan format of the ONE combined image for a surface whose exported layers are
@@ -265,16 +341,20 @@ impl CachedImport {
     /// fallbacks, P010 as `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16` with R16/R16G16), and
     /// the shape its multi-plane Vulkan pictures and the native decode output already use:
     /// sampled and copied through per-plane views and aspects (`PLANE_0`/`PLANE_1`) of the
-    /// one image. No map-time transition is executed on the fresh image: it is lent in its
-    /// creation layout (UNDEFINED, empty access, `sample_state::fresh_import_layout`), and
-    /// the first acquire — the presenter's copy or the in-place sampler — transitions it
-    /// straight to the reading layout with a read-only destination access. Executing
-    /// UNDEFINED -> GENERAL with `MEMORY_READ | MEMORY_WRITE` destination access first (the
-    /// 83f60e1 shape, FFmpeg's no-sync `prepare_frame` fallback) discarded the surface
-    /// VA-API wrote on ANV in the NUC diagnostic (128/128 matching rows to 0/128); FFmpeg's
-    /// DMA-BUF sync path transitions fresh imports with read-only destination access, and
+    /// one image. Like FFmpeg's DMA-BUF sync mapping (`vulkan_map_from_drm_frame_sync` with
+    /// `AV_HWFRAME_MAP_READ` only), a real UNDEFINED -> GENERAL transition is submitted
+    /// on the renderer's queue and fence-waited before the import is lent, with
+    /// read-only `SHADER_SAMPLED_READ` destination access (`transition_imported`,
+    /// `sample_state::import_map_transition`), and the image is then stored in GENERAL
+    /// with that read access, externally owned as before. The read access is the
+    /// discriminator the NUC diagnostic convicts: transitioning truthfully out of
+    /// UNDEFINED at the first acquire read 0/128 matching rows, executing the transition
+    /// with `MEMORY_READ | MEMORY_WRITE` destination access first (the 83f60e1 shape,
+    /// FFmpeg's no-sync `prepare_frame` fallback) discarded the surface VA-API wrote just
+    /// the same (128/128 to 0/128), while a merely claimed GENERAL read bit-perfect —
     /// Mesa destroys imported contents on a write-access transition out of UNDEFINED
-    /// (Vulkan-Docs#2652).
+    /// (Vulkan-Docs#2652), so FFmpeg's sync path never writes there. Every later acquire
+    /// (the presenter's copy or sampler) thereafter claims GENERAL truthfully.
     ///
     /// # Safety
     /// `descriptor`'s descriptors are open.
@@ -472,13 +552,29 @@ impl CachedImport {
                 .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline), None)
                 .map_err(|e| format!("a timeline semaphore cannot be created ({e})"))?;
             vkf.sem_value[0] = 0;
-            // Owned by VA-API, its contents those of the surface: the first acquire
-            // (the presenter's copy or sampler) transitions it from this creation
-            // layout straight to the reading layout; no map-time transition is
-            // executed on a fresh import (see `CachedImport::new`).
+            // Owned by VA-API, its contents those of the surface. Stored in its creation
+            // layout only until the map-time transition below has executed.
             vkf.layout[0] = super::sample_state::fresh_import_layout();
             vkf.access.set(0, vk::AccessFlags::empty());
             vkf.queue_family[0] = vk::QUEUE_FAMILY_EXTERNAL;
+            // FFmpeg's sync shape (see `CachedImport::new`): execute the UNDEFINED ->
+            // GENERAL transition with read-only destination access on the renderer's
+            // queue and fence-wait it before the import is lent, and only then store
+            // GENERAL (with the transition's destination access, in the legacy flag
+            // width the `AVVkFrame` fields take until libavutil 61) — the layout every
+            // later acquire, the presenter's copy and the in-place sampler alike,
+            // truthfully starts from.
+            vulkan.transition_imported(image)?;
+            vkf.layout[0] = super::sample_state::layout_after_import_map(vkf.layout[0], true);
+            vkf.access.set(0, vk::AccessFlags::SHADER_READ);
+            #[cfg(test)]
+            eprintln!(
+                "nightjar-diag: VAAPI import: map-time transition executed (UNDEFINED -> GENERAL, dstAccess SHADER_SAMPLED_READ): stored layout={:?} access={:#x} queue_family={} image={:#x}",
+                vkf.layout[0],
+                vkf.access.get(0).as_raw(),
+                vkf.queue_family[0],
+                image.as_raw(),
+            );
             Ok(import)
         }
     }
@@ -619,6 +715,43 @@ impl ImportRef {
         };
         let span = self.diagnostic_pread(offset, pitch as usize * height)?;
         Ok(diagnostic_tighten(&span, pitch as usize, row_bytes, height))
+    }
+
+    /// Test-only: plane `plane` read by `mmap`ing the exported DMA-BUF object itself
+    /// (`PROT_READ`, `MAP_SHARED`, through this import's test-only dup fd) and packing
+    /// its rows tight (`diagnostic_tighten`): what the memory holds independent of any
+    /// Vulkan copy. The `pread` path (`diagnostic_tight_plane`) cannot be relied on
+    /// here — DMA-BUF fds are not seekable (`pread` fails `ESPIPE` on the NUC iHD
+    /// export) — while the object is mappable, so this is the ground truth both the
+    /// pread read and ANV's copy-out are judged against. Only the plane's own span
+    /// (descriptor offset plus `pitch * height`) is mapped.
+    #[cfg(test)]
+    pub(crate) fn diagnostic_mmap_plane(&self, plane: usize, row_bytes: usize, height: usize) -> Result<Vec<u8>, String> {
+        let Some(fd) = self.0.diagnostic_fd else {
+            return Err("the import kept no test-only dup of its DMA-BUF object".into());
+        };
+        let Some(&(offset, pitch)) = self.layouts().get(plane) else {
+            return Err(format!("the import has no plane {plane} ({})", self.layouts().len()));
+        };
+        let span_len = (pitch as usize)
+            .checked_mul(height)
+            .ok_or_else(|| format!("plane {plane} span overflows"))?;
+        let map_len = (offset as usize)
+            .checked_add(span_len)
+            .ok_or_else(|| format!("plane {plane} mmap length overflows"))?;
+        // SAFETY: `fd` is our dup, open for the import's life; `map_len` covers the
+        // plane's span within the object (`layouts` came from its descriptor).
+        let mapped = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+        if mapped.is_null() || mapped == libc::MAP_FAILED {
+            return Err(format!("mmap of the DMA-BUF object for plane {plane} ({map_len} bytes) failed: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: The mapping covers `map_len` bytes for the munmap below; the span
+        // slice stays within it and is copied out before unmapping.
+        let span = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>().add(offset as usize), span_len) };
+        let tight = diagnostic_tighten(span, pitch as usize, row_bytes, height);
+        // SAFETY: `mapped`/`map_len` are the successful mmap above, unmapped once here.
+        unsafe { libc::munmap(mapped, map_len) };
+        Ok(tight)
     }
 
     /// Test-only: what ANV itself reports for this combined image, plane by plane —

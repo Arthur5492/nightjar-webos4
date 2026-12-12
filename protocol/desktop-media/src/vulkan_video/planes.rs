@@ -472,6 +472,28 @@ impl Planes {
                     .image(image)
                     .subresource_range(range(vk::ImageAspectFlags::COLOR))
             }));
+            // Presenter trace (test builds): the bound source images and the acquire
+            // barriers the copy actually submits — handle, claimed old layout and queue
+            // families against the import's own stored state, so the NUC log can tell a
+            // presenter reading a different image (or claiming a different layout) from
+            // its diagnostic copy from one reading the same image the same way and still
+            // getting black.
+            #[cfg(test)]
+            for barrier in self.before.iter().take(sources) {
+                eprintln!(
+                    "nightjar-diag: presenter copy acquire barrier: image {:#x} old_layout={} new_layout={} src_stage={:#x} dst_stage={:#x} src_access={:#x} dst_access={:#x} src_qf={} dst_qf={} aspect={:#x}",
+                    barrier.image.as_raw(),
+                    barrier.old_layout.as_raw(),
+                    barrier.new_layout.as_raw(),
+                    barrier.src_stage_mask.as_raw(),
+                    barrier.dst_stage_mask.as_raw(),
+                    barrier.src_access_mask.as_raw(),
+                    barrier.dst_access_mask.as_raw(),
+                    barrier.src_queue_family_index,
+                    barrier.dst_queue_family_index,
+                    barrier.subresource_range.aspect_mask.as_raw(),
+                );
+            }
             device.cmd_pipeline_barrier2(
                 commands,
                 &vk::DependencyInfo::default().image_memory_barriers(&self.before),
@@ -509,10 +531,16 @@ impl Planes {
                 };
                 #[cfg(test)]
                 eprintln!(
-                    "nightjar-diag: presenter plane copy {plane}: src image {:#x} -> dst plane image {:#x} extent {width}x{height} aspect {:#x} separate={separate}",
+                    "nightjar-diag: presenter plane copy {plane}: src image {:#x} -> dst plane image {:#x} extent {width}x{height} aspect {:#x} src_offset=({},{},{}) dst_offset=({},{},{}) separate={separate}",
                     image.as_raw(),
                     self.images[plane].0.as_raw(),
                     aspect.as_raw(),
+                    region.src_offset.x,
+                    region.src_offset.y,
+                    region.src_offset.z,
+                    region.dst_offset.x,
+                    region.dst_offset.y,
+                    region.dst_offset.z,
                 );
                 device.cmd_copy_image(
                     commands,
