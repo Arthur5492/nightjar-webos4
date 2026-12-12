@@ -1043,6 +1043,66 @@ fn show_existing_copy_gate(
     Ok(())
 }
 
+/// The subresource range a show-existing copy transitions on the DPB side:
+/// exactly the one layer being copied. Transitioning the whole layered DPB
+/// image (`layer_count = REMAINING_ARRAY_LAYERS`) is not what reference
+/// implementations do (FFmpeg's layered copy-out and RetroArch both scope
+/// the barrier to the copied layer), and on layered drivers a whole-image
+/// layout flip is the part the copy cannot rely on — the copy must name the
+/// layer it reads. Pure.
+fn show_existing_src_range(layer: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: layer,
+        layer_count: 1,
+    }
+}
+
+/// The `vkCmdCopyImage` regions a show-existing copy records: one region
+/// per plane (luma at the coded extent, chroma at the 4:2:0 half extent —
+/// both session formats are 2-plane 420, whose plane 1 is `w/2 x h/2`
+/// texels), from DPB `layer` into output layer 0. A single `COLOR`-aspect
+/// region is not what reference implementations record for a layered DPB
+/// copy-out (FFmpeg and RetroArch both copy per plane); on the 10-bit
+/// 2-plane format the single-region form is what the laptop AV1-10 gate
+/// hashes wrong at exactly the show-existing pictures, while every coded
+/// picture (read back per-plane by `copy_plane0_to_host`) matches. Pure.
+fn show_existing_copy_regions(layer: u32, coded: vk::Extent2D) -> [vk::ImageCopy; 2] {
+    let region = |aspect: vk::ImageAspectFlags, extent: vk::Extent2D| vk::ImageCopy {
+        src_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: aspect,
+            mip_level: 0,
+            base_array_layer: layer,
+            layer_count: 1,
+        },
+        dst_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: aspect,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+        dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+        extent: vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        },
+    };
+    [
+        region(vk::ImageAspectFlags::PLANE_0, coded),
+        region(
+            vk::ImageAspectFlags::PLANE_1,
+            vk::Extent2D {
+                width: coded.width.div_ceil(2),
+                height: coded.height.div_ceil(2),
+            },
+        ),
+    ]
+}
+
 /// Pure per-picture submit gates that need no session: show-existing
 /// pictures carry no tile data and the std struct has no show flag, so they
 /// refuse visibly here (the decode submit path); `Session::decode_picture`
@@ -2924,7 +2984,7 @@ impl Session {
         src_image: vk::Image,
         dst_image: vk::Image,
         pre: &[vk::ImageMemoryBarrier2<'_>],
-        copy: Option<vk::ImageCopy>,
+        copy_regions: &[vk::ImageCopy],
         post: &[vk::ImageMemoryBarrier2<'_>],
         signal: Option<u64>,
     ) -> Result<()> {
@@ -2944,14 +3004,14 @@ impl Session {
                     &vk::DependencyInfo::default().image_memory_barriers(pre),
                 );
             }
-            if let Some(copy) = copy {
+            if !copy_regions.is_empty() {
                 device.cmd_copy_image(
                     commands,
                     src_image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     dst_image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[copy],
+                    copy_regions,
                 );
             }
             if !post.is_empty() {
@@ -2994,37 +3054,16 @@ impl Session {
         dst_image: vk::Image,
         value: u64,
     ) -> Result<()> {
-        let (src_image, layer_count) = self.dpb_image_and_layers(dpb);
+        let (src_image, _) = self.dpb_image_and_layers(dpb);
         let (_, src_layer) = self.dpb_view_and_layer(dpb);
-        let src_range = vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count,
-        };
+        // Per-layer barrier range and per-plane copy regions (see
+        // `show_existing_src_range`/`show_existing_copy_regions`): the
+        // whole-image `REMAINING_ARRAY_LAYERS` transition plus a single
+        // COLOR-aspect region is the form the laptop AV1-10 gate hashes
+        // wrong at exactly the show-existing pictures.
+        let src_range = show_existing_src_range(src_layer);
         let dst_range = color_range();
-        let copy = vk::ImageCopy {
-            src_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: src_layer,
-                layer_count: 1,
-            },
-            dst_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-            src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-            dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-            extent: vk::Extent3D {
-                width: self.coded.width,
-                height: self.coded.height,
-                depth: 1,
-            },
-        };
+        let copy_regions = show_existing_copy_regions(src_layer, self.coded);
         let barrier = |img: vk::Image,
                        range: vk::ImageSubresourceRange,
                        src_stage: vk::PipelineStageFlags2,
@@ -3120,7 +3159,7 @@ impl Session {
                 src_image,
                 dst_image,
                 &pre,
-                Some(copy),
+                &copy_regions,
                 &post,
                 Some(value),
             );
@@ -3162,7 +3201,7 @@ impl Session {
                 src_image,
                 dst_image,
                 &release,
-                None,
+                &[],
                 &[],
                 None,
             );
@@ -3226,7 +3265,7 @@ impl Session {
                     src_image,
                     dst_image,
                     &acquire,
-                    Some(copy),
+                    &copy_regions,
                     &release_back,
                     Some(value),
                 );
@@ -3268,7 +3307,7 @@ impl Session {
                     src_image,
                     dst_image,
                     &acquire_back,
-                    None,
+                    &[],
                     &[],
                     None,
                 );
@@ -3315,7 +3354,7 @@ impl Session {
                     src_image,
                     dst_image,
                     &release_back,
-                    None,
+                    &[],
                     &[],
                     None,
                 )
@@ -3353,7 +3392,7 @@ impl Session {
                     src_image,
                     dst_image,
                     &acquire_back,
-                    None,
+                    &[],
                     &[],
                     None,
                 );
@@ -3391,7 +3430,7 @@ impl Session {
                 src_image,
                 dst_image,
                 &acquire_back,
-                None,
+                &[],
                 &[],
                 None,
             );
@@ -4257,6 +4296,151 @@ mod tests {
             ["A", "B", "C"],
             "first shown pictures in order-hint (display) order"
         );
+    }
+
+    /// Regression (laptop 780M AV1-10 gate): the gate hashes of shown
+    /// pictures #3 and #5 mismatched FFmpeg while #1/#2/#4 matched. The dump
+    /// over this fixture (every picture of the first AUs: AU0 key hint 0;
+    /// AU1 hints 16/8/4/2 hidden then 1 shown; AU2 a lone show-existing
+    /// hint 2 via slot 6; AU3 hint 3 shown; AU4 a lone show-existing hint 4
+    /// via slot 5) maps gate positions #1..#5 in display (order-hint) order
+    /// to hints 0,1,2,3,4 — so #3 is AU2's show-existing presentation and
+    /// #5 is AU4's, the only two show-existing pictures among the first
+    /// five. This pure simulation drives the session mirror exactly as
+    /// `decode_picture`/`decode_show_existing` do (allocate against the
+    /// pre-refresh references, apply the refresh after the submit for coded
+    /// pictures — hidden ones included — resolve without mutating for
+    /// show-existing) and tracks which hint's pixels each DPB image holds:
+    /// every referenced slot must still name the image its tracked hint
+    /// says it holds (allocation never overwrites a live reference), and
+    /// every show-existing resolution must land on the image holding the
+    /// shown hint — pinned for the two gate failures (AU2 slot 6 -> DPB 4
+    /// holding hint 2, AU4 slot 5 -> DPB 3 holding hint 4 at capacity 9).
+    #[test]
+    fn av1_10bit_clip_mirror_resolves_show_existing_to_the_shown_hint() {
+        let samples = clip10_samples();
+        let mut parser = Av1Parser::new();
+        let mut mirror = Av1SlotMirror::new(9);
+        // Which picture's pixels each DPB image currently holds (the GPU
+        // writes the reconstructed picture into the allocated setup image
+        // at every coded submit; show-existing writes nothing).
+        let mut content: [Option<u32>; 9] = [None; 9];
+        let mut shown_hints: Vec<u32> = Vec::new();
+        let mut resolutions: Vec<(usize, u32, usize)> = Vec::new();
+        for (au_idx, au) in samples.iter().enumerate() {
+            let pictures = parser
+                .parse_access_unit_multi(au)
+                .unwrap_or_else(|e| panic!("AU {au_idx}: {e}"));
+            for info in &pictures {
+                let frame = &info.frame;
+                if frame.show_existing_frame {
+                    let dpb = mirror
+                        .resolve_show_existing(frame)
+                        .unwrap_or_else(|e| panic!("AU {au_idx} show-existing: {e}"));
+                    assert_eq!(
+                        mirror.order_hint_of(frame.frame_to_show_map_idx as usize),
+                        Some(frame.order_hint),
+                        "AU {au_idx}: slot {} still tracks the shown hint",
+                        frame.frame_to_show_map_idx
+                    );
+                    assert_eq!(
+                        content[dpb],
+                        Some(frame.order_hint),
+                        "AU {au_idx}: show-existing slot {} resolves to DPB {dpb}, \
+                         which must hold hint {}",
+                        frame.frame_to_show_map_idx,
+                        frame.order_hint
+                    );
+                    resolutions.push((au_idx, frame.order_hint, dpb));
+                } else {
+                    // References resolve against the pre-refresh mirror, and
+                    // allocation must never have overwritten a live one.
+                    for slot in frame.ref_frame_indices {
+                        if let Some(dpb) = mirror.dpb_of(slot as usize) {
+                            assert_eq!(
+                                content[dpb],
+                                mirror.order_hint_of(slot as usize),
+                                "AU {au_idx} hint {}: reference slot {slot} names DPB {dpb} \
+                                 holding a picture other than its tracked hint",
+                                frame.order_hint
+                            );
+                        }
+                    }
+                    let refs = mirror.reference_dpbs(frame);
+                    let dpb = mirror
+                        .allocate(frame, &refs)
+                        .unwrap_or_else(|e| panic!("AU {au_idx} hint {}: {e}", frame.order_hint));
+                    mirror.apply_refresh(frame, dpb);
+                    content[dpb] = Some(frame.order_hint);
+                }
+                if picture_is_shown(info) {
+                    shown_hints.push(frame.order_hint);
+                }
+            }
+        }
+        // The two gate failures, pinned: AU2 (gate #3) and AU4 (gate #5).
+        assert!(
+            resolutions.contains(&(2, 2, 4)),
+            "AU2 show-existing hint 2 resolves slot 6 to DPB 4: {resolutions:?}"
+        );
+        assert!(
+            resolutions.contains(&(4, 4, 3)),
+            "AU4 show-existing hint 4 resolves slot 5 to DPB 3: {resolutions:?}"
+        );
+        // Gate ordering pin: shown hints in display order are 0..5 first.
+        let mut display = shown_hints.clone();
+        display.sort_unstable();
+        assert_eq!(
+            &display[..5],
+            &[0, 1, 2, 3, 4],
+            "first shown hints in display order"
+        );
+    }
+
+    /// The show-existing copy records one layer-scoped barrier range and
+    /// one copy region per plane (FFmpeg's layered copy-out shape), not a
+    /// whole-image `REMAINING_ARRAY_LAYERS` transition with a single
+    /// COLOR-aspect region — the form the laptop AV1-10 gate hashed wrong
+    /// at exactly the show-existing pictures.
+    #[test]
+    fn show_existing_copy_is_per_layer_and_per_plane() {
+        let range = show_existing_src_range(4);
+        assert_eq!(range.base_array_layer, 4);
+        assert_eq!(range.layer_count, 1);
+        assert!(range.aspect_mask == vk::ImageAspectFlags::COLOR);
+        let regions = show_existing_copy_regions(
+            4,
+            vk::Extent2D {
+                width: 1920,
+                height: 1088,
+            },
+        );
+        assert!(regions[0].src_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_0);
+        assert_eq!(regions[0].src_subresource.base_array_layer, 4);
+        assert_eq!(regions[0].src_subresource.layer_count, 1);
+        assert!(regions[0].dst_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_0);
+        assert_eq!(regions[0].dst_subresource.base_array_layer, 0);
+        assert_eq!(
+            (regions[0].extent.width, regions[0].extent.height),
+            (1920, 1088),
+            "plane 0 copies the coded extent"
+        );
+        assert!(regions[1].src_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_1);
+        assert_eq!(regions[1].src_subresource.base_array_layer, 4);
+        assert_eq!(
+            (regions[1].extent.width, regions[1].extent.height),
+            (960, 544),
+            "plane 1 copies the 4:2:0 half extent"
+        );
+        // Odd coded extents round the chroma extent up, never down.
+        let odd = show_existing_copy_regions(
+            0,
+            vk::Extent2D {
+                width: 1919,
+                height: 1079,
+            },
+        );
+        assert_eq!((odd[1].extent.width, odd[1].extent.height), (960, 540));
     }
 
     #[test]
