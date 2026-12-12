@@ -133,7 +133,7 @@ static bool nj_vt444_output(NJVt444Presenter *s, int slot, int width, int height
 int nj_vt444_draw(void *metal_layer, void *shared_queue, void *pixel_buffer, const float *parameters, void **out_slot_buffer) {
     if (!pixel_buffer || !parameters || !out_slot_buffer) return -1;
     @autoreleasepool {
-        CVPixelBufferRef buffer = (__bridge CVPixelBufferRef)pixel_buffer;
+        CVPixelBufferRef buffer = (CVPixelBufferRef)pixel_buffer;
         if (CVPixelBufferGetPlaneCount(buffer) != 2) return -1;
         bool ten = false;
         switch (CVPixelBufferGetPixelFormatType(buffer)) {
@@ -267,7 +267,7 @@ int nj_vt444_draw(void *metal_layer, void *shared_queue, void *pixel_buffer, con
 // the buffer is not two-plane or cannot be locked.
 int nj_vt444_lock_planes(void *pixel_buffer, void **plane0, void **plane1, int *row_bytes0, int *row_bytes1) {
     if (!pixel_buffer || !plane0 || !plane1 || !row_bytes0 || !row_bytes1) return -1;
-    CVPixelBufferRef buffer = (__bridge CVPixelBufferRef)pixel_buffer;
+    CVPixelBufferRef buffer = (CVPixelBufferRef)pixel_buffer;
     if (CVPixelBufferGetPlaneCount(buffer) != 2) return -1;
     if (CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return -1;
     *plane0 = CVPixelBufferGetBaseAddressOfPlane(buffer, 0);
@@ -283,6 +283,6 @@ int nj_vt444_lock_planes(void *pixel_buffer, void **plane0, void **plane1, int *
 
 void nj_vt444_unlock(void *pixel_buffer) {
     if (pixel_buffer) {
-        CVPixelBufferUnlockBaseAddress((__bridge CVPixelBufferRef)pixel_buffer, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)pixel_buffer, kCVPixelBufferLock_ReadOnly);
     }
 }
