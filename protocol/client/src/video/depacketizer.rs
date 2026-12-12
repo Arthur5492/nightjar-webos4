@@ -529,6 +529,9 @@ impl Depacketizer {
         if last_packet {
             self.decoding_frame = false;
             self.next_frame_number = frame_index.wrapping_add(1);
+            if !first_packet && self.codec != Codec::Opaque {
+                self.finish_split_key_prefix();
+            }
 
             if self.waiting_for_idr_frame || self.waiting_for_ref_inval_frame {
                 if self.waiting_for_idr_frame {
