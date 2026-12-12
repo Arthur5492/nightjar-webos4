@@ -915,6 +915,84 @@ fn diagnostic_mapped_plane1_meta(rig: &Rig, frame: &media::Frame, case: &Case, l
         row_bytes * 2,
         scores.deinterleaved
     );
+    // Decisive layout experiment: ANV's own queried layouts for this image against the
+    // supplied descriptor layouts, and the raw DMA-BUF bytes iHD wrote (through the
+    // import's test-only dup fd), against both the software plane 1 and the ANV
+    // copy-out above. Raw tight-correct with garbled copy-out convicts ANV's layout
+    // computation; raw itself showing the garbled pattern convicts the memory (and
+    // the copy-out is faithful). No assertion changes: prints only.
+    for line in import.diagnostic_layout_report() {
+        println!("nightjar-diag2: {}: anv-layout: {line}", case.name);
+    }
+    println!(
+        "nightjar-diag2: {}: vaapi-map-readback: skipped (no vaMapBuffer/vaDeriveImage helper in-test: dmabuf loads vaSyncSurface/vaExportSurfaceHandle only, and the kept import retains neither VADisplay nor surface id)",
+        case.name
+    );
+    match import.diagnostic_tight_plane(1, row_bytes, height) {
+        Ok(raw_tight) => {
+            let raw_scores = score_plane_strides(&raw_tight, &software_flat, row_bytes, height);
+            let complement_odd = (0..(raw_tight.len() / 2).min(software_flat.len()))
+                .filter(|&i| raw_tight[2 * i + 1] == !software_flat[i])
+                .count();
+            let raw_vs_anv = raw_tight.iter().zip(mapped.iter()).filter(|(a, b)| a == b).count();
+            println!(
+                "nightjar-diag2: {}: raw plane 1 (descriptor pitch, tight, {} bytes): first 128 bytes: {}",
+                case.name,
+                raw_tight.len(),
+                hex(&raw_tight)
+            );
+            println!(
+                "nightjar-diag2: {}: raw plane 1 against software plane 1 ({} bytes): exact={} even_stride2={} complement_at_odd={} byte_swapped={} row_stride{}_deinterleave={}; raw vs ANV copy-out equal={}/{} (ANV exact above was {})",
+                case.name,
+                software_flat.len(),
+                raw_scores.exact,
+                raw_scores.even,
+                complement_odd,
+                raw_scores.byte_swapped,
+                row_bytes * 2,
+                raw_scores.deinterleaved,
+                raw_vs_anv,
+                mapped.len().min(raw_tight.len()),
+                scores.exact,
+            );
+        }
+        Err(error) => println!("nightjar-diag2: {}: raw plane 1 cannot be read: {error}", case.name),
+    }
+    if let Some(&(plane1_offset, _)) = import.layouts().get(1) {
+        match import.diagnostic_pread(plane1_offset, 256) {
+            Ok(span) => println!(
+                "nightjar-diag2: {}: raw plane 1 contiguous first {} bytes at offset {plane1_offset}: {}",
+                case.name,
+                span.len(),
+                span.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+            ),
+            Err(error) => println!("nightjar-diag2: {}: raw plane 1 contiguous read failed: {error}", case.name),
+        }
+    }
+    // Plane 0 control, read the same raw way: bit-perfect here with a garbled raw
+    // plane 1 isolates the chroma plane's memory/layout from the read path itself.
+    let (data0, linesize0) = unsafe { ((*raw_software).data[0], (*raw_software).linesize[0]) };
+    let row0_bytes = case.size as usize * if case.ten { 2 } else { 1 };
+    let height0 = case.size as usize;
+    if !data0.is_null() && linesize0 > 0 {
+        let software0_rows: Vec<Vec<u8>> = (0..height0)
+            .map(|y| {
+                // SAFETY: Row `y` of a `case.size`-high picture at its linesize; read within the call.
+                unsafe { std::slice::from_raw_parts(data0.add(y * linesize0 as usize), row0_bytes) }.to_vec()
+            })
+            .collect();
+        let software0_flat: Vec<u8> = software0_rows.iter().flat_map(|row| row.iter().copied()).collect();
+        match import.diagnostic_tight_plane(0, row0_bytes, height0) {
+            Ok(raw0) => println!(
+                "nightjar-diag2: {}: raw plane 0 against software plane 0: exact={}/{} first 128 bytes: {}",
+                case.name,
+                raw0.iter().zip(software0_flat.iter()).filter(|(a, b)| a == b).count(),
+                software0_flat.len(),
+                hex(&raw0)
+            ),
+            Err(error) => println!("nightjar-diag2: {}: raw plane 0 cannot be read: {error}", case.name),
+        }
+    }
 }
 
 /// Diagnostic only (prints, no assert): the mapped picture's final presented pixels, read back

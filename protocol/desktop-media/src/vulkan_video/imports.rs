@@ -218,6 +218,17 @@ struct CachedImport {
     /// Each plane's `(offset, pitch)` from the descriptor, for diagnostics.
     #[allow(dead_code, reason = "read only by the mapped-VAAPI test diagnostics")]
     layouts: Vec<(u64, u64)>,
+    /// The descriptor modifier and combined Vulkan format the image was created with,
+    /// for the mapped test's ANV layout diagnostic.
+    #[allow(dead_code, reason = "read only by the mapped-VAAPI test diagnostics")]
+    modifier: u64,
+    #[allow(dead_code, reason = "read only by the mapped-VAAPI test diagnostics")]
+    format: vk::Format,
+    /// A test-only `dup` of the exported object's DMA-BUF, for the raw-memory diagnostic:
+    /// the import's own copy is owned by Vulkan, this one is ours to `pread`. `None`
+    /// outside test builds (and on a failed `dup` in them).
+    #[allow(dead_code, reason = "read only by the mapped-VAAPI test diagnostics")]
+    diagnostic_fd: Option<c_int>,
     /// Generation of the VA-API surface pool this import belongs to, so `Planes` evicts stale
     /// wrapped textures across pool reopens at the same resolution.
     pool_id: u64,
@@ -336,6 +347,15 @@ impl CachedImport {
             if frame.is_null() {
                 return Err("FFmpeg cannot allocate a Vulkan frame".into());
             }
+            // Test builds keep their own dup of the object fd (see `diagnostic_fd`):
+            // made from the descriptor's fd here, before the export's fds are closed.
+            #[cfg(test)]
+            let diagnostic_fd = {
+                let duped = libc::dup(descriptor.objects[plan.object_index].fd);
+                (duped >= 0).then_some(duped)
+            };
+            #[cfg(not(test))]
+            let diagnostic_fd: Option<c_int> = None;
             // From here on, `Drop` destroys what was made if a later step fails.
             let import = Self {
                 vulkan: vulkan.clone(),
@@ -344,6 +364,9 @@ impl CachedImport {
                 size: (width, height),
                 plane_count: plan.plane_count,
                 layouts: plan.planes[..plan.plane_count as usize].to_vec(),
+                modifier: plan.modifier,
+                format,
+                diagnostic_fd,
                 pool_id,
                 lent: AtomicUsize::new(0),
             };
@@ -467,6 +490,10 @@ impl Drop for CachedImport {
         // SAFETY: Objects this import made on the renderer's device, which outlives the decoder
         // and the presenter's pictures; the frame is no picture's any more.
         unsafe {
+            #[cfg(test)]
+            if let Some(fd) = self.diagnostic_fd {
+                libc::close(fd);
+            }
             let frame = frame_now(self.frame);
             if !self.vulkan.wait(&frame) {
                 note("a kept VAAPI import's last copy did not finish; its Vulkan images stay allocated");
@@ -548,6 +575,119 @@ impl ImportRef {
     #[allow(dead_code, reason = "read only by the mapped-VAAPI test diagnostics")]
     pub fn layouts(&self) -> &[(u64, u64)] {
         &self.0.layouts
+    }
+
+    /// Test-only: `pread`s `len` bytes of the exported DMA-BUF object at `offset` —
+    /// ground truth of what VA-API wrote, read through this import's own dup fd
+    /// (`CachedImport::diagnostic_fd`), bypassing Vulkan and ANV entirely. The surface
+    /// was synced at export and the import is lent to this picture alone here, so no
+    /// Vulkan synchronization is needed for the read.
+    #[cfg(test)]
+    pub(crate) fn diagnostic_pread(&self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        let Some(fd) = self.0.diagnostic_fd else {
+            return Err("the import kept no test-only dup of its DMA-BUF object".into());
+        };
+        let mut bytes = vec![0u8; len];
+        let mut read = 0usize;
+        while read < len {
+            // SAFETY: `fd` is our dup, open for the import's life; the buffer slice is
+            // valid for the rest of the read.
+            let count = unsafe { libc::pread(fd, bytes.as_mut_ptr().add(read).cast(), len - read, (offset + read as u64) as i64) };
+            if count > 0 {
+                read += count as usize;
+            } else if count == 0 {
+                break;
+            } else {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("pread at offset {offset} failed after {read} of {len} bytes: {error}"));
+            }
+        }
+        bytes.truncate(read);
+        Ok(bytes)
+    }
+
+    /// Test-only: plane `plane` read from the raw object at the descriptor's offset and
+    /// pitch for that plane, packed tight (`row_bytes` a row, `height` rows): what the
+    /// memory holds before ANV's copy-out ever sees it.
+    #[cfg(test)]
+    pub(crate) fn diagnostic_tight_plane(&self, plane: usize, row_bytes: usize, height: usize) -> Result<Vec<u8>, String> {
+        let Some(&(offset, pitch)) = self.layouts().get(plane) else {
+            return Err(format!("the import has no plane {plane} ({})", self.layouts().len()));
+        };
+        let span = self.diagnostic_pread(offset, pitch as usize * height)?;
+        Ok(diagnostic_tighten(&span, pitch as usize, row_bytes, height))
+    }
+
+    /// Test-only: what ANV itself reports for this combined image, plane by plane —
+    /// the descriptor modifier's `VkDrmFormatModifierPropertiesEXT` (plane count and
+    /// tiling features) for the combined format, and each plane's subresource layout
+    /// from `vkGetImageSubresourceLayout2EXT` (its `offset`/`size`/`row_pitch`),
+    /// falling back to the always-available core `vkGetImageSubresourceLayout` where
+    /// the EXT entry point is not exposed on this device (the device was not made
+    /// with `VK_EXT_image_compression_control`, so the layout2 entry point may
+    /// legitimately be absent; the proc-address check keeps the ash wrapper's
+    /// missing-function stub from ever being called). Against the supplied layouts
+    /// (`layouts()`) this tells a wrong import layout from wrong pixels: a queried
+    /// plane-1 pitch or offset other than the descriptor's convicts the creation
+    /// layouts, queried layouts equal to the supplied ones with garbled copy-out
+    /// convict the memory itself.
+    #[cfg(test)]
+    pub(crate) fn diagnostic_layout_report(&self) -> Vec<String> {
+        let vulkan = &self.0.vulkan;
+        let image = self.image();
+        let mut lines = Vec::new();
+        match vulkan.modifier_properties(self.0.format, self.0.modifier) {
+            Some(properties) => lines.push(format!(
+                "modifier {:#x}: plane_count={} tiling_features={:#x} transfer_src={} sampled={}",
+                self.0.modifier,
+                properties.drm_format_modifier_plane_count,
+                properties.drm_format_modifier_tiling_features.as_raw(),
+                properties.drm_format_modifier_tiling_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
+                properties.drm_format_modifier_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            )),
+            None => lines.push(format!("modifier {:#x}: not listed for combined format {}", self.0.modifier, self.0.format.as_raw())),
+        }
+        // SAFETY: `vulkan` is the live device the image was made on.
+        let layout2_ext = unsafe { vulkan.instance.get_device_proc_addr(vulkan.device.handle(), c"vkGetImageSubresourceLayout2EXT".as_ptr()) };
+        // SAFETY: As above.
+        let layout2_khr = unsafe { vulkan.instance.get_device_proc_addr(vulkan.device.handle(), c"vkGetImageSubresourceLayout2KHR".as_ptr()) };
+        lines.push(format!("vkGetImageSubresourceLayout2EXT present={} vkGetImageSubresourceLayout2KHR present={}", layout2_ext.is_some(), layout2_khr.is_some()));
+        let layout2 = layout2_ext.is_some().then(|| ash::ext::image_compression_control::Device::new(&vulkan.instance, &vulkan.device));
+        for plane in 0..self.plane_count() {
+            let aspect = if self.plane_count() == 2 {
+                if plane == 0 { vk::ImageAspectFlags::PLANE_0 } else { vk::ImageAspectFlags::PLANE_1 }
+            } else {
+                vk::ImageAspectFlags::COLOR
+            };
+            let subresource = vk::ImageSubresource { aspect_mask: aspect, mip_level: 0, array_layer: 0 };
+            let (supplied_offset, supplied_pitch) = self.layouts().get(plane as usize).copied().unwrap_or((0, 0));
+            // SAFETY: The image is live on `vulkan.device`, made by this import.
+            let core = unsafe { vulkan.device.get_image_subresource_layout(image, subresource) };
+            let queried = match &layout2 {
+                Some(ext) => {
+                    let subresource2 = vk::ImageSubresource2EXT::default().image_subresource(subresource);
+                    let mut layout = vk::SubresourceLayout2EXT::default();
+                    // SAFETY: The EXT entry point resolved non-null above, and the
+                    // image/subresource/layout are valid for this call.
+                    unsafe { ext.get_image_subresource_layout2(image, &subresource2, &mut layout) };
+                    let layout = layout.subresource_layout;
+                    format!("layout2_ext(offset={},size={},row_pitch={},array_pitch={})", layout.offset, layout.size, layout.row_pitch, layout.array_pitch)
+                }
+                None => "layout2_ext(unavailable)".to_string(),
+            };
+            lines.push(format!(
+                "plane {plane} aspect={:#x}: supplied(offset={supplied_offset},pitch={supplied_pitch}) core(offset={},size={},row_pitch={},array_pitch={}) {queried}",
+                aspect.as_raw(),
+                core.offset,
+                core.size,
+                core.row_pitch,
+                core.array_pitch,
+            ));
+        }
+        lines
     }
 
     /// The picture's size.
@@ -764,6 +904,22 @@ unsafe fn lend(target: *mut AVFrame, source: *const AVFrame, frames: *mut AVBuff
         }
         Ok(())
     }
+}
+
+/// Test-only: packs a pitched raw span (`pitch` bytes a row in memory) into tight rows
+/// (`row_bytes` a row) — row `y` from span offset `y * pitch`, zero-padded where the
+/// span ran out, so a short read reads as a short plane instead of panicking.
+#[cfg(test)]
+fn diagnostic_tighten(span: &[u8], pitch: usize, row_bytes: usize, height: usize) -> Vec<u8> {
+    let mut tight = Vec::with_capacity(row_bytes * height);
+    for y in 0..height {
+        let (start, end) = (y * pitch, (y * pitch + row_bytes).min(span.len()));
+        if start < end {
+            tight.extend_from_slice(&span[start..end]);
+        }
+        tight.resize((y + 1) * row_bytes, 0);
+    }
+    tight
 }
 
 /// Test-only: copies plane `plane` (0, luma, or 1, chroma, of a two-plane 4:2:0 import) of
@@ -1047,6 +1203,23 @@ mod tests {
         ten.layers[1].drm_format = gr1616();
         let formats: Vec<u32> = ten.layers[..2].iter().map(|layer| layer.drm_format).collect();
         assert!(combined_format(&formats).unwrap() == vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);
+    }
+
+    #[test]
+    fn diagnostic_tighten_reads_each_row_at_the_pitch() {
+        // Pitch 256 with 128-byte tight rows: row 1 comes from offset 256, not 128 —
+        // the distinction the raw plane-1 read exists to make.
+        let span: Vec<u8> = (0..512u32).map(|i| (i % 251) as u8).collect();
+        let tight = diagnostic_tighten(&span, 256, 128, 2);
+        assert_eq!(tight.len(), 256);
+        assert_eq!(&tight[..128], &span[..128], "row 0 at offset 0");
+        assert_eq!(&tight[128..], &span[256..384], "row 1 at offset pitch");
+        // Pitch equal to the tight row is the identity, and a short span zero-pads.
+        assert_eq!(diagnostic_tighten(&span[..128], 128, 128, 1).as_slice(), &span[..128]);
+        let short = diagnostic_tighten(&span[..16], 128, 128, 1);
+        assert_eq!(short.len(), 128);
+        assert_eq!(&short[..16], &span[..16]);
+        assert!(short[16..].iter().all(|&byte| byte == 0), "the missing tail reads as zero");
     }
 
     #[test]
