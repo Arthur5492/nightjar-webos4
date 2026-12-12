@@ -1169,6 +1169,34 @@ fn an_hlg_picture_is_hlg_on_every_path_never_pq() {
     assert_eq!(texture.transfer(), Hlg);
 }
 
+#[test]
+fn native_pictures_route_hlg_by_kind_and_leave_sdr_pq_unspecified_unchanged() {
+    use super::super::upload::{NativePictureKind, NativePictureRoute, native_picture_route};
+    // Transfer 18 (HLG) is the only transfer that changes a native picture's
+    // route, and each kind takes the HLG draw its downstream already makes;
+    // SDR (1), PQ (16) and unspecified (0) keep the ordinary sampled, copied
+    // or imported route on every kind, exactly as before.
+    let kinds = [
+        (NativePictureKind::Vk, NativePictureRoute::HlgPlanes),
+        (NativePictureKind::D3d12, NativePictureRoute::HlgCopied),
+        (NativePictureKind::V4l2, NativePictureRoute::HlgImported),
+    ];
+    for (kind, hlg_route) in kinds {
+        assert_eq!(
+            native_picture_route(kind, TRC_HLG),
+            hlg_route,
+            "{kind:?} HLG takes its HLG route"
+        );
+        for trc in [1, TRC_PQ, 0] {
+            assert_eq!(
+                native_picture_route(kind, trc),
+                NativePictureRoute::Normal,
+                "{kind:?} transfer {trc} keeps the ordinary route"
+            );
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn sdl_gets_rgb_exactly_when_its_shaders_would_decode_the_picture_wrongly() {

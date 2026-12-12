@@ -98,6 +98,63 @@ fn d3d12_texture_shape_ok(
         && height == coded_height as u32
 }
 
+/// Which native (non-FFmpeg) decoder produced a picture the presenter is about
+/// to show, for [`native_picture_route`].
+#[cfg(any(windows, target_os = "linux", test))]
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativePictureKind {
+    Vk,
+    D3d12,
+    V4l2,
+}
+
+/// How the presenter shows one native picture. Only the HLG transfer (18)
+/// leaves the ordinary route, and each kind then takes the HLG draw its
+/// downstream already makes for an FFmpeg picture of the same shape.
+#[cfg(any(windows, target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativePictureRoute {
+    /// The kind's ordinary draw: sampled (Vulkan), copied (D3D12VA) or
+    /// imported (V4L2). SDR, PQ and unspecified transfers all stay here.
+    Normal,
+    /// HLG sampled in place by the plane shader with the HLG flag and
+    /// display, as a Vulkan-video picture is drawn (`upload_vulkan`).
+    HlgPlanes,
+    /// HLG copied into the video texture, then drawn as HLG by the copied
+    /// D3D11VA downstream (`picture_transfer` -> direct pass, or the SDL
+    /// RGB conversion it already makes for HLG).
+    HlgCopied,
+    /// HLG imported as DMA-BUF with `hlg_frame` set — the route an FFmpeg
+    /// VA-API HLG picture takes on the OpenGL renderer. The plane-shader
+    /// HLG entry (`upload_hlg`, from memory-mapped planes) is
+    /// gpu-renderer-only, and the DMA-BUF importer imports only into
+    /// OpenGL, which is the only renderer this rung opens on.
+    HlgImported,
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+impl NativePictureRoute {
+    fn is_hlg(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+}
+
+/// The one routing decision for a native picture: HLG (transfer 18) by kind,
+/// everything else ordinary — PQ, SDR and unspecified transfers never change
+/// route. Pure, so the matrix is unit-testable without a GPU.
+#[cfg(any(windows, target_os = "linux", test))]
+pub(super) fn native_picture_route(kind: NativePictureKind, color_trc: i32) -> NativePictureRoute {
+    if color_trc != TRC_HLG {
+        return NativePictureRoute::Normal;
+    }
+    match kind {
+        NativePictureKind::Vk => NativePictureRoute::HlgPlanes,
+        NativePictureKind::D3d12 => NativePictureRoute::HlgCopied,
+        NativePictureKind::V4l2 => NativePictureRoute::HlgImported,
+    }
+}
+
 impl VideoTexture {
     pub(super) fn ensure(
         &mut self,
@@ -636,7 +693,9 @@ impl VideoTexture {
     /// another shape) and drawn by the plane pass over the RGBA64F texture, with the
     /// colour constants the picture's metadata gives (8/10-bit 4:2:0 — the ten-bit
     /// flag bit 4 as for FFmpeg Vulkan-video pictures, no packed-chroma flag; the
-    /// vulkan flag 256 as for Vulkan-video pictures).
+    /// vulkan flag 256 as for Vulkan-video pictures). An HLG picture (transfer
+    /// 18 — `native_picture_route`'s `HlgPlanes`) takes the same sampled draw
+    /// with the plane shader's HLG flag and display in place of level/white.
     #[cfg(target_os = "linux")]
     fn upload_vk_linux(
         &mut self,
@@ -660,8 +719,19 @@ impl VideoTexture {
             self.fail(detail.clone(), detail);
             return false;
         };
-        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, 0);
-        if hdr && !crate::sdl::hdr_available(renderer) {
+        let route = native_picture_route(NativePictureKind::Vk, meta.color_trc);
+        // PQ/SDR/unspecified pass 0 exactly as before; only HLG (18) enters
+        // `shows_hdr` by its transfer, so an HLG picture shows as HDR — or as
+        // SDR when the host's HDR mode is off, as on the FFmpeg paths.
+        let hdr = shows_hdr(
+            self.hdr_mode,
+            self.hdr_stream,
+            if route.is_hlg() { TRC_HLG } else { 0 },
+        );
+        self.hlg_frame = route.is_hlg() && hdr;
+        // An HLG picture needs no HDR output (`planar_target`'s rule): on an
+        // SDR output it is drawn for HLG's reference display below.
+        if hdr && !route.is_hlg() && !crate::sdl::hdr_available(renderer) {
             self.destroy();
             self.fail(
                 format!(
@@ -683,21 +753,52 @@ impl VideoTexture {
             9 | 10 => 2,
             _ => 1,
         };
+        // The display an HLG picture is drawn for, as `planar_target` computes
+        // it for plane-shader pictures: the output's own peak when it has HDR,
+        // else HLG's 1000-nit reference display. None for every other picture.
+        let hlg_display = (route.is_hlg() && hdr).then(|| {
+            let headroom = if crate::sdl::hdr_available(renderer) {
+                // SAFETY: The live renderer belongs to the presenting thread.
+                unsafe {
+                    SDL_GetFloatProperty(
+                        SDL_GetRendererProperties(renderer),
+                        SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT,
+                        1.0,
+                    )
+                }
+            } else {
+                1.0
+            };
+            crate::stream::hlg::hlg_display(headroom, 80.0 * white_level)
+        });
         let flags = u32::from(meta.color_range == 2)
             | (u32::from(hdr) << 1)
             | (matrix << 2)
             | (u32::from(meta.ten_bit) << 4)
+            | (u32::from(hlg_display.is_some()) << 7)
             | 256;
-        let parameters = [
-            coded_width,
-            coded_height,
-            coded_width,
-            coded_height,
-            0,
-            3,
-            flags,
-            white_level.to_bits(),
-        ];
+        let parameters = match hlg_display {
+            Some(display) => [
+                coded_width,
+                coded_height,
+                coded_width,
+                coded_height,
+                display.peak.to_bits(),
+                display.gamma.to_bits(),
+                flags,
+                (display.white / 80.0).to_bits(),
+            ],
+            None => [
+                coded_width,
+                coded_height,
+                coded_width,
+                coded_height,
+                0,
+                3,
+                flags,
+                white_level.to_bits(),
+            ],
+        };
         if self
             .pyrowave_format
             .is_some_and(|previous| previous != parameters)
@@ -711,7 +812,9 @@ impl VideoTexture {
             coded_height as i32,
             SDL_COLORSPACE_SRGB_LINEAR,
             white_level,
-            None,
+            // An HLG picture's own peak over its white, which SDL tone maps
+            // down to an output with less (`planar_target`'s rule again).
+            hlg_display.map(|display| display.peak / display.white),
             std::ptr::null_mut(),
         ) {
             return false;
@@ -885,8 +988,12 @@ impl VideoTexture {
             1.0
         };
         let space = colorspace_for(&info, hdr);
+        // HLG takes the copied route: the copy below is the ordinary one, and
+        // `hlg_frame` makes the copied-D3D11VA downstream draw it as HLG
+        // (`picture_transfer` -> direct pass, or SDL's RGB conversion).
+        let route = native_picture_route(NativePictureKind::D3d12, info.color_trc);
         self.hdr_frame = hdr_pq_frame(hdr, &info);
-        self.hlg_frame = hdr && info.color_trc == TRC_HLG;
+        self.hlg_frame = hdr && route.is_hlg();
         self.centred_chroma = info.centred_chroma;
         // The video texture takes the lease's own format (checked as a matched pair
         // above): NV12 for 8-bit, P010 for 10-bit — never a conversion.
@@ -1034,11 +1141,13 @@ impl VideoTexture {
             centred_chroma: meta.centred_chroma,
         };
         let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
-        if hdr && info.color_trc == TRC_HLG {
-            // An HLG picture draws through the plane shader from memory-mapped planes
-            // (`upload_hlg`); an imported NV12 texture cannot take that path.
-            fail!("an HLG native V4L2 picture cannot be drawn through the DMA-BUF import; falling back to FFmpeg".to_owned());
-        }
+        // HLG takes the imported route below with `hlg_frame` set — the route
+        // an FFmpeg VA-API HLG picture takes on this (OpenGL) renderer. The
+        // plane-shader HLG entry (`upload_hlg`, from memory-mapped planes) is
+        // gpu-renderer-only, and the DMA-BUF importer this rung uses imports
+        // only into OpenGL, the only renderer the rung opens on. SDR, PQ and
+        // unspecified transfers are untouched.
+        let route = native_picture_route(NativePictureKind::V4l2, info.color_trc);
         // SAFETY: The live renderer belongs to the presenting thread.
         let white_level = if hdr {
             unsafe { hdr_white_level(renderer) }
@@ -1047,7 +1156,7 @@ impl VideoTexture {
         };
         let space = colorspace_for(&info, hdr);
         self.hdr_frame = hdr_pq_frame(hdr, &info);
-        self.hlg_frame = false;
+        self.hlg_frame = hdr && route.is_hlg();
         self.centred_chroma = info.centred_chroma;
         // The dynamic HDR peaks ride in `meta` (as the other native rungs' do); the
         // peak fields this texture carries are Windows/D3D11-shaped, and the VA-API
