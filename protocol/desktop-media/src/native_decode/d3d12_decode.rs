@@ -4247,6 +4247,16 @@ mod session_impl {
         const HEVC_MAIN10_CLIP: &[u8] = include_bytes!("../../tests/fixtures/hevc-main10.mp4");
         const AV1_PROFILE0_10BIT_CLIP: &[u8] =
             include_bytes!("../../tests/fixtures/av1-profile0-10bit.mp4");
+        /// Packed 4:4:4 counterparts (256x256, libx265 `yuv444p`/`yuv444p10le`
+        /// `high444` and libaom-av1 `-profile:v 1` `yuv444p`/`yuv444p10le`):
+        /// HEVC Main-444/Main10-444 and AV1 Profile 1 fixtures for the ignored
+        /// GPU gates below.
+        const HEVC_MAIN444_CLIP: &[u8] = include_bytes!("../../tests/fixtures/hevc-main444.mp4");
+        const HEVC_MAIN444_10BIT_CLIP: &[u8] =
+            include_bytes!("../../tests/fixtures/hevc-main444-10bit.mp4");
+        const AV1_PROFILE1_CLIP: &[u8] = include_bytes!("../../tests/fixtures/av1-profile1.mp4");
+        const AV1_PROFILE1_10BIT_CLIP: &[u8] =
+            include_bytes!("../../tests/fixtures/av1-profile1-10bit.mp4");
 
         /// Regression (laptop gates, 2026-12-11): the direct copy list recorded
         /// `DecodeRead -> CopySource -> DecodeRead` on the DPB slot and its `Close`
@@ -4731,6 +4741,176 @@ mod session_impl {
                 .expect("decode first AU")
                 .expect("the first AU is shown");
             assert_eq!(lease.format().0, DXGI_FORMAT_P010.0, "10-bit AV1 leases P010, never NV12");
+            session.wait(lease.fence_value()).expect("decode fence");
+            assert_lease_readback(&session, &lease);
+        }
+
+        /// The packed-4:4:4 fixtures parse as their claimed shapes and pass the
+        /// pure open checks (capacity + format selection) — the CPU half of the
+        /// ignored GPU gates below, run everywhere so a stale fixture fails fast.
+        #[test]
+        fn packed444_fixtures_parse_as_packed_444_and_admit() {
+            for (clip_bytes, depth_minus8, depth, format) in [
+                (HEVC_MAIN444_CLIP, 0u8, 8u8, DECODE_FORMAT_AYUV),
+                (HEVC_MAIN444_10BIT_CLIP, 2, 10, DECODE_FORMAT_Y410),
+            ] {
+                let clip = crate::mp4::read(clip_bytes).expect("HEVC 444 clip");
+                let mut parser = crate::native_decode::HevcParser::new();
+                let info = parser
+                    .parse_access_unit(&clip.samples[0])
+                    .expect("first AU parses");
+                assert_eq!(info.params.chroma_format_idc, 3, "HEVC 4:4:4 fixture");
+                assert_eq!(
+                    (
+                        info.params.bit_depth_luma_minus8,
+                        info.params.bit_depth_chroma_minus8
+                    ),
+                    (depth_minus8, depth_minus8),
+                    "HEVC 444 fixture depth"
+                );
+                assert!(
+                    hevc_capacity(&info.params).is_ok(),
+                    "HEVC packed 4:4:4 admits at session open"
+                );
+                assert_eq!(
+                    decode_output_format(Codec::Hevc, depth, true).ok(),
+                    Some(format),
+                    "HEVC packed 4:4:4 heap format by depth"
+                );
+            }
+            for (clip_bytes, depth, format) in [
+                (AV1_PROFILE1_CLIP, 8u8, DECODE_FORMAT_AYUV),
+                (AV1_PROFILE1_10BIT_CLIP, 10, DECODE_FORMAT_Y410),
+            ] {
+                let clip = crate::mp4::read(clip_bytes).expect("AV1 Profile 1 clip");
+                let mut parser = crate::native_decode::Av1Parser::new();
+                let info = parser.parse_access_unit(&clip.samples[0]).expect("first AU parses");
+                assert_eq!(info.params.seq_profile, 1, "AV1 Profile 1 fixture");
+                assert_eq!(info.params.bit_depth, u32::from(depth), "AV1 fixture depth");
+                assert!(
+                    !info.params.mono_chrome
+                        && !info.params.chroma_subsampling_x
+                        && !info.params.chroma_subsampling_y,
+                    "AV1 Profile 1 fixture is 4:4:4"
+                );
+                assert!(
+                    av1_capacity(&info.params).is_ok(),
+                    "AV1 Profile 1 packed 4:4:4 admits at session open"
+                );
+                assert_eq!(
+                    decode_output_format(Codec::Av1, depth, true).ok(),
+                    Some(format),
+                    "AV1 Profile 1 heap format by depth"
+                );
+            }
+        }
+
+        /// NEVER RUN on this host (see the H.264 gate): the packed 4:4:4 HEVC
+        /// equivalent for the Main-444 fixture's first access unit. The session
+        /// must lease AYUV (asserted — never NV12) and the readback at the coded
+        /// extent must be non-zero.
+        #[test]
+        #[ignore = "GPU decode: run only on a known-good host, never the AMD Windows build host"]
+        fn gpu_decode_first_hevc_main444_au_readback() {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV;
+            let clip = crate::mp4::read(HEVC_MAIN444_CLIP).expect("Main-444 HEVC clip");
+            let au = &clip.samples[0];
+            let mut parser = crate::native_decode::HevcParser::new();
+            let info = parser.parse_access_unit(au).expect("first AU parses");
+            assert_eq!(info.params.chroma_format_idc, 3, "Main-444 fixture");
+            assert_eq!(
+                (
+                    info.params.bit_depth_luma_minus8,
+                    info.params.bit_depth_chroma_minus8
+                ),
+                (0, 0),
+                "8-bit fixture"
+            );
+            let mut session =
+                Session::open_hevc(&info.params).expect("adapter 0 D3D12VA HEVC session");
+            let lease = session
+                .decode_picture_hevc(au, &info)
+                .expect("decode first AU")
+                .expect("the IDR is marked for output");
+            assert_eq!(lease.format().0, DXGI_FORMAT_AYUV.0, "8-bit HEVC 444 leases AYUV, never NV12");
+            session.wait(lease.fence_value()).expect("decode fence");
+            assert_lease_readback(&session, &lease);
+        }
+
+        /// NEVER RUN on this host (see the H.264 gate): the packed 4:4:4 10-bit
+        /// HEVC equivalent for the Main10-444 fixture's first access unit. The
+        /// session must lease Y410 (asserted — never P010/NV12).
+        #[test]
+        #[ignore = "GPU decode: run only on a known-good host, never the AMD Windows build host"]
+        fn gpu_decode_first_hevc_main444_10bit_au_readback() {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_Y410;
+            let clip = crate::mp4::read(HEVC_MAIN444_10BIT_CLIP).expect("Main10-444 HEVC clip");
+            let au = &clip.samples[0];
+            let mut parser = crate::native_decode::HevcParser::new();
+            let info = parser.parse_access_unit(au).expect("first AU parses");
+            assert_eq!(info.params.chroma_format_idc, 3, "Main10-444 fixture");
+            assert_eq!(
+                (
+                    info.params.bit_depth_luma_minus8,
+                    info.params.bit_depth_chroma_minus8
+                ),
+                (2, 2),
+                "10-bit fixture"
+            );
+            let mut session =
+                Session::open_hevc(&info.params).expect("adapter 0 D3D12VA HEVC session");
+            let lease = session
+                .decode_picture_hevc(au, &info)
+                .expect("decode first AU")
+                .expect("the IDR is marked for output");
+            assert_eq!(lease.format().0, DXGI_FORMAT_Y410.0, "10-bit HEVC 444 leases Y410, never P010");
+            session.wait(lease.fence_value()).expect("decode fence");
+            assert_lease_readback(&session, &lease);
+        }
+
+        /// NEVER RUN on this host (see the H.264 gate): the AV1 Profile 1 packed
+        /// 4:4:4 equivalent for the fixture's first access unit. The session must
+        /// lease AYUV (asserted — never NV12).
+        #[test]
+        #[ignore = "GPU decode: run only on a known-good host, never the AMD Windows build host"]
+        fn gpu_decode_first_av1_profile1_au_readback() {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV;
+            let clip = crate::mp4::read(AV1_PROFILE1_CLIP).expect("Profile 1 AV1 clip");
+            let au = &clip.samples[0];
+            let mut parser = crate::native_decode::Av1Parser::new();
+            let info = parser.parse_access_unit(au).expect("first AU parses");
+            assert_eq!(info.params.seq_profile, 1, "Profile 1 fixture");
+            assert_eq!(info.params.bit_depth, 8, "8-bit fixture");
+            let mut session =
+                Session::open_av1(&info.params).expect("adapter 0 D3D12VA AV1 session");
+            let lease = session
+                .decode_picture_av1(au, &info)
+                .expect("decode first AU")
+                .expect("the first AU is shown");
+            assert_eq!(lease.format().0, DXGI_FORMAT_AYUV.0, "8-bit AV1 Profile 1 leases AYUV, never NV12");
+            session.wait(lease.fence_value()).expect("decode fence");
+            assert_lease_readback(&session, &lease);
+        }
+
+        /// NEVER RUN on this host (see the H.264 gate): the AV1 Profile 1 packed
+        /// 4:4:4 10-bit equivalent. The session must lease Y410 (asserted).
+        #[test]
+        #[ignore = "GPU decode: run only on a known-good host, never the AMD Windows build host"]
+        fn gpu_decode_first_av1_profile1_10bit_au_readback() {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_Y410;
+            let clip = crate::mp4::read(AV1_PROFILE1_10BIT_CLIP).expect("Profile 1 AV1 clip");
+            let au = &clip.samples[0];
+            let mut parser = crate::native_decode::Av1Parser::new();
+            let info = parser.parse_access_unit(au).expect("first AU parses");
+            assert_eq!(info.params.seq_profile, 1, "Profile 1 fixture");
+            assert_eq!(info.params.bit_depth, 10, "10-bit fixture");
+            let mut session =
+                Session::open_av1(&info.params).expect("adapter 0 D3D12VA AV1 session");
+            let lease = session
+                .decode_picture_av1(au, &info)
+                .expect("decode first AU")
+                .expect("the first AU is shown");
+            assert_eq!(lease.format().0, DXGI_FORMAT_Y410.0, "10-bit AV1 Profile 1 leases Y410, never P010");
             session.wait(lease.fence_value()).expect("decode fence");
             assert_lease_readback(&session, &lease);
         }
