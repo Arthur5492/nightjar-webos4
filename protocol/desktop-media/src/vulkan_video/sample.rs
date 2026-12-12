@@ -26,9 +26,9 @@ use crate::native_decode::vk_decode::{OutputLease, PictureSlot};
 use super::device::plane_format;
 use super::imports::{ImportRef, import_of};
 use super::sample_state::{
-    WRAPPED_LIMIT, native_cache_has_room, native_eviction_keys, native_vk_barrier_families,
-    native_vk_sampleable, plane_view_aspects, should_evict_native_generation,
-    vk_video_family_sampleable, vk_video_sources,
+    WRAPPED_LIMIT, acquire_stage, native_cache_has_room, native_eviction_keys,
+    native_vk_barrier_families, native_vk_sampleable, plane_view_aspects,
+    should_evict_native_generation, vk_video_family_sampleable, vk_video_sources,
 };
 use super::*;
 
@@ -196,11 +196,7 @@ fn sampled_acquire(
     family: u32,
 ) -> vk::ImageMemoryBarrier2<'static> {
     let (old_layout, from, to) = acquire(source.queue_family[index], source.layout[index], family);
-    let src_stage = if source.access[index].is_empty() {
-        vk::PipelineStageFlags2::FRAGMENT_SHADER
-    } else {
-        vk::PipelineStageFlags2::ALL_COMMANDS
-    };
+    let src_stage = acquire_stage(source.access[index]);
     vk::ImageMemoryBarrier2::default()
         .src_stage_mask(src_stage)
         .src_access_mask(source.access[index])
@@ -537,11 +533,7 @@ fn vk_sampled_acquire(
     family: u32,
 ) -> vk::ImageMemoryBarrier2<'static> {
     let (old_layout, from, to) = acquire(source.queue_family[index], source.layout[index], family);
-    let src_stage = if source.access[index].is_empty() {
-        vk::PipelineStageFlags2::FRAGMENT_SHADER
-    } else {
-        vk::PipelineStageFlags2::ALL_COMMANDS
-    };
+    let src_stage = acquire_stage(source.access[index]);
     vk::ImageMemoryBarrier2::default()
         .src_stage_mask(src_stage)
         .src_access_mask(source.access[index])

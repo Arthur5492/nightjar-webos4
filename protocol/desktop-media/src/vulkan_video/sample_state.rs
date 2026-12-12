@@ -100,6 +100,19 @@ pub(super) fn acquire(
     }
 }
 
+/// The stage an acquire barrier synchronises a picture's prior accesses at: always
+/// `ALL_COMMANDS`, whatever `access` says. A mapped VA-API import carries no Vulkan access
+/// (VA-API wrote it, outside Vulkan), and narrowing the stage to the reading stage then —
+/// `COPY` for the plane copy, `FRAGMENT_SHADER` for sampling in place — made its pictures
+/// read black on ANV through the presenter, while the same import copied to host memory
+/// under `ALL_COMMANDS` (the mapped-VA-API diagnostic) and FFmpeg's Vulkan filter barriers
+/// read it bit-perfect. Decode images carry their decode access and took `ALL_COMMANDS`
+/// already, so only the empty-access branch changes.
+pub(super) fn acquire_stage(access: vk::AccessFlags2) -> vk::PipelineStageFlags2 {
+    let _ = access;
+    vk::PipelineStageFlags2::ALL_COMMANDS
+}
+
 /// The barrier after the copy that gives an acquired imported `image` back to VA-API: from the
 /// renderer's `family` to `VK_QUEUE_FAMILY_EXTERNAL`, from the copy's TRANSFER_SRC_OPTIMAL to
 /// GENERAL, after the copy's reads (a release's destination scope is the external owner's).
@@ -513,6 +526,22 @@ mod acquire_tests {
             families(acquire(vk::QUEUE_FAMILY_IGNORED, vk::ImageLayout::UNDEFINED, 3)),
             (vk::ImageLayout::UNDEFINED.as_raw(), vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED),
             "shared image: layout as stored, no ownership transfer"
+        );
+    }
+
+    /// An acquire synchronises at `ALL_COMMANDS` whatever access the picture carries: a
+    /// mapped VA-API import's access is empty (VA-API wrote it outside Vulkan), and the
+    /// narrow reading stage it used to take then (`COPY`/`FRAGMENT_SHADER`) is where its
+    /// picture went black on ANV, while `ALL_COMMANDS` — the diagnostic copy's and
+    /// FFmpeg's filter barriers' stage — reads it bit-perfect.
+    #[test]
+    fn an_acquire_always_synchronises_at_all_commands() {
+        let all = vk::PipelineStageFlags2::ALL_COMMANDS.as_raw();
+        assert_eq!(acquire_stage(vk::AccessFlags2::empty()).as_raw(), all, "a mapped import: no Vulkan access");
+        assert_eq!(
+            acquire_stage(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR).as_raw(),
+            all,
+            "a decode image: its decode access changes nothing"
         );
     }
 }

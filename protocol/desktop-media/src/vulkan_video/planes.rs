@@ -13,7 +13,9 @@ use super::abi::{frame_fields, frame_now, Frame, FramesContext, VkFrame};
 use super::device::{interleaved_sw_format, picture_sw_format, plane_format, sw_format};
 #[cfg(target_os = "linux")]
 use super::sample;
-use super::sample_state::{acquire, after_copy, release, Held, HeldFrame, COPY_WAIT, SLOTS};
+use super::sample_state::{
+    acquire, acquire_stage, after_copy, release, Held, HeldFrame, COPY_WAIT, SLOTS,
+};
 use super::vaapi_cuda::mapped_frames;
 
 /// The presenter's two plane images on the renderer's device (R8 and R8G8, or R16 and R16G16 for
@@ -444,11 +446,7 @@ impl Planes {
                     let (old_layout, from, to) =
                         acquire(source.queue_family[index], source.layout[index], family);
                     let src_access = source.access.get(index);
-                    let src_stage = if src_access.is_empty() {
-                        vk::PipelineStageFlags2::COPY
-                    } else {
-                        vk::PipelineStageFlags2::ALL_COMMANDS
-                    };
+                    let src_stage = acquire_stage(src_access);
                     vk::ImageMemoryBarrier2::default()
                         .src_stage_mask(src_stage)
                         .src_access_mask(src_access)
