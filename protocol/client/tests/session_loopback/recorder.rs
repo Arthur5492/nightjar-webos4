@@ -1,7 +1,7 @@
 //! Client-side decoder, renderer, and listener recorders plus shared loopback test helpers.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -138,6 +138,58 @@ pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Send 200 audio frames with two parity packets per four data packets.
+/// The first 100 form the startup backlog. Sleeping between those packets can
+/// create a receive timeout on a busy runner and end the discard early.
+pub(crate) fn send_initial_audio(
+    host: &FakeHost,
+    client: SocketAddr,
+    session: &Session,
+    record: &Mutex<Record>,
+    mut sent: u64,
+    packets: &[Vec<u8>],
+) {
+    assert_eq!(packets.len(), 300);
+    let (backlog, playable) = packets.split_at(150);
+    let mut send = |batch: &[Vec<u8>]| {
+        for packet in batch {
+            sent += host.audio.send_to(packet, client).unwrap() as u64;
+        }
+        sent
+    };
+    let mut expected_bytes = send(backlog);
+    let mut expected_frames = 0;
+    // Keep at most 20 playable frames outstanding in the 30-frame queue.
+    // Wait for parity on the wire as well as playback under one deadline.
+    let mut batches = playable.chunks(30);
+    until("audio delivery and playback", || {
+        let played = record.lock().unwrap().audio.len();
+        assert!(
+            played <= expected_frames,
+            "played {played} frames, expected at most {expected_frames}"
+        );
+        if session.wire_bytes() != expected_bytes || played < expected_frames {
+            return false;
+        }
+        let Some(batch) = batches.next() else {
+            return true;
+        };
+        expected_bytes = send(batch);
+        expected_frames += 20;
+        false
+    });
+    assert_eq!(session.stats().audio_queue_overflows, 0);
+    let r = record.lock().unwrap();
+    assert_eq!(r.audio.len(), 100);
+    for (i, packet) in playable.iter().filter(|p| p[1] == 97).enumerate() {
+        assert_eq!(
+            r.audio[i].as_deref(),
+            Some(&packet[12..]),
+            "audio frame {i}"
+        );
     }
 }
 

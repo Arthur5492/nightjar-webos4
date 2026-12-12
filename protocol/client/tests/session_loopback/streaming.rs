@@ -15,7 +15,7 @@ use nightjar_core::video::FrameType;
 use crate::host::{start_host, Media};
 use crate::media::{audio_stream, h264_idr, h264_p, Packetizer, KEY, PACKET_SIZE};
 use crate::recorder::{
-    input_arrives, roaming_config, start_session, until, Record, Recorder,
+    input_arrives, roaming_config, send_initial_audio, start_session, until, Record, Recorder,
 };
 
 fn run_session(direct_submit: bool, packed_format: Option<u32>) {
@@ -147,14 +147,7 @@ fn run_session(direct_submit: bool, packed_format: Option<u32>) {
 
     // Audio: 100 packets of backlog are dropped, the rest play in order.
     let client = host.peer(Media::Audio);
-    for packet in audio_stream(200) {
-        sent += host.audio.send_to(&packet, client).unwrap() as u64;
-        thread::sleep(Duration::from_micros(200));
-    }
-    until("audio", || record.lock().unwrap().audio.len() >= 90);
-    until("every datagram counted on the wire", || {
-        session.wire_bytes() == sent
-    });
+    send_initial_audio(&host, client, &session, &record, sent, &audio_stream(200));
 
     // What Android's getVideoReceiveBufferInfo reads: the real socket's answer, not "unknown".
     let buffer = session
@@ -212,7 +205,7 @@ fn run_session(direct_submit: bool, packed_format: Option<u32>) {
         r.startup
     );
     assert_eq!(r.startup.get(1).map(String::as_str), Some("video start"));
-    assert_eq!(r.audio[0].as_deref(), Some(&audio_stream(200)[150][12..]));
+    assert_eq!(r.audio.len(), 100);
     assert_eq!(r.terminated, Some(0));
     assert_eq!(
         r.lifecycle,
