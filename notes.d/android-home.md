@@ -1,2 +1,3 @@
 ## en
 - On phones and handhelds, Home now shows each recent game's title, PC and last session with Play or Resume and a menu right on the card.
+- On handhelds, press Down from Play or Resume to browse the cards below it. Up from the library returns to the last card you selected.

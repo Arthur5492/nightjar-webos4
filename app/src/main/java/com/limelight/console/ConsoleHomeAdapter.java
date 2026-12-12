@@ -509,13 +509,34 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
 
     // ---- Vertical moves: the card a key lands on in the shelf it moves to. ----
 
+    /** A handheld's controls and quick-play strip share one outer row, with the controls above the strip. */
+    @Override
+    public View withinRow(RecyclerView rows, View row, View from, int direction) {
+        RecyclerView.ViewHolder holder = rows.getChildViewHolder(row);
+        if (!(holder instanceof ShelfHolder) || holder.getItemViewType() != HERO_WIDE) return null;
+        ShelfHolder shelf = (ShelfHolder) holder;
+        if (shelf.cards.findContainingItemView(from) != null) {
+            return direction == View.FOCUS_UP ? shelf.hero.focusTarget() : null;
+        }
+        return direction == View.FOCUS_DOWN ? stripCard(shelf, from) : null;
+    }
+
     @Override
     public View cardIn(RecyclerView rows, View row, View from) {
         RecyclerView.ViewHolder holder = rows.getChildViewHolder(row);
         if (!(holder instanceof ShelfHolder)) return null;
         ShelfHolder shelf = (ShelfHolder) holder;
-        // Into the hero, focus lands on Play (wide) or the active cover card (phone).
-        if (shelf.hero != null) return shelf.hero.focusTarget();
+        if (shelf.hero == null) return stripCard(shelf, from);
+        // Coming back up from the library, visit the strip before Play. From the top bar start at Play.
+        if (holder.getItemViewType() == HERO_WIDE && rows.findContainingItemView(from) != null) {
+            View card = stripCard(shelf, from);
+            if (card != null) return card;
+        }
+        return shelf.hero.focusTarget();
+    }
+
+    private View stripCard(ShelfHolder shelf, View from) {
+        if (shelf.adapter.getItemCount() == 0) return null;
         String key = remembered.get(shelf.key);
         if (key != null) {
             int at = shelf.adapter.positionOfKey(key);
@@ -525,10 +546,7 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
         return nearestTo(shelf.cards, from);
     }
 
-    /**
-     * The handheld's hero has its controls and its panel side by side: a free search from Play finds the panel's last line
-     * and never the top row, and from there Play again. Up leaves the hero for what lies above it.
-     */
+    /** Up from the handheld's hero controls reaches the top bar. */
     @Override
     public View aboveFirst(RecyclerView rows, View row, View from) {
         if (aboveHero == null || rows.getChildAdapterPosition(row) != 0 || getItemViewType(0) != HERO_WIDE) return null;
