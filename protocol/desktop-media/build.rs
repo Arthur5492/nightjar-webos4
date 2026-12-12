@@ -441,9 +441,13 @@ fn link_libde265_from(prefix: &std::path::Path, target_os: &str) -> bool {
     }
 }
 
-/// The C++ runtime a static libde265 needs: libstdc++ on Windows/Linux, libc++ on Apple ones.
+/// Use the target toolchain that built the static libde265, including when
+/// cross-compiling from UCRT64 to CLANGARM64 (Windows gnullvm).
 fn link_cxx_runtime(target_os: &str) {
     match target_os {
+        "windows" if std::env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("llvm") => {
+            println!("cargo:rustc-link-lib=c++");
+        }
         "windows" | "linux" => println!("cargo:rustc-link-lib=stdc++"),
         "macos" | "ios" => println!("cargo:rustc-link-lib=c++"),
         _ => {}
