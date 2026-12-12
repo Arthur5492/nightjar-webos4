@@ -411,6 +411,7 @@ impl Planes {
             let device = &self.device;
             let slots = &self.slots;
             self.held.drop_finished(|slot| device.get_fence_status(slots[slot].1) == Ok(true));
+            #[cfg(test)]
             let used_slot = self.next;
             let (commands, fence) = self.slots[self.next];
             match self.device.wait_for_fences(&[fence], true, COPY_WAIT.as_nanos() as u64) {

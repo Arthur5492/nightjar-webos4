@@ -1088,7 +1088,7 @@ fn diagnostic_mapped_plane1_meta(rig: &Rig, frame: &media::Frame, case: &Case, l
         if let (Some(object), Some(row0)) = (&object, software0_rows.first()) {
             let needle = &row0[..row0.len().min(64)];
             let found = crate::vulkan_video::diagnostic_find_subsequence(object, needle);
-            let (descriptor_offset, descriptor_pitch) = import.layouts().get(0).copied().unwrap_or((0, 0));
+            let (descriptor_offset, descriptor_pitch) = import.layouts().first().copied().unwrap_or((0, 0));
             let at_descriptor = crate::vulkan_video::diagnostic_tight_at(object, descriptor_offset, descriptor_pitch, row0_bytes, height0);
             let exact_at_descriptor = at_descriptor.iter().zip(software0_flat.iter()).filter(|(a, b)| a == b).count();
             println!(
