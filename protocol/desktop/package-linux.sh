@@ -49,6 +49,9 @@ ffmpeg=$(cd "$ffmpeg" && pwd)
 for lib in libavcodec libavutil libdav1d; do
 	compgen -G "$ffmpeg/lib/$lib.so.*" >/dev/null || { echo "error: $ffmpeg/lib has no $lib.so.*; build it with ffmpeg-decode-only.sh" >&2; exit 1; }
 done
+# Pin the static HEVC decoder to the same prefix as its shipped source notice.
+[[ -f "$ffmpeg/lib/libde265.a" ]] || { echo "error: $ffmpeg/lib/libde265.a is missing; rebuild with ffmpeg-decode-only.sh" >&2; exit 1; }
+export NIGHTJAR_LIBDE265_DIR=$ffmpeg
 # build.rs links this FFmpeg and sets the run path $ORIGIN/lib.
 export NIGHTJAR_FFMPEG_DIR=$ffmpeg
 

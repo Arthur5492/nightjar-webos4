@@ -54,6 +54,10 @@ if (-not $cross) {
 $search = @($msys)
 if ($FfmpegDir) {
     $FfmpegDir = (Resolve-Path $FfmpegDir).Path
+    # Pin the static HEVC decoder to the same prefix as its shipped source notice.
+    $archive = Join-Path $FfmpegDir 'lib\libde265.a'
+    if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) { throw "$archive is missing, rebuild with ffmpeg-decode-only.sh" }
+    $env:NIGHTJAR_LIBDE265_DIR = $FfmpegDir
     $env:NIGHTJAR_FFMPEG_DIR = $FfmpegDir
     $search = @("$FfmpegDir\bin") + $search
 }
