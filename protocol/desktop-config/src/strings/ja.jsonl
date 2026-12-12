@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "PC の音声を変更できませんでした: {}"]
 ["The PC’s audio settings could not be read", "PCのオーディオ設定を読み取れませんでした"]
 ["Nightjar {} is available.", "Nightjar {}が利用可能です。"]
+["You’re using version {}.", "現在のバージョンは {} です。"]
 ["Open download page", "ダウンロードページを開く"]
 ["Not now", "後で"]
 ["Update now", "今すぐ更新"]

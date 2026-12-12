@@ -149,18 +149,15 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
         form = com.limelight.ui.GlassForm.of(context);
         Listener onHero = new HeroCards();
         heroEnv = new ShelfAdapter.Env(context, covers, hosts, onHero);
-        heroEnv.onQuickPlay = listener::onHeroPlay;
         panelEnv = new ShelfAdapter.Env(context, covers, hosts, onHero);
-        panelEnv.line = card -> HomeHeroViews.lineOf(context, card, System.currentTimeMillis());
+        heroEnv.line = panelEnv.line = card -> HomeHeroViews.cardLineOf(context, card, System.currentTimeMillis());
         float density = context.getResources().getDisplayMetrics().density;
-        int screenWidthPx = Math.round(context.getResources().getConfiguration().screenWidthDp * density);
-        int sidePadPx = Math.round(12f * density);
-        int threeAcrossSlot = Math.max(Math.round(96f * density), (screenWidthPx - sidePadPx * 2) / 3);
-        int innerCoverW = Math.max(1, threeAcrossSlot - Math.round(8f * density));
-        heroEnv.cardWidthPx = threeAcrossSlot;
-        heroEnv.coverHeightPx = Math.round(innerCoverW * 1.38f);
-        panelEnv.cardWidthPx = Math.round(98f * density);
-        panelEnv.coverHeightPx = Math.round(134f * density);
+        int width = context.getResources().getConfiguration().screenWidthDp;
+        // A phone shows the next cover to invite a swipe. On a handheld fit whole cards between the gutters.
+        int phoneSlot = Math.min(width - 24, Math.max(280, width - 72));
+        int strip = width - 48;
+        heroEnv.cardWidthPx = Math.round(Math.min(344, phoneSlot) * density);
+        panelEnv.cardWidthPx = Math.round(Math.min(360f, (float) strip / Math.max(1, strip / 270)) * density);
         env.focus = (shelf, item, card) -> {
             remembered.put(shelf, item.key);
             if (focusListener != null) focusListener.onCardFocus(shelf, item, card);
@@ -212,6 +209,10 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
 
     /** A press on a card of the hero: a neighbour comes to the middle, a line of the panel comes to the hero. */
     private final class HeroCards implements Listener {
+        @Override public void onHeroPlay(HomeModel.GameCard card) {
+            listener.onHeroPlay(card);
+        }
+
         @Override public void onGame(HomeModel.GameCard card) {
             if (hero == null) return;
             if (card.key.equals(heroItem().key)) {
@@ -362,8 +363,7 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
         heroLead = hero.games.get(0).key;
         heroEnv.activeHeroKey = shown.key;
         boolean phone = form == com.limelight.ui.GlassForm.PHONE;
-        // Portrait phone displays the 3-across Recently Played row right beneath the sharp top hero art;
-        // landscape handheld shows the hero title/actions above its horizontal cover strip.
+        // The handheld's featured game already has its own Play button above the strip.
         List<HomeModel.GameCard> cards = phone ? new ArrayList<>(hero.games) : panelCards(hero, shown);
         int headingRes = heroHeading(hero.source, phone);
         Shelf shelf = new Shelf(HomeHero.SHELF, env.context.getString(headingRes), items(cards));
@@ -509,13 +509,34 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
 
     // ---- Vertical moves: the card a key lands on in the shelf it moves to. ----
 
+    /** A handheld's controls and quick-play strip share one outer row, with the controls above the strip. */
+    @Override
+    public View withinRow(RecyclerView rows, View row, View from, int direction) {
+        RecyclerView.ViewHolder holder = rows.getChildViewHolder(row);
+        if (!(holder instanceof ShelfHolder) || holder.getItemViewType() != HERO_WIDE) return null;
+        ShelfHolder shelf = (ShelfHolder) holder;
+        if (shelf.cards.findContainingItemView(from) != null) {
+            return direction == View.FOCUS_UP ? shelf.hero.focusTarget() : null;
+        }
+        return direction == View.FOCUS_DOWN ? stripCard(shelf, from) : null;
+    }
+
     @Override
     public View cardIn(RecyclerView rows, View row, View from) {
         RecyclerView.ViewHolder holder = rows.getChildViewHolder(row);
         if (!(holder instanceof ShelfHolder)) return null;
         ShelfHolder shelf = (ShelfHolder) holder;
-        // Into the hero, focus lands on Play (wide) or the active cover card (phone).
-        if (shelf.hero != null) return shelf.hero.focusTarget();
+        if (shelf.hero == null) return stripCard(shelf, from);
+        // Coming back up from the library, visit the strip before Play. From the top bar start at Play.
+        if (holder.getItemViewType() == HERO_WIDE && rows.findContainingItemView(from) != null) {
+            View card = stripCard(shelf, from);
+            if (card != null) return card;
+        }
+        return shelf.hero.focusTarget();
+    }
+
+    private View stripCard(ShelfHolder shelf, View from) {
+        if (shelf.adapter.getItemCount() == 0) return null;
         String key = remembered.get(shelf.key);
         if (key != null) {
             int at = shelf.adapter.positionOfKey(key);
@@ -525,10 +546,7 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
         return nearestTo(shelf.cards, from);
     }
 
-    /**
-     * The handheld's hero has its controls and its panel side by side: a free search from Play finds the panel's last line
-     * and never the top row, and from there Play again. Up leaves the hero for what lies above it.
-     */
+    /** Up from the handheld's hero controls reaches the top bar. */
     @Override
     public View aboveFirst(RecyclerView rows, View row, View from) {
         if (aboveHero == null || rows.getChildAdapterPosition(row) != 0 || getItemViewType(0) != HERO_WIDE) return null;
@@ -661,9 +679,12 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
             // Moving down into a shelf announces it by its name.
             title.setLabelFor(R.id.shelf_cards);
             adapter = type == HERO_PHONE ? new ShelfAdapter(heroEnv, ShelfAdapter.HERO_COVER)
-                    : type == HERO_WIDE ? new ShelfAdapter(panelEnv, ShelfAdapter.COVER_GAME) : new ShelfAdapter(env);
+                    : type == HERO_WIDE ? new ShelfAdapter(panelEnv, ShelfAdapter.HERO_COVER) : new ShelfAdapter(env);
             layout = new ShelfLayoutManager(view.getContext(), LinearLayoutManager.HORIZONTAL,
                     () -> isFastTravel() || Motion.reduced(view.getContext()));
+            // A phone's quick-play cards can fill most of the strip. Reserving another full
+            // card at the end would scroll the focused cover and title off the other edge.
+            layout.setCentred(type == HERO_PHONE);
             layout.setRecycleChildrenOnDetach(true);
             layout.setItemPrefetchEnabled(true);
             cards.setLayoutManager(layout);
@@ -684,8 +705,7 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
                 head.setPaddingRelative(head.getPaddingStart(), res.getDimensionPixelSize(R.dimen.home_head_tv_drop), head.getPaddingEnd(), 0);
             }
             cards.setAdapter(adapter);
-            // The wide hero also uses COVER_GAME, but its holders retain panelEnv's
-            // smaller dimensions and tap action. Let it recycle within its own strip.
+            // Holders retain their own environment and dimensions. Recycle the wide strip separately.
             if (type != HERO_WIDE) cards.setRecycledViewPool(pool);
             cards.setItemAnimator(null);
             cards.setItemViewCacheSize(4);
@@ -695,6 +715,7 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
         void bindHead(Shelf shelf) {
             if (count == null) return;
             count.setText(shelf.count > 0 ? String.format(java.util.Locale.getDefault(), "%d", shelf.count) : null);
+            count.setVisibility(shelf.count > 0 ? View.VISIBLE : View.GONE);
             more.setVisibility(shelf.filter != null ? View.VISIBLE : View.GONE);
             if (shelf.filter != null) {
                 head.setOnClickListener(v -> listener.onAllGames(shelf.filter));

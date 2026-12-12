@@ -203,7 +203,7 @@ public class HomeHeroStageTest {
         return topOf(list) + list.getHeight() - list.getPaddingBottom();
     }
 
-    /** Portrait Phone hero (unobstructed top hero art + 3-across Recently Played row) and next shelf fit above the dock. */
+    /** The phone's banner, quick-play cards and the start of the next shelf fit above the dock. */
     private static void assertTheHeroAndHalfAShelfFit(Home home, RecyclerView list, boolean halfACover) {
         View item = list.getLayoutManager().findViewByPosition(0);
         View spacer = item.findViewById(R.id.hero_art_spacer);
@@ -328,16 +328,18 @@ public class HomeHeroStageTest {
             assertTrue("it says whose art the stage shows", game instanceof HomeModel.GameCard);
             assertTheHeroAndHalfAShelfFit(home, list, true);
 
-            // Active Recently Played card reveals inline bold title + circular Rubylight Ruby quick-play button inside the card.
             RecyclerView cards = item.findViewById(R.id.shelf_cards);
             View firstCard = cards.getChildAt(0);
-            assertNotNull("3-across Recently Played covers render directly under hero art", firstCard);
-            assertEquals("active card shows inline bottom title scrim", View.VISIBLE,
-                    firstCard.findViewById(R.id.hero_card_scrim).getVisibility());
+            assertTrue(firstCard.findViewById(R.id.console_cover_frame).isActivated());
             assertEquals(((HomeModel.GameCard) game).title,
                     ((TextView) firstCard.findViewById(R.id.hero_card_title)).getText().toString());
-            assertEquals("active card shows circular Ruby quick-play button", View.VISIBLE,
-                    firstCard.findViewById(R.id.hero_card_play).getVisibility());
+            assertTrue(((TextView) firstCard.findViewById(R.id.console_subtitle)).length() > 0);
+            int minimum = Math.round(48 * home.getResources().getDisplayMetrics().density);
+            for (int id : new int[]{R.id.hero_card_play, R.id.hero_card_more}) {
+                View action = firstCard.findViewById(id);
+                assertTrue(action.isShown() && action.isClickable());
+                assertTrue(action.getWidth() >= minimum && action.getHeight() >= minimum);
+            }
 
             HeroStageView stage = stage(home);
             assertEquals(View.VISIBLE, stage.getVisibility());
@@ -360,6 +362,67 @@ public class HomeHeroStageTest {
             capture(home, "home-phone-night");
         } finally {
             controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void anOfflinePcReplacesStaleResumeWithOpenAndRebindingRestoresPlay() throws Exception {
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            RecyclerView list = show(home);
+            HomeModel.GameCard game = heroGame(list);
+            RecyclerView cards = list.getLayoutManager().findViewByPosition(0).findViewById(R.id.shelf_cards);
+            ShelfAdapter.CardHolder card = (ShelfAdapter.CardHolder) cards.findViewHolderForAdapterPosition(0);
+            HomeModel.GameCard recent = new HomeModel.GameCard(game.key, game.title, game.hostUuid, game.hostName, game.appId,
+                    HomeModel.Badge.SUSPENDED, game.source, 1, false, false, game.hostUuids, System.currentTimeMillis() / 1000);
+            ShelfAdapter.Item suspended = new ShelfAdapter.Item(recent.key, recent, null);
+            card.bindGame(HomeHero.SHELF, suspended);
+            assertEquals(home.getString(R.string.applist_menu_resume), card.heroPlay.getText().toString());
+            assertTrue(card.subtitle.getText().toString().contains(game.hostName));
+            HostFeed feed = ReflectionHelpers.getField(home, "feed");
+            ComputerDetails host = feed.host(game.hostUuid);
+            host.state = ComputerDetails.State.OFFLINE;
+            card.bindGame(HomeHero.SHELF, suspended);
+            assertEquals(home.getString(R.string.console_hint_open), card.heroPlay.getText().toString());
+            String where = home.getString(R.string.console_card_on_host, game.hostName);
+            assertEquals(home.getString(R.string.console_card_asleep, where), card.subtitle.getText().toString());
+            assertEquals(View.GONE, card.badge.getVisibility());
+            host.state = ComputerDetails.State.ONLINE;
+            card.bindGame(HomeHero.SHELF, new ShelfAdapter.Item(game.key, game, null));
+            assertEquals(home.getString(R.string.library_play), card.heroPlay.getText().toString());
+            assertEquals(1f, card.itemView.getAlpha(), 0f);
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "de-w320dp-h640dp-port-night-xhdpi")
+    public void aNarrowPhoneWithLargeTextKeepsBothActionsInsideTheCard() throws Exception {
+        RuntimeEnvironment.setFontScale(1.5f);
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            RecyclerView list = show(home);
+            RecyclerView cards = list.getLayoutManager().findViewByPosition(0).findViewById(R.id.shelf_cards);
+            View first = cards.getChildAt(0);
+            TextView play = first.findViewById(R.id.hero_card_play);
+            View more = first.findViewById(R.id.hero_card_more);
+            assertTrue(first.getRight() <= cards.getWidth());
+            assertTrue(play.getRight() <= more.getLeft());
+            assertTrue(topOf(play) + play.getHeight() <= topOf(first) + first.getHeight());
+            assertTrue(topOf(more) + more.getHeight() <= topOf(first) + first.getHeight());
+            assertTrue(play.getContentDescription().toString().contains(heroGame(list).title));
+            assertEquals(0, play.getLayout().getEllipsisCount(0));
+            ViewGroup tabs = home.findViewById(R.id.shell_bar_items);
+            for (int i = 0; i < tabs.getChildCount(); i++) {
+                assertEquals(1, ((TextView) tabs.getChildAt(i)).getLineCount());
+            }
+            capture(home, "home-phone-large-text");
+        } finally {
+            controller.pause().stop().destroy();
+            RuntimeEnvironment.setFontScale(1f);
         }
     }
 
@@ -390,9 +453,15 @@ public class HomeHeroStageTest {
             assertTheHeroAndHalfAShelfFit(home, list, true);
             View item = list.getLayoutManager().findViewByPosition(0);
             ViewGroup cards = item.findViewById(R.id.shelf_cards);
-            assertTrue("3-across cover strip shows at least 3 visible covers", cards.getChildCount() >= 3);
+            assertTrue("part of the next cover invites a swipe", cards.getChildAt(1).getLeft() < cards.getWidth());
+            assertTrue("first game fits", cards.getChildAt(0).getRight() <= cards.getWidth());
             assertNoSharpStageForPortraitCover(home, heroGame(list).title);
             capture(home, "home-phone-360x800-night");
+            View next = cards.getChildAt(1);
+            next.performClick();
+            settle(home);
+            assertTrue("tapping the next cover reveals its actions", next.getRight() <= cards.getWidth());
+            assertTrue(next.findViewById(R.id.console_cover_frame).isActivated());
         } finally {
             controller.pause().stop().destroy();
         }

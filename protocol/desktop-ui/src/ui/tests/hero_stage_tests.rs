@@ -125,6 +125,177 @@ fn recently_played_flows_directly_beneath_the_hero_without_side_box() {
     assert!(head.bottom() < 800.0, "Recently played heading is well above the fold");
 }
 
+/// One game highlighted on Home and three more on the same PC. No artwork is required.
+fn recent_games() -> (Frames, Id) {
+    let mut f = home_with_games(4);
+    let pc = &mut f.hosts.list[0];
+    let id = Id::unique(("recent-card", pc.id, 1001_u32));
+    pc.apps = Apps::Loaded(Arc::new((1000..1004).map(game).collect()));
+    f.l.recents = (0..4).map(|i| crate::config::Recent {
+        host: pc.record.unique_id.clone(),
+        install_id: format!("install-{i}"),
+        app_id: 1000 + i,
+        title: String::new(),
+        at: 100 - u64::from(i),
+    }).collect();
+    f.settle();
+    (f, id)
+}
+
+#[test]
+fn recent_card_opens_the_game_or_plays_it_without_leaving_home() {
+    let (mut f, id) = recent_games();
+    let pc = f.hosts.list[0].id;
+    let play = rect_of(&f, id.with("play"));
+    let commands = f.click_at(play.center(), egui::PointerButton::Primary);
+    assert_eq!(f.l.screen, Screen::Home);
+    assert!(commands.iter().any(|c| matches!(c, Command::Launch { host, app: 1001, resume: false } if *host == pc)));
+    let cover = rect_of(&f, id.with("lower")).left_center() + vec2(36.0, 0.0);
+    f.click_at(cover, egui::PointerButton::Primary);
+    assert_eq!(f.l.screen, Screen::Game { host: pc, app: 1001 });
+}
+
+#[test]
+fn recent_card_resumes_the_original_pc_even_with_the_same_game_on_two_pcs() {
+    let mut f = home_with_games(1);
+    let mut hosts = Hosts::without_discovery(vec![record("Desk", true, true), record("Den", true, false)], Arc::new(|| {}));
+    for (n, pc) in hosts.list.iter_mut().enumerate() {
+        pc.reach = Reach::Online;
+        pc.info = Some(answer(true, 1000));
+        pc.native.library = f.hosts.list[0].native.library.clone();
+        Arc::make_mut(pc.native.library.as_mut().unwrap()).games[0].running = true;
+        pc.apps = Apps::Loaded(Arc::new(vec![game(1000)]));
+        pc.record.unique_id = format!("pc-{n}");
+    }
+    f.hosts = hosts;
+    f.settle();
+    let second = f.hosts.list[1].id;
+    let id = Id::unique(("recent-card", second, 1000_u32));
+    let resume = rect_of(&f, id.with("play"));
+    let commands = f.click_at(resume.center(), egui::PointerButton::Primary);
+    assert!(commands.iter().any(|c| matches!(c, Command::Launch { host, app: 1000, resume: true } if *host == second)));
+}
+
+#[test]
+fn recent_card_play_waits_for_the_app_list_and_launches_once() {
+    let (mut f, id) = recent_games();
+    let pc = f.hosts.list[0].id;
+    f.hosts.list[0].apps = Apps::NotLoaded;
+    f.settle();
+    let commands = f.click_at(rect_of(&f, id.with("play")).center(), egui::PointerButton::Primary);
+    assert!(commands.iter().any(|c| matches!(c, Command::LoadApps(host) if *host == pc)));
+    assert!(f.l.playing_soon(pc, 1001));
+    f.hosts.list[0].apps = Apps::Loaded(Arc::new(vec![nightjar_policy::http::App {
+        uuid: "install-1".into(),
+        ..game(42)
+    }]));
+    let commands = f.frame(Vec::new());
+    assert!(commands.iter().any(|c| matches!(c, Command::Launch { host, app: 42, resume: false } if *host == pc)));
+    assert!(!f.frame(Vec::new()).iter().any(|c| matches!(c, Command::Launch { .. })));
+}
+
+#[test]
+fn recent_card_keeps_long_names_clear_of_actions_and_opens_details_offline() {
+    let (mut f, id) = recent_games();
+    let pc = &mut f.hosts.list[0];
+    let host = pc.id;
+    pc.record.name = "Living room computer for the whole family".repeat(4);
+    pc.reach = Reach::Offline;
+    let library = Arc::make_mut(pc.native.library.as_mut().unwrap());
+    library.games[1].title = "Space adventure with a very long title".repeat(4);
+    f.size = vec2(960.0, 600.0);
+    f.settle();
+    let card = rect_of(&f, id);
+    let action = rect_of(&f, id.with("play"));
+    for prefix in ["Space adventure", "Living room", "Offline"] {
+        let (_, text, _) = f.placed.iter()
+            .find(|(t, r, _)| t.starts_with(prefix) && card.contains(r.center()))
+            .unwrap_or_else(|| panic!("{prefix} on {card:?}: {:?}", f.drawn));
+        assert!(card.contains_rect(*text) && text.bottom() < action.top(), "{prefix} at {text:?}");
+    }
+    let commands = f.click_at(action.center(), egui::PointerButton::Primary);
+    assert_eq!(f.l.screen, Screen::Game { host, app: 1001 });
+    assert!(!commands.iter().any(|c| matches!(c, Command::Launch { .. })));
+}
+
+#[test]
+fn recent_card_dots_and_secondary_click_open_the_same_menu() {
+    let (mut f, id) = recent_games();
+    for (point, button) in [
+        (rect_of(&f, id.with("options")).center(), egui::PointerButton::Primary),
+        (rect_of(&f, id).center(), egui::PointerButton::Secondary),
+    ] {
+        let commands = f.click_at(point, button);
+        assert!(matches!(f.l.dialog, Dialog::GameMenu { game: GameTarget::Library { app: 1001, .. }, .. }));
+        assert_eq!(f.l.screen, Screen::Home);
+        assert!(!commands.iter().any(|c| matches!(c, Command::Launch { .. })));
+        f.press(Key::Escape);
+    }
+}
+
+#[test]
+fn recent_card_is_reachable_by_pad_from_the_hero() {
+    let (mut f, id) = recent_games();
+    f.l.input_source = crate::input_source::InputSource::Pad(crate::glyphs::Style::Xbox);
+    f.ctx.memory_mut(|m| m.request_focus(Id::unique("hero-play")));
+    f.settle();
+    pad_press(&mut f, Key::ArrowDown);
+    assert_eq!(focused(&f), Some(id));
+    pad_press(&mut f, Key::ArrowDown);
+    assert_eq!(focused(&f), Some(id.with("play")));
+    pad_press(&mut f, Key::ArrowRight);
+    assert_eq!(focused(&f), Some(id.with("options")));
+}
+
+#[test]
+fn store_heading_opens_just_its_games_and_back_restores_focus() {
+    let mut f = store_mix();
+    let id = Id::unique("heading:row:store:steam");
+    let rect = rect_of(&f, id);
+    assert!(rect.height() >= 48.0);
+    f.ctx.memory_mut(|m| m.request_focus(id));
+    f.settle();
+    pad_press(&mut f, Key::Enter);
+    assert_eq!(f.l.screen, Screen::AllGames);
+    assert_eq!(f.l.library_filter, console::LibraryFilter::Store("steam".into()));
+    pad_press(&mut f, Key::Escape);
+    assert_eq!(f.l.screen, Screen::Home);
+    assert_eq!(focused(&f), Some(id));
+}
+
+#[test]
+fn recent_card_options_and_play_keep_the_normal_controller_and_replacement_checks() {
+    let (mut f, id) = recent_games();
+    f.hosts.list[0].info = Some(answer(true, 1000));
+    f.l.input_source = crate::input_source::InputSource::Pad(crate::glyphs::Style::Xbox);
+    f.ctx.memory_mut(|m| m.request_focus(id.with("play")));
+    f.settle();
+    f.press(Key::F2);
+    assert!(matches!(f.l.dialog, Dialog::GameMenu { game: GameTarget::Library { app: 1001, .. }, .. }));
+    f.press(Key::Escape);
+    assert_eq!(focused(&f), Some(id.with("play")));
+    let commands = f.press(Key::Enter);
+    assert!(!commands.iter().any(|c| matches!(c, Command::Launch { .. })));
+    assert!(matches!(f.l.dialog, Dialog::ConfirmQuit { start: Some((1001, _)), .. }));
+}
+
+#[test]
+fn recent_cards_keep_cover_and_controls_in_their_row_at_960_and_wrap_below_it() {
+    let (mut f, id) = recent_games();
+    for (width, wrapped) in [(1280.0, false), (960.0, false), (720.0, true)] {
+        f.size = vec2(width, 800.0);
+        f.settle();
+        let first = rect_of(&f, id).union(rect_of(&f, id.with("lower")));
+        let last = rect_of(&f, Id::unique(("recent-card", f.hosts.list[0].id, 1003_u32)));
+        assert_eq!(last.top() > first.bottom(), wrapped, "{width}: {first:?}, {last:?}");
+        let play = rect_of(&f, id.with("play"));
+        let menu = rect_of(&f, id.with("options"));
+        assert!(first.contains_rect(play) && first.contains_rect(menu) && play.right() < menu.left());
+        assert!(play.width() >= 48.0 && menu.width() >= 48.0);
+        assert!(last.right() < width);
+    }
+}
+
 #[test]
 fn nothing_on_the_stage_is_cut_off_at_960x600() {
     for language in [crate::config::Language::English, crate::config::Language::German] {

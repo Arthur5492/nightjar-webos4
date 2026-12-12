@@ -3,8 +3,11 @@
 
 use super::backdrop::Want;
 use super::design_tokens as t;
-use super::hero_stage::{RailLine, Under};
+use super::hero_stage::Under;
 use super::*;
+
+mod recent;
+use recent::RecentCard;
 
 /// Above a shelf's heading, and under the hero before the first one.
 const SHELF_GAP: f32 = 16.0;
@@ -207,38 +210,32 @@ impl Launcher {
         let group = home_rows.shown_group;
         let rows = &home_rows.rows;
         let loading = library_loading(view);
-        // All non-hero running and recent games flow cleanly into the leading cover shelf directly
-        // beneath the cinematic hero stage (no opaque boxed side rail competing with the hero art).
+        // Keep the original PC for each recent, even if another PC has the same game.
         let entry_for = |host: u64, app: u32| library.shown_entry_for(host, app);
         let has_cover = |host: u64, app: u32| entry_for(host, app).is_some_and(|e| e.cover().is_some());
         let is_hero = |host: u64, app: u32| {
             hero.as_ref()
                 .is_some_and(|h| h.host == host && h.app == app)
         };
-        let mut recent_shelf: Vec<RailLine> = Vec::new();
+        let mut recent_shelf = Vec::new();
         for item in playing.iter().filter(|p| !is_hero(p.host, p.app_id)) {
-            recent_shelf.push(RailLine {
+            recent_shelf.push(RecentCard {
                 key: format!("continue:{}:{}", item.host, item.app_id),
-                game: None,
                 host: item.host,
                 app: item.app_id,
-                title: item.title.clone(),
-                running: true,
-                has_cover: has_cover(item.host, item.app_id),
+                title: &item.title,
+                entry: entry_for(item.host, item.app_id),
+                playing: Some(item.playing),
             });
         }
         for item in recent.iter().filter(|r| !is_hero(r.host, r.app_id)) {
-            let entry = entry_for(item.host, item.app_id);
-            let key = format!("recent:{}:{}", item.host, item.app_id);
-            let game = entry.map(|e| e.key.clone());
-            recent_shelf.push(RailLine {
-                key,
-                game,
+            recent_shelf.push(RecentCard {
+                key: format!("recent:{}:{}", item.host, item.app_id),
                 host: item.host,
                 app: item.app_id,
-                title: item.title.clone(),
-                running: false,
-                has_cover: entry.is_some_and(|e| e.cover().is_some()),
+                title: &item.title,
+                entry: entry_for(item.host, item.app_id),
+                playing: None,
             });
         }
 
@@ -276,34 +273,12 @@ impl Launcher {
                     let mut actions_shown = false;
                     if !recent_shelf.is_empty() {
                         this.shelf_head(ui, tr("Recently played"), None, &mut actions_shown);
+                        let width = recent::card_width(width, recent_shelf.len());
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(POSTER_GAP, GRID_ROW_GAP);
+                            ui.spacing_mut().item_spacing = Vec2::splat(CARD_GAP);
                             for item in &recent_shelf {
-                                let art = shown_cover_art(view, item.host, item.app, item.has_cover);
-                                let store_key = entry_for(item.host, item.app).and_then(|e| e.best().store.as_deref());
-                                let badge = if item.running { Badge::Running } else { Badge::None };
-                                let response = poster_with_store(
-                                    ui,
-                                    Id::unique(("cover-in", item.host, item.app)),
-                                    &item.title,
-                                    art,
-                                    badge,
-                                    store_key,
-                                    cover_w,
-                                );
-                                if item.has_cover {
-                                    request_cover(ui, view, item.host, item.app, &response, commands);
-                                }
-                                match &item.game {
-                                    Some(game) => this.focus_card(&response, &item.key, game, std::mem::take(&mut first)),
-                                    None => this.focus_item(&response, &item.key, std::mem::take(&mut first)),
-                                }
-                                if response.clicked() {
-                                    this.open(Screen::Game { host: item.host, app: item.app });
-                                }
-                                let dots = cover_dots(ui, &response, shelf_image(&response), badge);
-                                if let Some(anchor) = menu_request(ui, &response, dots.as_ref()) {
-                                    this.open_menu(Dialog::GameMenu { host: item.host, game: GameTarget::Library { app: item.app, favourite: false } }, anchor, item.key.clone());
+                                if let Some(source) = sources.iter().find(|s| s.id == item.host) {
+                                    this.recent_card(ui, view, source, item, width, std::mem::take(&mut first), commands);
                                 }
                             }
                         });
@@ -373,7 +348,7 @@ impl Launcher {
                             console::RowKind::Installed => tr("Installed"),
                             console::RowKind::NotInstalled => tr("Not installed"),
                         };
-                        this.shelf_head(ui, name, Some(row.game_indices.len()), &mut actions_shown);
+                        this.shelf_head(ui, name, Some(row), &mut actions_shown);
                         // The List layout: every game of the row as a line, under each other.
                         if this.settings.home_layout == HomeLayout::List {
                             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -492,29 +467,39 @@ impl Launcher {
         &mut self,
         ui: &mut Ui,
         name: &str,
-        count: Option<usize>,
+        row: Option<&CachedHomeRow>,
         actions_shown: &mut bool,
     ) {
         let with_actions = !std::mem::replace(actions_shown, true) && self.home_ready;
-        ui.add_space(SHELF_GAP);
-        ui.horizontal(|ui| {
-            ui.set_min_height(26.0);
+        ui.add_space(if with_actions { space::M } else { SHELF_GAP });
+        let height = if with_actions { 48.0 } else { ui.spacing().interact_size.y };
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), height), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = space::S;
-            ui.label(
-                RichText::new(name)
-                    .font(bold(t::TYPE_SECTION_SIZE))
-                    .color(ON_SURFACE),
-            );
-            if let Some(count) = count {
-                ui.label(
-                    RichText::new(count.to_string())
-                        .font(regular(t::TYPE_BODY_SIZE))
-                        .color(ON_SURFACE_VARIANT),
-                );
+            let compact = ui.available_width() < 500.0;
+            let reserve = if !with_actions {
+                0.0
+            } else if compact {
+                112.0
+            } else {
+                chrome::capsule_width(ui, tr("View")) + chrome::capsule_width(ui, tr("All games")) + space::S
+            };
+            if let Some(row) = row {
+                self.library_heading(ui, name, row, (ui.available_width() - reserve).max(0.0));
+            } else {
+                ui.label(RichText::new(name).font(bold(t::TYPE_SECTION_SIZE)).color(ON_SURFACE));
             }
             if with_actions {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let view = text_button(ui, "View");
+                    let size = Size { height: 48.0, pad: 14.0, ..Size::CONTROL };
+                    let action = |ui: &mut Ui, icon, label| {
+                        if compact {
+                            let (rect, _) = ui.allocate_exact_size(Vec2::splat(size.height), Sense::hover());
+                            round_button(ui, rect, icon, label)
+                        } else {
+                            button(ui, Some(icon), label, Tone::Quiet, size)
+                        }
+                    };
+                    let view = action(ui, Icon::Sliders, tr("View"));
                     self.focus_item(&view, "home-view", false);
                     if view.clicked() {
                         self.open_menu(
@@ -523,7 +508,8 @@ impl Launcher {
                             "home-view".into(),
                         );
                     }
-                    let all = text_button(ui, "All games");
+                    let all = action(ui, Icon::Grid, tr("All games"));
+                    self.focus_item(&all, "home-all-games", false);
                     if all.clicked() {
                         self.library_filter = console::LibraryFilter::All;
                         self.open(Screen::AllGames);
@@ -531,7 +517,50 @@ impl Launcher {
                 });
             }
         });
-        ui.add_space(space::M);
+        ui.add_space(if with_actions { space::S } else { space::M });
+    }
+
+    /// The store and its count open the same filter as the last tile, even when every game fits.
+    fn library_heading(&mut self, ui: &mut Ui, name: &str, row: &CachedHomeRow, width: f32) {
+        let store = match &row.kind {
+            console::RowKind::Store { id, .. } => Some(store_badges::StoreKind::from_key(Some(id))),
+            _ => None,
+        };
+        let count = row.game_indices.len();
+        let number = ui.painter().layout_no_wrap(count.to_string(), semibold(text::LABEL), *ON_SURFACE_VARIANT);
+        let badge_w = (number.size().x + 16.0).max(26.0);
+        let prefix = if store.is_some() { 30.0 } else { 0.0 };
+        let suffix = space::S + badge_w + if store.is_some() { 22.0 } else { 0.0 };
+        let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), bold(t::TYPE_SECTION_SIZE), *ON_SURFACE);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((width - prefix - suffix).max(32.0));
+        let title = ui.painter().layout_job(job);
+        let (rect, label_response) = ui.allocate_exact_size(vec2(prefix + title.size().x + suffix, 26.0), Sense::hover());
+        let y = rect.center().y;
+        if let Some(kind) = store {
+            let key = format!("heading:{}", row.key);
+            let hit = rect.expand2(vec2(0.0, 11.0));
+            let r = ui.interact(hit, Id::unique(&key), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, trf("All {} games, {}", &[&name, &count])));
+            self.focus_item(&r, &key, false);
+            if r.clicked() {
+                self.library_filter = row.filter.clone();
+                self.open(Screen::AllGames);
+            }
+            if r.hovered() {
+                ui.painter().rect_filled(rect.expand(6.0), 12, *SURFACE_HIGH);
+            }
+            focus_ring(ui, rect.expand(4.0), &r, 12);
+            store_badges::paint_glyph(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(11.0, 0.0), Vec2::splat(22.0)), kind, *ON_SURFACE);
+            let arrow = rect.right_center() - vec2(9.0, 0.0);
+            ui.painter().add(egui::Shape::line(vec![arrow - vec2(2.5, 5.0), arrow + vec2(2.5, 0.0), arrow + vec2(-2.5, 5.0)], Stroke::new(2.0, *ON_SURFACE_VARIANT)));
+        } else {
+            label_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{name}, {count}")));
+        }
+        let label = pos2(rect.left() + prefix, y - title.size().y / 2.0);
+        let badge = Rect::from_min_size(pos2(label.x + title.size().x + space::S, y - 12.0), vec2(badge_w, 24.0));
+        ui.painter().galley(label, title, *ON_SURFACE);
+        ui.painter().rect_filled(badge, 12, *SURFACE_HIGH);
+        ui.painter().galley(badge.center() - number.size() / 2.0, number, *ON_SURFACE_VARIANT);
     }
 }
 

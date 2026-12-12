@@ -47,28 +47,26 @@
             <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content" android:orientation="horizontal"
                 android:gravity="center_vertical" android:layout_marginTop="12dp" android:clipChildren="false" android:clipToPadding="false">
                 <com.limelight.ui.GlassButton android:id="@+id/hero_play" style="@style/Widget.Nightjar.Glass.Play"
-                    android:layout_width="wrap_content" android:layout_height="46dp" android:minWidth="148dp"
-                    android:minHeight="46dp" android:singleLine="true" android:maxLines="1" android:ellipsize="end"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content" android:minWidth="148dp"
+                    android:minHeight="48dp" android:singleLine="true" android:maxLines="1" android:ellipsize="end"
                     android:textAppearance="@style/TextAppearance.Nightjar.Glass.Play" android:paddingStart="22dp" android:paddingEnd="22dp"
                     app:iconSize="20dp" app:iconPadding="8dp" android:text="@string/library_play" />
                 <com.limelight.ui.GlassButton android:id="@+id/hero_favourite" style="@style/Widget.Nightjar.Glass.Control"
-                    android:layout_width="wrap_content" android:layout_height="46dp" android:minHeight="46dp"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content" android:minHeight="48dp"
                     android:singleLine="true" android:maxLines="1" android:ellipsize="end"
                     android:layout_marginStart="10dp"
                     android:text="@string/console_favourite_description" app:icon="@drawable/ic_glass_star" />
                 <com.limelight.ui.GlassButton android:id="@+id/hero_quit" style="@style/Widget.Nightjar.Glass.Control"
-                    android:layout_width="wrap_content" android:layout_height="46dp" android:minHeight="46dp"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content" android:minHeight="48dp"
                     android:singleLine="true" android:maxLines="1" android:ellipsize="end"
                     android:layout_marginStart="10dp"
                     android:text="@string/applist_menu_quit" app:icon="@drawable/ic_glass_power" android:visibility="gone" />
             </LinearLayout>
         </LinearLayout>
 
-        <!-- Keeps the right half wide open so full-bleed vivid hero artwork shines unobstructed. -->
-        <Space android:layout_width="0dp" android:layout_height="1dp" android:layout_weight="0.58" />
     </LinearLayout>
 
-    <!-- Bottom-anchored horizontal Recently Played cover strip over the full-bleed hero art. -->
+    <!-- Other recent games keep their own actions. -->
     <LinearLayout android:id="@+id/hero_panel" android:layout_width="match_parent" android:layout_height="wrap_content"
         android:orientation="vertical" android:layout_marginTop="10dp"
         android:clipChildren="false" android:clipToPadding="false" android:visibility="gone">

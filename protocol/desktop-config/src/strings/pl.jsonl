@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "Nie udało się zmienić dźwięku komputera: {}"]
 ["The PC’s audio settings could not be read", "Nie udało się odczytać ustawień dźwięku komputera"]
 ["Nightjar {} is available.", "Dostępny jest Nightjar {}."]
+["You’re using version {}.", "Używasz wersji {}."]
 ["Open download page", "Otwórz stronę pobierania"]
 ["Not now", "Nie teraz"]
 ["Update now", "Aktualizuj teraz"]

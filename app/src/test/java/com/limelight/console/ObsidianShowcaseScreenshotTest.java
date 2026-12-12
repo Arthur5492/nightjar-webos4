@@ -581,6 +581,7 @@ public class ObsidianShowcaseScreenshotTest {
             populateHome(home);
             ScreenShots.capture(home, home.getResources().getDisplayMetrics().widthPixels,
                     home.getResources().getDisplayMetrics().heightPixels, new File(dir, "portrait_home.png"));
+            captureConnected(home, new File(dir, "portrait_home_connected.png"));
         } finally {
             controller.pause().stop().destroy();
         }
@@ -597,9 +598,18 @@ public class ObsidianShowcaseScreenshotTest {
             populateHome(home);
             ScreenShots.capture(home, home.getResources().getDisplayMetrics().widthPixels,
                     home.getResources().getDisplayMetrics().heightPixels, new File(dir, "landscape_home.png"));
+            captureConnected(home, new File(dir, "landscape_home_connected.png"));
         } finally {
             controller.pause().stop().destroy();
         }
+    }
+
+    private static void captureConnected(HomeHeroStageTest.Home home, File file) throws Exception {
+        HostCapsule capsule = ReflectionHelpers.getField(home, "capsule");
+        capsule.show(ReflectionHelpers.getField(home, "model"));
+        settle(home);
+        ScreenShots.capture(home, home.getResources().getDisplayMetrics().widthPixels,
+                home.getResources().getDisplayMetrics().heightPixels, file);
     }
 
     @Test

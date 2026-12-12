@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "無法變更電腦的音訊：{}"]
 ["The PC’s audio settings could not be read", "無法讀取電腦的音訊設定"]
 ["Nightjar {} is available.", "Nightjar {} 已推出。"]
+["You’re using version {}.", "目前版本為 {}。"]
 ["Open download page", "開啟下載頁面"]
 ["Not now", "以後再說"]
 ["Update now", "立即更新"]

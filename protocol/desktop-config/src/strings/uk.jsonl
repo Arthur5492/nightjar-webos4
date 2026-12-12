@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "Не вдалося змінити звук ПК: {}"]
 ["The PC’s audio settings could not be read", "Не вдалося прочитати налаштування звуку ПК"]
 ["Nightjar {} is available.", "Доступний Nightjar {}."]
+["You’re using version {}.", "Зараз установлено версію {}."]
 ["Open download page", "Відкрити сторінку завантаження"]
 ["Not now", "Не зараз"]
 ["Update now", "Оновити зараз"]

@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "Không thể thay đổi âm thanh của PC: {}"]
 ["The PC’s audio settings could not be read", "Không đọc được cài đặt âm thanh của PC"]
 ["Nightjar {} is available.", "Đã có Nightjar {}."]
+["You’re using version {}.", "Bạn đang dùng phiên bản {}."]
 ["Open download page", "Mở trang tải xuống"]
 ["Not now", "Để sau"]
 ["Update now", "Cập nhật ngay"]

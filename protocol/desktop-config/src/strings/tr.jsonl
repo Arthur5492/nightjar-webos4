@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "PC sesi değiştirilemedi: {}"]
 ["The PC’s audio settings could not be read", "Bilgisayarın ses ayarları okunamadı"]
 ["Nightjar {} is available.", "Nightjar {} kullanılabilir."]
+["You’re using version {}.", "{} sürümünü kullanıyorsunuz."]
 ["Open download page", "İndirme sayfasını aç"]
 ["Not now", "Şimdi değil"]
 ["Update now", "Şimdi güncelle"]

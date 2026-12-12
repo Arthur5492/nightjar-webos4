@@ -245,6 +245,8 @@ final class HomeChrome {
             tab.setIconTint(tab.getTextColors());
             tab.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, phone ? 11f : 13f);
             if (phone) {
+                tab.setMaxLines(1);
+                tab.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 tab.setIconGravity(MaterialButton.ICON_GRAVITY_TEXT_TOP);
                 tab.setIconPadding(Math.round(2 * density));
                 tab.setIconSize(Math.round(24 * density));

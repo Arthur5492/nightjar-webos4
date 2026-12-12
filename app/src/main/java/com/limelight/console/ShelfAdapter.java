@@ -35,11 +35,11 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
     static final int COVER_GAME = 0;
     static final int HOST = 1;
     static final int ALL_TILE = 2;
-    /** The carousel's large cover, no caption. */
+    /** A quick-play card on a phone or handheld. */
     static final int HERO_COVER = 3;
     /** A line of the hero's Continue panel. */
     static final int ROW_GAME = 4;
-    /** Partial-bind payload updating only the active portrait hero overlay without replacing the ViewHolder. */
+    /** Partial-bind payload updating the active game's outline without replacing the ViewHolder. */
     static final Object PAYLOAD_ACTIVE_HERO = new Object();
 
     /** One card of a shelf: a game, a host or a row's "All N" tile, found again across a refresh by its stable key. */
@@ -94,10 +94,8 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
         Function<HomeModel.GameCard, CharSequence> line;
         /** On a handheld covers go without a caption: their art carries the title, as in the app grid. */
         final boolean captions;
-        /** Active key in Portrait Home's Recently Played row (reveals inline title + Ruby quick-play button). */
+        /** The portrait card whose art is on the stage. */
         String activeHeroKey;
-        /** Quick-play tap handler on the active Portrait Home hero card. */
-        java.util.function.Consumer<HomeModel.GameCard> onQuickPlay;
 
         Env(Context context, CoverLoaders covers, Function<String, ComputerDetails> hosts, ConsoleHomeAdapter.Listener listener) {
             this.context = context;
@@ -177,6 +175,7 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
         if (type == HERO_COVER) {
             float density = view.getResources().getDisplayMetrics().density;
             ((com.limelight.ui.CoverCard) view).setShadow(18 * density, 8 * density);
+            ((com.limelight.ui.CoverCard) view).setFocusScale(1.02f);
         }
         int width = type != HOST && env.cardWidthPx > 0 ? env.cardWidthPx
                 : view.getResources().getDimensionPixelSize(type == HOST ? R.dimen.shelf_host_width : R.dimen.shelf_card_width);
@@ -280,10 +279,10 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
         final ImageView star;
         final ImageView storeBadge;
         final TextView store;
-        /** Portrait Home active card inline bottom scrim, title, and circular Ruby quick-play CTA. */
-        final View heroScrim;
         final TextView heroTitle;
-        final View heroPlay;
+        final com.google.android.material.button.MaterialButton heroPlay;
+        final View heroMore;
+        private String heroAction;
         /** An "All N" tile's count, the row's name and the store's glyph. */
         final TextView allCount;
         final TextView allName;
@@ -310,9 +309,12 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
             star = view.findViewById(R.id.console_star);
             storeBadge = view.findViewById(R.id.console_store_badge);
             store = view.findViewById(R.id.console_store);
-            heroScrim = view.findViewById(R.id.hero_card_scrim);
             heroTitle = view.findViewById(R.id.hero_card_title);
             heroPlay = view.findViewById(R.id.hero_card_play);
+            heroMore = view.findViewById(R.id.hero_card_more);
+            if (heroPlay != null) {
+                heroPlay.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> fitActionLabel());
+            }
             allCount = view.findViewById(R.id.console_all_count);
             allName = view.findViewById(R.id.console_all_name);
             allGlyph = view.findViewById(R.id.console_all_glyph);
@@ -380,7 +382,7 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
                 com.limelight.ui.CoverCard cover = (com.limelight.ui.CoverCard) itemView;
                 cover.setGroup(env.coverGroup);
                 cover.setInstant(() -> env.travel.isActive(SystemClock.uptimeMillis()));
-                cover.setFocusTitle(card.title);
+                cover.setFocusTitle(heroPlay == null ? card.title : null);
                 cover.reset();
             }
             setFrameHeight();
@@ -405,8 +407,9 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
                 title.setText(card.title);
                 if (itemView instanceof com.limelight.ui.CoverCard) title.setVisibility(env.captions ? View.VISIBLE : View.GONE);
             }
-            if (subtitle != null) subtitle.setText(env.line != null ? env.line.apply(card) : where);
             boolean away = OfflineLook.allAway(card.hostUuids, env.hosts);
+            // OfflineLook appends the sleep state. Keep the PC name and omit stale session details.
+            if (subtitle != null) subtitle.setText(env.line != null && !away ? env.line.apply(card) : where);
             // A PC that is away runs nothing now, whatever its last answer said.
             CharSequence state = away ? null : stateOf(context, card);
             badge.setText(state);
@@ -425,7 +428,7 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
                 storeBadge.setImageTintList(ColorStateList.valueOf(android.graphics.Color.WHITE));
                 storeBadge.setVisibility(View.VISIBLE);
             }
-            bindHeroActive(card);
+            if (heroPlay != null) bindHeroCard(context, card);
             if (store != null) bindStore(context, card);
             itemView.setContentDescription(describe(context, card, where, state));
             OfflineLook.bind(itemView, subtitle, badge, away);
@@ -447,6 +450,10 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
                 if (event.getAction() == KeyEvent.ACTION_DOWN && movesFocus(keyCode)) {
                     env.travel.onMove(event.getRepeatCount(), SystemClock.uptimeMillis());
                 }
+                if (heroPlay != null && (keyCode == KeyEvent.KEYCODE_BUTTON_START || keyCode == KeyEvent.KEYCODE_SPACE)) {
+                    if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) heroPlay.performClick();
+                    return true;
+                }
                 if (keyCode == KeyEvent.KEYCODE_BUTTON_X || keyCode == KeyEvent.KEYCODE_MENU || com.limelight.ui.InputSource.isMoreKey(event)) {
                     // Y, F, X and Menu open the game's options (where it is starred), like a long press (Hold OK) and like a PC's card.
                     if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) env.listener.onGameMenu(card);
@@ -456,22 +463,34 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
             });
         }
 
-        /** Updates only the active Portrait Home scrim + Ruby quick-play overlay in place. */
+        /** Selection changes the outline alone. Every visible game keeps its actions. */
         void bindHeroActive(HomeModel.GameCard card) {
-            if (heroScrim == null || card == null) return;
-            Context context = env.context;
-            boolean active = card.key.equals(env.activeHeroKey);
-            heroScrim.setVisibility(active ? View.VISIBLE : View.GONE);
-            if (active && heroTitle != null) {
-                heroTitle.setText(card.title);
-            }
-            if (heroPlay != null) {
-                heroPlay.setContentDescription(context.getString(HomeHero.playLabel(card)) + ", " + card.title);
-                heroPlay.setOnClickListener(active ? v -> {
-                    com.limelight.ui.Haptics.feedback(v, com.limelight.ui.Haptics.Event.LAUNCH_START);
-                    if (env.onQuickPlay != null) env.onQuickPlay.accept(card);
-                } : null);
-            }
+            if (heroPlay != null && card != null) frame.setActivated(card.key.equals(env.activeHeroKey));
+        }
+
+        private void bindHeroCard(Context context, HomeModel.GameCard card) {
+            bindHeroActive(card);
+            heroTitle.setText(card.title);
+            boolean open = HomeHero.opensPage(card, env.hosts.apply(card.hostUuid));
+            heroAction = context.getString(open ? R.string.console_hint_open : HomeHero.playLabel(card));
+            heroPlay.setIconResource(open ? R.drawable.ic_glass_right : R.drawable.ic_glass_play);
+            heroPlay.setContentDescription(heroAction + ", " + card.title);
+            fitActionLabel();
+            heroPlay.setOnClickListener(v -> {
+                if (!open) com.limelight.ui.Haptics.feedback(v, com.limelight.ui.Haptics.Event.LAUNCH_START);
+                env.listener.onHeroPlay(card);
+            });
+            heroMore.setContentDescription(context.getString(R.string.library_more_for, card.title));
+            heroMore.setOnClickListener(v -> env.listener.onGameMenu(card));
+        }
+
+        /** Large fonts and long translations can leave room only for the icon. Keep its spoken label. */
+        private void fitActionLabel() {
+            if (heroAction == null) return;
+            int space = heroPlay.getWidth() - heroPlay.getPaddingStart() - heroPlay.getPaddingEnd()
+                    - heroPlay.getIconSize() - heroPlay.getIconPadding();
+            String label = heroPlay.getWidth() == 0 || heroPlay.getPaint().measureText(heroAction) <= space ? heroAction : "";
+            if (!label.contentEquals(heroPlay.getText())) heroPlay.setText(label);
         }
 
         /** The poster's foot says Not installed or what adding takes; the hero's line names the store. */
