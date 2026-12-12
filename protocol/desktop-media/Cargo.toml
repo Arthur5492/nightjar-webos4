@@ -41,15 +41,12 @@ openh264 = "=0.9.10"
 # FFmpeg's libdav1d uses. Pinned: 1.1.0 is the latest (and only 1.1.x) release;
 # its default features (asm, bitdepth_8, bitdepth_16) are kept, so 8- and
 # 10-bit decoding both work. The x86 asm kernels build with nasm.
-# Exception: rav1d 1.1.0's ARM asm fails to assemble on aarch64 macOS/iOS
-# (`'src/arm/asm-offsets.h' file not found` in src/arm/64/*.S), so those targets
-# drop the default asm features and use the pure-Rust kernels, keeping both
-# bitdepths. The two cfgs below are exact complements, so every target gets
-# exactly one rav1d spec.
-[target.'cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))'.dependencies]
+# rav1d 1.1.0 omits the src/arm/asm-offsets.h header used by its ARM64
+# assembly. Use its portable kernels at both bit depths on every ARM64 target.
+[target.'cfg(not(target_arch = "aarch64"))'.dependencies]
 rav1d = "=1.1.0"
 
-[target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))'.dependencies]
+[target.'cfg(target_arch = "aarch64")'.dependencies]
 rav1d = { version = "=1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
