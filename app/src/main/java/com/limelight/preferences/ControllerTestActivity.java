@@ -37,6 +37,7 @@ import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.ui.NightjarActivity;
 import com.limelight.ui.ControllerStudioCardView;
+import com.limelight.ui.ControllerDeadZoneTuning;
 import com.limelight.ui.TopAppBar;
 import com.limelight.utils.UiHelper;
 
@@ -64,11 +65,13 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean testing, confirmDown;
     private ControllerStudioCardView studio;
+    private ControllerDeadZoneTuning tuning;
     private TextView hint, testButton;
     private View remapButton;
     private final Runnable leave = () -> {
+        backHoldStartMs = 0;
         if (testing) setTesting(false);
-        else finish();
+        else if (!tuning.cancel()) finish();
     };
 
     private TextView deviceView, pressedView, stickValuesView, axesView, motionView, touchpadView;
@@ -146,7 +149,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
                     handler.removeCallbacks(leave);
                     if (testing) {
                         setTesting(false);
-                    } else if (heldMs >= HOLD_TO_LEAVE_MS) {
+                    } else if (!tuning.cancel() && heldMs >= HOLD_TO_LEAVE_MS) {
                         finish();
                     }
                 }
@@ -162,6 +165,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         TopAppBar.addScrollingBody(page, body);
         deviceView = body.findViewById(R.id.controller_test_device);
         studio = body.findViewById(R.id.controller_live_card);
+        tuning = new ControllerDeadZoneTuning(body);
         hint = body.findViewById(R.id.controller_live_hint);
         testButton = body.findViewById(R.id.controller_live_toggle);
         testButton.setOnClickListener(v -> setTesting(!testing));
@@ -223,6 +227,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
     @Override
     protected void onPause() {
         resumed = false;
+        tuning.cancel();
         setTesting(false);
         backHoldStartMs = 0L;
         handler.removeCallbacks(leave);

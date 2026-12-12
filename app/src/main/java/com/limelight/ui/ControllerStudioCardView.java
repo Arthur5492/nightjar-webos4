@@ -296,6 +296,15 @@ public final class ControllerStudioCardView extends View {
         invalidate();
     }
 
+    /** Applies a local draft without touching the player's settings or releasing held controls. */
+    void previewDeadzones(int inner, int outer, int trigger) {
+        stickDeadzonePercent = inner;
+        stickOuterDeadzonePercent = outer;
+        triggerDeadzonePercent = trigger;
+        updateInput();
+        updateAccessibilitySummary();
+    }
+
     public int stickDeadzonePercent() {
         return stickDeadzonePercent;
     }

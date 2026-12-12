@@ -5,6 +5,8 @@ package com.limelight.ui;
 
 import android.app.Application;
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.preference.PreferenceManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.hardware.input.InputManager;
@@ -138,6 +140,69 @@ public class ControllerLiveTest {
             assertFalse(activity.isFinishing());
             assertEquals(activity.getString(R.string.controller_live_start), toggle.getText().toString());
         }
+    }
+
+    @Test public void deadZoneDraftUpdatesHeldInputAndCancelRestoresAllThreeValues() throws Exception {
+        try (ActivityController<ControllerTestActivity> screen =
+                     Robolectric.buildActivity(ControllerTestActivity.class).setup()) {
+            ControllerTestActivity activity = screen.get();
+            SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
+            ControllerStudioCardView card = activity.findViewById(R.id.controller_live_card);
+            ControllerStudioInput input = ReflectionHelpers.getField(card, "input");
+            card.showUsb(ControllerPacket.X_FLAG, .075f, 0f, 0, 0, .025f, 0);
+            assertTrue(input.output.lx > 0);
+            assertTrue((input.output.lt & 255) > 0);
+            activity.findViewById(R.id.controller_live_tune).performClick();
+            assertFalse(activity.findViewById(R.id.controller_live_save).isEnabled());
+            nudge(activity, R.id.controller_live_inner, KeyEvent.KEYCODE_DPAD_RIGHT);
+            nudge(activity, R.id.controller_live_outer, KeyEvent.KEYCODE_DPAD_RIGHT);
+            nudge(activity, R.id.controller_live_trigger, KeyEvent.KEYCODE_DPAD_RIGHT);
+            assertEquals(0, input.output.lx);
+            assertEquals(0, input.output.lt);
+            assertEquals(ControllerPacket.X_FLAG, input.output.buttons);
+            assertTrue(activity.findViewById(R.id.controller_live_save).isEnabled());
+            previewPage(activity, "controller-tuning.png");
+            activity.findViewById(R.id.controller_live_cancel).performClick();
+            assertTrue(input.output.lx > 0);
+            assertTrue((input.output.lt & 255) > 0);
+            assertEquals(7, card.stickDeadzonePercent());
+            assertEquals(0, card.stickOuterDeadzonePercent());
+            assertEquals(2, card.triggerDeadzonePercent());
+            assertFalse(prefs.contains(ControllerStudioCardView.PREF_STICK_DZ));
+            assertFalse(prefs.contains(ControllerStudioCardView.PREF_STICK_OUTER_DZ));
+            assertFalse(prefs.contains(ControllerStudioCardView.PREF_TRIGGER_DZ));
+        }
+    }
+
+    @Test public void tuningWritesChangedPreferencesOnlyWhenSavedAndSurvivesReopening() throws Exception {
+        try (ActivityController<ControllerTestActivity> screen =
+                     Robolectric.buildActivity(ControllerTestActivity.class).setup()) {
+            ControllerTestActivity activity = screen.get();
+            SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
+            activity.findViewById(R.id.controller_live_tune).performClick();
+            nudge(activity, R.id.controller_live_inner, KeyEvent.KEYCODE_DPAD_LEFT);
+            nudge(activity, R.id.controller_live_outer, KeyEvent.KEYCODE_DPAD_RIGHT);
+            assertFalse(prefs.contains(ControllerStudioCardView.PREF_STICK_DZ));
+            activity.findViewById(R.id.controller_live_save).performClick();
+            assertEquals(6, prefs.getInt(ControllerStudioCardView.PREF_STICK_DZ, 0));
+            assertEquals(1, prefs.getInt(ControllerStudioCardView.PREF_STICK_OUTER_DZ, 0));
+            assertFalse(prefs.contains(ControllerStudioCardView.PREF_TRIGGER_DZ));
+            ControllerStudioCardView reopened = new ControllerStudioCardView(activity);
+            assertEquals(6, reopened.stickDeadzonePercent());
+            assertEquals(1, reopened.stickOuterDeadzonePercent());
+            assertEquals(2, reopened.triggerDeadzonePercent());
+            activity.findViewById(R.id.controller_live_tune).performClick();
+            nudge(activity, R.id.controller_live_trigger, KeyEvent.KEYCODE_DPAD_LEFT);
+            activity.getOnBackPressedDispatcher().onBackPressed();
+            assertEquals(View.GONE, activity.findViewById(R.id.controller_live_tuning).getVisibility());
+            assertFalse(activity.isFinishing());
+            assertFalse(prefs.contains(ControllerStudioCardView.PREF_TRIGGER_DZ));
+        }
+    }
+
+    private static void nudge(ControllerTestActivity activity, int id, int direction) {
+        StepSlider slider = activity.findViewById(id);
+        assertTrue(slider.onKeyDown(direction, new KeyEvent(KeyEvent.ACTION_DOWN, direction)));
     }
 
     @Test public void touchPreviewWithoutHardwareHasLiveButtonsAndAlwaysReleasesOnCancel() throws Exception {
