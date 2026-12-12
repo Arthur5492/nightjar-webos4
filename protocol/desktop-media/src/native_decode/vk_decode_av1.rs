@@ -1043,6 +1043,25 @@ fn show_existing_copy_gate(
     Ok(())
 }
 
+/// The create flags DPB pool images are created with: the probed DPB
+/// format's flags with `DISJOINT` stripped, plus `MUTABLE_FORMAT |
+/// EXTENDED_USAGE` — the same shape the output pool is created with.
+/// `VkVideoFormatPropertiesKHR::imageCreateFlags` reports the flags a
+/// format *supports*, not a must-include set, so blindly passing the mask
+/// through can create a disjoint multi-plane DPB image — and DPB images
+/// here are bound with a single whole-image memory (see
+/// `make_picture_image`), never the per-plane binds a disjoint image
+/// requires. Transfer copies out of such a DPB image then read different
+/// bytes than the hardware decoder writes and reference-reads (the laptop
+/// probe: immediate setup-DPB and show-existing direct hashes wrong while
+/// coded output leases stay correct). FFmpeg likewise never creates its
+/// DPB pool disjoint (`libavcodec/vulkan_video.c` `dpb_image_init` passes
+/// flags `0x0`, one bind, to `ff_vk_image_create`). Pure.
+fn dpb_create_flags_for(probed: vk::ImageCreateFlags) -> vk::ImageCreateFlags {
+    (probed | vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
+        & !vk::ImageCreateFlags::DISJOINT
+}
+
 /// The subresource range a show-existing copy transitions on the DPB side:
 /// exactly the one layer being copied. Transitioning the whole layered DPB
 /// image (`layer_count = REMAINING_ARRAY_LAYERS`) is not what reference
@@ -2298,10 +2317,14 @@ impl Session {
                 mode,
                 format: dpb_props.format,
                 output_format: output_props.format,
-                // Reference images are never viewed in another format: only the
-                // probed must-include flags (FFmpeg likewise leaves DPB-only images
-                // without MUTABLE_FORMAT/EXTENDED_USAGE).
-                dpb_create_flags: dpb_props.image_create_flags,
+                // DPB images take the output pool's create-flag shape —
+                // probed flags minus DISJOINT, plus
+                // MUTABLE_FORMAT/EXTENDED_USAGE — so their single-bind
+                // packed layout matches the output images' layout that
+                // transfer copies read back correctly (see
+                // `dpb_create_flags_for`; FFmpeg likewise never creates
+                // its DPB pool disjoint).
+                dpb_create_flags: dpb_create_flags_for(dpb_props.image_create_flags),
                 output_create_flags: output_props.image_create_flags
                     | vk::ImageCreateFlags::MUTABLE_FORMAT
                     | vk::ImageCreateFlags::EXTENDED_USAGE,
@@ -2461,12 +2484,15 @@ impl Session {
             }
             eprintln!(
                 "nightjar vk_decode_av1: session open on {:?}: mode={} dpb_format={} \
-                 output_format={} slots={} layered_dpb={} (array_layers={}) coded={}x{} \
+                 output_format={} dpb_create_flags={:#x} output_create_flags={:#x} \
+                 slots={} layered_dpb={} (array_layers={}) coded={}x{} \
                  dpb_mapping={} output_mapping={} caps: {}",
                 probe.device_name,
                 self.mode,
                 self.format.as_raw(),
                 self.output_format.as_raw(),
+                self.dpb_create_flags.as_raw(),
+                self.output_create_flags.as_raw(),
                 slots,
                 self.is_layered(),
                 if self.is_layered() {
@@ -4545,6 +4571,33 @@ mod tests {
             },
         );
         assert_eq!((odd[1].extent.width, odd[1].extent.height), (960, 540));
+    }
+
+    /// DPB pool images must never be created disjoint: they are bound with
+    /// one whole-image memory, and a disjoint create flag in the probed
+    /// supported-flags mask makes transfer copies out of the DPB read
+    /// different bytes than the hardware decoder wrote (laptop AV1-10
+    /// probe). The flags take the output pool's shape instead.
+    #[test]
+    fn dpb_create_flags_strip_disjoint_and_match_output_shape() {
+        let bare = dpb_create_flags_for(vk::ImageCreateFlags::empty());
+        assert!(bare.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(bare.contains(vk::ImageCreateFlags::EXTENDED_USAGE));
+        assert!(!bare.contains(vk::ImageCreateFlags::DISJOINT));
+
+        let probed = dpb_create_flags_for(
+            vk::ImageCreateFlags::DISJOINT | vk::ImageCreateFlags::CUBE_COMPATIBLE,
+        );
+        assert!(
+            !probed.contains(vk::ImageCreateFlags::DISJOINT),
+            "DISJOINT is stripped even when the driver lists it as supported"
+        );
+        assert!(
+            probed.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE),
+            "other probed bits survive"
+        );
+        assert!(probed.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+        assert!(probed.contains(vk::ImageCreateFlags::EXTENDED_USAGE));
     }
 
     #[test]
