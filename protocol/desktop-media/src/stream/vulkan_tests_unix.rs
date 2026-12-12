@@ -140,6 +140,7 @@ struct Look {
     space: i32,
     trc: i32,
     hdr: bool,
+    centred: bool,
 }
 
 const LIMITED: i32 = 1;
@@ -158,6 +159,7 @@ fn looks(ten: bool) -> Vec<Look> {
         space,
         trc,
         hdr,
+        centred: false,
     };
     let mut looks = vec![
         l("SDR limited", LIMITED, BT709, BT709, false),
@@ -214,6 +216,9 @@ fn tag(frame: &media::Frame, look: Look) {
         (*raw).color_range = look.range as _;
         (*raw).colorspace = look.space as _;
         (*raw).color_trc = look.trc as _;
+        if look.centred {
+            (*raw).chroma_location = crate::media::ffi::AVCHROMA_LOC_CENTER;
+        }
     }
 }
 
@@ -256,8 +261,23 @@ fn decoded(frame: media::Frame, case: &Case) -> Decoded {
 /// picture's size, as the presenter draws it into the window, and reads that back as
 /// RGBA32F.
 fn present(rig: &Rig, texture: &mut VideoTexture, decoded: &Decoded) -> Vec<f32> {
+    // SDL's IYUV upload always samples centred chroma on this renderer. For a
+    // left-sited 8-bit software reference, use our three-plane pass just as for
+    // planar 10-bit samples. The mapped picture always takes the stream path.
+    let uploaded = match decoded.picture.frame().map(media::Frame::info) {
+        Some(info) if info.kind == media::FRAME_YUV420P && !info.centred_chroma => {
+            let layout = media::PlanarLayout {
+                width: info.width as u32,
+                height: info.height as u32,
+                chroma444: false,
+                ten_bit: false,
+            };
+            texture.upload_planar(rig.renderer, &info, layout, 1.0)
+        }
+        _ => texture.upload(rig.renderer, decoded),
+    };
     assert!(
-        texture.upload(rig.renderer, decoded),
+        uploaded,
         "upload failed: {:?} {}",
         texture.failure,
         crate::sdl::error()
@@ -605,6 +625,43 @@ fn mapped_vaapi(rig: &Rig, case: &Case, look: Look) -> Result<(VideoDecoder, med
     Ok((decoder, frame))
 }
 
+/// Pack the software decoder's planar 4:2:0 samples in the VA surface layout:
+/// interleaved CbCr and, for P010, the ten significant bits at the top of each word.
+#[cfg(target_os = "linux")]
+fn software_surface_rows(frame: &media::Frame, chroma: bool) -> Vec<Vec<u8>> {
+    let info = frame.info();
+    assert!(matches!(info.kind, media::FRAME_YUV420P | media::FRAME_YUV420P10));
+    let sample_bytes = if info.kind == media::FRAME_YUV420P10 { 2 } else { 1 };
+    let (width, height) = (info.width as usize, info.height as usize);
+    let (width, height, planes) = if chroma {
+        (width.div_ceil(2), height.div_ceil(2), &[1, 2][..])
+    } else {
+        (width, height, &[0][..])
+    };
+    let row_bytes = width * sample_bytes;
+    let mut rows = vec![vec![0; row_bytes * planes.len()]; height];
+    for (channel, &plane) in planes.iter().enumerate() {
+        let pitch = usize::try_from(info.linesize[plane]).unwrap();
+        assert!(pitch >= row_bytes && !info.data[plane].is_null());
+        for (y, row) in rows.iter_mut().enumerate() {
+            // SAFETY: The live planar frame owns this row, including its validated active width.
+            let source = unsafe {
+                std::slice::from_raw_parts(info.data[plane].add(y * pitch), row_bytes)
+            };
+            for x in 0..width {
+                let out = x * planes.len() + channel;
+                if sample_bytes == 1 {
+                    row[out] = source[x];
+                } else {
+                    let code = u16::from_le_bytes([source[2 * x], source[2 * x + 1]]);
+                    row[2 * out..2 * out + 2].copy_from_slice(&(code << 6).to_le_bytes());
+                }
+            }
+        }
+    }
+    rows
+}
+
 /// Diagnostic only (prints, no assert): copies plane 0 of `frame`'s imported VkImage straight to
 /// host memory (`vulkan_video::diagnostic_plane0`, bypassing the presenter's copy and draw) and
 /// compares its rows with the software decoder's plane 0 of the same fixture, so the next NUC run
@@ -675,28 +732,10 @@ fn diagnostic_mapped_plane0(rig: &Rig, frame: &media::Frame, case: &Case, look: 
             return;
         }
     };
-    let Some(raw_software) = software.raw_ptr() else {
-        println!("{}: diagnostic: the software picture has no AVFrame", case.name);
-        return;
-    };
     let row_bytes = case.size as usize * if case.ten { 2 } else { 1 };
     let height = case.size as usize;
-    // SAFETY: `raw_software` is the live software picture owned by `software`, kept alive here.
-    let (data, linesize) = unsafe { ((*raw_software).data[0], (*raw_software).linesize[0]) };
-    if data.is_null() || linesize <= 0 || mapped.len() < row_bytes * height {
-        println!(
-            "{}: diagnostic: unusable software plane 0 (data {data:p}, linesize {linesize}) or mapped copy ({} bytes)",
-            case.name,
-            mapped.len()
-        );
-        return;
-    }
-    let software_rows: Vec<Vec<u8>> = (0..height)
-        .map(|y| {
-            // SAFETY: Row `y` of a `case.size`-high picture at its linesize; read within the call.
-            unsafe { std::slice::from_raw_parts(data.add(y * linesize as usize), row_bytes) }.to_vec()
-        })
-        .collect();
+    assert!(mapped.len() >= row_bytes * height);
+    let software_rows = software_surface_rows(&software, false);
     let mut matches = 0usize;
     let mut first_mismatch: Option<usize> = None;
     for (y, software_row) in software_rows.iter().enumerate() {
@@ -881,22 +920,8 @@ fn diagnostic_mapped_plane1_meta(rig: &Rig, frame: &media::Frame, case: &Case, l
     let width = (case.size as usize).div_ceil(2);
     let height = (case.size as usize).div_ceil(2);
     let row_bytes = width * 2 * if case.ten { 2 } else { 1 };
-    // SAFETY: `raw_software` is the live software picture owned by `software`, kept alive here.
-    let (data, linesize) = unsafe { ((*raw_software).data[1], (*raw_software).linesize[1]) };
-    if data.is_null() || linesize <= 0 || mapped.len() < row_bytes * height {
-        println!(
-            "nightjar-diag2: {}: meta/plane 1 diagnostic: unusable software plane 1 (data {data:p}, linesize {linesize}) or mapped copy ({} bytes)",
-            case.name,
-            mapped.len()
-        );
-        return;
-    }
-    let software_rows: Vec<Vec<u8>> = (0..height)
-        .map(|y| {
-            // SAFETY: Row `y` of a `case.size`-high picture's chroma plane at its linesize; read within the call.
-            unsafe { std::slice::from_raw_parts(data.add(y * linesize as usize), row_bytes) }.to_vec()
-        })
-        .collect();
+    assert!(mapped.len() >= row_bytes * height);
+    let software_rows = software_surface_rows(&software, true);
     let mut matches = 0usize;
     let mut first_mismatch: Option<usize> = None;
     for (y, software_row) in software_rows.iter().enumerate() {
@@ -1061,16 +1086,10 @@ fn diagnostic_mapped_plane1_meta(rig: &Rig, frame: &media::Frame, case: &Case, l
     }
     // Plane 0 control, read the same raw way: bit-perfect here with a garbled raw
     // plane 1 isolates the chroma plane's memory/layout from the read path itself.
-    let (data0, linesize0) = unsafe { ((*raw_software).data[0], (*raw_software).linesize[0]) };
     let row0_bytes = case.size as usize * if case.ten { 2 } else { 1 };
     let height0 = case.size as usize;
-    if !data0.is_null() && linesize0 > 0 {
-        let software0_rows: Vec<Vec<u8>> = (0..height0)
-            .map(|y| {
-                // SAFETY: Row `y` of a `case.size`-high picture at its linesize; read within the call.
-                unsafe { std::slice::from_raw_parts(data0.add(y * linesize0 as usize), row0_bytes) }.to_vec()
-            })
-            .collect();
+    {
+        let software0_rows = software_surface_rows(&software, false);
         let software0_flat: Vec<u8> = software0_rows.iter().flat_map(|row| row.iter().copied()).collect();
         match import.diagnostic_tight_plane(0, row0_bytes, height0) {
             Ok(raw0) => println!(
@@ -1259,10 +1278,16 @@ fn a_sequence_of_mapped_vaapi_pictures_reuses_each_surfaces_import_and_stays_the
     assert!(crate::dmabuf::caching(), "{}=0 switches the per-surface imports off", crate::dmabuf::CACHE_ENVIRONMENT);
     let _lock = gpu_lock();
     let rig = Rig::new();
-    for case in &cases()[..2] {
-        let look = looks(case.ten)[0];
+    let mut left: Option<Vec<f32>> = None;
+    for (case, centred) in cases()[..2].iter().flat_map(|case| [(case, false), (case, true)]) {
+        let look = Look { centred, ..looks(case.ten)[0] };
         let software =
             picture(&rig, case, Hardware::None, look).unwrap_or_else(|e| panic!("software: {e}"));
+        if centred {
+            let previous = left.take().unwrap();
+            let (change, _, _) = compare(&previous, &software, false);
+            assert!(change > 4.0 / 255.0, "{}: siting did not change the reference", case.name);
+        }
         let (mapped_before, cached_before) = crate::vulkan_video::mapped_pictures();
         let (mut decoder, first) =
             mapped_vaapi(&rig, case, look).unwrap_or_else(|e| panic!("{}: mapped VAAPI: {e}", case.name));
@@ -1327,7 +1352,7 @@ fn a_sequence_of_mapped_vaapi_pictures_reuses_each_surfaces_import_and_stays_the
             let (limit, rms_limit) = bounds(case.ten);
             assert!(
                 max < limit && rms < rms_limit && mean.abs() < MEAN_LIMIT,
-                "{} picture {round}: max {max}, rms {rms}, mean {mean:+.2e}",
+                "{} picture {round} (centred={centred}): max {max}, rms {rms}, mean {mean:+.2e}",
                 case.name
             );
         }
@@ -1335,7 +1360,7 @@ fn a_sequence_of_mapped_vaapi_pictures_reuses_each_surfaces_import_and_stays_the
         let (mapped_after, cached_after) = crate::vulkan_video::mapped_pictures();
         let (mapped, cached) = (mapped_after - mapped_before, cached_after - cached_before);
         println!(
-            "{}: {PICTURES} mapped pictures match the software picture, {cached} of {mapped} from the per-surface cache",
+            "{} (centred={centred}): {PICTURES} mapped pictures match the software picture, {cached} of {mapped} from the per-surface cache",
             case.name
         );
         assert_eq!(mapped, PICTURES as u64, "{}: every picture was mapped", case.name);
@@ -1345,6 +1370,9 @@ fn a_sequence_of_mapped_vaapi_pictures_reuses_each_surfaces_import_and_stays_the
             "{}: only {cached} of {mapped} pictures came from the per-surface cache (a fallback to FFmpeg's mapping is in the log)",
             case.name
         );
+        if !centred {
+            left = Some(software);
+        }
     }
 }
 

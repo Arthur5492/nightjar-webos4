@@ -366,7 +366,7 @@ impl VideoTexture {
 
     /// Draws a software-decoded planar picture (4:4:4, or 10-bit) with the plane shader into an
     /// RGBA64F texture, as the GPU decoder's planes are drawn: SDL has no texture formats for them.
-    pub(super) fn upload_planar(
+    pub(in crate::stream) fn upload_planar(
         &mut self,
         renderer: *mut SDL_Renderer,
         info: &FrameInfo,
