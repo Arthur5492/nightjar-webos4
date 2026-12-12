@@ -80,14 +80,67 @@ impl Drop for HeldFrame {
     }
 }
 
+/// The layout a freshly created import is stored in until its map-time transition executes
+/// (`import_map_transition`): its creation `initialLayout`, as FFmpeg stores it in the
+/// `AVVkFrame` (`vulkan_map_from_drm_frame_desc`, FFmpeg 7.1). It is never handed to
+/// `acquire`: `CachedImport::new` executes that transition before the import is lent, so a
+/// fresh import's stored layout is GENERAL by the time any barrier reads it — claiming
+/// GENERAL without executing it would not match the image, and on ANV the first transition
+/// that believed it (or truthfully started at UNDEFINED) discards the surface VA-API wrote.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) const fn fresh_import_layout() -> vk::ImageLayout {
+    vk::ImageLayout::UNDEFINED
+}
+
+/// The barrier FFmpeg executes at map time on a freshly imported image
+/// (`vulkan_map_from_drm_frame_sync` / `prepare_frame`'s `PREP_MODE_EXTERNAL_IMPORT`,
+/// hwcontext_vulkan.c, FFmpeg 7.1, through `ff_vk_frame_barrier`): from the stored
+/// UNDEFINED (no Vulkan access yet) to GENERAL, synchronising at `ALL_COMMANDS` with the
+/// general `MEMORY_READ | MEMORY_WRITE` access, the external owner as source and no
+/// ownership transfer (`IGNORED` destination, as FFmpeg stores it). Executing it is what
+/// ANV honours for the imported memory; a later barrier merely claiming GENERAL, or
+/// truthfully transitioning out of UNDEFINED to the reading layout, discards the contents.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn import_map_transition(image: vk::Image) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::NONE)
+        .src_access_mask(vk::AccessFlags2::NONE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(fresh_import_layout())
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+}
+
+/// The layout an import is stored in after its map-time transition: GENERAL only once that
+/// transition actually executed (submitted and waited for, `CachedImport::new`); before it,
+/// the creation layout it was stored in.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn layout_after_import_map(before: vk::ImageLayout, executed: bool) -> vk::ImageLayout {
+    if executed && before == fresh_import_layout() {
+        vk::ImageLayout::GENERAL
+    } else {
+        before
+    }
+}
+
 /// The old layout and the queue families of a picture image's barrier before the copy: an
 /// imported image (`VK_QUEUE_FAMILY_EXTERNAL`, FFmpeg's DMA-BUF import or a kept one of
 /// `VaapiMap`) is acquired from outside Vulkan by the renderer's `family`, and released back
 /// after the copy (`release`); FFmpeg's own images are shared and need no transfer. The old
-/// layout is the stored one as-is: a fresh import is UNDEFINED (its creation `initialLayout`,
-/// as FFmpeg stores it in the `AVVkFrame`), a released one GENERAL. Claiming GENERAL for a
-/// fresh import would not match its current layout, and on ANV the first transition then
-/// reads black instead of the surface VA-API wrote.
+/// layout is the stored one as-is: a kept VA-API import is GENERAL by the time it is lent
+/// (its map-time transition already executed, `layout_after_import_map`), a released one
+/// GENERAL (`release` left it there), and a fresh FFmpeg Vulkan image whatever its decode
+/// left. An UNDEFINED stored layout is never acquired from a mapped import.
 pub(super) fn acquire(
     owner: u32,
     layout: vk::ImageLayout,
@@ -503,19 +556,69 @@ pub(super) fn native_output_count(dpb_slots: usize) -> usize {
 
 #[cfg(test)]
 mod acquire_tests {
+    use ash::vk::Handle;
+
     use super::*;
 
-    /// A fresh import is acquired in UNDEFINED, the layout it was created with (`initialLayout`):
-    /// claiming GENERAL would not match its current layout, and the mapped-VAAPI picture on
-    /// ANV/iHD then reads black. A released import, left in GENERAL by `release`, is acquired
-    /// from GENERAL; a shared image moves no queue family.
+    /// A fresh import's map-time transition is FFmpeg's (`vulkan_map_from_drm_frame_sync` /
+    /// `prepare_frame` PREP_MODE_EXTERNAL_IMPORT through `ff_vk_frame_barrier`, FFmpeg 7.1):
+    /// executed UNDEFINED -> GENERAL, `NONE` source stage and access (nothing in Vulkan yet),
+    /// `ALL_COMMANDS` destination with `MEMORY_READ | MEMORY_WRITE`, external source family
+    /// and no ownership transfer. The stored access the import is lent with is that
+    /// destination access, in the legacy flag width the `AVVkFrame` fields take until
+    /// libavutil 61.
+    #[test]
+    fn a_fresh_imports_map_time_transition_matches_ffmpeg() {
+        let image = vk::Image::from_raw(0x10);
+        let barrier = import_map_transition(image);
+        assert_eq!(barrier.image, image);
+        assert_eq!(barrier.old_layout.as_raw(), vk::ImageLayout::UNDEFINED.as_raw(), "the creation layout");
+        assert_eq!(barrier.old_layout.as_raw(), fresh_import_layout().as_raw());
+        assert_eq!(barrier.new_layout.as_raw(), vk::ImageLayout::GENERAL.as_raw());
+        assert_eq!(barrier.src_stage_mask.as_raw(), vk::PipelineStageFlags2::NONE.as_raw());
+        assert_eq!(barrier.src_access_mask.as_raw(), vk::AccessFlags2::NONE.as_raw());
+        assert_eq!(
+            barrier.dst_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()
+        );
+        let general = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
+        assert_eq!(barrier.dst_access_mask.as_raw(), general.as_raw());
+        assert_eq!(
+            barrier.dst_access_mask.as_raw(),
+            u64::from((vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE).as_raw()),
+            "the stored access matches the barrier's destination access"
+        );
+        assert_eq!(barrier.src_queue_family_index, vk::QUEUE_FAMILY_EXTERNAL);
+        assert_eq!(barrier.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(barrier.subresource_range.aspect_mask.as_raw(), vk::ImageAspectFlags::COLOR.as_raw());
+        assert_eq!(barrier.subresource_range.level_count, 1);
+        assert_eq!(barrier.subresource_range.layer_count, 1);
+    }
+
+    /// A fresh import is stored in UNDEFINED only until its map-time transition executes:
+    /// beforehand `layout_after_import_map` keeps it there (acquiring from it to a reading
+    /// layout is the discarding transition that read black on ANV), afterwards it is stored
+    /// in GENERAL and `acquire` truthfully returns GENERAL, acquired from outside Vulkan —
+    /// the same state a released import is acquired from (`release` left it in GENERAL).
+    /// A shared image moves no queue family.
     #[test]
     fn an_import_is_acquired_in_the_layout_it_is_actually_in() {
         let families = |acquired: (vk::ImageLayout, u32, u32)| (acquired.0.as_raw(), acquired.1, acquired.2);
         assert_eq!(
-            families(acquire(vk::QUEUE_FAMILY_EXTERNAL, vk::ImageLayout::UNDEFINED, 3)),
-            (vk::ImageLayout::UNDEFINED.as_raw(), vk::QUEUE_FAMILY_EXTERNAL, 3),
-            "fresh import: creation layout, acquired from outside Vulkan"
+            layout_after_import_map(fresh_import_layout(), false).as_raw(),
+            vk::ImageLayout::UNDEFINED.as_raw(),
+            "before the map-time transition executes: still the creation layout"
+        );
+        let stored = layout_after_import_map(fresh_import_layout(), true);
+        assert_eq!(
+            stored.as_raw(),
+            vk::ImageLayout::GENERAL.as_raw(),
+            "executed: GENERAL, to be tracked as such"
+        );
+        assert_eq!(
+            families(acquire(vk::QUEUE_FAMILY_EXTERNAL, stored, 3)),
+            (vk::ImageLayout::GENERAL.as_raw(), vk::QUEUE_FAMILY_EXTERNAL, 3),
+            "fresh import after its map-time transition: GENERAL, acquired from outside Vulkan"
         );
         assert_eq!(
             families(acquire(vk::QUEUE_FAMILY_EXTERNAL, vk::ImageLayout::GENERAL, 3)),

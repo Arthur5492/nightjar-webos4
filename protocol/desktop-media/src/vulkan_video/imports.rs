@@ -36,6 +36,12 @@ struct ImportDevice {
     memory_fd: ash::khr::external_memory_fd::Device,
     /// The property flags of each of the device's memory types.
     memory_types: Vec<vk::MemoryPropertyFlags>,
+    /// The renderer's queue, its family and the lock SDL holds around it: the copy queue the
+    /// map-time transition (FFmpeg's shape, `import_map_transition`) is submitted on, under
+    /// the lock as every other queue use of this device.
+    queue: vk::Queue,
+    family: u32,
+    lock: *mut SDL_Mutex,
 }
 
 impl ImportDevice {
@@ -59,7 +65,16 @@ impl ImportDevice {
                 .iter()
                 .map(|kind| kind.property_flags)
                 .collect();
-            Ok(Self { instance, physical_device: sdl.physical_device, device, memory_fd, memory_types })
+            Ok(Self {
+                instance,
+                physical_device: sdl.physical_device,
+                device,
+                memory_fd,
+                memory_types,
+                queue: sdl.queue,
+                family: sdl.family,
+                lock: sdl.lock,
+            })
         }
     }
 
@@ -172,6 +187,75 @@ impl ImportDevice {
             }
             .is_ok()
     }
+
+    /// Executes the map-time transition FFmpeg's DRM mapping executes on a freshly imported
+    /// image (`sample_state::import_map_transition`): one submit on the renderer's queue,
+    /// under SDL's queue lock, waited for on a fence — so the transition to GENERAL has
+    /// actually happened, and been honoured for the imported memory, before any copy or
+    /// sampler reads the picture (FFmpeg submits it on its compute queue at map and tracks
+    /// GENERAL thereafter; contents read black on ANV when no such executed transition
+    /// precedes the first reading barrier).
+    ///
+    /// # Safety
+    /// `images` are live images of `self.device`, freshly created in UNDEFINED and bound to
+    /// their imported memory, not yet read or sampled.
+    unsafe fn transition_imported(&self, images: &[vk::Image]) -> Result<(), String> {
+        // SAFETY: Caller guarantees `images` are fresh imports of this device.
+        unsafe {
+            let pool = self
+                .device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(self.family),
+                    None,
+                )
+                .map_err(|e| format!("a command pool for the import's map-time transition cannot be created ({e})"))?;
+            let run = |device: &ash::Device| -> Result<(), String> {
+                let commands = device
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
+                    )
+                    .map_err(|e| format!("a command buffer for the import's map-time transition cannot be allocated ({e})"))?[0];
+                let fence = device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .map_err(|e| format!("a fence for the import's map-time transition cannot be created ({e})"))?;
+                let barriers: Vec<vk::ImageMemoryBarrier2<'static>> =
+                    images.iter().map(|&image| super::sample_state::import_map_transition(image)).collect();
+                let recorded = (|| -> Result<(), String> {
+                    device
+                        .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                        .map_err(|e| format!("the import's map-time transition cannot be recorded ({e})"))?;
+                    device.cmd_pipeline_barrier2(commands, &vk::DependencyInfo::default().image_memory_barriers(&barriers));
+                    device
+                        .end_command_buffer(commands)
+                        .map_err(|e| format!("the import's map-time transition cannot be recorded ({e})"))?;
+                    let buffers = [commands];
+                    let submit = vk::SubmitInfo::default().command_buffers(&buffers);
+                    SDL_LockMutex(self.lock);
+                    let submitted = device.queue_submit(self.queue, &[submit], fence);
+                    SDL_UnlockMutex(self.lock);
+                    submitted.map_err(|e| format!("the import's map-time transition cannot be submitted ({e})"))?;
+                    device
+                        .wait_for_fences(&[fence], true, COPY_WAIT.as_nanos() as u64)
+                        .map_err(|e| format!("the import's map-time transition did not finish ({e})"))
+                })();
+                // A failed wait may leave the submit still pending: its fence (and below,
+                // the pool holding its command buffer) then stays allocated.
+                if recorded.is_ok() {
+                    device.destroy_fence(fence, None);
+                } else {
+                    std::mem::forget(fence);
+                }
+                recorded
+            };
+            let result = run(&self.device);
+            if result.is_ok() {
+                self.device.destroy_command_pool(pool, None);
+            } else {
+                std::mem::forget(pool);
+            }
+            result
+        }
+    }
 }
 
 /// One surface's import: an image per layer, each with its imported memory (a `dup` of the
@@ -214,7 +298,12 @@ impl CachedImport {
     /// with the descriptor's whole-picture (two-memory-plane NV12) modifier ANV/iHD
     /// misplaces the GR88 layer's data (samples at even byte positions, complements
     /// at the odd ones, in the mapped-VAAPI diagnostic), while it honors the supplied
-    /// explicit layouts of a linear-modifier dmabuf image exactly.
+    /// explicit layouts of a linear-modifier dmabuf image exactly. Like that mapping, a
+    /// real UNDEFINED -> GENERAL transition is then submitted and waited for on the
+    /// renderer's queue before the import is lent (`ImportDevice::transition_imported`),
+    /// and the images are stored in GENERAL from then on: on ANV a first barrier that
+    /// merely claims GENERAL, or truthfully transitions out of UNDEFINED to the reading
+    /// layout, discards the surface VA-API wrote (the mapped picture reads black).
     ///
     /// # Safety
     /// `descriptor`'s descriptors are open.
@@ -409,9 +498,23 @@ impl CachedImport {
                     .map_err(|e| format!("a timeline semaphore cannot be created ({e})"))?;
                 vkf.sem_value[index] = 0;
                 // Owned by VA-API, its contents those of the surface: the copy acquires it.
-                vkf.layout[index] = vk::ImageLayout::UNDEFINED;
+                // UNDEFINED for now, the creation layout, until the map-time transition
+                // below has executed.
+                vkf.layout[index] = super::sample_state::fresh_import_layout();
                 vkf.access.set(index, vk::AccessFlags::empty());
                 vkf.queue_family[index] = vk::QUEUE_FAMILY_EXTERNAL;
+            }
+            // FFmpeg's map-time shape: execute the UNDEFINED -> GENERAL transition on the
+            // renderer's queue and fence-wait it before the import is lent, and only then
+            // store GENERAL (with the transition's destination access) — the layout every
+            // later acquire, the presenter's copy and the in-place sampler alike, truthfully
+            // starts from. An executed transition is what ANV honours for this memory; a
+            // claimed one discards the surface.
+            let images: Vec<vk::Image> = vkf.img[..layer_count].to_vec();
+            vulkan.transition_imported(&images)?;
+            for index in 0..layer_count {
+                vkf.layout[index] = super::sample_state::layout_after_import_map(vkf.layout[index], true);
+                vkf.access.set(index, vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             }
             Ok(import)
         }
@@ -666,8 +769,9 @@ impl SurfaceImports {
             // The exported descriptors close here; the imports hold their own.
             drop(export);
             // A cache hit (verified `lent == 0` with Acquire ordering) is readied for reuse;
-            // a newly created import keeps its creation layout (UNDEFINED), so its first
-            // acquire claims the layout the image is actually in.
+            // a newly created import already executed its map-time transition inside
+            // `CachedImport::new` and is stored in GENERAL, so its first acquire claims
+            // the layout the image is actually in, as they all do.
             if cached {
                 ready_for_reuse(&mut frame_fields(import.frame));
             }
