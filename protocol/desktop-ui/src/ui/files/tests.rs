@@ -256,6 +256,44 @@ fn each_refusal_of_access_says_what_to_change() {
 }
 
 #[test]
+fn uploads_during_a_folder_read_schedule_one_fresh_listing() {
+    let downloads = Folder::new("relist");
+    let here = Folder::new("relist-here");
+    let api = fake(true, true);
+    let mut p = page(api.clone(), &downloads);
+    until(&mut p, "initial folder", |p| p.list.is_some());
+    // Keep an earlier snapshot in flight until both uploads have finished.
+    p.read_folder();
+    let earlier = p.events.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(earlier, Event::Listed { .. }));
+    p.send(vec![here.file("one.txt", b"one"), here.file("two.txt", b"two")]);
+    until(&mut p, "uploads", |p| p.stating == 0 && !p.transfers.is_active());
+    assert_eq!(api.received.lock().unwrap().len(), 2);
+    assert_eq!(*api.lists.lock().unwrap(), 2, "no concurrent folder read");
+    p.handle(earlier);
+    until(&mut p, "fresh listing", |p| p.listing.is_none());
+    assert_eq!(*api.lists.lock().unwrap(), 3, "one read covers both uploads");
+    let list = p.list.as_ref().unwrap().as_ref().unwrap();
+    for name in ["one.txt", "two.txt"] {
+        assert!(list.files.iter().any(|entry| entry.name == name), "{name} missing from {list:?}");
+    }
+}
+
+#[test]
+fn losing_access_discards_the_in_flight_listing_and_its_follow_up() {
+    let downloads = Folder::new("revoke");
+    let api = fake(true, true);
+    let mut p = page(api.clone(), &downloads);
+    until(&mut p, "initial read", |p| p.listing.is_some());
+    let earlier = p.events.recv_timeout(Duration::from_secs(10)).unwrap();
+    p.read_folder();
+    p.handle(Event::Access(Ok(native(BOTH, false, false))));
+    p.handle(earlier);
+    assert!(p.list.is_none() && !p.busy());
+    assert_eq!(*api.lists.lock().unwrap(), 1);
+}
+
+#[test]
 fn sent_files_go_one_at_a_time_and_the_folder_is_read_again() {
     let downloads = Folder::new("send");
     let here = Folder::new("send-here");

@@ -89,6 +89,8 @@ pub struct Page {
     pub list: Option<Result<FileList, (Problem, String)>>,
     /// The number of the read in flight.
     listing: Option<u64>,
+    /// An upload or refresh arrived after that read started.
+    refresh_pending: bool,
     asks: u64,
     pub transfers: Transfers,
     /// The failed transfers the page showed when it was last drawn: one that failed since, while
@@ -125,6 +127,7 @@ impl Page {
             access: Access::Checking,
             list: None,
             listing: None,
+            refresh_pending: false,
             asks: 0,
             transfers: Transfers::new(),
             seen_failed: HashSet::new(),
@@ -197,8 +200,18 @@ impl Page {
             .map_err(|e| e.to_string())
     }
 
+    fn may_list(&self) -> bool {
+        self.may(Feature::FileUpload) || self.may(Feature::FileDownload)
+    }
+
     fn read_folder(&mut self) {
+        if !self.may_list() {
+            return;
+        }
         if self.listing.is_some() {
+            // The snapshot may predate the upload. One follow-up covers every
+            // change received while waiting, without running overlapping reads.
+            self.refresh_pending = true;
             return;
         }
         self.asks += 1;
@@ -359,7 +372,7 @@ impl Page {
                 let (upload, download) = (caps.availability(Feature::FileUpload), caps.availability(Feature::FileDownload));
                 self.access = Access::Known { upload, download };
                 // A device that may only send still learns the folder, its free space and limit.
-                if upload.is_supported() || download.is_supported() {
+                if self.may_list() {
                     self.read_folder();
                 } else {
                     self.list = None;
@@ -371,7 +384,14 @@ impl Page {
                     return;
                 }
                 self.listing = None;
+                let refresh = std::mem::take(&mut self.refresh_pending);
+                if !self.may_list() {
+                    return;
+                }
                 self.list = Some(result.map_err(|e| (Problem::of(&e).unwrap_or(Problem::Host), e.to_string())));
+                if refresh {
+                    self.read_folder();
+                }
             }
             Event::Progress { id, done, total } => {
                 self.transfers.progress(id, done, total);
