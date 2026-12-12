@@ -4204,4 +4204,32 @@ mod linux_gpu_tests {
         crate::dmabuf::check_nv12_layers(descriptor).expect("NV12 separate layers");
         assert_eq!(descriptor.width, 1920);
     }
+
+    /// First-AU decode + DMA-BUF export readback on real VA-API hardware. Ignored:
+    /// needs a Linux host with a render node and libva (the NUC) — run explicitly
+    /// with `--ignored`. No claim is made from this test existing.
+    #[test]
+    #[ignore = "needs a VA-API device and libva.so.2/libva-drm.so.2 (Linux host/NUC): cargo test -- --ignored vaapi"]
+    fn first_h264_au_decodes_and_exports_on_real_hardware() {
+        let clip = crate::mp4::read(crate::latency_bench::H264_CLIP).expect("bundled H.264 clip");
+        let mut parser = crate::native_decode::Parser::new();
+        let info = parser
+            .parse_access_unit(Codec::H264, &clip.samples[0])
+            .expect("first AU parses");
+        let params = VaSessionParams::h264(&info.params).expect("clip opens a session");
+        let session = match VaapiSession::open_first(params) {
+            Ok(session) => session,
+            Err(VaapiDecodeError::Unsupported(why)) => {
+                eprintln!("skipped: VA-API does not open for H.264: {why}");
+                return;
+            }
+            Err(error) => panic!("VA-API session opens: {error}"),
+        };
+        let decoded = session
+            .decode_h264(&clip.samples[0], &info)
+            .expect("first AU decodes");
+        let descriptor = decoded.lease.descriptor().expect("surface exports");
+        crate::dmabuf::check_nv12_layers(descriptor).expect("NV12 separate layers");
+        assert_eq!(descriptor.width, 1920);
+    }
 }
