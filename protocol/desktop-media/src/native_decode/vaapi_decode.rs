@@ -43,6 +43,7 @@
 use std::fmt;
 
 use super::dpb::{Dpb, MAX_DPB_SLOTS, RefFrame};
+use super::hevc::{long_term_lsb_lt, long_term_poc, long_term_used};
 use super::types::{Codec, CodecParams, HevcParams, HevcPictureInfo, PictureInfo, SliceKind};
 use super::v4l2_decode::capture_buffer_count;
 
@@ -721,30 +722,63 @@ pub fn invalid_hevc_picture() -> VaPictureHevc {
     }
 }
 
-/// The HEVC current-picture reference flags for a DPB occupant at `poc` relative to a
-/// picture at `curr_poc` whose short-term deltas are `delta_poc_s0`/`delta_poc_s1`
-/// (parser-resolved, negatives/positives) and whose long-term entries are
-/// `long_term_poc_lsbs` (matched by the occupant's signalled LSB — the caller resolves
-/// the occupant's own LSB). Pure so the flag derivation tests on any host.
-pub fn hevc_curr_flags(
-    poc: i32,
-    poc_lsb: u32,
-    curr_poc: i32,
-    delta_s0: &[i32],
-    delta_s1: &[i32],
-    long_term_poc_lsbs: &[u32],
-) -> u32 {
-    let mut flags = 0;
-    if delta_s0.iter().any(|delta| curr_poc + *delta == poc) {
-        flags |= VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
+/// Resolve a long-term entry once for both the VA picture and its slice lists.
+/// An explicit MSB cycle distinguishes the retained IDR from later pictures
+/// whose low bits repeat. Without a cycle, only a unique live match is valid.
+fn hevc_long_term_reference(
+    info: &HevcPictureInfo,
+    index: usize,
+    occupied: &[PoolEntry],
+) -> Result<Option<i32>> {
+    if info.delta_poc_msb_present_flag.get(index) == Some(&true) {
+        return long_term_poc(info, index)
+            .map(Some)
+            .ok_or(VaapiDecodeError::Overflow);
     }
-    if delta_s1.iter().any(|delta| curr_poc + *delta == poc) {
-        flags |= VA_PICTURE_HEVC_RPS_ST_CURR_AFTER;
+    let lsb = long_term_lsb_lt(info, index);
+    let mut candidates = occupied
+        .iter()
+        .filter(|entry| entry.is_reference && entry.poc_lsb as i32 == lsb);
+    let matched = candidates.next();
+    if candidates.next().is_some() {
+        return bad_params("ambiguous HEVC long-term reference without a POC cycle");
     }
-    if long_term_poc_lsbs.contains(&poc_lsb) {
-        flags |= VA_PICTURE_HEVC_LONG_TERM_REFERENCE | VA_PICTURE_HEVC_RPS_ST_CURR_LT;
+    Ok(matched.map(|entry| entry.poc))
+}
+
+/// None retires a picture. A picture retained for future use still needs its
+/// surface even when the current slice does not reference it.
+fn hevc_curr_flags(info: &HevcPictureInfo, poc: i32, long_term: &[Option<i32>]) -> Option<u32> {
+    if let Some(index) = long_term.iter().position(|p| *p == Some(poc)) {
+        let mut flags = VA_PICTURE_HEVC_LONG_TERM_REFERENCE;
+        if long_term_used(info, index) {
+            flags |= VA_PICTURE_HEVC_RPS_ST_CURR_LT;
+        }
+        return Some(flags);
     }
-    flags
+    let delta = poc.checked_sub(info.poc)?;
+    let st = &info.short_term_ref_pic_set;
+    for (deltas, used, flag) in [
+        (
+            &st.delta_poc_s0,
+            &st.used_by_curr_pic_s0,
+            VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE,
+        ),
+        (
+            &st.delta_poc_s1,
+            &st.used_by_curr_pic_s1,
+            VA_PICTURE_HEVC_RPS_ST_CURR_AFTER,
+        ),
+    ] {
+        if let Some(index) = deltas.iter().position(|d| *d == delta) {
+            return Some(if used.get(index) == Some(&true) {
+                flag
+            } else {
+                0
+            });
+        }
+    }
+    None
 }
 
 // ---- session parameters (pure normalisation, mirroring v4l2's) ----
@@ -1405,7 +1439,7 @@ fn u8_try(value: u32) -> Result<u8> {
 
 /// Pure `VAPictureParameterBufferHEVC` builder: `curr_surface` is the surface this
 /// picture decodes into, `refs` the DPB occupants with their current-picture flags
-/// already computed ([`hevc_curr_flags`]). Tile column/row widths copy the PPS
+/// already computed. Tile column/row widths copy the PPS
 /// arrays (refused past the VA array widths); `st_rps_bits` is the slice-signalled
 /// RPS bit length when the picture signals its own set, else 0.
 pub fn build_hevc_picture_params(
@@ -1865,15 +1899,6 @@ pub fn build_hevc_slice_params(
     Ok(params)
 }
 
-/// One decoded picture's reference-list identity for the HEVC session: the pool slot
-/// holding `poc` (resolved by the caller through the pool), kept here so the pure
-/// list builder below stays host-free.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HevcPocRef {
-    pub poc: i32,
-    pub poc_lsb: u32,
-}
-
 /// Builds the HEVC slice `RefPicList` index arrays: list 0 is the short-term
 /// entries before the current picture (`used_by_curr_pic_s0` where set, in
 /// signalled order) followed by the long-term entries used by the current picture;
@@ -1883,13 +1908,14 @@ pub struct HevcPocRef {
 /// protects every named POC from reuse, so this is a defensive path, exercised by
 /// the pure tests). Truncation to the active counts is the caller's (the slice
 /// params carry the `-1` counts separately, mirroring the H.264 lists).
-pub fn hevc_ref_list_indices(
+fn hevc_ref_list_indices(
     info: &HevcPictureInfo,
-    refs: &[HevcPocRef],
+    refs: &[i32],
+    long_term: &[Option<i32>],
 ) -> ([u8; 15], usize, [u8; 15], usize) {
     let find = |poc: i32| {
         refs.iter()
-            .position(|reference| reference.poc == poc)
+            .position(|reference| *reference == poc)
             .map(|index| index as u8)
     };
     let mut list0 = [0xffu8; 15];
@@ -1931,17 +1957,9 @@ pub fn hevc_ref_list_indices(
     // them after the short-term entries of both lists' derivation; the driver
     // rebuilds the spec lists from the RPS anyway — VA asks for the indices of
     // the pictures the lists name, in list order).
-    for (index, lsb) in info.poc_lsb_lt.iter().enumerate() {
-        let used = info
-            .used_by_curr_pic_lt
-            .get(index)
-            .copied()
-            .unwrap_or(false);
-        if used
-            && let Some(entry) = refs
-                .iter()
-                .position(|reference| reference.poc_lsb == *lsb)
-                .map(|position| position as u8)
+    for (index, poc) in long_term.iter().enumerate() {
+        if long_term_used(info, index)
+            && let Some(entry) = poc.and_then(find)
             && n0 < 15
         {
             list0[n0] = entry;
@@ -1949,6 +1967,80 @@ pub fn hevc_ref_list_indices(
         }
     }
     (list0, n0, list1, n1)
+}
+
+struct HevcPicture {
+    target: usize,
+    refs: Vec<VaRefHevc>,
+    list0: Vec<u8>,
+    list1: Vec<u8>,
+}
+
+impl SurfacePool {
+    fn prepare_hevc(&mut self, surfaces: &[u32], info: &HevcPictureInfo) -> Result<HevcPicture> {
+        if info.is_idr {
+            // Retire the prior sequence without releasing any live leases.
+            self.clear_occupants();
+        }
+        let mut refs = Vec::new();
+        let mut protected = Vec::new();
+        let occupied = self.occupied();
+        let mut resolved = [None; MAX_DPB_SLOTS];
+        let count = usize::from(info.num_long_term_sps) + usize::from(info.num_long_term_pics);
+        let Some(long_term) = resolved.get_mut(..count) else {
+            return bad_params("too many HEVC long-term references");
+        };
+        for (index, poc) in long_term.iter_mut().enumerate() {
+            *poc = hevc_long_term_reference(info, index, &occupied)?;
+        }
+        // Use exactly the same reference set and ordering for allocation,
+        // picture parameters and the slice indices into those parameters.
+        for entry in occupied.into_iter().filter(|e| e.is_reference) {
+            let Some(flags) = hevc_curr_flags(info, entry.poc, long_term) else {
+                continue;
+            };
+            protected.push(entry.poc);
+            refs.push(VaRefHevc {
+                surface: surfaces[entry.slot],
+                poc: entry.poc,
+                flags,
+            });
+        }
+        let slot = self
+            .alloc(&protected)
+            .ok_or(VaapiDecodeError::PipelineFull)?;
+        // An expired picture must never match a later LSB-only entry. A lease
+        // still protects its physical surface until the presenter lets go.
+        for state in &mut self.slots {
+            if state
+                .entry
+                .is_some_and(|e| !e.is_reference || !protected.contains(&e.poc))
+            {
+                state.entry = None;
+            }
+        }
+        let (l0, n0, l1, n1) = hevc_ref_list_indices(info, &protected, long_term);
+        // Truncate to the active counts the slice header resolved.
+        let active0 = (info.num_ref_idx_l0_active_minus1 as usize + 1).min(n0);
+        let active1 = (info.num_ref_idx_l1_active_minus1 as usize + 1).min(n1);
+        let list0 = l0[..active0].to_vec();
+        let list1 = l1[..active1].to_vec();
+        self.stamp(PoolEntry {
+            slot,
+            poc: info.poc,
+            poc_lsb: info.pic_order_cnt_lsb,
+            frame_num: info.pic_order_cnt_lsb,
+            bottom_poc: info.poc,
+            is_reference: info.is_reference,
+            pinned: false,
+        });
+        Ok(HevcPicture {
+            target: slot,
+            refs,
+            list0,
+            list1,
+        })
+    }
 }
 
 // ---- Linux session (dlopen'ed libva) ----
@@ -3121,65 +3213,18 @@ mod linux {
                 .io_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (target, refs, list0, list1) = {
-                let mut state = self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if info.is_idr {
-                    // Retire the prior sequence without releasing any live leases.
-                    state.pool.clear_occupants();
-                }
-                let mut refs = Vec::new();
-                let mut poc_refs = Vec::new();
-                let mut protected = Vec::new();
-                // Use exactly the same reference set and ordering for allocation,
-                // picture parameters and the slice indices into those parameters.
-                for entry in state.pool.occupied().into_iter().filter(|e| e.is_reference) {
-                    let flags = hevc_curr_flags(
-                        entry.poc,
-                        entry.poc_lsb,
-                        info.poc,
-                        &info.short_term_ref_pic_set.delta_poc_s0,
-                        &info.short_term_ref_pic_set.delta_poc_s1,
-                        &info.poc_lsb_lt,
-                    );
-                    if flags == 0 {
-                        continue;
-                    }
-                    protected.push(entry.poc);
-                    refs.push(VaRefHevc {
-                        surface: self.inner.surfaces[entry.slot],
-                        poc: entry.poc,
-                        flags,
-                    });
-                    poc_refs.push(HevcPocRef {
-                        poc: entry.poc,
-                        poc_lsb: entry.poc_lsb,
-                    });
-                }
-                let slot = state
-                    .pool
-                    .alloc(&protected)
-                    .ok_or(VaapiDecodeError::PipelineFull)?;
-                let (l0, n0, l1, n1) = hevc_ref_list_indices(info, &poc_refs);
-                // Truncate to the active counts the slice header resolved.
-                let active0 = (info.num_ref_idx_l0_active_minus1 as usize + 1).min(n0);
-                let active1 = (info.num_ref_idx_l1_active_minus1 as usize + 1).min(n1);
-                let list0 = l0[..active0].to_vec();
-                let list1 = l1[..active1].to_vec();
-                state.pool.stamp(PoolEntry {
-                    slot,
-                    poc: info.poc,
-                    poc_lsb: info.pic_order_cnt_lsb,
-                    frame_num: info.pic_order_cnt_lsb,
-                    bottom_poc: info.poc,
-                    is_reference: info.is_reference,
-                    pinned: false,
-                });
-                (slot, refs, list0, list1)
-            };
+            let HevcPicture {
+                target,
+                refs,
+                list0,
+                list1,
+            } = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pool
+                .prepare_hevc(&self.inner.surfaces, info)?;
             let pic = build_hevc_picture_params(info, self.inner.surfaces[target], &refs)?;
             // Built (and capacity-checked) before any buffer is created; the
             // `u32` entries are the driver's native-endian subset words.
@@ -3732,31 +3777,25 @@ mod tests {
 
     #[test]
     fn hevc_curr_flags_name_before_after_and_long_term() {
-        let flags = hevc_curr_flags(8, 8, 10, &[-2], &[2], &[4]);
-        let before = hevc_curr_flags(8, 8, 10, &[-2], &[], &[]);
+        let clip = crate::mp4::read(HEVC_CLIP).unwrap();
+        let mut info = crate::native_decode::HevcParser::new()
+            .parse_access_unit(&clip.samples[0])
+            .unwrap();
+        info.poc = 10;
+        info.short_term_ref_pic_set.delta_poc_s0 = vec![-2];
+        info.short_term_ref_pic_set.used_by_curr_pic_s0 = vec![true];
+        info.short_term_ref_pic_set.delta_poc_s1 = vec![2];
+        info.short_term_ref_pic_set.used_by_curr_pic_s1 = vec![true];
+        info.used_by_curr_pic_lt = vec![true, false];
+        let flags = |poc| hevc_curr_flags(&info, poc, &[Some(4), Some(3)]);
+        assert_eq!(flags(8), Some(VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE));
+        assert_eq!(flags(12), Some(VA_PICTURE_HEVC_RPS_ST_CURR_AFTER));
         assert_eq!(
-            before & VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE,
-            VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE
+            flags(4),
+            Some(VA_PICTURE_HEVC_LONG_TERM_REFERENCE | VA_PICTURE_HEVC_RPS_ST_CURR_LT)
         );
-        let after = hevc_curr_flags(12, 12, 10, &[], &[2], &[]);
-        assert_eq!(
-            after & VA_PICTURE_HEVC_RPS_ST_CURR_AFTER,
-            VA_PICTURE_HEVC_RPS_ST_CURR_AFTER
-        );
-        let lt = hevc_curr_flags(4, 4, 10, &[], &[], &[4]);
-        assert_eq!(
-            lt & VA_PICTURE_HEVC_RPS_ST_CURR_LT,
-            VA_PICTURE_HEVC_RPS_ST_CURR_LT
-        );
-        assert_eq!(
-            flags & VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE,
-            VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE
-        );
-        assert_eq!(
-            flags & VA_PICTURE_HEVC_RPS_ST_CURR_AFTER,
-            0,
-            "12 is not 10+2's occupant here (poc 8)"
-        );
+        assert_eq!(flags(3), Some(VA_PICTURE_HEVC_LONG_TERM_REFERENCE));
+        assert_eq!(flags(5), None);
     }
 
     #[test]
@@ -4083,6 +4122,125 @@ mod tests {
     }
 
     #[test]
+    fn hevc_long_term_lists_resolve_aliases_without_reusing_a_leased_surface() {
+        let clip = crate::mp4::read(HEVC_CLIP).unwrap();
+        let mut parser = crate::native_decode::HevcParser::new();
+        parser.parse_access_unit(&clip.samples[0]).unwrap();
+        let mut info = parser.parse_access_unit(&clip.samples[1]).unwrap();
+        info.params.log2_max_pic_order_cnt_lsb_minus4 = 4;
+        info.poc = 257;
+        info.pic_order_cnt_lsb = 1;
+        info.num_ref_idx_l0_active_minus1 = 0;
+        info.short_term_ref_pic_set = Default::default();
+        info.short_term_ref_pic_set.delta_poc_s0 = vec![-1];
+        info.short_term_ref_pic_set.used_by_curr_pic_s0 = vec![false];
+        info.short_term_ref_poc_deltas = vec![-1];
+        info.num_long_term_sps = 0;
+        info.num_long_term_pics = 1;
+        info.poc_lsb_lt = vec![0];
+        info.used_by_curr_pic_lt = vec![true];
+        info.delta_poc_msb_present_flag = vec![false];
+        info.delta_poc_msb_cycle_lt = vec![1];
+
+        // The first slot has the same low bits as the desired anchor.
+        let surfaces = [11, 12, 13, 14];
+        let mut pool = SurfacePool::new(surfaces.len());
+        pool.stamp(PoolEntry {
+            poc_lsb: 0,
+            ..entry(0, 256, false)
+        });
+        pool.stamp(entry(1, 0, false));
+        pool.acquire_lease(0);
+        assert!(matches!(
+            pool.prepare_hevc(&surfaces, &info),
+            Err(VaapiDecodeError::BadParams(_))
+        ));
+        info.delta_poc_msb_present_flag[0] = true;
+        let picture = pool.prepare_hevc(&surfaces, &info).unwrap();
+        assert_eq!(picture.refs[0].flags, 0, "retained for future use");
+        assert_eq!(picture.refs[usize::from(picture.list0[0])].poc, 0);
+
+        // 256 drops out of the reference set while the presenter still holds
+        // it. It can neither alias the IDR nor be used as a decode target.
+        info.poc = 258;
+        info.pic_order_cnt_lsb = 2;
+        pool.prepare_hevc(&surfaces, &info).unwrap();
+        info.poc = 259;
+        info.pic_order_cnt_lsb = 3;
+        info.delta_poc_msb_present_flag[0] = false;
+        let picture = pool.prepare_hevc(&surfaces, &info).unwrap();
+        assert_ne!(picture.target, 0);
+        assert_eq!(picture.refs[usize::from(picture.list0[0])].poc, 0);
+        pool.release_lease(0);
+        assert_eq!(pool.alloc(&[]), Some(0));
+    }
+
+    #[test]
+    fn hevc_rotating_long_term_references_survive_poc_wrap_without_surface_exhaustion() {
+        let clip = crate::mp4::read(HEVC_CLIP).unwrap();
+        let mut parser = crate::native_decode::HevcParser::new();
+        let idr = parser.parse_access_unit(&clip.samples[0]).unwrap();
+        let mut info = parser.parse_access_unit(&clip.samples[1]).unwrap();
+        info.params.log2_max_pic_order_cnt_lsb_minus4 = 4;
+        info.num_ref_idx_l0_active_minus1 = 0;
+        info.short_term_ref_pic_set = Default::default();
+        info.num_long_term_sps = 0;
+
+        // The 720p60 stream had eight surfaces, a retained IDR and three
+        // rotating anchors. The presenter keeps the last successful lease.
+        let surfaces = [11, 12, 13, 14, 15, 16, 17, 18];
+        let mut pool = SurfacePool::new(surfaces.len());
+        let first = pool.prepare_hevc(&surfaces, &idr).unwrap();
+        let mut held = first.target;
+        pool.acquire_lease(held);
+        let mut anchors = [Some(0), None, None, None];
+        let mut drops = 0;
+        let mut first_drop = None;
+        for number in 2..=1423 {
+            let poc = number - 1;
+            let mark = (number % 4 == 0).then(|| ((number / 4 - 1) % 3 + 1) as usize);
+            if let Some(slot) = mark {
+                anchors[slot] = None;
+            }
+            info.poc = poc;
+            info.pic_order_cnt_lsb = (poc & 255) as u32;
+            let mut active: Vec<i32> = anchors.iter().flatten().copied().collect();
+            active.sort_unstable_by(|a, b| b.cmp(a));
+            let short = !active.contains(&(poc - 1));
+            info.short_term_ref_pic_set.delta_poc_s0 = vec![-1; usize::from(short)];
+            info.short_term_ref_pic_set.used_by_curr_pic_s0 = vec![true; usize::from(short)];
+            info.short_term_ref_poc_deltas = info.short_term_ref_pic_set.delta_poc_s0.clone();
+            info.num_long_term_pics = active.len() as u8;
+            info.poc_lsb_lt = active.iter().map(|p| (p & 255) as u32).collect();
+            info.delta_poc_msb_present_flag = vec![true; active.len()];
+            info.delta_poc_msb_cycle_lt = active
+                .iter()
+                .map(|p| (poc / 256 - p / 256) as u32)
+                .collect();
+            info.used_by_curr_pic_lt = active.iter().map(|p| *p == poc - 1).collect();
+            if let Some(slot) = mark {
+                anchors[slot] = Some(poc);
+            }
+            match pool.prepare_hevc(&surfaces, &info) {
+                Ok(picture) => {
+                    assert_ne!(picture.target, held);
+                    assert_eq!(picture.refs.len(), active.len() + usize::from(short));
+                    assert_eq!(picture.refs[usize::from(picture.list0[0])].poc, poc - 1);
+                    pool.release_lease(held);
+                    held = picture.target;
+                    pool.acquire_lease(held);
+                }
+                Err(VaapiDecodeError::PipelineFull) => {
+                    first_drop.get_or_insert(number);
+                    drops += 1;
+                }
+                Err(error) => panic!("frame {number}: {error}"),
+            }
+        }
+        assert_eq!((first_drop, drops), (None, 0));
+    }
+
+    #[test]
     fn hevc_ref_list_indices_resolve_by_poc() {
         let clip = crate::mp4::read(HEVC_CLIP).expect("bundled HEVC clip");
         let mut parser = crate::native_decode::HevcParser::new();
@@ -4092,17 +4250,9 @@ mod tests {
         }
         // Pretend the first three pictures occupy reference slots 0..2 at their POCs;
         // the fourth picture's lists must name them by index where used.
-        let refs: Vec<HevcPocRef> = infos[..3]
-            .iter()
-            .enumerate()
-            .map(|(index, info)| (index, info.poc))
-            .map(|(_index, poc)| HevcPocRef {
-                poc,
-                poc_lsb: poc as u32,
-            })
-            .collect();
+        let refs: Vec<_> = infos[..3].iter().map(|info| info.poc).collect();
         let info = &infos[3.min(infos.len() - 1)];
-        let (list0, n0, list1, n1) = hevc_ref_list_indices(info, &refs);
+        let (list0, n0, list1, n1) = hevc_ref_list_indices(info, &refs, &[]);
         for (index, entry) in list0[..n0].iter().enumerate() {
             assert_ne!(*entry, 0xff, "list0 entry {index} resolves");
             assert!((*entry as usize) < refs.len());
