@@ -604,7 +604,7 @@ impl VaapiDirect {
             };
             self.shared.queue(Decoded {
                 picture: Picture::VaapiVideo {
-                    lease: decoded.lease,
+                    lease: Box::new(decoded.lease),
                     meta,
                 },
                 setup,

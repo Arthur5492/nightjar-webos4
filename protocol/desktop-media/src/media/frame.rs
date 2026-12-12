@@ -989,7 +989,10 @@ impl Picture {
     #[cfg(target_os = "linux")]
     pub fn take_vaapi(
         &mut self,
-    ) -> Option<(Box<crate::native_decode::vaapi_decode::OutputLease>, V4l2Meta)> {
+    ) -> Option<(
+        Box<crate::native_decode::vaapi_decode::OutputLease>,
+        V4l2Meta,
+    )> {
         matches!(self, Self::VaapiVideo { .. }).then(|| match std::mem::replace(self, Self::Taken) {
             Self::VaapiVideo { lease, meta } => (lease, meta),
             _ => unreachable!(),
