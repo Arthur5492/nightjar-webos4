@@ -4604,6 +4604,15 @@ pub(super) unsafe fn probe_formats_for_profile(
             if let (Some(dpb_props), Some(out_props)) =
                 (pick(&dpb, dpb_usage), pick_output(&out, sampled))
             {
+                // Per-role caps lists: the picked enums alone cannot show a
+                // role-list divergence (a DPB-role entry the DST role lacks,
+                // or vice versa), so print every probed format per role.
+                eprintln!(
+                    "nightjar vk_decode probe: DISTINCT caps dpb_formats={:?} \
+                     sampled_formats={:?}",
+                    dpb.iter().map(|f| f.format.as_raw()).collect::<Vec<_>>(),
+                    out.iter().map(|f| f.format.as_raw()).collect::<Vec<_>>()
+                );
                 eprintln!(
                     "nightjar vk_decode probe: DISTINCT picked dpb_format={} dpb_usage=0x{:x} \
                      dpb_mapping={} output_format={} output_usage=0x{:x} output_mapping={}",

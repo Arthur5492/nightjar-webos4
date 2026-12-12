@@ -91,7 +91,8 @@ use super::vk_decode::{
     dpb_slot_cap, find_memory_type, format_optimal_features, layered_dpb_required,
     make_bitstream_buffer, make_decode_ring, next_session_generation, output_format_features_ok,
     output_image_count, output_usage_with_storage, plane0_bytes_per_sample, plane0_staging_format,
-    probe_device_general, probe_formats_for_profile, vk_validation_extension_listed,
+    probe_device_general, probe_formats_for_profile, ten_bit_two_plane_format,
+    vk_validation_extension_listed,
 };
 
 /// Device extensions an owned AV1 session is created with.
@@ -1013,11 +1014,26 @@ fn video_profile_av1(
 /// only when the probed format features carry them, so ordinary decode never
 /// regresses on a driver lacking them). A refusal names the exact missing
 /// piece. Pure.
+///
+/// The 10-bit two-plane format takes the blit path instead (see
+/// `copy_dpb_slot_to_output`): on the laptop driver a transfer *copy* out of
+/// a DPB-usage image returns the hardware's bit-packed 10-bit stream while
+/// the same copy out of a DST-usage image returns the expanded 16-bit words
+/// the format specifies, so a copy would present packed bytes as samples.
+/// `vkCmdBlitImage` reads the source through the texture path (like the
+/// decoder's reference reads, which are correct) and needs `BLIT_SRC` on the
+/// DPB format plus `BLIT_DST` on the output format on top of the transfer
+/// usages; without them a 10-bit show-existing picture refuses visibly
+/// rather than presenting a packed stream as expanded samples. 8-bit
+/// sessions keep the proven copy path (one byte per sample: packed and
+/// expanded coincide).
 fn show_existing_copy_gate(
     dpb_format: vk::Format,
     output_format: vk::Format,
     dpb_transfer_src: bool,
     output_transfer_dst: bool,
+    dpb_blit_src: bool,
+    output_blit_dst: bool,
 ) -> Result<()> {
     if dpb_format != output_format {
         return unsupported(format!(
@@ -1039,6 +1055,22 @@ fn show_existing_copy_gate(
             "AV1 show_existing_frame cannot copy the referenced DPB slot: the output \
              format features lack TRANSFER_DST",
         );
+    }
+    if ten_bit_two_plane_format(dpb_format) {
+        if !dpb_blit_src {
+            return unsupported(
+                "AV1 show_existing_frame cannot blit the referenced 10-bit DPB slot \
+                 into the output pool (a transfer copy would read the DPB's packed \
+                 layout as expanded samples): the DPB format features lack BLIT_SRC",
+            );
+        }
+        if !output_blit_dst {
+            return unsupported(
+                "AV1 show_existing_frame cannot blit the referenced 10-bit DPB slot \
+                 into the output pool (a transfer copy would read the DPB's packed \
+                 layout as expanded samples): the output format features lack BLIT_DST",
+            );
+        }
     }
     Ok(())
 }
@@ -1109,6 +1141,56 @@ fn show_existing_copy_regions(layer: u32, coded: vk::Extent2D) -> [vk::ImageCopy
             height: extent.height,
             depth: 1,
         },
+    };
+    [
+        region(vk::ImageAspectFlags::PLANE_0, coded),
+        region(
+            vk::ImageAspectFlags::PLANE_1,
+            vk::Extent2D {
+                width: coded.width.div_ceil(2),
+                height: coded.height.div_ceil(2),
+            },
+        ),
+    ]
+}
+
+/// The `vkCmdBlitImage` regions a 10-bit show-existing blit records: one
+/// region per plane (luma at the coded extent, chroma at the 4:2:0 half
+/// extent), from DPB `layer` into output layer 0, source and destination
+/// extents identical (the blit filter is `FILTER_NEAREST`, so the transfer
+/// is an identity texel transfer through the texture path — the path that
+/// reads the DPB's packed hardware layout correctly, unlike the copy
+/// engine). Pure mirror of [`show_existing_copy_regions`].
+fn show_existing_blit_regions(layer: u32, coded: vk::Extent2D) -> [vk::ImageBlit; 2] {
+    let region = |aspect: vk::ImageAspectFlags, extent: vk::Extent2D| vk::ImageBlit {
+        src_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: aspect,
+            mip_level: 0,
+            base_array_layer: layer,
+            layer_count: 1,
+        },
+        src_offsets: [
+            vk::Offset3D { x: 0, y: 0, z: 0 },
+            vk::Offset3D {
+                x: extent.width as i32,
+                y: extent.height as i32,
+                z: 1,
+            },
+        ],
+        dst_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: aspect,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        dst_offsets: [
+            vk::Offset3D { x: 0, y: 0, z: 0 },
+            vk::Offset3D {
+                x: extent.width as i32,
+                y: extent.height as i32,
+                z: 1,
+            },
+        ],
     };
     [
         region(vk::ImageAspectFlags::PLANE_0, coded),
@@ -1481,6 +1563,10 @@ pub struct Session {
     /// features carried it; see `show_existing_copy_gate`).
     dpb_transfer_src: bool,
     output_transfer_dst: bool,
+    /// Whether the 10-bit show-existing blit can run (the DPB/output format
+    /// features carry `BLIT_SRC`/`BLIT_DST`; see `show_existing_copy_gate`).
+    dpb_blit_src: bool,
+    output_blit_dst: bool,
     coded: vk::Extent2D,
     display: (u32, u32),
     /// The `maxActiveReferencePictures` this session was created with: a
@@ -2282,6 +2368,11 @@ impl Session {
             let dpb_transfer_src = dpb_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC);
             let output_transfer_dst =
                 output_features.contains(vk::FormatFeatureFlags::TRANSFER_DST);
+            // The 10-bit show-existing blit (`show_existing_copy_gate`): the
+            // DPB layout reads packed through the copy engine, so the blit
+            // needs both blit features on the picked formats.
+            let dpb_blit_src = dpb_features.contains(vk::FormatFeatureFlags::BLIT_SRC);
+            let output_blit_dst = output_features.contains(vk::FormatFeatureFlags::BLIT_DST);
             let mut session = Self {
                 instance,
                 device_guard,
@@ -2366,6 +2457,8 @@ impl Session {
                 },
                 dpb_transfer_src,
                 output_transfer_dst,
+                dpb_blit_src,
+                output_blit_dst,
                 coded,
                 // No render size is known until the first frame; the
                 // sequence maximum stands in and `decode_picture` updates it.
@@ -2485,6 +2578,7 @@ impl Session {
             eprintln!(
                 "nightjar vk_decode_av1: session open on {:?}: mode={} dpb_format={} \
                  output_format={} dpb_create_flags={:#x} output_create_flags={:#x} \
+                 dpb_blit_src={} output_blit_dst={} \
                  slots={} layered_dpb={} (array_layers={}) coded={}x{} \
                  dpb_mapping={} output_mapping={} caps: {}",
                 probe.device_name,
@@ -2493,6 +2587,8 @@ impl Session {
                 self.output_format.as_raw(),
                 self.dpb_create_flags.as_raw(),
                 self.output_create_flags.as_raw(),
+                self.dpb_blit_src,
+                self.output_blit_dst,
                 slots,
                 self.is_layered(),
                 if self.is_layered() {
@@ -3006,6 +3102,8 @@ impl Session {
             self.output_format,
             self.dpb_transfer_src,
             self.output_transfer_dst,
+            self.dpb_blit_src,
+            self.output_blit_dst,
         )?;
         if self.mode != OutputMode::Distinct {
             return unsupported(
@@ -3118,6 +3216,74 @@ impl Session {
         }
     }
 
+    /// The blit twin of `run_copy_submit` (same barrier/submit shape, signal
+    /// at the COPY stage): records `vkCmdBlitImage` with `FILTER_NEAREST`
+    /// between the transfer layouts. The 10-bit show-existing picture takes
+    /// this path because the copy engine reads a DPB-usage image's packed
+    /// hardware layout raw while the blit's texture path presents the
+    /// format's expanded texels (see `show_existing_copy_gate`); identical
+    /// source/destination extents make NEAREST an identity texel transfer.
+    #[allow(clippy::too_many_arguments)]
+    fn run_blit_submit(
+        &self,
+        commands: vk::CommandBuffer,
+        queue: vk::Queue,
+        src_image: vk::Image,
+        dst_image: vk::Image,
+        pre: &[vk::ImageMemoryBarrier2<'_>],
+        blit_regions: &[vk::ImageBlit],
+        post: &[vk::ImageMemoryBarrier2<'_>],
+        signal: Option<u64>,
+    ) -> Result<()> {
+        // SAFETY: plain Vulkan calls on this session's handles; see
+        // `run_copy_submit`'s identical run shape.
+        unsafe {
+            let device = &self.device;
+            device.reset_command_buffer(commands, vk::CommandBufferResetFlags::empty())?;
+            device.begin_command_buffer(
+                commands,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            if !pre.is_empty() {
+                device.cmd_pipeline_barrier2(
+                    commands,
+                    &vk::DependencyInfo::default().image_memory_barriers(pre),
+                );
+            }
+            if !blit_regions.is_empty() {
+                device.cmd_blit_image(
+                    commands,
+                    src_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    blit_regions,
+                    vk::Filter::NEAREST,
+                );
+            }
+            if !post.is_empty() {
+                device.cmd_pipeline_barrier2(
+                    commands,
+                    &vk::DependencyInfo::default().image_memory_barriers(post),
+                );
+            }
+            device.end_command_buffer(commands)?;
+            let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.semaphore)
+                .value(signal.unwrap_or(0))
+                .stage_mask(vk::PipelineStageFlags2::COPY)];
+            let mut submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
+            if signal.is_some() {
+                submit = submit.signal_semaphore_infos(&signals);
+            }
+            device.reset_fences(&[self.fence])?;
+            self.submit2(queue, &[submit], self.fence)?;
+            self.wait_fence()
+        }
+    }
+
     /// Copies DPB slot `dpb` into pooled output `dst_image` and signals the
     /// session timeline at `value` from the copying submit. Both pools rest
     /// in their decode layouts (`VIDEO_DECODE_DPB_KHR` / `VIDEO_DECODE_DST_KHR`,
@@ -3146,6 +3312,12 @@ impl Session {
         let src_range = show_existing_src_range(src_layer);
         let dst_range = color_range();
         let copy_regions = show_existing_copy_regions(src_layer, self.coded);
+        // 10-bit pictures blit instead of copy (see `show_existing_copy_gate`:
+        // the copy engine reads the DPB's packed layout raw, the blit's
+        // texture path presents expanded texels). 8-bit pictures keep the
+        // proven copy path.
+        let use_blit = ten_bit_two_plane_format(self.format);
+        let blit_regions = show_existing_blit_regions(src_layer, self.coded);
         let barrier = |img: vk::Image,
                        range: vk::ImageSubresourceRange,
                        src_stage: vk::PipelineStageFlags2,
@@ -3235,16 +3407,29 @@ impl Session {
                     ignored,
                 ),
             ];
-            let done = self.run_copy_submit(
-                self.copy_commands,
-                self.copy_queue,
-                src_image,
-                dst_image,
-                &pre,
-                &copy_regions,
-                &post,
-                Some(value),
-            );
+            let done = if use_blit {
+                self.run_blit_submit(
+                    self.copy_commands,
+                    self.copy_queue,
+                    src_image,
+                    dst_image,
+                    &pre,
+                    &blit_regions,
+                    &post,
+                    Some(value),
+                )
+            } else {
+                self.run_copy_submit(
+                    self.copy_commands,
+                    self.copy_queue,
+                    src_image,
+                    dst_image,
+                    &pre,
+                    &copy_regions,
+                    &post,
+                    Some(value),
+                )
+            };
             if done.is_ok() {
                 stage = 3;
                 self.signalled = value;
@@ -3341,16 +3526,29 @@ impl Session {
                         self.queue_family,
                     ),
                 ];
-                done = self.run_copy_submit(
-                    self.copy_commands,
-                    self.copy_queue,
-                    src_image,
-                    dst_image,
-                    &acquire,
-                    &copy_regions,
-                    &release_back,
-                    Some(value),
-                );
+                done = if use_blit {
+                    self.run_blit_submit(
+                        self.copy_commands,
+                        self.copy_queue,
+                        src_image,
+                        dst_image,
+                        &acquire,
+                        &blit_regions,
+                        &release_back,
+                        Some(value),
+                    )
+                } else {
+                    self.run_copy_submit(
+                        self.copy_commands,
+                        self.copy_queue,
+                        src_image,
+                        dst_image,
+                        &acquire,
+                        &copy_regions,
+                        &release_back,
+                        Some(value),
+                    )
+                };
                 if done.is_ok() {
                     stage = 2;
                     self.signalled = value;
@@ -5169,21 +5367,166 @@ mod tests {
         let fmt = vk::Format::G8_B8R8_2PLANE_420_UNORM;
         let other = vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
         assert!(
-            show_existing_copy_gate(fmt, fmt, true, true).is_ok(),
-            "matching formats with both transfer usages copy"
+            show_existing_copy_gate(fmt, fmt, true, true, false, false).is_ok(),
+            "matching 8-bit formats with both transfer usages copy (no blit needed)"
         );
         assert!(matches!(
-            show_existing_copy_gate(fmt, other, true, true),
+            show_existing_copy_gate(fmt, other, true, true, true, true),
             Err(VkAv1DecodeError::Unsupported(why)) if why.contains("format")
         ));
         assert!(matches!(
-            show_existing_copy_gate(fmt, fmt, false, true),
+            show_existing_copy_gate(fmt, fmt, false, true, true, true),
             Err(VkAv1DecodeError::Unsupported(why)) if why.contains("TRANSFER_SRC")
         ));
         assert!(matches!(
-            show_existing_copy_gate(fmt, fmt, true, false),
+            show_existing_copy_gate(fmt, fmt, true, false, true, true),
             Err(VkAv1DecodeError::Unsupported(why)) if why.contains("TRANSFER_DST")
         ));
+        // 10-bit: the blit path is mandatory (a copy would present the
+        // DPB's packed layout as expanded samples), so a missing blit
+        // feature refuses by name even with both transfer usages present.
+        assert!(
+            show_existing_copy_gate(other, other, true, true, true, true).is_ok(),
+            "matching 10-bit formats with transfer usages and both blit features blit"
+        );
+        assert!(matches!(
+            show_existing_copy_gate(other, other, true, true, false, true),
+            Err(VkAv1DecodeError::Unsupported(why)) if why.contains("BLIT_SRC")
+        ));
+        assert!(matches!(
+            show_existing_copy_gate(other, other, true, true, true, false),
+            Err(VkAv1DecodeError::Unsupported(why)) if why.contains("BLIT_DST")
+        ));
+    }
+
+    #[test]
+    fn show_existing_blit_is_per_layer_and_per_plane_identity() {
+        let regions = show_existing_blit_regions(
+            4,
+            vk::Extent2D {
+                width: 1920,
+                height: 1088,
+            },
+        );
+        assert!(regions[0].src_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_0);
+        assert_eq!(regions[0].src_subresource.base_array_layer, 4);
+        assert_eq!(regions[0].src_subresource.layer_count, 1);
+        assert!(regions[0].dst_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_0);
+        assert_eq!(regions[0].dst_subresource.base_array_layer, 0);
+        assert_eq!(
+            (regions[0].src_offsets[1].x, regions[0].src_offsets[1].y),
+            (1920, 1088),
+            "plane 0 blits the coded extent"
+        );
+        assert_eq!(
+            (regions[0].dst_offsets[1].x, regions[0].dst_offsets[1].y),
+            (1920, 1088),
+            "identity transfer: source and destination extents match"
+        );
+        assert!(regions[1].src_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_1);
+        assert_eq!(
+            (regions[1].src_offsets[1].x, regions[1].src_offsets[1].y),
+            (960, 544),
+            "plane 1 blits the 4:2:0 half extent"
+        );
+        let odd = show_existing_blit_regions(
+            0,
+            vk::Extent2D {
+                width: 1919,
+                height: 1079,
+            },
+        );
+        assert_eq!(
+            (odd[1].src_offsets[1].x, odd[1].src_offsets[1].y),
+            (960, 540),
+            "odd coded extents round the chroma extent up, never down"
+        );
+    }
+
+    /// LSB-first packed-10 writer for the probe-identification fixtures:
+    /// the exact inverse of `unpack_lsb_packed10`.
+    fn pack_lsb_packed10(samples: &[u16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &sample in samples {
+            acc |= u32::from(sample & 0x3FF) << bits;
+            bits += 10;
+            while bits >= 8 {
+                out.push((acc & 0xFF) as u8);
+                acc >>= 8;
+                bits -= 8;
+            }
+        }
+        if bits > 0 {
+            out.push((acc & 0xFF) as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn packed10_unpack_recovers_lsb_first_samples() {
+        // The laptop row-0 pattern: 41 10 04 41 04 unpacks to
+        // [65, 260, 16, 17] (65 is the lease's first expanded sample).
+        assert_eq!(
+            unpack_lsb_packed10(&[0x41, 0x10, 0x04, 0x41, 0x04], 4),
+            [65, 260, 16, 17]
+        );
+        let samples: Vec<u16> = (0..37u16).map(|i| (i * 53 + 7) & 0x3FF).collect();
+        assert_eq!(
+            unpack_lsb_packed10(&pack_lsb_packed10(&samples), samples.len()),
+            samples
+        );
+    }
+
+    #[test]
+    fn packed10_match_report_identifies_the_layout() {
+        // Per-row packed: each extracted row carries width packed samples
+        // in its first bytes, zero padding to the expanded row size.
+        let (width, height) = (8usize, 2usize);
+        let row_bytes = width * 2;
+        let lease_samples: Vec<u16> = (1..=(width * height) as u16)
+            .map(|i| (i * 37) & 0x3FF)
+            .collect();
+        let lease: Vec<u8> = lease_samples
+            .iter()
+            .flat_map(|s| (s << 6).to_le_bytes())
+            .collect();
+        let mut dpb = Vec::new();
+        for row in lease_samples.chunks_exact(width) {
+            let mut packed = pack_lsb_packed10(row);
+            packed.resize(row_bytes, 0);
+            dpb.extend_from_slice(&packed);
+        }
+        let m = probe_packed10_matches(&dpb, row_bytes, &lease, row_bytes).expect("shapes match");
+        assert_eq!(m.per_row, m.total, "per-row packed unpacks onto the lease");
+        assert!(
+            m.continuous < m.total,
+            "row padding breaks the continuous stream"
+        );
+
+        // Interleaved packed: one continuous stream — luma row, luma row,
+        // then a chroma row of width B/R-pair samples — padded to the
+        // extracted plane size.
+        let (width, height) = (4usize, 2usize);
+        let row_bytes = width * 2;
+        let lease_samples: Vec<u16> = (1..=(width * height) as u16)
+            .map(|i| (i * 91) & 0x3FF)
+            .collect();
+        let lease: Vec<u8> = lease_samples
+            .iter()
+            .flat_map(|s| (s << 6).to_le_bytes())
+            .collect();
+        let mut stream: Vec<u16> = lease_samples.clone();
+        stream.extend((0..width as u16).map(|i| 500 + i));
+        let mut dpb = pack_lsb_packed10(&stream);
+        dpb.resize(height * row_bytes, 0);
+        let m = probe_packed10_matches(&dpb, row_bytes, &lease, row_bytes).expect("shapes match");
+        assert_eq!(
+            m.interleaved, m.total,
+            "interleaved packed unpacks onto the lease"
+        );
+        assert!(m.best() == m.total);
     }
 
     #[test]
@@ -6069,6 +6412,127 @@ mod tests {
         (frames.len() == count).then_some(frames)
     }
 
+    /// Unpacks `count` LSB-first bit-packed 10-bit samples from a continuous
+    /// byte stream (sample 0 in the low bits of byte 0, no per-sample or
+    /// per-row padding). A short stream zero-pads the tail so match counts
+    /// stay comparable; the packed DPB layout the laptop probe reads is the
+    /// hardware's bit-packed surface, not the format's 16-bit words.
+    /// Diagnostic only.
+    fn unpack_lsb_packed10(bytes: &[u8], count: usize) -> Vec<u16> {
+        let mut out = Vec::with_capacity(count);
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &byte in bytes {
+            if out.len() >= count {
+                break;
+            }
+            acc |= u32::from(byte) << bits;
+            bits += 8;
+            while bits >= 10 && out.len() < count {
+                out.push((acc & 0x3FF) as u16);
+                acc >>= 10;
+                bits -= 10;
+            }
+        }
+        out.resize(count, 0);
+        out
+    }
+
+    /// Sample-for-sample match counts between a DPB-direct plane read under
+    /// three packed-10 interpretations and the lease's expanded samples
+    /// (`>> 6`): per-row packed (each tight row an independent bitstream of
+    /// `width` samples), continuous packed (one bitstream over the whole
+    /// extracted plane), and plane-interleaved packed (per two luma rows a
+    /// chroma row of `width` samples — `width/2` B/R pairs — follows in the
+    /// same bitstream; only luma samples compare). `total` is the luma
+    /// sample count; a count equal to it under one interpretation identifies
+    /// that layout definitively. Pure CPU logic on staging bytes.
+    /// Diagnostic only.
+    struct Packed10Matches {
+        per_row: usize,
+        continuous: usize,
+        interleaved: usize,
+        total: usize,
+    }
+
+    impl Packed10Matches {
+        fn best(&self) -> usize {
+            self.per_row.max(self.continuous).max(self.interleaved)
+        }
+    }
+
+    fn probe_packed10_matches(
+        dpb_plane: &[u8],
+        dpb_row_bytes: usize,
+        lease_plane: &[u8],
+        lease_row_bytes: usize,
+    ) -> Option<Packed10Matches> {
+        if dpb_row_bytes == 0
+            || dpb_row_bytes != lease_row_bytes
+            || !lease_row_bytes.is_multiple_of(2)
+        {
+            return None;
+        }
+        let width = lease_row_bytes / 2;
+        let height = lease_plane.len() / lease_row_bytes;
+        if width == 0 || height == 0 || dpb_plane.len() < height * dpb_row_bytes {
+            return None;
+        }
+        let lease_samples: Vec<u16> = lease_plane
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|word| u16::from_le_bytes(*word) >> 6)
+            .collect();
+        let total = width * height;
+        let per_row = dpb_plane
+            .chunks_exact(dpb_row_bytes)
+            .take(height)
+            .enumerate()
+            .map(|(y, row)| {
+                unpack_lsb_packed10(row, width)
+                    .iter()
+                    .zip(&lease_samples[y * width..(y + 1) * width])
+                    .filter(|(a, b)| a == b)
+                    .count()
+            })
+            .sum();
+        let continuous_samples = unpack_lsb_packed10(dpb_plane, total);
+        let continuous = continuous_samples
+            .iter()
+            .zip(&lease_samples)
+            .filter(|(a, b)| a == b)
+            .count();
+        // Interleaved: one continuous stream of luma rows with a chroma row
+        // (`width` B/R-pair samples) after every two luma rows.
+        let band_samples: usize = (0..height)
+            .step_by(2)
+            .map(|y| width + if y + 1 < height { width } else { 0 } + width)
+            .sum();
+        let stream = unpack_lsb_packed10(dpb_plane, band_samples);
+        let mut interleaved = 0usize;
+        let mut at = 0usize;
+        for y in (0..height).step_by(2) {
+            for row in [y, y + 1] {
+                if row < height {
+                    interleaved += stream[at..at + width]
+                        .iter()
+                        .zip(&lease_samples[row * width..(row + 1) * width])
+                        .filter(|(a, b)| a == b)
+                        .count();
+                    at += width;
+                }
+            }
+            at += width; // the band's chroma row
+        }
+        Some(Packed10Matches {
+            per_row,
+            continuous,
+            interleaved,
+            total,
+        })
+    }
+
     /// Byte-level print for one pictured hint: hex prefixes (first 128
     /// bytes) of plane-0 rows 0/1/540 from the DPB-direct copy and the
     /// output-lease copy side by side with their staging shapes, the
@@ -6134,6 +6598,21 @@ mod tests {
             }
             None => eprintln!(
                 "probe-rows {tag} ffmpeg-row-compare: UNAVAILABLE (no software reference rows)"
+            ),
+        }
+        // Packed-layout identification: sample-for-sample match counts of
+        // the DPB-direct bytes (unpacked three ways) against the lease's
+        // expanded samples. A count equal to total under exactly one
+        // interpretation names the DPB layout definitively.
+        match probe_packed10_matches(dpb_plane, dpb_row_bytes, lease_plane, lease_row_bytes) {
+            Some(m) => eprintln!(
+                "probe-packed {tag}: total_samples={} per_row_match={} \
+                 continuous_match={} interleaved_match={}",
+                m.total, m.per_row, m.continuous, m.interleaved
+            ),
+            None => eprintln!(
+                "probe-packed {tag}: SKIPPED (plane shapes differ: dpb_row_bytes={dpb_row_bytes} \
+                 lease_row_bytes={lease_row_bytes})"
             ),
         }
     }
@@ -6266,8 +6745,10 @@ mod tests {
     /// by hint. For show-existing pictures it additionally hashes EVERY DPB
     /// image and identifies which hint each holds. It asserts (aggregated,
     /// after the full trace prints): the recorded submitted setup index
-    /// equals the plan for every coded picture, and the direct DPB hash
-    /// equals FFmpeg for every show-existing picture.
+    /// equals the plan for every coded picture, and for every show-existing
+    /// picture the lease hash equals FFmpeg while the packed DPB-direct
+    /// read unpacks sample-for-sample onto that lease (the expanded direct
+    /// hash cannot match by construction — see `probe_packed10_matches`).
     ///
     /// Code-reading verdicts this probe tests (vk_decode_av1.rs):
     /// - REFUTED layer suspect: `copy_dpb_slot_to_output` derives the layer
@@ -6594,7 +7075,23 @@ mod tests {
                             .unwrap_or_else(|e| panic!("probe direct DPB copy AU {index}: {e}"));
                         let direct_hash =
                             format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&direct_plane)));
-                        show_existing_ok &= direct_hash == expected;
+                        // The DPB-direct read returns the packed hardware
+                        // layout, so its expanded hash cannot match FFmpeg
+                        // by construction: the production check is the lease
+                        // (blit-copied) hash, and the identification check is
+                        // the packed unpack landing sample-for-sample on
+                        // that lease under one interpretation.
+                        let packed_row_bytes = session.display.0 as usize * 2;
+                        let packed_ok = lease_plane.as_ref().is_some_and(|lease| {
+                            probe_packed10_matches(
+                                &direct_plane,
+                                packed_row_bytes,
+                                lease,
+                                packed_row_bytes,
+                            )
+                            .is_some_and(|m| m.best() == m.total)
+                        });
+                        show_existing_ok &= lease_hash == expected && packed_ok;
                         // What every DPB image actually holds right now,
                         // identified by hint against the FFmpeg hashes.
                         let mut contents: Vec<String> = Vec::new();
@@ -6700,7 +7197,9 @@ mod tests {
         if ffmpeg_hashes.is_some() && any_show_existing {
             assert!(
                 show_existing_ok,
-                "a show-existing direct DPB hash != FFmpeg (see the trace above)"
+                "a show-existing lease hash != FFmpeg, or its packed DPB-direct \
+                 read does not unpack sample-for-sample onto the lease \
+                 (see the trace and probe-packed lines above)"
             );
         }
     }
