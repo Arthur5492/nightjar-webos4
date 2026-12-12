@@ -2,8 +2,11 @@
 //! preview and follow the same per-controller remaps, swaps and dead zones as SDL samples.
 
 use super::StudioLayout;
-use crate::gamepad_types::{BUTTON_MAP, DeadZones, Mapping, PadSettings, Report};
+use crate::gamepad_types::{
+    AXIS_NAMES, BUTTON_MAP, BUTTON_NAMES, DeadZones, Mapping, PadSettings, Report,
+};
 use crate::pads_view::PadEntry;
+use crate::strings::tr;
 use egui::{CursorIcon, Pos2, Rect, Sense, Ui, Vec2, vec2};
 
 type Raw = (u32, [i16; 6]);
@@ -119,10 +122,26 @@ impl Geometry {
     fn pointer(&self, ui: &mut Ui) -> Option<Raw> {
         let id = ui.scope_id().with("controller-preview");
         let mut sample = None;
-        let drag = |key, target, cursor| {
+        let drag = |key: usize, target, cursor| {
             let response = ui
                 .interact(target, id.with(key), Sense::drag())
                 .on_hover_cursor(cursor);
+            // These controls are painted by hand, so egui cannot infer their names.
+            response.widget_info(|| {
+                let name = match key {
+                    0 | 1 => format!(
+                        "{}, {}",
+                        tr(AXIS_NAMES[key * 2]),
+                        tr(AXIS_NAMES[key * 2 + 1])
+                    ),
+                    2 | 3 => tr(AXIS_NAMES[key + 2]).to_owned(),
+                    4 | 5 => tr(BUTTON_NAMES[key + 5]).to_owned(),
+                    6 => tr("D-pad").to_owned(),
+                    7 => tr("Buttons").to_owned(),
+                    _ => tr(BUTTON_NAMES[key - 4]).to_owned(),
+                };
+                egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), name)
+            });
             if response.is_pointer_button_down_on() {
                 response.interact_pointer_pos()
             } else {
