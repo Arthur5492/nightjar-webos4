@@ -117,21 +117,34 @@ impl ImportDevice {
         }
     }
 
-    /// How a layer in `format` with `modifier` may be imported (`dmabuf::modifier_layer_import`):
-    /// the descriptor's modifier matched exactly against the driver's list for the format.
-    fn modifier_plan(&self, format: vk::Format, modifier: u64, want_sampled: bool) -> Result<dmabuf::LayerImport, String> {
-        let properties = self.modifier_properties(format, modifier);
-        let (plane_count, features) = match &properties {
-            Some(properties) => (Some(properties.drm_format_modifier_plane_count), properties.drm_format_modifier_tiling_features),
-            None => (None, vk::FormatFeatureFlags::empty()),
-        };
-        dmabuf::modifier_layer_import(
-            modifier,
-            plane_count,
-            features.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
-            features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
-            want_sampled,
-        )
+    /// What the driver lists for `modifier` in `format` (`modifier_properties`), as plain
+    /// values: unlisted when it lists no such modifier.
+    fn modifier_info(&self, format: vk::Format, modifier: u64) -> dmabuf::ModifierProperties {
+        match self.modifier_properties(format, modifier) {
+            Some(properties) => dmabuf::ModifierProperties {
+                plane_count: Some(properties.drm_format_modifier_plane_count),
+                transfer_src: properties.drm_format_modifier_tiling_features.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
+                sampled_image: properties.drm_format_modifier_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            },
+            None => dmabuf::ModifierProperties::UNLISTED,
+        }
+    }
+
+    /// How a layer in `format` may be imported (`dmabuf::modifier_layer_import`): the
+    /// import modifier (`ExplicitImport::modifier` — the descriptor's, or linear for a
+    /// layer separate from a non-linear multi-layer descriptor) matched exactly against
+    /// the driver's list for the format, so a split layer whose linear modifier the
+    /// driver does not list is refused here instead of becoming a misplaced image.
+    fn modifier_plan(
+        &self,
+        format: vk::Format,
+        descriptor_modifier: u64,
+        import_modifier: u64,
+        separate_layers: bool,
+        want_sampled: bool,
+    ) -> Result<dmabuf::LayerImport, String> {
+        let import_properties = self.modifier_info(format, import_modifier);
+        dmabuf::modifier_layer_import(descriptor_modifier, import_modifier, separate_layers, import_properties, want_sampled)
     }
 
     /// Waits up to `COPY_WAIT` for each of `frame`'s semaphores to reach its value, the last
@@ -190,11 +203,18 @@ unsafe impl Sync for CachedImport {}
 
 impl CachedImport {
     /// Imports `descriptor`, an exported two-plane 4:2:0 (`import_layers`) or single-layer 4:4:4
-    /// (`import_interleaved_layer`) surface of a `width` x `height` picture, as hwcontext_vulkan's
-    /// `vulkan_map_from_drm_frame_desc` does: one image per layer, in the object's DRM format
-    /// modifier with the layer's offset and pitch, its memory imported from a `dup` of the
-    /// object's descriptor (once per image, also where both layers share one object), dedicated
-    /// where the driver prefers it, bound at 0 (the offset is in the layout).
+    /// (`import_interleaved_layer`) surface of a `width` x `height` picture: one image per
+    /// layer with the layer's offset and pitch, its memory imported from a `dup` of the
+    /// object's descriptor (once per image, also where both layers share one object),
+    /// dedicated where the driver prefers it, bound at 0 (the offset is in the layout).
+    /// A single-layer surface is created in its object's DRM format modifier, as
+    /// hwcontext_vulkan's `vulkan_map_from_drm_frame_desc` (FFmpeg 7.1) creates each
+    /// layer; a layer separate from a non-linear multi-layer descriptor is instead
+    /// created linear-explicit (`dmabuf::explicit_import`/`modifier_layer_import`):
+    /// with the descriptor's whole-picture (two-memory-plane NV12) modifier ANV/iHD
+    /// misplaces the GR88 layer's data (samples at even byte positions, complements
+    /// at the odd ones, in the mapped-VAAPI diagnostic), while it honors the supplied
+    /// explicit layouts of a linear-modifier dmabuf image exactly.
     ///
     /// # Safety
     /// `descriptor`'s descriptors are open.
@@ -217,18 +237,23 @@ impl CachedImport {
                 (import_layers(descriptor, ten_bit)?, 2usize)
             };
             // Sampled in place only for 4:2:0 when the driver takes every layer with that usage
-            // and lists its modifier for the format with the sampled tiling feature
-            // (`modifier_plan`, which also never samples an Intel-tiled surface in place):
-            // a surface it does not (and all interleaved 4:4:4 surfaces) is copied from.
+            // and lists its import modifier for the format with the sampled tiling feature
+            // (`modifier_plan`, which never samples an Intel-tiled surface in place and never
+            // samples a linear-explicit split layer): a surface it does not (and all
+            // interleaved 4:4:4 surfaces) is copied from.
             let sampled = !interleaved
                 && sample
                 && formats[..layer_count].iter().enumerate().all(|(index, &format)| {
-                    let (_, modifier, _) = layer_layout(descriptor, index);
-                    modifier != DRM_FORMAT_MOD_INVALID
+                    let Ok(plan) = dmabuf::explicit_import(descriptor, index) else {
+                        return false;
+                    };
+                    let modifier = plan.modifier();
+                    vulkan
+                        .check_importable(format, modifier, vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED)
+                        .is_ok()
                         && vulkan
-                            .check_importable(format, modifier, vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED)
-                            .is_ok()
-                        && vulkan.modifier_plan(format, modifier, true).is_ok_and(|plan| plan == dmabuf::LayerImport::Sample)
+                            .modifier_plan(format, plan.descriptor_modifier, modifier, descriptor.num_layers > 1, true)
+                            .is_ok_and(|import| import == dmabuf::LayerImport::Sample)
                 });
             let usage = if sampled {
                 vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED
@@ -252,12 +277,12 @@ impl CachedImport {
             let mut vkf = frame_fields(frame);
             *vkf.tiling = vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
             for (index, &format) in formats[..layer_count].iter().enumerate() {
-                // The one explicit plan for this layer (`dmabuf::explicit_import`): the layer's
-                // object's own modifier — the descriptor's only modifier for the image, never a
-                // list the driver chooses among — with its plane 0 offset and pitch, as FFmpeg
-                // 7.1's `vulkan_map_from_drm_frame_desc` creates the image.
+                // The one explicit plan for this layer (`dmabuf::explicit_import`): the one
+                // modifier for the image, never a list the driver chooses among — the layer's
+                // object's own, or linear for a layer separate from a non-linear multi-layer
+                // descriptor (see `CachedImport::new`) — with its plane 0 offset and pitch.
                 let plan = dmabuf::explicit_import(descriptor, index).map_err(|why| format!("layer {index}: {why}"))?;
-                let (object, modifier) = (plan.object_index, plan.modifier());
+                let (object, descriptor_modifier, modifier) = (plan.object_index, plan.descriptor_modifier, plan.modifier());
                 let layout = vk::SubresourceLayout {
                     offset: plan.offset,
                     size: 0,
@@ -265,19 +290,22 @@ impl CachedImport {
                     array_pitch: 0,
                     depth_pitch: 0,
                 };
-                // Exact-match that single modifier against the driver's modifier list: unlisted,
-                // auxiliary-plane or non-transferable modifiers are refused here (visible in the
-                // log, then FFmpeg maps the picture) instead of becoming an image that reads as
-                // garbage.
-                vulkan.modifier_plan(format, modifier, false).map_err(|why| format!("layer {index}: {why}"))?;
+                // Exact-match that single import modifier against the driver's modifier list
+                // (the linear modifier, for a split layer): unlisted, auxiliary-plane or
+                // non-transferable modifiers are refused here (visible in the log, then FFmpeg
+                // maps the picture) instead of becoming an image that reads as garbage.
+                vulkan
+                    .modifier_plan(format, descriptor_modifier, modifier, descriptor.num_layers > 1, false)
+                    .map_err(|why| format!("layer {index}: {why}"))?;
                 vulkan.check_importable(format, modifier, vk::ImageUsageFlags::TRANSFER_SRC)?;
                 let (w, h) = layer_extent(index, width, height);
                 // Shown by the mapped-VAAPI test (`stream::vulkan_tests_unix`): the descriptor
-                // values this image is created from, against FFmpeg's
+                // values this image is created from (and the modifier it is actually created
+                // with, `layer_modifier`, against the descriptor's own), against FFmpeg's
                 // `vulkan_map_from_drm_frame_desc`, which receives the same numbers.
                 #[cfg(test)]
                 eprintln!(
-                    "nightjar-diag: VAAPI import layer {index}: descriptor num_objects={} num_layers={} layer.object_index[0]={} offset={} pitch={} object.fd={} object.size={} layer_modifier={modifier:#x} objects0_modifier={:#x} vk_format={} extent={w}x{h} layout_offset={} row_pitch={} sampled={sampled} usage={:#x}",
+                    "nightjar-diag: VAAPI import layer {index}: descriptor num_objects={} num_layers={} layer.object_index[0]={} offset={} pitch={} object.fd={} object.size={} layer_modifier={modifier:#x} descriptor_modifier={descriptor_modifier:#x} objects0_modifier={:#x} vk_format={} extent={w}x{h} layout_offset={} row_pitch={} sampled={sampled} usage={:#x}",
                     descriptor.num_objects,
                     descriptor.num_layers,
                     descriptor.layers[index].object_index[0],

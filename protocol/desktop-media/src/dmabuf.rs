@@ -46,6 +46,8 @@ const fn fourcc(code: &[u8; 4]) -> u32 {
 pub const DRM_FORMAT_R8: u32 = fourcc(b"R8  ");
 pub const DRM_FORMAT_GR88: u32 = fourcc(b"GR88");
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+/// `DRM_FORMAT_MOD_LINEAR` (`fourcc_mod_code(NONE, 0)`): row-major memory, no tiling.
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
 const EGL_NONE: i32 = 0x3038;
 const EGL_WIDTH: i32 = 0x3057;
@@ -115,55 +117,131 @@ pub fn layer_attributes(descriptor: &Descriptor, index: usize, width: u32, heigh
 }
 
 /// How one exported layer may enter Vulkan (`vulkan_video::imports`): copied into the
-/// presenter's planes, or sampled where the decoder wrote it.
+/// presenter's planes, or sampled where the decoder wrote it. A layer split from a
+/// multi-layer descriptor whose modifier is non-linear (or multi-plane for the whole
+/// picture) is instead imported as its own [`DRM_FORMAT_MOD_LINEAR`] explicit-layout
+/// image and copied (`LinearExplicit`): see [`modifier_layer_import`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerImport {
     Copy,
     Sample,
+    LinearExplicit,
 }
 
-/// Whether a layer exported in `modifier` may be imported as a Vulkan explicit-modifier
-/// image, and whether in place: `plane_count` is the modifier's memory-plane count for the
-/// layer's Vulkan format (`VkDrmFormatModifierPropertiesEXT`), none when the driver does
-/// not list the modifier for that format; `transfer_src` and `sampled_image` are its tiling
-/// features. A separate-layer descriptor carries one plane's layout, so a modifier with
-/// more memory planes (an auxiliary/CCS plane) cannot be described from it and is refused
-/// (the caller falls back visibly). Sampling in place is taken only where verified: an
-/// Intel-tiled surface (vendor 1, any non-linear token: Y-tile, Tile4) is copied instead,
-/// because the mapped-VAAPI picture test on ANV/iHD reads black and sampled-in-place is
-/// the one presenter route FFmpeg's own mapped frames never take (they are copied).
-pub fn modifier_layer_import(modifier: u64, plane_count: Option<u32>, transfer_src: bool, sampled_image: bool, want_sampled: bool) -> Result<LayerImport, String> {
-    if modifier == DRM_FORMAT_MOD_INVALID {
+/// What the driver lists for one DRM modifier in one Vulkan format
+/// (`VkDrmFormatModifierPropertiesEXT`): its memory-plane count and tiling features,
+/// or [`ModifierProperties::UNLISTED`] when it lists no such modifier for the format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModifierProperties {
+    pub plane_count: Option<u32>,
+    pub transfer_src: bool,
+    pub sampled_image: bool,
+}
+
+impl ModifierProperties {
+    /// The driver lists no such modifier for the format.
+    pub const UNLISTED: Self = Self { plane_count: None, transfer_src: false, sampled_image: false };
+}
+
+/// Whether a layer exported in `descriptor_modifier` may be imported as a Vulkan
+/// explicit-modifier image in `import_modifier` ([`ExplicitImport::modifier`]), and
+/// whether in place: `import_properties` is what the driver lists for
+/// `import_modifier` in the layer's Vulkan format (`ModifierProperties`: plane
+/// count, `transfer_src` and `sampled_image` tiling features).
+///
+/// A descriptor describing several layers (`separate_layers`, e.g. NV12's R8 and GR88)
+/// names one modifier for the whole picture — for Intel Y-tiling a two-memory-plane
+/// modifier of the multiplane NV12 format — while each layer becomes its own image.
+/// Creating that image with the descriptor modifier (FFmpeg 7.1's
+/// `vulkan_map_from_drm_frame_desc`, per layer) makes ANV/iHD misplace the GR88
+/// layer's data: its samples land at even byte positions, their complements at the
+/// odd ones (the mapped-VAAPI diagnostic). Such a split layer therefore takes
+/// [`LayerImport::LinearExplicit`]: `DRM_FORMAT_MOD_LINEAR` with the layer's own
+/// explicit offset/pitch, which ANV honors exactly, refused visibly when the driver
+/// does not list the linear modifier (or cannot transfer from it) for the format.
+/// The descriptor modifier's own listing is then irrelevant — it is not used to
+/// create the image — and the layer is copied, never sampled in place. A linear
+/// descriptor, and a single-layer descriptor (whose image is the whole surface, so
+/// its modifier describes that image), keep the descriptor modifier: a modifier
+/// with more memory planes (an auxiliary/CCS plane) cannot be described from a
+/// one-plane layout and is refused (the caller falls back visibly), and sampling
+/// in place is taken only where verified: an Intel-tiled surface (vendor 1, any
+/// non-linear token: Y-tile, Tile4) is copied instead, because the mapped-VAAPI
+/// picture test on ANV/iHD reads black and sampled-in-place is the one presenter
+/// route FFmpeg's own mapped frames never take (they are copied).
+pub fn modifier_layer_import(
+    descriptor_modifier: u64,
+    import_modifier: u64,
+    separate_layers: bool,
+    import_properties: ModifierProperties,
+    want_sampled: bool,
+) -> Result<LayerImport, String> {
+    if descriptor_modifier == DRM_FORMAT_MOD_INVALID {
         return Err("the driver named no DRM format modifier for the layer".into());
     }
-    match plane_count {
-        None => Err(format!("the driver does not list modifier {modifier:#x} for the layer's Vulkan format")),
-        Some(1) => {
-            if !transfer_src {
-                return Err(format!("the driver does not transfer from modifier {modifier:#x} images"));
-            }
-            let intel_tiled = modifier != 0 && modifier >> 56 == 1;
-            Ok(if want_sampled && sampled_image && !intel_tiled { LayerImport::Sample } else { LayerImport::Copy })
+    if separate_layers && descriptor_modifier != DRM_FORMAT_MOD_LINEAR {
+        if import_modifier != DRM_FORMAT_MOD_LINEAR {
+            return Err(format!("a separate layer of a modifier {descriptor_modifier:#x} picture is imported linear-explicit, not as modifier {import_modifier:#x}"));
         }
-        Some(planes) => Err(format!("modifier {modifier:#x} has {planes} memory planes, but a separate-layer descriptor carries one plane's layout")),
+        return match import_properties.plane_count {
+            None => Err(format!(
+                "the driver does not list the linear modifier for the layer's Vulkan format, which a separate layer of descriptor modifier {descriptor_modifier:#x} needs"
+            )),
+            Some(1) => {
+                if import_properties.transfer_src {
+                    Ok(LayerImport::LinearExplicit)
+                } else {
+                    Err("the driver does not transfer from linear-modifier images".into())
+                }
+            }
+            Some(planes) => Err(format!("the linear modifier has {planes} memory planes, but a separate layer carries one plane's layout")),
+        };
+    }
+    if import_modifier != descriptor_modifier {
+        return Err(format!("import modifier {import_modifier:#x} does not match descriptor modifier {descriptor_modifier:#x}"));
+    }
+    match import_properties.plane_count {
+        None => Err(format!("the driver does not list modifier {descriptor_modifier:#x} for the layer's Vulkan format")),
+        Some(1) => {
+            if !import_properties.transfer_src {
+                return Err(format!("the driver does not transfer from modifier {descriptor_modifier:#x} images"));
+            }
+            let intel_tiled = descriptor_modifier != DRM_FORMAT_MOD_LINEAR && descriptor_modifier >> 56 == 1;
+            Ok(if want_sampled && import_properties.sampled_image && !intel_tiled {
+                LayerImport::Sample
+            } else {
+                LayerImport::Copy
+            })
+        }
+        Some(planes) => Err(format!("modifier {descriptor_modifier:#x} has {planes} memory planes, but a separate-layer descriptor carries one plane's layout")),
     }
 }
 
-/// One layer's explicit Vulkan import plan (`vulkan_video::imports`): an image in the layer's
-/// object's own DRM format modifier — the descriptor's one modifier, never a list the driver
-/// chooses among (`VkImageDrmFormatModifierListCreateInfoEXT` is not used), as FFmpeg 7.1's
-/// `vulkan_map_from_drm_frame_desc` creates it (`VkImageDrmFormatModifierExplicitCreateInfoEXT`
-/// with `desc->objects[0].format_modifier`, here the layer's own object's) — with one memory
-/// plane at the descriptor's offset and pitch for the layer's plane 0 (`va_drmcommon.h`'s
-/// `layers[].pitch[plane]`, the values FFmpeg's VAAPI-to-DRM export copies verbatim). The caller
-/// still exact-matches `modifiers[0]` against the driver's modifier properties for the format
-/// (`modifier_layer_import`); refusing here is for a descriptor that cannot describe one plane:
-/// a multi-plane layer, a layer naming no listed object, or no modifier named.
+/// One layer's explicit Vulkan import plan (`vulkan_video::imports`): one image with one
+/// memory plane at the descriptor's offset and pitch for the layer's plane 0
+/// (`va_drmcommon.h`'s `layers[].pitch[plane]`, the values FFmpeg's VAAPI-to-DRM export
+/// copies verbatim), created with the one modifier in `modifiers` — never a list the
+/// driver chooses among (`VkImageDrmFormatModifierListCreateInfoEXT` is not used). For a
+/// descriptor with several layers and a non-linear modifier (kept in
+/// `descriptor_modifier`) that modifier is [`DRM_FORMAT_MOD_LINEAR`]: the descriptor's
+/// modifier describes the whole multi-layer picture, not a separate per-layer image
+/// (FFmpeg 7.1's `vulkan_map_from_drm_frame_desc` nevertheless creates each layer with
+/// `desc->objects[0].format_modifier`, which ANV/iHD misplaces for the GR88 layer —
+/// see `modifier_layer_import`). A single-layer descriptor keeps its object's
+/// modifier, as that image is the whole surface. The caller still exact-matches
+/// `modifiers[0]` (the linear modifier, for a split layer) against the driver's
+/// modifier properties for the format (`modifier_layer_import`); refusing here is for
+/// a descriptor that cannot describe one plane: a multi-plane layer, a layer naming
+/// no listed object, or no modifier named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExplicitImport {
     pub object_index: usize,
-    /// The one modifier the image is created with: the layer's object's.
+    /// The one modifier the image is created with: the layer's object's, or
+    /// [`DRM_FORMAT_MOD_LINEAR`] for a separate layer of a non-linear multi-layer
+    /// descriptor.
     pub modifiers: [u64; 1],
+    /// The layer's object's own DRM format modifier, as named by the descriptor.
+    pub descriptor_modifier: u64,
     /// Memory planes the explicit layout describes: a separate layer's one plane.
     pub plane_count: u32,
     pub offset: u64,
@@ -193,9 +271,18 @@ pub fn explicit_import(descriptor: &Descriptor, index: usize) -> Result<Explicit
     if modifier == DRM_FORMAT_MOD_INVALID {
         return Err("the driver named no DRM format modifier for the layer".into());
     }
+    // One of several layers, under the picture's one non-linear modifier: a separate
+    // per-layer image takes the linear modifier with this layer's explicit layout
+    // (`modifier_layer_import`'s `LinearExplicit`), not the whole picture's modifier.
+    let import_modifier = if descriptor.num_layers > 1 && modifier != DRM_FORMAT_MOD_LINEAR {
+        DRM_FORMAT_MOD_LINEAR
+    } else {
+        modifier
+    };
     Ok(ExplicitImport {
         object_index,
-        modifiers: [modifier],
+        modifiers: [import_modifier],
+        descriptor_modifier: modifier,
         plane_count: 1,
         offset: u64::from(layer.offset[0]),
         pitch: u64::from(layer.pitch[0]),
@@ -211,12 +298,44 @@ mod modifier_import_tests {
     /// An AMD-vendor tiled modifier (vendor 2).
     const AMD_TILED: u64 = (2 << 56) | 0x8020;
 
+    fn listed(plane_count: u32, transfer_src: bool, sampled_image: bool) -> ModifierProperties {
+        ModifierProperties { plane_count: Some(plane_count), transfer_src, sampled_image }
+    }
+
     #[test]
     fn modifier_layer_import_refuses_what_a_separate_layer_cannot_describe() {
-        assert!(modifier_layer_import(DRM_FORMAT_MOD_INVALID, Some(1), true, true, true).is_err(), "no modifier named");
-        assert!(modifier_layer_import(INTEL_Y_TILED, None, true, true, true).is_err(), "modifier not listed for the format");
-        assert!(modifier_layer_import(INTEL_Y_TILED, Some(2), true, true, false).is_err(), "auxiliary plane with no layout in the descriptor");
-        assert!(modifier_layer_import(0, Some(1), false, true, false).is_err(), "no transfer out of the image");
+        assert!(
+            modifier_layer_import(DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_INVALID, false, listed(1, true, true), true).is_err(),
+            "no modifier named"
+        );
+        assert!(
+            modifier_layer_import(INTEL_Y_TILED, INTEL_Y_TILED, false, ModifierProperties::UNLISTED, true).is_err(),
+            "descriptor modifier not listed for the format (single-layer import)"
+        );
+        assert!(
+            modifier_layer_import(INTEL_Y_TILED, INTEL_Y_TILED, false, listed(2, true, true), false).is_err(),
+            "auxiliary plane with no layout in the descriptor (single-layer import)"
+        );
+        assert!(
+            modifier_layer_import(DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_LINEAR, true, listed(1, false, true), false).is_err(),
+            "no transfer out of the image"
+        );
+        assert!(
+            modifier_layer_import(INTEL_Y_TILED, DRM_FORMAT_MOD_LINEAR, true, ModifierProperties::UNLISTED, false).is_err(),
+            "the linear modifier a split layer needs is not listed for the format"
+        );
+        assert!(
+            modifier_layer_import(INTEL_Y_TILED, DRM_FORMAT_MOD_LINEAR, true, listed(1, false, true), false).is_err(),
+            "no transfer out of a linear-modifier image"
+        );
+        assert!(
+            modifier_layer_import(INTEL_Y_TILED, DRM_FORMAT_MOD_LINEAR, true, listed(2, true, true), false).is_err(),
+            "a linear modifier with several memory planes cannot describe one separate layer"
+        );
+        assert!(
+            modifier_layer_import(INTEL_Y_TILED, DRM_FORMAT_MOD_LINEAR, false, listed(1, true, true), false).is_err(),
+            "linear-explicit is only for a layer split from a multi-layer descriptor"
+        );
     }
 
     /// `Descriptor` is handed to libva's `vaExportSurfaceHandle` as a
@@ -247,11 +366,42 @@ mod modifier_import_tests {
 
     #[test]
     fn modifier_layer_import_samples_only_where_verified() {
-        assert_eq!(modifier_layer_import(0, Some(1), true, true, true).unwrap(), LayerImport::Sample, "linear, sampled, wanted");
-        assert_eq!(modifier_layer_import(INTEL_Y_TILED, Some(1), true, true, true).unwrap(), LayerImport::Copy, "Intel-tiled on ANV/iHD: copied, never sampled in place");
-        assert_eq!(modifier_layer_import(AMD_TILED, Some(1), true, true, true).unwrap(), LayerImport::Sample, "AMD-tiled: sampled as before");
-        assert_eq!(modifier_layer_import(0, Some(1), true, false, true).unwrap(), LayerImport::Copy, "the driver does not sample it");
-        assert_eq!(modifier_layer_import(0, Some(1), true, true, false).unwrap(), LayerImport::Copy, "the caller does not want sampling");
+        // A single-layer (or linear) descriptor imports in its own modifier.
+        let own = |modifier: u64, properties: ModifierProperties, want_sampled: bool| {
+            modifier_layer_import(modifier, modifier, false, properties, want_sampled).unwrap()
+        };
+        assert_eq!(own(DRM_FORMAT_MOD_LINEAR, listed(1, true, true), true), LayerImport::Sample, "linear, sampled, wanted");
+        assert_eq!(own(INTEL_Y_TILED, listed(1, true, true), true), LayerImport::Copy, "Intel-tiled on ANV/iHD: copied, never sampled in place");
+        assert_eq!(own(AMD_TILED, listed(1, true, true), true), LayerImport::Sample, "AMD-tiled: sampled as before");
+        assert_eq!(own(DRM_FORMAT_MOD_LINEAR, listed(1, true, false), true), LayerImport::Copy, "the driver does not sample it");
+        assert_eq!(own(DRM_FORMAT_MOD_LINEAR, listed(1, true, true), false), LayerImport::Copy, "the caller does not want sampling");
+    }
+
+    #[test]
+    fn modifier_layer_import_splits_nonlinear_descriptors_onto_linear_explicit() {
+        // The NUC shape: separate R8/GR88 layers under Intel Y-tiled, a two-memory-plane
+        // modifier of the multiplane NV12 format. Each separate image is imported with
+        // the linear modifier and the layer's explicit layout, copied (never sampled
+        // in place, as Intel-tiled routing already was) whenever the driver lists
+        // linear for the layer's format with transfer out of it.
+        for want_sampled in [true, false] {
+            assert_eq!(
+                modifier_layer_import(INTEL_Y_TILED, DRM_FORMAT_MOD_LINEAR, true, listed(1, true, true), want_sampled).unwrap(),
+                LayerImport::LinearExplicit,
+                "split Intel-tiled layer: linear-explicit, copied"
+            );
+            assert_eq!(
+                modifier_layer_import(AMD_TILED, DRM_FORMAT_MOD_LINEAR, true, listed(1, true, true), want_sampled).unwrap(),
+                LayerImport::LinearExplicit,
+                "split AMD-tiled layer: linear-explicit, copied"
+            );
+        }
+        // A linear descriptor split into layers stays a plain linear import.
+        assert_eq!(
+            modifier_layer_import(DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_LINEAR, true, listed(1, true, true), true).unwrap(),
+            LayerImport::Sample,
+            "split linear layer: sampled where verified"
+        );
     }
 
     /// The NUC iHD export (128x128 NV12, one object): luma at offset 0, chroma at 16384, both
@@ -285,16 +435,37 @@ mod modifier_import_tests {
     }
 
     #[test]
-    fn explicit_import_is_the_descriptors_single_modifier_at_the_layers_layout() {
+    fn explicit_import_is_linear_explicit_for_the_split_nuc_descriptor_at_the_layers_layouts() {
         let descriptor = nuc_descriptor();
         let chroma = explicit_import(&descriptor, 1).unwrap();
-        assert_eq!(chroma.modifiers, [0x0100_0000_0000_0002], "only the descriptor's modifier, no driver list");
-        assert_eq!(chroma.modifier(), 0x0100_0000_0000_0002);
+        assert_eq!(chroma.modifiers, [DRM_FORMAT_MOD_LINEAR], "a separate layer of a non-linear multi-layer descriptor: linear, no driver list");
+        assert_eq!(chroma.modifier(), DRM_FORMAT_MOD_LINEAR);
+        assert_eq!(chroma.descriptor_modifier, 0x0100_0000_0000_0002, "the descriptor's Intel Y-tiled modifier, kept for routing/diagnostics");
         assert_eq!(chroma.plane_count, 1);
         assert_eq!((chroma.object_index, chroma.offset, chroma.pitch), (0, 16384, 128));
         let luma = explicit_import(&descriptor, 0).unwrap();
-        assert_eq!(luma.modifiers, chroma.modifiers, "one object: both layers carry its modifier");
+        assert_eq!(luma.modifiers, chroma.modifiers, "one object: both separate layers are linear-explicit");
+        assert_eq!(luma.descriptor_modifier, chroma.descriptor_modifier);
         assert_eq!((luma.offset, luma.pitch), (0, 128));
+    }
+
+    #[test]
+    fn explicit_import_keeps_the_descriptors_modifier_when_it_describes_the_image() {
+        // A single-layer descriptor (4:4:4 interleaved): its image is the whole
+        // surface, so the descriptor's modifier describes it and is kept.
+        let mut descriptor = nuc_descriptor();
+        descriptor.num_layers = 1;
+        let plan = explicit_import(&descriptor, 0).unwrap();
+        assert_eq!(plan.modifiers, [0x0100_0000_0000_0002], "single layer: the descriptor's modifier");
+        assert_eq!(plan.descriptor_modifier, plan.modifier());
+
+        // A multi-layer linear descriptor is already linear.
+        let mut descriptor = nuc_descriptor();
+        descriptor.objects[0].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
+        let plan = explicit_import(&descriptor, 1).unwrap();
+        assert_eq!(plan.modifiers, [DRM_FORMAT_MOD_LINEAR]);
+        assert_eq!(plan.descriptor_modifier, DRM_FORMAT_MOD_LINEAR);
+        assert_eq!((plan.offset, plan.pitch), (16384, 128));
     }
 
     #[test]
