@@ -5318,6 +5318,485 @@ mod tests {
         }
     }
 
+    /// DIAGNOSTIC (temporary probe, kept ignored with its test below): copies
+    /// plane 0 of DPB slot `dpb` DIRECTLY into host staging, bypassing the
+    /// show-existing DPB->output copy, and hashes it exactly like the gate
+    /// (display rows, `vk10_luma_code_bytes` reduction). Adaptation of
+    /// `copy_plane0_to_host` to a DPB image: the source rests in
+    /// `VIDEO_DECODE_DPB_KHR` with READ|WRITE decode access (not the output
+    /// pool's `VIDEO_DECODE_DST_KHR`/WRITE), so the plane-0 range/access and
+    /// the restore barrier name the DPB role, and the layer is the one the
+    /// production copy derives (`dpb_view_and_layer`: the slot in layered
+    /// mode, 0 for a separate 1-layer image). Submits reuse the session's
+    /// fenced `run_copy_submit` on the copy queue with the same
+    /// release/acquire hand-off `copy_dpb_slot_to_output` runs when the copy
+    /// family differs. Returns the plane plus `(src_image, src_layer,
+    /// images-vec-index)` for the probe print.
+    fn probe_plane0_from_dpb_to_host(
+        session: &mut Session,
+        dpb: usize,
+    ) -> Result<(Vec<u8>, vk::Image, u32, usize)> {
+        session.drain_ring()?;
+        let (src_image, _) = session.dpb_image_and_layers(dpb);
+        let (_, src_layer) = session.dpb_view_and_layer(dpb);
+        let vec_idx = if session.is_layered() { 0 } else { dpb };
+        let (width, height) = (session.coded.width, session.coded.height);
+        let (display_width, display_height) =
+            (session.display.0 as usize, session.display.1 as usize);
+        let sample_bytes = plane0_bytes_per_sample(session.output_format);
+        // SAFETY: plain Vulkan calls on this session's device; every submit
+        // is fenced via `run_copy_submit`, staging is destroyed here.
+        unsafe {
+            let staging = session.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(plane0_staging_format(session.output_format))
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::LINEAR)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?;
+            let cleanup =
+                |device: &ash::Device, staging: vk::Image, memory: Option<vk::DeviceMemory>| {
+                    device.destroy_image(staging, None);
+                    if let Some(memory) = memory {
+                        device.free_memory(memory, None);
+                    }
+                };
+            let requirements = session.device.get_image_memory_requirements(staging);
+            let mem_props = session
+                .instance
+                .get_physical_device_memory_properties(session.physical_device);
+            let Some(memory_type) = find_memory_type(
+                &mem_props,
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .or_else(|| {
+                find_memory_type(
+                    &mem_props,
+                    requirements.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE,
+                )
+            }) else {
+                cleanup(&session.device, staging, None);
+                return unsupported("probe: no host-visible memory type for staging");
+            };
+            let memory = match session.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type),
+                None,
+            ) {
+                Ok(memory) => memory,
+                Err(e) => {
+                    cleanup(&session.device, staging, None);
+                    return Err(VkAv1DecodeError::Vulkan(e));
+                }
+            };
+            if let Err(e) = session.device.bind_image_memory(staging, memory, 0) {
+                cleanup(&session.device, staging, Some(memory));
+                return Err(VkAv1DecodeError::Vulkan(e));
+            }
+            let plane0_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: src_layer,
+                layer_count: 1,
+            };
+            let barrier = |img: vk::Image,
+                           range: vk::ImageSubresourceRange,
+                           src_stage: vk::PipelineStageFlags2,
+                           src_access: vk::AccessFlags2,
+                           dst_stage: vk::PipelineStageFlags2,
+                           dst_access: vk::AccessFlags2,
+                           old_layout: vk::ImageLayout,
+                           new_layout: vk::ImageLayout,
+                           src_family: u32,
+                           dst_family: u32| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(src_stage)
+                    .src_access_mask(src_access)
+                    .dst_stage_mask(dst_stage)
+                    .dst_access_mask(dst_access)
+                    .old_layout(old_layout)
+                    .new_layout(new_layout)
+                    .src_queue_family_index(src_family)
+                    .dst_queue_family_index(dst_family)
+                    .image(img)
+                    .subresource_range(range)
+            };
+            const DECODE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::VIDEO_DECODE_KHR;
+            let read_write =
+                vk::AccessFlags2::VIDEO_DECODE_READ_KHR | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR;
+            const COPY_STAGE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::COPY;
+            const TREAD: vk::AccessFlags2 = vk::AccessFlags2::TRANSFER_READ;
+            const TWRITE: vk::AccessFlags2 = vk::AccessFlags2::TRANSFER_WRITE;
+            let dpb_layout = pool_initial_layout(true);
+            let ignored = vk::QUEUE_FAMILY_IGNORED;
+            let copy = vk::ImageCopy {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                    mip_level: 0,
+                    base_array_layer: src_layer,
+                    layer_count: 1,
+                },
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                extent: vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            };
+            let staging_pre = barrier(
+                staging,
+                color_range(),
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::empty(),
+                COPY_STAGE,
+                TWRITE,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                ignored,
+                ignored,
+            );
+            let result = if session.copy_family == session.queue_family {
+                let pre = [
+                    barrier(
+                        src_image,
+                        plane0_range,
+                        DECODE,
+                        read_write,
+                        COPY_STAGE,
+                        TREAD,
+                        dpb_layout,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        ignored,
+                        ignored,
+                    ),
+                    staging_pre,
+                ];
+                let post = [barrier(
+                    src_image,
+                    plane0_range,
+                    COPY_STAGE,
+                    TREAD,
+                    DECODE,
+                    read_write,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dpb_layout,
+                    ignored,
+                    ignored,
+                )];
+                session.run_copy_submit(
+                    session.copy_commands,
+                    session.copy_queue,
+                    src_image,
+                    staging,
+                    &pre,
+                    &[copy],
+                    &post,
+                    None,
+                )
+            } else {
+                let release = [barrier(
+                    src_image,
+                    plane0_range,
+                    DECODE,
+                    read_write,
+                    COPY_STAGE,
+                    TREAD,
+                    dpb_layout,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    session.queue_family,
+                    session.copy_family,
+                )];
+                let mut done = session.run_copy_submit(
+                    session.commands,
+                    session.queue,
+                    src_image,
+                    staging,
+                    &release,
+                    &[],
+                    &[],
+                    None,
+                );
+                if done.is_ok() {
+                    let acquire = [
+                        barrier(
+                            src_image,
+                            plane0_range,
+                            COPY_STAGE,
+                            TREAD,
+                            COPY_STAGE,
+                            TREAD,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            session.queue_family,
+                            session.copy_family,
+                        ),
+                        staging_pre,
+                    ];
+                    let release_back = [barrier(
+                        src_image,
+                        plane0_range,
+                        COPY_STAGE,
+                        TREAD,
+                        DECODE,
+                        read_write,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dpb_layout,
+                        session.copy_family,
+                        session.queue_family,
+                    )];
+                    done = session.run_copy_submit(
+                        session.copy_commands,
+                        session.copy_queue,
+                        src_image,
+                        staging,
+                        &acquire,
+                        &[copy],
+                        &release_back,
+                        None,
+                    );
+                }
+                if done.is_ok() {
+                    let acquire_back = [barrier(
+                        src_image,
+                        plane0_range,
+                        DECODE,
+                        read_write,
+                        DECODE,
+                        read_write,
+                        dpb_layout,
+                        dpb_layout,
+                        session.copy_family,
+                        session.queue_family,
+                    )];
+                    done = session.run_copy_submit(
+                        session.commands,
+                        session.queue,
+                        src_image,
+                        staging,
+                        &acquire_back,
+                        &[],
+                        &[],
+                        None,
+                    );
+                }
+                done
+            };
+            if let Err(e) = result {
+                cleanup(&session.device, staging, Some(memory));
+                return Err(e);
+            }
+            let layout = session.device.get_image_subresource_layout(
+                staging,
+                vk::ImageSubresource {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    array_layer: 0,
+                },
+            );
+            let mapped = session.device.map_memory(
+                memory,
+                0,
+                vk::WHOLE_SIZE,
+                vk::MemoryMapFlags::empty(),
+            )?;
+            let base = mapped.cast::<u8>();
+            let row_bytes = display_width * sample_bytes;
+            let mut plane = Vec::with_capacity(row_bytes * display_height);
+            for y in 0..display_height {
+                let start = layout.offset as usize + y * layout.row_pitch as usize;
+                // SAFETY: staging is host-visible/coherent and the fence in
+                // `run_copy_submit` made the copy visible (as in
+                // `copy_plane0_to_host`).
+                let row = std::slice::from_raw_parts(base.add(start), row_bytes);
+                plane.extend_from_slice(row);
+            }
+            session.device.unmap_memory(memory);
+            cleanup(&session.device, staging, Some(memory));
+            Ok((plane, src_image, src_layer, vec_idx))
+        }
+    }
+
+    /// TEMPORARY-DIAGNOSTIC probe (kept ignored, useful on the laptop):
+    /// why do the 10-bit gate's show-existing pictures (#3/#5, hints 2/4)
+    /// hash wrong while coded pictures — including hints 1/3, which decode
+    /// referencing the same DPB slots — match FFmpeg? For each shown picture
+    /// of the first 6 AUs it prints (a) the plane-0 hash copied DIRECTLY
+    /// from the resolved DPB slot image (`probe_plane0_from_dpb_to_host`),
+    /// (b) the normal show-existing output-lease hash (the gate's path), and
+    /// (c) the expected FFmpeg hash by hint (display hints 0.. are pinned by
+    /// `av1_10bit_clip_mirror_resolves_show_existing_to_the_shown_hint`),
+    /// plus mirror DPB index vs the actual `dpb_images` vector index/layer/
+    /// handle used for the copy source. It asserts nothing.
+    ///
+    /// Code-reading verdicts this probe tests (vk_decode_av1.rs):
+    /// - REFUTED layer suspect: `copy_dpb_slot_to_output` derives the layer
+    ///   via `dpb_view_and_layer` (slot only when layered, else 0) and the
+    ///   image via `dpb_image_and_layers`, so `show_existing_src_range`/
+    ///   `show_existing_copy_regions` never name a nonexistent layer in
+    ///   either mode; the pre-80ed85e780 form used the same derivation.
+    ///   The printout confirms the runtime layer/handle agree.
+    /// - REFUTED for the gate sync suspect: the copy signals the timeline at
+    ///   the COPY stage (`run_copy_submit`) but every copy submit is
+    ///   fence-waited in place, and `copy_plane0_to_host` never waits the
+    ///   timeline (it drains the ring, already empty post-copy), so a
+    ///   stage/value gap cannot change gate hashes. It stays a (lower-rank)
+    ///   presenter-only race candidate. Output/DPB layout restoration
+    ///   barriers are present in the copy submits.
+    /// - Remaining, ranked: (1) transfer-read of the DPB image (or its
+    ///   identity at runtime) is wrong while decode-hardware reference
+    ///   reads are right, (2) the DPB->output copy destination side, (3) the
+    ///   presenter timeline-stage race (production only, not this gate),
+    ///   (4) ring-drain (lowest; coded readbacks rely on it and match).
+    ///
+    /// Outcomes: (a) matches FFmpeg but (b) does not => DPB content and
+    /// transfer-read are fine; corruption is in the DPB->output copy or the
+    /// lease readback. (a) == (b) != FFmpeg => the DPB pixels via
+    /// transfer-read (or the resolved image identity the print shows) are
+    /// already wrong at copy time. Both matching on the laptop => the gate
+    /// failure is timing/intermittence, not this copy path's steady state.
+    /// NEVER RUN HERE: this host is banned from Vulkan decode execution.
+    #[test]
+    #[ignore = "DIAGNOSTIC probe: needs a GPU with VK_KHR_video_decode_queue + \
+                VK_KHR_video_decode_av1 (10-bit 4:2:0); run with --ignored \
+                --nocapture on the laptop (never the banned host)"]
+    fn vk_decode_av1_profile0_10bit_show_existing_probe() {
+        use ash::vk::Handle;
+        use sha2::{Digest, Sha256};
+        let samples = clip10_samples();
+        let mut parser = Av1Parser::new();
+        let first = parser
+            .parse_access_unit(&samples[0])
+            .expect("first AU parses");
+        let params = first.params.clone();
+        assert_eq!(params.seq_profile, 0, "Profile 0 fixture");
+        assert_eq!(params.bit_depth, 10, "10-bit fixture");
+        let mut session = match Session::open(&params, 8 << 20) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("vk_decode_av1 show-existing probe: UNSUPPORTED here: {error}");
+                return;
+            }
+        };
+        assert_eq!(
+            session.output_format.as_raw(),
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16.as_raw(),
+            "a Profile 0 10-bit session opens the 10-bit two-plane output, never 8-bit"
+        );
+        let ffmpeg_hashes =
+            ffmpeg_luma10_hashes(&samples, 8, params.max_frame_width, params.max_frame_height);
+        eprintln!(
+            "vk_decode_av1 show-existing probe: mode={} layered={} layered_array_layers={} \
+             dpb_images_len={} dpb_format={:#x} output_format={:#x} coded={}x{} \
+             copy_family={} queue_family={} same_family={}",
+            session.mode(),
+            session.is_layered(),
+            session.layered_array_layers,
+            session.dpb_images.len(),
+            session.format.as_raw(),
+            session.output_format.as_raw(),
+            session.coded.width,
+            session.coded.height,
+            session.copy_family,
+            session.queue_family,
+            session.copy_family == session.queue_family,
+        );
+        let mut parser = Av1Parser::new();
+        for (index, au) in samples.iter().take(6).enumerate() {
+            let pictures = parser
+                .parse_access_unit_multi(au)
+                .unwrap_or_else(|e| panic!("probe AU {index}: {e}"));
+            for info in &pictures {
+                let hint = info.frame.order_hint;
+                // Mirror resolution before decode (show-existing never
+                // mutates the mirror, so this is also the copy's source).
+                let resolved = info.frame.show_existing_frame.then(|| {
+                    session
+                        .slot_mirror
+                        .resolve_show_existing(&info.frame)
+                        .unwrap_or_else(|e| panic!("probe AU {index} resolve: {e}"))
+                });
+                let decoded = session
+                    .decode_picture(au, info)
+                    .unwrap_or_else(|e| panic!("probe native decode AU {index}: {e}"));
+                if !picture_is_shown(info) {
+                    continue;
+                }
+                let lease_plane = session
+                    .copy_plane0_to_host(decoded.output_image)
+                    .unwrap_or_else(|e| panic!("probe lease copy AU {index}: {e}"));
+                let lease_hash =
+                    format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&lease_plane)));
+                let expected = ffmpeg_hashes
+                    .as_ref()
+                    .and_then(|hashes| hashes.get(hint as usize))
+                    .map_or("UNAVAILABLE", String::as_str);
+                match resolved {
+                    Some(dpb) => {
+                        let (direct_plane, src_image, src_layer, vec_idx) =
+                            probe_plane0_from_dpb_to_host(&mut session, dpb).unwrap_or_else(|e| {
+                                panic!("probe direct DPB copy AU {index}: {e}")
+                            });
+                        let direct_hash =
+                            format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&direct_plane)));
+                        eprintln!(
+                            "probe AU {index} kind=show_existing hint={hint} \
+                             slot_to_show={} mirror_dpb={dpb} decoded_slot={} \
+                             images_vec_idx={vec_idx} src_layer={src_layer} \
+                             src_handle={:#x} vec_handle={:#x} dpb_format={:#x} \
+                             coded={}x{} display={}x{} layered={} \
+                             direct_hash={direct_hash} lease_hash={lease_hash} \
+                             expected_ffmpeg={expected} direct_match={} lease_match={}",
+                            info.frame.frame_to_show_map_idx,
+                            decoded.slot,
+                            src_image.as_raw(),
+                            session.dpb_images[vec_idx].image.as_raw(),
+                            session.format.as_raw(),
+                            session.coded.width,
+                            session.coded.height,
+                            session.display.0,
+                            session.display.1,
+                            session.is_layered(),
+                            direct_hash == expected,
+                            lease_hash == expected,
+                        );
+                    }
+                    None => {
+                        eprintln!(
+                            "probe AU {index} kind=coded hint={hint} decoded_slot={} \
+                             direct_hash=n/a lease_hash={lease_hash} \
+                             expected_ffmpeg={expected} lease_match={}",
+                            decoded.slot,
+                            lease_hash == expected,
+                        );
+                    }
+                }
+            }
+        }
+        eprintln!("vk_decode_av1 show-existing probe: done (diagnostic only, no hash asserted)");
+    }
+
     /// Median/p95/mean of bench durations (p95 nearest-rank: `ceil(0.95 * n)`th
     /// smallest). Empty input reads as zero so a degenerate clip cannot panic
     /// the timing print.
