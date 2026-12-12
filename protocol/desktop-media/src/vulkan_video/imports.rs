@@ -1,7 +1,7 @@
 //! Per-surface DMA-BUF Vulkan imports for `VaapiMap`, kept while the decoder's VA-API pool lasts.
-//! Each surface's layers (two planes for 4:2:0 NV12/P010, or one interleaved plane for 4:4:4
-//! VUYA/VUYX/XV30) are imported once on first use and reused across subsequent frames of that
-//! surface without re-exporting DMA-BUFs or recreating Vulkan images.
+//! Each surface is imported once on first use as ONE combined multiplane Vulkan image (two
+//! planes for 4:2:0 NV12/P010, or one interleaved plane for 4:4:4 VUYA/VUYX/XV30) and reused
+//! across subsequent frames of that surface without re-exporting DMA-BUFs or recreating images.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -113,7 +113,7 @@ impl ImportDevice {
     }
 
     /// `modifier`'s memory-plane count and tiling features for `format`, from the driver's
-    /// modifier list for the format; none when it lists no such modifier (`modifier_layer_import`).
+    /// modifier list for the format; none when it lists no such modifier (`modifier_combined_import`).
     fn modifier_properties(&self, format: vk::Format, modifier: u64) -> Option<vk::DrmFormatModifierPropertiesEXT> {
         // SAFETY: `self.instance` and `self.physical_device` are valid Vulkan handles.
         unsafe {
@@ -145,21 +145,14 @@ impl ImportDevice {
         }
     }
 
-    /// How a layer in `format` may be imported (`dmabuf::modifier_layer_import`): the
-    /// import modifier (`ExplicitImport::modifier` — the descriptor's, or linear for a
-    /// layer separate from a non-linear multi-layer descriptor) matched exactly against
-    /// the driver's list for the format, so a split layer whose linear modifier the
-    /// driver does not list is refused here instead of becoming a misplaced image.
-    fn modifier_plan(
-        &self,
-        format: vk::Format,
-        descriptor_modifier: u64,
-        import_modifier: u64,
-        separate_layers: bool,
-        want_sampled: bool,
-    ) -> Result<dmabuf::LayerImport, String> {
-        let import_properties = self.modifier_info(format, import_modifier);
-        dmabuf::modifier_layer_import(descriptor_modifier, import_modifier, separate_layers, import_properties, want_sampled)
+    /// How the surface may be imported as one combined image (`dmabuf::modifier_combined_import`):
+    /// the descriptor's modifier matched exactly against the driver's modifier list for
+    /// the combined format, whose plane count must be the layers' count, so a
+    /// modifier the driver does not list there is refused here instead of becoming
+    /// a misplaced image.
+    fn modifier_plan(&self, format: vk::Format, modifier: u64, plane_count: u32, want_sampled: bool) -> Result<dmabuf::CombinedImportKind, String> {
+        let import_properties = self.modifier_info(format, modifier);
+        dmabuf::modifier_combined_import(modifier, modifier, plane_count, import_properties, want_sampled)
     }
 
     /// Waits up to `COPY_WAIT` for each of `frame`'s semaphores to reach its value, the last
@@ -189,18 +182,42 @@ impl ImportDevice {
     }
 }
 
-/// One surface's import: an image per layer, each with its imported memory (a `dup` of the
-/// layer's DMA-BUF) and a timeline semaphore, in an AVVkFrame FFmpeg's frame lock works on.
-/// Mapped frames of the surface share it (`Lent`); it goes when the cache and the last of them
-/// let go, which is when no copy reads it (`Drop`).
+/// The Vulkan format of the ONE combined image for a surface whose exported layers are
+/// `layer_formats` (DRM fourccs, in layer order): the multiplane combo FFmpeg's
+/// `vk_formats_list` (hwcontext_vulkan.c) names for the layers' software format —
+/// NV12's R8 + GR88 as `G8_B8R8_2PLANE_420_UNORM`, P010's R16 + GR1616 (`GR32`) as
+/// `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16` — or, for a single layer, that layer's
+/// own single-plane format unchanged (`layer_format`). Any other combination is
+/// refused visibly: a chroma order this presenter does not read (RG88/RG1616) is
+/// not silently swapped into place.
+fn combined_format(layer_formats: &[u32]) -> Result<vk::Format, String> {
+    use super::vaapi_cuda::{layer_format, DRM_FORMAT_GR1616, DRM_FORMAT_R16};
+    match layer_formats {
+        [luma, chroma] if *luma == dmabuf::DRM_FORMAT_R8 && *chroma == dmabuf::DRM_FORMAT_GR88 => Ok(vk::Format::G8_B8R8_2PLANE_420_UNORM),
+        [luma, chroma] if *luma == DRM_FORMAT_R16 && *chroma == DRM_FORMAT_GR1616 => Ok(vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16),
+        [single] => layer_format(*single).ok_or_else(|| format!("no combined Vulkan format for the single layer {single:#010x}")),
+        layers => Err(format!("no combined Vulkan format for {} layers {layers:#010x?}", layers.len())),
+    }
+}
+
+/// One surface's import: one combined multiplane image (slot 0 of the frame) with its
+/// imported memory (a `dup` of the single object's DMA-BUF) and a timeline semaphore,
+/// in an AVVkFrame FFmpeg's frame lock works on. Mapped frames of the surface share it
+/// (`Lent`); it goes when the cache and the last of them let go, which is when no copy
+/// reads it (`Drop`).
 struct CachedImport {
     vulkan: Arc<ImportDevice>,
     frame: *mut VkFrame,
-    /// The images were made to be sampled too (`SAMPLED`), as the driver takes the layers'
-    /// formats and modifiers with that usage; else they are only copied from.
+    /// The image was made to be sampled too (`SAMPLED`), as the driver takes the combined
+    /// format and modifier with that usage; else it is only copied from.
     sampled: bool,
-    /// The picture's size, for the layers' extents.
+    /// The picture's size, for the image extent (plane 0 of a multiplane image).
     size: (u32, u32),
+    /// Memory planes of the one combined image: one per descriptor layer.
+    plane_count: u32,
+    /// Each plane's `(offset, pitch)` from the descriptor, for diagnostics.
+    #[allow(dead_code, reason = "read only by the mapped-VAAPI test diagnostics")]
+    layouts: Vec<(u64, u64)>,
     /// Generation of the VA-API surface pool this import belongs to, so `Planes` evicts stale
     /// wrapped textures across pool reopens at the same resolution.
     pool_id: u64,
@@ -218,27 +235,35 @@ unsafe impl Sync for CachedImport {}
 
 impl CachedImport {
     /// Imports `descriptor`, an exported two-plane 4:2:0 (`import_layers`) or single-layer 4:4:4
-    /// (`import_interleaved_layer`) surface of a `width` x `height` picture: one image per
-    /// layer with the layer's offset and pitch, its memory imported from a `dup` of the
-    /// object's descriptor (once per image, also where both layers share one object),
-    /// dedicated where the driver prefers it, bound at 0 (the offset is in the layout).
-    /// A single-layer surface is created in its object's DRM format modifier, as
-    /// hwcontext_vulkan's `vulkan_map_from_drm_frame_desc` (FFmpeg 7.1) creates each
-    /// layer; a layer separate from a non-linear multi-layer descriptor is instead
-    /// created linear-explicit (`dmabuf::explicit_import`/`modifier_layer_import`):
-    /// with the descriptor's whole-picture (two-memory-plane NV12) modifier ANV/iHD
-    /// misplaces the GR88 layer's data (samples at even byte positions, complements
-    /// at the odd ones, in the mapped-VAAPI diagnostic), while it honors the supplied
-    /// explicit layouts of a linear-modifier dmabuf image exactly. No map-time transition
-    /// is executed on the fresh images: they are lent in their creation layout (UNDEFINED,
-    /// empty access, `sample_state::fresh_import_layout`), and the first acquire — the
-    /// presenter's copy or the in-place sampler — transitions them straight to the reading
-    /// layout with a read-only destination access. Executing UNDEFINED -> GENERAL with
-    /// `MEMORY_READ | MEMORY_WRITE` destination access first (the 83f60e1 shape, FFmpeg's
-    /// no-sync `prepare_frame` fallback) discarded the surface VA-API wrote on ANV in the
-    /// NUC diagnostic (128/128 matching rows to 0/128); FFmpeg's DMA-BUF sync path
-    /// transitions fresh imports with read-only destination access, and Mesa destroys
-    /// imported contents on a write-access transition out of UNDEFINED (Vulkan-Docs#2652).
+    /// (`import_interleaved_layer`) surface of a `width` x `height` picture as ONE combined
+    /// multiplane image: `combined_format` of the layers' DRM formats, extent the coded size,
+    /// one explicit plane layout per descriptor layer (its offset and pitch), created with
+    /// the descriptor's one modifier (`objects[0]`, `dmabuf::combined_import`), its memory
+    /// imported once from a `dup` of that object's DMA-BUF, dedicated where the driver
+    /// prefers it, bound at 0 (the offsets are in the layouts; a multi-plane image binds
+    /// once per memory plane, as FFmpeg's `vulkan_map_from_drm_frame_desc` binds the planes
+    /// of a multi-plane layer).
+    ///
+    /// One image per layer cannot represent a tiled VA surface: the descriptor modifier
+    /// describes the whole picture (two memory planes for NV12 Y-tiling) — on a split GR88
+    /// image ANV/iHD misplaces the chroma data (samples at even byte positions, complements
+    /// at the odd ones, in the mapped-VAAPI diagnostic), and a split image created with the
+    /// linear modifier reads the tiled memory as linear, garbling both planes. The combined
+    /// multiplane image is the format FFmpeg's `vk_formats_list` names for these layers'
+    /// software formats (NV12 as `G8_B8R8_2PLANE_420_UNORM` with R8/R8G8 per-plane
+    /// fallbacks, P010 as `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16` with R16/R16G16), and
+    /// the shape its multi-plane Vulkan pictures and the native decode output already use:
+    /// sampled and copied through per-plane views and aspects (`PLANE_0`/`PLANE_1`) of the
+    /// one image. No map-time transition is executed on the fresh image: it is lent in its
+    /// creation layout (UNDEFINED, empty access, `sample_state::fresh_import_layout`), and
+    /// the first acquire — the presenter's copy or the in-place sampler — transitions it
+    /// straight to the reading layout with a read-only destination access. Executing
+    /// UNDEFINED -> GENERAL with `MEMORY_READ | MEMORY_WRITE` destination access first (the
+    /// 83f60e1 shape, FFmpeg's no-sync `prepare_frame` fallback) discarded the surface
+    /// VA-API wrote on ANV in the NUC diagnostic (128/128 matching rows to 0/128); FFmpeg's
+    /// DMA-BUF sync path transitions fresh imports with read-only destination access, and
+    /// Mesa destroys imported contents on a write-access transition out of UNDEFINED
+    /// (Vulkan-Docs#2652).
     ///
     /// # Safety
     /// `descriptor`'s descriptors are open.
@@ -255,35 +280,58 @@ impl CachedImport {
     ) -> Result<Self, String> {
         // SAFETY: Caller guarantees `descriptor`'s file descriptors are open and `vulkan` is live.
         unsafe {
-            let (formats, layer_count) = if interleaved {
-                ([import_interleaved_layer(descriptor, ten_bit)?, vk::Format::UNDEFINED], 1usize)
+            // The one combined plan for the whole surface (`dmabuf::combined_import`): the
+            // descriptor's modifier, one object, one layout per layer.
+            let plan = dmabuf::combined_import(descriptor)?;
+            let format = if interleaved {
+                import_interleaved_layer(descriptor, ten_bit)?
             } else {
-                (import_layers(descriptor, ten_bit)?, 2usize)
+                // Validates the two layers against the picture's depth; the image takes
+                // their combined multiplane format, not the per-layer formats.
+                import_layers(descriptor, ten_bit)?;
+                let layer_formats: Vec<u32> = descriptor.layers[..descriptor.num_layers as usize].iter().map(|layer| layer.drm_format).collect();
+                combined_format(&layer_formats)?
             };
-            // Sampled in place only for 4:2:0 when the driver takes every layer with that usage
-            // and lists its import modifier for the format with the sampled tiling feature
-            // (`modifier_plan`, which never samples an Intel-tiled surface in place and never
-            // samples a linear-explicit split layer): a surface it does not (and all
-            // interleaved 4:4:4 surfaces) is copied from.
+            // Sampled in place only for 4:2:0 when the driver takes the combined format with
+            // SAMPLED usage and lists the descriptor modifier for it, at the layers' plane
+            // count, with the sampled tiling feature (`modifier_plan`, which never samples an
+            // Intel-tiled surface in place — routing keyed off the descriptor modifier, as
+            // before): a surface it does not (and all interleaved 4:4:4 surfaces) is copied from.
             let sampled = !interleaved
                 && sample
-                && formats[..layer_count].iter().enumerate().all(|(index, &format)| {
-                    let Ok(plan) = dmabuf::explicit_import(descriptor, index) else {
-                        return false;
-                    };
-                    let modifier = plan.modifier();
-                    vulkan
-                        .check_importable(format, modifier, vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED)
-                        .is_ok()
-                        && vulkan
-                            .modifier_plan(format, plan.descriptor_modifier, modifier, descriptor.num_layers > 1, true)
-                            .is_ok_and(|import| import == dmabuf::LayerImport::Sample)
-                });
+                && vulkan.check_importable(format, plan.modifier, vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED).is_ok()
+                && vulkan.modifier_plan(format, plan.modifier, plan.plane_count, true).is_ok_and(|kind| kind == dmabuf::CombinedImportKind::Sample);
             let usage = if sampled {
                 vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED
             } else {
                 vk::ImageUsageFlags::TRANSFER_SRC
             };
+            // Exact-match the one import modifier against the driver's modifier list for the
+            // combined format: unlisted, wrong-plane-count or non-transferable modifiers are
+            // refused here (visible in the log, then FFmpeg maps the picture) instead of
+            // becoming an image that reads as garbage.
+            vulkan.modifier_plan(format, plan.modifier, plan.plane_count, false)?;
+            vulkan.check_importable(format, plan.modifier, vk::ImageUsageFlags::TRANSFER_SRC)?;
+            let layouts: Vec<vk::SubresourceLayout> = plan.planes[..plan.plane_count as usize]
+                .iter()
+                .map(|&(offset, pitch)| vk::SubresourceLayout { offset, size: 0, row_pitch: pitch, array_pitch: 0, depth_pitch: 0 })
+                .collect();
+            // Shown by the mapped-VAAPI test (`stream::vulkan_tests_unix`): the descriptor
+            // values this image is created from, against FFmpeg's
+            // `vulkan_map_from_drm_frame_desc`, which receives the same numbers.
+            #[cfg(test)]
+            eprintln!(
+                "nightjar-diag: VAAPI import: descriptor num_objects={} num_layers={} object.fd={} object.size={} modifier={:#x} combined_vk_format={} extent={width}x{height} planes={} layouts={:?} sampled={sampled} usage={:#x}",
+                descriptor.num_objects,
+                descriptor.num_layers,
+                descriptor.objects[plan.object_index].fd,
+                descriptor.objects[plan.object_index].size,
+                plan.modifier,
+                format.as_raw(),
+                plan.plane_count,
+                &plan.planes[..plan.plane_count as usize],
+                usage.as_raw(),
+            );
             let frame = av_vk_frame_alloc();
             if frame.is_null() {
                 return Err("FFmpeg cannot allocate a Vulkan frame".into());
@@ -294,152 +342,120 @@ impl CachedImport {
                 frame,
                 sampled,
                 size: (width, height),
+                plane_count: plan.plane_count,
+                layouts: plan.planes[..plan.plane_count as usize].to_vec(),
                 pool_id,
                 lent: AtomicUsize::new(0),
             };
             let device = &vulkan.device;
             let mut vkf = frame_fields(frame);
             *vkf.tiling = vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
-            for (index, &format) in formats[..layer_count].iter().enumerate() {
-                // The one explicit plan for this layer (`dmabuf::explicit_import`): the one
-                // modifier for the image, never a list the driver chooses among — the layer's
-                // object's own, or linear for a layer separate from a non-linear multi-layer
-                // descriptor (see `CachedImport::new`) — with its plane 0 offset and pitch.
-                let plan = dmabuf::explicit_import(descriptor, index).map_err(|why| format!("layer {index}: {why}"))?;
-                let (object, descriptor_modifier, modifier) = (plan.object_index, plan.descriptor_modifier, plan.modifier());
-                let layout = vk::SubresourceLayout {
-                    offset: plan.offset,
-                    size: 0,
-                    row_pitch: plan.pitch,
-                    array_pitch: 0,
-                    depth_pitch: 0,
-                };
-                // Exact-match that single import modifier against the driver's modifier list
-                // (the linear modifier, for a split layer): unlisted, auxiliary-plane or
-                // non-transferable modifiers are refused here (visible in the log, then FFmpeg
-                // maps the picture) instead of becoming an image that reads as garbage.
-                vulkan
-                    .modifier_plan(format, descriptor_modifier, modifier, descriptor.num_layers > 1, false)
-                    .map_err(|why| format!("layer {index}: {why}"))?;
-                vulkan.check_importable(format, modifier, vk::ImageUsageFlags::TRANSFER_SRC)?;
-                let (w, h) = layer_extent(index, width, height);
-                // Shown by the mapped-VAAPI test (`stream::vulkan_tests_unix`): the descriptor
-                // values this image is created from (and the modifier it is actually created
-                // with, `layer_modifier`, against the descriptor's own), against FFmpeg's
-                // `vulkan_map_from_drm_frame_desc`, which receives the same numbers.
-                #[cfg(test)]
-                eprintln!(
-                    "nightjar-diag: VAAPI import layer {index}: descriptor num_objects={} num_layers={} layer.object_index[0]={} offset={} pitch={} object.fd={} object.size={} layer_modifier={modifier:#x} descriptor_modifier={descriptor_modifier:#x} objects0_modifier={:#x} vk_format={} extent={w}x{h} layout_offset={} row_pitch={} sampled={sampled} usage={:#x}",
-                    descriptor.num_objects,
-                    descriptor.num_layers,
-                    descriptor.layers[index].object_index[0],
-                    descriptor.layers[index].offset[0],
-                    descriptor.layers[index].pitch[0],
-                    descriptor.objects[object].fd,
-                    descriptor.objects[object].size,
-                    descriptor.objects[0].drm_format_modifier,
-                    format.as_raw(),
-                    layout.offset,
-                    layout.row_pitch,
-                    usage.as_raw(),
-                );
-                let layouts = [layout];
-                let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-                    .drm_format_modifier(modifier)
-                    .plane_layouts(&layouts);
-                // The one memory plane the layout describes, as FFmpeg sets it (ash's
-                // `plane_layouts` already counts the slice; this states it from the plan).
-                explicit.drm_format_modifier_plane_count = plan.plane_count;
-                let mut external = vk::ExternalMemoryImageCreateInfo::default()
-                    .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-                let info = vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(format)
-                    .extent(vk::Extent3D { width: w, height: h, depth: 1 })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-                    .usage(usage)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                    .initial_layout(vk::ImageLayout::UNDEFINED)
-                    .push_next(&mut external)
-                    .push_next(&mut explicit);
-                let image = device
-                    .create_image(&info, None)
-                    .map_err(|e| format!("layer {index} (Vulkan format {}, modifier {modifier:#x}) cannot be imported as an image ({e})", format.as_raw()))?;
-                vkf.img[index] = image;
+            let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+                .drm_format_modifier(plan.modifier)
+                .plane_layouts(&layouts);
+            // Every plane layout the descriptor carries, for the combined format.
+            explicit.drm_format_modifier_plane_count = plan.plane_count;
+            let mut external = vk::ExternalMemoryImageCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D { width, height, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut external)
+                .push_next(&mut explicit);
+            let image = device
+                .create_image(&info, None)
+                .map_err(|e| format!("the surface (Vulkan format {}, modifier {:#x}) cannot be imported as one combined image ({e})", format.as_raw(), plan.modifier))?;
+            vkf.img[0] = image;
 
-                let fd = libc::dup(descriptor.objects[object].fd);
-                if fd < 0 {
-                    return Err(format!("layer {index}'s DMA-BUF cannot be duplicated ({})", std::io::Error::last_os_error()));
-                }
-                let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
-                if let Err(e) = vulkan.memory_fd.get_memory_fd_properties(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, fd, &mut fd_properties) {
-                    libc::close(fd);
-                    return Err(format!("the driver does not import layer {index}'s DMA-BUF ({e})"));
-                }
-                let mut dedicated = vk::MemoryDedicatedRequirements::default();
-                let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
-                device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut needs);
-                let requirements = needs.memory_requirements;
-                let Some(kind) = import_memory_type(fd_properties.memory_type_bits, requirements.memory_type_bits, &vulkan.memory_types) else {
-                    libc::close(fd);
-                    return Err(format!(
-                        "no memory type takes layer {index}'s DMA-BUF (types {:#x}) and its image (types {:#x})",
-                        fd_properties.memory_type_bits, requirements.memory_type_bits
-                    ));
-                };
-                let mut fd_import = vk::ImportMemoryFdInfoKHR::default()
-                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-                    .fd(fd);
-                let mut dedicated_to = vk::MemoryDedicatedAllocateInfo::default().image(image);
-                let allocate = vk::MemoryAllocateInfo::default()
-                    .allocation_size(requirements.size)
-                    .memory_type_index(kind)
-                    .push_next(&mut fd_import);
-                let allocate = if dedicated.prefers_dedicated_allocation != vk::FALSE || dedicated.requires_dedicated_allocation != vk::FALSE {
-                    allocate.push_next(&mut dedicated_to)
-                } else {
-                    allocate
-                };
-                // A successful import owns the descriptor; a failed one leaves it ours.
-                let memory = device.allocate_memory(&allocate, None).map_err(|e| {
-                    libc::close(fd);
-                    format!("layer {index}'s DMA-BUF cannot be imported ({} bytes, memory type {kind}: {e})", requirements.size)
-                })?;
-                vkf.mem[index] = memory;
-                vkf.size[index] = requirements.size as usize;
-                *vkf.flags |= vulkan.memory_types[kind as usize];
-                device
-                    .bind_image_memory(image, memory, 0)
-                    .map_err(|e| format!("layer {index}'s imported memory cannot be bound ({e})"))?;
-                #[cfg(test)]
-                eprintln!(
-                    "nightjar-diag: VAAPI import layer {index}: allocation_size={} memory_type={kind} types={:#x} fd_type_bits={:#x} image_type_bits={:#x} dedicated_prefers={} dedicated_requires={}",
-                    requirements.size,
-                    vulkan.memory_types[kind as usize].as_raw(),
-                    fd_properties.memory_type_bits,
-                    requirements.memory_type_bits,
-                    dedicated.prefers_dedicated_allocation != vk::FALSE,
-                    dedicated.requires_dedicated_allocation != vk::FALSE,
-                );
-
-                let mut timeline = vk::SemaphoreTypeCreateInfo::default()
-                    .semaphore_type(vk::SemaphoreType::TIMELINE)
-                    .initial_value(0);
-                vkf.sem[index] = device
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline), None)
-                    .map_err(|e| format!("a timeline semaphore cannot be created ({e})"))?;
-                vkf.sem_value[index] = 0;
-                // Owned by VA-API, its contents those of the surface: the first acquire
-                // (the presenter's copy or sampler) transitions it from this creation
-                // layout straight to the reading layout; no map-time transition is
-                // executed on a fresh import (see `CachedImport::new`).
-                vkf.layout[index] = super::sample_state::fresh_import_layout();
-                vkf.access.set(index, vk::AccessFlags::empty());
-                vkf.queue_family[index] = vk::QUEUE_FAMILY_EXTERNAL;
+            let fd = libc::dup(descriptor.objects[plan.object_index].fd);
+            if fd < 0 {
+                return Err(format!("the surface's DMA-BUF cannot be duplicated ({})", std::io::Error::last_os_error()));
             }
+            let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
+            if let Err(e) = vulkan.memory_fd.get_memory_fd_properties(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, fd, &mut fd_properties) {
+                libc::close(fd);
+                return Err(format!("the driver does not import the surface's DMA-BUF ({e})"));
+            }
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+            device.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image), &mut needs);
+            let requirements = needs.memory_requirements;
+            let Some(kind) = import_memory_type(fd_properties.memory_type_bits, requirements.memory_type_bits, &vulkan.memory_types) else {
+                libc::close(fd);
+                return Err(format!(
+                    "no memory type takes the surface's DMA-BUF (types {:#x}) and its image (types {:#x})",
+                    fd_properties.memory_type_bits, requirements.memory_type_bits
+                ));
+            };
+            let mut fd_import = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                .fd(fd);
+            let mut dedicated_to = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let allocate = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(kind)
+                .push_next(&mut fd_import);
+            let allocate = if dedicated.prefers_dedicated_allocation != vk::FALSE || dedicated.requires_dedicated_allocation != vk::FALSE {
+                allocate.push_next(&mut dedicated_to)
+            } else {
+                allocate
+            };
+            // A successful import owns the descriptor; a failed one leaves it ours.
+            let memory = device.allocate_memory(&allocate, None).map_err(|e| {
+                libc::close(fd);
+                format!("the surface's DMA-BUF cannot be imported ({} bytes, memory type {kind}: {e})", requirements.size)
+            })?;
+            vkf.mem[0] = memory;
+            vkf.size[0] = requirements.size as usize;
+            *vkf.flags |= vulkan.memory_types[kind as usize];
+            // One bind per memory plane at offset 0 (the plane layouts carry the offsets),
+            // as FFmpeg binds a multi-plane layer's planes; a one-plane image binds plainly.
+            let bound = match plan.plane_count {
+                1 => device.bind_image_memory(image, memory, 0),
+                2 => {
+                    let mut plane0 = vk::BindImagePlaneMemoryInfo::default().plane_aspect(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT);
+                    let mut plane1 = vk::BindImagePlaneMemoryInfo::default().plane_aspect(vk::ImageAspectFlags::MEMORY_PLANE_1_EXT);
+                    device.bind_image_memory2(&[
+                        vk::BindImageMemoryInfo::default().image(image).memory(memory).memory_offset(0).push_next(&mut plane0),
+                        vk::BindImageMemoryInfo::default().image(image).memory(memory).memory_offset(0).push_next(&mut plane1),
+                    ])
+                }
+                _ => Err(vk::Result::ERROR_FEATURE_NOT_PRESENT),
+            };
+            bound.map_err(|e| format!("the surface's imported memory cannot be bound ({e})"))?;
+            #[cfg(test)]
+            eprintln!(
+                "nightjar-diag: VAAPI import: allocation_size={} memory_type={kind} types={:#x} fd_type_bits={:#x} image_type_bits={:#x} dedicated_prefers={} dedicated_requires={}",
+                requirements.size,
+                vulkan.memory_types[kind as usize].as_raw(),
+                fd_properties.memory_type_bits,
+                requirements.memory_type_bits,
+                dedicated.prefers_dedicated_allocation != vk::FALSE,
+                dedicated.requires_dedicated_allocation != vk::FALSE,
+            );
+
+            let mut timeline = vk::SemaphoreTypeCreateInfo::default()
+                .semaphore_type(vk::SemaphoreType::TIMELINE)
+                .initial_value(0);
+            vkf.sem[0] = device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline), None)
+                .map_err(|e| format!("a timeline semaphore cannot be created ({e})"))?;
+            vkf.sem_value[0] = 0;
+            // Owned by VA-API, its contents those of the surface: the first acquire
+            // (the presenter's copy or sampler) transitions it from this creation
+            // layout straight to the reading layout; no map-time transition is
+            // executed on a fresh import (see `CachedImport::new`).
+            vkf.layout[0] = super::sample_state::fresh_import_layout();
+            vkf.access.set(0, vk::AccessFlags::empty());
+            vkf.queue_family[0] = vk::QUEUE_FAMILY_EXTERNAL;
             Ok(import)
         }
     }
@@ -508,18 +524,30 @@ pub struct ImportRef(Arc<CachedImport>);
 unsafe impl Send for ImportRef {}
 
 impl ImportRef {
-    /// The images are SAMPLED too.
+    /// The image is SAMPLED too.
     pub fn sampled(&self) -> bool {
         self.0.sampled
     }
 
-    /// The luma and chroma images.
-    pub fn images(&self) -> [vk::Image; 2] {
+    /// The one combined image (frame slot 0; slot 1 is null, as for a multiplanar
+    /// Vulkan-video picture): its planes are viewed and copied by aspect.
+    pub fn image(&self) -> vk::Image {
         // SAFETY: The frame lives as long as the import.
         unsafe {
             let frame = frame_now(self.0.frame);
-            [frame.img[0], frame.img[1]]
+            frame.img[0]
         }
+    }
+
+    /// Memory planes of the combined image: two for 4:2:0, one for interleaved 4:4:4.
+    pub fn plane_count(&self) -> u32 {
+        self.0.plane_count
+    }
+
+    /// Each plane's `(offset, pitch)` from the descriptor, for diagnostics.
+    #[allow(dead_code, reason = "read only by the mapped-VAAPI test diagnostics")]
+    pub fn layouts(&self) -> &[(u64, u64)] {
+        &self.0.layouts
     }
 
     /// The picture's size.
@@ -742,9 +770,10 @@ unsafe fn lend(target: *mut AVFrame, source: *const AVFrame, frames: *mut AVBuff
 /// `import`'s image straight to a tightly packed host buffer (the plane's own extent, samples
 /// a row interleaved as the layer holds them, 1 or 2 bytes a sample), bypassing the presenter's
 /// plane copy and draw, so `stream::vulkan_tests_unix` can tell a wrong import layout from wrong
-/// pixels downstream of it. A mapped import holds one image per layer, so plane 1 is `img[1]`
-/// copied with the COLOR aspect at its layer extent, as the presenter's separate-plane copy
-/// path copies it (`Planes::record_and_submit`). The image is acquired and released back to
+/// pixels downstream of it. A mapped import holds ONE combined image, so plane 1 is its
+/// `PLANE_1` subresource copied at the chroma extent, as the presenter's copy path copies
+/// it (`Planes::record_and_submit`); the acquire/release barriers span the whole image
+/// (the COLOR range, covering every plane) and its one stored layout. The image is acquired and released back to
 /// VA-API as the presenter's copy acquires and releases it (`sample_state::acquire`/`release`),
 /// and the frame's stored layout is left at the release's GENERAL, across the fence wait. The
 /// AVVkFrame semaphores are not touched: the surface was synced on export and this runs on the
@@ -782,9 +811,16 @@ unsafe fn diagnostic_plane_copy(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten
             sdl.instance,
         );
         let device = ash::Device::load(instance.fp_v1_0(), sdl.device);
-        if plane > 1 {
-            return Err(format!("the diagnostic plane {plane} does not exist"));
+        if plane as u32 >= import.plane_count() {
+            return Err(format!("the diagnostic plane {plane} does not exist on a {}-plane import", import.plane_count()));
         }
+        // The one combined image's subresource for this plane: `PLANE_0`/`PLANE_1` of a
+        // two-plane import, `COLOR` of a one-plane (interleaved) one.
+        let aspect = if import.plane_count() == 2 {
+            if plane == 0 { vk::ImageAspectFlags::PLANE_0 } else { vk::ImageAspectFlags::PLANE_1 }
+        } else {
+            vk::ImageAspectFlags::COLOR
+        };
         let (width, height) = import.size();
         // The layer's own extent (`layer_extent`/`Planes::plane_size`): luma at the picture
         // size, chroma at half of it, rounded up, with both chroma components interleaved.
@@ -797,19 +833,22 @@ unsafe fn diagnostic_plane_copy(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten
         let row_bytes = extent_width as usize * components * if ten_bit { 2 } else { 1 };
         let size = row_bytes * extent_height as usize;
         let now = frame_now(import.0.frame);
-        let image = now.img[plane];
+        let image = now.img[0];
         eprintln!(
-            "nightjar-diag: diagnostic copy plane {plane} straight={straight}: image {:#x} stored_layout={} access={:#x} queue_family={} sem_value={}",
+            "nightjar-diag: diagnostic copy plane {plane} straight={straight}: image {:#x} aspect={:#x} planes={} layouts={:?} stored_layout={} access={:#x} queue_family={} sem_value={}",
             image.as_raw(),
-            now.layout[plane].as_raw(),
-            now.access[plane].as_raw(),
-            now.queue_family[plane],
-            now.sem_value[plane],
+            aspect.as_raw(),
+            import.plane_count(),
+            import.layouts(),
+            now.layout[0].as_raw(),
+            now.access[0].as_raw(),
+            now.queue_family[0],
+            now.sem_value[0],
         );
         if image == vk::Image::null() {
-            return Err(format!("the import has no plane-{plane} image"));
+            return Err(format!("the import has no plane-{plane} subresource"));
         }
-        let external = now.queue_family[plane] == vk::QUEUE_FAMILY_EXTERNAL;
+        let external = now.queue_family[0] == vk::QUEUE_FAMILY_EXTERNAL;
         let (src_queue, dst_queue) = if external {
             (vk::QUEUE_FAMILY_EXTERNAL, sdl.family)
         } else {
@@ -851,6 +890,8 @@ unsafe fn diagnostic_plane_copy(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten
             .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind as u32), None)
             .map_err(|e| format!("diagnostic staging memory cannot be allocated ({e})"))?;
         device.bind_buffer_memory(buffer, memory, 0).map_err(|e| format!("diagnostic staging memory cannot be bound ({e})"))?;
+        // The whole combined image, every plane, as the presenter's copy barrier spans it;
+        // the copy itself reads only this plane's aspect subresource.
         let range = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             base_mip_level: 0,
@@ -869,10 +910,10 @@ unsafe fn diagnostic_plane_copy(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten
                 commands,
                 &vk::DependencyInfo::default().image_memory_barriers(&[vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .src_access_mask(now.access[plane])
+                    .src_access_mask(now.access[0])
                     .dst_stage_mask(vk::PipelineStageFlags2::COPY)
                     .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                    .old_layout(now.layout[plane])
+                    .old_layout(now.layout[0])
                     .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                     .src_queue_family_index(src_queue)
                     .dst_queue_family_index(dst_queue)
@@ -891,7 +932,7 @@ unsafe fn diagnostic_plane_copy(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten
             buffer,
             &[vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    aspect_mask: aspect,
                     mip_level: 0,
                     base_array_layer: 0,
                     layer_count: 1,
@@ -923,7 +964,7 @@ unsafe fn diagnostic_plane_copy(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten
         submitted.map_err(|e| format!("the diagnostic copy cannot be submitted ({e})"))?;
         device.wait_for_fences(&[fence], true, COPY_WAIT.as_nanos() as u64).map_err(|e| format!("the diagnostic copy did not finish ({e})"))?;
         if !straight {
-            frame_fields(import.0.frame).layout[plane] = after_layout;
+            frame_fields(import.0.frame).layout[0] = after_layout;
         }
         let mapped = device.map_memory(memory, 0, size as u64, vk::MemoryMapFlags::empty()).map_err(|e| format!("diagnostic staging memory cannot be mapped ({e})"))?;
         let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
@@ -938,6 +979,76 @@ unsafe fn diagnostic_plane_copy(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::dmabuf::{Descriptor, Layer, Object, DRM_FORMAT_GR88, DRM_FORMAT_R8};
+
+    /// The DRM fourccs are passed through `super::vaapi_cuda`'s constants here.
+    fn r16() -> u32 {
+        super::super::vaapi_cuda::DRM_FORMAT_R16
+    }
+    fn gr1616() -> u32 {
+        super::super::vaapi_cuda::DRM_FORMAT_GR1616
+    }
+
+    #[test]
+    fn combined_format_maps_the_layer_pairs_ffmpeg_names() {
+        // FFmpeg's `vk_formats_list`: NV12 and P010, whose per-plane fallbacks are
+        // exactly the layer formats a split import used to create.
+        assert!(combined_format(&[DRM_FORMAT_R8, DRM_FORMAT_GR88]).unwrap() == vk::Format::G8_B8R8_2PLANE_420_UNORM);
+        assert!(combined_format(&[r16(), gr1616()]).unwrap() == vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);
+        // A single layer keeps its single-plane format unchanged.
+        assert!(combined_format(&[DRM_FORMAT_R8]).unwrap() == vk::Format::R8_UNORM);
+        assert!(combined_format(&[DRM_FORMAT_GR88]).unwrap() == vk::Format::R8G8_UNORM);
+        assert!(combined_format(&[r16()]).unwrap() == vk::Format::R16_UNORM);
+    }
+
+    #[test]
+    fn combined_format_refuses_what_it_cannot_name() {
+        assert!(combined_format(&[]).is_err(), "no layers");
+        assert!(combined_format(&[DRM_FORMAT_GR88, DRM_FORMAT_R8]).is_err(), "chroma first is not a surface");
+        assert!(combined_format(&[DRM_FORMAT_R8, r16()]).is_err(), "mixed depths");
+        assert!(combined_format(&[r16(), DRM_FORMAT_GR88]).is_err(), "mixed depths, other way");
+        assert!(combined_format(&[DRM_FORMAT_R8, DRM_FORMAT_GR88, DRM_FORMAT_R8]).is_err(), "three layers");
+        // RG88/RG1616 carry the chroma components in the other order (FFmpeg's
+        // vaapi table lists them as alternates): refused, never swapped silently.
+        let rg88 = u32::from_le_bytes(*b"RG88");
+        assert!(combined_format(&[DRM_FORMAT_R8, rg88]).is_err(), "RG88 chroma order is not read here");
+    }
+
+    /// The NUC iHD export (128x128 NV12, one object, modifier `0x0100_0000_0000_0002`):
+    /// luma at offset 0 / pitch 128, chroma at offset 16384 / pitch 128.
+    fn nuc_descriptor() -> Descriptor {
+        let mut descriptor = Descriptor { fourcc: u32::from_le_bytes(*b"NV12"), width: 128, height: 128, num_objects: 1, num_layers: 2, ..Default::default() };
+        descriptor.objects[0] = Object { fd: 7, size: 24576, drm_format_modifier: 0x0100_0000_0000_0002 };
+        descriptor.layers[0] = Layer { drm_format: DRM_FORMAT_R8, num_planes: 1, object_index: [0, 0, 0, 0], offset: [0, 0, 0, 0], pitch: [128, 0, 0, 0] };
+        descriptor.layers[1] = Layer { drm_format: DRM_FORMAT_GR88, num_planes: 1, object_index: [0, 0, 0, 0], offset: [16384, 0, 0, 0], pitch: [128, 0, 0, 0] };
+        descriptor
+    }
+
+    #[test]
+    fn the_nuc_descriptor_plans_one_combined_image_with_two_layouts() {
+        let descriptor = nuc_descriptor();
+        let plan = crate::dmabuf::combined_import(&descriptor).unwrap();
+        let layer_formats: Vec<u32> = descriptor.layers[..descriptor.num_layers as usize].iter().map(|layer| layer.drm_format).collect();
+        // One image: the combined format, the descriptor's modifier, the coded extent
+        // (plane 0; plane 1 is half of it, `layer_extent`), two plane layouts.
+        assert!(combined_format(&layer_formats).unwrap() == vk::Format::G8_B8R8_2PLANE_420_UNORM);
+        assert_eq!(plan.modifier, 0x0100_0000_0000_0002, "objects[0]'s modifier");
+        assert_eq!(plan.object_index, 0, "one object bound once at offset 0");
+        assert_eq!(plan.plane_count, 2);
+        assert_eq!(plan.planes[..2], [(0, 128), (16384, 128)]);
+        assert_eq!(layer_extent(0, 128, 128), (128, 128), "plane 0 extent is the image extent");
+        assert_eq!(layer_extent(1, 128, 128), (64, 64), "plane 1 extent is half, rounded up");
+        assert_eq!(layer_extent(0, 1919, 1081), (1919, 1081));
+        assert_eq!(layer_extent(1, 1919, 1081), (960, 541));
+        // The same descriptor, ten-bit depths, plans the other combined format.
+        let mut ten = nuc_descriptor();
+        ten.layers[0].drm_format = r16();
+        ten.layers[1].drm_format = gr1616();
+        let formats: Vec<u32> = ten.layers[..2].iter().map(|layer| layer.drm_format).collect();
+        assert!(combined_format(&formats).unwrap() == vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);
+    }
+
     #[test]
     fn import_device_stays_send_and_sync_for_its_arc() {
         // `SurfaceImports` and every `CachedImport` hold the device in an `Arc`, shared
