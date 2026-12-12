@@ -2024,8 +2024,13 @@ impl Session {
                 let (family, probe) = probed;
                 eprintln!("nightjar vk_decode probe: {}", probe.describe());
                 // Formats for the two modes; the probe's usage asks already include SAMPLED.
-                let found = match probe_formats(&instance_fns, physical, params, probe.decode_flags)
-                {
+                let found = match probe_formats(
+                    &instance,
+                    &instance_fns,
+                    physical,
+                    params,
+                    probe.decode_flags,
+                ) {
                     Ok(Some(found)) => found,
                     Ok(None) => {
                         eprintln!(
@@ -4084,6 +4089,35 @@ pub(super) unsafe fn format_optimal_features(
     }
 }
 
+/// One probed `VkVideoFormatPropertiesKHR` entry as a log line: format,
+/// type/tiling, usage, create flags, component mapping, and the format's
+/// optimal-tiling features — the full record per role, so a role-list
+/// divergence (a DPB-role entry the DST role lacks, or vice versa) or a
+/// feature the enum alone cannot show is visible in the probe log.
+/// Diagnostic only.
+///
+/// # Safety
+/// `physical` must belong to `instance`.
+pub(super) unsafe fn describe_video_format_entry(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    entry: &vk::VideoFormatPropertiesKHR<'_>,
+) -> String {
+    // SAFETY: Caller guarantees `physical` belongs to `instance`.
+    let features = unsafe { format_optimal_features(instance, physical, entry.format) };
+    format!(
+        "format={} type={} tiling={} usage=0x{:x} create_flags=0x{:x} \
+         mapping={} optimal_features=0x{:x}",
+        entry.format.as_raw(),
+        entry.image_type.as_raw(),
+        entry.image_tiling.as_raw(),
+        entry.image_usage_flags.as_raw(),
+        entry.image_create_flags.as_raw(),
+        describe_component_mapping(entry.component_mapping),
+        features.as_raw(),
+    )
+}
+
 /// A `VkComponentMapping` as `r/g/b/a` swizzle raw values, for the probe log.
 pub(super) fn describe_component_mapping(mapping: vk::ComponentMapping) -> String {
     format!(
@@ -4454,6 +4488,7 @@ unsafe fn video_formats_for_role(
 /// # Safety
 /// `physical` must belong to the instance behind `instance_fns`.
 unsafe fn probe_formats(
+    instance: &ash::Instance,
     instance_fns: &ash::khr::video_queue::InstanceFn,
     physical: vk::PhysicalDevice,
     params: &CodecParams,
@@ -4471,7 +4506,7 @@ unsafe fn probe_formats(
         let profile = profile
             .push_next(&mut usage_info)
             .push_next(&mut h264_profile);
-        probe_formats_for_profile(instance_fns, physical, &profile, decode_flags)
+        probe_formats_for_profile(instance, instance_fns, physical, &profile, decode_flags)
     }
 }
 
@@ -4537,8 +4572,10 @@ fn picture_image_shape(format: &vk::VideoFormatPropertiesKHR<'_>) -> bool {
 /// [`probe_formats`] for an already-built `profile` (the HEVC/AV1 sessions' open).
 ///
 /// # Safety
-/// `physical` must belong to the instance behind `instance_fns`.
+/// `physical` must belong to `instance` (and to the instance behind
+/// `instance_fns`).
 pub(super) unsafe fn probe_formats_for_profile(
+    instance: &ash::Instance,
     instance_fns: &ash::khr::video_queue::InstanceFn,
     physical: vk::PhysicalDevice,
     profile: &vk::VideoProfileInfoKHR<'_>,
@@ -4606,13 +4643,20 @@ pub(super) unsafe fn probe_formats_for_profile(
             {
                 // Per-role caps lists: the picked enums alone cannot show a
                 // role-list divergence (a DPB-role entry the DST role lacks,
-                // or vice versa), so print every probed format per role.
-                eprintln!(
-                    "nightjar vk_decode probe: DISTINCT caps dpb_formats={:?} \
-                     sampled_formats={:?}",
-                    dpb.iter().map(|f| f.format.as_raw()).collect::<Vec<_>>(),
-                    out.iter().map(|f| f.format.as_raw()).collect::<Vec<_>>()
-                );
+                // or vice versa), so print every probed entry per role in
+                // full (format, create flags, optimal features included).
+                for entry in &dpb {
+                    eprintln!(
+                        "nightjar vk_decode probe: DISTINCT dpb entry: {}",
+                        describe_video_format_entry(instance, physical, entry)
+                    );
+                }
+                for entry in &out {
+                    eprintln!(
+                        "nightjar vk_decode probe: DISTINCT output entry: {}",
+                        describe_video_format_entry(instance, physical, entry)
+                    );
+                }
                 eprintln!(
                     "nightjar vk_decode probe: DISTINCT picked dpb_format={} dpb_usage=0x{:x} \
                      dpb_mapping={} output_format={} output_usage=0x{:x} output_mapping={}",
@@ -4625,12 +4669,19 @@ pub(super) unsafe fn probe_formats_for_profile(
                 );
                 return Ok(Some((dpb_props, out_props, OutputMode::Distinct)));
             }
-            eprintln!(
-                "nightjar vk_decode probe: DISTINCT advertised but no sampled output format \
-                 (dpb formats: {:?}, sampled formats: {:?})",
-                dpb.iter().map(|f| f.format.as_raw()).collect::<Vec<_>>(),
-                out.iter().map(|f| f.format.as_raw()).collect::<Vec<_>>()
-            );
+            eprintln!("nightjar vk_decode probe: DISTINCT advertised but no sampled output format");
+            for entry in &dpb {
+                eprintln!(
+                    "nightjar vk_decode probe: DISTINCT dpb entry: {}",
+                    describe_video_format_entry(instance, physical, entry)
+                );
+            }
+            for entry in &out {
+                eprintln!(
+                    "nightjar vk_decode probe: DISTINCT output entry: {}",
+                    describe_video_format_entry(instance, physical, entry)
+                );
+            }
         }
         if coincide_cap {
             let sampled_formats = video_formats_for_role(
@@ -4641,6 +4692,12 @@ pub(super) unsafe fn probe_formats_for_profile(
                 "coincide",
             )?;
             if let Some(props) = pick_output(&sampled_formats, coincide_usage) {
+                for entry in &sampled_formats {
+                    eprintln!(
+                        "nightjar vk_decode probe: COINCIDE entry: {}",
+                        describe_video_format_entry(instance, physical, entry)
+                    );
+                }
                 eprintln!(
                     "nightjar vk_decode probe: COINCIDE picked format={} usage=0x{:x} \
                      mapping={}",

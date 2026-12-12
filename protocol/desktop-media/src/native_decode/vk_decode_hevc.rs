@@ -2382,6 +2382,7 @@ impl Session {
                     continue;
                 }
                 let found = match probe_formats_for_profile(
+                    &instance,
                     &instance_fns,
                     physical,
                     &profile,
