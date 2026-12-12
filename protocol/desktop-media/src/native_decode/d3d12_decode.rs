@@ -2022,7 +2022,7 @@ impl SubmittedFence {
 /// Depth of the staging bitstream ring: how many decode submits may be in
 /// flight (their buffers still being read by the GPU) before a submit must
 /// bounded-wait the buffer it is about to reuse.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const STAGING_RING_DEPTH: usize = 3;
 
 /// Pure confirmed-decode accounting for async submission: every acknowledged
