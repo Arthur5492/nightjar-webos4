@@ -12,8 +12,10 @@
 //! `DXVA_PicParams_HEVC` types at all (verified by grepping the vendored 0.62.2 sources), so the
 //! packed DXVA mirrors below are defined locally from the SDK `dxva.h` layout
 //! (`#[repr(C, packed(1))]`, matching its `#pragma pack(1)`). The sessions cover H.264
-//! (8-bit NV12), HEVC Main/Main10 and AV1 Profile 0 (NV12 at 8 bits, P010 at 10 bits);
-//! 12-bit and 10-bit H.264 refuse visibly at open (see [`decode_output_format`]).
+//! (8-bit NV12), HEVC Main/Main10 and AV1 Profile 0 (NV12 at 8 bits, P010 at 10 bits),
+//! plus packed 4:4:4 for HEVC Main/Main10-444 and AV1 Profile 1 (AYUV at 8 bits, Y410
+//! at 10 bits — there is no planar-444 DXGI texture format); 12-bit and 10-bit H.264
+//! refuse visibly at open (see [`decode_output_format`]).
 //!
 //! Presenter bridge: the D3D11 presenter path consumes
 //! `media::Frame::from_shared(d3d11::SharedFrame, …)`, and `SharedFrame` is D3D11VA-specific — it
@@ -1208,29 +1210,33 @@ fn set_u32_bit(bits: &mut u32, bit: u32, value: bool) {
     }
 }
 
-/// The AV1 open checks: this wave presents Profile-0 4:2:0 at 8 bits (NV12) or
-/// 10 bits (P010) only (`seq_profile != 0`, 12-bit and every other chroma refuse
-/// visibly), frame-id sequences refuse because `expectedFrameId` is not exposed by
-/// the parser, and the DPB is the fixed 8 reference slots plus the current picture's
-/// setup image. The full sequence parameters are kept as the session identity, so
-/// any sequence change refuses at decode instead of decoding into the open-time pools.
+/// The AV1 open checks: this wave presents Profile-0 4:2:0 and Profile-1 4:4:4 at
+/// 8 bits or 10 bits (420 as NV12/P010, 444 packed as AYUV/Y410), every other
+/// seq_profile/chroma combination and 12-bit refuse visibly, mono refuses, frame-id
+/// sequences refuse because `expectedFrameId` is not exposed by the parser, and the
+/// DPB is the fixed 8 reference slots plus the current picture's setup image. The
+/// full sequence parameters are kept as the session identity, so any sequence change
+/// refuses at decode instead of decoding into the open-time pools.
 #[cfg(any(windows, test))]
 fn av1_capacity(params: &Av1SeqParams) -> Result<usize> {
-    if params.seq_profile != 0 {
-        return Err(D3d12DecodeError::BadParams(
-            "only AV1 seq_profile 0 opens in this wave (profiles 1/2 need the 4:4:4/12-bit \
-             paths this session does not present)",
-        ));
-    }
     if params.bit_depth != 8 && params.bit_depth != 10 {
         return Err(D3d12DecodeError::BadParams(
-            "only 8-bit (NV12) and 10-bit (P010) AV1 open in this wave (12-bit AV1 \
+            "only 8-bit and 10-bit AV1 open in this wave (12-bit AV1 \
              refuses visibly, never downconverted)",
         ));
     }
-    if params.mono_chrome || !params.chroma_subsampling_x || !params.chroma_subsampling_y {
+    // Profile 0 is 4:2:0; Profile 1 is the packed 4:4:4 path (no subsampling). Any
+    // other pairing (Profile 0 at 444, Profile 1/2 at 420, 4:2:2, mono) refuses.
+    let is420_profile0 = params.seq_profile == 0
+        && params.chroma_subsampling_x
+        && params.chroma_subsampling_y;
+    let is444_profile1 = params.seq_profile == 1
+        && !params.chroma_subsampling_x
+        && !params.chroma_subsampling_y;
+    if params.mono_chrome || !(is420_profile0 || is444_profile1) {
         return Err(D3d12DecodeError::BadParams(
-            "only 4:2:0 AV1 opens in the D3D12VA session (mono and other chroma refuse here)",
+            "only AV1 seq_profile 0 4:2:0 or seq_profile 1 4:4:4 opens in the D3D12VA \
+             session (mono and every other seq_profile/chroma pairing refuses here)",
         ));
     }
     if params.max_frame_width == 0 || params.max_frame_height == 0 {
@@ -1746,39 +1752,64 @@ pub fn pack_av1_tiles(au: &[u8], info: &Av1PictureInfo) -> Result<PackedAv1Tiles
     Ok(PackedAv1Tiles { packed, tiles })
 }
 
-/// The `D3D12_VIDEO_DECODE_PROFILE_*` GUID for a codec/bit-depth pair, or `None` where this
-/// wave accepts no profile (H.264 is 8-bit 4:2:0 only here; HEVC Main/Main10 and AV1
-/// Profile 0 at 8 or 10 bits open; 12-bit and any 10-bit H.264 refuse visibly).
+/// The `D3D12_VIDEO_DECODE_PROFILE_*` GUID for a codec/bit-depth/chroma triple, or
+/// `None` where this wave accepts no profile (H.264 is 8-bit 4:2:0 only here; HEVC
+/// Main/Main10 and AV1 Profile 0 at 8 or 10 bits open for 4:2:0; HEVC Main-444 /
+/// Main10-444 and AV1 Profile 1 open for packed 4:4:4; 12-bit and any 10-bit H.264
+/// refuse visibly). Constant names are the pinned windows crate's
+/// (`D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN_444` / `_HEVC_MAIN10_444` /
+/// `_AV1_PROFILE1`, SDK `d3d12video.h`).
 #[cfg(windows)]
-pub fn decode_profile_guid(codec: Codec, bit_depth_luma: u8) -> Option<windows_core::GUID> {
+pub fn decode_profile_guid(
+    codec: Codec,
+    bit_depth_luma: u8,
+    chroma444: bool,
+) -> Option<windows_core::GUID> {
     use windows::Win32::Media::MediaFoundation as mf;
-    match (codec, bit_depth_luma) {
-        (Codec::H264, 8) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_H264),
-        (Codec::Hevc, 8) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN),
-        (Codec::Hevc, 10) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10),
-        (Codec::Av1, 8 | 10) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0),
+    match (codec, bit_depth_luma, chroma444) {
+        (Codec::H264, 8, false) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_H264),
+        (Codec::Hevc, 8, false) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN),
+        (Codec::Hevc, 10, false) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10),
+        (Codec::Hevc, 8, true) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN_444),
+        (Codec::Hevc, 10, true) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_444),
+        (Codec::Av1, 8 | 10, false) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0),
+        (Codec::Av1, 8 | 10, true) => Some(mf::D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE1),
         _ => None,
     }
 }
 
-/// `DXGI_FORMAT_NV12`'s value (the 8-bit output format), kept numeric so the format
-/// selection below stays pure.
+/// `DXGI_FORMAT_NV12`'s value (the 8-bit 4:2:0 output format), kept numeric so the
+/// format selection below stays pure.
 pub const DECODE_FORMAT_NV12: u32 = 103;
-/// `DXGI_FORMAT_P010`'s value (the 10-bit output format), kept numeric so the format
-/// selection below stays pure.
+/// `DXGI_FORMAT_P010`'s value (the 10-bit 4:2:0 output format), kept numeric so the
+/// format selection below stays pure.
 pub const DECODE_FORMAT_P010: u32 = 104;
+/// `DXGI_FORMAT_AYUV`'s value (the 8-bit packed 4:4:4 output format; there is no
+/// planar-444 DXGI texture format), kept numeric so format selection stays pure.
+pub const DECODE_FORMAT_AYUV: u32 = 100;
+/// `DXGI_FORMAT_Y410`'s value (the 10-bit packed 4:4:4 output format), kept numeric
+/// so the format selection below stays pure. The 16-bit packed format (Y416, 102)
+/// is out of scope and refuses.
+pub const DECODE_FORMAT_Y410: u32 = 101;
 
-/// The pure output-format selection for a session: 8-bit NV12 for every codec this wave
-/// opens, 10-bit P010 for HEVC Main10 and AV1 Profile 0 only. Everything else — 12-bit
-/// HEVC/AV1, any 10-bit H.264, other depths — refuses visibly: there is no downconvert
-/// path, so a heap must never be created in a format the presenter cannot show. Pure.
-pub fn decode_output_format(codec: Codec, bit_depth_luma: u8) -> Result<u32> {
-    match (codec, bit_depth_luma) {
-        (Codec::H264, 8) | (Codec::Hevc, 8) | (Codec::Av1, 8) => Ok(DECODE_FORMAT_NV12),
-        (Codec::Hevc, 10) | (Codec::Av1, 10) => Ok(DECODE_FORMAT_P010),
+/// The pure output-format selection for a session: 8-bit NV12 for every codec this
+/// wave opens at 4:2:0, 10-bit P010 for HEVC Main10 and AV1 Profile 0, and packed
+/// AYUV (8-bit) / Y410 (10-bit) for HEVC 444 and AV1 Profile 1. Everything else —
+/// 12-bit HEVC/AV1, any 10-bit or 4:4:4 H.264, other depths — refuses visibly: there
+/// is no downconvert path, so a heap must never be created in a format the presenter
+/// cannot show. Pure.
+pub fn decode_output_format(codec: Codec, bit_depth_luma: u8, chroma444: bool) -> Result<u32> {
+    match (codec, bit_depth_luma, chroma444) {
+        (Codec::H264, 8, false) | (Codec::Hevc, 8, false) | (Codec::Av1, 8, false) => {
+            Ok(DECODE_FORMAT_NV12)
+        }
+        (Codec::Hevc, 10, false) | (Codec::Av1, 10, false) => Ok(DECODE_FORMAT_P010),
+        (Codec::Hevc, 8, true) | (Codec::Av1, 8, true) => Ok(DECODE_FORMAT_AYUV),
+        (Codec::Hevc, 10, true) | (Codec::Av1, 10, true) => Ok(DECODE_FORMAT_Y410),
         _ => Err(D3d12DecodeError::BadParams(
-            "no D3D12VA output format for this codec/bit-depth (only 8-bit NV12 and \
-             HEVC/AV1 10-bit P010 open; 12-bit and 10-bit H.264 refuse visibly)",
+            "no D3D12VA output format for this codec/bit-depth/chroma (only 8-bit NV12, \
+             HEVC/AV1 10-bit P010 and packed 4:4:4 AYUV/Y410 open; 12-bit and 10-bit \
+             or 4:4:4 H.264 refuse visibly)",
         )),
     }
 }
@@ -2685,18 +2716,21 @@ mod session_impl {
     }
 
     /// The HEVC open checks: 4:2:0 frame pictures at 8 bits (NV12) or 10 bits
-    /// (Main10/P010) this wave (12-bit and mismatched luma/chroma depths refuse
-    /// visibly), a usable coded extent, and the SPS DPB bound — the highest sub-layer's
+    /// (Main10/P010), and packed 4:4:4 (`chroma_format_idc == 3`; 2 is 4:2:2 and
+    /// stays refused) at 8 bits (Main-444/AYUV) or 10 bits (Main10-444/Y410), this
+    /// wave (12-bit and mismatched luma/chroma depths refuse visibly), a usable
+    /// coded extent, and the SPS DPB bound — the highest sub-layer's
     /// `sps_max_dec_pic_buffering_minus1` plus one, which must fit the DXVA 16-slot
     /// surface-index range. The full `HevcParams` is kept in the state so a same-id SPS
     /// redefinition (size, bound, depth or chroma) refuses at decode instead of decoding
     /// into the open-time pools. `scaling_list_data` and tile data are expressed by the
     /// picture-parameter/qmatrix builders.
     fn hevc_capacity(params: &HevcParams) -> Result<usize> {
-        if params.chroma_format_idc != 1 || params.separate_colour_plane_flag {
+        if !matches!(params.chroma_format_idc, 1 | 3) || params.separate_colour_plane_flag {
             return Err(D3d12DecodeError::BadParams(
-                "only 4:2:0 HEVC without separate colour planes opens in the D3D12VA \
-                 session (other chroma refuses here, never copied)",
+                "only 4:2:0 or packed 4:4:4 HEVC without separate colour planes opens \
+                 in the D3D12VA session (mono, 4:2:2 and other chroma refuse here, \
+                 never copied)",
             ));
         }
         if params.bit_depth_luma_minus8 != 0 && params.bit_depth_luma_minus8 != 2
@@ -2755,11 +2789,13 @@ mod session_impl {
                 bottom_poc_by_slot: vec![None; capacity],
                 poisoned: false,
             };
-            let format =
-                DXGI_FORMAT(decode_output_format(params.codec, params.bit_depth_luma)? as i32);
-            let profile = decode_profile_guid(params.codec, params.bit_depth_luma).ok_or(
-                D3d12DecodeError::BadParams("no D3D12 decode profile for these parameters"),
-            )?;
+            let format = DXGI_FORMAT(
+                decode_output_format(params.codec, params.bit_depth_luma, false)? as i32,
+            );
+            let profile = decode_profile_guid(params.codec, params.bit_depth_luma, false)
+                .ok_or(D3d12DecodeError::BadParams(
+                    "no D3D12 decode profile for these parameters",
+                ))?;
             Self::open_with_plan(
                 device,
                 OpenPlan {
@@ -2775,17 +2811,19 @@ mod session_impl {
         }
 
         /// Opens an HEVC session on `device`: 8-bit Main (NV12) or 10-bit Main10
-        /// (P010) this wave (the profile GUID and heap format come from the parsed
-        /// depth), with the SPS DPB bound as the pool size and the parsed SPS/PPS
-        /// kept as the session identity.
+        /// (P010) at 4:2:0, and packed 4:4:4 as AYUV/Y410, this wave (the profile
+        /// GUID and heap format come from the parsed depth and chroma), with the
+        /// SPS DPB bound as the pool size and the parsed SPS/PPS kept as the
+        /// session identity.
         pub fn open_on_device_hevc(device: ID3D12Device, params: &HevcParams) -> Result<Self> {
             let capacity = hevc_capacity(params)?;
             let bit_depth = params
                 .bit_depth_luma_minus8
                 .checked_add(8)
                 .ok_or(D3d12DecodeError::Overflow)?;
-            let format = DXGI_FORMAT(decode_output_format(Codec::Hevc, bit_depth)? as i32);
-            let profile = decode_profile_guid(Codec::Hevc, bit_depth).ok_or(
+            let chroma444 = params.chroma_format_idc == 3;
+            let format = DXGI_FORMAT(decode_output_format(Codec::Hevc, bit_depth, chroma444)? as i32);
+            let profile = decode_profile_guid(Codec::Hevc, bit_depth, chroma444).ok_or(
                 D3d12DecodeError::BadParams("no D3D12 decode profile for these HEVC parameters"),
             )?;
             Self::open_with_plan(
@@ -2813,16 +2851,21 @@ mod session_impl {
         }
 
         /// Opens an AV1 session on `device`: Profile 0 4:2:0 at 8 bits (NV12) or
-        /// 10 bits (P010) this wave (the profile GUID and heap format come from the
-        /// parsed depth), with the fixed 8-reference-plus-setup DPB and the sequence
-        /// header kept as the session identity.
+        /// 10 bits (P010), and Profile 1 packed 4:4:4 as AYUV/Y410, this wave (the
+        /// profile GUID and heap format come from the parsed depth and chroma),
+        /// with the fixed 8-reference-plus-setup DPB and the sequence header kept
+        /// as the session identity.
         pub fn open_on_device_av1(device: ID3D12Device, params: &Av1SeqParams) -> Result<Self> {
             let capacity = av1_capacity(params)?;
-            let format =
-                DXGI_FORMAT(decode_output_format(Codec::Av1, params.bit_depth as u8)? as i32);
-            let profile = decode_profile_guid(Codec::Av1, params.bit_depth as u8).ok_or(
-                D3d12DecodeError::BadParams("no D3D12 decode profile for these AV1 parameters"),
-            )?;
+            let chroma444 =
+                params.seq_profile == 1 && !params.chroma_subsampling_x && !params.chroma_subsampling_y;
+            let format = DXGI_FORMAT(
+                decode_output_format(Codec::Av1, params.bit_depth as u8, chroma444)? as i32,
+            );
+            let profile = decode_profile_guid(Codec::Av1, params.bit_depth as u8, chroma444)
+                .ok_or(D3d12DecodeError::BadParams(
+                    "no D3D12 decode profile for these AV1 parameters",
+                ))?;
             Self::open_with_plan(
                 device,
                 OpenPlan {
@@ -4586,6 +4629,34 @@ mod session_impl {
                 hevc_capacity(&mismatched).is_err(),
                 "luma/chroma depth mismatch refuses (no single heap format)"
             );
+            // Packed 4:4:4 (chroma_format_idc 3) opens at both depths; 4:2:2 (2),
+            // mono (0) and separate colour planes refuse.
+            for depth_minus8 in [0u8, 2] {
+                let mut packed444 = info.params.clone();
+                packed444.chroma_format_idc = 3;
+                packed444.bit_depth_luma_minus8 = depth_minus8;
+                packed444.bit_depth_chroma_minus8 = depth_minus8;
+                assert!(
+                    hevc_capacity(&packed444).is_ok(),
+                    "HEVC packed 4:4:4 at {} bits opens (AYUV/Y410)",
+                    depth_minus8 + 8
+                );
+            }
+            for chroma in [0u8, 2] {
+                let mut refused = info.params.clone();
+                refused.chroma_format_idc = chroma;
+                assert!(
+                    hevc_capacity(&refused).is_err(),
+                    "HEVC chroma_format_idc {chroma} refuses (mono/4:2:2 stay refused)"
+                );
+            }
+            let mut separate = info.params.clone();
+            separate.chroma_format_idc = 3;
+            separate.separate_colour_plane_flag = true;
+            assert!(
+                hevc_capacity(&separate).is_err(),
+                "separate colour planes refuse even at 4:4:4"
+            );
         }
 
         /// NEVER RUN on this host (see the H.264 gate): the AV1 equivalent for the
@@ -5230,6 +5301,12 @@ mod tests {
         assert!(
             sizing.check(&other_chroma.params).is_err(),
             "chroma changed"
+        );
+        let mut chroma444 = info.clone();
+        chroma444.params.chroma_format_idc = 3;
+        assert!(
+            sizing.check(&chroma444.params).is_err(),
+            "4:2:0 -> 4:4:4 at the same ids refuses (the heap format differs)"
         );
         let mut other_codec = info;
         other_codec.params.codec = Codec::Hevc;
@@ -5918,12 +5995,40 @@ mod tests {
         let pictures = av1_clip_pictures();
         let params = &pictures[0].1.params;
         assert!(av1_capacity(params).is_ok(), "the bundled clip opens");
-        let mut profile1 = params.clone();
-        profile1.seq_profile = 1;
+        // Profile 1 at 4:2:0 (the bundled params' subsampling) is not a pairing
+        // this session presents: it refuses. Profile 1 at 4:4:4 opens packed.
+        let mut profile1_420 = params.clone();
+        profile1_420.seq_profile = 1;
         assert!(matches!(
-            av1_capacity(&profile1),
+            av1_capacity(&profile1_420),
             Err(D3d12DecodeError::BadParams(reason)) if reason.contains("seq_profile")
         ));
+        for depth in [8u32, 10] {
+            let mut profile1_444 = params.clone();
+            profile1_444.seq_profile = 1;
+            profile1_444.chroma_subsampling_x = false;
+            profile1_444.chroma_subsampling_y = false;
+            profile1_444.bit_depth = depth;
+            assert!(
+                av1_capacity(&profile1_444).is_ok(),
+                "AV1 Profile 1 packed 4:4:4 at {depth} bits opens (AYUV/Y410)"
+            );
+        }
+        let mut profile0_444 = params.clone();
+        profile0_444.chroma_subsampling_x = false;
+        profile0_444.chroma_subsampling_y = false;
+        assert!(
+            av1_capacity(&profile0_444).is_err(),
+            "AV1 Profile 0 at 4:4:4 refuses (no such profile pairing)"
+        );
+        let mut subsampled_422 = params.clone();
+        subsampled_422.seq_profile = 1;
+        subsampled_422.chroma_subsampling_x = true;
+        subsampled_422.chroma_subsampling_y = false;
+        assert!(
+            av1_capacity(&subsampled_422).is_err(),
+            "AV1 4:2:2 refuses (packed 4:4:4 only)"
+        );
         let mut ten_bit = params.clone();
         ten_bit.bit_depth = 10;
         assert!(
@@ -6211,45 +6316,73 @@ mod tests {
     #[test]
     fn decode_output_format_selects_nv12_or_p010_and_refuses_the_rest() {
         assert_eq!(
-            decode_output_format(Codec::H264, 8).ok(),
+            decode_output_format(Codec::H264, 8, false).ok(),
             Some(103),
             "H.264 8-bit"
         );
         assert_eq!(
-            decode_output_format(Codec::Hevc, 8).ok(),
+            decode_output_format(Codec::Hevc, 8, false).ok(),
             Some(103),
             "HEVC 8-bit"
         );
         assert_eq!(
-            decode_output_format(Codec::Av1, 8).ok(),
+            decode_output_format(Codec::Av1, 8, false).ok(),
             Some(103),
             "AV1 8-bit"
         );
         assert_eq!(
-            decode_output_format(Codec::Hevc, 10).ok(),
+            decode_output_format(Codec::Hevc, 10, false).ok(),
             Some(104),
             "HEVC 10-bit"
         );
         assert_eq!(
-            decode_output_format(Codec::Av1, 10).ok(),
+            decode_output_format(Codec::Av1, 10, false).ok(),
             Some(104),
             "AV1 10-bit"
         );
-        for (codec, depth) in [
-            (Codec::H264, 10),
-            (Codec::Hevc, 12),
-            (Codec::Av1, 12),
-            (Codec::H264, 12),
-            (Codec::Hevc, 9),
-            (Codec::Av1, 0),
+        // Packed 4:4:4: AYUV at 8 bits, Y410 at 10 bits, HEVC and AV1 Profile 1 only.
+        assert_eq!(
+            decode_output_format(Codec::Hevc, 8, true).ok(),
+            Some(100),
+            "HEVC packed 4:4:4 8-bit is AYUV"
+        );
+        assert_eq!(
+            decode_output_format(Codec::Av1, 8, true).ok(),
+            Some(100),
+            "AV1 Profile 1 8-bit is AYUV"
+        );
+        assert_eq!(
+            decode_output_format(Codec::Hevc, 10, true).ok(),
+            Some(101),
+            "HEVC packed 4:4:4 10-bit is Y410"
+        );
+        assert_eq!(
+            decode_output_format(Codec::Av1, 10, true).ok(),
+            Some(101),
+            "AV1 Profile 1 10-bit is Y410"
+        );
+        for (codec, depth, chroma444) in [
+            (Codec::H264, 10, false),
+            (Codec::Hevc, 12, false),
+            (Codec::Av1, 12, false),
+            (Codec::H264, 12, false),
+            (Codec::Hevc, 9, false),
+            (Codec::Av1, 0, false),
+            (Codec::H264, 8, true),
+            (Codec::H264, 10, true),
+            (Codec::Hevc, 12, true),
+            (Codec::Av1, 12, true),
+            (Codec::Hevc, 16, true),
         ] {
             assert!(
-                decode_output_format(codec, depth).is_err(),
-                "{codec:?} {depth}-bit refuses visibly (no downconvert)"
+                decode_output_format(codec, depth, chroma444).is_err(),
+                "{codec:?} {depth}-bit 444={chroma444} refuses visibly (no downconvert)"
             );
         }
         assert_eq!(DECODE_FORMAT_NV12, 103);
         assert_eq!(DECODE_FORMAT_P010, 104);
+        assert_eq!(DECODE_FORMAT_AYUV, 100);
+        assert_eq!(DECODE_FORMAT_Y410, 101);
     }
 
     #[cfg(windows)]
@@ -6257,45 +6390,77 @@ mod tests {
     fn decode_profile_guid_mappings() {
         use windows::Win32::Media::MediaFoundation as mf;
         assert_eq!(
-            decode_profile_guid(Codec::H264, 8),
+            decode_profile_guid(Codec::H264, 8, false),
             Some(mf::D3D12_VIDEO_DECODE_PROFILE_H264)
         );
         assert_eq!(
-            decode_profile_guid(Codec::Hevc, 8),
+            decode_profile_guid(Codec::Hevc, 8, false),
             Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN)
         );
         assert_eq!(
-            decode_profile_guid(Codec::Hevc, 10),
+            decode_profile_guid(Codec::Hevc, 10, false),
             Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10)
         );
         assert_eq!(
-            decode_profile_guid(Codec::H264, 10),
+            decode_profile_guid(Codec::H264, 10, false),
             None,
             "Phase 3 is 8-bit H.264 only"
         );
         assert_eq!(
-            decode_profile_guid(Codec::Av1, 8),
+            decode_profile_guid(Codec::Av1, 8, false),
             Some(mf::D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0)
         );
         assert_eq!(
-            decode_profile_guid(Codec::Av1, 10),
+            decode_profile_guid(Codec::Av1, 10, false),
             Some(mf::D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE0),
             "10-bit Profile 0 keeps the PROFILE0 GUID (the heap carries P010)"
         );
+        // Packed 4:4:4 GUIDs (windows crate const names verified against
+        // d3d12video.h: HEVC_MAIN_444 / HEVC_MAIN10_444 / AV1_PROFILE1).
         assert_eq!(
-            decode_profile_guid(Codec::Av1, 12),
+            decode_profile_guid(Codec::Hevc, 8, true),
+            Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN_444)
+        );
+        assert_eq!(
+            decode_profile_guid(Codec::Hevc, 10, true),
+            Some(mf::D3D12_VIDEO_DECODE_PROFILE_HEVC_MAIN10_444)
+        );
+        assert_eq!(
+            decode_profile_guid(Codec::Av1, 8, true),
+            Some(mf::D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE1)
+        );
+        assert_eq!(
+            decode_profile_guid(Codec::Av1, 10, true),
+            Some(mf::D3D12_VIDEO_DECODE_PROFILE_AV1_PROFILE1)
+        );
+        assert_eq!(
+            decode_profile_guid(Codec::H264, 8, true),
+            None,
+            "no packed 4:4:4 H.264 D3D12VA profile is in scope"
+        );
+        assert_eq!(
+            decode_profile_guid(Codec::Av1, 12, false),
             None,
             "12-bit AV1 refuses"
         );
         assert_eq!(
-            decode_profile_guid(Codec::Hevc, 12),
+            decode_profile_guid(Codec::Hevc, 12, false),
             None,
             "12-bit HEVC refuses"
         );
+        assert_eq!(
+            decode_profile_guid(Codec::Hevc, 12, true),
+            None,
+            "12-bit 4:4:4 HEVC refuses (Y416 is out of scope)"
+        );
         // The pure format values are the pinned DXGI enums' numbers.
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_Y410,
+        };
         assert_eq!(DECODE_FORMAT_NV12, DXGI_FORMAT_NV12.0 as u32);
         assert_eq!(DECODE_FORMAT_P010, DXGI_FORMAT_P010.0 as u32);
+        assert_eq!(DECODE_FORMAT_AYUV, DXGI_FORMAT_AYUV.0 as u32);
+        assert_eq!(DECODE_FORMAT_Y410, DXGI_FORMAT_Y410.0 as u32);
         assert_eq!(
             mf::D3D12_VIDEO_DECODE_CONFIGURATION_FLAG_REFERENCE_ONLY_ALLOCATIONS_REQUIRED.0,
             REFERENCE_ONLY_ALLOCATIONS_REQUIRED,
