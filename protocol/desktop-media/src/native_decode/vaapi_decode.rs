@@ -369,6 +369,37 @@ pub fn config_create_attribs(rt_format_mask: u32) -> Vec<VaConfigAttrib> {
     }]
 }
 
+/// One way of opening a `/dev/dri/renderD*` node for libva (the access-mode
+/// half of `O_RDWR` / `O_RDONLY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderNodeOpenMode {
+    /// `O_RDWR`: read+write, the mode the proven plain-C reproducer opens
+    /// `/dev/dri/renderD128` with.
+    ReadWrite,
+    /// `O_RDONLY`: read-only.
+    ReadOnly,
+}
+
+/// The open modes a render node is tried with, in order: a session
+/// (`write_required`) gets read+write only — its fd must stay usable for the
+/// GEM allocations the driver performs inside `vaCreateContext`
+/// (`CodecHalInit` on iHD), which a read-only fd refuses with
+/// `VA_STATUS_ERROR_ALLOCATION_FAILED` (0x2) even though display creation,
+/// initialization, queries and surface creation all succeed on it (the NUC
+/// failure this matches the C reproducer's `O_RDWR` against). The probe,
+/// which only initializes and queries before terminating, tries read+write
+/// first and may fall back to read-only so the listing still answers on a
+/// host where the node is not writable (the session open then refuses
+/// visibly instead of failing obscurely at context creation). Pure so the
+/// policy tests on any host.
+pub fn render_node_open_modes(write_required: bool) -> &'static [RenderNodeOpenMode] {
+    if write_required {
+        &[RenderNodeOpenMode::ReadWrite]
+    } else {
+        &[RenderNodeOpenMode::ReadWrite, RenderNodeOpenMode::ReadOnly]
+    }
+}
+
 /// `VAPictureH264` (va.h). `VA_PADDING_LOW` is 4.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1996,13 +2027,42 @@ mod linux {
         pub vendor: String,
     }
 
+    /// Opens render node `path` in the modes [`render_node_open_modes`] lists
+    /// for `write_required` (session: read+write only, matching the proven C
+    /// reproducer's `O_RDWR`; probe: read+write, then read-only), every one
+    /// `O_CLOEXEC` so the fd never leaks into a child. The last failure is
+    /// the typed refusal, naming the mode that failed.
+    pub(super) fn open_render_node(path: &str, write_required: bool) -> Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut last_error: Option<(RenderNodeOpenMode, std::io::Error)> = None;
+        for mode in render_node_open_modes(write_required) {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).custom_flags(libc::O_CLOEXEC);
+            if *mode == RenderNodeOpenMode::ReadWrite {
+                options.write(true);
+            }
+            match options.open(path) {
+                Ok(file) => return Ok(file),
+                Err(error) => last_error = Some((*mode, error)),
+            }
+        }
+        match last_error {
+            Some((RenderNodeOpenMode::ReadWrite, error)) => unsupported(format!(
+                "cannot open {path} read-write (VA-API sessions need a writable render node): {error}"
+            )),
+            Some((RenderNodeOpenMode::ReadOnly, error)) => {
+                unsupported(format!("cannot open {path} read-only: {error}"))
+            }
+            None => unsupported(format!("cannot open {path}")),
+        }
+    }
+
     /// Opens one render node's VA display, initializes it, and answers whether it
     /// offers `codec` VLD decode (see [`probe_offers`]); the display is terminated
     /// before returning. Any failure is the typed refusal the rung logs.
     pub fn probe_device(path: &str, codec: Codec) -> Result<ProbeInfo> {
         let fns = libva_fns()?;
-        let file = std::fs::File::open(path)
-            .map_err(|e| VaapiDecodeError::Unsupported(format!("cannot open {path}: {e}")))?;
+        let file = open_render_node(path, false)?;
         use std::os::unix::io::AsRawFd;
         // SAFETY: `file` stays open for the whole probe; libva dups/owns its use of the fd.
         let display = unsafe { (fns.get_display_drm)(file.as_raw_fd()) };
@@ -2432,8 +2492,7 @@ mod linux {
         /// failure refuses visibly with what was missing.
         pub fn open(path: &str, params: VaSessionParams) -> Result<Self> {
             let fns = libva_fns()?;
-            let file = std::fs::File::open(path)
-                .map_err(|e| VaapiDecodeError::Unsupported(format!("cannot open {path}: {e}")))?;
+            let file = open_render_node(path, true)?;
             use std::os::unix::io::AsRawFd;
             // SAFETY: `file` is kept in the session for its whole life (see Inner).
             let display = unsafe { (fns.get_display_drm)(file.as_raw_fd()) };
@@ -3416,6 +3475,29 @@ mod tests {
         );
     }
 
+    /// Regression (NUC, Intel iHD): `vaCreateContext` returned 0x2
+    /// (`VA_STATUS_ERROR_ALLOCATION_FAILED`) from arguments identical to a
+    /// plain-C reproducer's, while every earlier call (display, initialize,
+    /// queries, `vaCreateSurfaces`) succeeded. The one divergence left was
+    /// the fd mode: Rust opened the render node with `File::open`
+    /// (read-only), C with `O_RDWR` — GEM allocation inside context creation
+    /// needs the writable fd. A session therefore tries read+write only;
+    /// the probe (initialize + queries + terminate, no allocation) may fall
+    /// back to read-only.
+    #[test]
+    fn render_node_open_modes_require_read_write_for_sessions() {
+        assert_eq!(
+            render_node_open_modes(true),
+            &[RenderNodeOpenMode::ReadWrite],
+            "session fd is O_RDWR like the proven C reproducer, never read-only"
+        );
+        assert_eq!(
+            render_node_open_modes(false),
+            &[RenderNodeOpenMode::ReadWrite, RenderNodeOpenMode::ReadOnly],
+            "probe tries O_RDWR first and may fall back to read-only listing"
+        );
+    }
+
     /// Regression (NUC, Intel iHD): `vaCreateContext` returned 0x2 from
     /// arguments that looked identical to a plain C reproducer's, while the
     /// C array — `[{type=1, flags=0, value.type=1, value.i=VA_FOURCC_NV12}]`
@@ -3802,6 +3884,32 @@ mod linux_gpu_tests {
             .collect();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(paths, expected);
+    }
+
+    /// Regression (NUC, Intel iHD): the session's render-node fd must be
+    /// opened read+write (`O_RDWR`, as in the proven plain-C reproducer) —
+    /// the previous `File::open` read-only fd let display creation,
+    /// initialization and surface creation succeed but made
+    /// `vaCreateContext` return 0x2. No device is touched: a temp file
+    /// stands in for the node and the live fd's access mode is read back
+    /// with `F_GETFL`.
+    #[test]
+    fn session_render_node_fd_is_read_write() {
+        use std::os::unix::io::AsRawFd;
+        let path =
+            std::env::temp_dir().join(format!("nightjar-vaapi-fdmode-{}", std::process::id()));
+        let path = path.to_string_lossy().into_owned();
+        std::fs::write(&path, []).expect("temp node file");
+        let file = super::linux::open_render_node(&path, true).expect("session-mode open");
+        // SAFETY: `file` is a live fd we own; `flags` outlives the call.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        let _ = std::fs::remove_file(&path);
+        assert_ne!(flags, -1, "F_GETFL on the opened fd");
+        assert_eq!(
+            flags & libc::O_ACCMODE,
+            libc::O_RDWR,
+            "session open must be read+write (O_RDWR), not File::open's read-only"
+        );
     }
 
     /// Regression (NUC, Debian libva 2.22): `vaGetDisplayDRM` must resolve
