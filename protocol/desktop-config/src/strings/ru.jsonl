@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "Не удалось изменить звук ПК: {}"]
 ["The PC’s audio settings could not be read", "Не удалось прочитать настройки звука ПК"]
 ["Nightjar {} is available.", "Доступен Nightjar {}."]
+["You’re using version {}.", "Сейчас установлена версия {}."]
 ["Open download page", "Открыть страницу загрузки"]
 ["Not now", "Не сейчас"]
 ["Update now", "Обновить сейчас"]
@@ -2155,4 +2156,3 @@
 ["Windows or Linux keeps this combination.", "Это сочетание занято Windows или Linux."]
 ["pmset could not put this Mac to sleep.", "pmset не смог перевести этот Mac в режим сна."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "Не видно в этой сети? Проверьте, что оба устройства находятся в одной сети, или добавьте ПК по адресу."]
-["You’re using version {}.", "Сейчас установлена версия {}."]

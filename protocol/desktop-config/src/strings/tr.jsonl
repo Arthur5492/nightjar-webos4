@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "PC sesi değiştirilemedi: {}"]
 ["The PC’s audio settings could not be read", "Bilgisayarın ses ayarları okunamadı"]
 ["Nightjar {} is available.", "Nightjar {} kullanılabilir."]
+["You’re using version {}.", "{} sürümünü kullanıyorsunuz."]
 ["Open download page", "İndirme sayfasını aç"]
 ["Not now", "Şimdi değil"]
 ["Update now", "Şimdi güncelle"]
@@ -2155,4 +2156,3 @@
 ["Windows or Linux keeps this combination.", "Bu kombinasyon Windows veya Linux’a ayrılmıştır."]
 ["pmset could not put this Mac to sleep.", "pmset bu Mac’i uyku moduna geçiremedi."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "Bu ağda görünmüyor mu? İki cihazın da aynı ağda olduğunu kontrol edin veya bilgisayarı adresiyle ekleyin."]
-["You’re using version {}.", "{} sürümünü kullanıyorsunuz."]

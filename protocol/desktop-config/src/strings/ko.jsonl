@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "PC 오디오를 변경하지 못했습니다: {}"]
 ["The PC’s audio settings could not be read", "PC의 오디오 설정을 읽을 수 없습니다"]
 ["Nightjar {} is available.", "Nightjar {}을(를) 사용할 수 있습니다."]
+["You’re using version {}.", "현재 버전은 {}입니다."]
 ["Open download page", "다운로드 페이지 열기"]
 ["Not now", "나중에"]
 ["Update now", "지금 업데이트"]
@@ -2155,4 +2156,3 @@
 ["Windows or Linux keeps this combination.", "이 조합은 Windows 또는 Linux가 사용합니다."]
 ["pmset could not put this Mac to sleep.", "pmset이 이 Mac을 잠자기 모드로 전환할 수 없습니다."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "이 네트워크에서 보이지 않나요? 두 기기가 같은 네트워크에 있는지 확인하거나 주소를 입력해 PC를 추가하세요."]
-["You’re using version {}.", "현재 버전은 {}입니다."]

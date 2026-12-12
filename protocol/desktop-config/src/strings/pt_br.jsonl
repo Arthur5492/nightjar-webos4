@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "Não foi possível alterar o áudio do PC: {}"]
 ["The PC’s audio settings could not be read", "Não foi possível ler as configurações de áudio do PC"]
 ["Nightjar {} is available.", "O Nightjar {} está disponível."]
+["You’re using version {}.", "Você está usando a versão {}."]
 ["Open download page", "Abrir página de download"]
 ["Not now", "Agora não"]
 ["Update now", "Atualizar agora"]
@@ -2155,4 +2156,3 @@
 ["Windows or Linux keeps this combination.", "O Windows ou o Linux reserva esta combinação."]
 ["pmset could not put this Mac to sleep.", "O pmset não conseguiu suspender este Mac."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "Não aparece nesta rede? Verifique se ambos os dispositivos estão na mesma rede ou adicione o PC pelo endereço."]
-["You’re using version {}.", "Você está usando a versão {}."]

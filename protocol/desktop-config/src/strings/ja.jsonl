@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "PC の音声を変更できませんでした: {}"]
 ["The PC’s audio settings could not be read", "PCのオーディオ設定を読み取れませんでした"]
 ["Nightjar {} is available.", "Nightjar {}が利用可能です。"]
+["You’re using version {}.", "現在のバージョンは {} です。"]
 ["Open download page", "ダウンロードページを開く"]
 ["Not now", "後で"]
 ["Update now", "今すぐ更新"]
@@ -2155,4 +2156,3 @@
 ["Windows or Linux keeps this combination.", "この組み合わせはWindowsまたはLinuxが使用します。"]
 ["pmset could not put this Mac to sleep.", "pmset はこの Mac をスリープできませんでした。"]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "このネットワークに表示されませんか？両方のデバイスが同じネットワーク上にあるか確認するか、PC のアドレスを入力して PC を追加してください。"]
-["You’re using version {}.", "現在のバージョンは {} です。"]

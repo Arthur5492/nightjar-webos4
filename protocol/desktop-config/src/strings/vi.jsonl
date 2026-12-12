@@ -733,6 +733,7 @@
 ["Could not change the PC’s audio: {}", "Không thể thay đổi âm thanh của PC: {}"]
 ["The PC’s audio settings could not be read", "Không đọc được cài đặt âm thanh của PC"]
 ["Nightjar {} is available.", "Đã có Nightjar {}."]
+["You’re using version {}.", "Bạn đang dùng phiên bản {}."]
 ["Open download page", "Mở trang tải xuống"]
 ["Not now", "Để sau"]
 ["Update now", "Cập nhật ngay"]
@@ -2155,4 +2156,3 @@
 ["Windows or Linux keeps this combination.", "Windows hoặc Linux giữ tổ hợp này."]
 ["pmset could not put this Mac to sleep.", "pmset không thể cho máy Mac này ngủ."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "Không thấy trên mạng này? Kiểm tra xem cả hai thiết bị có ở cùng một mạng không, hoặc thêm PC bằng địa chỉ."]
-["You’re using version {}.", "Bạn đang dùng phiên bản {}."]
