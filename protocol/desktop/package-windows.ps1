@@ -189,9 +189,10 @@ Copy-Item (Join-Path $PSScriptRoot 'assets\Figtree-OFL.txt') $nightjarLicences
 foreach ($notice in 'pyrowave_notices.txt', 'NOTICE-FSR1.txt', 'NOTICE-SGSR1.txt') {
     Copy-Item (Join-Path $clientRoot "app\src\main\assets\$notice") $nightjarLicences
 }
-# The decode-only FFmpeg's (LGPL, with the source offer) and dav1d's (BSD) licences, from the prefix.
+# The decode-only FFmpeg's (LGPL, with the source offer), dav1d's (BSD) and libde265's
+# (LGPLv3, statically linked, with its source note) licences, from the prefix.
 if ($FfmpegDir) {
-    foreach ($licences in 'licenses-ffmpeg', 'licenses-dav1d') {
+    foreach ($licences in 'licenses-ffmpeg', 'licenses-dav1d', 'licenses-libde265') {
         $from = Join-Path $FfmpegDir $licences
         if (-not (Test-Path $from)) { throw "$from is missing; build the prefix with ffmpeg-decode-only.sh" }
         Copy-Item $from (Join-Path $stage $licences) -Recurse

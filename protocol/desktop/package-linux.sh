@@ -132,12 +132,13 @@ for lib in "$stage"/lib/libav*.so.*; do
 	[[ -L $lib ]] || readelf -d "$lib" | grep -Eq '(RPATH|RUNPATH).*\[\$ORIGIN\]' ||
 		{ echo "error: ${lib##*/} has no run path \$ORIGIN, so it would not find its neighbours in lib/" >&2; exit 1; }
 done
-# The licences ffmpeg-decode-only.sh put in the prefix are part of the package: FFmpeg is LGPL
-# and dav1d BSD, and both ship with the libraries.
-for licence in licenses-ffmpeg/COPYING.LGPLv2.1 licenses-ffmpeg/LICENSE.md licenses-ffmpeg/SOURCE.txt licenses-dav1d/COPYING; do
+# The licences ffmpeg-decode-only.sh put in the prefix are part of the package: FFmpeg is LGPL,
+# dav1d BSD and libde265 LGPLv3 (statically linked, with its source note), and the first two
+# ship with the libraries.
+for licence in licenses-ffmpeg/COPYING.LGPLv2.1 licenses-ffmpeg/LICENSE.md licenses-ffmpeg/SOURCE.txt licenses-dav1d/COPYING licenses-libde265/COPYING licenses-libde265/SOURCE.txt; do
 	[[ -s $ffmpeg/$licence ]] || { echo "error: $ffmpeg/$licence is missing; build the prefix with ffmpeg-decode-only.sh" >&2; exit 1; }
 done
-cp -r "$ffmpeg/licenses-ffmpeg" "$ffmpeg/licenses-dav1d" "$stage/"
+cp -r "$ffmpeg/licenses-ffmpeg" "$ffmpeg/licenses-dav1d" "$ffmpeg/licenses-libde265" "$stage/"
 # What the machine running it needs besides the C library and what the archive carries.
 ldd "$stage/nightjar" | grep -v " => $stage/" | sed -n 's/^[[:space:]]*\(lib[^ ]*\) => .*/\1/p' | sort >"$stage/system-libraries.txt"
 {
