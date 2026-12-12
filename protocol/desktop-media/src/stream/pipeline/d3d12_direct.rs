@@ -691,19 +691,12 @@ impl D3d12Direct {
 /// Whether a `D3d12DecodeError` is one of the three session identity refusals:
 /// the H.264 `SessionSizing::check` (codec/depth/chroma/coded size/refs differ
 /// from open), the HEVC params-identity check, or the AV1 sequence-identity
-/// check — as opposed to the many other `BadParams` (field pictures, picture
-/// derivations, wrong-session submissions) a fresh session would refuse again.
-/// The session exposes only the message, so the match is on its exact phrases —
-/// pinned by the classifier tests below.
+/// check — all raised as the typed [`D3d12DecodeError::ParameterChange`], as
+/// opposed to the many other `BadParams` (field pictures, picture derivations,
+/// wrong-session submissions) a fresh session would refuse again.
 fn rebuild_kind(error: &D3d12DecodeError) -> super::RebuildKind {
     match error {
-        D3d12DecodeError::BadParams(why)
-            if why.contains("parameter-set sizing change needs a new D3D12VA session")
-                || why.contains("HEVC parameter-set change needs a new D3D12VA session")
-                || why.contains("AV1 sequence parameter change needs a new D3D12VA session") =>
-        {
-            super::RebuildKind::ParameterChange
-        }
+        D3d12DecodeError::ParameterChange(_) => super::RebuildKind::ParameterChange,
         _ => super::RebuildKind::Other,
     }
 }
@@ -851,24 +844,27 @@ mod tests {
 
     #[test]
     fn param_change_classifier_matches_only_the_session_identity_refusals() {
-        // The exact refusal messages of the three identity checks
+        // The typed ParameterChange variant of the three identity checks
         // (SessionSizing::check for H.264, the params-identity checks for
-        // HEVC/AV1 in d3d12_decode) classify as ParameterChange; every other
-        // BadParams and every non-BadParams variant stays Other, so a
-        // malformed picture can never trigger a rebuild.
+        // HEVC/AV1 in d3d12_decode) classifies as ParameterChange; the same
+        // wording carried by BadParams, every other BadParams, and every
+        // non-BadParams variant stays Other, so a malformed picture can never
+        // trigger a rebuild and classification never depends on the message.
         use super::super::RebuildKind;
         for why in [
-            "parameter-set sizing change needs a new D3D12VA session \
-             (codec / bit depth / chroma / coded size / max_num_ref_frames / \
-             log2_max_frame_num changed)",
-            "HEVC parameter-set change needs a new D3D12VA session (the SPS/PPS \
-             sizing, DPB bound or depth differs from open)",
-            "AV1 sequence parameter change needs a new D3D12VA session",
+            "sizing changed",
+            "HEVC params changed",
+            "AV1 sequence changed",
         ] {
             assert_eq!(
-                rebuild_kind(&D3d12DecodeError::BadParams(why)),
+                rebuild_kind(&D3d12DecodeError::ParameterChange(why)),
                 RebuildKind::ParameterChange,
                 "identity refusal: {why}"
+            );
+            assert_eq!(
+                rebuild_kind(&D3d12DecodeError::BadParams(why)),
+                RebuildKind::Other,
+                "BadParams wording must not classify: {why}"
             );
         }
         for error in [

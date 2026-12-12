@@ -306,48 +306,34 @@ enum DecodeFail {
 
 /// Whether an H.264 session refusal is the parameter-set identity check in
 /// `vk_decode::Session::decode_picture` (new SPS/PPS ids, or new contents under
-/// the same ids) as opposed to any other `BadParams` the session raises on this
-/// picture's own derivations. The session exposes only the message, so the
-/// match is on its exact prefixes — pinned by the classifier tests below.
+/// the same ids): the session raises it as the typed
+/// [`VkDecodeError::ParameterChange`], as opposed to any other `BadParams` it
+/// raises on this picture's own derivations.
 fn h264_rebuild_kind(error: &VkDecodeError) -> super::RebuildKind {
     match error {
-        VkDecodeError::BadParams(why)
-            if why.starts_with("parameter-set change needs a new video session")
-                || why.starts_with("parameter-set content changed under the same SPS/PPS ids") =>
-        {
-            super::RebuildKind::ParameterChange
-        }
+        VkDecodeError::ParameterChange(_) => super::RebuildKind::ParameterChange,
         _ => super::RebuildKind::Other,
     }
 }
 
 /// Whether an HEVC session refusal is the fingerprint check in
 /// `vk_decode_hevc::Session::decode_picture` (any VPS/PPS/SPS field the session
-/// was built from differs). All three refusal messages share the phrase matched
-/// here; no other HEVC `BadParams` carries it (verified against the session
-/// module: every other refusal names the picture's derivations, not a set
-/// redefinition).
+/// was built from differs): the session raises it as the typed
+/// [`VkHevcDecodeError::ParameterChange`].
 fn hevc_rebuild_kind(error: &VkHevcDecodeError) -> super::RebuildKind {
     match error {
-        VkHevcDecodeError::BadParams(why)
-            if why.contains("parameter-set redefinition needs a new video session") =>
-        {
-            super::RebuildKind::ParameterChange
-        }
+        VkHevcDecodeError::ParameterChange(_) => super::RebuildKind::ParameterChange,
         _ => super::RebuildKind::Other,
     }
 }
 
 /// Whether an AV1 session refusal is the sequence-identity check in
-/// `vk_decode_av1::Session::decode_picture` (`info.params != seq_params`),
+/// `vk_decode_av1::Session::decode_picture` (`info.params != seq_params`):
+/// the session raises it as the typed [`VkAv1DecodeError::ParameterChange`],
 /// as opposed to the picture derivations AV1 refuses (`BadParams` on fields).
 fn av1_rebuild_kind(error: &VkAv1DecodeError) -> super::RebuildKind {
     match error {
-        VkAv1DecodeError::BadParams(why)
-            if why.starts_with("sequence parameter change needs a new video session") =>
-        {
-            super::RebuildKind::ParameterChange
-        }
+        VkAv1DecodeError::ParameterChange(_) => super::RebuildKind::ParameterChange,
         _ => super::RebuildKind::Other,
     }
 }
@@ -1079,9 +1065,8 @@ mod tests {
         ));
         // A fingerprint refusal is the parameter-change retry, not the fallback.
         assert!(matches!(
-            hevc_attempt(Err::<Option<()>, _>(VkHevcDecodeError::BadParams(
-                "SPS parameter-set redefinition needs a new video session \
-                 (the SPS frozen into this session differs)"
+            hevc_attempt(Err::<Option<()>, _>(VkHevcDecodeError::ParameterChange(
+                "SPS redefined"
             ))),
             Err(DecodeFail::ParameterChange(_))
         ));
@@ -1089,22 +1074,23 @@ mod tests {
 
     #[test]
     fn param_change_classifiers_match_only_the_session_identity_refusals() {
-        // The exact refusal messages of the three sessions' identity checks
+        // The typed ParameterChange variant of each session's identity check
         // (vk_decode decode_picture, vk_decode_hevc fingerprint refusal,
-        // vk_decode_av1 sequence check) classify as ParameterChange; every
-        // other BadParams and every non-BadParams variant stays Other, so a
-        // malformed picture can never trigger a rebuild.
+        // vk_decode_av1 sequence check) classifies as ParameterChange; the
+        // same wording carried by BadParams, every other BadParams, and every
+        // non-BadParams variant stays Other, so a malformed picture can never
+        // trigger a rebuild and classification never depends on the message.
         use super::super::RebuildKind;
-        for why in [
-            "parameter-set change needs a new video session (Phase 2 opens one per SPS/PPS)",
-            "parameter-set content changed under the same SPS/PPS ids (dimensions, \
-             cropping, depths, scaling lists or VUI differ from the opened set); \
-             a new video session is needed",
-        ] {
+        for why in ["new SPS/PPS ids", "new contents under the same ids"] {
             assert_eq!(
-                h264_rebuild_kind(&VkDecodeError::BadParams(why)),
+                h264_rebuild_kind(&VkDecodeError::ParameterChange(why)),
                 RebuildKind::ParameterChange,
                 "H.264 identity refusal: {why}"
+            );
+            assert_eq!(
+                h264_rebuild_kind(&VkDecodeError::BadParams(why)),
+                RebuildKind::Other,
+                "H.264 BadParams wording must not classify: {why}"
             );
         }
         for error in [
@@ -1119,18 +1105,16 @@ mod tests {
                 "H.264 non-identity refusal: {error:?}"
             );
         }
-        for why in [
-            "VPS parameter-set redefinition needs a new video session \
-             (the VPS frozen into this session differs)",
-            "PPS parameter-set redefinition needs a new video session \
-             (the PPS frozen into this session differs)",
-            "SPS parameter-set redefinition needs a new video session \
-             (the SPS frozen into this session differs)",
-        ] {
+        for why in ["VPS redefined", "PPS redefined", "SPS redefined"] {
             assert_eq!(
-                hevc_rebuild_kind(&VkHevcDecodeError::BadParams(why)),
+                hevc_rebuild_kind(&VkHevcDecodeError::ParameterChange(why)),
                 RebuildKind::ParameterChange,
                 "HEVC identity refusal: {why}"
+            );
+            assert_eq!(
+                hevc_rebuild_kind(&VkHevcDecodeError::BadParams(why)),
+                RebuildKind::Other,
+                "HEVC BadParams wording must not classify: {why}"
             );
         }
         for error in [
@@ -1149,11 +1133,13 @@ mod tests {
             );
         }
         assert_eq!(
-            av1_rebuild_kind(&VkAv1DecodeError::BadParams(
-                "sequence parameter change needs a new video session \
-                 (this phase opens one per AV1 sequence)"
-            )),
+            av1_rebuild_kind(&VkAv1DecodeError::ParameterChange("sequence changed")),
             RebuildKind::ParameterChange
+        );
+        assert_eq!(
+            av1_rebuild_kind(&VkAv1DecodeError::BadParams("sequence changed")),
+            RebuildKind::Other,
+            "AV1 BadParams wording must not classify"
         );
         for error in [
             VkAv1DecodeError::BadParams("AV1 order_hint_bits_minus_1 out of u8 range"),
@@ -1168,15 +1154,11 @@ mod tests {
         }
         // And the shared decision composes: identity change + keyframe only.
         assert!(super::super::rebuild_decision(
-            h264_rebuild_kind(&VkDecodeError::BadParams(
-                "parameter-set change needs a new video session (Phase 2 opens one per SPS/PPS)"
-            )),
+            h264_rebuild_kind(&VkDecodeError::ParameterChange("new SPS/PPS ids")),
             true
         ));
         assert!(!super::super::rebuild_decision(
-            h264_rebuild_kind(&VkDecodeError::BadParams(
-                "parameter-set change needs a new video session (Phase 2 opens one per SPS/PPS)"
-            )),
+            h264_rebuild_kind(&VkDecodeError::ParameterChange("new SPS/PPS ids")),
             false
         ));
     }
