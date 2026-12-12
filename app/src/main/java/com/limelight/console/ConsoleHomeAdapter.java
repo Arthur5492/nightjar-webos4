@@ -682,6 +682,9 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
                     : type == HERO_WIDE ? new ShelfAdapter(panelEnv, ShelfAdapter.HERO_COVER) : new ShelfAdapter(env);
             layout = new ShelfLayoutManager(view.getContext(), LinearLayoutManager.HORIZONTAL,
                     () -> isFastTravel() || Motion.reduced(view.getContext()));
+            // A phone's quick-play cards can fill most of the strip. Reserving another full
+            // card at the end would scroll the focused cover and title off the other edge.
+            layout.setCentred(type == HERO_PHONE);
             layout.setRecycleChildrenOnDetach(true);
             layout.setItemPrefetchEnabled(true);
             cards.setLayoutManager(layout);

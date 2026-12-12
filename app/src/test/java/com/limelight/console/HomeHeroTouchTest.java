@@ -13,6 +13,7 @@ import static org.robolectric.Shadows.shadowOf;
 import android.app.Application;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.pm.ApplicationInfo;
 import android.os.Looper;
 import android.preference.PreferenceManager;
 import android.view.InputDevice;
@@ -125,6 +126,65 @@ public class HomeHeroTouchTest {
         layOut(home);
         layOut(home);
         return home.findViewById(R.id.console_list);
+    }
+
+    @Test
+    @Config(qualifiers = "w540dp-h960dp-port-xhdpi")
+    public void phoneDpadKeepsEachQuickPlayCardInView() throws Exception {
+        walkPhoneStrip(false);
+    }
+
+    @Test
+    @Config(qualifiers = "ldrtl-w360dp-h800dp-port-xhdpi")
+    public void phoneDpadKeepsEachQuickPlayCardInViewRightToLeft() throws Exception {
+        // Android ignores a view's RTL layout direction without the application flag.
+        ApplicationInfo app = RuntimeEnvironment.getApplication().getApplicationInfo();
+        int flags = app.flags;
+        try {
+            app.flags |= ApplicationInfo.FLAG_SUPPORTS_RTL;
+            walkPhoneStrip(true);
+        } finally {
+            app.flags = flags;
+        }
+    }
+
+    private void walkPhoneStrip(boolean rtl) throws Exception {
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            RecyclerView list = show(home, 4);
+            RecyclerView cards = list.getLayoutManager().findViewByPosition(0).findViewById(R.id.shelf_cards);
+            if (rtl) {
+                cards.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                cards.scrollToPosition(0);
+                layOut(home);
+            }
+            assertEquals(rtl, cards.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL);
+            View card = cards.getLayoutManager().findViewByPosition(0);
+            assertTrue(card.requestFocusFromTouch());
+            int last = cards.getAdapter().getItemCount() - 1;
+            assertEquals(3, last);
+            for (int step = 0; step <= 2 * last; step++) {
+                int position = step <= last ? step : 2 * last - step;
+                if (step > 0) {
+                    boolean right = (step <= last) != rtl;
+                    card = card.focusSearch(right ? View.FOCUS_RIGHT : View.FOCUS_LEFT);
+                    assertNotNull(card);
+                    assertTrue(card.requestFocus());
+                }
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(500));
+                layOut(home);
+                assertEquals(position, cards.getChildAdapterPosition(card));
+                assertTrue(card.isFocused());
+                assertTrue("card " + position + " at " + card.getLeft() + ".." + card.getRight(),
+                        card.getLeft() >= cards.getPaddingLeft() && card.getRight() <= cards.getWidth() - cards.getPaddingRight());
+                if (position != 0 && position != last) {
+                    assertEquals("middle cards snap to centre", cards.getWidth() / 2f, (card.getLeft() + card.getRight()) / 2f, 1f);
+                }
+            }
+        } finally {
+            controller.pause().stop().destroy();
+        }
     }
 
     @Test
