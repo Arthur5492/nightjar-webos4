@@ -224,8 +224,6 @@ pub(crate) fn mapped_pictures() -> (u64, u64) {
 /// NV12 as R8 and GR88, P010 as R16 and GR1616 (red the low half: Cb, green Cr).
 pub(super) const DRM_FORMAT_R16: u32 = fourcc(b"R16 ");
 pub(super) const DRM_FORMAT_GR1616: u32 = fourcc(b"GR32");
-/// `DRM_FORMAT_MOD_INVALID`: the driver named no layout.
-pub(super) const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 /// The Vulkan format a one-plane DMA-BUF layer of `drm_format` imports as, if it is one of a
 /// two-plane surface's (`import_layers`); the same as hwcontext_vulkan's table.
@@ -305,6 +303,7 @@ pub(super) fn import_interleaved_layer(descriptor: &crate::dmabuf::Descriptor, t
 /// Where layer `index` of a checked export (`import_layers`) is: its object, that object's DRM
 /// format modifier, and the plane's explicit layout for `VkImageDrmFormatModifierExplicitCreateInfoEXT`
 /// (offset and row pitch in the object; the sizes 0, as the specification asks).
+#[cfg(test)]
 pub(super) fn layer_layout(descriptor: &crate::dmabuf::Descriptor, index: usize) -> (usize, u64, vk::SubresourceLayout) {
     let layer = &descriptor.layers[index];
     let object = layer.object_index[0] as usize;

@@ -109,16 +109,14 @@ use sample_state::{acquire, can_reuse_cached_import, should_evict_pool, swap_sam
 use sample_state::{
     after_copy, plane_view_aspects, release, vk_video_family_sampleable, vk_video_sources, Held,
 };
-#[cfg(target_os = "linux")]
-use vaapi_cuda::DRM_FORMAT_MOD_INVALID;
 #[cfg(any(target_os = "linux", test))]
 use vaapi_cuda::{
-    import_interleaved_layer, import_layers, import_memory_type, layer_extent, layer_layout,
-    mapped_frames, ready_for_reuse,
+    import_interleaved_layer, import_layers, import_memory_type, layer_extent, mapped_frames,
+    ready_for_reuse,
 };
 #[cfg(test)]
 use vaapi_cuda::{
-    cuda_uuid, drm_alias, fourcc, interop_frames, layer_format, DISABLE_MULTIPLANE,
+    cuda_uuid, drm_alias, fourcc, interop_frames, layer_format, layer_layout, DISABLE_MULTIPLANE,
     DRM_FORMAT_GR1616, DRM_FORMAT_R16, MAPPED,
 };
 
