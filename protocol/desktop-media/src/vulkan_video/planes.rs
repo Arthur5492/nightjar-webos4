@@ -284,6 +284,17 @@ impl Planes {
                         crate::sdl::error()
                     ));
                 }
+                // Presenter trace (test builds): the wrap happens here, at `Planes`
+                // creation and before any copy — these are the textures the plane pass
+                // binds (`Planes::textures` at pass creation) and the images `copy`
+                // below writes, so the mapped test's log can join wrap, copy
+                // destination and draw handles.
+                #[cfg(test)]
+                eprintln!(
+                    "nightjar-diag: presenter plane wrap plane {plane}: image {:#x} -> texture {:p} extent {w}x{height}",
+                    image.as_raw(),
+                    planes.textures[plane],
+                );
             }
             Ok(planes)
         }

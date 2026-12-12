@@ -246,8 +246,14 @@ fn decoded(frame: media::Frame, case: &Case) -> Decoded {
     }
 }
 
-/// Uploads `decoded` the way the presenter does, draws its texture into an RGBA64F scRGB target
-/// of the picture's size, as the presenter draws it into the window, and reads that back as
+/// Uploads `decoded` the way the presenter does, materializes the texture the way the
+/// presenter does (`sdl_texture`: a plane picture's planes are only copied/sampled at
+/// upload and drawn into the video texture there — reading `texture.texture` directly
+/// reads the never-drawn, black texture, which is what made every plane-path picture
+/// here read all-zero while its copied planes hashed correct; a picture SDL draws at
+/// upload, like a software NV12 one, is already in the texture and `sdl_texture` draws
+/// no pending planes for it), draws its texture into an RGBA64F scRGB target of the
+/// picture's size, as the presenter draws it into the window, and reads that back as
 /// RGBA32F.
 fn present(rig: &Rig, texture: &mut VideoTexture, decoded: &Decoded) -> Vec<f32> {
     assert!(
@@ -255,6 +261,16 @@ fn present(rig: &Rig, texture: &mut VideoTexture, decoded: &Decoded) -> Vec<f32>
         "upload failed: {:?} {}",
         texture.failure,
         crate::sdl::error()
+    );
+    let drawn_texture = texture.sdl_texture(rig.renderer);
+    assert!(
+        !drawn_texture.is_null(),
+        "upload made no texture to draw: {:?}",
+        texture.failure
+    );
+    println!(
+        "nightjar-diag2: present: materialized texture {drawn_texture:p} (field {:p}) {}x{}",
+        texture.texture, decoded.setup.width, decoded.setup.height
     );
     let size = decoded.setup.width;
     // SAFETY: The textures belong to the live renderer; the target and the surfaces are destroyed here.
@@ -290,7 +306,7 @@ fn present(rig: &Rig, texture: &mut VideoTexture, decoded: &Decoded) -> Vec<f32>
             crate::sdl::error()
         );
         assert!(
-            SDL_RenderTexture(rig.renderer, texture.texture, ptr::null(), ptr::null()),
+            SDL_RenderTexture(rig.renderer, drawn_texture, ptr::null(), ptr::null()),
             "{}",
             crate::sdl::error()
         );
