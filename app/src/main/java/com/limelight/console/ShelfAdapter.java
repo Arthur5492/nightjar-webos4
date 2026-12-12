@@ -407,8 +407,9 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
                 title.setText(card.title);
                 if (itemView instanceof com.limelight.ui.CoverCard) title.setVisibility(env.captions ? View.VISIBLE : View.GONE);
             }
-            if (subtitle != null) subtitle.setText(env.line != null ? env.line.apply(card) : where);
             boolean away = OfflineLook.allAway(card.hostUuids, env.hosts);
+            // OfflineLook appends the sleep state. Keep the PC name and omit stale session details.
+            if (subtitle != null) subtitle.setText(env.line != null && !away ? env.line.apply(card) : where);
             // A PC that is away runs nothing now, whatever its last answer said.
             CharSequence state = away ? null : stateOf(context, card);
             badge.setText(state);
@@ -427,7 +428,7 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
                 storeBadge.setImageTintList(ColorStateList.valueOf(android.graphics.Color.WHITE));
                 storeBadge.setVisibility(View.VISIBLE);
             }
-            if (heroPlay != null) bindHeroCard(context, card, away);
+            if (heroPlay != null) bindHeroCard(context, card);
             if (store != null) bindStore(context, card);
             itemView.setContentDescription(describe(context, card, where, state));
             OfflineLook.bind(itemView, subtitle, badge, away);
@@ -467,10 +468,9 @@ final class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.CardHolder> {
             if (heroPlay != null && card != null) frame.setActivated(card.key.equals(env.activeHeroKey));
         }
 
-        private void bindHeroCard(Context context, HomeModel.GameCard card, boolean away) {
+        private void bindHeroCard(Context context, HomeModel.GameCard card) {
             bindHeroActive(card);
             heroTitle.setText(card.title);
-            if (away) subtitle.setText(null); // OfflineLook puts "PC asleep" first.
             boolean open = HomeHero.opensPage(card, env.hosts.apply(card.hostUuid));
             heroAction = context.getString(open ? R.string.console_hint_open : HomeHero.playLabel(card));
             heroPlay.setIconResource(open ? R.drawable.ic_glass_right : R.drawable.ic_glass_play);

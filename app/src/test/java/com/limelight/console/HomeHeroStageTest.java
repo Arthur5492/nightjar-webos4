@@ -385,7 +385,8 @@ public class HomeHeroStageTest {
             host.state = ComputerDetails.State.OFFLINE;
             card.bindGame(HomeHero.SHELF, suspended);
             assertEquals(home.getString(R.string.console_hint_open), card.heroPlay.getText().toString());
-            assertEquals(home.getString(R.string.console_badge_asleep), card.subtitle.getText().toString());
+            String where = home.getString(R.string.console_card_on_host, game.hostName);
+            assertEquals(home.getString(R.string.console_card_asleep, where), card.subtitle.getText().toString());
             assertEquals(View.GONE, card.badge.getVisibility());
             host.state = ComputerDetails.State.ONLINE;
             card.bindGame(HomeHero.SHELF, new ShelfAdapter.Item(game.key, game, null));

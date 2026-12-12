@@ -31,7 +31,7 @@
             <TextView android:id="@+id/hero_card_title"
                 android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:maxLines="2" android:ellipsize="end"
-                android:textAppearance="@style/TextAppearance.Nightjar.Label" android:textSize="17sp"
+                android:textAppearance="@style/TextAppearance.Nightjar.Glass.Size17"
                 android:fontFamily="?attr/nightjarFaceBold" android:textColor="?attr/colorOnSurface" />
             <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:orientation="horizontal" android:gravity="center_vertical" android:layout_marginTop="3dp">
@@ -50,7 +50,8 @@
                     android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
                     android:minHeight="48dp" android:minWidth="48dp"
                     android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingTop="0dp" android:paddingBottom="0dp"
-                    android:textSize="14sp" android:maxLines="1" app:icon="@drawable/ic_glass_play" app:iconSize="17dp" app:iconPadding="5dp"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Glass.Hint"
+                    android:maxLines="1" app:icon="@drawable/ic_glass_play" app:iconSize="17dp" app:iconPadding="5dp"
                     android:focusable="false" android:importantForAccessibility="yes" />
                 <ImageButton android:id="@+id/hero_card_more"
                     android:layout_width="48dp" android:layout_height="48dp"
