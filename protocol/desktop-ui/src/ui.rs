@@ -125,6 +125,8 @@ pub struct Launcher {
     pub ios: bool,
     pub controller_mapping: crate::gamepad_types::Mapping,
     pub controller_test: bool,
+    /// Physical pad and start time for leaving input capture without a keyboard.
+    test_exit_hold: Option<(u8, f64)>,
     /// The device in the hand: what the button hints name.
     pub input_source: crate::input_source::InputSource,
     pub shortcuts: crate::shortcuts::Shortcuts,
@@ -339,6 +341,7 @@ impl Launcher {
             ios: cfg!(target_os = "ios"),
             controller_mapping: crate::gamepad_types::Mapping::default(),
             controller_test: false,
+            test_exit_hold: None,
             input_source: crate::input_source::InputSource::None,
             shortcuts,
             recents: Vec::new(),

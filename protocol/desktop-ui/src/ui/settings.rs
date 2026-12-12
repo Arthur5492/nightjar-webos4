@@ -127,7 +127,7 @@ const TEST_PC_W: f32 = 150.0;
 
 mod advanced_sections;
 mod choices;
-mod controller_section;
+pub(super) mod controller_section;
 mod controls_sections;
 pub(in crate::ui) mod ios;
 mod rows;

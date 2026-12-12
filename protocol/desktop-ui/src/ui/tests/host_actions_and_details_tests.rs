@@ -246,6 +246,23 @@ fn ux_polish_screenshots() {
     capture_settings("settings-controller-night", crate::strings::en("Controller"), true, crate::config::Theme::Dark, crate::config::Language::English);
     capture_settings("settings-mouse-keyboard-night", crate::strings::en("Mouse & keyboard"), false, crate::config::Theme::Dark, crate::config::Language::English);
     capture_settings("settings-controller-de", crate::strings::en("Controller"), false, crate::config::Theme::Dark, crate::config::Language::German);
+    let mut f = every_state().into_iter().find(|s| s.name == "paired").unwrap().frames();
+    f.shots = true;
+    f.size = vec2(1280.0, 800.0);
+    f.l.settings.theme = crate::config::Theme::Dark;
+    f.l.settings.deadzone = 19;
+    f.l.settings.stick_outer_deadzone = 9;
+    f.pads.pads.push(crate::pads_view::PadEntry {
+        index: 0,
+        key: "studio-pad".into(),
+        name: "Xbox".into(),
+        brand: crate::pads_view::PadBrand::Xbox,
+        read_raw: Some(std::sync::Arc::new(|| (1 | (1 << 10), [16000, -13000, 0, 0, 14000, 31000]))),
+    });
+    f.l.open_settings_section(crate::strings::en("Controller"));
+    f.settle();
+    f.shoot(&dir, "controller-live");
+    crate::theme::own_palette();
 }
 
 #[test]

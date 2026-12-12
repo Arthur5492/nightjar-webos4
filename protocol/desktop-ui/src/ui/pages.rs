@@ -98,6 +98,16 @@ impl Launcher {
 
     pub(super) fn controllers_page(&mut self, ui: &mut Ui, pads: &crate::pads_view::PadsView, commands: &mut Vec<Command>) {
         use crate::gamepad_types::{AXIS_NAMES, BUTTON_MAP, BUTTON_NAMES, CONNECT_AS, GYRO_AXIS_NAMES, MAX_GYRO_SPEED, MAX_TRIGGER_DEADZONE, MIN_GYRO_SPEED, Mapping};
+        if self.controller_test {
+            // Navigation is suspended even when the selected pad was disconnected. Let any
+            // attached pad release capture using its physical east button, before remapping.
+            if controller_studio::stop_test(ui, pads, &mut self.test_exit_hold) {
+                self.controller_test = false;
+                self.focus_screen = true;
+            }
+        } else {
+            self.test_exit_hold = None;
+        }
         let selected = if self.controller_key.is_empty() { tr("Choose a controller") } else { &self.controller_mapping.name };
         let chooser = Combo::from_id_salt("controller-model").selected_text(selected).show_ui(ui, |ui| {
             for pad in &pads.pads {
@@ -114,6 +124,9 @@ impl Launcher {
         });
         if std::mem::take(&mut self.focus_screen) { chooser.response.request_focus(); }
         if self.controller_key.is_empty() {
+            if self.controller_test {
+                controller_studio::test_pad(ui, &self.settings, None, &Mapping::default());
+            }
             ui.label(tr("Connect a controller to create a mapping."));
             return;
         }
@@ -128,8 +141,12 @@ impl Launcher {
             row(ui, "Controller test", "Test live button presses, stick movement, triggers, rumble, and motion sensors.", |ui| toggle(ui, &mut self.controller_test));
             if self.controller_test {
                 let connected: Vec<_> = pads.pads.iter().filter(|p| p.key == self.controller_key).collect();
-                if connected.is_empty() { ui.label(tr("This controller is disconnected.")); }
+                if connected.is_empty() {
+                    controller_studio::test_pad(ui, &self.settings, None, mapping);
+                    ui.label(tr("This controller is disconnected."));
+                }
                 for pad in connected {
+                    ui.push_id(pad.index, |ui| controller_studio::test_pad(ui, &self.settings, Some(pad), mapping));
                     let report = pad.preview(mapping, &self.settings);
                     let held = BUTTON_MAP.iter().zip(BUTTON_NAMES).filter_map(|(flag, name)| (report.buttons & flag != 0).then_some(tr(name))).collect::<Vec<_>>().join(", ");
                     ui.label(trf("Controller {}: {}", &[&(pad.index + 1), &if held.is_empty() { tr("No buttons held") } else { held.as_str() }]));

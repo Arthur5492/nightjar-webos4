@@ -67,6 +67,10 @@ impl Launcher {
     }
 
     pub fn go(&mut self, screen: Screen) {
+        if self.screen == Screen::Controllers && screen != Screen::Controllers {
+            self.controller_test = false;
+            self.test_exit_hold = None;
+        }
         if matches!(screen, Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_)) {
             self.settings_return = self.screen;
         }

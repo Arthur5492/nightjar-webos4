@@ -5,7 +5,7 @@
 
 use super::*;
 
-pub(super) fn studio_labels() -> crate::ui::controller_studio::Labels<'static> {
+pub(in crate::ui) fn studio_labels() -> crate::ui::controller_studio::Labels<'static> {
     crate::ui::controller_studio::Labels {
         title: tr("Controller Studio"),
         scope: tr("Applies to every game"),

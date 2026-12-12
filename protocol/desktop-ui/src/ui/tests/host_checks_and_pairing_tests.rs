@@ -312,6 +312,36 @@ fn settings_scroll_beside_their_column_on_a_wide_window() {
     assert!(top(&f) < before - 50.0, "the wheel beside the rows scrolls them: {before} to {}", top(&f));
 }
 
+#[test]
+fn controller_test_exits_only_after_one_continuous_physical_hold() {
+    use std::sync::{Arc,atomic::{AtomicU32,Ordering}};
+    let mut f = Frames::new(record("Desk", true, true), Reach::Online);
+    let buttons = Arc::new(AtomicU32::new(0));
+    let input = buttons.clone();
+    f.pads.pads.push(crate::pads_view::PadEntry {
+        index: 0, key: "pad".into(), name: "Pad".into(), brand: crate::pads_view::PadBrand::Xbox,
+        read_raw: Some(Arc::new(move || (input.load(Ordering::Relaxed),[0;6]))),
+    });
+    f.l.go(Screen::Controllers);
+    f.l.controller_key = "pad".into();
+    f.l.controller_mapping.buttons[1] = Some(0);
+    f.l.controller_test = true;
+    buttons.store(2,Ordering::Relaxed);
+    f.frame(vec![]);
+    f.time += 0.8;
+    buttons.store(0,Ordering::Relaxed);
+    f.frame(vec![]);
+    buttons.store(2,Ordering::Relaxed);
+    f.frame(vec![]);
+    f.time += 0.65;
+    f.frame(vec![]);
+    assert!(f.l.controller_test);
+    f.time += 0.65;
+    f.frame(vec![]);
+    assert!(!f.l.controller_test);
+    assert_eq!(f.l.screen, Screen::Controllers);
+}
+
 /// A controller's mapping scrolls as settings do: the wheel beside it scrolls it.
 #[test]
 fn controller_mappings_scroll_beside_their_column() {
