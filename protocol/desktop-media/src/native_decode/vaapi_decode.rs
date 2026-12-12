@@ -1189,9 +1189,13 @@ pub fn h264_slice_type_raw(kind: SliceKind) -> u8 {
 /// `list0`/`list1` are the active reference lists in order (the session resolves
 /// them from the DPB; entries past the active counts and past each list's end are
 /// the invalid filler), `slice_data_offset`/`slice_data_size` address this slice's
-/// NAL bytes inside the slice-data buffer the session creates (see
-/// [`slice_data_span_in`]). `slice_data_bit_offset` is 8 (the NAL header byte) plus
-/// the slice header's RBSP bit size, per the header's own definition. Weighted
+/// NAL bytes inside the slice-data buffer the session creates (the buffer carries
+/// the start-code prefix per [`slice_data_span_in`], so the offset is the prefix
+/// length and the size counts from the NAL header, per va.h). `slice_data_bit_offset` is
+/// the parser's `header_bit_size` verbatim: cros-codecs counts it from the whole
+/// NAL size against a reader started after the header byte, so it already
+/// includes the 8-bit NAL header — adding the header again (the NUC decode
+/// error) starts the driver's slice-data parse 8 bits late. Weighted
 /// prediction tables copy verbatim from the slice's parsed table (present-vector
 /// flags set from its presence — cros-codecs does not expose the per-entry
 /// implicit-weight flags, a documented gap for weighted-prediction streams).
@@ -1214,12 +1218,8 @@ pub fn build_h264_slice_params(
         slice_data_size,
         slice_data_offset,
         slice_data_flag: VA_SLICE_DATA_FLAG_ALL,
-        slice_data_bit_offset: u16::try_from(
-            8usize
-                .checked_add(slice.header_bit_size)
-                .ok_or(VaapiDecodeError::Overflow)?,
-        )
-        .map_err(|_| VaapiDecodeError::Overflow)?,
+        slice_data_bit_offset: u16::try_from(slice.header_bit_size)
+            .map_err(|_| VaapiDecodeError::Overflow)?,
         first_mb_in_slice: u16::try_from(slice.first_mb_in_slice)
             .map_err(|_| VaapiDecodeError::Overflow)?,
         slice_type: h264_slice_type_raw(info.slice_type),
@@ -1565,13 +1565,17 @@ pub fn build_hevc_iq_matrix(info: &HevcPictureInfo) -> Result<VaIqMatrixHevc> {
     let dc32_all: [u8; 6] = lists
         .scaling_list_dc_coef_minus8_32x32
         .map(|dc| u8::try_from(dc + 8).unwrap_or(0));
-    let dc32: [u8; 2] = [dc32_all[0], dc32_all[1]];
+    // The parser keeps six 32x32 slots, but cros-codecs steps matrixId by 3 for
+    // the 32x32 size: the two signalled lists (and their DC coefficients) live
+    // in slots 0 and 3, slot 1 is never written — reading [1] handed the driver
+    // a zero chroma 32x32 list (FFmpeg's `sl[3][i * 3]`, and the Vulkan/D3D12
+    // builders in this tree, take slots 0 and 3 for the same reason).
+    let dc32: [u8; 2] = [dc32_all[0], dc32_all[3]];
     Ok(VaIqMatrixHevc {
         scaling_list_4x4: lists.scaling_list_4x4,
         scaling_list_8x8: lists.scaling_list_8x8,
         scaling_list_16x16: lists.scaling_list_16x16,
-        // The parser keeps six 32x32 slots; VA carries the first two matrix ids.
-        scaling_list_32x32: [lists.scaling_list_32x32[0], lists.scaling_list_32x32[1]],
+        scaling_list_32x32: [lists.scaling_list_32x32[0], lists.scaling_list_32x32[3]],
         scaling_list_dc_16x16: dc16,
         scaling_list_dc_32x32: dc32,
         ..Default::default()
@@ -1633,13 +1637,20 @@ pub fn build_hevc_subsets_buffer(info: &HevcPictureInfo) -> Result<Vec<u32>> {
 /// `slice_index` of `info`: `list0`/`list1` are indices into the picture's
 /// `ReferenceFrames` array (0xFF past each list's end), `slice_data_offset`/
 /// `slice_data_size` address this segment's NAL bytes inside its slice-data buffer
-/// ([`slice_data_span_in`]; the buffer carries the start-code prefix, per the
-/// header). `slice_data_byte_offset` is the HEVC header's definition: the 2-byte
-/// NAL header plus the slice header's RBSP size rounded up to bytes (the parser's
-/// `header_bit_size` is behind the NAL header; `slice_data_num_emu_prevn_bytes`
-/// carries the header's emulation-prevention count separately) — entry-point
-/// subsets therefore start at this offset in the slice data buffer, exactly as
-/// FFmpeg's `sh->data_offset` positions its first subset. Slice-header fields
+/// (the buffer carries the start-code prefix per [`slice_data_span_in`], so the
+/// offset is the prefix length and the size counts from the NAL header, per va.h).
+/// `slice_data_byte_offset` is the HEVC header's definition: bytes from the NAL
+/// unit header to `slice_data()`, counted after emulation-prevention removal.
+/// The parser's `header_bit_size` already is that count in bits: cros-codecs
+/// derives it from the whole NAL size against a reader started after the 2-byte
+/// NAL header (so the header is included), and its own tests subtract 16 to
+/// recover the header-only bits; byte_alignment() pads it to a whole byte, so
+/// dividing by 8 is exact — adding the header again (the NUC decode error)
+/// started the driver's CABAC parse 2 bytes into the slice data.
+/// `slice_data_num_emu_prevn_bytes` carries the header's emulation-prevention
+/// count separately. Entry-point subsets therefore start at this offset in the
+/// slice data buffer, exactly as FFmpeg's `sh->data_offset` positions its first
+/// subset. Slice-header fields
 /// are the first independent slice segment's (dependent segments inherit them
 /// in the bitstream; the VA struct signals the dependent flag itself).
 /// Entry-point counts and subset-array start positions come from the slices'
@@ -1700,12 +1711,8 @@ pub fn build_hevc_slice_params(
         slice_data_size,
         slice_data_offset,
         slice_data_flag: VA_SLICE_DATA_FLAG_ALL,
-        slice_data_byte_offset: u32::try_from(
-            2usize
-                .checked_add(slice.header_bit_size.div_ceil(8))
-                .ok_or(VaapiDecodeError::Overflow)?,
-        )
-        .map_err(|_| VaapiDecodeError::Overflow)?,
+        slice_data_byte_offset: u32::try_from(slice.header_bit_size.div_ceil(8))
+            .map_err(|_| VaapiDecodeError::Overflow)?,
         slice_segment_address: slice.segment_address,
         long_slice_flags: flags,
         collocated_ref_idx: info.collocated_ref_idx,
@@ -3789,9 +3796,8 @@ mod tests {
         assert_eq!(slice.slice_data_size, 100);
         assert_eq!(slice.slice_data_flag, VA_SLICE_DATA_FLAG_ALL);
         assert_eq!(
-            slice.slice_data_bit_offset,
-            (8 + info.slices[0].header_bit_size) as u16,
-            "NAL byte plus the parsed header bits"
+            slice.slice_data_bit_offset, info.slices[0].header_bit_size as u16,
+            "cros-codecs counts the NAL header byte inside header_bit_size, so the VA bit offset is it verbatim (adding 8 again started the driver 8 bits late)"
         );
         assert_eq!(slice.first_mb_in_slice, 0);
         assert_eq!(slice.slice_type, h264_slice_type_raw(info.slice_type));
@@ -3849,9 +3855,18 @@ mod tests {
         assert_eq!(slice.slice_data_size, 100);
         assert_eq!(slice.slice_segment_address, 0);
         assert_eq!(
+            info.slices[0].header_bit_size % 8,
+            0,
+            "byte_alignment() pads the parsed header to a whole byte"
+        );
+        assert!(
+            info.slices[0].header_bit_size >= 16,
+            "cros-codecs counts the 16-bit NAL header inside header_bit_size"
+        );
+        assert_eq!(
             slice.slice_data_byte_offset,
-            (2 + info.slices[0].header_bit_size.div_ceil(8)) as u32,
-            "NAL header plus the parsed header bytes"
+            info.slices[0].header_bit_size.div_ceil(8) as u32,
+            "header_bit_size already includes the NAL header (FFmpeg's data_offset); adding 2 again started CABAC 2 bytes late (NUC DECODING_ERROR)"
         );
         assert_eq!(
             slice.ref_pic_list[0][0], 0xff,
@@ -3866,6 +3881,39 @@ mod tests {
             (slice.long_slice_flags >> 2) & 0b11,
             hevc_slice_type_raw(info.slice_type),
             "HEVC raw slice_type"
+        );
+    }
+
+    /// Regression: the parser stores the two signalled 32x32 scaling lists in
+    /// slots 0 and 3 (cros-codecs steps matrixId by 3 for that size; slot 1 is
+    /// never written), so the VA IQ matrix must take slots 0 and 3 — taking
+    /// [1] handed the driver a zero chroma 32x32 list and zero DC coefficient.
+    /// FFmpeg's `sl[3][i * 3]` and this tree's Vulkan/D3D12 builders agree.
+    #[test]
+    fn hevc_iq_matrix_takes_32x32_slots_0_and_3() {
+        let clip = crate::mp4::read(HEVC_CLIP).expect("bundled HEVC clip");
+        let mut parser = crate::native_decode::HevcParser::new();
+        let info = parser
+            .parse_access_unit(&clip.samples[0])
+            .expect("first AU parses");
+        let mut info = info;
+        info.params.pps_scaling_list_data_present_flag = false;
+        info.params.scaling_lists.scaling_list_32x32[1] = [7; 64];
+        info.params.scaling_lists.scaling_list_32x32[3] = [9; 64];
+        info.params.scaling_lists.scaling_list_dc_coef_minus8_32x32 = [0, 5, 0, 8, 0, 0];
+        let iq = build_hevc_iq_matrix(&info).unwrap();
+        assert_eq!(
+            iq.scaling_list_32x32[0],
+            info.params.scaling_lists.scaling_list_32x32[0]
+        );
+        assert_eq!(
+            iq.scaling_list_32x32[1], info.params.scaling_lists.scaling_list_32x32[3],
+            "second 32x32 list is slot 3, not the never-written slot 1"
+        );
+        assert_eq!(
+            iq.scaling_list_dc_32x32,
+            [8, 16],
+            "DC coefficients follow slots 0 and 3, plus 8"
         );
     }
 
