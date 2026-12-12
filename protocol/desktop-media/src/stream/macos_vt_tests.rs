@@ -8,7 +8,7 @@ use crate::stream::macos_vt::{
     ZeroReorderQueue, annex_b_to_length_prefixed, direct_eligible, extract_av1c_config,
     extract_dynamic_metadata, extract_h264_parameter_sets, extract_hevc_parameter_sets,
     parameter_set_key, select_pixel_format, split_annex_b, vt_actual_format_matches,
-    vt_direct_wanted, vt_present_route, vt444_kernel_parameters,
+    vt_direct_wanted, vt_present_route, vt_rung_admits, vt444_kernel_parameters,
 };
 use crate::stream::phase::Phase;
 
@@ -285,7 +285,9 @@ fn pixel_format_selection_covers_420_and_444_eight_and_ten_bit() {
 
 #[test]
 fn vt_present_route_sends_sdr_444_to_the_metal_presenter_and_refuses_hdr_444() {
-    // Every native 4:4:4 fourcc VideoToolbox delivers, SDR: the Metal presenter.
+    // Every native 4:4:4 fourcc VideoToolbox delivers, SDR on the `"metal"` renderer:
+    // the Metal presenter. On the `"gpu"` renderer every transfer takes the plane
+    // shader instead (it converts HDR/HLG itself).
     for format in [
         VtPixelFormat::Yuv444_8Video,
         VtPixelFormat::Yuv444_8Full,
@@ -293,30 +295,38 @@ fn vt_present_route_sends_sdr_444_to_the_metal_presenter_and_refuses_hdr_444() {
         VtPixelFormat::Yuv444_10Full,
     ] {
         assert_eq!(
-            vt_present_route(format.fourcc(), 1, false),
+            vt_present_route(format.fourcc(), 1, false, false),
             VtPresentRoute::MetalBiplanar444,
-            "{format:?} SDR"
+            "{format:?} SDR on metal"
         );
-        // Shown as HDR, or carrying a PQ/HLG transfer even when not shown as HDR:
-        // refused visibly (sticky FFmpeg), never drawn through the SDR kernel.
+        for (trc, hdr) in [(1, false), (16, false), (18, false), (1, true), (16, true)] {
+            assert_eq!(
+                vt_present_route(format.fourcc(), trc, hdr, true),
+                VtPresentRoute::GpuPlanes444,
+                "{format:?} trc {trc} hdr {hdr} on gpu"
+            );
+        }
+        // On `"metal"`, shown as HDR or carrying a PQ/HLG transfer even when not shown
+        // as HDR: refused visibly (sticky FFmpeg), never drawn through the SDR kernel.
         assert_eq!(
-            vt_present_route(format.fourcc(), 16, false),
+            vt_present_route(format.fourcc(), 16, false, false),
             VtPresentRoute::RefuseHdr444,
             "{format:?} PQ"
         );
         assert_eq!(
-            vt_present_route(format.fourcc(), 18, false),
+            vt_present_route(format.fourcc(), 18, false, false),
             VtPresentRoute::RefuseHdr444,
             "{format:?} HLG"
         );
         assert_eq!(
-            vt_present_route(format.fourcc(), 1, true),
+            vt_present_route(format.fourcc(), 1, true, false),
             VtPresentRoute::RefuseHdr444,
             "{format:?} shown as HDR"
         );
     }
     // 4:2:0, the legacy unknown and an unrecognized fourcc keep the SDL wrap in every
-    // transfer: inferring NV12/P010 there is the pre-existing behaviour.
+    // transfer on either renderer: inferring NV12/P010 there is the pre-existing
+    // behaviour (the wrap's Metal-renderer requirement refuses visibly on `"gpu"`).
     for fourcc in [
         VtPixelFormat::Nv12Video.fourcc(),
         VtPixelFormat::Nv12Full.fourcc(),
@@ -326,13 +336,67 @@ fn vt_present_route_sends_sdr_444_to_the_metal_presenter_and_refuses_hdr_444() {
         u32::from_be_bytes(*b"zzzz"),
     ] {
         for (trc, hdr) in [(1, false), (16, true), (18, true)] {
-            assert_eq!(
-                vt_present_route(fourcc, trc, hdr),
-                VtPresentRoute::SdlWrap,
-                "fourcc {fourcc:#x} trc {trc} hdr {hdr}"
-            );
+            for gpu in [false, true] {
+                assert_eq!(
+                    vt_present_route(fourcc, trc, hdr, gpu),
+                    VtPresentRoute::SdlWrap,
+                    "fourcc {fourcc:#x} trc {trc} hdr {hdr} gpu {gpu}"
+                );
+            }
         }
     }
+}
+
+#[test]
+fn vt_rung_admits_metal_always_and_gpu_only_native_444() {
+    use nightjar_core::sdp::*;
+    // The `"metal"` renderer admits every format (`direct_eligible` decides codecs
+    // and packing); the `"gpu"` renderer admits native 4:4:4 only, because its
+    // presenter there is the plane shader and a 4:2:0 picture has no route on it.
+    for format in [
+        VIDEO_FORMAT_H264,
+        VIDEO_FORMAT_H265_MAIN10,
+        VIDEO_FORMAT_AV1_MAIN8,
+        VIDEO_FORMAT_H264_HIGH8_444,
+        VIDEO_FORMAT_H265_REXT8_444,
+        VIDEO_FORMAT_H265_REXT10_444,
+        VIDEO_FORMAT_AV1_HIGH10_444,
+    ] {
+        assert!(
+            vt_rung_admits(true, false, format),
+            "metal format {format:#x}"
+        );
+        assert!(
+            vt_rung_admits(true, true, format),
+            "metal+gpu format {format:#x}"
+        );
+    }
+    for format in [
+        VIDEO_FORMAT_H264_HIGH8_444,
+        VIDEO_FORMAT_H265_REXT8_444,
+        VIDEO_FORMAT_H265_REXT10_444,
+        VIDEO_FORMAT_AV1_HIGH8_444,
+        VIDEO_FORMAT_AV1_HIGH10_444,
+    ] {
+        assert!(
+            vt_rung_admits(false, true, format),
+            "gpu 444 format {format:#x}"
+        );
+    }
+    for format in [
+        VIDEO_FORMAT_H264,
+        VIDEO_FORMAT_H265,
+        VIDEO_FORMAT_H265_MAIN10,
+        VIDEO_FORMAT_AV1_MAIN8,
+        VIDEO_FORMAT_AV1_MAIN10,
+    ] {
+        assert!(
+            !vt_rung_admits(false, true, format),
+            "gpu 420 format {format:#x}"
+        );
+    }
+    assert!(!vt_rung_admits(false, false, VIDEO_FORMAT_H265_REXT10_444));
+    assert!(!vt_rung_admits(false, false, VIDEO_FORMAT_H264));
 }
 
 #[test]

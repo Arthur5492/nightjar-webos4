@@ -99,6 +99,7 @@ impl App {
         plan.hardware = self.hardware(&plan.settings);
         plan.gpu_decoder = plan.gpu_decoder.and(self.gpu_device());
         plan.metal_renderer = sdl::renderer_is(self.renderer, "metal");
+        plan.gpu_renderer = sdl::renderer_is(self.renderer, "gpu");
         plan.device = media::DeviceRef::of_device(self.renderer_device());
         plan.display_luminance = self
             .current_hdr_calibration()
@@ -1073,6 +1074,7 @@ impl App {
             dmabuf: self.dmabuf_import(),
             kms_planes: kms_planned(&settings, self.renderer),
             metal_renderer: sdl::renderer_is(self.renderer, "metal"),
+            gpu_renderer: sdl::renderer_is(self.renderer, "gpu"),
             gpu_decoder,
             packed_modes,
             color_decodable,

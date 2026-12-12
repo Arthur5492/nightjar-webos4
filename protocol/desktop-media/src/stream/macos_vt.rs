@@ -420,36 +420,50 @@ const VT_TRC_PQ: i32 = 16;
 const VT_TRC_HLG: i32 = 18;
 
 /// How the presenter shows one direct VideoToolbox picture, decided from the buffer's own
-/// stored format ([`VtFrameMeta::pixel_format`]) and transfer: the SDL texture wrap every
-/// 4:2:0 picture takes, the Metal biplanar presenter an SDR native 4:4:4 picture takes,
-/// or a visible refusal of an HDR 4:4:4 picture (the presenter's kernel converts SDR
-/// only, like MetalFX's; FFmpeg then decodes the stream stickily). Pure, so the matrix
-/// tests on any host.
+/// stored format ([`VtFrameMeta::pixel_format`]), transfer and renderer kind: the SDL
+/// texture wrap every 4:2:0 picture takes, the Metal biplanar presenter an SDR native
+/// 4:4:4 picture takes on the `"metal"` renderer, the plane-shader presenter a native
+/// 4:4:4 picture takes on the `"gpu"` renderer (the renderer a 4:4:4 stream is given:
+/// its FFmpeg/software fallback presents through the plane shader there, so switching
+/// it to `"metal"` for VideoToolbox would break that fallback), or a visible refusal
+/// of an HDR 4:4:4 picture on the `"metal"` renderer (its kernel converts SDR only,
+/// like MetalFX's; FFmpeg then decodes the stream stickily). Pure, so the matrix tests
+/// on any host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VtPresentRoute {
     /// SDL wraps the CVPixelBuffer itself (NV12/P010, or the legacy inference from the
-    /// bit depth when the meta carries no format): the 4:2:0 route, unchanged.
+    /// bit depth when the meta carries no format): the 4:2:0 route, unchanged. Needs
+    /// the `"metal"` renderer.
     SdlWrap,
-    /// A native 4:4:4 biplanar picture shown as SDR: the Metal presenter
-    /// (`src/metal/vt444_presenter.m`) converts its two planes through
+    /// A native 4:4:4 biplanar picture shown as SDR on the `"metal"` renderer: the
+    /// Metal presenter (`src/metal/vt444_presenter.m`) converts its two planes through
     /// `CVMetalTextureCache` into an IOSurface the same SDL wrap then textures.
     MetalBiplanar444,
+    /// A native 4:4:4 biplanar picture on the `"gpu"` renderer, any transfer: its
+    /// locked planes go through the plane shader (`PlanesPass`, flag 256), which
+    /// already converts HDR/HLG as it does for software-decoded 4:4:4.
+    GpuPlanes444,
     /// A native 4:4:4 picture shown as HDR (PQ or HLG transfer, or an HDR session
-    /// without one): refused visibly instead of being drawn through the SDR kernel.
+    /// without one) on the `"metal"` renderer: refused visibly instead of being drawn
+    /// through the SDR kernel.
     RefuseHdr444,
 }
 
 /// The [`VtPresentRoute`] for a picture with this buffer FourCC and transfer, shown as
-/// HDR or not. Only a known native 4:4:4 FourCC (`444v`/`444f`/`x444`/`xf44`) leaves the
-/// SDL wrap; the legacy unknown (`0`) and every 4:2:0 format stay on it.
+/// HDR or not, on the `"gpu"` renderer or not. Only a known native 4:4:4 FourCC
+/// (`444v`/`444f`/`x444`/`xf44`) leaves the SDL wrap; the legacy unknown (`0`) and
+/// every 4:2:0 format stay on it.
 pub const fn vt_present_route(
     pixel_format: u32,
     color_trc: i32,
     hdr_shown: bool,
+    gpu_renderer: bool,
 ) -> VtPresentRoute {
     match VtPixelFormat::from_fourcc(pixel_format) {
         Some(format) if format.is_yuv444() => {
-            if hdr_shown || color_trc == VT_TRC_PQ || color_trc == VT_TRC_HLG {
+            if gpu_renderer {
+                VtPresentRoute::GpuPlanes444
+            } else if hdr_shown || color_trc == VT_TRC_PQ || color_trc == VT_TRC_HLG {
                 VtPresentRoute::RefuseHdr444
             } else {
                 VtPresentRoute::MetalBiplanar444
@@ -457,6 +471,17 @@ pub const fn vt_present_route(
         }
         _ => VtPresentRoute::SdlWrap,
     }
+}
+
+/// Whether the direct VideoToolbox rung may open on this renderer for a stream of
+/// `format`: the `"metal"` renderer admits every format its presenters cover
+/// ([`direct_eligible`] decides the rest), and the `"gpu"` renderer admits native
+/// 4:4:4 only — its presenter there is the plane shader, while a 4:2:0 picture has
+/// no route on it (SDL wraps CVPixelBuffers only on `"metal"`). Renderer selection
+/// is unchanged: a 4:4:4 stream keeps the `"gpu"` renderer its FFmpeg/software
+/// fallback needs, and a 4:2:0 stream keeps `"metal"`.
+pub const fn vt_rung_admits(metal_renderer: bool, gpu_renderer: bool, format: u32) -> bool {
+    metal_renderer || (gpu_renderer && format & nightjar_core::sdp::VIDEO_FORMAT_MASK_YUV444 != 0)
 }
 
 /// The conversion constants of the Metal biplanar presenter's kernel for `meta`'s colour
@@ -1551,6 +1576,58 @@ pub mod native {
             parameters: *const f32,
             out_slot_buffer: *mut *mut c_void,
         ) -> i32;
+        // Read-only plane access for the `"gpu"` renderer's plane-shader presenter
+        // (`vt444_presenter.m`): locks the buffer (balanced by `nj_vt444_unlock` in
+        // the guard's drop) and returns both plane bases and row bytes, or -1.
+        fn nj_vt444_lock_planes(
+            pixel_buffer: *mut c_void,
+            plane0: *mut *mut c_void,
+            plane1: *mut *mut c_void,
+            row_bytes0: *mut i32,
+            row_bytes1: *mut i32,
+        ) -> i32;
+        fn nj_vt444_unlock(pixel_buffer: *mut c_void);
+    }
+
+    /// A native 4:4:4 biplanar picture locked read-only for the plane shader: both
+    /// plane bases and row bytes, valid until dropped (the drop unlocks). The plane
+    /// shader reads them synchronously into its transfer buffer, so the lock is held
+    /// only across that copy; CoreVideo may synchronize the IOSurface on lock.
+    pub struct Vt444LockedPlanes {
+        pub plane0: *mut u8,
+        pub plane1: *mut u8,
+        pub row_bytes: [i32; 2],
+        raw: *mut c_void,
+    }
+
+    /// Locks `buffer`'s planes read-only (see [`Vt444LockedPlanes`]), or `None` when
+    /// it is not a two-plane buffer or cannot be locked.
+    ///
+    /// # Safety
+    /// `buffer` must be a live retained `CVPixelBufferRef` of a native 4:4:4 biplanar
+    /// format, locked and read on the presenting thread while the guard lives.
+    pub unsafe fn lock_vt444_planes(buffer: *mut c_void) -> Option<Vt444LockedPlanes> {
+        let (mut plane0, mut plane1) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let (mut row0, mut row1) = (0, 0);
+        // SAFETY: the caller guarantees the live retained buffer above.
+        let locked =
+            unsafe { nj_vt444_lock_planes(buffer, &mut plane0, &mut plane1, &mut row0, &mut row1) };
+        (locked == 0 && !plane0.is_null() && !plane1.is_null()).then_some(Vt444LockedPlanes {
+            plane0: plane0.cast(),
+            plane1: plane1.cast(),
+            row_bytes: [row0, row1],
+            raw: buffer,
+        })
+    }
+
+    impl Drop for Vt444LockedPlanes {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: locked by `lock_vt444_planes` for this guard, unlocked once here.
+                unsafe { nj_vt444_unlock(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+        }
     }
 
     /// Converts one native 4:4:4 biplanar picture into the Metal presenter's next output

@@ -454,6 +454,7 @@ pub(crate) fn connect(
                 .with_dmabuf(plan.dmabuf)
                 .with_kms_planes(plan.kms_planes)
                 .with_metal_renderer(plan.metal_renderer)
+                .with_gpu_renderer(plan.gpu_renderer)
                 .with_device(plan.device.clone()),
         ),
         pipeline::audio_renderer(shared.clone(), passthrough, settings.mute_audio, settings.audio_output_device.clone()),

@@ -622,12 +622,8 @@ impl VideoTexture {
         }
         let info = meta.to_frame_info();
         let ptr = buffer.as_ptr();
-        if ptr.is_null() || !crate::sdl::renderer_is(renderer, "metal") {
-            let reason = if ptr.is_null() {
-                "direct VideoToolbox produced a null CVPixelBuffer"
-            } else {
-                "direct VideoToolbox requires the Metal SDL renderer"
-            };
+        if ptr.is_null() {
+            let reason = "direct VideoToolbox produced a null CVPixelBuffer";
             self.fail(reason.to_owned(), reason.to_owned());
             return false;
         }
@@ -652,17 +648,35 @@ impl VideoTexture {
             1.0
         };
         let space = colorspace_for(&info, hdr);
-        // A native 4:4:4 biplanar buffer has no SDL texture format to wrap it with: the
-        // Metal biplanar presenter converts it (SDR only) into an IOSurface that the
-        // wrap below textures, and an HDR 4:4:4 picture is refused visibly here (the
-        // sticky FFmpeg fallback), never drawn through the SDR conversion.
-        match super::super::macos_vt::vt_present_route(meta.pixel_format, info.color_trc, hdr) {
+        let gpu_renderer = crate::sdl::renderer_is(renderer, "gpu");
+        let metal_renderer = crate::sdl::renderer_is(renderer, "metal");
+        // A native 4:4:4 biplanar buffer has no SDL texture format to wrap it with.
+        // On the `"metal"` renderer the Metal biplanar presenter converts it (SDR
+        // only) into an IOSurface that the wrap below textures, and an HDR 4:4:4
+        // picture is refused visibly here (the sticky FFmpeg fallback), never drawn
+        // through the SDR conversion. On the `"gpu"` renderer — the one a 4:4:4
+        // stream is given, whose FFmpeg/software fallback presents through the plane
+        // shader — the locked planes take that same shader path (`upload_vt444_gpu`).
+        match super::super::macos_vt::vt_present_route(
+            meta.pixel_format,
+            info.color_trc,
+            hdr,
+            gpu_renderer,
+        ) {
             super::super::macos_vt::VtPresentRoute::RefuseHdr444 => {
                 let reason = "direct VideoToolbox 4:4:4 HDR pictures cannot be presented by the Metal biplanar presenter yet; FFmpeg decodes this stream";
                 self.fail(reason.to_owned(), reason.to_owned());
                 return false;
             }
+            super::super::macos_vt::VtPresentRoute::GpuPlanes444 => {
+                return self.upload_vt444_gpu(renderer, buffer, meta, &info, white_level);
+            }
             super::super::macos_vt::VtPresentRoute::MetalBiplanar444 => {
+                if !metal_renderer {
+                    let reason = "direct VideoToolbox 4:4:4 requires the Metal SDL renderer (or the GPU renderer)";
+                    self.fail(reason.to_owned(), reason.to_owned());
+                    return false;
+                }
                 let parameters = super::super::macos_vt::vt444_kernel_parameters(&meta);
                 // SAFETY: The live Metal renderer belongs to the presenting thread; its
                 // layer and (patched SDL) shared command queue are read here, on it.
@@ -717,7 +731,13 @@ impl VideoTexture {
                 }
                 return false;
             }
-            super::super::macos_vt::VtPresentRoute::SdlWrap => {}
+            super::super::macos_vt::VtPresentRoute::SdlWrap => {
+                if !metal_renderer {
+                    let reason = "direct VideoToolbox requires the Metal SDL renderer";
+                    self.fail(reason.to_owned(), reason.to_owned());
+                    return false;
+                }
+            }
         }
         // The buffer's own stored format decides; only a legacy meta without one falls
         // back to inferring NV12/P010 from the bit depth. (Known 4:4:4 fourccs never
@@ -762,6 +782,120 @@ impl VideoTexture {
             return true;
         }
         false
+    }
+
+    /// Shows a native 4:4:4 biplanar VideoToolbox picture on the `"gpu"` renderer
+    /// through the plane shader, as a software-decoded 4:4:4 picture is shown
+    /// (`upload_planar`): the picture's locked planes are copied into the semi-planar
+    /// pass's textures during the draw (the lock is held only across that copy) and
+    /// converted with the shader's colour handling (range, matrix, 10-bit high-bit
+    /// samples, HDR10, HLG — flag 256, as for Vulkan video's copied planes, whose
+    /// samples sit in the high bits exactly as the 10-bit CVPixelBuffer planes' do).
+    /// This is the renderer a 4:4:4 stream is given, and the one its FFmpeg/software
+    /// fallback presents on, so no renderer switch is needed (or safe) to use it.
+    /// Any failure fails visibly here, which the decoder takes as `present_refused`
+    /// and falls back from stickily.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn upload_vt444_gpu(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        buffer: super::super::macos_vt::native::RetainedPixelBuffer,
+        meta: super::super::macos_vt::VtFrameMeta,
+        info: &media::FrameInfo,
+        white_level: f32,
+    ) -> bool {
+        if info.width <= 0 || info.height <= 0 {
+            let reason = format!(
+                "direct VideoToolbox 4:4:4 picture has no size ({}x{})",
+                info.width, info.height
+            );
+            self.fail(reason.clone(), reason);
+            return false;
+        }
+        let layout = media::PlanarLayout {
+            width: info.width as u32,
+            height: info.height as u32,
+            chroma444: true,
+            ten_bit: meta.ten_bit != 0,
+        };
+        // The semi-planar pass reads the picture as NV12/P010-shaped (two planes,
+        // interleaved chroma): only the kind tag changes, the buffers are VT444's.
+        let mut plane_info = *info;
+        plane_info.kind = if layout.ten_bit {
+            media::FRAME_P010
+        } else {
+            media::FRAME_NV12
+        };
+        let Some(parameters) = self.planar_target(renderer, &plane_info, layout, white_level, true)
+        else {
+            return false;
+        };
+        if planes_mode_mismatch(self.planes_mode, PlanesMode::SemiPlanar) {
+            self.planes = None;
+            self.vulkan = None;
+            self.planes_mode = None;
+            self.planes_invalidated = true;
+        }
+        if self.planes.is_none() {
+            // SAFETY: The live renderer belongs to the presenting thread.
+            match unsafe { super::super::planes_gpu::PlanesPass::for_semi_planar(renderer, layout) }
+            {
+                Ok(pass) => {
+                    self.planes = Some(pass);
+                    self.planes_mode = Some(PlanesMode::SemiPlanar);
+                    self.pyrowave_format = Some(parameters);
+                }
+                Err(error) => {
+                    self.fail(
+                        format!("the plane shader pass cannot be made: {error}"),
+                        format!("the plane shader pass cannot be made: {error}"),
+                    );
+                    return false;
+                }
+            }
+        }
+        // SAFETY: `buffer` is a live retained native 4:4:4 `CVPixelBufferRef` on the
+        // presenting thread; its planes are read only while the guard locks them.
+        let Some(locked) =
+            (unsafe { super::super::macos_vt::native::lock_vt444_planes(buffer.as_ptr()) })
+        else {
+            let reason = "direct VideoToolbox 4:4:4 picture cannot be locked for the plane shader; falling back to FFmpeg";
+            self.fail(reason.to_owned(), reason.to_owned());
+            return false;
+        };
+        plane_info.data[0] = locked.plane0.cast();
+        plane_info.data[1] = locked.plane1.cast();
+        plane_info.linesize[0] = locked.row_bytes[0];
+        plane_info.linesize[1] = locked.row_bytes[1];
+        let texture = self.planes_target();
+        // SAFETY: The pass was made on this renderer for pictures shaped like `layout`,
+        // and `plane_info` describes the locked planes covering it; `draw_frame` copies
+        // their rows into its transfer buffer synchronously, before the guard drops.
+        let drawn = unsafe {
+            self.planes
+                .as_mut()
+                .unwrap()
+                .draw_frame(renderer, texture, &plane_info, &parameters)
+        };
+        drop(locked);
+        match drawn {
+            Ok(()) => {
+                self.planes_drawn(texture, parameters);
+                self.held = None;
+                self.held_vt = Some((buffer, meta));
+                true
+            }
+            Err(error) => {
+                self.fail(
+                    format!(
+                        "drawing a {}x{} direct VideoToolbox 4:4:4 picture failed: {error}",
+                        layout.width, layout.height
+                    ),
+                    error,
+                );
+                false
+            }
+        }
     }
 
     /// Shows a native Vulkan Video picture: on Linux the presenter samples the session's

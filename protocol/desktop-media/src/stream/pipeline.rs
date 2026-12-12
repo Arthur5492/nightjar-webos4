@@ -165,6 +165,10 @@ pub struct Decoder {
     /// Whether SDL's active renderer is `"metal"` (required for Apple direct VideoToolbox).
     #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
     metal_renderer: bool,
+    /// Whether SDL's active renderer is `"gpu"` (Apple direct VideoToolbox 4:4:4's
+    /// plane-shader presenter runs there; 4:2:0 still needs `"metal"`).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+    gpu_renderer: bool,
     /// Keeps `hardware`'s device alive while this decoder may open on it.
     _device: media::DeviceRef,
     /// Measurement: where the first `PYROWAVE_DUMP_FRAMES` envelopes go (`NIGHTJAR_PYROWAVE_DUMP`),
@@ -283,6 +287,7 @@ impl Decoder {
             dmabuf: false,
             kms_planes: false,
             metal_renderer: false,
+            gpu_renderer: false,
             _device: media::DeviceRef::default(),
             dump: std::env::var_os("NIGHTJAR_PYROWAVE_DUMP")
                 .filter(|dir| !dir.is_empty())
@@ -791,6 +796,11 @@ impl Decoder {
         self
     }
 
+    pub fn with_gpu_renderer(mut self, gpu_renderer: bool) -> Self {
+        self.gpu_renderer = gpu_renderer;
+        self
+    }
+
     pub fn with_device(mut self, device: media::DeviceRef) -> Self {
         self._device = device;
         self
@@ -1065,10 +1075,13 @@ impl Decoder {
         // Packed 4:4:4 is not a plain VideoToolbox surface: `direct_eligible`
         // refuses it (as it refuses packing for every format), so say so visibly,
         // once per stream, and let FFmpeg's packed path decode it. Native unpacked
-        // 4:4:4 instead enters the rung: VideoToolbox delivers it biplanar and the
-        // Metal biplanar presenter draws it (`macos_vt::vt_present_route`).
+        // 4:4:4 instead enters the rung on either presenter renderer: VideoToolbox
+        // delivers it biplanar, the Metal presenter draws SDR on `"metal"` and the
+        // plane shader draws every transfer on `"gpu"` — the renderer a 4:4:4
+        // stream is given, kept so its FFmpeg/software fallback (which presents
+        // 4:4:4 only there) still works (`macos_vt::vt_rung_admits`).
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if self.metal_renderer
+        if super::macos_vt::vt_rung_admits(self.metal_renderer, self.gpu_renderer, setup.format)
             && !self.vt_direct_refused
             && setup.format & VIDEO_FORMAT_MASK_YUV444 != 0
             && setup.chroma_packing != 0
@@ -1082,7 +1095,7 @@ impl Decoder {
             );
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if self.metal_renderer
+        if super::macos_vt::vt_rung_admits(self.metal_renderer, self.gpu_renderer, setup.format)
             && !self.vt_direct_refused
             && let Some(vt_codec) = super::macos_vt::direct_eligible(
                 setup.format,
@@ -1940,11 +1953,15 @@ mod rung_frame_failed_tests {
 
     #[test]
     fn vt_direct_gate_admits_native_444_unpacked_and_refuses_packed() {
-        use super::super::macos_vt::{VtCodec, direct_eligible};
+        use super::super::macos_vt::{VtCodec, direct_eligible, vt_rung_admits};
         use nightjar_core::sdp::*;
-        // The pipeline gate is `direct_eligible` alone (plus the Metal renderer):
-        // native unpacked 4:4:4 enters in every codec and depth, packed 4:4:4 and
-        // PyroWave never do. The full matrix is in `macos_vt_tests`.
+        // The pipeline gate is `vt_rung_admits` (renderer kind) plus
+        // `direct_eligible` (codec and packing): native unpacked 4:4:4 enters in
+        // every codec and depth on either presenter renderer, packed 4:4:4 and
+        // PyroWave never do, and 4:2:0 never enters on the GPU renderer alone.
+        // The full matrices are in `macos_vt_tests`.
+        assert!(vt_rung_admits(false, true, VIDEO_FORMAT_H265_REXT10_444));
+        assert!(!vt_rung_admits(false, true, VIDEO_FORMAT_H265_MAIN10));
         assert_eq!(
             direct_eligible(VIDEO_FORMAT_H264_HIGH8_444, 0, false, true),
             Some(VtCodec::H264)

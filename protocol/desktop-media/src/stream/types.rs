@@ -62,6 +62,9 @@ pub struct LaunchPlan {
     pub kms_planes: bool,
     /// Whether SDL's active renderer is `"metal"` (required for macOS direct VideoToolbox).
     pub metal_renderer: bool,
+    /// Whether SDL's active renderer is `"gpu"` (macOS direct VideoToolbox 4:4:4's
+    /// plane-shader presenter runs there; the renderer a 4:4:4 stream is given).
+    pub gpu_renderer: bool,
     /// The renderer's Direct3D 11 device when PyroWave decodes on the GPU (`pyrowave_decoder`).
     pub gpu_decoder: Option<pipeline::GpuDevice>,
     pub packed_modes: u8,

@@ -32,6 +32,7 @@ pub(super) fn launch_plan() -> LaunchPlan {
         dmabuf: false,
         kms_planes: false,
         metal_renderer: false,
+        gpu_renderer: false,
         gpu_decoder: None,
         packed_modes: 0,
         color_decodable: (0, String::new()),

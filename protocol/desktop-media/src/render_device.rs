@@ -256,6 +256,7 @@ mod tests {
             dmabuf: false,
             kms_planes: false,
             metal_renderer: false,
+            gpu_renderer: false,
             color_decodable: (0, String::new()),
             base_decodable: color_probe::Base::software(),
             packed_modes: 0,
