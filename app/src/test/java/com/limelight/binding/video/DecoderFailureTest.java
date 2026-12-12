@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.app.Application;
 import android.graphics.SurfaceTexture;
 import android.media.MediaCodec;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.view.Surface;
 
 import com.limelight.PcViewLifecycleTest;
@@ -31,6 +33,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
@@ -503,14 +507,22 @@ public class DecoderFailureTest {
 
     @Test
     public void cleanupDoesNotReleaseTheDecoderUnderALiveAsyncDrainThread() throws Exception {
+        cleanupAfterDrainTimeout(false);
+    }
+
+    @Test
+    public void cleanupReleasesDecoderIfAsyncDrainExitedAfterStopTimedOut() throws Exception {
+        cleanupAfterDrainTimeout(true);
+    }
+
+    private void cleanupAfterDrainTimeout(boolean exitBeforeCleanup) throws Exception {
         // A drain thread that outlives stopAndJoin's bound and ignores its interrupt, as one
-        // still inside releaseOutputBuffer on the decoder would. stopAndJoin nulls the field,
-        // so cleanup must gate on the ended-ness recorded at stop() time, not on its re-join.
-        java.util.concurrent.CountDownLatch releaseDrain = new java.util.concurrent.CountDownLatch(1);
+        // still inside releaseOutputBuffer on the decoder would.
+        CountDownLatch releaseDrain = new CountDownLatch(1);
         Thread drain = new Thread(() -> {
             while (releaseDrain.getCount() > 0) {
                 try {
-                    releaseDrain.await(100, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    releaseDrain.await(100, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException ignored) {
                 }
             }
@@ -533,12 +545,85 @@ public class DecoderFailureTest {
             assertTrue(drain.isAlive());
             renderer.stop();
             clockJump.join(5000);
+            assertTrue(drain.isAlive());
+            if (exitBeforeCleanup) {
+                releaseDrain.countDown();
+                drain.join(5000);
+                assertFalse(drain.isAlive());
+            }
             renderer.cleanup();
-            assertTrue("decoder abandoned, not released under the live drain", renderer.decoderAbandoned);
-            assertNull(ReflectionHelpers.getField(renderer, "videoDecoder"));
+            assertEquals("only a still-live drain prevents release", !exitBeforeCleanup, renderer.decoderAbandoned);
+            assertNull(renderer.videoDecoder);
         } finally {
             releaseDrain.countDown();
             drain.join(5000);
+        }
+    }
+
+    // Hold a callback as if it were still in releaseOutputBuffer when the stream stops.
+    private HandlerThread holdChoreographer(CountDownLatch release) throws InterruptedException {
+        MediaCodecVsyncPacer pacer = renderer.vsyncPacer;
+        pacer.startChoreographerThread();
+        HandlerThread thread = pacer.choreographerHandlerThread;
+        CountDownLatch entered = new CountDownLatch(1);
+        assertTrue(new Handler(thread.getLooper()).post(() -> {
+            entered.countDown();
+            try {
+                release.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }));
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        return thread;
+    }
+
+    @Test
+    public void cleanupReleasesDecoderIfChoreographerExitedAfterStopTimedOut() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        HandlerThread thread = holdChoreographer(release);
+        try {
+            renderer.stop();
+            assertTrue(thread.isAlive());
+        } finally {
+            release.countDown();
+            thread.join(5000);
+        }
+        assertFalse(thread.isAlive());
+        renderer.cleanup();
+        assertFalse("a late exit no longer ties up the decoder", renderer.decoderAbandoned);
+        assertNull(renderer.videoDecoder);
+    }
+
+    @Test
+    public void cleanupKeepsDecoderWhileEarlierChoreographerIsStillRunning() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        HandlerThread old = holdChoreographer(release);
+        try {
+            // Direct -> Vulkan -> direct. The first quit is still behind a driver callback.
+            renderer.vsyncPacer.quitChoreographerThread();
+            renderer.vsyncPacer.startChoreographerThread();
+            HandlerThread replacement = renderer.vsyncPacer.choreographerHandlerThread;
+            renderer.stop();
+            replacement.join(5000);
+            assertFalse(replacement.isAlive());
+            assertTrue(old.isAlive());
+            renderer.cleanup();
+            assertTrue("the first callback still owns the decoder", renderer.decoderAbandoned);
+        } finally {
+            release.countDown();
+            old.join(5000);
+        }
+    }
+
+    @Test
+    public void rendererHandoverCannotStartAChoreographerAfterStop() {
+        renderer.prepareForStop();
+        try {
+            renderer.vsyncPacer.startChoreographerThread();
+            assertNull(renderer.vsyncPacer.choreographerHandlerThread);
+        } finally {
+            renderer.stop();
         }
     }
 

@@ -1,6 +1,8 @@
 package com.limelight.binding.video;
 
+import java.util.ArrayList;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 
 import androidx.annotation.RequiresApi;
 
@@ -43,10 +45,10 @@ final class MediaCodecVsyncPacer {
     private volatile boolean slotPlateauLogged;
     private volatile boolean slotSharedLogged;
     volatile HandlerThread choreographerHandlerThread;
-    private volatile HandlerThread quittingChoreographerThread;
-    // Ended-ness of the last joinChoreographerThread() that had a thread to join; the join
-    // nulls quittingChoreographerThread, so a second call must report this, not a fresh true.
-    private volatile boolean lastChoreographerJoinEnded = true;
+    // A renderer handover may start a new looper while an earlier callback is still
+    // inside MediaCodec. Keep every live thread until it exits, guarded by this.
+    private final ArrayList<HandlerThread> choreographerThreads = new ArrayList<>();
+    private boolean waitedForChoreographers;
     private Handler choreographerHandler;
     private DisplayManager.DisplayListener activeDisplayListener;
     /** The display's fixed presentation deadline, kept for the frame timeline log line. */
@@ -562,8 +564,7 @@ final class MediaCodecVsyncPacer {
     }
 
     synchronized void startChoreographerThread() {
-        if (choreographerHandlerThread != null) return;
-        lastChoreographerJoinEnded = true;
+        if (r.stopping || choreographerHandlerThread != null) return;
         // Local output tracks vsync for phase-lock reports; only balanced renders here.
         // External output still observes mode changes for upscaling, but cannot use
         // the internal display's callback as an external pacing or phase signal.
@@ -573,6 +574,9 @@ final class MediaCodecVsyncPacer {
                 Process.THREAD_PRIORITY_URGENT_DISPLAY : Process.THREAD_PRIORITY_DISPLAY;
         HandlerThread thread = new HandlerThread("Video - Choreographer", priority);
         thread.start();
+        choreographerThreads.removeIf(t -> !t.isAlive());
+        choreographerThreads.add(thread);
+        waitedForChoreographers = false;
 
         r.streamDisplay = r.outputDisplay;
         DisplayManager dm = (DisplayManager) r.context.getSystemService(Context.DISPLAY_SERVICE);
@@ -610,7 +614,6 @@ final class MediaCodecVsyncPacer {
         choreographerHandler = null;
         choreographerHandlerThread = null;
         activeDisplayListener = null;
-        quittingChoreographerThread = thread;
         handler.post(() -> {
             if (dm != null && listener != null) {
                 dm.unregisterDisplayListener(listener);
@@ -624,41 +627,37 @@ final class MediaCodecVsyncPacer {
         });
     }
 
-    /** @return whether the Choreographer thread(s) have ended (recorded when a re-join has none left). */
+    /** Wait once at stop. Cleanup checks again for callbacks that finished after the deadline. */
     boolean joinChoreographerThread() {
-        HandlerThread active = choreographerHandlerThread;
-        HandlerThread quitting = quittingChoreographerThread;
-        boolean ended = joinThread(active);
-        if (quitting != active) {
-            ended = joinThread(quitting) && ended;
+        HandlerThread[] pending;
+        synchronized (this) {
+            if (waitedForChoreographers || choreographerThreads.isEmpty()) return choreographersEnded();
+            waitedForChoreographers = true;
+            pending = choreographerThreads.toArray(new HandlerThread[0]);
         }
-        if (quitting != null && quittingChoreographerThread == quitting) {
-            quittingChoreographerThread = null;
-        }
-        if (active != null || quitting != null) {
-            lastChoreographerJoinEnded = ended;
-        } else {
-            ended = lastChoreographerJoinEnded;
-        }
-        return ended;
-    }
-
-    private static boolean joinThread(HandlerThread thread) {
-        if (thread == null) return true;
-        if (thread == Thread.currentThread()) return false;
+        // Never hold the lifecycle lock while waiting for a callback. All loopers
+        // share one bound so renderer switches cannot multiply the shutdown wait.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
         try {
-            // Bounded: a Choreographer thread stuck in a driver callback must not hang teardown.
-            thread.join(2000);
-            if (thread.isAlive()) {
-                LimeLog.severe("Choreographer thread " + thread.getName() +
-                        " did not end within 2000 ms on stop; abandoning it");
+            for (HandlerThread thread : pending) {
+                if (thread == Thread.currentThread()) continue;
+                TimeUnit.NANOSECONDS.timedJoin(thread, deadline - System.nanoTime());
+                if (thread.isAlive()) {
+                    LimeLog.severe("Choreographer thread " + thread.getName() +
+                            " still running after the 2000 ms shutdown wait");
+                }
             }
         } catch (InterruptedException e) {
             LimeLog.severe("Interrupted waiting for the choreographer thread to stop: " +
                     e.getClass().getSimpleName() + ": " + e.getMessage());
             Thread.currentThread().interrupt();
         }
-        return !thread.isAlive();
+        return choreographersEnded();
+    }
+
+    private synchronized boolean choreographersEnded() {
+        choreographerThreads.removeIf(thread -> !thread.isAlive());
+        return choreographerThreads.isEmpty();
     }
 
     /** Whether the stream's screen is timed as adaptive (DisplayFrameRatePolicy.adaptiveInUse). Under vsyncMonitor. */

@@ -438,6 +438,49 @@ public class MediaCodecAsyncAndFixesTest {
     }
 
     @Test
+    public void asyncSetupRollbackKeepsTrackOfAStillExitingCallback() throws Exception {
+        renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
+        MediaCodecAsyncMode asyncMode = renderer.asyncMode;
+        asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+        MediaCodec codec = MediaCodec.createDecoderByType("video/hevc");
+        renderer.videoDecoder = codec;
+        AsyncShadowCodec.setCallbackFailure = new IllegalStateException("refused during setup");
+        Handler handler = ReflectionHelpers.getField(asyncMode, "callbackHandler");
+        Thread callback = handler.getLooper().getThread();
+        CountDownLatch rolledBack = new CountDownLatch(1);
+        CountDownLatch exit = new CountDownLatch(1);
+        // Roll back on the callback thread itself. It cannot join itself, so this
+        // deterministically leaves one retired thread alive without a driver timeout.
+        assertTrue(handler.post(() -> {
+            asyncMode.registerCallback(codec);
+            rolledBack.countDown();
+            try {
+                exit.await(15, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }));
+        try {
+            assertTrue(rolledBack.await(5, TimeUnit.SECONDS));
+            assertFalse(asyncMode.isActive());
+            assertFalse(asyncMode.stopAndJoin());
+            AsyncShadowCodec.setCallbackFailure = null;
+            asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+            assertFalse("a second setup must not revive retiring workers", asyncMode.isActive());
+        } finally {
+            exit.countDown();
+            callback.join(5000);
+        }
+        assertFalse(callback.isAlive());
+        assertTrue(asyncMode.stopAndJoin());
+        asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+        assertTrue("a later setup can retry async once both workers exit", asyncMode.isActive());
+        renderer.stop();
+        asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+        assertFalse("a stopped stream never restarts its workers", asyncMode.isActive());
+    }
+
+    @Test
     public void asyncSetCallbackFailureFallsBackBeforeStartButEscalatesDuringRecovery() throws Exception {
         renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
         renderer.asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);

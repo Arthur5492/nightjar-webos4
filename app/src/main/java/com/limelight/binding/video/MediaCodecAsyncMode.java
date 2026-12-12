@@ -54,9 +54,10 @@ final class MediaCodecAsyncMode {
     private volatile HandlerThread callbackThread;
     private volatile Handler callbackHandler;
     private volatile Thread drainThread;
-    // Ended-ness of the last stopAndJoin() that had threads to join. stopAndJoin() nulls the
-    // thread fields, so a second call (cleanup after stop) must report this, not a fresh true.
-    private volatile boolean lastStopEnded = true;
+    // Guarded by lifecycleLock. Detached workers cannot receive new work, but may
+    // still be inside MediaCodec when the bounded stop returns.
+    private Thread retiringDrain;
+    private Thread retiringCallback;
     private volatile ArrayBlockingQueue<Integer> availableInputBuffers;
     private final AtomicInteger codecGeneration = new AtomicInteger();
     // Counts in-flight flush barriers posted to callbackHandler: any callback executing while > 0
@@ -113,8 +114,13 @@ final class MediaCodecAsyncMode {
             if (r.stopping) {
                 return;
             }
+            if (!retiredWorkersEndedLocked()) {
+                // A failed setCallback rolled back to sync. Reusing the shared queues
+                // and setting active again could let the old drain consume new frames.
+                LimeLog.warning("Staying in sync mode while the previous async decoder workers stop");
+                return;
+            }
             modeCommitted = false;
-            lastStopEnded = true;
             synchronized (pendingOutputs) {
                 quiesceRequested = false;
                 startHintsRequested = false;
@@ -465,7 +471,13 @@ final class MediaCodecAsyncMode {
         requestQuiesce();
     }
 
-    /** @return whether the drain and callback threads have ended (recorded when a re-join has none left). */
+    private boolean retiredWorkersEndedLocked() {
+        if (retiringDrain != null && !retiringDrain.isAlive()) retiringDrain = null;
+        if (retiringCallback != null && !retiringCallback.isAlive()) retiringCallback = null;
+        return retiringDrain == null && retiringCallback == null;
+    }
+
+    /** Wait only for newly detached workers. Cleanup rechecks any late exits without waiting again. */
     boolean stopAndJoin() {
         HandlerThread cbThread;
         Handler cbHandler;
@@ -482,17 +494,20 @@ final class MediaCodecAsyncMode {
                 wakeInputWaiters();
                 availableInputBuffers = null;
             }
+            if (cbThread != null) retiringCallback = cbThread;
+            if (dThread != null) retiringDrain = dThread;
             callbackHandler = null;
             callbackThread = null;
             drainThread = null;
-        }
-        synchronized (pendingOutputs) {
-            quiesceRequested = false;
-            startHintsRequested = false;
-            while (!pendingOutputs.isEmpty()) {
-                recycleOutputLocked(pendingOutputs.pollFirst());
+            // Finish resetting the queues before another setup can reuse them.
+            synchronized (pendingOutputs) {
+                quiesceRequested = false;
+                startHintsRequested = false;
+                while (!pendingOutputs.isEmpty()) {
+                    recycleOutputLocked(pendingOutputs.pollFirst());
+                }
+                pendingOutputs.notifyAll();
             }
-            pendingOutputs.notifyAll();
         }
         if (cbHandler != null && cbThread != null) {
             if (!cbHandler.post(cbThread::quit)) {
@@ -509,14 +524,9 @@ final class MediaCodecAsyncMode {
         if (interrupted) {
             Thread.currentThread().interrupt();
         }
-        boolean ended = (dThread == null || !dThread.isAlive())
-                && (cbThread == null || !cbThread.isAlive());
-        if (dThread != null || cbThread != null) {
-            lastStopEnded = ended;
-        } else {
-            ended = lastStopEnded;
+        synchronized (lifecycleLock) {
+            return drainThread == null && callbackThread == null && retiredWorkersEndedLocked();
         }
-        return ended;
     }
 
     private static boolean joinBounded(Thread thread, long deadlineMs, String label) {
