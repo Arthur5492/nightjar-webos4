@@ -120,6 +120,39 @@ pub(super) fn native_decoders_enabled(setting: bool) -> bool {
     resolve_native_decoders(native_env_override_cached(), setting)
 }
 
+/// How a native rung's decode failure relates to the stream's parameter identity,
+/// classified by the driver that owns the session (each session only exposes
+/// `BadParams(&'static str)` for these refusals, so the mapping is per codec in
+/// the drivers and pinned by their tests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RebuildKind {
+    /// The session refused because the parameter identity changed under it: an
+    /// SPS/PPS/VPS fingerprint or sizing mismatch, an AV1 sequence change, or
+    /// (V4L2) the capture format moved (`SourceChanged`, detected by the driver
+    /// re-reading `VIDIOC_G_FMT`). Only these may rebuild in-rung.
+    ParameterChange,
+    /// Anything else: a generic `BadParams` (a derivation the session refuses on
+    /// this picture's own contents, e.g. a malformed slice header), device/DPB/
+    /// timeout failures. Never rebuilds: a fresh session would refuse the same
+    /// picture the same way, and today's sticky fallback stands.
+    Other,
+}
+
+/// Whether a failed access unit may be retried once on a freshly rebuilt
+/// session and parser: only a parameter-identity change on a keyframe. A
+/// non-keyframe cannot be retried on a new session (it references pictures
+/// decoded under the old parameters, and usually does not even carry the new
+/// parameter sets), so it keeps the sticky FFmpeg fallback. The drivers add
+/// the once-per-AU guard themselves (`already_rebuilt`); there is deliberately
+/// no per-stream rebuild cap: the guard bounds the work per access unit, a
+/// retry that fails still falls back stickily, and a stream that legitimately
+/// reconfigures at every IDR (resolution/format switching at each keyframe)
+/// is served by rebuilds that succeed — capping successes would re-break
+/// exactly that stream. The rebuild count is kept for the log line instead.
+pub(super) fn rebuild_decision(kind: RebuildKind, is_keyframe: bool) -> bool {
+    kind == RebuildKind::ParameterChange && is_keyframe
+}
+
 /// Decodes with FFmpeg on the session's decoder thread.
 pub struct Decoder {
     pub shared: Arc<Shared>,
@@ -1578,6 +1611,19 @@ mod cleanup_tests {
         assert!(decoder.native_decoders, "native decoders are on by default, matching the setting default");
         let decoder = Decoder::new(shared, Hardware::None).with_native_decoders(false);
         assert!(!decoder.native_decoders, "the builder stores the setting for the rungs' resolver");
+    }
+
+    #[test]
+    fn rebuild_decision_only_for_a_parameter_change_on_a_keyframe() {
+        // Exhaustive over the shared decision: only (ParameterChange, keyframe)
+        // rebuilds; a parameter change on a non-keyframe keeps the sticky
+        // fallback, and no other failure class ever rebuilds — a generic
+        // BadParams on a keyframe is still just a bad picture for a fresh
+        // session to refuse again.
+        assert!(rebuild_decision(RebuildKind::ParameterChange, true));
+        assert!(!rebuild_decision(RebuildKind::ParameterChange, false));
+        assert!(!rebuild_decision(RebuildKind::Other, true));
+        assert!(!rebuild_decision(RebuildKind::Other, false));
     }
 
     #[test]
