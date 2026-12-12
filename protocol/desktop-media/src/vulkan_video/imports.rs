@@ -41,10 +41,26 @@ struct ImportDevice {
     /// the lock as every other queue use of this device.
     queue: vk::Queue,
     family: u32,
-    /// The SDL queue mutex as a `*mut c_void` (as `SharedDevice::queue_lock` stores it),
-    /// so this device is `Send`/`Sync` and can live in an `Arc`.
+    /// The SDL queue mutex as a `*mut c_void` (as `SharedDevice::queue_lock` stores it).
+    /// A raw pointer is neither `Send` nor `Sync` whatever it points at, so storing it
+    /// this way does not by itself let this device live in an `Arc`: the `unsafe impl`s
+    /// below declare it both, for the reasons given there.
     lock: *mut c_void,
 }
+
+// SAFETY: `ImportDevice` is built once by `of` and only ever used through `&self` — no
+// method mutates it, so sharing it cannot race a writer. Field by field: `instance`,
+// `physical_device`, `device` and `memory_fd` are ash handle/function-table wrappers
+// (already `Send`+`Sync`, as `SharedDevice`'s identical fields are), and every call on them
+// acts on a distinct object the caller supplies; `queue` is submitted on only under `lock`,
+// SDL's queue mutex (`transition_imported`, as every other queue use of this device), and
+// the mutex is only touched through SDL's own lock functions, which are built for
+// cross-thread use; `memory_types` is written once at construction and read afterwards;
+// `family` is a plain integer. That leaves `lock: *mut c_void` — the one field that is
+// neither `Send` nor `Sync` (raw pointers never are) — which is never dereferenced in Rust:
+// it is only cast back to `*mut SDL_Mutex` to lock and unlock around that submit.
+unsafe impl Send for ImportDevice {}
+unsafe impl Sync for ImportDevice {}
 
 impl ImportDevice {
     /// # Safety
@@ -982,5 +998,18 @@ pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevi
         device.destroy_fence(fence, None);
         device.destroy_command_pool(pool, None);
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn import_device_stays_send_and_sync_for_its_arc() {
+        // `SurfaceImports` and every `CachedImport` hold the device in an `Arc`, shared
+        // across threads: it must stay `Send`+`Sync` (clippy's `arc_with_non_send_sync`
+        // fires on the `Arc::new` in `SurfaceImports::start` otherwise).
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<super::ImportDevice>();
+        assert_send_sync::<std::sync::Arc<super::ImportDevice>>();
     }
 }
