@@ -100,8 +100,10 @@ pub const VA_SURFACE_ATTRIB_PIXEL_FORMAT: u32 = 1;
 /// `VA_FOURCC_NV12` (va.h): the two-plane 8-bit 4:2:0 fourcc every surface this
 /// session creates carries in its `VASurfaceAttribPixelFormat` attribute.
 pub const VA_FOURCC_NV12: u32 = 0x3231_564e;
-/// `VA_SURFACE_ATTRIB_SETTABLE` (va.h surface-attribute flag for the inputs
-/// `vaCreateSurfaces` accepts).
+/// `VA_SURFACE_ATTRIB_SETTABLE` (va.h surface-attribute flag): the capability
+/// word `vaQuerySurfaceAttributes` reports for attributes settable through
+/// `vaCreateSurfaces`. Create inputs carry `flags = 0` (see
+/// [`surface_create_attribs`]); this constant names the reported capability.
 pub const VA_SURFACE_ATTRIB_SETTABLE: u32 = 0x0000_0002;
 /// `VAGenericValueTypeInteger`.
 pub const VA_GENERIC_VALUE_TYPE_INTEGER: u32 = 1;
@@ -325,16 +327,25 @@ pub fn surface_mem_type_attrib_unsupported_by(vendor: &str) -> bool {
 /// driver carries the iHD `ATTRIB_MEMTYPE` quirk, in which case FFmpeg omits
 /// only the mem-type attrib and still sets the pixel format. Pure so the list
 /// tests on any host.
+///
+/// The `flags` word is 0 on create inputs, not `VA_SURFACE_ATTRIB_SETTABLE`:
+/// the SETTABLE/GETTABLE bits are the capability words `vaQuerySurfaceAttributes`
+/// *reports*, and the NUC iHD run reached `vaCreateContext` 0x2 with surfaces
+/// created from SETTABLE-flagged attribs while a plain C reproducer carrying
+/// the byte-identical attrib with `flags = 0` opened the same context fine —
+/// that word was the one remaining byte-level divergence from the proven
+/// array, so create attribs now match it exactly (pinned word-by-word in
+/// `va_create_attribs_carry_the_proven_c_words`).
 pub fn surface_create_attribs(mem_type_attrib_unsupported: bool) -> Vec<VaSurfaceAttrib> {
     let mut attribs = vec![VaSurfaceAttrib {
         attrib_type: VA_SURFACE_ATTRIB_PIXEL_FORMAT,
-        flags: VA_SURFACE_ATTRIB_SETTABLE,
+        flags: 0,
         value: VaGenericValue::integer(VA_FOURCC_NV12 as i32),
     }];
     if !mem_type_attrib_unsupported {
         attribs.push(VaSurfaceAttrib {
             attrib_type: VA_SURFACE_ATTRIB_MEMORY_TYPE,
-            flags: VA_SURFACE_ATTRIB_SETTABLE,
+            flags: 0,
             value: VaGenericValue::integer(VA_SURFACE_ATTRIB_MEM_TYPE_VA as i32),
         });
     }
@@ -3119,8 +3130,15 @@ mod tests {
 
     #[test]
     fn va_struct_sizes_match_the_c_headers() {
-        use std::mem::size_of;
+        use std::mem::{offset_of, size_of};
+        // `VAConfigAttrib` is exactly {type, value} — no flags field (va.h
+        // 2.22); a stray word here would corrupt every config attrib array.
         assert_eq!(size_of::<VaConfigAttrib>(), 8, "VAConfigAttrib");
+        assert_eq!(offset_of!(VaConfigAttrib, attrib_type), 0);
+        assert_eq!(offset_of!(VaConfigAttrib, value), 4);
+        assert_eq!(offset_of!(VaSurfaceAttrib, attrib_type), 0);
+        assert_eq!(offset_of!(VaSurfaceAttrib, flags), 4);
+        assert_eq!(offset_of!(VaGenericValue, value_type), 0);
         // `VAGenericValue`'s union holds a pointer member: 8-byte aligned on
         // 64-bit (type word, padding, low+high words), 4-byte on 32-bit.
         #[cfg(target_pointer_width = "64")]
@@ -3128,12 +3146,18 @@ mod tests {
             assert_eq!(size_of::<VaGenericValue>(), 16, "VAGenericValue");
             assert_eq!(size_of::<VaSurfaceAttrib>(), 24, "VASurfaceAttrib");
             assert_eq!(
-                std::mem::offset_of!(VaGenericValue, i),
+                offset_of!(VaGenericValue, padding),
+                4,
+                "VAGenericValue padding sits between the type word and the union"
+            );
+            assert_eq!(
+                offset_of!(VaGenericValue, i),
                 8,
                 "VAGenericValue.i sits in the union, after the type word + padding"
             );
+            assert_eq!(offset_of!(VaGenericValue, reserved), 12);
             assert_eq!(
-                std::mem::offset_of!(VaSurfaceAttrib, value),
+                offset_of!(VaSurfaceAttrib, value),
                 8,
                 "VASurfaceAttrib.value follows type + flags"
             );
@@ -3143,10 +3167,11 @@ mod tests {
             assert_eq!(size_of::<VaGenericValue>(), 8, "VAGenericValue");
             assert_eq!(size_of::<VaSurfaceAttrib>(), 16, "VASurfaceAttrib");
             assert_eq!(
-                std::mem::offset_of!(VaGenericValue, i),
+                offset_of!(VaGenericValue, i),
                 4,
                 "VAGenericValue.i follows the type word"
             );
+            assert_eq!(offset_of!(VaSurfaceAttrib, value), 8);
         }
         assert_eq!(size_of::<VaPictureH264>(), 36, "VAPictureH264");
         assert_eq!(
@@ -3321,6 +3346,9 @@ mod tests {
     /// with no attribs at all on iHD. FFmpeg's frames allocation always sets
     /// the NV12 `VASurfaceAttribPixelFormat` attrib and omits only the mem-type
     /// attrib under its iHD quirk; the surface batch now carries exactly that.
+    /// The `flags` word is 0 (the proven C reproducer's bytes): SETTABLE is
+    /// the capability `vaQuerySurfaceAttributes` reports, and carrying it on
+    /// the create input was the last byte-level divergence from that array.
     #[test]
     fn ihd_surfaces_carry_nv12_pixel_format_without_mem_type_attrib() {
         assert_eq!(VA_FOURCC_NV12, 0x3231_564e, "va.h fourcc for NV12");
@@ -3331,7 +3359,10 @@ mod tests {
         ));
         assert_eq!(ihd.len(), 1, "iHD: pixel format only, no mem-type attrib");
         assert_eq!(ihd[0].attrib_type, VA_SURFACE_ATTRIB_PIXEL_FORMAT);
-        assert_eq!(ihd[0].flags, VA_SURFACE_ATTRIB_SETTABLE);
+        assert_eq!(
+            ihd[0].flags, 0,
+            "create inputs carry no capability flags (proven C array)"
+        );
         assert_eq!(ihd[0].value.value_type, VA_GENERIC_VALUE_TYPE_INTEGER);
         assert_eq!(ihd[0].value.i as u32, VA_FOURCC_NV12);
         assert!(
@@ -3382,6 +3413,86 @@ mod tests {
         assert_eq!(
             none[0].value, 0,
             "no YUV420 offered masks to zero (caller refuses first)"
+        );
+    }
+
+    /// Regression (NUC, Intel iHD): `vaCreateContext` returned 0x2 from
+    /// arguments that looked identical to a plain C reproducer's, while the
+    /// C array — `[{type=1, flags=0, value.type=1, value.i=VA_FOURCC_NV12}]`
+    /// — opened fine. The one byte-level divergence was the surface attrib's
+    /// `flags` word (SETTABLE here, 0 in C). Pin the exact words every
+    /// open-path attrib constructor emits, so layout or content drift fails
+    /// here instead of on the GPU gate: surface attribs (pixel-format and,
+    /// off-iHD, mem-type), the integer generic value, and the config attrib
+    /// built from the queried RT-format mask 0x20003.
+    #[test]
+    fn va_create_attribs_carry_the_proven_c_words() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            let words: [u32; 4] =
+                unsafe { std::mem::transmute(VaGenericValue::integer(VA_FOURCC_NV12 as i32)) };
+            assert_eq!(
+                words,
+                [VA_GENERIC_VALUE_TYPE_INTEGER, 0, VA_FOURCC_NV12, 0,],
+                "VAGenericValue integer words: type, padding, i (union low), high"
+            );
+            let pixel_format: [u32; 6] =
+                unsafe { std::mem::transmute(surface_create_attribs(true)[0]) };
+            assert_eq!(
+                pixel_format,
+                [
+                    VA_SURFACE_ATTRIB_PIXEL_FORMAT,
+                    0,
+                    VA_GENERIC_VALUE_TYPE_INTEGER,
+                    0,
+                    VA_FOURCC_NV12,
+                    0,
+                ],
+                "VASurfaceAttrib pixel-format words as the proven C array carries them"
+            );
+            let mem_type: [u32; 6] =
+                unsafe { std::mem::transmute(surface_create_attribs(false)[1]) };
+            assert_eq!(
+                mem_type,
+                [
+                    VA_SURFACE_ATTRIB_MEMORY_TYPE,
+                    0,
+                    VA_GENERIC_VALUE_TYPE_INTEGER,
+                    0,
+                    VA_SURFACE_ATTRIB_MEM_TYPE_VA,
+                    0,
+                ],
+                "VASurfaceAttrib mem-type words: same shape, VA mem type"
+            );
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            let words: [u32; 2] =
+                unsafe { std::mem::transmute(VaGenericValue::integer(VA_FOURCC_NV12 as i32)) };
+            assert_eq!(
+                words,
+                [VA_GENERIC_VALUE_TYPE_INTEGER, VA_FOURCC_NV12],
+                "32-bit VAGenericValue: type word, then the union word"
+            );
+            let pixel_format: [u32; 4] =
+                unsafe { std::mem::transmute(surface_create_attribs(true)[0]) };
+            assert_eq!(
+                pixel_format,
+                [
+                    VA_SURFACE_ATTRIB_PIXEL_FORMAT,
+                    0,
+                    VA_GENERIC_VALUE_TYPE_INTEGER,
+                    VA_FOURCC_NV12,
+                ],
+                "32-bit VASurfaceAttrib words: type, flags, generic type, i"
+            );
+        }
+        let config_words: [u32; 2] =
+            unsafe { std::mem::transmute(config_create_attribs(0x0002_0003)[0]) };
+        assert_eq!(
+            config_words,
+            [VA_CONFIG_ATTRIB_RT_FORMAT, VA_RT_FORMAT_YUV420],
+            "VAConfigAttrib words: RT-format type, queried mask masked to YUV420"
         );
     }
 
