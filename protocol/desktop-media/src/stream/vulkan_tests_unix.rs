@@ -697,7 +697,7 @@ fn diagnostic_mapped_plane0(rig: &Rig, frame: &media::Frame, case: &Case, look: 
     );
     let software_flat: Vec<u8> = software_rows.iter().flat_map(|row| row.iter().copied()).collect();
     let straight_matches = straight.as_ref().filter(|bytes| bytes.len() >= row_bytes * height).map(|bytes| {
-        (0..height).filter(|&y| bytes[y * row_bytes..(y + 1) * row_bytes] == software_rows[y].as_slice()).count()
+        (0..height).filter(|&y| &bytes[y * row_bytes..(y + 1) * row_bytes] == software_rows[y].as_slice()).count()
     });
     println!(
         "{}: diagnostic: plane 0 whole-plane hash acquired {:#018x} software {:#018x} straight {:?} rows matching software {:?}/{height} nonzero acquired={} straight={:?}",
