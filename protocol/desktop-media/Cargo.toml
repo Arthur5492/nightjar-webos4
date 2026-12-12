@@ -64,6 +64,8 @@ libc = "0.2"
 [build-dependencies]
 bindgen = "0.72"
 pkg-config = "0.3"
+# The vendored libde265 fallback's pinned-tarball checksum (build.rs).
+sha2 = "0.10"
 
 [dev-dependencies]
 nightjar-desktop-config = { path = "../desktop-config", features = ["test-lang", "test-support"] }
