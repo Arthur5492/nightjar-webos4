@@ -243,7 +243,9 @@ impl ImportDevice {
                 if recorded.is_ok() {
                     device.destroy_fence(fence, None);
                 } else {
-                    std::mem::forget(fence);
+                    // Destroying it while the submit may still be pending would be
+                    // undefined; wrap it so the fence stays allocated instead.
+                    let _stays_allocated = std::mem::ManuallyDrop::new(fence);
                 }
                 recorded
             };
@@ -251,7 +253,9 @@ impl ImportDevice {
             if result.is_ok() {
                 self.device.destroy_command_pool(pool, None);
             } else {
-                std::mem::forget(pool);
+                // As the fence above: the pool holding the pending command buffer
+                // stays allocated rather than being destroyed.
+                let _stays_allocated = std::mem::ManuallyDrop::new(pool);
             }
             result
         }
@@ -569,8 +573,8 @@ impl CachedImport {
             vkf.access.set(0, vk::AccessFlags::SHADER_READ);
             #[cfg(test)]
             eprintln!(
-                "nightjar-diag: VAAPI import: map-time transition executed (UNDEFINED -> GENERAL, dstAccess SHADER_SAMPLED_READ): stored layout={:?} access={:#x} queue_family={} image={:#x}",
-                vkf.layout[0],
+                "nightjar-diag: VAAPI import: map-time transition executed (UNDEFINED -> GENERAL, dstAccess SHADER_SAMPLED_READ): stored layout={:#x} access={:#x} queue_family={} image={:#x}",
+                vkf.layout[0].as_raw(),
                 vkf.access.get(0).as_raw(),
                 vkf.queue_family[0],
                 image.as_raw(),
