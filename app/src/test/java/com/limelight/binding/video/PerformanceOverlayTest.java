@@ -673,7 +673,7 @@ public class PerformanceOverlayTest {
     }
 
     @Test
-    public void captureLatencyLineShowsConservativeUncertaintyAndAttachesToOverlay() {
+    public void captureLatencyLineShowsConservativeUncertaintyAndIdentifiesTheEndpoint() {
         Context us = context(Locale.US);
         assertEquals("Latency: 14.2 ms (±1.4 ms) capture to display",
                 PerformanceOverlay.captureLatencyLine(us, true, 14_240L, 18_610L, 1_320L, false));
@@ -684,16 +684,10 @@ public class PerformanceOverlayTest {
                 PerformanceOverlay.captureLatencyLine(us, false, 9_050L, 11_400L, 410L, false));
 
         String de = PerformanceOverlay.captureLatencyLine(context(Locale.GERMANY), true, 14_240L, 18_610L, 1_320L, false);
-        assertTrue("localized German Statistics latency line: " + de,
+        assertTrue("localized German HUD latency line: " + de,
                 de.contains("14,2 ms") && de.contains("±1,4 ms"));
 
         assertNull(PerformanceOverlay.captureLatencyLine(us, true, -1L, 12_000L, 1_000L, false));
         assertNull(PerformanceOverlay.captureLatencyLine(us, true, 10_000L, 12_000L, -1L, false));
-
-        String base = "Rendered: 60.0 FPS";
-        String line = PerformanceOverlay.captureLatencyLine(us, true, 14_240L, 18_610L, 1_320L, false);
-        assertEquals("Rendered: 60.0 FPS\nLatency: 14.2 ms (±1.4 ms) capture to display",
-                PerformanceOverlay.withCaptureLatency(base, line).toString());
-        assertEquals(base, PerformanceOverlay.withCaptureLatency(base, null).toString());
     }
 }

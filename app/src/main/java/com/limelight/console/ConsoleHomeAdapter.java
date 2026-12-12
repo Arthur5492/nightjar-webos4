@@ -268,6 +268,7 @@ final class ConsoleHomeAdapter extends RecyclerView.Adapter<ConsoleHomeAdapter.S
     /** True on TV: posters are 2:3, on a phone covers are 4/3. */
     void setTelevision(boolean television) {
         this.television = television;
+        env.coverGroup.setTitleAboveShelf(television);
         setCardScale(cardScale);
     }
 
