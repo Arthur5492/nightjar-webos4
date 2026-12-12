@@ -319,33 +319,37 @@ impl D3d12Direct {
         // parameter sets re-seed the fresh parser and open the fresh session.
         // Every other outcome leaves this loop exactly as before.
         let mut rebuilt = false;
-        // The successful iteration's shape/SEI/transfer, read after the loop
-        // for the picture meta (recomputed per iteration from its parse).
-        let (mut display_w, mut display_h, mut coded_w, mut coded_h): (u32, u32, u32, u32);
-        let mut supported_shape: bool;
-        let mut ten_bit: bool;
-        let mut sei: crate::native_decode::SeiMetadata;
-        let mut transfer: Option<u32>;
-        let lease = loop {
-            let parsed_result: Result<Parsed, ParseError> = match self.codec {
+        // An AV1 access unit may carry several pictures (hidden reference
+        // frames plus show-existing presentations, in decode order): AV1
+        // parses to a picture list and every picture is decoded in turn
+        // below, queueing only the shown ones (the session returns `None`
+        // for hidden frames). H.264/HEVC carry one picture per AU, as before.
+        'attempt: loop {
+            let parsed_result: Result<Vec<Parsed>, ParseError> = match self.codec {
                 Codec::H264 => self
                     .parser
                     .0
                     .parse_access_unit(Codec::H264, frame.data())
-                    .map(|info| Parsed::H264(Box::new(info))),
+                    .map(|info| vec![Parsed::H264(Box::new(info))]),
                 Codec::Hevc => self
                     .hevc_parser
                     .0
                     .parse_access_unit(frame.data())
-                    .map(|info| Parsed::Hevc(Box::new(info))),
-                Codec::Av1 => self
-                    .av1_parser
-                    .0
-                    .parse_access_unit(frame.data())
-                    .map(|info| Parsed::Av1(Box::new(info))),
+                    .map(|info| vec![Parsed::Hevc(Box::new(info))]),
+                Codec::Av1 => {
+                    self.av1_parser
+                        .0
+                        .parse_access_unit_multi(frame.data())
+                        .map(|infos| {
+                            infos
+                                .into_iter()
+                                .map(|info| Parsed::Av1(Box::new(info)))
+                                .collect()
+                        })
+                }
             };
-            let parsed = match parsed_result {
-                Ok(parsed) => parsed,
+            let pictures = match parsed_result {
+                Ok(pictures) => pictures,
                 Err(error) => {
                     if self.session.is_none() && !rebuilt && frame.frame_type != FrameType::Idr {
                         // No session yet and this is not the key frame that would open one.
@@ -365,319 +369,347 @@ impl D3d12Direct {
                     ));
                 }
             };
-            // Shape gate per access unit: 4:2:0 with a session-presented depth. H.264 is
-            // 8-bit only (a 10-bit H.264 AU refuses here); HEVC/AV1 admit 8 and 10 bits
-            // here and let the session open refuse 12-bit visibly (sticky FFmpeg fallback,
-            // never a downconvert). `ten_bit` is truthful from the parsed depth (exactly
-            // 10 bits) and is carried into `D3d12Meta` below.
-            (
-                display_w,
-                display_h,
-                coded_w,
-                coded_h,
-                supported_shape,
-                ten_bit,
-            ) = match &parsed {
-                Parsed::H264(info) => (
-                    info.params.display_width,
-                    info.params.display_height,
-                    info.params.coded_width,
-                    info.params.coded_height,
-                    info.params.chroma_format_idc == 1
-                        && info.params.bit_depth_luma == 8
-                        && info.params.bit_depth_chroma == 8,
-                    info.params.bit_depth_luma == 10,
-                ),
-                Parsed::Hevc(info) => (
-                    info.params.display_width,
-                    info.params.display_height,
-                    info.params.coded_width,
-                    info.params.coded_height,
-                    info.params.chroma_format_idc == 1
-                        && !info.params.separate_colour_plane_flag
-                        && info.params.bit_depth_luma_minus8 == info.params.bit_depth_chroma_minus8,
-                    info.params.bit_depth_luma_minus8 == 2,
-                ),
-                Parsed::Av1(info) => (
-                    info.frame.render_width,
-                    info.frame.render_height,
-                    info.frame.frame_width,
-                    info.frame.frame_height,
-                    !info.params.mono_chrome
-                        && info.params.chroma_subsampling_x
-                        && info.params.chroma_subsampling_y,
-                    info.params.bit_depth == 10,
-                ),
-            };
-            if !supported_shape {
-                self.shared
-                    .counters
-                    .decode_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(match self.codec {
-                    Codec::Hevc => "native D3D12VA only decodes 4:2:0 HEVC with equal \
-                     luma/chroma depths this wave (12-bit refuses at session open; \
-                     other chroma is refused here, not copied)"
-                        .to_owned(),
-                    Codec::Av1 => "native D3D12VA only decodes 4:2:0 AV1 this wave \
-                     (12-bit refuses at session open; mono/other chroma is refused \
-                     here, not copied)"
-                        .to_owned(),
-                    _ => "native D3D12VA only decodes 8-bit 4:2:0 H.264".to_owned(),
-                });
+            // Shape gate per picture: 4:2:0 with a session-presented depth.
+            // H.264 is 8-bit only (a 10-bit H.264 AU refuses here); HEVC/AV1
+            // admit 8 and 10 bits here and let the session open refuse 12-bit
+            // visibly (sticky FFmpeg fallback, never a downconvert). Every
+            // picture's shape is validated before any of them is decoded, so
+            // a refused shape cannot leave an earlier picture of the same AU
+            // already queued. (`display_*, coded_*, ten_bit` below are
+            // per-picture; `ten_bit` is truthful from the parsed depth —
+            // exactly 10 bits — and rides `D3d12Meta`.)
+            let mut shapes: Vec<(u32, u32, u32, u32, bool, bool)> =
+                Vec::with_capacity(pictures.len());
+            for shape_parsed in &pictures {
+                let shape = match shape_parsed {
+                    Parsed::H264(info) => (
+                        info.params.display_width,
+                        info.params.display_height,
+                        info.params.coded_width,
+                        info.params.coded_height,
+                        info.params.chroma_format_idc == 1
+                            && info.params.bit_depth_luma == 8
+                            && info.params.bit_depth_chroma == 8,
+                        info.params.bit_depth_luma == 10,
+                    ),
+                    Parsed::Hevc(info) => (
+                        info.params.display_width,
+                        info.params.display_height,
+                        info.params.coded_width,
+                        info.params.coded_height,
+                        info.params.chroma_format_idc == 1
+                            && !info.params.separate_colour_plane_flag
+                            && info.params.bit_depth_luma_minus8
+                                == info.params.bit_depth_chroma_minus8,
+                        info.params.bit_depth_luma_minus8 == 2,
+                    ),
+                    Parsed::Av1(info) => (
+                        info.frame.render_width,
+                        info.frame.render_height,
+                        info.frame.frame_width,
+                        info.frame.frame_height,
+                        !info.params.mono_chrome
+                            && info.params.chroma_subsampling_x
+                            && info.params.chroma_subsampling_y,
+                        info.params.bit_depth == 10,
+                    ),
+                };
+                if !shape.4 {
+                    self.shared
+                        .counters
+                        .decode_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(match self.codec {
+                        Codec::Hevc => "native D3D12VA only decodes 4:2:0 HEVC with equal \
+                         luma/chroma depths this wave (12-bit refuses at session open; \
+                         other chroma is refused here, not copied)"
+                            .to_owned(),
+                        Codec::Av1 => "native D3D12VA only decodes 4:2:0 AV1 this wave \
+                         (12-bit refuses at session open; mono/other chroma is refused \
+                         here, not copied)"
+                            .to_owned(),
+                        _ => "native D3D12VA only decodes 8-bit 4:2:0 H.264".to_owned(),
+                    });
+                }
+                shapes.push(shape);
             }
-            sei = match &parsed {
-                Parsed::H264(info) => info.sei,
-                Parsed::Hevc(info) => info.sei,
-                Parsed::Av1(info) => info.sei,
-            };
-            // The AU's parsed transfer rides the picture's `D3d12Meta` below
-            // (`meta_color_trc`): 18 for HLG, which the presenter draws as HLG
-            // on the copied texture — accepted on every access unit, including
-            // a mid-stream colour-description switch, never refused here.
-            transfer = parsed_transfer_characteristics(&parsed);
+            // Whether any picture of this AU was already submitted in this
+            // attempt: a parameter-change rebuild below re-parses and
+            // re-decodes the whole AU, so it is only sound before the first
+            // submit (see the `ParameterChange` arm).
+            let mut submitted_any = false;
+            for (parsed, shape) in pictures.iter().zip(&shapes) {
+                let (display_w, display_h, coded_w, coded_h, _supported_shape, ten_bit) = *shape;
+                let sei = match parsed {
+                    Parsed::H264(info) => info.sei,
+                    Parsed::Hevc(info) => info.sei,
+                    Parsed::Av1(info) => info.sei,
+                };
+                // The picture's parsed transfer rides its `D3d12Meta`
+                // (`meta_color_trc`): 18 for HLG, which the presenter draws
+                // as HLG on the copied texture — accepted on every access
+                // unit, including a mid-stream colour-description switch,
+                // never refused here.
+                let transfer = parsed_transfer_characteristics(parsed);
 
-            if self.session.is_none() {
-                // The session decodes beside the presenter device, so the presenter can open
-                // its pictures' shared handles on that device; without that device there is
-                // nothing to present on, and the rung refuses visibly (sticky FFmpeg fallback).
-                if self.d3d11 == 0 {
-                    return Err(
-                        "native D3D12VA needs the presenter's Direct3D 11 device, which this \
+                if self.session.is_none() {
+                    // The session decodes beside the presenter device, so the presenter can open
+                    // its pictures' shared handles on that device; without that device there is
+                    // nothing to present on, and the rung refuses visibly (sticky FFmpeg fallback).
+                    if self.d3d11 == 0 {
+                        return Err(
+                            "native D3D12VA needs the presenter's Direct3D 11 device, which this \
                      renderer does not have"
-                            .into(),
-                    );
-                }
-                // SAFETY: `d3d11` is the renderer's live D3D11 device, kept alive by the
-                // renderer for the stream's life (see `d3d12_device_for_presenter`).
-                let device = unsafe { d3d12_device_for_presenter(self.d3d11 as *mut c_void) }
-                    .map_err(|error| format!("native D3D12VA session refused: {error}"))?;
-                let (session, label) = match (&self.codec, &parsed) {
-                    (Codec::H264, Parsed::H264(info)) => (
-                        Session::open_on_device(device, &info.params),
-                        "h264 d3d12va (direct)",
-                    ),
-                    (Codec::Hevc, Parsed::Hevc(info)) => (
-                        Session::open_on_device_hevc(device, &info.params),
-                        "hevc d3d12va (direct)",
-                    ),
-                    (Codec::Av1, Parsed::Av1(info)) => (
-                        Session::open_on_device_av1(device, &info.params),
-                        "av1 d3d12va (direct)",
-                    ),
-                    _ => return Err("native D3D12VA parsed codec mismatch".to_owned()),
-                };
-                let session =
-                    session.map_err(|error| format!("native D3D12VA session refused: {error}"))?;
-                eprintln!("nightjar: video decoder {label}");
-                *lock(&self.shared.decoder_name) = label.to_owned();
-                if self.stall_since_us.is_none() {
-                    self.stall_since_us = Some(started);
-                }
-                self.session = Some(session);
-            }
-
-            // `Ok(None)` is HEVC/AV1 not-for-output: decoded as a reference, marked
-            // not-for-output (HEVC) or hidden (AV1) by the bitstream (see the
-            // `Ok(None)` arm below).
-            let attempted: Result<Option<OutputLease>, DecodeFail> =
-                match (self.session.as_mut().expect("opened above"), &parsed) {
-                    (session, Parsed::H264(info)) => session
-                        .decode_picture_h264(frame.data(), info)
-                        .map(Some)
-                        .map_err(|error| match error {
-                            D3d12DecodeError::PipelineFull => DecodeFail::Full,
-                            error
-                                if rebuild_kind(&error) == super::RebuildKind::ParameterChange =>
-                            {
-                                DecodeFail::ParameterChange(format!(
-                                    "native D3D12VA decode failed: {error}"
-                                ))
-                            }
-                            other => {
-                                DecodeFail::Fatal(format!("native D3D12VA decode failed: {other}"))
-                            }
-                        }),
-                    (session, Parsed::Hevc(info)) => session
-                        .decode_picture_hevc(frame.data(), info)
-                        .map_err(|error| match error {
-                            D3d12DecodeError::PipelineFull => DecodeFail::Full,
-                            error
-                                if rebuild_kind(&error) == super::RebuildKind::ParameterChange =>
-                            {
-                                DecodeFail::ParameterChange(format!(
-                                    "native D3D12VA decode failed: {error}"
-                                ))
-                            }
-                            other => {
-                                DecodeFail::Fatal(format!("native D3D12VA decode failed: {other}"))
-                            }
-                        }),
-                    (session, Parsed::Av1(info)) => session
-                        .decode_picture_av1(frame.data(), info)
-                        .map_err(|error| match error {
-                            D3d12DecodeError::PipelineFull => DecodeFail::Full,
-                            error
-                                if rebuild_kind(&error) == super::RebuildKind::ParameterChange =>
-                            {
-                                DecodeFail::ParameterChange(format!(
-                                    "native D3D12VA decode failed: {error}"
-                                ))
-                            }
-                            other => {
-                                DecodeFail::Fatal(format!("native D3D12VA decode failed: {other}"))
-                            }
-                        }),
-                };
-            match attempted {
-                Ok(Some(lease)) => break lease,
-                Ok(None) => {
-                    // HEVC/AV1 decoded-but-not-for-output: submitted as a reference,
-                    // but nothing is queued or leased for presentation and no IDR
-                    // is asked. The shared `decoded` counter and the stall clock
-                    // advance only when the GPU confirms this submit (next frame's
-                    // entry poll), never on submit return; the pacing window
-                    // samples only presented pictures, so it is untouched.
-                    let ready = session::now_us();
-                    self.shared
-                        .counters
-                        .decode_us_total
-                        .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
-                    return Ok(DecodeStatus::Ok);
-                }
-                Err(DecodeFail::Full) => {
-                    // Every output resource is shown already: drop this AU (counted), next one
-                    // retries. The DPB was not touched (the reservation precedes marking), but
-                    // the session is now poisoned — the dropped AU may be a reference the DPB
-                    // never saw — so the next non-IDR AU is refused fatally (sticky FFmpeg
-                    // fallback) and only an IDR reopens the session.
-                    // This submit produced no picture, so it arms the silent-stall clock
-                    // (mirroring the Vulkan rung): if every output stays shown — the
-                    // presenter wedged — the 1.5 s bound falls back to FFmpeg instead of
-                    // dropping frames forever.
-                    self.stall_since_us = arm_stall(self.stall_since_us, started);
-                    self.shared
-                        .counters
-                        .replaced
-                        .fetch_add(1, Ordering::Relaxed);
-                    if !self.said_full {
-                        self.said_full = true;
-                        eprintln!(
-                            "nightjar: native D3D12VA: every output picture is still being shown, dropping this frame (counted, not repeated)"
+                                .into(),
                         );
                     }
-                    return Ok(DecodeStatus::Ok);
-                }
-                Err(DecodeFail::ParameterChange(message)) => {
-                    // In-rung rebuild, once: a parameter-identity change on a
-                    // keyframe AU carries the new parameter sets, so a fresh
-                    // parser + session can decode this same AU. A non-keyframe, or
-                    // a second failure after the rebuild, is the sticky fallback
-                    // exactly as before (`rebuilt` is the once-guard; the retry's
-                    // own failure lands here with it set).
-                    if !rebuilt
-                        && super::rebuild_decision(
-                            super::RebuildKind::ParameterChange,
-                            parsed_is_keyframe(&parsed, frame.frame_type),
-                        )
-                    {
-                        eprintln!(
-                            "nightjar: native D3D12VA parameter change on a keyframe ({message}); rebuilding the session and retrying this access unit once"
-                        );
-                        self.reset_for_rebuild();
-                        rebuilt = true;
-                        continue;
+                    // SAFETY: `d3d11` is the renderer's live D3D11 device, kept alive by the
+                    // renderer for the stream's life (see `d3d12_device_for_presenter`).
+                    let device =
+                        unsafe { d3d12_device_for_presenter(self.d3d11 as *mut c_void) }
+                            .map_err(|error| format!("native D3D12VA session refused: {error}"))?;
+                    let (session, label) = match (&self.codec, parsed) {
+                        (Codec::H264, Parsed::H264(info)) => (
+                            Session::open_on_device(device, &info.params),
+                            "h264 d3d12va (direct)",
+                        ),
+                        (Codec::Hevc, Parsed::Hevc(info)) => (
+                            Session::open_on_device_hevc(device, &info.params),
+                            "hevc d3d12va (direct)",
+                        ),
+                        (Codec::Av1, Parsed::Av1(info)) => (
+                            Session::open_on_device_av1(device, &info.params),
+                            "av1 d3d12va (direct)",
+                        ),
+                        _ => return Err("native D3D12VA parsed codec mismatch".to_owned()),
+                    };
+                    let session = session
+                        .map_err(|error| format!("native D3D12VA session refused: {error}"))?;
+                    eprintln!("nightjar: video decoder {label}");
+                    *lock(&self.shared.decoder_name) = label.to_owned();
+                    if self.stall_since_us.is_none() {
+                        self.stall_since_us = Some(started);
                     }
-                    self.shared
-                        .counters
-                        .decode_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(message);
+                    self.session = Some(session);
                 }
-                Err(DecodeFail::Fatal(message)) => {
-                    self.shared
-                        .counters
-                        .decode_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(message);
-                }
-            }
-        };
 
-        let ready = session::now_us();
-        // `decoded` + stall-clear moved to the entry poll's GPU confirmation
-        // (above); presented-picture accounting (decode window, queueing)
-        // stays at submit, as the presenter waits the lease fence itself.
-        let counters = &self.shared.counters;
-        counters
-            .decode_us_total
-            .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
-        let fps_millihz = self.shared.fps_millihz.load(Ordering::Relaxed).max(1);
-        let mut timing = lock(&self.shared.decode_window);
-        if timing.samples == 0 {
-            timing.first_us = ready;
+                // `Ok(None)` is HEVC/AV1 not-for-output: decoded as a reference, marked
+                // not-for-output (HEVC) or hidden (AV1) by the bitstream (see the
+                // `Ok(None)` arm below).
+                let attempted: Result<Option<OutputLease>, DecodeFail> =
+                    match (self.session.as_mut().expect("opened above"), parsed) {
+                        (session, Parsed::H264(info)) => session
+                            .decode_picture_h264(frame.data(), info)
+                            .map(Some)
+                            .map_err(|error| match error {
+                                D3d12DecodeError::PipelineFull => DecodeFail::Full,
+                                error
+                                    if rebuild_kind(&error)
+                                        == super::RebuildKind::ParameterChange =>
+                                {
+                                    DecodeFail::ParameterChange(format!(
+                                        "native D3D12VA decode failed: {error}"
+                                    ))
+                                }
+                                other => DecodeFail::Fatal(format!(
+                                    "native D3D12VA decode failed: {other}"
+                                )),
+                            }),
+                        (session, Parsed::Hevc(info)) => session
+                            .decode_picture_hevc(frame.data(), info)
+                            .map_err(|error| match error {
+                                D3d12DecodeError::PipelineFull => DecodeFail::Full,
+                                error
+                                    if rebuild_kind(&error)
+                                        == super::RebuildKind::ParameterChange =>
+                                {
+                                    DecodeFail::ParameterChange(format!(
+                                        "native D3D12VA decode failed: {error}"
+                                    ))
+                                }
+                                other => DecodeFail::Fatal(format!(
+                                    "native D3D12VA decode failed: {other}"
+                                )),
+                            }),
+                        (session, Parsed::Av1(info)) => session
+                            .decode_picture_av1(frame.data(), info)
+                            .map_err(|error| match error {
+                                D3d12DecodeError::PipelineFull => DecodeFail::Full,
+                                error
+                                    if rebuild_kind(&error)
+                                        == super::RebuildKind::ParameterChange =>
+                                {
+                                    DecodeFail::ParameterChange(format!(
+                                        "native D3D12VA decode failed: {error}"
+                                    ))
+                                }
+                                other => DecodeFail::Fatal(format!(
+                                    "native D3D12VA decode failed: {other}"
+                                )),
+                            }),
+                    };
+                match attempted {
+                    Ok(Some(lease)) => {
+                        submitted_any = true;
+                        // Queue this shown picture now (a multi-picture AU may
+                        // queue several, each with its own shape/meta; the
+                        // session returns `Some` only for shown pictures).
+                        // `decoded` + stall-clear stay at the entry poll's GPU
+                        // confirmation (above); presented-picture accounting
+                        // (decode window, queueing) stays at submit, as the
+                        // presenter waits the lease fence itself.
+                        let ready = session::now_us();
+                        let fps_millihz = self.shared.fps_millihz.load(Ordering::Relaxed).max(1);
+                        let mut timing = lock(&self.shared.decode_window);
+                        if timing.samples == 0 {
+                            timing.first_us = ready;
+                        }
+                        timing.last_us = ready;
+                        timing.samples += 1;
+                        timing.queue_us += started.saturating_sub(frame.enqueue_time_us);
+                        let budget_us = 2_000_000_000 / u64::from(fps_millihz);
+                        timing.late +=
+                            u32::from(ready.saturating_sub(frame.enqueue_time_us) >= budget_us);
+                        drop(timing);
+
+                        let setup = self.setup;
+                        let pts = (i64::from(frame.number) << 32) | i64::from(frame.rtp_timestamp);
+                        let (width, height) = (
+                            i32::try_from(display_w).unwrap_or(setup.width),
+                            i32::try_from(display_h).unwrap_or(setup.height),
+                        );
+                        let (coded_width, coded_height) = (
+                            i32::try_from(coded_w).unwrap_or(width),
+                            i32::try_from(coded_h).unwrap_or(height),
+                        );
+                        let visible = (width < coded_width || height < coded_height)
+                            .then_some((width.max(0), height.max(0)));
+                        let meta = D3d12Meta {
+                            width,
+                            height,
+                            coded_width,
+                            coded_height,
+                            ten_bit,
+                            format_name: if ten_bit { "p010" } else { "nv12" },
+                            pts,
+                            color_space: match setup.color_space {
+                                nightjar_core::sdp::COLORSPACE_REC_601 => 5,
+                                nightjar_core::sdp::COLORSPACE_REC_2020 => 9,
+                                _ => 1,
+                            },
+                            color_range: if setup.color_range == COLOR_RANGE_FULL {
+                                2
+                            } else {
+                                1
+                            },
+                            // The picture's parsed VUI transfer when the
+                            // bitstream describes colour (18 for HLG, drawn as
+                            // HLG by the presenter); unspecified reads through
+                            // the presenter as before.
+                            color_trc: meta_color_trc(transfer),
+                            centred_chroma: false,
+                            hdr10_plus_peak: sei.hdr10_plus_peak,
+                            dolby_vision: sei.dolby_vision,
+                        };
+                        self.shared.queue(Decoded {
+                            picture: Picture::D3d12Video { lease, meta },
+                            setup,
+                            rtp: frame.rtp_timestamp,
+                            number: frame.number,
+                            receive_us: frame.receive_time_us,
+                            enqueue_us: frame.enqueue_time_us,
+                            input_us: started,
+                            ready_us: ready,
+                            host_latency: frame.host_processing_latency,
+                            capture_start_host_us: frame.capture_start_host_us,
+                            early: 0,
+                            first_block_us: 0,
+                            visible,
+                        });
+                    }
+                    Ok(None) => {
+                        // HEVC/AV1 decoded-but-not-for-output (an AV1 hidden
+                        // frame): submitted as a reference, but nothing is queued
+                        // or leased for presentation and no IDR is asked. The
+                        // shared `decoded` counter and the stall clock advance
+                        // only when the GPU confirms this submit (next frame's
+                        // entry poll), never on submit return; the pacing window
+                        // samples only presented pictures, so it is untouched.
+                        // The AU's remaining pictures (if any) still decode.
+                        submitted_any = true;
+                    }
+                    Err(DecodeFail::Full) => {
+                        // Every output resource is shown already: drop this AU (counted), next one
+                        // retries. The DPB was not touched (the reservation precedes marking), but
+                        // the session is now poisoned — the dropped AU may be a reference the DPB
+                        // never saw — so the next non-IDR AU is refused fatally (sticky FFmpeg
+                        // fallback) and only an IDR reopens the session.
+                        // This submit produced no picture, so it arms the silent-stall clock
+                        // (mirroring the Vulkan rung): if every output stays shown — the
+                        // presenter wedged — the 1.5 s bound falls back to FFmpeg instead of
+                        // dropping frames forever.
+                        self.stall_since_us = arm_stall(self.stall_since_us, started);
+                        self.shared
+                            .counters
+                            .replaced
+                            .fetch_add(1, Ordering::Relaxed);
+                        if !self.said_full {
+                            self.said_full = true;
+                            eprintln!(
+                                "nightjar: native D3D12VA: every output picture is still being shown, dropping this frame (counted, not repeated)"
+                            );
+                        }
+                        return Ok(DecodeStatus::Ok);
+                    }
+                    Err(DecodeFail::ParameterChange(message)) => {
+                        // In-rung rebuild, once: a parameter-identity change on a
+                        // keyframe AU carries the new parameter sets, so a fresh
+                        // parser + session can decode this same AU. A non-keyframe, or
+                        // a second failure after the rebuild, is the sticky fallback
+                        // exactly as before (`rebuilt` is the once-guard; the retry's
+                        // own failure lands here with it set).
+                        // `!submitted_any`: the rebuild re-parses and re-decodes
+                        // the whole AU, which is only sound before its first
+                        // picture was submitted (a later picture's rebuild would
+                        // queue the earlier ones twice).
+                        if !rebuilt
+                            && !submitted_any
+                            && super::rebuild_decision(
+                                super::RebuildKind::ParameterChange,
+                                parsed_is_keyframe(parsed, frame.frame_type),
+                            )
+                        {
+                            eprintln!(
+                                "nightjar: native D3D12VA parameter change on a keyframe ({message}); rebuilding the session and retrying this access unit once"
+                            );
+                            self.reset_for_rebuild();
+                            rebuilt = true;
+                            continue 'attempt;
+                        }
+                        self.shared
+                            .counters
+                            .decode_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(message);
+                    }
+                    Err(DecodeFail::Fatal(message)) => {
+                        self.shared
+                            .counters
+                            .decode_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(message);
+                    }
+                }
+            } // for (parsed, shape) in pictures
+            // Every picture of the AU decoded (or was not for output); the
+            // AU's decode time counts once, however many pictures it carried.
+            let ready = session::now_us();
+            self.shared
+                .counters
+                .decode_us_total
+                .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
+            return Ok(DecodeStatus::Ok);
         }
-        timing.last_us = ready;
-        timing.samples += 1;
-        timing.queue_us += started.saturating_sub(frame.enqueue_time_us);
-        let budget_us = 2_000_000_000 / u64::from(fps_millihz);
-        timing.late += u32::from(ready.saturating_sub(frame.enqueue_time_us) >= budget_us);
-        drop(timing);
-
-        let setup = self.setup;
-        let pts = (i64::from(frame.number) << 32) | i64::from(frame.rtp_timestamp);
-        let (width, height) = (
-            i32::try_from(display_w).unwrap_or(setup.width),
-            i32::try_from(display_h).unwrap_or(setup.height),
-        );
-        let (coded_width, coded_height) = (
-            i32::try_from(coded_w).unwrap_or(width),
-            i32::try_from(coded_h).unwrap_or(height),
-        );
-        let visible =
-            (width < coded_width || height < coded_height).then_some((width.max(0), height.max(0)));
-        let meta = D3d12Meta {
-            width,
-            height,
-            coded_width,
-            coded_height,
-            ten_bit,
-            format_name: if ten_bit { "p010" } else { "nv12" },
-            pts,
-            color_space: match setup.color_space {
-                nightjar_core::sdp::COLORSPACE_REC_601 => 5,
-                nightjar_core::sdp::COLORSPACE_REC_2020 => 9,
-                _ => 1,
-            },
-            color_range: if setup.color_range == COLOR_RANGE_FULL {
-                2
-            } else {
-                1
-            },
-            // The AU's parsed VUI transfer when the bitstream describes colour
-            // (18 for HLG, drawn as HLG by the presenter); unspecified reads
-            // through the presenter as before.
-            color_trc: meta_color_trc(transfer),
-            centred_chroma: false,
-            hdr10_plus_peak: sei.hdr10_plus_peak,
-            dolby_vision: sei.dolby_vision,
-        };
-        self.shared.queue(Decoded {
-            picture: Picture::D3d12Video { lease, meta },
-            setup,
-            rtp: frame.rtp_timestamp,
-            number: frame.number,
-            receive_us: frame.receive_time_us,
-            enqueue_us: frame.enqueue_time_us,
-            input_us: started,
-            ready_us: ready,
-            host_latency: frame.host_processing_latency,
-            capture_start_host_us: frame.capture_start_host_us,
-            early: 0,
-            first_block_us: 0,
-            visible,
-        });
-        Ok(DecodeStatus::Ok)
     }
 }
 

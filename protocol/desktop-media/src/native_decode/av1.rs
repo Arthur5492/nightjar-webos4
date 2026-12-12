@@ -6,11 +6,16 @@
 //! `ref_frame_update` maintains them.
 //!
 //! The access units are low-overhead OBU streams (`mp4::read` samples): a temporal-delimiter
-//! OBU, an optional sequence header, then one frame OBU or a frame-header OBU plus its
-//! tile-group OBUs. One picture per access unit: a second picture, a split
-//! header/tile-group across access units, or a sequence header in the middle of a picture is
-//! `Malformed`, not a guess. Annex-B AV1 framing is not accepted (the OBU walk below only
-//! understands the low-overhead form the pipeline hands over).
+//! OBU, an optional sequence header, then one or more pictures, each a frame OBU or a
+//! frame-header OBU plus its tile-group OBUs. Encoders with picture reordering (SVT-AV1's
+//! hierarchical structure, for example) pack several coded pictures into one access unit —
+//! hidden frames (`show_frame` clear) decoded as references — followed by further pictures
+//! and by `show_existing_frame` headers that present an earlier hidden frame, so
+//! [`Av1Parser::parse_access_unit_multi`] returns every picture in the unit in decode
+//! order. A split header/tile-group across access units, a new picture starting before
+//! the previous one completes, or a sequence header/temporal delimiter in the middle of a
+//! picture is `Malformed`, not a guess. Annex-B AV1 framing is not accepted (the OBU walk
+//! below only understands the low-overhead form the pipeline hands over).
 //!
 //! # Panic guard (the reason this module is not a thin wrapper)
 //!
@@ -229,22 +234,52 @@ impl Av1Parser {
         Self::default()
     }
 
-    /// Parses one low-overhead OBU access unit into its picture info. Malformed input
-    /// returns `Err` (never panics on the paths the tests exercise; see the module header
-    /// for the guard design and its stated limits). On `Err` the parser state is unchanged.
+    /// Parses one low-overhead OBU access unit into its single picture info. An access
+    /// unit carrying more than one picture (see [`Self::parse_access_unit_multi`]) is
+    /// `Malformed` here, exactly as before multi-picture support, so existing callers
+    /// never silently drop the trailing pictures: use the multi entry point for those.
+    /// Malformed input returns `Err` (never panics on the paths the tests exercise; see
+    /// the module header for the guard design and its stated limits). On `Err` the
+    /// parser state is unchanged.
     pub fn parse_access_unit(&mut self, au: &[u8]) -> Result<Av1PictureInfo, ParseError> {
         let obus = walk_obus(au)?;
         let mut work = self.clone();
-        let info = work.parse_inner(au, &obus)?;
+        let mut pictures = work.parse_inner(au, &obus)?;
+        if pictures.len() != 1 {
+            return Err(ParseError::Malformed(
+                "more than one picture in the access unit".into(),
+            ));
+        }
         *self = work;
-        Ok(info)
+        Ok(pictures.remove(0))
     }
 
-    fn parse_inner(&mut self, au: &[u8], obus: &[WalkedObu]) -> Result<Av1PictureInfo, ParseError> {
+    /// Parses one low-overhead OBU access unit into every picture it carries, in decode
+    /// order. Encoders with picture reordering pack hidden reference frames and
+    /// `show_existing_frame` headers presenting them into a single access unit; each
+    /// picture gets the sequence parameters in force when it completes (a sequence
+    /// header between pictures applies to the later ones). On `Err` the parser state
+    /// is unchanged.
+    pub fn parse_access_unit_multi(
+        &mut self,
+        au: &[u8],
+    ) -> Result<Vec<Av1PictureInfo>, ParseError> {
+        let obus = walk_obus(au)?;
+        let mut work = self.clone();
+        let pictures = work.parse_inner(au, &obus)?;
+        *self = work;
+        Ok(pictures)
+    }
+
+    fn parse_inner(
+        &mut self,
+        au: &[u8],
+        obus: &[WalkedObu],
+    ) -> Result<Vec<Av1PictureInfo>, ParseError> {
         let mut pending: Option<CrosFrameHeader> = None;
         let mut pending_header_range: Option<Range<usize>> = None;
         let mut pending_snapshot: [Option<u32>; NUM_REF_FRAMES] = [None; NUM_REF_FRAMES];
-        let mut picture: Option<Av1FrameInfo> = None;
+        let mut pictures: Vec<Av1PictureInfo> = Vec::new();
         let mut tile_groups: Vec<Av1TileGroupInfo> = Vec::new();
 
         for walked in obus {
@@ -265,8 +300,9 @@ impl Av1Parser {
             }
             match walked.obu_type {
                 1 => {
-                    // Sequence header.
-                    if pending.is_some() || picture.is_some() {
+                    // Sequence header. Between pictures of a multi-picture access
+                    // unit it applies to the pictures that follow it.
+                    if pending.is_some() {
                         return Err(ParseError::Malformed(
                             "sequence header in the middle of a picture".into(),
                         ));
@@ -285,8 +321,9 @@ impl Av1Parser {
                     }
                 }
                 2 => {
-                    // Temporal delimiter.
-                    if pending.is_some() || picture.is_some() {
+                    // Temporal delimiter: at the start of the access unit, or
+                    // between two complete pictures of a multi-picture unit.
+                    if pending.is_some() {
                         return Err(ParseError::Malformed(
                             "temporal delimiter in the middle of a picture".into(),
                         ));
@@ -297,9 +334,11 @@ impl Av1Parser {
                 }
                 3 => {
                     // Frame header OBU.
-                    if pending.is_some() || picture.is_some() {
+                    if pending.is_some() {
                         return Err(ParseError::Malformed(
-                            "more than one picture in the access unit".into(),
+                            "a second picture starts before the previous picture \
+                             is complete"
+                                .into(),
                         ));
                     }
                     if self.params.is_none() {
@@ -320,8 +359,9 @@ impl Av1Parser {
                             .ref_frame_update(&fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
-                        picture =
-                            Some(map_frame_info(&fh, &pending_snapshot, walked.range.clone()));
+                        let frame = map_frame_info(&fh, &pending_snapshot, walked.range.clone());
+                        pictures
+                            .push(self.completed_picture(frame, std::mem::take(&mut tile_groups))?);
                     } else {
                         pending_header_range = Some(walked.range.clone());
                         pending = Some(fh);
@@ -329,9 +369,11 @@ impl Av1Parser {
                 }
                 6 => {
                     // Frame OBU: header plus embedded tile group.
-                    if pending.is_some() || picture.is_some() {
+                    if pending.is_some() {
                         return Err(ParseError::Malformed(
-                            "more than one picture in the access unit".into(),
+                            "a second picture starts before the previous picture \
+                             is complete"
+                                .into(),
                         ));
                     }
                     if self.params.is_none() {
@@ -372,7 +414,9 @@ impl Av1Parser {
                             .ref_frame_update(&fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
-                        picture = Some(map_frame_info(&fh, &snapshot, walked.range.clone()));
+                        let frame = map_frame_info(&fh, &snapshot, walked.range.clone());
+                        pictures
+                            .push(self.completed_picture(frame, std::mem::take(&mut tile_groups))?);
                     } else {
                         pending_header_range = Some(walked.range.clone());
                         pending = Some(fh);
@@ -418,7 +462,9 @@ impl Av1Parser {
                             .ref_frame_update(&fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
-                        picture = Some(map_frame_info(&fh, &pending_snapshot, header_range));
+                        let frame = map_frame_info(&fh, &pending_snapshot, header_range);
+                        pictures
+                            .push(self.completed_picture(frame, std::mem::take(&mut tile_groups))?);
                     }
                 }
                 _ => {
@@ -433,13 +479,25 @@ impl Av1Parser {
             }
         }
 
-        let Some(frame) = picture else {
-            return Err(if pending.is_some() {
-                ParseError::Malformed("incomplete picture: tile groups are missing".into())
-            } else {
-                ParseError::NoVclNal
-            });
-        };
+        if pending.is_some() {
+            return Err(ParseError::Malformed(
+                "incomplete picture: tile groups are missing".into(),
+            ));
+        }
+        if pictures.is_empty() {
+            return Err(ParseError::NoVclNal);
+        }
+        Ok(pictures)
+    }
+
+    /// Builds the info for one completed picture with the sequence parameters
+    /// in force at its completion (a sequence header between pictures of one
+    /// access unit therefore applies only to the pictures after it).
+    fn completed_picture(
+        &self,
+        frame: Av1FrameInfo,
+        tile_groups: Vec<Av1TileGroupInfo>,
+    ) -> Result<Av1PictureInfo, ParseError> {
         let params = self
             .params
             .clone()
@@ -1119,6 +1177,114 @@ fn map_frame_info(
 mod tests {
     use super::*;
     use crate::latency_bench::AV1_CLIP;
+
+    /// The SVT-AV1 Profile 0 10-bit fixture (also the Vulkan gate's clip): its mp4
+    /// samples pack several coded pictures per sample (hidden frames plus
+    /// `show_existing_frame` headers), unlike the low-delay bench clip above.
+    const AV1_PROFILE0_10BIT_CLIP: &[u8] =
+        include_bytes!("../../tests/fixtures/av1-profile0-10bit.mp4");
+
+    /// Multi-picture access units: every picture in the SVT-AV1 10-bit fixture
+    /// parses in decode order (hidden frames and show-existing headers included),
+    /// the single-picture API still refuses those units without committing state,
+    /// and the shown pictures (coded `show_frame` frames plus show-existing
+    /// presentations) run one per sample in display order.
+    #[test]
+    fn profile0_10bit_clip_multi_picture_access_units_parse() {
+        let clip = crate::mp4::read(AV1_PROFILE0_10BIT_CLIP).unwrap();
+        assert_eq!(clip.codec, crate::mp4::Codec::Av1);
+        let mut parser = Av1Parser::new();
+        let mut counts = Vec::new();
+        let mut shown_order_hints = Vec::new();
+        let mut total = 0usize;
+        for (index, au) in clip.samples.iter().enumerate() {
+            let pictures = parser
+                .parse_access_unit_multi(au)
+                .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+            assert!(!pictures.is_empty(), "AU {index} carries a picture");
+            counts.push(pictures.len());
+            for info in &pictures {
+                total += 1;
+                eprintln!(
+                    "AV1 10-bit AU{index} pic: type={:?} show={} showable={} \
+                     show_existing={} to_show={} order_hint={} tiles={} \
+                     header_range={:?}",
+                    info.frame.frame_type,
+                    info.frame.show_frame,
+                    info.frame.showable_frame,
+                    info.frame.show_existing_frame,
+                    info.frame.frame_to_show_map_idx,
+                    info.frame.order_hint,
+                    info.tile_groups.len(),
+                    info.frame.header_obu_range,
+                );
+                assert_eq!(info.params.seq_profile, 0, "AU {index}: profile 0");
+                assert_eq!(info.params.bit_depth, 10, "AU {index}: 10-bit");
+                assert!(
+                    info.frame.header_obu_range.end <= au.len(),
+                    "AU {index}: header range inside the AU"
+                );
+                if info.frame.show_existing_frame || info.frame.show_frame {
+                    shown_order_hints.push(info.frame.order_hint);
+                }
+            }
+        }
+        eprintln!("AV1 10-bit pictures per AU: {counts:?} total {total}");
+        eprintln!("AV1 10-bit shown order hints: {shown_order_hints:?}");
+        // The SVT hierarchical GOP packs its whole reorder group into AU1
+        // (hints 16, 8, 4, 2 hidden, then 1 shown), then alternates
+        // show-existing AUs (presenting hints 2, 4, 6, ...) with coded-frame
+        // AUs carrying the next hidden+shown pairs — pinned from the fixture:
+        // 35 coded/presenting pictures for 24 shown frames.
+        assert_eq!(
+            counts,
+            [
+                1, 5, 1, 1, 1, 2, 1, 1, 1, 3, 1, 1, 1, 2, 1, 1, 1, 3, 1, 1, 1, 2, 1, 1
+            ],
+            "pictures per AU"
+        );
+        assert_eq!(total, 35, "coded pictures + show-existing presentations");
+        assert_eq!(
+            shown_order_hints,
+            (0..24).collect::<Vec<u32>>(),
+            "shown pictures are presented in hint order, one per sample"
+        );
+        assert_eq!(
+            shown_order_hints.len(),
+            clip.samples.len(),
+            "one shown picture per mp4 sample"
+        );
+        let mut display = shown_order_hints.clone();
+        display.sort_unstable();
+        assert_eq!(
+            display,
+            (0..clip.samples.len() as u32).collect::<Vec<u32>>(),
+            "shown pictures cover display positions 0..N in order-hint order"
+        );
+        // The single-picture API still refuses a multi-picture unit (the
+        // pre-multi behaviour existing callers rely on) and leaves the
+        // parser state untouched, so the multi entry point right after it
+        // parses the same unit correctly.
+        let mut parser = Av1Parser::new();
+        parser
+            .parse_access_unit(&clip.samples[0])
+            .expect("AU0 is a single-picture unit");
+        assert_eq!(
+            parser.parse_access_unit(&clip.samples[1]),
+            Err(ParseError::Malformed(
+                "more than one picture in the access unit".into()
+            )),
+            "AU1 packs several pictures: the single-picture API refuses it"
+        );
+        let pictures = parser
+            .parse_access_unit_multi(&clip.samples[1])
+            .expect("AU1 parses as a multi-picture unit after the refused single parse");
+        assert_eq!(
+            pictures.len(),
+            counts[1],
+            "state was not committed by the Err"
+        );
+    }
 
     // The bundled AV1 clip (1920x1080, 24 pictures): AU0 carries a temporal
     // delimiter, a sequence header and a frame OBU; later AUs are a temporal

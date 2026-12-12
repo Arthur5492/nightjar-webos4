@@ -4204,6 +4204,61 @@ mod tests {
             .collect()
     }
 
+    /// Whether a parsed AV1 picture is presented: a coded frame with
+    /// `show_frame` set, or a `show_existing_frame` header re-presenting an
+    /// earlier hidden frame. Hidden coded frames are decoded (they refresh
+    /// reference slots the shown pictures use) but never presented, so the
+    /// gates decode them and hash only shown pictures.
+    fn picture_is_shown(info: &Av1PictureInfo) -> bool {
+        info.frame.show_existing_frame || info.frame.show_frame
+    }
+
+    /// The gate hashes in display order: AV1 pictures decode in decode order
+    /// (hidden frames first), while the FFmpeg reference emits shown pictures
+    /// in display order — ascending `order_hint`, with a `show_existing_frame`
+    /// picture carrying its shown frame's hint (the parser resolves it).
+    /// Sorting the shown `(order_hint, hash)` pairs and taking the first
+    /// `count` makes the sequences comparable; on an in-order clip (the 8-bit
+    /// bench clip) the stable sort is a no-op.
+    fn display_order_hashes(order_hint_hashes: &[(u32, String)], count: usize) -> Vec<String> {
+        let mut sorted: Vec<(u32, String)> = order_hint_hashes.to_vec();
+        sorted.sort_by_key(|(hint, _)| *hint);
+        sorted
+            .into_iter()
+            .take(count)
+            .map(|(_, hash)| hash)
+            .collect()
+    }
+
+    #[test]
+    fn display_order_hashes_sorts_shown_hints_and_skips_hidden_pictures() {
+        let shown = |show_existing: bool, show_frame: bool, order_hint: u32| {
+            let mut info = first_picture().1;
+            info.frame.show_existing_frame = show_existing;
+            info.frame.show_frame = show_frame;
+            info.frame.order_hint = order_hint;
+            info
+        };
+        // Hidden coded frame decodes but is not shown; the show-existing
+        // header presenting it is shown at the same hint.
+        assert!(!picture_is_shown(&shown(false, false, 2)));
+        assert!(picture_is_shown(&shown(true, false, 2)));
+        assert!(picture_is_shown(&shown(false, true, 0)));
+        // Decode order 0, 4(hidden, skipped by the caller), 2(shown via
+        // show-existing), 1, 3 sorts to display order by hint.
+        let decode_order = vec![
+            (0u32, "A".to_owned()),
+            (2, "C".to_owned()),
+            (1, "B".to_owned()),
+            (3, "D".to_owned()),
+        ];
+        assert_eq!(
+            display_order_hashes(&decode_order, 3),
+            ["A", "B", "C"],
+            "first shown pictures in order-hint (display) order"
+        );
+    }
+
     #[test]
     fn vk10_luma_codes_drop_the_high_bits_padding() {
         let plane: Vec<u8> = [0u16, 1 << 6, 512 << 6, 1023 << 6]
@@ -4890,32 +4945,49 @@ mod tests {
             session.output_format.as_raw()
         );
         const HASHED: usize = 5;
-        let mut vk_hashes: Vec<String> = Vec::new();
+        // Access units may carry several pictures (hidden frames plus a
+        // show-existing header): decode each in order, hash only shown
+        // pictures, then compare in display (order-hint) order.
+        let mut vk_hint_hashes: Vec<(u32, String)> = Vec::new();
         let mut parser = Av1Parser::new();
         for (index, au) in samples.iter().take(30).enumerate() {
-            let info = parser
-                .parse_access_unit(au)
+            let pictures = parser
+                .parse_access_unit_multi(au)
                 .unwrap_or_else(|e| panic!("AU {index}: {e}"));
-            let decoded = session
-                .decode_picture(au, &info)
-                .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
-            if vk_hashes.len() < HASHED {
-                let plane = session
-                    .copy_plane0_to_host(decoded.output_image)
-                    .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
-                assert_eq!(
-                    plane.len(),
-                    (params.max_frame_width * params.max_frame_height) as usize
-                        * plane0_bytes_per_sample(session.output_format),
-                    "tight display luma rows (2 bytes/sample at 10-bit)"
-                );
-                vk_hashes.push(format!("{:x}", Sha256::digest(&plane)));
+            for info in &pictures {
+                let decoded = session
+                    .decode_picture(au, info)
+                    .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
+                if picture_is_shown(info) {
+                    let plane = session
+                        .copy_plane0_to_host(decoded.output_image)
+                        .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
+                    assert_eq!(
+                        plane.len(),
+                        (params.max_frame_width * params.max_frame_height) as usize
+                            * plane0_bytes_per_sample(session.output_format),
+                        "tight display luma rows (2 bytes/sample at 10-bit)"
+                    );
+                    vk_hint_hashes.push((
+                        info.frame.order_hint,
+                        format!("{:x}", Sha256::digest(&plane)),
+                    ));
+                }
             }
         }
+        eprintln!(
+            "vk_decode_av1 gate: shown order hints in decode order (first 8): {:?}",
+            vk_hint_hashes
+                .iter()
+                .take(8)
+                .map(|(hint, _)| *hint)
+                .collect::<Vec<_>>()
+        );
+        let vk_hashes = display_order_hashes(&vk_hint_hashes, HASHED);
         assert_eq!(
             vk_hashes.len(),
             HASHED,
-            "first pictures hashed: {vk_hashes:?}"
+            "first pictures hashed (decode order): {vk_hint_hashes:?}"
         );
         match ffmpeg_luma_hashes(
             &samples,
@@ -4985,28 +5057,59 @@ mod tests {
             session.output_format.as_raw()
         );
         const HASHED: usize = 5;
-        let mut vk_hashes: Vec<String> = Vec::new();
+        // SVT-AV1 packs several coded pictures (hidden frames) and
+        // show-existing headers into single access units: decode every
+        // picture in order, hash only shown pictures (coded `show_frame`
+        // frames and show-existing presentations), then compare against
+        // FFmpeg's display-order output by ascending order hint.
+        let mut vk_hint_hashes: Vec<(u32, String)> = Vec::new();
         let mut parser = Av1Parser::new();
         for (index, au) in samples.iter().take(30).enumerate() {
-            let info = parser
-                .parse_access_unit(au)
+            let pictures = parser
+                .parse_access_unit_multi(au)
                 .unwrap_or_else(|e| panic!("AU {index}: {e}"));
-            let decoded = session
-                .decode_picture(au, &info)
-                .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
-            if vk_hashes.len() < HASHED {
-                let plane = session
-                    .copy_plane0_to_host(decoded.output_image)
-                    .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
-                assert_eq!(
-                    plane.len(),
-                    (params.max_frame_width * params.max_frame_height) as usize * 2,
-                    "tight display luma rows, 2 bytes/sample at 10-bit"
-                );
-                vk_hashes.push(format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&plane))));
+            eprintln!(
+                "vk_decode_av1 Profile0-10 gate: AU {index} carries {} picture(s)",
+                pictures.len()
+            );
+            for info in &pictures {
+                let decoded = session
+                    .decode_picture(au, info)
+                    .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
+                if picture_is_shown(info) {
+                    let plane = session
+                        .copy_plane0_to_host(decoded.output_image)
+                        .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
+                    assert_eq!(
+                        plane.len(),
+                        (params.max_frame_width * params.max_frame_height) as usize * 2,
+                        "tight display luma rows, 2 bytes/sample at 10-bit"
+                    );
+                    vk_hint_hashes.push((
+                        info.frame.order_hint,
+                        format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&plane))),
+                    ));
+                }
+                // A hidden picture's lease drops here: its output slot
+                // returns to the pool unused (it stays in the DPB).
             }
         }
-        assert_eq!(vk_hashes.len(), HASHED, "first pictures hashed: {vk_hashes:?}");
+        eprintln!(
+            "vk_decode_av1 Profile0-10 gate: shown order hints in decode order \
+             (first 8): {:?} ({} shown hashed)",
+            vk_hint_hashes
+                .iter()
+                .take(8)
+                .map(|(hint, _)| *hint)
+                .collect::<Vec<_>>(),
+            vk_hint_hashes.len()
+        );
+        let vk_hashes = display_order_hashes(&vk_hint_hashes, HASHED);
+        assert_eq!(
+            vk_hashes.len(),
+            HASHED,
+            "first pictures hashed (decode order): {vk_hint_hashes:?}"
+        );
         match ffmpeg_luma10_hashes(
             &samples,
             HASHED,
@@ -5016,7 +5119,10 @@ mod tests {
             Some(ffmpeg_hashes) => {
                 eprintln!("vk_decode_av1 Profile0-10 gate: native hashes  {vk_hashes:?}");
                 eprintln!("vk_decode_av1 Profile0-10 gate: ffmpeg hashes  {ffmpeg_hashes:?}");
-                assert_eq!(vk_hashes, ffmpeg_hashes, "10-bit luma must match FFmpeg exactly");
+                assert_eq!(
+                    vk_hashes, ffmpeg_hashes,
+                    "10-bit luma must match FFmpeg exactly"
+                );
             }
             None => {
                 eprintln!(
@@ -5259,7 +5365,8 @@ mod tests {
                     crate::media::Received::Frame(frame) => {
                         if hashes.len() < count {
                             let info = frame.info();
-                            if info.data[0].is_null() || info.linesize[0] <= 0 || info.ten_bit == 0 {
+                            if info.data[0].is_null() || info.linesize[0] <= 0 || info.ten_bit == 0
+                            {
                                 return None;
                             }
                             let high_bits = match info.kind {

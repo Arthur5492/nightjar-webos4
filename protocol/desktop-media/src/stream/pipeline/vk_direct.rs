@@ -344,6 +344,18 @@ fn parsed_is_keyframe(parsed: &Parsed, frame_type: FrameType) -> bool {
         }
 }
 
+/// Whether a decoded picture is presented: AV1 hidden frames (`show_frame`
+/// clear, not show-existing) decode as references but are never queued —
+/// their show-existing presentation arrives as its own picture. Every other
+/// codec's `Some` picture is shown, as is an AV1 coded `show_frame` frame or
+/// a show-existing copy.
+fn parsed_picture_is_shown(parsed: &Parsed) -> bool {
+    match parsed {
+        Parsed::Av1(info) => info.frame.show_existing_frame || info.frame.show_frame,
+        _ => true,
+    }
+}
+
 /// Maps an HEVC session result onto the shared submit tail: `Ok(None)` is a
 /// decoded-but-not-for-output reference picture (counted decoded by the
 /// caller, never queued), `PipelineFull` is the counted drop, a fingerprint
@@ -473,33 +485,38 @@ impl VkDirect {
         // parameter sets re-seed the fresh parser and open the fresh session.
         // Every other outcome leaves this loop exactly as before.
         let mut rebuilt = false;
-        // The successful iteration's shape/SEI, read after the loop for the
-        // picture meta (they are recomputed per iteration from its parse).
-        let (mut display_w, mut display_h, mut coded_w, mut coded_h): (u32, u32, u32, u32);
-        let mut supported_420: bool;
-        let mut ten_bit: bool;
-        let mut sei: crate::native_decode::SeiMetadata;
-        let mut transfer: Option<u32>;
-        let decoded = loop {
-            let parsed_result: Result<Parsed, crate::native_decode::ParseError> = match self.codec {
-                Codec::H264 => self
-                    .parser
-                    .0
-                    .parse_access_unit(Codec::H264, frame.data())
-                    .map(|info| Parsed::H264(Box::new(info))),
-                Codec::Hevc => self
-                    .hevc_parser
-                    .0
-                    .parse_access_unit(frame.data())
-                    .map(|info| Parsed::Hevc(Box::new(info))),
-                Codec::Av1 => self
-                    .av1_parser
-                    .0
-                    .parse_access_unit(frame.data())
-                    .map(|info| Parsed::Av1(Box::new(info))),
-            };
-            let parsed = match parsed_result {
-                Ok(parsed) => parsed,
+        // An AV1 access unit may carry several pictures (hidden reference
+        // frames plus show-existing presentations, in decode order): AV1
+        // parses to a picture list and every picture is decoded in turn
+        // below, queueing only the shown ones. H.264/HEVC carry one picture
+        // per access unit, as before.
+        'attempt: loop {
+            let parsed_result: Result<Vec<Parsed>, crate::native_decode::ParseError> =
+                match self.codec {
+                    Codec::H264 => self
+                        .parser
+                        .0
+                        .parse_access_unit(Codec::H264, frame.data())
+                        .map(|info| vec![Parsed::H264(Box::new(info))]),
+                    Codec::Hevc => self
+                        .hevc_parser
+                        .0
+                        .parse_access_unit(frame.data())
+                        .map(|info| vec![Parsed::Hevc(Box::new(info))]),
+                    Codec::Av1 => {
+                        self.av1_parser
+                            .0
+                            .parse_access_unit_multi(frame.data())
+                            .map(|infos| {
+                                infos
+                                    .into_iter()
+                                    .map(|info| Parsed::Av1(Box::new(info)))
+                                    .collect()
+                            })
+                    }
+                };
+            let pictures = match parsed_result {
+                Ok(pictures) => pictures,
                 Err(error) => {
                     if self.session.is_none() && !rebuilt && frame.frame_type != FrameType::Idr {
                         // No session yet and this is not the key frame that would open one.
@@ -524,331 +541,359 @@ impl VkDirect {
             // validates format against the planes' depth), and each session's
             // probe refuses visibly when the driver does not offer that format.
             // Other depths and chroma are refused here, visibly, and never
-            // silently copied through another path. `ten_bit` is the parsed
-            // picture's depth, carried into `VkMeta` below.
-            (
-                display_w,
-                display_h,
-                coded_w,
-                coded_h,
-                supported_420,
-                ten_bit,
-            ) = match &parsed {
-                Parsed::H264(info) => (
-                    info.params.display_width,
-                    info.params.display_height,
-                    info.params.coded_width,
-                    info.params.coded_height,
-                    info.params.chroma_format_idc == 1
-                        && matches!(
-                            (info.params.bit_depth_luma, info.params.bit_depth_chroma),
-                            (8, 8) | (10, 10)
-                        ),
-                    info.params.bit_depth_luma == 10,
-                ),
-                Parsed::Hevc(info) => (
-                    info.params.display_width,
-                    info.params.display_height,
-                    info.params.coded_width,
-                    info.params.coded_height,
-                    info.params.chroma_format_idc == 1
-                        && matches!(
-                            (
-                                info.params.bit_depth_luma_minus8,
-                                info.params.bit_depth_chroma_minus8
+            // silently copied through another path. Every picture's shape is
+            // validated before any of them is decoded, so a refused shape
+            // cannot leave an earlier picture of the same AU already queued.
+            // (`display_*, coded_*, ten_bit` below are per-picture.)
+            let mut shapes: Vec<(u32, u32, u32, u32, bool, bool)> =
+                Vec::with_capacity(pictures.len());
+            for shape_parsed in &pictures {
+                let shape = match shape_parsed {
+                    Parsed::H264(info) => (
+                        info.params.display_width,
+                        info.params.display_height,
+                        info.params.coded_width,
+                        info.params.coded_height,
+                        info.params.chroma_format_idc == 1
+                            && matches!(
+                                (info.params.bit_depth_luma, info.params.bit_depth_chroma),
+                                (8, 8) | (10, 10)
                             ),
-                            (0, 0) | (2, 2)
-                        ),
-                    info.params.bit_depth_luma_minus8 == 2,
-                ),
-                Parsed::Av1(info) => (
-                    info.frame.render_width,
-                    info.frame.render_height,
-                    info.frame.frame_width,
-                    info.frame.frame_height,
-                    matches!(info.params.bit_depth, 8 | 10)
-                        && !info.params.mono_chrome
-                        && info.params.chroma_subsampling_x
-                        && info.params.chroma_subsampling_y,
-                    info.params.bit_depth == 10,
-                ),
-            };
-            if !supported_420 {
-                self.shared
-                    .counters
-                    .decode_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(match self.codec {
-                    Codec::Hevc => "native Vulkan HEVC only decodes 8- or 10-bit 4:2:0 \
-                     (other depths and chroma are refused here, not copied)"
-                        .to_owned(),
-                    Codec::Av1 => "native Vulkan AV1 only decodes 8- or 10-bit 4:2:0 \
-                     (other depths and chroma are refused here, not copied)"
-                        .to_owned(),
-                    _ => "native Vulkan video only decodes 8- or 10-bit 4:2:0 H.264".to_owned(),
-                });
+                        info.params.bit_depth_luma == 10,
+                    ),
+                    Parsed::Hevc(info) => (
+                        info.params.display_width,
+                        info.params.display_height,
+                        info.params.coded_width,
+                        info.params.coded_height,
+                        info.params.chroma_format_idc == 1
+                            && matches!(
+                                (
+                                    info.params.bit_depth_luma_minus8,
+                                    info.params.bit_depth_chroma_minus8
+                                ),
+                                (0, 0) | (2, 2)
+                            ),
+                        info.params.bit_depth_luma_minus8 == 2,
+                    ),
+                    Parsed::Av1(info) => (
+                        info.frame.render_width,
+                        info.frame.render_height,
+                        info.frame.frame_width,
+                        info.frame.frame_height,
+                        matches!(info.params.bit_depth, 8 | 10)
+                            && !info.params.mono_chrome
+                            && info.params.chroma_subsampling_x
+                            && info.params.chroma_subsampling_y,
+                        info.params.bit_depth == 10,
+                    ),
+                };
+                if !shape.4 {
+                    self.shared
+                        .counters
+                        .decode_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(match self.codec {
+                        Codec::Hevc => "native Vulkan HEVC only decodes 8- or 10-bit 4:2:0 \
+                         (other depths and chroma are refused here, not copied)"
+                            .to_owned(),
+                        Codec::Av1 => "native Vulkan AV1 only decodes 8- or 10-bit 4:2:0 \
+                         (other depths and chroma are refused here, not copied)"
+                            .to_owned(),
+                        _ => "native Vulkan video only decodes 8- or 10-bit 4:2:0 H.264".to_owned(),
+                    });
+                }
+                shapes.push(shape);
             }
-            sei = match &parsed {
-                Parsed::H264(info) => info.sei,
-                Parsed::Hevc(info) => info.sei,
-                Parsed::Av1(info) => info.sei,
-            };
+            // Whether any picture of this AU was already submitted in this
+            // attempt: a parameter-change rebuild below re-parses and
+            // re-decodes the whole AU, so it is only sound before the first
+            // submit (see the `ParameterChange` arm).
+            let mut submitted_any = false;
+            for (parsed, shape) in pictures.iter().zip(&shapes) {
+                let (display_w, display_h, coded_w, coded_h, _supported_420, ten_bit) = *shape;
+                let sei = match parsed {
+                    Parsed::H264(info) => info.sei,
+                    Parsed::Hevc(info) => info.sei,
+                    Parsed::Av1(info) => info.sei,
+                };
+                // The picture's parsed transfer rides its `VkMeta`
+                // (`meta_color_trc`): 18 for HLG, which the presenter routes
+                // to its HLG plane-shader draw — accepted on every access
+                // unit, including a mid-stream switch after the session
+                // opened, never refused here.
+                let transfer = parsed_transfer_characteristics(parsed);
 
-            // The AU's parsed transfer rides the picture's `VkMeta` below
-            // (`meta_color_trc`): 18 for HLG, which the presenter routes to its
-            // HLG plane-shader draw — accepted on every access unit, including
-            // a mid-stream switch after the session opened, never refused here.
-            transfer = parsed_transfer_characteristics(&parsed);
-
-            if self.session.is_none() {
-                // Sized for this stream's access units (the packed slices of one AU), clamped
-                // so a small stream does not allocate the verification path's 8 MiB blindly.
-                let capacity = (frame.data().len() * 2).clamp(1 << 20, 64 << 20);
-                // The session decodes on the renderer's own Vulkan device, so the presenter
-                // can sample its pictures there; without that device there is nothing to
-                // present on, and the rung refuses visibly (sticky FFmpeg fallback).
-                if self.gpu == 0 {
-                    return Err(
+                if self.session.is_none() {
+                    // Sized for this stream's access units (the packed slices of one AU), clamped
+                    // so a small stream does not allocate the verification path's 8 MiB blindly.
+                    let capacity = (frame.data().len() * 2).clamp(1 << 20, 64 << 20);
+                    // The session decodes on the renderer's own Vulkan device, so the presenter
+                    // can sample its pictures there; without that device there is nothing to
+                    // present on, and the rung refuses visibly (sticky FFmpeg fallback).
+                    if self.gpu == 0 {
+                        return Err(
                         "native Vulkan video needs the GPU renderer's Vulkan device, which this \
                      renderer does not have"
                             .into(),
                     );
-                }
-                // SAFETY: `gpu` is the renderer's live SDL GPU device, kept alive by the
-                // renderer for the stream's life (see `shared_device`).
-                let shared = unsafe { shared_device(self.gpu as *mut c_void, self.codec) }
-                    .map_err(|error| format!("native Vulkan video session refused: {error}"))?;
-                let session = match (&self.codec, &parsed) {
-                    (Codec::H264, Parsed::H264(info)) => {
-                        let session = H264Session::open_on_device(&info.params, capacity, shared)
-                            .map_err(|error| {
-                            format!("native Vulkan video session refused: {error}")
-                        })?;
-                        eprintln!(
-                            "nightjar: video decoder h264 native vulkan (direct, {})",
-                            session.mode()
-                        );
-                        NativeSession::H264(Box::new(session))
                     }
-                    (Codec::Hevc, Parsed::Hevc(info)) => {
-                        let session = HevcSession::open_on_device(&info.params, capacity, shared)
-                            .map_err(|error| {
-                            format!("native Vulkan video session refused: {error}")
-                        })?;
-                        eprintln!(
-                            "nightjar: video decoder hevc native vulkan (direct, {})",
-                            session.mode()
-                        );
-                        NativeSession::Hevc(Box::new(session))
-                    }
-                    (Codec::Av1, Parsed::Av1(info)) => {
-                        let session = Av1Session::open_on_device(&info.params, capacity, shared)
-                            .map_err(|error| {
-                                format!("native Vulkan video session refused: {error}")
-                            })?;
-                        eprintln!(
-                            "nightjar: video decoder av1 native vulkan (direct, {})",
-                            session.mode()
-                        );
-                        NativeSession::Av1(Box::new(session))
-                    }
-                    _ => return Err("native Vulkan parsed codec mismatch".to_owned()),
-                };
-                arm_stall_since(&mut self.stall_since_us, started);
-                self.session = Some(session);
-            }
-
-            // `Ok(None)` is HEVC-only: decoded as a reference, marked
-            // not-for-output by the bitstream (see the `Ok(None)` arm below).
-            let attempted: Result<Option<DecodedPicture>, DecodeFail> =
-                match (self.session.as_mut().expect("opened above"), &parsed) {
-                    (NativeSession::H264(session), Parsed::H264(info)) => session
-                        .decode_picture(frame.data(), info)
-                        .map_err(|error| match error {
-                            VkDecodeError::PipelineFull => DecodeFail::Full,
-                            error
-                                if h264_rebuild_kind(&error)
-                                    == super::RebuildKind::ParameterChange =>
-                            {
-                                DecodeFail::ParameterChange(format!(
-                                    "native Vulkan video decode failed: {error}"
-                                ))
-                            }
-                            other => DecodeFail::Fatal(format!(
-                                "native Vulkan video decode failed: {other}"
-                            )),
-                        })
-                        .map(Some),
-                    (NativeSession::Hevc(session), Parsed::Hevc(info)) => {
-                        hevc_attempt(session.decode_picture(frame.data(), info))
-                    }
-                    (NativeSession::Av1(session), Parsed::Av1(info)) => session
-                        .decode_picture(frame.data(), info)
-                        .map_err(|error| match error {
-                            VkAv1DecodeError::PipelineFull => DecodeFail::Full,
-                            error
-                                if av1_rebuild_kind(&error)
-                                    == super::RebuildKind::ParameterChange =>
-                            {
-                                DecodeFail::ParameterChange(format!(
-                                    "native Vulkan AV1 decode failed: {error}"
-                                ))
-                            }
-                            other => DecodeFail::Fatal(format!(
-                                "native Vulkan video decode failed: {other}"
-                            )),
-                        })
-                        .map(Some),
-                    _ => Err(DecodeFail::Fatal(
-                        "native Vulkan parsed codec mismatch".to_owned(),
-                    )),
-                };
-            match attempted {
-                Ok(Some(decoded)) => break decoded,
-                Ok(None) => {
-                    // HEVC decoded-but-not-for-output: submitted as a reference
-                    // by the session, but nothing is queued or leased for
-                    // presentation and no IDR is asked. The shared `decoded`
-                    // counter and the stall clock advance only when the GPU
-                    // confirms this submit (next frame's entry poll), never on
-                    // submit return; the pacing window samples only presented
-                    // pictures, so it is untouched.
-                    let ready = session::now_us();
-                    self.shared
-                        .counters
-                        .decode_us_total
-                        .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
-                    return Ok(DecodeStatus::Ok);
-                }
-                Err(DecodeFail::Full) => {
-                    // Every output image is shown already: drop this AU (counted), next one
-                    // retries. The DPB was not touched (the reservation precedes marking).
-                    // This submit produced no picture, so it arms/continues the stall
-                    // clock like every other pictureless submit: a presenter that never
-                    // releases a picture trips the 1.5 s bound and falls back visibly.
+                    // SAFETY: `gpu` is the renderer's live SDL GPU device, kept alive by the
+                    // renderer for the stream's life (see `shared_device`).
+                    let shared = unsafe { shared_device(self.gpu as *mut c_void, self.codec) }
+                        .map_err(|error| format!("native Vulkan video session refused: {error}"))?;
+                    let session = match (&self.codec, parsed) {
+                        (Codec::H264, Parsed::H264(info)) => {
+                            let session =
+                                H264Session::open_on_device(&info.params, capacity, shared)
+                                    .map_err(|error| {
+                                        format!("native Vulkan video session refused: {error}")
+                                    })?;
+                            eprintln!(
+                                "nightjar: video decoder h264 native vulkan (direct, {})",
+                                session.mode()
+                            );
+                            NativeSession::H264(Box::new(session))
+                        }
+                        (Codec::Hevc, Parsed::Hevc(info)) => {
+                            let session =
+                                HevcSession::open_on_device(&info.params, capacity, shared)
+                                    .map_err(|error| {
+                                        format!("native Vulkan video session refused: {error}")
+                                    })?;
+                            eprintln!(
+                                "nightjar: video decoder hevc native vulkan (direct, {})",
+                                session.mode()
+                            );
+                            NativeSession::Hevc(Box::new(session))
+                        }
+                        (Codec::Av1, Parsed::Av1(info)) => {
+                            let session =
+                                Av1Session::open_on_device(&info.params, capacity, shared)
+                                    .map_err(|error| {
+                                        format!("native Vulkan video session refused: {error}")
+                                    })?;
+                            eprintln!(
+                                "nightjar: video decoder av1 native vulkan (direct, {})",
+                                session.mode()
+                            );
+                            NativeSession::Av1(Box::new(session))
+                        }
+                        _ => return Err("native Vulkan parsed codec mismatch".to_owned()),
+                    };
                     arm_stall_since(&mut self.stall_since_us, started);
-                    self.shared
-                        .counters
-                        .replaced
-                        .fetch_add(1, Ordering::Relaxed);
-                    if !self.said_full {
-                        self.said_full = true;
-                        eprintln!(
-                            "nightjar: native Vulkan video: every output picture is still being shown, dropping this frame (counted, not repeated)"
-                        );
-                    }
-                    return Ok(DecodeStatus::Ok);
+                    self.session = Some(session);
                 }
-                Err(DecodeFail::ParameterChange(message)) => {
-                    // In-rung rebuild, once: a parameter-identity change on a
-                    // keyframe AU carries the new parameter sets, so a fresh
-                    // parser + session can decode this same AU. A non-keyframe, or
-                    // a second failure after the rebuild, is the sticky fallback
-                    // exactly as before (`rebuilt` is the once-guard; the retry's
-                    // own failure lands here with it set).
-                    if !rebuilt
-                        && super::rebuild_decision(
-                            super::RebuildKind::ParameterChange,
-                            parsed_is_keyframe(&parsed, frame.frame_type),
-                        )
-                    {
-                        eprintln!(
-                            "nightjar: native Vulkan video parameter change on a keyframe ({message}); rebuilding the session and retrying this access unit once"
-                        );
-                        self.reset_for_rebuild();
-                        rebuilt = true;
-                        continue;
-                    }
-                    self.shared
-                        .counters
-                        .decode_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(message);
-                }
-                Err(DecodeFail::Fatal(message)) => {
-                    self.shared
-                        .counters
-                        .decode_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(message);
-                }
-            }
-        };
 
-        let ready = session::now_us();
-        // `decoded` + stall-clear moved to the entry poll's GPU confirmation
-        // (above); presented-picture accounting (decode window, queueing)
-        // stays at submit, as the presenter waits the lease timeline itself.
-        let counters = &self.shared.counters;
-        counters
-            .decode_us_total
-            .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
-        let fps_millihz = self.shared.fps_millihz.load(Ordering::Relaxed).max(1);
-        let mut timing = lock(&self.shared.decode_window);
-        if timing.samples == 0 {
-            timing.first_us = ready;
+                // `Ok(None)` is HEVC-only: decoded as a reference, marked
+                // not-for-output by the bitstream (see the `Ok(None)` arm below).
+                let attempted: Result<Option<DecodedPicture>, DecodeFail> =
+                    match (self.session.as_mut().expect("opened above"), parsed) {
+                        (NativeSession::H264(session), Parsed::H264(info)) => session
+                            .decode_picture(frame.data(), info)
+                            .map_err(|error| match error {
+                                VkDecodeError::PipelineFull => DecodeFail::Full,
+                                error
+                                    if h264_rebuild_kind(&error)
+                                        == super::RebuildKind::ParameterChange =>
+                                {
+                                    DecodeFail::ParameterChange(format!(
+                                        "native Vulkan video decode failed: {error}"
+                                    ))
+                                }
+                                other => DecodeFail::Fatal(format!(
+                                    "native Vulkan video decode failed: {other}"
+                                )),
+                            })
+                            .map(Some),
+                        (NativeSession::Hevc(session), Parsed::Hevc(info)) => {
+                            hevc_attempt(session.decode_picture(frame.data(), info))
+                        }
+                        (NativeSession::Av1(session), Parsed::Av1(info)) => session
+                            .decode_picture(frame.data(), info)
+                            .map_err(|error| match error {
+                                VkAv1DecodeError::PipelineFull => DecodeFail::Full,
+                                error
+                                    if av1_rebuild_kind(&error)
+                                        == super::RebuildKind::ParameterChange =>
+                                {
+                                    DecodeFail::ParameterChange(format!(
+                                        "native Vulkan AV1 decode failed: {error}"
+                                    ))
+                                }
+                                other => DecodeFail::Fatal(format!(
+                                    "native Vulkan video decode failed: {other}"
+                                )),
+                            })
+                            .map(Some),
+                        _ => Err(DecodeFail::Fatal(
+                            "native Vulkan parsed codec mismatch".to_owned(),
+                        )),
+                    };
+                match attempted {
+                    Ok(Some(decoded)) => {
+                        submitted_any = true;
+                        if parsed_picture_is_shown(parsed) {
+                            // Queue this shown picture now (a multi-picture AU
+                            // may queue several, each with its own shape/meta);
+                            // hidden AV1 frames fall through and their lease
+                            // drops at the end of the iteration, returning the
+                            // output slot while the DPB keeps the picture.
+                            // `decoded` + stall-clear stay at the entry poll's
+                            // GPU confirmation (above); presented-picture
+                            // accounting (decode window, queueing) stays at
+                            // submit, as the presenter waits the lease timeline
+                            // itself.
+                            let ready = session::now_us();
+                            let fps_millihz =
+                                self.shared.fps_millihz.load(Ordering::Relaxed).max(1);
+                            let mut timing = lock(&self.shared.decode_window);
+                            if timing.samples == 0 {
+                                timing.first_us = ready;
+                            }
+                            timing.last_us = ready;
+                            timing.samples += 1;
+                            timing.queue_us += started.saturating_sub(frame.enqueue_time_us);
+                            let budget_us = 2_000_000_000 / u64::from(fps_millihz);
+                            timing.late +=
+                                u32::from(ready.saturating_sub(frame.enqueue_time_us) >= budget_us);
+                            drop(timing);
+
+                            let setup = self.setup;
+                            let pts =
+                                (i64::from(frame.number) << 32) | i64::from(frame.rtp_timestamp);
+                            let (width, height) = (
+                                i32::try_from(display_w).unwrap_or(setup.width),
+                                i32::try_from(display_h).unwrap_or(setup.height),
+                            );
+                            let (coded_width, coded_height) = (
+                                i32::try_from(coded_w).unwrap_or(width),
+                                i32::try_from(coded_h).unwrap_or(height),
+                            );
+                            let visible = (width < coded_width || height < coded_height)
+                                .then_some((width.max(0), height.max(0)));
+                            let meta = VkMeta {
+                                width,
+                                height,
+                                coded_width,
+                                coded_height,
+                                format: decoded.lease.format(),
+                                ten_bit,
+                                pts,
+                                color_space: match setup.color_space {
+                                    nightjar_core::sdp::COLORSPACE_REC_601 => 5,
+                                    nightjar_core::sdp::COLORSPACE_REC_2020 => 9,
+                                    _ => 1,
+                                },
+                                color_range: if setup.color_range == COLOR_RANGE_FULL {
+                                    2
+                                } else {
+                                    1
+                                },
+                                color_trc: meta_color_trc(transfer),
+                                hdr10_plus_peak: sei.hdr10_plus_peak,
+                                dolby_vision: sei.dolby_vision,
+                                session_generation: decoded.lease.generation(),
+                            };
+                            self.shared.queue(Decoded {
+                                picture: Picture::VkVideo {
+                                    lease: decoded.lease,
+                                    meta,
+                                },
+                                setup,
+                                rtp: frame.rtp_timestamp,
+                                number: frame.number,
+                                receive_us: frame.receive_time_us,
+                                enqueue_us: frame.enqueue_time_us,
+                                input_us: started,
+                                ready_us: ready,
+                                host_latency: frame.host_processing_latency,
+                                capture_start_host_us: frame.capture_start_host_us,
+                                early: 0,
+                                first_block_us: 0,
+                                visible,
+                            });
+                        }
+                    }
+                    Ok(None) => {
+                        // HEVC decoded-but-not-for-output: submitted as a reference
+                        // by the session, but nothing is queued or leased for
+                        // presentation and no IDR is asked. The shared `decoded`
+                        // counter and the stall clock advance only when the GPU
+                        // confirms this submit (next frame's entry poll), never on
+                        // submit return; the pacing window samples only presented
+                        // pictures, so it is untouched. The AU's remaining
+                        // pictures (if any) still decode.
+                        submitted_any = true;
+                    }
+                    Err(DecodeFail::Full) => {
+                        // Every output image is shown already: drop this AU (counted), next one
+                        // retries. The DPB was not touched (the reservation precedes marking).
+                        // This submit produced no picture, so it arms/continues the stall
+                        // clock like every other pictureless submit: a presenter that never
+                        // releases a picture trips the 1.5 s bound and falls back visibly.
+                        arm_stall_since(&mut self.stall_since_us, started);
+                        self.shared
+                            .counters
+                            .replaced
+                            .fetch_add(1, Ordering::Relaxed);
+                        if !self.said_full {
+                            self.said_full = true;
+                            eprintln!(
+                                "nightjar: native Vulkan video: every output picture is still being shown, dropping this frame (counted, not repeated)"
+                            );
+                        }
+                        return Ok(DecodeStatus::Ok);
+                    }
+                    Err(DecodeFail::ParameterChange(message)) => {
+                        // In-rung rebuild, once: a parameter-identity change on a
+                        // keyframe AU carries the new parameter sets, so a fresh
+                        // parser + session can decode this same AU. A non-keyframe, or
+                        // a second failure after the rebuild, is the sticky fallback
+                        // exactly as before (`rebuilt` is the once-guard; the retry's
+                        // own failure lands here with it set).
+                        // `!submitted_any`: the rebuild re-parses and re-decodes
+                        // the whole AU, which is only sound before its first
+                        // picture was submitted (a later picture's rebuild would
+                        // queue the earlier ones twice).
+                        if !rebuilt
+                            && !submitted_any
+                            && super::rebuild_decision(
+                                super::RebuildKind::ParameterChange,
+                                parsed_is_keyframe(parsed, frame.frame_type),
+                            )
+                        {
+                            eprintln!(
+                                "nightjar: native Vulkan video parameter change on a keyframe ({message}); rebuilding the session and retrying this access unit once"
+                            );
+                            self.reset_for_rebuild();
+                            rebuilt = true;
+                            continue 'attempt;
+                        }
+                        self.shared
+                            .counters
+                            .decode_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(message);
+                    }
+                    Err(DecodeFail::Fatal(message)) => {
+                        self.shared
+                            .counters
+                            .decode_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(message);
+                    }
+                }
+            } // for (parsed, shape) in pictures
+            // Every picture of the AU decoded (or was not for output); the
+            // AU's decode time counts once, however many pictures it carried.
+            let ready = session::now_us();
+            self.shared
+                .counters
+                .decode_us_total
+                .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
+            return Ok(DecodeStatus::Ok);
         }
-        timing.last_us = ready;
-        timing.samples += 1;
-        timing.queue_us += started.saturating_sub(frame.enqueue_time_us);
-        let budget_us = 2_000_000_000 / u64::from(fps_millihz);
-        timing.late += u32::from(ready.saturating_sub(frame.enqueue_time_us) >= budget_us);
-        drop(timing);
-
-        let setup = self.setup;
-        let pts = (i64::from(frame.number) << 32) | i64::from(frame.rtp_timestamp);
-        let (width, height) = (
-            i32::try_from(display_w).unwrap_or(setup.width),
-            i32::try_from(display_h).unwrap_or(setup.height),
-        );
-        let (coded_width, coded_height) = (
-            i32::try_from(coded_w).unwrap_or(width),
-            i32::try_from(coded_h).unwrap_or(height),
-        );
-        let visible =
-            (width < coded_width || height < coded_height).then_some((width.max(0), height.max(0)));
-        let meta = VkMeta {
-            width,
-            height,
-            coded_width,
-            coded_height,
-            format: decoded.lease.format(),
-            ten_bit,
-            pts,
-            color_space: match setup.color_space {
-                nightjar_core::sdp::COLORSPACE_REC_601 => 5,
-                nightjar_core::sdp::COLORSPACE_REC_2020 => 9,
-                _ => 1,
-            },
-            color_range: if setup.color_range == COLOR_RANGE_FULL {
-                2
-            } else {
-                1
-            },
-            color_trc: meta_color_trc(transfer),
-            hdr10_plus_peak: sei.hdr10_plus_peak,
-            dolby_vision: sei.dolby_vision,
-            session_generation: decoded.lease.generation(),
-        };
-        self.shared.queue(Decoded {
-            picture: Picture::VkVideo {
-                lease: decoded.lease,
-                meta,
-            },
-            setup,
-            rtp: frame.rtp_timestamp,
-            number: frame.number,
-            receive_us: frame.receive_time_us,
-            enqueue_us: frame.enqueue_time_us,
-            input_us: started,
-            ready_us: ready,
-            host_latency: frame.host_processing_latency,
-            capture_start_host_us: frame.capture_start_host_us,
-            early: 0,
-            first_block_us: 0,
-            visible,
-        });
-        Ok(DecodeStatus::Ok)
     }
 }
 
@@ -1194,6 +1239,38 @@ mod tests {
         assert!(
             !parsed_is_keyframe(&Parsed::Av1(Box::new(inter)), FrameType::P),
             "an AV1 inter frame is no keyframe (host marking still counts above)"
+        );
+    }
+
+    #[test]
+    fn av1_hidden_pictures_are_decoded_but_never_shown() {
+        // A coded hidden frame (`show_frame` clear) is a reference only; the
+        // show-existing header presenting it and a coded shown frame are
+        // presented. H.264/HEVC `Some` pictures are always shown.
+        let samples = crate::mp4::read(crate::latency_bench::AV1_CLIP)
+            .expect("bundled AV1 clip")
+            .samples;
+        let mut parser = Av1Parser::new();
+        let shown = parser
+            .parse_access_unit(&samples[0])
+            .expect("first AV1 AU parses");
+        assert!(shown.frame.show_frame, "the bench clip's key frame shows");
+        assert!(
+            parsed_picture_is_shown(&Parsed::Av1(Box::new(shown.clone()))),
+            "a coded show_frame picture is shown"
+        );
+        let mut hidden = shown.clone();
+        hidden.frame.show_frame = false;
+        assert!(
+            !parsed_picture_is_shown(&Parsed::Av1(Box::new(hidden))),
+            "a hidden coded frame is never queued"
+        );
+        let mut re_presented = shown;
+        re_presented.frame.show_frame = false;
+        re_presented.frame.show_existing_frame = true;
+        assert!(
+            parsed_picture_is_shown(&Parsed::Av1(Box::new(re_presented))),
+            "a show-existing presentation is shown"
         );
     }
 
