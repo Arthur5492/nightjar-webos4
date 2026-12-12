@@ -1609,25 +1609,39 @@ fn predicted_st_ref_pic_set_bits(info: &HevcPictureInfo) -> Result<(u32, u32)> {
     Ok((bits, ref_idx.num_delta_pocs))
 }
 
-/// A long-term reference with no explicit MSB currently uses the nearest
-/// picture-order cycle. Signalled cycles are shared with other native decoders.
-fn long_term_poc(info: &HevcPictureInfo, index: usize) -> i32 {
-    if let Some(poc) = hevc::long_term_poc(info, index) {
-        return poc;
+fn short_term_poc(info: &HevcPictureInfo, delta: i32) -> Result<i32> {
+    info.poc
+        .checked_add(delta)
+        .ok_or(VkHevcDecodeError::BadParams(
+            "HEVC short-term picture order count overflow",
+        ))
+}
+
+/// Explicit cycles name one full POC. With no MSB, an LSB must identify a
+/// unique retained picture, which may be many cycles older than this picture.
+fn long_term_poc(info: &HevcPictureInfo, index: usize, dpb: &HevcPocDpb) -> Result<i32> {
+    if info.delta_poc_msb_present_flag.get(index) == Some(&true) {
+        return hevc::long_term_poc(info, index).ok_or(VkHevcDecodeError::BadParams(
+            "invalid HEVC long-term picture order count cycle",
+        ));
     }
-    let bits = (u32::from(info.params.log2_max_pic_order_cnt_lsb_minus4) + 4).min(24);
-    let max_lsb = 1i32 << bits;
-    let curr_lsb = info.pic_order_cnt_lsb as i32;
-    let curr_msb = info.poc - curr_lsb;
-    let lsb_lt = long_term_lsb_lt(info, index);
-    let msb_lt = if lsb_lt < curr_lsb && curr_lsb - lsb_lt >= max_lsb / 2 {
-        curr_msb + max_lsb
-    } else if lsb_lt > curr_lsb && lsb_lt - curr_lsb > max_lsb / 2 {
-        curr_msb - max_lsb
-    } else {
-        curr_msb
-    };
-    msb_lt + lsb_lt
+    let bits = u32::from(info.params.log2_max_pic_order_cnt_lsb_minus4) + 4;
+    if bits > 16 {
+        return bad("invalid HEVC picture order count width");
+    }
+    let lsb = long_term_lsb_lt(info, index);
+    let mut matches = dpb
+        .slots
+        .iter()
+        .flatten()
+        .filter(|held| held.poc.rem_euclid(1 << bits) == lsb);
+    let first = matches
+        .next()
+        .ok_or(VkHevcDecodeError::MissingReference(lsb))?;
+    if matches.next().is_some() {
+        return bad("ambiguous HEVC long-term reference without an MSB cycle");
+    }
+    Ok(first.poc)
 }
 
 /// One `RefPicSetStCurrBefore`/`RefPicSetStCurrAfter`/`RefPicSetLtCurr` array
@@ -1641,7 +1655,7 @@ fn long_term_poc(info: &HevcPictureInfo, index: usize) -> i32 {
 /// [`VkHevcDecodeError::MissingReference`], exactly as `HevcPocDpb::resolve`
 /// refuses for the same picture; more than 8 used entries refuse `BadParams`
 /// (FFmpeg errors "Too many reference frames" past the 8-entry arrays).
-fn ref_pic_set_slots(dpb: &HevcPocDpb, pocs: impl Iterator<Item = i32>) -> Result<[u8; 8]> {
+fn ref_pic_set_slots(dpb: &HevcPocDpb, pocs: impl Iterator<Item = Result<i32>>) -> Result<[u8; 8]> {
     let mut out = [0xFFu8; 8];
     for (count, poc) in pocs.enumerate() {
         if count >= out.len() {
@@ -1650,6 +1664,7 @@ fn ref_pic_set_slots(dpb: &HevcPocDpb, pocs: impl Iterator<Item = i32>) -> Resul
                  RefPicSet arrays",
             );
         }
+        let poc = poc?;
         let slot = dpb
             .slot_of(poc)
             .ok_or(VkHevcDecodeError::MissingReference(poc))?;
@@ -1703,33 +1718,22 @@ fn build_std_picture_info(
                 set.delta_poc_s0
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, &delta)| {
-                        set.used_by_curr_pic_s0
-                            .get(index)
-                            .copied()
-                            .unwrap_or(false)
-                            .then_some(info.poc + delta)
-                    }),
+                    .filter(|(index, _)| set.used_by_curr_pic_s0.get(*index) == Some(&true))
+                    .map(|(_, &delta)| short_term_poc(info, delta)),
             )?,
             ref_pic_set_slots(
                 dpb,
                 set.delta_poc_s1
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, &delta)| {
-                        set.used_by_curr_pic_s1
-                            .get(index)
-                            .copied()
-                            .unwrap_or(false)
-                            .then_some(info.poc + delta)
-                    }),
+                    .filter(|(index, _)| set.used_by_curr_pic_s1.get(*index) == Some(&true))
+                    .map(|(_, &delta)| short_term_poc(info, delta)),
             )?,
             ref_pic_set_slots(
                 dpb,
                 (0..usize::from(info.num_long_term_sps) + usize::from(info.num_long_term_pics))
-                    .filter_map(|index| {
-                        long_term_used(info, index).then_some(long_term_poc(info, index))
-                    }),
+                    .filter(|&index| long_term_used(info, index))
+                    .map(|index| long_term_poc(info, index, dpb)),
             )?,
         )
     };
@@ -1800,18 +1804,15 @@ fn dedup_references(refs: &[PocRef]) -> Vec<PocRef> {
 #[derive(Clone, Copy, Debug)]
 struct PocSlot {
     poc: i32,
-    /// Long-term pinned (referenced through a long-term entry): never evicted.
+    /// Long-term while the active RPS still includes the picture.
     long_term: bool,
-    /// Non-reference picture at insert (sub-layer non-reference NAL types).
-    transient: bool,
 }
 
 /// The HEVC software decoded-picture buffer: a fixed slot pool keyed by full POC
 /// (HEVC has no frame numbers). References resolve from the picture's resolved
 /// short-term RPS deltas (`poc + delta`) and its long-term entries ([`long_term_poc`]);
-/// IDR clears every slot. Allocation evicts the lowest-POC transient picture first,
-/// then the lowest-POC short-term picture — long-term slots are never evicted, so a
-/// pool of only long-term pictures reports [`VkHevcDecodeError::DpbExhausted`].
+/// IDR clears every slot. Each step retires pictures absent from the current RPS.
+/// A full set with no output slot reports [`VkHevcDecodeError::DpbExhausted`].
 /// Pure data structure; slot indices map onto the session's DPB images.
 #[derive(Clone, Debug)]
 pub struct HevcPocDpb {
@@ -1867,7 +1868,7 @@ impl HevcPocDpb {
             if !used {
                 continue;
             }
-            let poc = info.poc + delta;
+            let poc = short_term_poc(info, delta)?;
             let slot = self
                 .slot_of(poc)
                 .ok_or(VkHevcDecodeError::MissingReference(poc))?;
@@ -1882,7 +1883,7 @@ impl HevcPocDpb {
             if !used {
                 continue;
             }
-            let poc = info.poc + delta;
+            let poc = short_term_poc(info, delta)?;
             let slot = self
                 .slot_of(poc)
                 .ok_or(VkHevcDecodeError::MissingReference(poc))?;
@@ -1896,7 +1897,7 @@ impl HevcPocDpb {
             if !long_term_used(info, index) {
                 continue;
             }
-            let poc = long_term_poc(info, index);
+            let poc = long_term_poc(info, index, self)?;
             let slot = self
                 .slot_of(poc)
                 .ok_or(VkHevcDecodeError::MissingReference(poc))?;
@@ -1909,62 +1910,75 @@ impl HevcPocDpb {
         Ok(refs)
     }
 
-    /// Inserts `info`'s picture and returns its slot. `refs` ([`Self::resolve`] taken
-    /// before this call) pins its long-term entries and excludes every referenced slot
-    /// from allocation eviction (mirroring the AV1 mirror's `allocate(&refs)`), so a
-    /// listed reference can never be evicted into the current picture when the pool is
-    /// full — allocation takes a free slot, an unlisted transient/short-term victim, or
-    /// reports [`VkHevcDecodeError::DpbExhausted`]. IDR clears every prior slot first;
-    /// re-inserting an already-held POC (a retransmit) reuses its slot.
+    /// The reference picture set describes both the inputs to this decode
+    /// and pictures retained for future frames. Only the former go to the
+    /// driver. Stage the complete set here before changing any slot.
     pub fn apply(&mut self, info: &HevcPictureInfo, refs: &[PocRef]) -> Result<usize> {
-        if info.is_idr {
-            self.slots.fill(None);
-        }
-        for reference in refs {
-            if reference.long_term
-                && let Some(Some(held)) = self.slots.get_mut(reference.slot)
-            {
-                held.long_term = true;
-            }
-        }
-        if let Some(existing) = self.slot_of(info.poc) {
+        if !info.is_idr
+            && let Some(existing) = self.slot_of(info.poc)
+        {
             return Ok(existing);
         }
-        let excluded: Vec<usize> = refs.iter().map(|reference| reference.slot).collect();
-        let index = self.allocate(&excluded)?;
-        self.slots[index] = Some(PocSlot {
+        // Vulkan opens at most 60 slots and D3D12 at most 16. Keep marking
+        // local so a refused picture leaves the table unchanged.
+        let mut marking = [None; 60];
+        let Some(keep) = marking.get_mut(..self.slots.len()) else {
+            return bad("HEVC picture buffer exceeds the supported slot count");
+        };
+        if !info.is_idr {
+            for reference in refs {
+                let Some(marking) = keep.get_mut(reference.slot) else {
+                    return bad("HEVC reference slot outside the picture buffer");
+                };
+                *marking = Some(reference.long_term);
+            }
+            let set = &info.short_term_ref_pic_set;
+            for (deltas, used) in [
+                (&set.delta_poc_s0, &set.used_by_curr_pic_s0),
+                (&set.delta_poc_s1, &set.used_by_curr_pic_s1),
+            ] {
+                for (i, &delta) in deltas.iter().enumerate() {
+                    if used.get(i) != Some(&true)
+                        && let Some(slot) = self.slot_of(short_term_poc(info, delta)?)
+                    {
+                        keep[slot] = Some(false);
+                    }
+                }
+            }
+            let count = usize::from(info.num_long_term_sps) + usize::from(info.num_long_term_pics);
+            for index in 0..count {
+                if long_term_used(info, index) {
+                    continue;
+                }
+                let poc = match long_term_poc(info, index, self) {
+                    Ok(poc) => poc,
+                    Err(VkHevcDecodeError::MissingReference(_)) => continue,
+                    Err(error) => return Err(error),
+                };
+                if let Some(slot) = self.slot_of(poc) {
+                    keep[slot] = Some(true);
+                }
+            }
+        }
+        let target = keep
+            .iter()
+            .position(Option::is_none)
+            .ok_or(VkHevcDecodeError::DpbExhausted)?;
+        for (slot, &marking) in self.slots.iter_mut().zip(keep.iter()) {
+            match marking {
+                Some(long_term) => {
+                    if let Some(held) = slot {
+                        held.long_term = long_term;
+                    }
+                }
+                None => *slot = None,
+            }
+        }
+        self.slots[target] = Some(PocSlot {
             poc: info.poc,
             long_term: false,
-            transient: !info.is_reference,
         });
-        Ok(index)
-    }
-
-    /// Finds a free slot, evicting the lowest-POC transient picture first, then the
-    /// lowest-POC short-term picture. Long-term slots and slots in `excluded` (the
-    /// current picture's resolved references) are never evicted.
-    fn allocate(&mut self, excluded: &[usize]) -> Result<usize> {
-        if let Some(index) = self.slots.iter().position(|slot| slot.is_none()) {
-            return Ok(index);
-        }
-        let evictable = |want_transient: bool| {
-            self.slots
-                .iter()
-                .enumerate()
-                .filter_map(|(index, slot)| slot.map(|held| (index, held)))
-                .filter(|(index, held)| {
-                    !held.long_term && held.transient == want_transient && !excluded.contains(index)
-                })
-                .min_by_key(|(_, held)| held.poc)
-                .map(|(index, _)| index)
-        };
-        match evictable(true).or_else(|| evictable(false)) {
-            Some(index) => {
-                self.slots[index] = None;
-                Ok(index)
-            }
-            None => Err(VkHevcDecodeError::DpbExhausted),
-        }
+        Ok(target)
     }
 }
 
@@ -5666,7 +5680,7 @@ mod tests {
         let idr = poc_info(0, true, &[], &[]);
         let refs = dpb.resolve(&idr).unwrap();
         let slot0 = dpb.apply(&idr, &refs).unwrap();
-        let pic4 = poc_info(4, false, &[], &[]);
+        let pic4 = poc_info(4, false, &[-4], &[]);
         let refs = dpb.resolve(&pic4).unwrap();
         let slot4 = dpb.apply(&pic4, &refs).unwrap();
 
@@ -5729,13 +5743,15 @@ mod tests {
 
     #[test]
     fn poc_table_allocation_never_evicts_a_listed_reference() {
-        // Capacity-clamped pool (3 slots) full of POC 0, 2, 4 (short-term, lowest
-        // POC first — the allocator's natural victim). A picture listing all three
+        // Capacity-clamped pool (3 slots) full of POC 0, 2, 4. A picture listing all three
         // must exhaust instead of evicting the listed POC 0 into its own slot; a
         // picture listing only POC 4 evicts the unlisted POC 0 and keeps POC 4.
         let mut dpb = HevcPocDpb::new(3);
-        for poc in [0, 2, 4] {
-            let info = poc_info(poc, poc == 0, &[], &[]);
+        for info in [
+            poc_info(0, true, &[], &[]),
+            poc_info(2, false, &[-2], &[]),
+            poc_info(4, false, &[-2, -4], &[]),
+        ] {
             let refs = dpb.resolve(&info).unwrap();
             dpb.apply(&info, &refs).unwrap();
         }
@@ -5758,6 +5774,103 @@ mod tests {
         assert_eq!(dpb.slot_of(0), None, "the unlisted lowest POC made room");
         assert!(dpb.slot_of(4).is_some(), "the listed reference survives");
         assert!(dpb.slot_of(6).is_some(), "the current picture was inserted");
+    }
+
+    #[test]
+    fn poc_table_does_not_guess_a_cycle_for_a_long_term_picture() {
+        let mut dpb = HevcPocDpb::new(3);
+        let anchor = dpb.apply(&poc_info(0, true, &[], &[]), &[]).unwrap();
+        let mut info = poc_info(200, false, &[], &[]);
+        info.params.log2_max_pic_order_cnt_lsb_minus4 = 4;
+        info.params.long_term_ref_pics_present_flag = true;
+        info.num_long_term_pics = 1;
+        info.poc_lsb_lt = vec![0];
+        info.used_by_curr_pic_lt = vec![true];
+        info.delta_poc_msb_present_flag = vec![false];
+        // POC 0 is the only matching retained picture even after half a cycle.
+        assert_eq!(dpb.resolve(&info).unwrap()[0].slot, anchor);
+        let picture = build_std_picture_info(&info, &dpb).unwrap();
+        assert_eq!(picture.RefPicSetLtCurr[0], anchor as u8);
+
+        // An explicit out-of-range cycle must not wrap or silently alias POC 0.
+        info.delta_poc_msb_present_flag[0] = true;
+        info.delta_poc_msb_cycle_lt = vec![1 << 24];
+        assert!(matches!(
+            dpb.resolve(&info),
+            Err(VkHevcDecodeError::BadParams(_))
+        ));
+        assert!(matches!(
+            build_std_picture_info(&info, &dpb),
+            Err(VkHevcDecodeError::BadParams(_))
+        ));
+        info.used_by_curr_pic_lt[0] = false;
+        assert!(matches!(
+            dpb.apply(&info, &[]),
+            Err(VkHevcDecodeError::BadParams(_))
+        ));
+        assert_eq!(dpb.slot_of(0), Some(anchor));
+        assert_eq!(dpb.len(), 1);
+        let bad_short_term = poc_info(i32::MIN, false, &[-1], &[]);
+        assert!(matches!(
+            dpb.resolve(&bad_short_term),
+            Err(VkHevcDecodeError::BadParams(_))
+        ));
+    }
+
+    #[test]
+    fn poc_table_releases_replaced_long_term_slots() {
+        let mut dpb = HevcPocDpb::new(2);
+        dpb.apply(&poc_info(0, true, &[], &[]), &[]).unwrap();
+        let mut info = poc_info(1, false, &[], &[]);
+        info.num_long_term_pics = 1;
+        info.params.long_term_ref_pics_present_flag = true;
+        info.delta_poc_msb_present_flag = vec![true];
+        info.delta_poc_msb_cycle_lt = vec![0];
+        info.used_by_curr_pic_lt = vec![true];
+        for poc in 1..16 {
+            info.poc = poc;
+            info.pic_order_cnt_lsb = poc as u32;
+            info.poc_lsb_lt = vec![(poc - 1) as u32];
+            let refs = dpb.resolve(&info).unwrap();
+            let target = dpb.apply(&info, &refs).unwrap();
+            assert_ne!(target, refs[0].slot);
+            assert!(dpb.is_long_term_pinned(poc - 1));
+            assert!(dpb.slot_of(poc - 2).is_none());
+        }
+    }
+
+    #[test]
+    fn poc_table_keeps_a_recovery_picture_across_multiple_poc_cycles() {
+        let mut dpb = HevcPocDpb::new(3);
+        let anchor = dpb.apply(&poc_info(0, true, &[], &[]), &[]).unwrap();
+        let mut info = poc_info(1, false, &[-1], &[]);
+        dpb.apply(&info, &dpb.resolve(&info).unwrap()).unwrap();
+        info.params.log2_max_pic_order_cnt_lsb_minus4 = 4;
+        info.params.long_term_ref_pics_present_flag = true;
+        info.num_long_term_pics = 1;
+        info.poc_lsb_lt = vec![0];
+        info.delta_poc_msb_present_flag = vec![true];
+        info.delta_poc_msb_cycle_lt = vec![0];
+        info.used_by_curr_pic_lt = vec![false];
+        for poc in 2..=769 {
+            info.poc = poc;
+            info.pic_order_cnt_lsb = poc as u32 & 255;
+            info.delta_poc_msb_cycle_lt[0] = poc as u32 >> 8;
+            // The recovery anchor stays in the RPS, unused until needed.
+            info.used_by_curr_pic_lt[0] = poc == 769;
+            let refs = dpb.resolve(&info).unwrap();
+            assert_eq!(refs[0].poc, poc - 1);
+            if poc == 769 {
+                assert_eq!(refs[1].slot, anchor);
+                assert_ne!(refs[0].slot, anchor);
+                let picture = build_std_picture_info(&info, &dpb).unwrap();
+                assert_eq!(picture.RefPicSetLtCurr[0], anchor as u8);
+            } else {
+                assert_eq!(refs.len(), 1);
+            }
+            assert_ne!(dpb.apply(&info, &refs).unwrap(), anchor);
+            assert_eq!(dpb.slot_of(0), Some(anchor));
+        }
     }
 
     #[test]
@@ -5843,7 +5956,8 @@ mod tests {
                 .used_by_curr_pic_lt
                 .iter()
                 .enumerate()
-                .filter_map(|(i, &used)| used.then_some(long_term_poc(&info, i)))
+                .filter(|&(_, &used)| used)
+                .map(|(i, _)| long_term_poc(&info, i, &dpb).unwrap())
                 .collect();
             assert_eq!(
                 std_pic.RefPicSetLtCurr,
@@ -6056,7 +6170,8 @@ mod tests {
             .used_by_curr_pic_lt
             .iter()
             .enumerate()
-            .filter_map(|(index, &used)| used.then_some(long_term_poc(&info, index)))
+            .filter(|&(_, &used)| used)
+            .map(|(index, _)| long_term_poc(&info, index, &dpb).unwrap())
             .collect();
         assert_eq!(
             std_pic.RefPicSetLtCurr,
