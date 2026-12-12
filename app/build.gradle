@@ -123,6 +123,10 @@ android {
     testOptions {
         unitTests.includeAndroidResources = true
         unitTests.all {
+            // Robolectric resolves Android images itself, outside Gradle's repositories.
+            if (System.getenv('NIGHTJAR_CENTRAL_MIRROR') == '1') {
+                systemProperty 'robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2'
+            }
             // -PunitTestForks=N for more 2 GB test JVMs; on CI's four cores four took 490 s, two 376 s.
             maxParallelForks = (project.findProperty('unitTestForks') ?: '2') as int
             def testTask = it
