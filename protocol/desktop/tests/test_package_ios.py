@@ -19,6 +19,16 @@ verify_ios_bundle = _load_module("verify_ios_bundle", DESKTOP / "tests/verify_io
 
 
 class IosPackagingTests(unittest.TestCase):
+    def test_only_intel_simulator_needs_portable_openh264(self):
+        base = {"PATH": "/usr/bin"}
+        intel = package_ios.ios_build_env(base, "x86_64-apple-ios", "16.0")
+        self.assertEqual(intel["OPENH264_NO_ASM"], "1")
+        self.assertEqual(intel["IPHONEOS_DEPLOYMENT_TARGET"], "16.0")
+        self.assertEqual(intel["PATH"], base["PATH"])
+        self.assertNotIn("OPENH264_NO_ASM", base)
+        for triple in ("aarch64-apple-ios", "aarch64-apple-ios-sim"):
+            self.assertNotIn("OPENH264_NO_ASM", package_ios.ios_build_env(base, triple, "16.0"))
+
     def test_launch_screen_storyboard_is_valid_xml_with_obsidian_ruby_background(self):
         root = ET.fromstring(package_ios.LAUNCH_SCREEN_STORYBOARD)
         self.assertEqual(root.tag, "document")
