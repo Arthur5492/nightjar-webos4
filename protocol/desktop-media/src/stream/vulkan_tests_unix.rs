@@ -785,7 +785,12 @@ fn score_plane_strides(imported: &[u8], software: &[u8], row_bytes: usize, heigh
 /// combined image at its half-size extent, as the presenter's copy path reads it) against
 /// the software decoder's plane 1. So the next NUC run can tell a mapped picture whose meta the presenter reads
 /// differently from the software one's from one whose chroma pixels themselves are wrong,
-/// while its plane 0 (above) is already known bit-perfect.
+/// while its plane 0 (above) is already known bit-perfect. It ends with a whole-object
+/// scan (`diagnostic_mmap_object`/`diagnostic_find_subsequence`): where the software
+/// plane 1 row 0's first 64 bytes sit tight in the exported object, if anywhere — at the
+/// descriptor offset with a garbled copy-out the placement is right and the loss is
+/// downstream, tight elsewhere the supplied plane-1 layout is wrong, nowhere tight (with
+/// the plane 0 control read the same way) the memory itself carries no tight chroma row.
 #[cfg(target_os = "linux")]
 fn diagnostic_mapped_plane1_meta(rig: &Rig, frame: &media::Frame, case: &Case, look: Look) {
     fn hex(bytes: &[u8]) -> String {
@@ -990,6 +995,43 @@ fn diagnostic_mapped_plane1_meta(rig: &Rig, frame: &media::Frame, case: &Case, l
         }
         Err(error) => println!("nightjar-diag2: {}: mmap plane 1 cannot be read: {error}", case.name),
     }
+    // Whole-object scan: where in the exported object does the software plane 1 row 0
+    // (its first 64 bytes) sit tight, if anywhere (`diagnostic_mmap_object` covers the
+    // object's 24576 bytes on the NUC export; `diagnostic_find_subsequence` searches it
+    // whole)? Found at an offset other than the descriptor's plane-1 offset, tight-exact
+    // there, convicts the supplied plane-1 layout (offset or pitch); found nowhere, with
+    // the descriptor span above garbled `[s, ~s]`, convicts the memory iHD wrote (or its
+    // tiled form, which no tight row survives — the plane 0 control below reads the same
+    // way and may legitimately be absent under Y-tiling, ANV detiling luma on copy).
+    let object = match import.diagnostic_mmap_object() {
+        Ok(object) => Some(object),
+        Err(error) => {
+            println!("nightjar-diag2: {}: mmap whole object cannot be read: {error}", case.name);
+            None
+        }
+    };
+    if let (Some(object), Some(row0)) = (&object, software_rows.first()) {
+        let needle = &row0[..row0.len().min(64)];
+        let found = crate::vulkan_video::diagnostic_find_subsequence(object, needle);
+        let (descriptor_offset, descriptor_pitch) = import.layouts().get(1).copied().unwrap_or((0, 0));
+        let at_descriptor = crate::vulkan_video::diagnostic_tight_at(object, descriptor_offset, descriptor_pitch, row_bytes, height);
+        let exact_at_descriptor = at_descriptor.iter().zip(software_flat.iter()).filter(|(a, b)| a == b).count();
+        println!(
+            "nightjar-diag2: {}: mmap object scan plane 1: {} bytes, software row 0 first 64 bytes found at {found:?} (descriptor offset {descriptor_offset} pitch {descriptor_pitch}: tight-at-descriptor exact {exact_at_descriptor}/{})",
+            case.name,
+            object.len(),
+            software_flat.len()
+        );
+        if let Some(offset) = found {
+            let at_found = crate::vulkan_video::diagnostic_tight_at(object, offset as u64, descriptor_pitch, row_bytes, height);
+            let exact_at_found = at_found.iter().zip(software_flat.iter()).filter(|(a, b)| a == b).count();
+            println!(
+                "nightjar-diag2: {}: mmap object scan plane 1: tight-at-found-offset {offset} exact {exact_at_found}/{} (found offset == descriptor offset: the tight row is where the descriptor puts it, and the garble is in the copy-out/draw, not the placement)",
+                case.name,
+                software_flat.len()
+            );
+        }
+    }
     if let Some(&(plane1_offset, _)) = import.layouts().get(1) {
         match import.diagnostic_pread(plane1_offset, 256) {
             Ok(span) => println!(
@@ -1037,6 +1079,33 @@ fn diagnostic_mapped_plane1_meta(rig: &Rig, frame: &media::Frame, case: &Case, l
                 hex(&mmap0)
             ),
             Err(error) => println!("nightjar-diag2: {}: mmap plane 0 cannot be read: {error}", case.name),
+        }
+        // Plane 0 control for the whole-object scan above, in the same object: software
+        // plane 0 row 0's first 64 bytes searched whole. Found tight at the descriptor
+        // offset with plane 1's row nowhere tight convicts the chroma placement alone;
+        // not found convicts nothing by itself (iHD Y-tiling swizzles luma in the object
+        // and ANV detiles it on copy, so no tight luma row need exist in memory).
+        if let (Some(object), Some(row0)) = (&object, software0_rows.first()) {
+            let needle = &row0[..row0.len().min(64)];
+            let found = crate::vulkan_video::diagnostic_find_subsequence(object, needle);
+            let (descriptor_offset, descriptor_pitch) = import.layouts().get(0).copied().unwrap_or((0, 0));
+            let at_descriptor = crate::vulkan_video::diagnostic_tight_at(object, descriptor_offset, descriptor_pitch, row0_bytes, height0);
+            let exact_at_descriptor = at_descriptor.iter().zip(software0_flat.iter()).filter(|(a, b)| a == b).count();
+            println!(
+                "nightjar-diag2: {}: mmap object scan plane 0 control: {} bytes, software row 0 first 64 bytes found at {found:?} (descriptor offset {descriptor_offset} pitch {descriptor_pitch}: tight-at-descriptor exact {exact_at_descriptor}/{})",
+                case.name,
+                object.len(),
+                software0_flat.len()
+            );
+            if let Some(offset) = found {
+                let at_found = crate::vulkan_video::diagnostic_tight_at(object, offset as u64, descriptor_pitch, row0_bytes, height0);
+                let exact_at_found = at_found.iter().zip(software0_flat.iter()).filter(|(a, b)| a == b).count();
+                println!(
+                    "nightjar-diag2: {}: mmap object scan plane 0 control: tight-at-found-offset {offset} exact {exact_at_found}/{}",
+                    case.name,
+                    software0_flat.len()
+                );
+            }
         }
     }
 }
@@ -1220,8 +1289,12 @@ fn a_sequence_of_mapped_vaapi_pictures_reuses_each_surfaces_import_and_stays_the
             if round == 0 {
                 diagnostic_presenter_output(&software, &presented, case);
                 // Trace table, log-joined: the bound-source hash above and the presenter
-                // lines printed during the draw (copy regions / sampled acquire / wrap)
-                // against the presenter output stats just printed.
+                // lines printed during the draw (copy regions / sampled acquire / wrap,
+                // and the presenter's destination-plane hashes copied to host memory
+                // between its copy and this draw) against the presenter output stats
+                // just printed: bound source and destination both equal to the software
+                // planes with black output convicts the draw's binding, a black
+                // destination convicts the copy itself.
                 match bound {
                     Some((image, hash, nonzero)) => println!(
                         "nightjar-diag2: {}: presenter trace table: bound_source_image={image:#x} bound_plane0_hash={hash:#018x} bound_nonzero={nonzero} (presenter output: see presenter diagnostic above; bound images/regions: presenter copy/acquire/wrap lines during the draw)",

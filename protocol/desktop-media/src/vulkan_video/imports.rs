@@ -721,41 +721,67 @@ impl ImportRef {
         Ok(diagnostic_tighten(&span, pitch as usize, row_bytes, height))
     }
 
-    /// Test-only: plane `plane` read by `mmap`ing the exported DMA-BUF object itself
-    /// (`PROT_READ`, `MAP_SHARED`, through this import's test-only dup fd) and packing
-    /// its rows tight (`diagnostic_tighten`): what the memory holds independent of any
-    /// Vulkan copy. The `pread` path (`diagnostic_tight_plane`) cannot be relied on
-    /// here — DMA-BUF fds are not seekable (`pread` fails `ESPIPE` on the NUC iHD
-    /// export) — while the object is mappable, so this is the ground truth both the
-    /// pread read and ANV's copy-out are judged against. Only the plane's own span
-    /// (descriptor offset plus `pitch * height`) is mapped.
+    /// Test-only: the whole exported DMA-BUF object this import was made from, `mmap`ed
+    /// directly (`PROT_READ`, `MAP_SHARED`, through this import's test-only dup fd) and
+    /// copied out — every plane's descriptor span covered (plane `p`'s end is its layout
+    /// offset plus `pitch * plane height`, `layer_extent` at the import's size; on the
+    /// NUC iHD 128x128 NV12 export that is exactly the object's 24576 bytes: luma at 0
+    /// with pitch 128 x 128 rows, chroma at 16384 with pitch 128 x 64 rows). Against
+    /// `diagnostic_find_subsequence` a tight software row can then be searched at any
+    /// offset of the object, not only at its descriptor offset: found tight elsewhere
+    /// than the descriptor offset convicts the supplied plane layout, found nowhere
+    /// with the descriptor span garbled convicts the memory itself.
     #[cfg(test)]
-    pub(crate) fn diagnostic_mmap_plane(&self, plane: usize, row_bytes: usize, height: usize) -> Result<Vec<u8>, String> {
+    pub(crate) fn diagnostic_mmap_object(&self) -> Result<Vec<u8>, String> {
         let Some(fd) = self.0.diagnostic_fd else {
             return Err("the import kept no test-only dup of its DMA-BUF object".into());
         };
-        let Some(&(offset, pitch)) = self.layouts().get(plane) else {
-            return Err(format!("the import has no plane {plane} ({})", self.layouts().len()));
-        };
-        let span_len = (pitch as usize)
-            .checked_mul(height)
-            .ok_or_else(|| format!("plane {plane} span overflows"))?;
-        let map_len = (offset as usize)
-            .checked_add(span_len)
-            .ok_or_else(|| format!("plane {plane} mmap length overflows"))?;
-        // SAFETY: `fd` is our dup, open for the import's life; `map_len` covers the
+        let (width, height) = self.size();
+        let mut map_len = 0usize;
+        for plane in 0..self.plane_count() {
+            let Some(&(offset, pitch)) = self.layouts().get(plane as usize) else {
+                return Err(format!("the import has no plane {plane} ({})", self.layouts().len()));
+            };
+            let (_, plane_height) = layer_extent(plane as usize, width, height);
+            let span_len = (pitch as usize)
+                .checked_mul(plane_height as usize)
+                .ok_or_else(|| format!("plane {plane} span overflows"))?;
+            let end = (offset as usize)
+                .checked_add(span_len)
+                .ok_or_else(|| format!("plane {plane} mmap length overflows"))?;
+            map_len = map_len.max(end);
+        }
+        if map_len == 0 {
+            return Err("the import describes no plane to mmap".into());
+        }
+        // SAFETY: `fd` is our dup, open for the import's life; `map_len` covers every
         // plane's span within the object (`layouts` came from its descriptor).
         let mapped = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
         if mapped.is_null() || mapped == libc::MAP_FAILED {
-            return Err(format!("mmap of the DMA-BUF object for plane {plane} ({map_len} bytes) failed: {}", std::io::Error::last_os_error()));
+            return Err(format!("mmap of the DMA-BUF object ({map_len} bytes) failed: {}", std::io::Error::last_os_error()));
         }
-        // SAFETY: The mapping covers `map_len` bytes for the munmap below; the span
-        // slice stays within it and is copied out before unmapping.
-        let span = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>().add(offset as usize), span_len) };
-        let tight = diagnostic_tighten(span, pitch as usize, row_bytes, height);
+        // SAFETY: The mapping covers `map_len` bytes for the munmap below; the slice is
+        // copied out before unmapping.
+        let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), map_len) }.to_vec();
         // SAFETY: `mapped`/`map_len` are the successful mmap above, unmapped once here.
         unsafe { libc::munmap(mapped, map_len) };
-        Ok(tight)
+        Ok(bytes)
+    }
+
+    /// Test-only: plane `plane` read by `mmap`ing the exported DMA-BUF object itself
+    /// (`diagnostic_mmap_object`) and packing its rows tight at the descriptor's offset
+    /// and pitch for that plane (`diagnostic_tight_at`): what the memory holds
+    /// independent of any Vulkan copy. The `pread` path (`diagnostic_tight_plane`)
+    /// cannot be relied on here — DMA-BUF fds are not seekable (`pread` fails `ESPIPE`
+    /// on the NUC iHD export) — while the object is mappable, so this is the ground
+    /// truth both the pread read and ANV's copy-out are judged against.
+    #[cfg(test)]
+    pub(crate) fn diagnostic_mmap_plane(&self, plane: usize, row_bytes: usize, height: usize) -> Result<Vec<u8>, String> {
+        let Some(&(offset, pitch)) = self.layouts().get(plane) else {
+            return Err(format!("the import has no plane {plane} ({})", self.layouts().len()));
+        };
+        let object = self.diagnostic_mmap_object()?;
+        Ok(diagnostic_tight_at(&object, offset, pitch, row_bytes, height))
     }
 
     /// Test-only: what ANV itself reports for this combined image, plane by plane —
@@ -1059,6 +1085,33 @@ fn diagnostic_tighten(span: &[u8], pitch: usize, row_bytes: usize, height: usize
     tight
 }
 
+/// Test-only: the first offset of `needle` as a contiguous subsequence of `object`, or
+/// `None` — where in the whole DMA-BUF object (`diagnostic_mmap_object`) a tight software
+/// row actually sits. An empty needle is found at 0; a needle longer than the object is
+/// nowhere. Pure, so the scan's reading is testable without a surface.
+#[cfg(test)]
+pub(crate) fn diagnostic_find_subsequence(object: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > object.len() {
+        return None;
+    }
+    object.windows(needle.len()).position(|window| window == needle)
+}
+
+/// Test-only: rows read tight from a whole-object span at `offset` with row pitch `pitch`
+/// (`diagnostic_tighten` over the span from `offset`; an offset past the object reads as
+/// a zero-padded tight plane, never a panic). Reading at the descriptor's plane offset
+/// reproduces `diagnostic_mmap_plane`; reading at an offset the scan found
+/// (`diagnostic_find_subsequence`) scores the object there against the software plane.
+#[cfg(test)]
+pub(crate) fn diagnostic_tight_at(object: &[u8], offset: u64, pitch: u64, row_bytes: usize, height: usize) -> Vec<u8> {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let span = object.get(start..).unwrap_or(&[]);
+    diagnostic_tighten(span, pitch as usize, row_bytes, height)
+}
+
 /// Test-only: copies plane `plane` (0, luma, or 1, chroma, of a two-plane 4:2:0 import) of
 /// `import`'s image straight to a tightly packed host buffer (the plane's own extent, samples
 /// a row interleaved as the layer holds them, 1 or 2 bytes a sample), bypassing the presenter's
@@ -1357,6 +1410,52 @@ mod tests {
         assert_eq!(short.len(), 128);
         assert_eq!(&short[..16], &span[..16]);
         assert!(short[16..].iter().all(|&byte| byte == 0), "the missing tail reads as zero");
+    }
+
+    /// The whole-object scan the mapped diagnostic runs on the NUC export: a tight software
+    /// chroma row hidden in the object away from its descriptor offset is found there, and
+    /// tight there it scores exact, while tight at the descriptor offset — where the object
+    /// holds the NUC garble's `[s, ~s]` pairs — scores far below it. The relationships are
+    /// the export's (garble at the descriptor offset, tight row somewhere in the object);
+    /// only the sizes are shrunk.
+    #[test]
+    fn diagnostic_object_scan_finds_a_tight_row_away_from_its_descriptor_offset() {
+        // The software chroma plane (128 bytes) and its row 0's first 64 bytes.
+        let software_chroma: Vec<u8> = (0..128u32).map(|i| (i * 7 + 3) as u8).collect();
+        let needle = &software_chroma[..64];
+        let mut object = vec![0u8; 4096];
+        // At the descriptor offset (1024) the object holds `[s, ~s]` pairs instead.
+        for (i, &sample) in software_chroma.iter().take(64).enumerate() {
+            object[1024 + 2 * i] = sample;
+            object[1024 + 2 * i + 1] = !sample;
+        }
+        // The tight row itself, contiguous, at 3000.
+        object[3000..3000 + 64].copy_from_slice(needle);
+        assert_eq!(diagnostic_find_subsequence(&object, needle), Some(3000), "the tight row is found where it sits");
+        let at_found = diagnostic_tight_at(&object, 3000, 128, 128, 1);
+        assert_eq!(&at_found[..64], needle, "tight at the found offset is the software row");
+        let at_descriptor = diagnostic_tight_at(&object, 1024, 128, 128, 1);
+        let exact_at_descriptor = at_descriptor.iter().zip(&software_chroma).filter(|(a, b)| a == b).count();
+        assert!(exact_at_descriptor < 64, "tight at the descriptor offset is garbled ({exact_at_descriptor} exact of {})", software_chroma.len());
+        // Nowhere, empty and over-long needles, and the first of two occurrences.
+        assert_eq!(diagnostic_find_subsequence(&object, &[0xFF; 8]), None, "no such tight row in the object");
+        assert_eq!(diagnostic_find_subsequence(&object, &[]), Some(0), "an empty needle is found at 0");
+        assert_eq!(diagnostic_find_subsequence(&object, &vec![0u8; 8192]), None, "longer than the object is nowhere");
+        assert_eq!(diagnostic_find_subsequence(&[1, 2, 1, 2, 3], &[1, 2]), Some(0), "the first occurrence wins");
+    }
+
+    /// `diagnostic_tight_at` reads each row at `pitch` from its base offset, and an offset
+    /// past the object zero-pads instead of panicking.
+    #[test]
+    fn diagnostic_tight_at_reads_rows_at_pitch_from_an_offset() {
+        let object: Vec<u8> = (0..512u32).map(|i| (i % 251) as u8).collect();
+        let tight = diagnostic_tight_at(&object, 16, 256, 128, 2);
+        assert_eq!(tight.len(), 256);
+        assert_eq!(&tight[..128], &object[16..144], "row 0 at the base offset");
+        assert_eq!(&tight[128..], &object[272..400], "row 1 at base offset plus pitch");
+        let past = diagnostic_tight_at(&object, 100_000, 128, 128, 1);
+        assert_eq!(past.len(), 128);
+        assert!(past.iter().all(|&byte| byte == 0), "past the object reads as zero");
     }
 
     #[test]
