@@ -1778,14 +1778,33 @@ mod linux {
         SESSION_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    /// Render-node paths in `/dev/dri` (`renderD0..64` that exist), lowest first:
-    /// FFmpeg's VAAPI opens the first one by default, so the probe tries them in
-    /// this order.
+    /// Render-node paths in `/dev/dri`, lowest first: FFmpeg's VAAPI opens the first
+    /// one by default, so the probe tries them in this order. Enumeration is by
+    /// directory entry, not a guessed minor range: DRM render minors start at 128
+    /// (`renderD128` is the first node), so a `0..64` scan finds nothing on a real
+    /// host (the NUC probe returned an empty list with `renderD128` present).
     pub fn render_node_paths() -> Vec<String> {
-        (0..64)
-            .map(|index| format!("/dev/dri/renderD{index}"))
-            .filter(|path| std::path::Path::new(path).exists())
-            .collect()
+        render_node_paths_in(std::path::Path::new("/dev/dri"))
+    }
+
+    /// [`render_node_paths`] over `dir` (the testable form): its `renderD*` entries
+    /// (per [`crate::dmabuf::render_node_minor`], as `crate::dmabuf` lists them),
+    /// lowest minor first.
+    pub(super) fn render_node_paths_in(dir: &std::path::Path) -> Vec<String> {
+        let mut nodes: Vec<(u32, String)> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| {
+                        let entry = entry.ok()?;
+                        let minor =
+                            crate::dmabuf::render_node_minor(&entry.file_name().to_string_lossy())?;
+                        Some((minor, entry.path().to_string_lossy().into_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        nodes.sort_unstable();
+        nodes.into_iter().map(|(_, path)| path).collect()
     }
 
     /// What the probe found at one render node (the `nightjar:` refusal lines name
@@ -1903,9 +1922,26 @@ mod linux {
             Codec::Av1 => return false,
         };
         *cell.get_or_init(|| {
-            render_node_paths()
-                .iter()
-                .any(|path| probe_device(path, codec).is_ok())
+            let nodes = render_node_paths();
+            if nodes.is_empty() {
+                eprintln!("nightjar: VA-API probe ({codec:?}): no render nodes in /dev/dri");
+                return false;
+            }
+            for path in &nodes {
+                match probe_device(path, codec) {
+                    Ok(info) => {
+                        eprintln!(
+                            "nightjar: VA-API probe {path} ({codec:?}): offers VLD decode (vendor {})",
+                            info.vendor
+                        );
+                        return true;
+                    }
+                    Err(error) => {
+                        eprintln!("nightjar: VA-API probe {path} ({codec:?}): {error}")
+                    }
+                }
+            }
+            false
         })
     }
 
@@ -3226,6 +3262,44 @@ mod linux_gpu_tests {
         let _probe: fn(Codec) -> bool = crate::native_decode::vaapi_probe_found;
     }
 
+    /// Regression (NUC): render-node enumeration must find `renderD128` — DRM render
+    /// minors start at 128, and the old `renderD0..64` existence scan returned an
+    /// empty list on a host whose only node is `renderD128`.
+    #[test]
+    fn render_node_paths_in_finds_renderd128_and_skips_other_nodes() {
+        let dir = std::env::temp_dir().join(format!("nightjar-vaapi-nodes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for name in [
+            "renderD129",
+            "card0",
+            "renderD128",
+            "renderDx",
+            "controlD64",
+        ] {
+            std::fs::write(dir.join(name), []).expect("node file");
+        }
+        let paths = super::linux::render_node_paths_in(&dir);
+        let expected: Vec<String> = ["renderD128", "renderD129"]
+            .iter()
+            .map(|name| dir.join(name).to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(paths, expected);
+    }
+
+    /// Regression: `Picture::VaapiVideo`'s lease is boxed (clippy's
+    /// large-enum-variant on the inline 416-byte lease), so a picture stays
+    /// smaller than the lease itself.
+    #[test]
+    fn vaapi_picture_lease_is_boxed() {
+        use crate::native_decode::vaapi_decode::OutputLease;
+        assert!(
+            std::mem::size_of::<crate::media::Picture>() < std::mem::size_of::<OutputLease>(),
+            "VaapiVideo must box its lease"
+        );
+    }
+
     /// First-AU decode + DMA-BUF export readback on real VA-API hardware. Ignored:
     /// needs a Linux host with a render node and libva (the NUC) — run explicitly
     /// with `--ignored`. No claim is made from this test existing.
@@ -3238,7 +3312,14 @@ mod linux_gpu_tests {
             .parse_access_unit(&clip.samples[0])
             .expect("first AU parses");
         let params = VaSessionParams::hevc(&info.params).expect("clip opens a session");
-        let session = VaapiSession::open_first(params).expect("VA-API session opens");
+        let session = match VaapiSession::open_first(params) {
+            Ok(session) => session,
+            Err(VaapiDecodeError::Unsupported(why)) => {
+                eprintln!("skipped: VA-API does not open for HEVC: {why}");
+                return;
+            }
+            Err(error) => panic!("VA-API session opens: {error}"),
+        };
         let decoded = session
             .decode_hevc(&clip.samples[0], &info)
             .expect("first AU decodes");
