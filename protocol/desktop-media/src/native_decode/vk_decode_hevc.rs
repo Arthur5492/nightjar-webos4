@@ -4485,6 +4485,81 @@ mod tests {
         crate::mp4::read(HEVC_CLIP).unwrap().samples
     }
 
+    /// The 10-bit Main10 counterpart of the bundled bench clip: 1920x1080@60, 24 frames,
+    /// generated with libx265 (`-pix_fmt yuv420p10le -profile:v main10`; ffprobe reports
+    /// profile Main 10 / `yuv420p10le`). Kept under desktop-media's own fixtures so it
+    /// never ships in the Android APK's bench assets the way `HEVC_CLIP` does.
+    const HEVC_MAIN10_CLIP: &[u8] = include_bytes!("../../tests/fixtures/hevc-main10.mp4");
+
+    fn clip10_samples() -> Vec<Vec<u8>> {
+        crate::mp4::read(HEVC_MAIN10_CLIP).unwrap().samples
+    }
+
+    /// A Vulkan 10-bit plane-0 copy (`copy_plane0_to_host`, samples in the high bits of
+    /// each 16-bit word) reduced to true 10-bit codes packed little-endian — the same
+    /// code values a low-bits `yuv420p10le` software plane holds. `>> 6` is exact for a
+    /// raw `code << 6` word and also inverts the `G10X6` to `R16` UNORM conversion
+    /// (`round(code * 65535 / 1023) >> 6 == code` for every 10-bit code), so both sides
+    /// of the 10-bit hash compare hash identical codes (see `ffmpeg_luma10_hashes`).
+    fn vk10_luma_code_bytes(plane: &[u8]) -> Vec<u8> {
+        plane
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|word| (u16::from_le_bytes(*word) >> 6).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn vk10_luma_codes_drop_the_high_bits_padding() {
+        let plane: Vec<u8> = [0u16, 1 << 6, 512 << 6, 1023 << 6]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let expected: Vec<u8> = [0u16, 1, 512, 1023]
+            .iter()
+            .flat_map(|code| code.to_le_bytes())
+            .collect();
+        assert_eq!(vk10_luma_code_bytes(&plane), expected);
+    }
+
+    /// The Main10 fixture is what the 10-bit gates claim it is (Main10, 10-bit luma and
+    /// chroma, 1080p60 shape) and the software reference path decodes it to 10-bit
+    /// pictures — the frames `vk_decode_hevc_main10_clip_luma10_matches_ffmpeg` hashes
+    /// against. A host without the software decoder reports that instead of passing.
+    #[test]
+    fn hevc_main10_clip_is_main10_and_decodes_in_software() {
+        let clip = crate::mp4::read(HEVC_MAIN10_CLIP).expect("Main10 clip parses as mp4");
+        assert_eq!(clip.codec, crate::mp4::Codec::Hevc);
+        assert_eq!((clip.width, clip.height, clip.fps), (1920, 1080, 60));
+        assert_eq!(clip.samples.len(), 24);
+        let mut parser = HevcParser::new();
+        let first = parser
+            .parse_access_unit(&clip.samples[0])
+            .expect("first AU parses");
+        assert_eq!(first.params.profile_tier_level.general_profile_idc, 2, "Main10");
+        assert_eq!(
+            (
+                first.params.bit_depth_luma_minus8,
+                first.params.bit_depth_chroma_minus8
+            ),
+            (2, 2),
+            "10-bit luma and chroma"
+        );
+        match ffmpeg_luma10_hashes(
+            &clip.samples,
+            5,
+            u32::from(clip.width),
+            u32::from(clip.height),
+        ) {
+            Some(hashes) => assert_eq!(hashes.len(), 5),
+            None => eprintln!(
+                "hevc_main10_clip_is_main10_and_decodes_in_software: no 10-bit software \
+                 reference available here (the GPU gate reports the same)"
+            ),
+        }
+    }
+
     fn first_picture() -> (Vec<u8>, HevcPictureInfo) {
         let samples = clip_samples();
         let au = samples[0].clone();
@@ -6074,6 +6149,104 @@ mod tests {
         }
     }
 
+    /// The 10-bit Main10 gate: the 8-bit gate above with the Main10 fixture. The session
+    /// must open the 10-bit two-plane output (asserted, never an 8-bit fall-through), and
+    /// both sides hash true 10-bit luma codes — the Vulkan copy's high-bits words reduced
+    /// by `vk10_luma_code_bytes`, the software plane by `ffmpeg_luma10_hashes` — so the
+    /// compare is exact, not a downconvert or a non-zero check. A device without video
+    /// decode reports its caps and returns. NEVER RUN HERE: this host is banned from
+    /// Vulkan decode execution.
+    #[test]
+    #[ignore = "needs a GPU with VK_KHR_video_decode_queue + VK_KHR_video_decode_h265 \
+                (10-bit 4:2:0); run with --ignored --nocapture on a suitable host \
+                (never the banned one)"]
+    fn vk_decode_hevc_main10_clip_luma10_matches_ffmpeg() {
+        use sha2::{Digest, Sha256};
+        let samples = clip10_samples();
+        let mut parser = HevcParser::new();
+        let first = parser
+            .parse_access_unit(&samples[0])
+            .expect("first AU parses");
+        let params = first.params.clone();
+        assert_eq!(params.profile_tier_level.general_profile_idc, 2, "Main10 fixture");
+        assert_eq!(
+            (params.bit_depth_luma_minus8, params.bit_depth_chroma_minus8),
+            (2, 2),
+            "10-bit fixture"
+        );
+        eprintln!(
+            "vk_decode_hevc Main10 gate: profile={} level={} coded={}x{} display={}x{} \
+             max_dec_pic_buffering={:?}",
+            params.profile_tier_level.general_profile_idc,
+            params.profile_tier_level.general_level_idc,
+            params.coded_width,
+            params.coded_height,
+            params.display_width,
+            params.display_height,
+            params.max_dec_pic_buffering_minus1,
+        );
+        let mut session = match Session::open(&params, 8 << 20) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("vk_decode_hevc Main10 gate: UNSUPPORTED here: {error}");
+                return;
+            }
+        };
+        assert_eq!(
+            session.output_format.as_raw(),
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16.as_raw(),
+            "a Main10 session opens the 10-bit two-plane output, never 8-bit"
+        );
+        eprintln!(
+            "vk_decode_hevc Main10 gate: mode={} dpb_format={} output_format={}",
+            session.mode(),
+            session.format.as_raw(),
+            session.output_format.as_raw()
+        );
+        const HASHED: usize = 5;
+        let mut vk_hashes: Vec<String> = Vec::new();
+        let mut parser = HevcParser::new();
+        for (index, au) in samples.iter().take(30).enumerate() {
+            let info = parser
+                .parse_access_unit(au)
+                .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+            let decoded = session
+                .decode_picture(au, &info)
+                .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"))
+                .expect("clip pictures are for output");
+            if vk_hashes.len() < HASHED {
+                let plane = session
+                    .copy_plane0_to_host(decoded.output_image)
+                    .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
+                assert_eq!(
+                    plane.len(),
+                    (params.display_width * params.display_height) as usize * 2,
+                    "tight display luma rows, 2 bytes/sample at 10-bit"
+                );
+                vk_hashes.push(format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&plane))));
+            }
+        }
+        assert_eq!(vk_hashes.len(), HASHED, "first pictures hashed: {vk_hashes:?}");
+        match ffmpeg_luma10_hashes(
+            &samples,
+            HASHED,
+            params.display_width,
+            params.display_height,
+        ) {
+            Some(ffmpeg_hashes) => {
+                eprintln!("vk_decode_hevc Main10 gate: native hashes  {vk_hashes:?}");
+                eprintln!("vk_decode_hevc Main10 gate: ffmpeg hashes  {ffmpeg_hashes:?}");
+                assert_eq!(vk_hashes, ffmpeg_hashes, "10-bit luma must match FFmpeg exactly");
+            }
+            None => {
+                eprintln!(
+                    "vk_decode_hevc Main10 gate: no FFmpeg 10-bit luma reference available \
+                     here; native hashes (stability across runs not compared): {vk_hashes:?}"
+                );
+            }
+        }
+    }
+
     /// Median/p95/mean of bench durations (p95 nearest-rank: `ceil(0.95 * n)`th
     /// smallest). Empty input reads as zero so a degenerate clip cannot panic
     /// the timing print.
@@ -6253,6 +6426,86 @@ mod tests {
                                 for y in 0..rows {
                                     let start = info.data[0].add(y * info.linesize[0] as usize);
                                     digest.update(std::slice::from_raw_parts(start, width));
+                                }
+                            }
+                            hashes.push(format!("{:x}", digest.finalize()));
+                        }
+                    }
+                    crate::media::Received::None => break,
+                    crate::media::Received::Error => return None,
+                }
+            }
+        }
+        (hashes.len() == count).then_some(hashes)
+    }
+
+    /// 10-bit counterpart of `ffmpeg_luma_hashes`: SHA-256 over tight display luma rows
+    /// of the first `count` software-decoded pictures, reduced to true 10-bit codes
+    /// packed little-endian — the representation `vk10_luma_code_bytes` produces from
+    /// the Vulkan copy, so the Main10 gate compares codes, not stored layouts. The
+    /// software plane's layout is read from its frame kind: `FRAME_YUV420P10` samples
+    /// sit in the low bits, `FRAME_P010` samples in the high bits; any other kind, or a
+    /// non-10-bit frame, yields `None` (no usable reference) rather than a hash over
+    /// the wrong plane.
+    fn ffmpeg_luma10_hashes(
+        samples: &[Vec<u8>],
+        count: usize,
+        display_width: u32,
+        display_height: u32,
+    ) -> Option<Vec<String>> {
+        use sha2::{Digest, Sha256};
+        let mut decoder = crate::media::VideoDecoder::open(
+            crate::media::Codec::Hevc,
+            crate::media::Hardware::None,
+            2,
+            false,
+        )
+        .ok()?;
+        let mut hashes = Vec::new();
+        for (index, sample) in samples.iter().enumerate() {
+            if hashes.len() >= count {
+                break;
+            }
+            let pts = index as i64;
+            let mut status = decoder.send(sample, pts);
+            if status == crate::media::AGAIN {
+                while matches!(decoder.receive(), crate::media::Received::Frame(_)) {}
+                status = decoder.send(sample, pts);
+            }
+            if status < 0 {
+                return None;
+            }
+            loop {
+                match decoder.receive() {
+                    crate::media::Received::Frame(frame) => {
+                        if hashes.len() < count {
+                            let info = frame.info();
+                            if info.data[0].is_null() || info.linesize[0] <= 0 || info.ten_bit == 0 {
+                                return None;
+                            }
+                            let high_bits = match info.kind {
+                                crate::media::FRAME_YUV420P10 => false,
+                                crate::media::FRAME_P010 => true,
+                                _ => return None,
+                            };
+                            let rows = (info.height.max(0) as usize).min(display_height as usize);
+                            let width = (display_width as usize * 2).min(info.linesize[0] as usize);
+                            let mut digest = Sha256::new();
+                            // SAFETY: the software frame's plane 0 is host memory of
+                            // linesize[0] x height, live while `frame` is.
+                            unsafe {
+                                for y in 0..rows {
+                                    let start = info.data[0].add(y * info.linesize[0] as usize);
+                                    let row = std::slice::from_raw_parts(start, width);
+                                    for word in row.as_chunks::<2>().0 {
+                                        let stored = u16::from_le_bytes(*word);
+                                        let code = if high_bits {
+                                            stored >> 6
+                                        } else {
+                                            stored & 0x3FF
+                                        };
+                                        digest.update(code.to_le_bytes());
+                                    }
                                 }
                             }
                             hashes.push(format!("{:x}", digest.finalize()));

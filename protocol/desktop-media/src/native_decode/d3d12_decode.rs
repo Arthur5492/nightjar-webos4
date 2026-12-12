@@ -4197,6 +4197,14 @@ mod session_impl {
         use crate::latency_bench::H264_CLIP;
         use crate::native_decode::Parser;
 
+        /// 10-bit counterparts of the bundled bench clips (1920x1080@60, 24 frames:
+        /// HEVC Main10 via libx265 `yuv420p10le`, AV1 Profile 0 via libsvtav1
+        /// `yuv420p10le`), kept under desktop-media's own fixtures so they never
+        /// ship in the Android APK's bench assets.
+        const HEVC_MAIN10_CLIP: &[u8] = include_bytes!("../../tests/fixtures/hevc-main10.mp4");
+        const AV1_PROFILE0_10BIT_CLIP: &[u8] =
+            include_bytes!("../../tests/fixtures/av1-profile0-10bit.mp4");
+
         /// Regression (laptop gates, 2026-12-11): the direct copy list recorded
         /// `DecodeRead -> CopySource -> DecodeRead` on the DPB slot and its `Close`
         /// failed with E_INVALIDARG on all three codecs — a direct list may not name
@@ -4595,6 +4603,63 @@ mod session_impl {
                 .decode_picture_av1(au, &info)
                 .expect("decode first AU")
                 .expect("the first AU is shown");
+            session.wait(lease.fence_value()).expect("decode fence");
+            assert_lease_readback(&session, &lease);
+        }
+
+        /// NEVER RUN on this host (see the H.264 gate): the 10-bit HEVC equivalent
+        /// for the Main10 fixture's first (IDR) access unit. The session must lease
+        /// P010 (asserted — never an 8-bit NV12 fall-through) and the readback at
+        /// the coded extent must be non-zero.
+        #[test]
+        #[ignore = "GPU decode: run only on a known-good host, never the AMD Windows build host"]
+        fn gpu_decode_first_hevc_main10_au_readback() {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010;
+            let clip = crate::mp4::read(HEVC_MAIN10_CLIP).expect("Main10 HEVC clip");
+            let au = &clip.samples[0];
+            let mut parser = crate::native_decode::HevcParser::new();
+            let info = parser.parse_access_unit(au).expect("first AU parses");
+            assert_eq!(info.params.profile_tier_level.general_profile_idc, 2, "Main10 fixture");
+            assert_eq!(
+                (
+                    info.params.bit_depth_luma_minus8,
+                    info.params.bit_depth_chroma_minus8
+                ),
+                (2, 2),
+                "10-bit fixture"
+            );
+            let mut session =
+                Session::open_hevc(&info.params).expect("adapter 0 D3D12VA HEVC session");
+            let lease = session
+                .decode_picture_hevc(au, &info)
+                .expect("decode first AU")
+                .expect("the IDR is marked for output");
+            assert_eq!(lease.format().0, DXGI_FORMAT_P010.0, "10-bit HEVC leases P010, never NV12");
+            session.wait(lease.fence_value()).expect("decode fence");
+            assert_lease_readback(&session, &lease);
+        }
+
+        /// NEVER RUN on this host (see the H.264 gate): the 10-bit AV1 equivalent
+        /// for the Profile 0 fixture's first access unit. The session must lease
+        /// P010 (asserted — never an 8-bit NV12 fall-through) and the readback at
+        /// the coded extent must be non-zero.
+        #[test]
+        #[ignore = "GPU decode: run only on a known-good host, never the AMD Windows build host"]
+        fn gpu_decode_first_av1_profile0_10bit_au_readback() {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010;
+            let clip = crate::mp4::read(AV1_PROFILE0_10BIT_CLIP).expect("Profile 0 AV1 clip");
+            let au = &clip.samples[0];
+            let mut parser = crate::native_decode::Av1Parser::new();
+            let info = parser.parse_access_unit(au).expect("first AU parses");
+            assert_eq!(info.params.seq_profile, 0, "Profile 0 fixture");
+            assert_eq!(info.params.bit_depth, 10, "10-bit fixture");
+            let mut session =
+                Session::open_av1(&info.params).expect("adapter 0 D3D12VA AV1 session");
+            let lease = session
+                .decode_picture_av1(au, &info)
+                .expect("decode first AU")
+                .expect("the first AU is shown");
+            assert_eq!(lease.format().0, DXGI_FORMAT_P010.0, "10-bit AV1 leases P010, never NV12");
             session.wait(lease.fence_value()).expect("decode fence");
             assert_lease_readback(&session, &lease);
         }
