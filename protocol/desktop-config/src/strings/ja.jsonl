@@ -2155,3 +2155,4 @@
 ["Windows or Linux keeps this combination.", "この組み合わせはWindowsまたはLinuxが使用します。"]
 ["pmset could not put this Mac to sleep.", "pmset はこの Mac をスリープできませんでした。"]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "このネットワークに表示されませんか？両方のデバイスが同じネットワーク上にあるか確認するか、PC のアドレスを入力して PC を追加してください。"]
+["You’re using version {}.", "現在のバージョンは {} です。"]

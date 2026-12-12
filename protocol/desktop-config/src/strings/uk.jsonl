@@ -2155,3 +2155,4 @@
 ["Windows or Linux keeps this combination.", "Це сполучення зайняте Windows або Linux."]
 ["pmset could not put this Mac to sleep.", "pmset не зміг перевести цей Mac у режим сну."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "Не видно в цій мережі? Перевірте, що обидва пристрої перебувають в одній мережі, або додайте ПК за адресою."]
+["You’re using version {}.", "Зараз установлено версію {}."]

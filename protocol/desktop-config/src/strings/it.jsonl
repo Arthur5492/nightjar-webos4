@@ -2155,3 +2155,4 @@
 ["Windows or Linux keeps this combination.", "Windows o Linux riserva questa combinazione."]
 ["pmset could not put this Mac to sleep.", "pmset non è riuscito a sospendere questo Mac."]
 ["Not seen on this network? Check both devices are on the same network, or add the PC by address.", "Non visibile su questa rete? Controlla che entrambi i dispositivi siano sulla stessa rete o aggiungi il PC tramite indirizzo."]
+["You’re using version {}.", "Stai usando la versione {}."]
