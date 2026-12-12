@@ -624,7 +624,7 @@ fn diagnostic_mapped_plane0(rig: &Rig, frame: &media::Frame, case: &Case, look: 
     );
     let gpu: *mut SDL_GPUDevice = rig.device().cast();
     // SAFETY: `gpu` is the rig's live renderer device; nothing else uses the picture here.
-    let mapped = match unsafe { crate::vulkan_video::diagnostic_plane0(&import, gpu, case.ten) } {
+    let mapped = match unsafe { crate::vulkan_video::diagnostic_plane0(&import, gpu, case.ten, 0) } {
         Ok(bytes) => bytes,
         Err(error) => {
             println!("{}: diagnostic: plane 0 cannot be copied to host memory: {error}", case.name);
@@ -698,6 +698,203 @@ fn diagnostic_mapped_plane0(rig: &Rig, frame: &media::Frame, case: &Case, look: 
     }
 }
 
+/// Diagnostic only (prints, no assert): the mapped picture's colour meta against the software
+/// picture's, where each is shown exactly as the presenter draws it (`Frame::info`: matrix,
+/// range, transfer and centred chroma, plus the AVFrame's primaries and raw chroma location the
+/// info is read from), and plane 1 of the import copied straight to host memory
+/// (`vulkan_video::diagnostic_plane0` with plane 1: the layer's own chroma image, COLOR aspect
+/// and half-size extent, as the presenter's copy path reads it) against the software decoder's
+/// plane 1. So the next NUC run can tell a mapped picture whose meta the presenter reads
+/// differently from the software one's from one whose chroma pixels themselves are wrong,
+/// while its plane 0 (above) is already known bit-perfect.
+#[cfg(target_os = "linux")]
+fn diagnostic_mapped_plane1_meta(rig: &Rig, frame: &media::Frame, case: &Case, look: Look) {
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().take(128).map(|byte| format!("{byte:02x}")).collect()
+    }
+    fn row_hash(row: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in row {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+    // SAFETY: A plain field of the live AVFrame.
+    fn meta(raw: *const media::ffi::AVFrame) -> (i32, i32, i32, i32, i32) {
+        // SAFETY: Caller guarantees `raw` is the live picture being diagnosed.
+        unsafe {
+            (
+                (*raw).color_primaries as i32,
+                (*raw).color_trc as i32,
+                (*raw).colorspace as i32,
+                (*raw).color_range as i32,
+                (*raw).chroma_location as i32,
+            )
+        }
+    }
+    let Some(raw) = frame.raw_ptr() else {
+        println!("nightjar-diag2: {}: meta/plane 1 diagnostic: the mapped picture has no AVFrame", case.name);
+        return;
+    };
+    let (primaries, trc, matrix, range, chroma_location) = meta(raw);
+    let info = frame.info();
+    println!(
+        "nightjar-diag2: {}: meta look={} range={} space={} trc={} hdr={}",
+        case.name, look.name, look.range, look.space, look.trc, look.hdr
+    );
+    println!(
+        "nightjar-diag2: {}: mapped meta primaries={primaries} trc={trc} matrix={matrix} range={range} chroma_location={chroma_location} info(color_space={} color_range={} color_trc={} centred_chroma={})",
+        case.name, info.color_space, info.color_range, info.color_trc, info.centred_chroma
+    );
+    let (_decoder, software) = match decode(case, Hardware::None, look) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            println!("nightjar-diag2: {}: meta/plane 1 diagnostic: the software picture cannot be decoded: {error}", case.name);
+            return;
+        }
+    };
+    let Some(raw_software) = software.raw_ptr() else {
+        println!("nightjar-diag2: {}: meta/plane 1 diagnostic: the software picture has no AVFrame", case.name);
+        return;
+    };
+    let (primaries, trc, matrix, range, chroma_location) = meta(raw_software);
+    let info = software.info();
+    println!(
+        "nightjar-diag2: {}: software meta primaries={primaries} trc={trc} matrix={matrix} range={range} chroma_location={chroma_location} info(color_space={} color_range={} color_trc={} centred_chroma={})",
+        case.name, info.color_space, info.color_range, info.color_trc, info.centred_chroma
+    );
+    // SAFETY: `raw` is the mapped test's live Vulkan picture, owned by `frame`.
+    let Some(import) = (unsafe { crate::vulkan_video::import_of(raw) }) else {
+        println!("nightjar-diag2: {}: meta/plane 1 diagnostic: the mapped picture is not one of the kept VAAPI imports", case.name);
+        return;
+    };
+    let gpu: *mut SDL_GPUDevice = rig.device().cast();
+    // SAFETY: `gpu` is the rig's live renderer device; nothing else uses the picture here.
+    let mapped = match unsafe { crate::vulkan_video::diagnostic_plane0(&import, gpu, case.ten, 1) } {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            println!("nightjar-diag2: {}: meta/plane 1 diagnostic: plane 1 cannot be copied to host memory: {error}", case.name);
+            return;
+        }
+    };
+    let width = (case.size as usize).div_ceil(2);
+    let height = (case.size as usize).div_ceil(2);
+    let row_bytes = width * 2 * if case.ten { 2 } else { 1 };
+    // SAFETY: `raw_software` is the live software picture owned by `software`, kept alive here.
+    let (data, linesize) = unsafe { ((*raw_software).data[1], (*raw_software).linesize[1]) };
+    if data.is_null() || linesize <= 0 || mapped.len() < row_bytes * height {
+        println!(
+            "nightjar-diag2: {}: meta/plane 1 diagnostic: unusable software plane 1 (data {data:p}, linesize {linesize}) or mapped copy ({} bytes)",
+            case.name,
+            mapped.len()
+        );
+        return;
+    }
+    let software_rows: Vec<Vec<u8>> = (0..height)
+        .map(|y| {
+            // SAFETY: Row `y` of a `case.size`-high picture's chroma plane at its linesize; read within the call.
+            unsafe { std::slice::from_raw_parts(data.add(y * linesize as usize), row_bytes) }.to_vec()
+        })
+        .collect();
+    let mut matches = 0usize;
+    let mut first_mismatch: Option<usize> = None;
+    for (y, software_row) in software_rows.iter().enumerate() {
+        let mapped_row = &mapped[y * row_bytes..(y + 1) * row_bytes];
+        if mapped_row == software_row.as_slice() {
+            matches += 1;
+        } else if first_mismatch.is_none() {
+            first_mismatch = Some(y);
+        }
+    }
+    println!(
+        "nightjar-diag2: {}: imported plane 1 rows matching software plane 1: {matches}/{height} (first mismatch row {first_mismatch:?})",
+        case.name
+    );
+    if height > 0 {
+        let mapped_row = &mapped[..row_bytes];
+        println!(
+            "nightjar-diag2: {}: plane 1 row 0 hash {:#018x} software {:#018x}",
+            case.name,
+            row_hash(mapped_row),
+            row_hash(&software_rows[0])
+        );
+        println!("nightjar-diag2: {}: plane 1 row 0 first 128 bytes: {}", case.name, hex(mapped_row));
+        println!("nightjar-diag2: {}: software plane 1 row 0 first 128 bytes: {}", case.name, hex(&software_rows[0]));
+    }
+}
+
+/// Diagnostic only (prints, no assert): the mapped picture's final presented pixels, read back
+/// by `present` (linear scRGB floats), against the software picture presented the same way:
+/// each one's mean RGB (black reads 0, garbage reads wild or non-finite), how many whole rows
+/// encode to the software row's encoded RGB, and both row 0s encoded. So the next NUC run can
+/// tell a presented picture that is black, garbage or shifted from one whose planes and meta
+/// were already right or wrong upstream of the draw.
+#[cfg(target_os = "linux")]
+fn diagnostic_presenter_output(software: &[f32], mapped: &[f32], case: &Case) {
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().take(128).map(|byte| format!("{byte:02x}")).collect()
+    }
+    fn mean_rgb(pixels: &[f32]) -> f64 {
+        let (mut sum, mut count) = (0.0f64, 0usize);
+        for pixel in pixels.chunks(4) {
+            for value in pixel.iter().take(3) {
+                sum += f64::from(*value);
+                count += 1;
+            }
+        }
+        if count == 0 { 0.0 } else { sum / count as f64 }
+    }
+    fn encode_row(row: &[f32]) -> Vec<u8> {
+        let mut encoded = Vec::with_capacity(row.len());
+        for pixel in row.chunks(4) {
+            for value in pixel.iter().take(3) {
+                encoded.push(if value.is_finite() {
+                    (encode_sdr(*value) * 255.0).round().clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                });
+            }
+        }
+        encoded
+    }
+    let height = case.size as usize;
+    let row_floats = height * 4;
+    if software.len() != mapped.len() || mapped.len() < row_floats * height || height == 0 {
+        println!(
+            "nightjar-diag2: {}: presenter diagnostic: unusable presented pixels (mapped {} floats, software {} floats, expected {})",
+            case.name,
+            mapped.len(),
+            software.len(),
+            row_floats * height
+        );
+        return;
+    }
+    let non_finite = mapped.iter().filter(|value| !value.is_finite()).count();
+    println!(
+        "nightjar-diag2: {}: presenter output mean(rgb) mapped {:.6} software {:.6} non_finite_mapped={non_finite}",
+        case.name,
+        mean_rgb(mapped),
+        mean_rgb(software)
+    );
+    let mut matches = 0usize;
+    let mut first_mismatch: Option<usize> = None;
+    for y in 0..height {
+        let start = y * row_floats;
+        if encode_row(&mapped[start..start + row_floats]) == encode_row(&software[start..start + row_floats]) {
+            matches += 1;
+        } else if first_mismatch.is_none() {
+            first_mismatch = Some(y);
+        }
+    }
+    println!(
+        "nightjar-diag2: {}: presenter encoded rows matching software rows: {matches}/{height} (first mismatch row {first_mismatch:?})",
+        case.name
+    );
+    println!("nightjar-diag2: {}: presenter mapped row 0 encoded first 128 bytes: {}", case.name, hex(&encode_row(&mapped[..row_floats])));
+    println!("nightjar-diag2: {}: presenter software row 0 encoded first 128 bytes: {}", case.name, hex(&encode_row(&software[..row_floats])));
+}
+
 /// More mapped VAAPI pictures than the decoder's pool has surfaces, from one decoder through one
 /// texture as in a stream: each surface's DMA-BUFs are imported into Vulkan once and kept, its
 /// later pictures copied from the kept images (acquired from VA-API and released back to it each
@@ -747,10 +944,15 @@ fn a_sequence_of_mapped_vaapi_pictures_reuses_each_surfaces_import_and_stays_the
             );
             if round == 0 {
                 diagnostic_mapped_plane0(&rig, &frame, case, look);
+                diagnostic_mapped_plane1_meta(&rig, &frame, case, look);
+            }
+            let presented = present(&rig, &mut texture, &decoded(frame, case));
+            if round == 0 {
+                diagnostic_presenter_output(&software, &presented, case);
             }
             let (max, rms, mean) = compare(
                 &software,
-                &present(&rig, &mut texture, &decoded(frame, case)),
+                &presented,
                 false,
             );
             let (limit, rms_limit) = bounds(case.ten);

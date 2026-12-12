@@ -670,15 +670,19 @@ unsafe fn lend(target: *mut AVFrame, source: *const AVFrame, frames: *mut AVBuff
     }
 }
 
-/// Test-only: copies plane 0 of `import`'s image straight to a tightly packed host buffer
-/// (`width` samples a row, 1 or 2 bytes a sample), bypassing the presenter's plane copy and
-/// draw, so `stream::vulkan_tests_unix` can tell a wrong import layout from wrong pixels
-/// downstream of it. The image is acquired and released back to VA-API as the presenter's copy
-/// acquires and releases it (`sample_state::acquire`/`release`), and the frame's stored layout
-/// is left at the release's GENERAL, across the fence wait. The AVVkFrame semaphores are not
-/// touched: the surface was synced on export and this runs on the test's thread.
+/// Test-only: copies plane `plane` (0, luma, or 1, chroma, of a two-plane 4:2:0 import) of
+/// `import`'s image straight to a tightly packed host buffer (the plane's own extent, samples
+/// a row interleaved as the layer holds them, 1 or 2 bytes a sample), bypassing the presenter's
+/// plane copy and draw, so `stream::vulkan_tests_unix` can tell a wrong import layout from wrong
+/// pixels downstream of it. A mapped import holds one image per layer, so plane 1 is `img[1]`
+/// copied with the COLOR aspect at its layer extent, as the presenter's separate-plane copy
+/// path copies it (`Planes::record_and_submit`). The image is acquired and released back to
+/// VA-API as the presenter's copy acquires and releases it (`sample_state::acquire`/`release`),
+/// and the frame's stored layout is left at the release's GENERAL, across the fence wait. The
+/// AVVkFrame semaphores are not touched: the surface was synced on export and this runs on the
+/// test's thread.
 #[cfg(test)]
-pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten_bit: bool) -> Result<Vec<u8>, String> {
+pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten_bit: bool, plane: usize) -> Result<Vec<u8>, String> {
     // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device and `import`'s
     // picture is not being copied or sampled concurrently (the mapped test's own thread).
     unsafe {
@@ -690,15 +694,26 @@ pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevi
             sdl.instance,
         );
         let device = ash::Device::load(instance.fp_v1_0(), sdl.device);
-        let (width, height) = import.size();
-        let row_bytes = width as usize * if ten_bit { 2 } else { 1 };
-        let size = row_bytes * height as usize;
-        let now = frame_now(import.0.frame);
-        let image = now.img[0];
-        if image == vk::Image::null() {
-            return Err("the import has no plane-0 image".into());
+        if plane > 1 {
+            return Err(format!("the diagnostic plane {plane} does not exist"));
         }
-        let external = now.queue_family[0] == vk::QUEUE_FAMILY_EXTERNAL;
+        let (width, height) = import.size();
+        // The layer's own extent (`layer_extent`/`Planes::plane_size`): luma at the picture
+        // size, chroma at half of it, rounded up, with both chroma components interleaved.
+        let (extent_width, extent_height) = if plane == 0 {
+            (width, height)
+        } else {
+            (width.div_ceil(2), height.div_ceil(2))
+        };
+        let components = if plane == 0 { 1 } else { 2 };
+        let row_bytes = extent_width as usize * components * if ten_bit { 2 } else { 1 };
+        let size = row_bytes * extent_height as usize;
+        let now = frame_now(import.0.frame);
+        let image = now.img[plane];
+        if image == vk::Image::null() {
+            return Err(format!("the import has no plane-{plane} image"));
+        }
+        let external = now.queue_family[plane] == vk::QUEUE_FAMILY_EXTERNAL;
         let (src_queue, dst_queue) = if external {
             (vk::QUEUE_FAMILY_EXTERNAL, sdl.family)
         } else {
@@ -757,10 +772,10 @@ pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevi
             commands,
             &vk::DependencyInfo::default().image_memory_barriers(&[vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(now.access[0])
+                .src_access_mask(now.access[plane])
                 .dst_stage_mask(vk::PipelineStageFlags2::COPY)
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                .old_layout(now.layout[0])
+                .old_layout(now.layout[plane])
                 .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                 .src_queue_family_index(src_queue)
                 .dst_queue_family_index(dst_queue)
@@ -779,7 +794,7 @@ pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevi
                     base_array_layer: 0,
                     layer_count: 1,
                 })
-                .image_extent(vk::Extent3D { width, height, depth: 1 })],
+                .image_extent(vk::Extent3D { width: extent_width, height: extent_height, depth: 1 })],
         );
         device.cmd_pipeline_barrier2(
             commands,
@@ -803,7 +818,7 @@ pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevi
         SDL_UnlockMutex(sdl.lock);
         submitted.map_err(|e| format!("the diagnostic copy cannot be submitted ({e})"))?;
         device.wait_for_fences(&[fence], true, COPY_WAIT.as_nanos() as u64).map_err(|e| format!("the diagnostic copy did not finish ({e})"))?;
-        frame_fields(import.0.frame).layout[0] = after_layout;
+        frame_fields(import.0.frame).layout[plane] = after_layout;
         let mapped = device.map_memory(memory, 0, size as u64, vk::MemoryMapFlags::empty()).map_err(|e| format!("diagnostic staging memory cannot be mapped ({e})"))?;
         let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
         device.unmap_memory(memory);
