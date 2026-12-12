@@ -1,0 +1,209 @@
+/**
+ * Live settings preview, per-device mappings and navigation isolation in the physical controller tester.
+ */
+package com.limelight.ui;
+
+import android.app.Application;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.hardware.input.InputManager;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+
+import com.limelight.R;
+import com.limelight.binding.input.ControllerAxisMap;
+import com.limelight.binding.input.ControllerButtonMap;
+import com.limelight.nvstream.input.ControllerPacket;
+import com.limelight.preferences.ControllerTestActivity;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.android.controller.ActivityController;
+import org.robolectric.annotation.Config;
+import org.robolectric.annotation.GraphicsMode;
+import org.robolectric.shadows.ShadowInputDevice;
+import org.robolectric.util.ReflectionHelpers;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+
+import static org.junit.Assert.*;
+import static org.robolectric.Shadows.shadowOf;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 34, application = Application.class, qualifiers = "w360dp-h800dp-port-night-xhdpi",
+        shadows = com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
+        instrumentedPackages = "com.limelight.nvstream.jni")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+public class ControllerLiveTest {
+    private int pad;
+
+    private void connect(Context context) {
+        InputDevice device = ShadowInputDevice.makeInputDeviceNamed("Studio gamepad");
+        ReflectionHelpers.setField(device, "mId", 7);
+        ReflectionHelpers.setField(device, "mIsExternal", true);
+        ReflectionHelpers.setField(device, "mVendorId", 0x045e);
+        ReflectionHelpers.setField(device, "mProductId", 0xb13);
+        ReflectionHelpers.setField(device, "mDescriptor", "studio-controller");
+        ReflectionHelpers.setField(device, "mSources", InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK);
+        ReflectionHelpers.setField(device, "mMotionRanges", new ArrayList<InputDevice.MotionRange>());
+        InputManager manager = (InputManager) context.getSystemService(Context.INPUT_SERVICE);
+        shadowOf(manager).addInputDevice(device);
+        pad = device.getId();
+        assertNotNull(InputDevice.getDevice(pad));
+        assertFalse(device.isVirtual());
+        assertTrue(device.supportsSource(InputDevice.SOURCE_GAMEPAD));
+    }
+
+    private KeyEvent key(int code, boolean down) {
+        KeyEvent event = new KeyEvent(1, 2, down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, code,
+                0, 0, pad, 0, 0, InputDevice.SOURCE_GAMEPAD);
+        shadowOf(event).setDevice(InputDevice.getDevice(pad));
+        return event;
+    }
+
+    @Test public void keysSharingOneMappingStayLitUntilBothAreUp() {
+        Context context = RuntimeEnvironment.getApplication();
+        connect(context);
+        String model = ControllerButtonMap.deviceKey(0x045e, 0xb13, null);
+        ControllerButtonMap map = new ControllerButtonMap();
+        map.put(KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_A);
+        map.put(KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_A);
+        map.save(context, model);
+        ControllerStudioInput input = new ControllerStudioInput(context);
+        assertTrue(input.key(key(KeyEvent.KEYCODE_BUTTON_X, true)));
+        assertTrue(input.key(key(KeyEvent.KEYCODE_BUTTON_B, true)));
+        assertTrue(input.key(key(KeyEvent.KEYCODE_BUTTON_X, false)));
+        input.update(7, 0, 2, true, 0, 0, 0);
+        assertEquals("a mapped target is never swapped again", ControllerPacket.A_FLAG, input.output.buttons);
+        input.key(key(KeyEvent.KEYCODE_BUTTON_B, false));
+        input.update(7, 0, 2, true, 0, 0, 0);
+        assertEquals(0, input.output.buttons);
+        assertFalse(input.key(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A)));
+    }
+
+    @Test public void usbAxesAndButtonsReflectRemapsAndDeadZonesImmediately() {
+        Context context = RuntimeEnvironment.getApplication();
+        String key = ControllerButtonMap.deviceKey(0x1234, 77, null);
+        ControllerStudioInput input = new ControllerStudioInput(context);
+        input.reload(key);
+        input.usb(ControllerPacket.UP_FLAG, .8f, 0f, 0, 0, .6f, .02f);
+        input.update(7, 20, 3, false, 0, 0, 0);
+        assertEquals(32766, input.output.lx);
+        assertEquals(153, input.output.lt & 255);
+        assertEquals(0, input.output.rt);
+        ControllerAxisMap axes = new ControllerAxisMap();
+        axes.setAxis(ControllerAxisMap.LX, ControllerAxisMap.LX, true);
+        axes.setAxis(ControllerAxisMap.RT, ControllerAxisMap.LT, false);
+        axes.setDpad(0, ControllerPacket.B_FLAG);
+        axes.save(context, key);
+        input.reload();
+        input.update(7, 20, 3, false, 0, 0, 0);
+        assertEquals(-32766, input.output.lx);
+        assertEquals(153, input.output.rt & 255);
+        assertEquals(ControllerPacket.B_FLAG, input.output.buttons & (ControllerPacket.UP_FLAG | ControllerPacket.B_FLAG));
+        input.reset();
+        input.update(7, 20, 3, false, KeyEvent.KEYCODE_BUTTON_THUMBR, .03f, .04f);
+        assertEquals(0, input.output.rx);
+        assertEquals(0, input.output.ry);
+    }
+
+    @Config(sdk = 29)
+    @Test public void testModeKeepsAAndDirectionsLocalAndBackRestoresNavigation() throws Exception {
+        connect(RuntimeEnvironment.getApplication());
+        try (ActivityController<ControllerTestActivity> screen =
+                     Robolectric.buildActivity(ControllerTestActivity.class).setup()) {
+            ControllerTestActivity activity = screen.get();
+            ControllerStudioCardView card = activity.findViewById(R.id.controller_live_card);
+            android.widget.Button toggle = activity.findViewById(R.id.controller_live_toggle);
+            toggle.requestFocusFromTouch();
+            toggle.performClick();
+            assertTrue(activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_BUTTON_A, true)));
+            assertTrue(card.getContentDescription().toString().contains(activity.getString(R.string.controller_test_pressed, "A")));
+            previewPage(activity, "controller-test-page.png");
+            assertTrue(activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_BUTTON_A, false)));
+            assertTrue(activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_DPAD_DOWN, true)));
+            assertTrue(activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_DPAD_DOWN, false)));
+            assertEquals(activity.getString(R.string.controller_live_end), toggle.getText().toString());
+            assertTrue(toggle.hasFocus());
+            activity.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
+            assertFalse(activity.isFinishing());
+            assertEquals(activity.getString(R.string.controller_live_start), toggle.getText().toString());
+        }
+    }
+
+    @Test public void touchPreviewWithoutHardwareHasLiveButtonsAndAlwaysReleasesOnCancel() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        context.setTheme(R.style.AppTheme);
+        ControllerStudioCardView card = new ControllerStudioCardView(context);
+        for (int dp : new int[] {320, 720}) {
+            int width = Math.round(dp * context.getResources().getDisplayMetrics().density);
+            card.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            card.layout(0, 0, width, card.getMeasuredHeight());
+            Bitmap bitmap = Bitmap.createBitmap(width, card.getHeight(), Bitmap.Config.ARGB_8888);
+            try {
+                Canvas canvas = new Canvas(bitmap);
+                card.draw(canvas);
+                preview(bitmap, "controller-" + dp + ".png");
+                float scale = ReflectionHelpers.getField(card, "diagramScale");
+                float left = ReflectionHelpers.getField(card, "diagramLeft");
+                float top = ReflectionHelpers.getField(card, "diagramTop");
+                touch(card, MotionEvent.ACTION_DOWN, left + 241 * scale, top + 100 * scale);
+                assertTrue(card.getContentDescription().toString().contains(context.getString(R.string.controller_test_pressed, "A")));
+                touch(card, MotionEvent.ACTION_CANCEL, 0, 0);
+                assertTrue(card.getContentDescription().toString().contains(context.getString(R.string.controller_live_try)));
+                card.showUsb(ControllerPacket.A_FLAG | ControllerPacket.UP_FLAG | ControllerPacket.LB_FLAG,
+                        .68f, .43f, -.55f, -.78f, .4f, .85f);
+                bitmap.eraseColor(android.graphics.Color.TRANSPARENT);
+                card.draw(canvas);
+                preview(bitmap, "controller-live-" + dp + ".png");
+                card.clearInput();
+            } finally {
+                bitmap.recycle();
+            }
+        }
+    }
+
+    private static void touch(View view, int action, float x, float y) {
+        MotionEvent event = MotionEvent.obtain(1, 2, action, x, y, 0);
+        try {
+            assertTrue(view.dispatchTouchEvent(event));
+        } finally {
+            event.recycle();
+        }
+    }
+
+    private static void previewPage(android.app.Activity activity, String name) throws IOException {
+        if (System.getenv("NIGHTJAR_PREVIEW_OUTPUT") == null) return;
+        View root = activity.getWindow().getDecorView();
+        root.measure(View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(1600, View.MeasureSpec.EXACTLY));
+        root.layout(0, 0, 720, 1600);
+        Bitmap bitmap = Bitmap.createBitmap(720, 1600, Bitmap.Config.ARGB_8888);
+        try {
+            root.draw(new Canvas(bitmap));
+            preview(bitmap, name);
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    private static void preview(Bitmap bitmap, String name) throws IOException {
+        String directory = System.getenv("NIGHTJAR_PREVIEW_OUTPUT");
+        if (directory == null || directory.isEmpty()) return;
+        File output = new File(directory);
+        assertTrue(output.isDirectory() || output.mkdirs());
+        try (FileOutputStream stream = new FileOutputStream(new File(output, name))) {
+            assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream));
+        }
+    }
+}

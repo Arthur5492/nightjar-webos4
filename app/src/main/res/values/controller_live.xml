@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="controller_live_try">Press buttons or drag the sticks</string>
+    <string name="controller_live_edit">Tap a control to remap it</string>
+    <string name="controller_live_start">Test inputs</string>
+    <string name="controller_live_end">End test</string>
+    <string name="controller_live_capture">Navigation is paused. Hold B for one second or press Back to end the test.</string>
+</resources>

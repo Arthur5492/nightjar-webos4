@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="controller_live_try">ボタンを押すかスティックをドラッグ</string>
+    <string name="controller_live_edit">操作部をタップして割り当てを変更</string>
+    <string name="controller_live_start">入力テスト</string>
+    <string name="controller_live_end">テスト終了</string>
+    <string name="controller_live_capture">操作をテスト中です。B を 1 秒間長押しするか、戻るを押して終了します。</string>
+</resources>

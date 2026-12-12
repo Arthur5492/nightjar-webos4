@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="controller_live_try">Нажимайте кнопки или двигайте стики</string>
+    <string name="controller_live_edit">Коснитесь элемента для переназначения</string>
+    <string name="controller_live_start">Проверить ввод</string>
+    <string name="controller_live_end">Завершить тест</string>
+    <string name="controller_live_capture">Навигация приостановлена. Удерживайте B одну секунду или нажмите «Назад», чтобы завершить тест.</string>
+</resources>

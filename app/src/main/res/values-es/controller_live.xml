@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="controller_live_try">Pulsa botones o arrastra las palancas</string>
+    <string name="controller_live_edit">Toca un control para reasignarlo</string>
+    <string name="controller_live_start">Probar entradas</string>
+    <string name="controller_live_end">Finalizar prueba</string>
+    <string name="controller_live_capture">Navegación en pausa. Mantén B un segundo o pulsa Atrás para terminar la prueba.</string>
+</resources>

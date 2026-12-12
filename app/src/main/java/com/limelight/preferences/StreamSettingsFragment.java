@@ -69,7 +69,10 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
     private final android.hardware.input.InputManager.InputDeviceListener deviceListener =
             new android.hardware.input.InputManager.InputDeviceListener() {
                 @Override public void onInputDeviceAdded(int deviceId) { devicesChanged(); }
-                @Override public void onInputDeviceRemoved(int deviceId) { devicesChanged(); }
+                @Override public void onInputDeviceRemoved(int deviceId) {
+                    if (studioCard != null) studioCard.deviceRemoved(deviceId);
+                    devicesChanged();
+                }
                 @Override public void onInputDeviceChanged(int deviceId) { devicesChanged(); }
             };
 
@@ -132,10 +135,15 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         return StreamSettings.CONTROLLER_SECTION.equals(raw);
     }
 
+    com.limelight.ui.ControllerStudioCardView visibleStudio() {
+        return studioCard != null && isResumed() && studioCard.isShown() ? studioCard : null;
+    }
+
     private void syncStudioCard() {
         if (studioCard == null) return;
         boolean visible = wantsControllerStudio();
         if ((studioCard.getVisibility() == View.VISIBLE) != visible) {
+            if (!visible) studioCard.clearInput();
             studioCard.setVisibility(visible ? View.VISIBLE : View.GONE);
             studioCard.requestLayout();
         }
@@ -385,6 +393,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
 
     @Override
     public void onPause() {
+        if (studioCard != null) studioCard.clearInput();
         getPreferenceManager().getSharedPreferences().unregisterOnSharedPreferenceChangeListener(summaryUpdater);
         android.hardware.input.InputManager input = (android.hardware.input.InputManager)
                 getActivity().getSystemService(Context.INPUT_SERVICE);

@@ -11,6 +11,8 @@ import android.preference.PreferenceManager;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.util.AttributeSet;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 
 import androidx.core.content.ContextCompat;
@@ -18,6 +20,9 @@ import androidx.core.graphics.ColorUtils;
 
 import com.google.android.material.color.MaterialColors;
 import com.limelight.R;
+import com.limelight.binding.input.ControllerAxisMap;
+import com.limelight.binding.input.ControllerTestModel;
+import com.limelight.nvstream.input.ControllerPacket;
 
 /**
  * Visual Controller Studio header card for the Controller and Controls settings screens,
@@ -54,12 +59,207 @@ public final class ControllerStudioCardView extends View {
     private boolean motionEnabled;
     private boolean touchpadAsMouse;
 
+    private final ControllerStudioInput input;
+    private static final int[] FACE_KEYS = {KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_B,
+            KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_X};
+    private static final int[] SWAPPED_KEYS = {KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_A,
+            KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_Y};
+    private static final int[] DIRECTIONS = {KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT};
+    private static final int[] DX = {0, 1, 0, -1}, DY = {-1, 0, 1, 0};
+    private static final String[] ARROWS = {"↑", "→", "↓", "←"};
+    private static final String[] FACE = {"Y", "B", "A", "X"}, SWAPPED = {"X", "A", "B", "Y"};
+    private static final String[] PERCENT = new String[101];
+    static {
+        for (int i = 0; i <= 100; i++) PERCENT[i] = i + "%";
+    }
+    private float diagramScale, diagramLeft, diagramTop;
+    private int touched, pointer = -1;
+    private float tx, ty, downX, downY;
+    private boolean dragged;
+    private java.util.function.IntConsumer editControl, buttonsChanged;
+
+    public void setOnButtonsChanged(java.util.function.IntConsumer listener) {
+        buttonsChanged = listener;
+        listener.accept(input.output.buttons);
+    }
+    private String[] badges;
+    private int hint;
+    private String caption;
+    private int lastButtons = -1;
+
+    public void setEditor(java.util.function.IntConsumer editor) {
+        editControl = editor;
+        updateInput();
+    }
+
+    /** The settings screen only observes. The tester owns any navigation it suppresses. */
+    public void observe(KeyEvent event) {
+        if (input.key(event)) updateInput();
+    }
+
+    public void observe(MotionEvent event) {
+        if (input.move(event)) updateInput();
+    }
+
+    public void showUsb(int buttons, float lx, float ly, float rx, float ry, float lt, float rt) {
+        input.usb(buttons, lx, ly, rx, ry, lt, rt);
+        updateInput();
+    }
+
+    public void showMappings(String deviceKey) {
+        input.reload(deviceKey);
+        updateInput();
+    }
+
+    public void deviceRemoved(int id) {
+        input.removed(id);
+        updateInput();
+    }
+
+    public void clearInput() {
+        pointer = -1;
+        touched = 0;
+        input.reset();
+        updateInput();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        clearInput();
+        super.onDetachedFromWindow();
+    }
+
+    private void updateInput() {
+        input.update(stickDeadzonePercent, stickOuterDeadzonePercent, triggerDeadzonePercent,
+                swapFaceButtons, touched, tx, ty);
+        int nextHint = editControl == null ? R.string.controller_live_try : R.string.controller_live_edit;
+        int flags = input.output.buttons;
+        if (nextHint != hint || lastButtons != flags) {
+            hint = nextHint;
+            if (flags != lastButtons && buttonsChanged != null) buttonsChanged.accept(flags);
+            lastButtons = flags;
+            StringBuilder pressed = new StringBuilder();
+            for (int flag : ControllerTestModel.BUTTONS) {
+                if ((flag & flags) == 0) continue;
+                if (pressed.length() > 0) pressed.append(" · ");
+                pressed.append(buttonName(getContext(), flag));
+            }
+            caption = pressed.length() == 0 ? getResources().getString(hint)
+                    : getResources().getString(R.string.controller_test_pressed, pressed);
+            updateAccessibilitySummary();
+        }
+        postInvalidateOnAnimation();
+    }
+
+    private int hit(float x, float y) {
+        if (y < 0 || y > 164 || x < 0 || x > 300) return 0;
+        if (y <= 41 && Math.abs(x - 150) > 24 && Math.abs(x - 150) < 112) {
+            if (y <= 21) return x < 150 ? KeyEvent.KEYCODE_BUTTON_L2 : KeyEvent.KEYCODE_BUTTON_R2;
+            return x < 150 ? KeyEvent.KEYCODE_BUTTON_L1 : KeyEvent.KEYCODE_BUTTON_R1;
+        }
+        if (Math.hypot(x - 61, y - 79) <= 30) return KeyEvent.KEYCODE_BUTTON_THUMBL;
+        if (Math.hypot(x - 193, y - 113) <= 26) return KeyEvent.KEYCODE_BUTTON_THUMBR;
+        if (Math.hypot(x - 107, y - 115) <= 32) return DIRECTIONS[direction(x - 107, y - 115)];
+        if (Math.hypot(x - 243, y - 87) <= 38) return FACE_KEYS[direction(x - 243, y - 87)];
+        if (y >= 46 && y <= 81 && x >= 103 && x <= 197) {
+            if (x < 135) return KeyEvent.KEYCODE_BUTTON_SELECT;
+            return x < 165 ? KeyEvent.KEYCODE_BUTTON_MODE : KeyEvent.KEYCODE_BUTTON_START;
+        }
+        return 0;
+    }
+
+    private static int direction(float x, float y) {
+        return Math.abs(x) > Math.abs(y) ? (x > 0 ? 1 : 3) : (y > 0 ? 2 : 0);
+    }
+
+    @Override public boolean onTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN && diagramScale > 0) {
+            downX = event.getX();
+            downY = event.getY();
+            touched = hit((downX - diagramLeft) / diagramScale, (downY - diagramTop) / diagramScale);
+            if (touched == 0) return super.onTouchEvent(event);
+            pointer = event.getPointerId(0);
+            dragged = false;
+            if (analogTouch() && getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+        }
+        if (pointer == -1) return super.onTouchEvent(event);
+        int index = event.findPointerIndex(pointer);
+        boolean cancel = action == MotionEvent.ACTION_CANCEL || index == -1;
+        if (!cancel) {
+            float x = (event.getX(index) - diagramLeft) / diagramScale;
+            float y = (event.getY(index) - diagramTop) / diagramScale;
+            dragged |= Math.hypot(event.getX(index) - downX, event.getY(index) - downY) >
+                    android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop();
+            if (touched == KeyEvent.KEYCODE_BUTTON_L2 || touched == KeyEvent.KEYCODE_BUTTON_R2) {
+                tx = Math.max(0, Math.min(1, (x - (touched == KeyEvent.KEYCODE_BUTTON_L2 ? 48 : 174)) / 78));
+            } else {
+                boolean left = touched == KeyEvent.KEYCODE_BUTTON_THUMBL;
+                tx = (x - (left ? 61 : 193)) / 23;
+                ty = (y - (left ? 79 : 113)) / 23;
+                float length = Math.max(1, (float) Math.hypot(tx, ty));
+                tx /= length;
+                ty /= length;
+            }
+        }
+        if (cancel || action == MotionEvent.ACTION_UP ||
+                (action == MotionEvent.ACTION_POINTER_UP && event.getActionIndex() == index)) {
+            int control = touched;
+            touched = 0;
+            pointer = -1;
+            if (!cancel && !dragged && editControl != null) {
+                performClick();
+                editControl.accept(control);
+            }
+        }
+        updateInput();
+        return true;
+    }
+
+    @Override public boolean performClick() {
+        return super.performClick();
+    }
+
+    private boolean analogTouch() {
+        return touched == KeyEvent.KEYCODE_BUTTON_THUMBL || touched == KeyEvent.KEYCODE_BUTTON_THUMBR ||
+                touched == KeyEvent.KEYCODE_BUTTON_L2 || touched == KeyEvent.KEYCODE_BUTTON_R2;
+    }
+
+    public static String buttonName(Context context, int flag) {
+        switch (flag) {
+            case ControllerPacket.A_FLAG: return "A";
+            case ControllerPacket.B_FLAG: return "B";
+            case ControllerPacket.X_FLAG: return "X";
+            case ControllerPacket.Y_FLAG: return "Y";
+            case ControllerPacket.LB_FLAG: return "LB";
+            case ControllerPacket.RB_FLAG: return "RB";
+            case ControllerTestModel.LT_FLAG: return "LT";
+            case ControllerTestModel.RT_FLAG: return "RT";
+            case ControllerPacket.LS_CLK_FLAG: return "LS";
+            case ControllerPacket.RS_CLK_FLAG: return "RS";
+            case ControllerPacket.BACK_FLAG: return context.getString(R.string.controller_button_select);
+            case ControllerPacket.PLAY_FLAG: return context.getString(R.string.controller_button_start);
+            case ControllerPacket.SPECIAL_BUTTON_FLAG: return context.getString(R.string.controller_button_guide);
+            case ControllerPacket.UP_FLAG: return "↑";
+            case ControllerPacket.DOWN_FLAG: return "↓";
+            case ControllerPacket.LEFT_FLAG: return "←";
+            case ControllerPacket.RIGHT_FLAG: return "→";
+            case ControllerPacket.TOUCHPAD_FLAG: return context.getString(R.string.controller_test_touchpad);
+            case ControllerPacket.MISC_FLAG: return context.getString(R.string.controller_test_misc);
+            case ControllerPacket.PADDLE1_FLAG: return "P1";
+            case ControllerPacket.PADDLE2_FLAG: return "P2";
+            case ControllerPacket.PADDLE3_FLAG: return "P3";
+            default: return "P4";
+        }
+    }
+
     public ControllerStudioCardView(Context context) {
         this(context, null);
     }
 
     public ControllerStudioCardView(Context context, AttributeSet attrs) {
         super(context, attrs);
+        input = new ControllerStudioInput(context);
         dp = context.getResources().getDisplayMetrics().density;
         sp = context.getResources().getDisplayMetrics().scaledDensity;
         strokePaint.setStyle(Paint.Style.STROKE);
@@ -84,7 +284,14 @@ public final class ControllerStudioCardView extends View {
         motionEnabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
                 && prefs.getBoolean(PREF_MOTION, Build.VERSION.SDK_INT != Build.VERSION_CODES.S);
         touchpadAsMouse = prefs.getBoolean(PREF_TOUCHPAD_MOUSE, false);
-        updateAccessibilitySummary();
+        String order = swapFaceButtons ? "B·A·Y·X" : "A·B·X·Y";
+        String touchpad = getResources().getString(R.string.controller_studio_touchpad);
+        badges = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                ? new String[] {order, getResources().getString(R.string.controller_studio_gyro), touchpad}
+                : new String[] {order, touchpad};
+        lastButtons = -1;
+        input.reload();
+        updateInput();
         requestLayout();
         invalidate();
     }
@@ -197,7 +404,7 @@ public final class ControllerStudioCardView extends View {
             summary += ", " + getResources().getString(R.string.title_seekbar_stick_outer_deadzone)
                     + " " + stickOuterDeadzonePercent + "%";
         }
-        setContentDescription(summary);
+        setContentDescription(caption + ". " + summary);
     }
 
     /**
@@ -230,8 +437,8 @@ public final class ControllerStudioCardView extends View {
         boolean wide = width >= Math.round(520 * dp);
         boolean tv = ControlCenterCards.television(getContext());
         float fontScale = Math.max(1f, getResources().getConfiguration().fontScale);
-        float base = wide ? 196f : 284f;
-        float scaled = base * (tv ? 1.25f : 1f) + (fontScale - 1f) * (wide ? 44f : 64f);
+        float base = wide ? 264f : 376f;
+        float scaled = base * (tv ? 1.25f : 1f) + (fontScale - 1f) * (wide ? 80f : 104f);
         int desiredHeight = Math.round(scaled * dp);
         setMeasuredDimension(width, resolveSize(desiredHeight, heightMeasureSpec));
     }
@@ -276,18 +483,26 @@ public final class ControllerStudioCardView extends View {
         canvas.drawRoundRect(cardRect, radius, radius, strokePaint);
 
         float innerPad = 14 * dp;
+        textPaint.setTextSize(13 * sp);
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        textPaint.setColor(lastButtons == 0 ? ink : accentInk);
+        float captionY = cardRect.top + innerPad - textPaint.ascent();
+        float contentTop = captionY + textPaint.descent() + 8 * dp;
+        String line = TextUtils.ellipsize(caption, textPaint, Math.max(0, cardRect.width() - 2 * innerPad),
+                TextUtils.TruncateAt.END).toString();
+        canvas.drawText(line, cardRect.left + innerPad, captionY, textPaint);
         boolean wide = cardRect.width() >= 500 * dp;
         int dividerColor = highContrast ? rim : ColorUtils.setAlphaComponent(ink, 0x16);
         if (wide) {
             float split = cardRect.left + cardRect.width() * 0.54f;
-            padRect.set(cardRect.left + innerPad, cardRect.top + innerPad, split - 8 * dp, cardRect.bottom - innerPad);
-            chartRect.set(split + 10 * dp, cardRect.top + innerPad, cardRect.right - innerPad, cardRect.bottom - innerPad);
+            padRect.set(cardRect.left + innerPad, contentTop, split - 8 * dp, cardRect.bottom - innerPad);
+            chartRect.set(split + 10 * dp, contentTop, cardRect.right - innerPad, cardRect.bottom - innerPad);
             strokePaint.setStrokeWidth(highContrast ? 1.5f * dp : dp);
             strokePaint.setColor(dividerColor);
-            canvas.drawLine(split, cardRect.top + innerPad, split, cardRect.bottom - innerPad, strokePaint);
+            canvas.drawLine(split, contentTop, split, cardRect.bottom - innerPad, strokePaint);
         } else {
-            float midY = cardRect.top + cardRect.height() * 0.54f;
-            padRect.set(cardRect.left + innerPad, cardRect.top + innerPad, cardRect.right - innerPad, midY - 6 * dp);
+            float midY = contentTop + (cardRect.bottom - contentTop) * 0.62f;
+            padRect.set(cardRect.left + innerPad, contentTop, cardRect.right - innerPad, midY - 6 * dp);
             chartRect.set(cardRect.left + innerPad, midY + 6 * dp, cardRect.right - innerPad, cardRect.bottom - innerPad);
             strokePaint.setStrokeWidth(highContrast ? 1.5f * dp : dp);
             strokePaint.setColor(dividerColor);
@@ -304,20 +519,7 @@ public final class ControllerStudioCardView extends View {
         float badgeH = Math.max(20f * dp, 16f * dp * fontScale);
         float badgeGap = 6 * dp;
         float rowGap = 4 * dp;
-        String[] badgeLabels = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                ? new String[] {
-                        swapFaceButtons ? "B·A·Y·X" : "A·B·X·Y",
-                        getResources().getString(R.string.controller_studio_gyro),
-                        getResources().getString(R.string.controller_studio_touchpad),
-                }
-                : new String[] {
-                        swapFaceButtons ? "B·A·Y·X" : "A·B·X·Y",
-                        getResources().getString(R.string.controller_studio_touchpad),
-                };
-        boolean[] badgeStates = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                ? new boolean[] {swapFaceButtons, motionEnabled, touchpadAsMouse}
-                : new boolean[] {swapFaceButtons, touchpadAsMouse};
-
+        String[] badgeLabels = badges;
         textPaint.setTextSize(10.5f * sp);
         int badgeRows = 1;
         float probeX = area.left;
@@ -330,96 +532,54 @@ public final class ControllerStudioCardView extends View {
             probeX += w + badgeGap;
         }
         float badgeBlockH = badgeRows * badgeH + (badgeRows - 1) * rowGap;
-        float diagramBottom = area.bottom - badgeBlockH - 6 * dp;
-        float cx = area.centerX();
-        float cy = (area.top + diagramBottom) * 0.52f;
-        float hw = Math.min(area.width() * 0.44f, (diagramBottom - area.top) * 0.86f);
-        float hh = hw * 0.58f;
+        float diagramBottom = area.bottom - badgeBlockH - 5 * dp;
+        diagramScale = Math.min(area.width() / 300f, (diagramBottom - area.top) / 164f);
+        diagramLeft = area.centerX() - 150 * diagramScale;
+        diagramTop = (area.top + diagramBottom) * .5f - 82 * diagramScale;
+        if (diagramScale <= 0) return;
+        int saved = canvas.save();
+        canvas.translate(diagramLeft, diagramTop);
+        canvas.scale(diagramScale, diagramScale);
+        ControllerAxisMap.Report state = input.output;
+        int edge = highContrast ? ink : ColorUtils.setAlphaComponent(ink, 0x68);
+        int face = highContrast ? 0xFF000000 : ColorUtils.setAlphaComponent(ink, 0x14);
 
-        // Triggers (LT / RT) above shoulders, tinted with trigger deadzone fill.
-        float trigW = hw * 0.34f;
-        float trigH = hh * 0.22f;
-        for (int side : new int[] {-1, 1}) {
-            float tx = cx + side * hw * 0.54f;
-            float ty = cy - hh * 0.90f;
-            pillRect.set(tx - trigW / 2f, ty - trigH / 2f, tx + trigW / 2f, ty + trigH / 2f);
-            fillPaint.setColor(highContrast ? 0xFF000000 : ColorUtils.setAlphaComponent(moon, 0x26));
-            canvas.drawRoundRect(pillRect, 5 * dp, 5 * dp, fillPaint);
-            strokePaint.setStrokeWidth((highContrast ? 1.75f : 1.25f) * dp);
-            strokePaint.setColor(highContrast ? accentInk : ColorUtils.setAlphaComponent(moon, 0xB8));
-            canvas.drawRoundRect(pillRect, 5 * dp, 5 * dp, strokePaint);
-        }
-
-        // Ergonomic controller shell silhouette.
         bodyPath.reset();
-        bodyPath.moveTo(cx - hw * 0.58f, cy - hh * 0.72f);
-        bodyPath.lineTo(cx + hw * 0.58f, cy - hh * 0.72f);
-        bodyPath.quadTo(cx + hw * 0.96f, cy - hh * 0.68f, cx + hw, cy - hh * 0.05f);
-        bodyPath.quadTo(cx + hw * 1.02f, cy + hh * 0.88f, cx + hw * 0.68f, cy + hh * 0.92f);
-        bodyPath.quadTo(cx + hw * 0.46f, cy + hh * 0.92f, cx + hw * 0.34f, cy + hh * 0.42f);
-        bodyPath.lineTo(cx - hw * 0.34f, cy + hh * 0.42f);
-        bodyPath.quadTo(cx - hw * 0.46f, cy + hh * 0.92f, cx - hw * 0.68f, cy + hh * 0.92f);
-        bodyPath.quadTo(cx - hw * 1.02f, cy + hh * 0.88f, cx - hw, cy - hh * 0.05f);
-        bodyPath.quadTo(cx - hw * 0.96f, cy - hh * 0.68f, cx - hw * 0.58f, cy - hh * 0.72f);
+        bodyPath.moveTo(64, 46);
+        bodyPath.lineTo(236, 46);
+        bodyPath.cubicTo(281, 46, 300, 103, 290, 143);
+        bodyPath.cubicTo(282, 176, 251, 157, 226, 146);
+        bodyPath.lineTo(74, 146);
+        bodyPath.cubicTo(49, 157, 18, 176, 10, 143);
+        bodyPath.cubicTo(0, 103, 19, 46, 64, 46);
         bodyPath.close();
-
-        fillPaint.setColor(highContrast ? 0xFF000000 : ColorUtils.setAlphaComponent(ink, 0x0D));
+        fillPaint.setColor(face);
         canvas.drawPath(bodyPath, fillPaint);
-        strokePaint.setStrokeWidth((highContrast ? 2f : 1.5f) * dp);
-        strokePaint.setColor(highContrast ? ink : ColorUtils.setAlphaComponent(ink, 0x58));
+        strokePaint.setColor(edge);
+        strokePaint.setStrokeWidth(highContrast ? 2 : 1.4f);
         canvas.drawPath(bodyPath, strokePaint);
 
-        // Central touchpad slab.
-        float padW = hw * 0.42f;
-        float padH = hh * 0.34f;
-        pillRect.set(cx - padW / 2f, cy - hh * 0.58f, cx + padW / 2f, cy - hh * 0.58f + padH);
-        fillPaint.setColor(highContrast ? 0xFF000000
-                : touchpadAsMouse ? ColorUtils.setAlphaComponent(moon, 0x2E) : ColorUtils.setAlphaComponent(ink, 0x12));
-        canvas.drawRoundRect(pillRect, 4 * dp, 4 * dp, fillPaint);
-        strokePaint.setStrokeWidth((highContrast ? 1.5f : 1f) * dp);
-        strokePaint.setColor(touchpadAsMouse ? accentInk
-                : highContrast ? ink : ColorUtils.setAlphaComponent(ink, 0x42));
-        canvas.drawRoundRect(pillRect, 4 * dp, 4 * dp, strokePaint);
+        drawTrigger(canvas, 48, "LT", state.lt & 255, ink, edge, accentInk);
+        drawTrigger(canvas, 174, "RT", state.rt & 255, ink, edge, accentInk);
+        drawKey(canvas, 87, 32, 36, 9, "LB", KeyEvent.KEYCODE_BUTTON_L1, ink, face, edge, moon, onMoon);
+        drawKey(canvas, 213, 32, 36, 9, "RB", KeyEvent.KEYCODE_BUTTON_R1, ink, face, edge, moon, onMoon);
+        drawKey(canvas, 119, 63, 11, 9, "−", KeyEvent.KEYCODE_BUTTON_SELECT, ink, face, edge, moon, onMoon);
+        drawKey(canvas, 150, 63, 12, 12, "◆", KeyEvent.KEYCODE_BUTTON_MODE, ink, face, edge, moon, onMoon);
+        drawKey(canvas, 181, 63, 11, 9, "+", KeyEvent.KEYCODE_BUTTON_START, ink, face, edge, moon, onMoon);
 
-        // Left stick (upper-left) & Right stick (lower-right) with live deadzone ring.
-        float stickR = hh * 0.28f;
         float dzShare = stickRingShare(Math.abs(stickDeadzonePercent) / 100f);
-        drawStickWell(canvas, cx - hw * 0.52f, cy - hh * 0.22f, stickR, dzShare, ink, moon, accentInk, highContrast);
-        drawStickWell(canvas, cx + hw * 0.26f, cy + hh * 0.08f, stickR * 0.92f, dzShare, ink, moon, accentInk, highContrast);
-
-        // D-pad cross (lower-left).
-        float dpadX = cx - hw * 0.26f;
-        float dpadY = cy + hh * 0.08f;
-        float arm = hh * 0.17f;
-        strokePaint.setStrokeWidth(hh * 0.12f);
-        strokePaint.setColor(highContrast ? ink : ColorUtils.setAlphaComponent(ink, 0x66));
-        canvas.drawLine(dpadX - arm, dpadY, dpadX + arm, dpadY, strokePaint);
-        canvas.drawLine(dpadX, dpadY - arm, dpadX, dpadY + arm, strokePaint);
-
-        // Face buttons cluster (upper-right) showing Xbox (A bottom) vs Nintendo (B bottom).
-        float fx = cx + hw * 0.54f;
-        float fy = cy - hh * 0.22f;
-        float spread = hh * 0.20f;
-        float btnR = Math.max(3.5f * dp, hh * 0.095f);
-        String[] glyphs = swapFaceButtons ? new String[] {"X", "A", "B", "Y"} : new String[] {"Y", "B", "A", "X"};
-        float[][] offsets = {{0, -spread}, {spread, 0}, {0, spread}, {-spread, 0}};
-        textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setTextSize(Math.max(7.5f * sp, btnR * 1.15f));
+        drawStickWell(canvas, 61, 79, 26, dzShare, ink, moon, accentInk, highContrast);
+        drawStickWell(canvas, 193, 113, 23, dzShare, ink, moon, accentInk, highContrast);
+        drawStick(canvas, 61, 79, 26, state.lx, state.ly, ControllerPacket.LS_CLK_FLAG, ink, accentInk);
+        drawStick(canvas, 193, 113, 23, state.rx, state.ry, ControllerPacket.RS_CLK_FLAG, ink, accentInk);
         for (int i = 0; i < 4; i++) {
-            float bx = fx + offsets[i][0];
-            float by = fy + offsets[i][1];
-            boolean primary = i == 2;
-            fillPaint.setColor(primary ? moon : highContrast ? 0xFF000000 : ColorUtils.setAlphaComponent(ink, 0x22));
-            canvas.drawCircle(bx, by, btnR, fillPaint);
-            if (highContrast && !primary) {
-                strokePaint.setStrokeWidth(1.25f * dp);
-                strokePaint.setColor(ink);
-                canvas.drawCircle(bx, by, btnR, strokePaint);
-            }
-            textPaint.setColor(primary ? onMoon : ink);
-            float ty = by - (textPaint.ascent() + textPaint.descent()) * 0.5f;
-            canvas.drawText(glyphs[i], bx, ty, textPaint);
+            drawKey(canvas, 107 + DX[i] * 18, 115 + DY[i] * 18, 8, 8, ARROWS[i], DIRECTIONS[i],
+                    ink, face, edge, moon, onMoon);
+            drawKey(canvas, 243 + DX[i] * 22, 87 + DY[i] * 22, 12, 12,
+                    (swapFaceButtons ? SWAPPED : FACE)[i], (swapFaceButtons ? SWAPPED_KEYS : FACE_KEYS)[i],
+                    ink, face, edge, moon, onMoon);
         }
+        canvas.restoreToCount(saved);
 
         // Studio capability pills along the bottom of the diagram pane (wrapping cleanly when needed).
         float py = area.bottom - badgeBlockH;
@@ -434,8 +594,53 @@ public final class ControllerStudioCardView extends View {
                 px = area.left;
                 py += badgeH + rowGap;
             }
-            px = drawBadge(canvas, px, py, w, badgeH, fitted, badgeStates[i], ink, muted, moon, accentInk, highContrast)
+            px = drawBadge(canvas, px, py, w, badgeH, fitted, (i == 0 ? swapFaceButtons : i == badgeLabels.length - 1 ? touchpadAsMouse : motionEnabled), ink, muted, moon, accentInk, highContrast)
                     + badgeGap;
+        }
+    }
+
+    private void drawKey(Canvas canvas, float x, float y, float w, float h, String label, int key,
+                         int ink, int fill, int edge, int moon, int onMoon) {
+        boolean active = (input.output.buttons & ControllerTestModel.buttonFlag(key)) != 0;
+        pillRect.set(x - w, y - h, x + w, y + h);
+        fillPaint.setColor(active ? moon : fill);
+        float radius = key >= KeyEvent.KEYCODE_DPAD_UP && key <= KeyEvent.KEYCODE_DPAD_RIGHT ? 4 : h;
+        canvas.drawRoundRect(pillRect, radius, radius, fillPaint);
+        strokePaint.setColor(active ? moon : edge);
+        strokePaint.setStrokeWidth(active ? 3f : 1.2f);
+        canvas.drawRoundRect(pillRect, radius, radius, strokePaint);
+        textPaint.setTextSize(h >= 12 ? 14 : 12);
+        textPaint.setColor(active ? onMoon : ink);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        canvas.drawText(label, x, y - (textPaint.ascent() + textPaint.descent()) * .5f, textPaint);
+    }
+
+    private void drawStick(Canvas canvas, float cx, float cy, float r, short x, short y, int button,
+                           int ink, int accent) {
+        float magnitude = Math.max(32767, (float) Math.hypot(x, y));
+        float dx = (r - 5) * x / magnitude, dy = -(r - 5) * y / magnitude;
+        boolean down = (input.output.buttons & button) != 0;
+        strokePaint.setColor(accent);
+        strokePaint.setStrokeWidth(2);
+        canvas.drawLine(cx, cy, cx + dx, cy + dy, strokePaint);
+        fillPaint.setColor(x != 0 || y != 0 || down ? accent : ink);
+        canvas.drawCircle(cx + dx, cy + dy, down ? 7 : 4.5f, fillPaint);
+        if (down) canvas.drawCircle(cx, cy, r + 2, strokePaint);
+    }
+
+    private void drawTrigger(Canvas canvas, float x, String name, int value, int ink, int edge, int accent) {
+        textPaint.setTextSize(12);
+        textPaint.setColor(ink);
+        textPaint.setTextAlign(Paint.Align.LEFT);
+        canvas.drawText(name, x, 12, textPaint);
+        textPaint.setTextAlign(Paint.Align.RIGHT);
+        canvas.drawText(PERCENT[Math.round(value * 100f / 255)], x + 78, 12, textPaint);
+        strokePaint.setStrokeWidth(4);
+        strokePaint.setColor(edge);
+        canvas.drawLine(x, 18, x + 78, 18, strokePaint);
+        if (value > 0) {
+            strokePaint.setColor(accent);
+            canvas.drawLine(x, 18, x + 78 * value / 255f, 18, strokePaint);
         }
     }
 
@@ -443,16 +648,16 @@ public final class ControllerStudioCardView extends View {
                                int ink, int moon, int accentInk, boolean highContrast) {
         fillPaint.setColor(highContrast ? 0xFF000000 : ColorUtils.setAlphaComponent(ink, 0x14));
         canvas.drawCircle(cx, cy, r, fillPaint);
-        strokePaint.setStrokeWidth((highContrast ? 1.6f : 1.2f) * dp);
+        strokePaint.setStrokeWidth(highContrast ? 1.6f : 1.2f);
         strokePaint.setColor(highContrast ? ink : ColorUtils.setAlphaComponent(ink, 0x52));
         canvas.drawCircle(cx, cy, r, strokePaint);
-        float innerStroke = (highContrast ? 1.75f : 1.25f) * dp;
-        float outerStroke = (highContrast ? 1.5f : 1.1f) * dp;
+        float innerStroke = highContrast ? 1.75f : 1.25f;
+        float outerStroke = highContrast ? 1.5f : 1.1f;
         float dzR = r * dzShare;
         float outerR = 0f;
         if (stickOuterDeadzonePercent > 0) {
             outerR = r * stickRingShare(1f - stickOuterDeadzonePercent / 100f);
-            float strokeGap = (innerStroke + outerStroke) * 0.5f + dp;
+            float strokeGap = (innerStroke + outerStroke) * 0.5f + 1;
             dzR = Math.min(dzR, Math.max(0f, outerR - strokeGap));
         }
         if (!highContrast) {
@@ -613,6 +818,18 @@ public final class ControllerStudioCardView extends View {
         canvas.drawCircle(kneeX, kneeY, 3.4f * dp, fillPaint);
         if (stickOuterDeadzonePercent > 0) {
             canvas.drawCircle(outerX, plotTop, 3.4f * dp, fillPaint);
+        }
+        float travel = input.stickTravel;
+        if (travel > 0) {
+            float px = plotLeft + plotW * travel;
+            float py = plotBottom - plotH * stickOutput(travel, stickDeadzonePercent, stickOuterDeadzonePercent);
+            strokePaint.setColor(accentInk);
+            strokePaint.setStrokeWidth(1.6f * dp);
+            canvas.drawLine(px, plotBottom, px, py, strokePaint);
+            fillPaint.setColor(ink);
+            canvas.drawCircle(px, py, 6 * dp, fillPaint);
+            fillPaint.setColor(accentInk);
+            canvas.drawCircle(px, py, 4 * dp, fillPaint);
         }
         canvas.restoreToCount(saved);
 

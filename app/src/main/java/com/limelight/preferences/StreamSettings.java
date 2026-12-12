@@ -540,8 +540,24 @@ public class StreamSettings extends NightjarActivity {
         nav.navigateBack();
     }
 
+    private com.limelight.ui.ControllerStudioCardView visibleStudio() {
+        android.app.Fragment page = getFragmentManager().findFragmentById(R.id.stream_settings);
+        return page instanceof StreamSettingsFragment ? ((StreamSettingsFragment) page).visibleStudio() : null;
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
+        if (event.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)) {
+            com.limelight.ui.ControllerStudioCardView card = visibleStudio();
+            if (card != null) card.observe(event);
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        com.limelight.ui.ControllerStudioCardView card = visibleStudio();
+        if (card != null) card.observe(event);
         if (nav.handlePaneKeyBeforeSuper(event)) return true;
         if (super.dispatchKeyEvent(event)) return true;
         return nav.handlePaneKeyAfterSuper(event);
