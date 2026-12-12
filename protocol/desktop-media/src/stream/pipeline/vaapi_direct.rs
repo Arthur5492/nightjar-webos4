@@ -11,11 +11,12 @@
 //!
 //! Differences from `v4l2_direct`, by the session's contract: decode is synchronous
 //! (one access unit in, its picture out — there is no OUTPUT-queue FIFO to
-//! attribute), and HLG is refused per access unit here: a parsed VUI transfer of
-//! 18 (ARIB STD-B67) returns the sticky `Err` instead of riding the picture's
-//! meta, so this rung never presents an HLG picture it has not verified. Every
-//! other transfer (PQ, SDR, unspecified) propagates through `meta_color_trc` as
-//! the other rungs do. A same-size parameter change flushes the session
+//! attribute). Colour transfers propagate exactly as the other rungs carry them:
+//! every parsed VUI transfer (HLG 18/ARIB STD-B67, PQ, SDR, unspecified) rides the
+//! picture's meta through `meta_color_trc`, so an HLG picture reaches the
+//! presenter's HLG route (`native_picture_route` -> `HlgImported`, as on
+//! `v4l2_direct`) instead of being refused here. A same-size parameter change
+//! flushes the session
 //! (`Session::flush`: context destroyed/recreated); a coded-size change on a
 //! keyframe access unit drops the session and parser state, rebuilds fresh, and
 //! retries that access unit exactly once — leased surfaces from the old session
@@ -52,21 +53,12 @@ use crate::native_decode::{Codec, HevcParser, Parser};
 const SILENT_STALL_US: u64 = 1_500_000;
 
 /// The `color_trc` a VA-API picture's meta carries for its parsed VUI transfer
-/// (mirroring the V4L2 rung): the signalled value, or 0 (unspecified) when the
-/// bitstream describes no colour. HLG (18) never reaches a meta on this rung —
-/// [`hlg_refused`] rejects the access unit first — but the mapper stays total.
+/// (mirroring the V4L2 rung): the signalled value — 18 for HLG (ARIB STD-B67),
+/// so the presenter's HLG route (`hdr && color_trc == TRC_HLG`) fires — or 0
+/// (unspecified) when the bitstream describes no colour.
 #[allow(dead_code)]
 pub(super) fn meta_color_trc(transfer: Option<u32>) -> i32 {
     transfer.map_or(0, |t| t as i32)
-}
-
-/// Whether an access unit's parsed transfer is HLG (18, ARIB STD-B67): this rung
-/// refuses it per access unit (the sticky `Err` in `submit_frame_linux`), unlike
-/// the Vulkan/V4L2 rungs whose presenters route HLG pictures. Pure so the refusal
-/// decision tests on any host.
-#[allow(dead_code)]
-pub(super) fn hlg_refused(transfer: Option<u32>) -> bool {
-    transfer == Some(18)
 }
 
 /// Arms the silent-stall clock unless it is already armed: the first submit that
@@ -182,7 +174,7 @@ enum Parsed {
 /// The parsed access unit's signalled transfer characteristics, when its colour
 /// description is present: the rung's only colour-transfer source (the negotiated
 /// `VideoSetup` carries none), carried into each picture's meta at queue time
-/// (`meta_color_trc`) and driving the per-AU HLG refusal (`hlg_refused`).
+/// (`meta_color_trc`) — HLG (18) included, so the presenter's HLG route fires.
 #[cfg(target_os = "linux")]
 fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
     match parsed {
@@ -382,20 +374,10 @@ impl VaapiDirect {
                 }
             };
             let transfer = parsed_transfer_characteristics(&parsed);
-            if hlg_refused(transfer) {
-                // Per-access-unit HLG refusal (see the module header): this rung
-                // does not present HLG transfers it has not verified, so the
-                // stream falls back to FFmpeg stickily instead of decoding HLG
-                // through the VA-API path.
-                self.shared
-                    .counters
-                    .decode_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(
-                    "native VA-API refuses HLG (transfer 18) on this rung; falling back to FFmpeg"
-                        .to_owned(),
-                );
-            }
+            // HLG (transfer 18) is accepted here, as on the V4L2 rung: the
+            // parsed transfer rides each picture's meta at queue time via
+            // `meta_color_trc`, where the presenter's HLG route
+            // (`hdr && color_trc == TRC_HLG`) draws it.
             // 8-bit 4:2:0 only: the rung admits nothing else (the EGL importer takes
             // NV12 layers and the session opens 8-bit only), so a stream outside
             // that shape parsed here refuses visibly and is never copied through
@@ -594,8 +576,8 @@ impl VaapiDirect {
                 } else {
                     1
                 },
-                // The AU's parsed VUI transfer, as the other rungs carry it; HLG
-                // (18) was refused above, so it never reaches a meta here.
+                // The AU's parsed VUI transfer (18 for HLG), so the presenter's
+                // HLG route can fire; undescribed reads as 0.
                 color_trc: meta_color_trc(transfer),
                 centred_chroma: false,
                 hdr10_plus_peak: sei.hdr10_plus_peak,
@@ -777,7 +759,15 @@ mod tests {
     }
 
     #[test]
-    fn meta_color_trc_carries_the_parsed_transfer() {
+    fn meta_color_trc_carries_the_parsed_transfer_including_hlg() {
+        // HLG is accepted on this rung and carried as 18 so the presenter's
+        // HLG route (`hdr && color_trc == TRC_HLG`) fires; PQ/SDR keep their
+        // values and no colour description reads as unspecified, as before.
+        assert_eq!(
+            meta_color_trc(Some(18)),
+            18,
+            "ARIB STD-B67 (HLG) transfer 18 is carried into the meta, not refused"
+        );
         assert_eq!(meta_color_trc(Some(16)), 16, "PQ transfer 16");
         assert_eq!(meta_color_trc(Some(1)), 1, "BT.709 transfer 1 is not HLG");
         assert_eq!(
@@ -790,17 +780,6 @@ mod tests {
             0,
             "signalled unspecified reads as 0"
         );
-    }
-
-    #[test]
-    fn hlg_transfer_is_refused_per_access_unit() {
-        // The rung's per-AU refusal: transfer 18 (ARIB STD-B67) refuses before any
-        // decode; every other signalled value (and no colour description) passes.
-        assert!(hlg_refused(Some(18)), "HLG transfer 18 refuses");
-        assert!(!hlg_refused(Some(16)), "PQ passes");
-        assert!(!hlg_refused(Some(1)), "BT.709 passes");
-        assert!(!hlg_refused(Some(0)), "unspecified passes");
-        assert!(!hlg_refused(None), "no colour description passes");
     }
 
     #[test]
