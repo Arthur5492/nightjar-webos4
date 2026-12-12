@@ -60,26 +60,25 @@ pub const fn codec_for_format(format: u32) -> Option<VtCodec> {
 
 /// Whether a stream may open the direct VideoToolbox decode path on macOS: enabled via
 /// [`vt_direct_enabled`], hardware decoding requested (`!software_only`), and a format the
-/// [`select_pixel_format`] table covers — 4:2:0, 8-bit or 10-bit H.264/HEVC/AV1.
-/// Native 4:4:4 stays excluded for now: its CVPixelBuffer fourccs (`444v`/`444f`/
-/// `x444`/`xf44`) have no texture route on SDL's Metal renderer, so every 444 direct
-/// picture would fail texture creation and force the sticky FFmpeg fallback anyway;
-/// FFmpeg handles 444, and the decode-side 4:4:4 code stays for a future Metal
-/// biplanar presenter. Packed 4:4:4 (`chroma_packing != 0`) and PyroWave stay excluded:
-/// they are not plain CVPixelBuffer surfaces. A format VideoToolbox refuses at session
-/// creation fails visibly through the caller's fallback ladder; it is never silently
-/// downconverted to 4:2:0.
+/// [`select_pixel_format`] table covers — 4:2:0 or native 4:4:4, 8-bit or 10-bit
+/// H.264/HEVC/AV1. VideoToolbox delivers native 4:4:4 unpacked only, as biplanar
+/// CVPixelBuffers (`444v`/`444f` 8-bit, `x444`/`xf44` 10-bit: full-resolution luma in
+/// plane 0, full-resolution interleaved CbCr in plane 1), which the Metal biplanar
+/// presenter in `src/metal/vt444_presenter.m` draws (see [`vt_present_route`]); an
+/// HDR (PQ/HLG) 4:4:4 picture is refused by that presenter visibly and takes the
+/// sticky FFmpeg fallback, exactly as a format VideoToolbox refuses at session
+/// creation does — never a silent downconversion to 4:2:0. Packed 4:4:4
+/// (`chroma_packing != 0`) and PyroWave stay excluded: packed host 4:4:4 is not a
+/// plain CVPixelBuffer surface VideoToolbox can be asked for here (the VT rung has
+/// never handled packing, for 4:2:0 either), and FFmpeg's packed path decodes it;
+/// the pipeline says so once per stream.
 pub const fn direct_eligible(
     format: u32,
     chroma_packing: u8,
     software_only: bool,
     direct_enabled: bool,
 ) -> Option<VtCodec> {
-    if !direct_enabled
-        || software_only
-        || chroma_packing != 0
-        || format & nightjar_core::sdp::VIDEO_FORMAT_MASK_YUV444 != 0
-    {
+    if !direct_enabled || software_only || chroma_packing != 0 {
         return None;
     }
     codec_for_format(format)
@@ -413,6 +412,96 @@ pub const fn select_pixel_format(ten_bit: bool, yuv444: bool, full_range: bool) 
 /// fallback), never presented under the requested format's interpretation.
 pub const fn vt_actual_format_matches(requested: VtPixelFormat, actual_fourcc: u32) -> bool {
     actual_fourcc != 0 && actual_fourcc == requested.fourcc()
+}
+
+/// AVCOL_TRC_SMPTE2084 (PQ) and AVCOL_TRC_ARIB_STD_B67 (HLG), as FFmpeg reports them in
+/// [`VtFrameMeta::color_trc`] (the ObjC bridge maps the same values in `macos_vt.m`).
+const VT_TRC_PQ: i32 = 16;
+const VT_TRC_HLG: i32 = 18;
+
+/// How the presenter shows one direct VideoToolbox picture, decided from the buffer's own
+/// stored format ([`VtFrameMeta::pixel_format`]) and transfer: the SDL texture wrap every
+/// 4:2:0 picture takes, the Metal biplanar presenter an SDR native 4:4:4 picture takes,
+/// or a visible refusal of an HDR 4:4:4 picture (the presenter's kernel converts SDR
+/// only, like MetalFX's; FFmpeg then decodes the stream stickily). Pure, so the matrix
+/// tests on any host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VtPresentRoute {
+    /// SDL wraps the CVPixelBuffer itself (NV12/P010, or the legacy inference from the
+    /// bit depth when the meta carries no format): the 4:2:0 route, unchanged.
+    SdlWrap,
+    /// A native 4:4:4 biplanar picture shown as SDR: the Metal presenter
+    /// (`src/metal/vt444_presenter.m`) converts its two planes through
+    /// `CVMetalTextureCache` into an IOSurface the same SDL wrap then textures.
+    MetalBiplanar444,
+    /// A native 4:4:4 picture shown as HDR (PQ or HLG transfer, or an HDR session
+    /// without one): refused visibly instead of being drawn through the SDR kernel.
+    RefuseHdr444,
+}
+
+/// The [`VtPresentRoute`] for a picture with this buffer FourCC and transfer, shown as
+/// HDR or not. Only a known native 4:4:4 FourCC (`444v`/`444f`/`x444`/`xf44`) leaves the
+/// SDL wrap; the legacy unknown (`0`) and every 4:2:0 format stay on it.
+pub const fn vt_present_route(
+    pixel_format: u32,
+    color_trc: i32,
+    hdr_shown: bool,
+) -> VtPresentRoute {
+    match VtPixelFormat::from_fourcc(pixel_format) {
+        Some(format) if format.is_yuv444() => {
+            if hdr_shown || color_trc == VT_TRC_PQ || color_trc == VT_TRC_HLG {
+                VtPresentRoute::RefuseHdr444
+            } else {
+                VtPresentRoute::MetalBiplanar444
+            }
+        }
+        _ => VtPresentRoute::SdlWrap,
+    }
+}
+
+/// The conversion constants of the Metal biplanar presenter's kernel for `meta`'s colour
+/// description, in the layout `vt444_presenter.m` reads: luma offset and scale, chroma
+/// offset and scale, then the four YCbCr-to-RGB coefficients (Cr to R, Cb to G, Cr to G,
+/// Cb to B). The same formula as MetalFX's conversion (`stream::metalfx`), single-sourced
+/// here for the 4:4:4 presenter: plane extent never enters it, because both planes are
+/// sampled at the same normalized position — full-size chroma for 4:4:4, half-size for
+/// 4:2:0 — and 10-bit samples sit in the high ten bits of the 16-bit plane texture, as
+/// P010's do. SDR only, matching [`VtPresentRoute::RefuseHdr444`].
+pub fn vt444_kernel_parameters(meta: &VtFrameMeta) -> [f32; 8] {
+    let (kr, kb) = match meta.color_space {
+        5 | 6 => (0.299, 0.114),
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let unit = if meta.ten_bit != 0 {
+        64.0 / 65535.0
+    } else {
+        1.0 / 255.0
+    };
+    let scale = if meta.ten_bit != 0 { 4.0 } else { 1.0 };
+    let (offset, yscale, cscale) = if meta.color_range == 2 {
+        (
+            0.0,
+            1.0 / ((256.0 * scale - 1.0) * unit),
+            1.0 / ((256.0 * scale - 1.0) * unit),
+        )
+    } else {
+        (
+            16.0 * scale * unit,
+            1.0 / (219.0 * scale * unit),
+            1.0 / (224.0 * scale * unit),
+        )
+    };
+    [
+        offset,
+        yscale,
+        128.0 * scale * unit,
+        cscale,
+        2.0 * (1.0 - kr),
+        -2.0 * kb * (1.0 - kb) / kg,
+        -2.0 * kr * (1.0 - kr) / kg,
+        2.0 * (1.0 - kb),
+    ]
 }
 
 /// One NAL unit slice extracted from an Annex-B bitstream (start code stripped).
@@ -1450,6 +1539,41 @@ pub mod native {
         );
         fn nj_vt_release_pixel_buffer(pixel_buffer: *mut c_void);
         fn nj_vt_destroy(session: *mut c_void);
+        // The Metal biplanar 4:4:4 presenter (`src/metal/vt444_presenter.m`): converts one
+        // native 4:4:4 biplanar `CVPixelBufferRef` through `CVMetalTextureCache` into the
+        // presenter's next BGRA IOSurface ring slot, returning 0 with the slot's buffer in
+        // `out_slot_buffer` (owned by the presenter's ring, never released by the caller),
+        // or -1 when the picture or the conversion cannot be made.
+        fn nj_vt444_draw(
+            metal_layer: *mut c_void,
+            shared_queue: *mut c_void,
+            pixel_buffer: *mut c_void,
+            parameters: *const f32,
+            out_slot_buffer: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    /// Converts one native 4:4:4 biplanar picture into the Metal presenter's next output
+    /// slot and returns that slot's `CVPixelBufferRef` (owned by the presenter's ring
+    /// until the slot is reused, so SDL's texture wraps it exactly as a MetalFX slot), or
+    /// `None` when the conversion cannot be made.
+    ///
+    /// # Safety
+    /// `layer` must be the live Metal renderer's `CAMetalLayer` (or null for the system
+    /// default device), `shared_queue` its shared `MTLCommandQueue` (or null for the
+    /// presenter's private, waited queue), and `buffer` a live retained `CVPixelBufferRef`
+    /// of a native 4:4:4 biplanar format, all on the presenting thread.
+    pub unsafe fn draw_vt444(
+        layer: *mut c_void,
+        shared_queue: *mut c_void,
+        buffer: *mut c_void,
+        parameters: &[f32; 8],
+    ) -> Option<*mut c_void> {
+        let mut slot = std::ptr::null_mut();
+        // SAFETY: the caller guarantees the layer, queue, buffer and parameters above.
+        let drawn =
+            unsafe { nj_vt444_draw(layer, shared_queue, buffer, parameters.as_ptr(), &mut slot) };
+        (drawn == 0 && !slot.is_null()).then_some(slot)
     }
 
     /// Retained `CVPixelBufferRef` owned by Rust; releases via `CFRelease` on drop.

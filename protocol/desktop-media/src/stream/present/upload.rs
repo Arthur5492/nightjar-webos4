@@ -652,8 +652,76 @@ impl VideoTexture {
             1.0
         };
         let space = colorspace_for(&info, hdr);
-        // The buffer's own stored format decides (native 4:4:4 included); only a legacy
-        // meta without one falls back to inferring NV12/P010 from the bit depth.
+        // A native 4:4:4 biplanar buffer has no SDL texture format to wrap it with: the
+        // Metal biplanar presenter converts it (SDR only) into an IOSurface that the
+        // wrap below textures, and an HDR 4:4:4 picture is refused visibly here (the
+        // sticky FFmpeg fallback), never drawn through the SDR conversion.
+        match super::super::macos_vt::vt_present_route(meta.pixel_format, info.color_trc, hdr) {
+            super::super::macos_vt::VtPresentRoute::RefuseHdr444 => {
+                let reason = "direct VideoToolbox 4:4:4 HDR pictures cannot be presented by the Metal biplanar presenter yet; FFmpeg decodes this stream";
+                self.fail(reason.to_owned(), reason.to_owned());
+                return false;
+            }
+            super::super::macos_vt::VtPresentRoute::MetalBiplanar444 => {
+                let parameters = super::super::macos_vt::vt444_kernel_parameters(&meta);
+                // SAFETY: The live Metal renderer belongs to the presenting thread; its
+                // layer and (patched SDL) shared command queue are read here, on it.
+                let (layer, shared_queue) = unsafe {
+                    let queue = {
+                        let props = SDL_GetRendererProperties(renderer);
+                        if props.0 != 0 {
+                            SDL_GetPointerProperty(
+                                props,
+                                // The property `stream::metalfx` reads, exposed by the
+                                // vendored SDL3 Metal patch (macos-deps.sh).
+                                c"SDL.renderer.metal.command_queue".as_ptr(),
+                                std::ptr::null_mut(),
+                            )
+                        } else {
+                            std::ptr::null_mut()
+                        }
+                    };
+                    (SDL_GetRenderMetalLayer(renderer), queue)
+                };
+                // SAFETY: `ptr` is a live retained native 4:4:4 `CVPixelBufferRef` of a
+                // live Metal renderer, converted on the presenting thread.
+                let converted = unsafe {
+                    super::super::macos_vt::native::draw_vt444(
+                        layer,
+                        shared_queue,
+                        ptr,
+                        &parameters,
+                    )
+                };
+                let Some(converted) = converted else {
+                    let reason = "direct VideoToolbox 4:4:4 Metal presenter could not convert the picture; falling back to FFmpeg";
+                    self.fail(reason.to_owned(), reason.to_owned());
+                    return false;
+                };
+                // SAFETY: `converted` is the presenter's live IOSurface ring slot.
+                if unsafe {
+                    self.ensure_videotoolbox(
+                        renderer,
+                        SDL_PIXELFORMAT_BGRA32,
+                        info.width,
+                        info.height,
+                        SDL_COLORSPACE_SRGB,
+                        white_level,
+                        converted,
+                        None,
+                    )
+                } {
+                    self.held = None;
+                    self.held_vt = Some((buffer, meta));
+                    return true;
+                }
+                return false;
+            }
+            super::super::macos_vt::VtPresentRoute::SdlWrap => {}
+        }
+        // The buffer's own stored format decides; only a legacy meta without one falls
+        // back to inferring NV12/P010 from the bit depth. (Known 4:4:4 fourccs never
+        // reach this: the route above took them.)
         let format = match super::super::macos_vt::VtPixelFormat::from_fourcc(meta.pixel_format) {
             Some(super::super::macos_vt::VtPixelFormat::Nv12Video)
             | Some(super::super::macos_vt::VtPixelFormat::Nv12Full) => SDL_PIXELFORMAT_NV12,

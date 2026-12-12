@@ -69,16 +69,6 @@ fn pyrowave_gpu_failed(error: &dyn std::fmt::Display) -> Notice {
     ))
 }
 
-/// Whether a format may enter the direct VideoToolbox rung at all: native 4:4:4 is
-/// refused (FFmpeg handles it) because SDL's Metal renderer cannot create textures
-/// for the 444 CVPixelBuffer fourccs, so every 444 direct picture would fail texture
-/// creation and force the sticky fallback anyway. The rung's 4:4:4 decode-side code
-/// stays for a future Metal biplanar presenter.
-#[cfg(any(target_os = "macos", target_os = "ios", test))]
-fn vt_direct_allows_format(format: u32) -> bool {
-    format & VIDEO_FORMAT_MASK_YUV444 == 0
-}
-
 /// The environment override for the native decoder rungs: exact values `"1"` and `"0"` only.
 pub(super) const NATIVE_DECODER_ENVIRONMENT: &str = "NIGHTJAR_NATIVE_DECODER";
 
@@ -235,10 +225,10 @@ pub struct Decoder {
     /// FFmpeg for the remainder of the stream.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     vt_direct_refused: bool,
-    /// Said once per stream: the native-444 direct-VideoToolbox refusal above (the
+    /// Said once per stream: the packed-444 direct-VideoToolbox refusal below (the
     /// note is re-entered on fallback setups, so it must not repeat).
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    vt_direct_444_noted: bool,
+    vt_packed444_noted: bool,
     /// Native Vulkan Video H.264 decoder (bypasses FFmpeg; only when native decoders are enabled).
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     vk_direct: Option<vk_direct::VkDirect>,
@@ -319,7 +309,7 @@ impl Decoder {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             vt_direct_refused: false,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            vt_direct_444_noted: false,
+            vt_packed444_noted: false,
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             vk_direct: None,
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -1072,28 +1062,28 @@ impl Decoder {
             }
             return Err(-1);
         }
-        // Native 4:4:4 direct VideoToolbox pictures cannot be presented yet (see
-        // `vt_direct_allows_format`): refuse visibly, once per stream, and let
-        // FFmpeg decode 444. `direct_eligible` refuses 444 too; this note is its
-        // only call site's say-so.
+        // Packed 4:4:4 is not a plain VideoToolbox surface: `direct_eligible`
+        // refuses it (as it refuses packing for every format), so say so visibly,
+        // once per stream, and let FFmpeg's packed path decode it. Native unpacked
+        // 4:4:4 instead enters the rung: VideoToolbox delivers it biplanar and the
+        // Metal biplanar presenter draws it (`macos_vt::vt_present_route`).
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.metal_renderer
             && !self.vt_direct_refused
-            && !vt_direct_allows_format(setup.format)
-            && setup.chroma_packing == 0
+            && setup.format & VIDEO_FORMAT_MASK_YUV444 != 0
+            && setup.chroma_packing != 0
             && self.hardware != Hardware::None
             && super::macos_vt::vt_direct_enabled()
-            && !self.vt_direct_444_noted
+            && !self.vt_packed444_noted
         {
-            self.vt_direct_444_noted = true;
+            self.vt_packed444_noted = true;
             eprintln!(
-                "nightjar: native 4:4:4 direct VideoToolbox pictures cannot be presented yet; FFmpeg decodes this stream"
+                "nightjar: packed 4:4:4 is not a plain VideoToolbox surface; FFmpeg decodes packed 4:4:4 for this stream"
             );
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if self.metal_renderer
             && !self.vt_direct_refused
-            && vt_direct_allows_format(setup.format)
             && let Some(vt_codec) = super::macos_vt::direct_eligible(
                 setup.format,
                 setup.chroma_packing,
@@ -1704,7 +1694,7 @@ impl VideoDecoder for Decoder {
         {
             self.vt_direct = None;
             self.vt_direct_refused = false;
-            self.vt_direct_444_noted = false;
+            self.vt_packed444_noted = false;
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
@@ -1949,13 +1939,33 @@ mod rung_frame_failed_tests {
     }
 
     #[test]
-    fn vt_direct_refuses_native_444_until_a_metal_presenter_exists() {
+    fn vt_direct_gate_admits_native_444_unpacked_and_refuses_packed() {
+        use super::super::macos_vt::{VtCodec, direct_eligible};
         use nightjar_core::sdp::*;
-        assert!(vt_direct_allows_format(VIDEO_FORMAT_H264));
-        assert!(vt_direct_allows_format(VIDEO_FORMAT_H265_MAIN10));
-        assert!(!vt_direct_allows_format(VIDEO_FORMAT_H264_HIGH8_444));
-        assert!(!vt_direct_allows_format(VIDEO_FORMAT_H265_REXT10_444));
-        assert!(!vt_direct_allows_format(VIDEO_FORMAT_AV1_HIGH8_444));
+        // The pipeline gate is `direct_eligible` alone (plus the Metal renderer):
+        // native unpacked 4:4:4 enters in every codec and depth, packed 4:4:4 and
+        // PyroWave never do. The full matrix is in `macos_vt_tests`.
+        assert_eq!(
+            direct_eligible(VIDEO_FORMAT_H264_HIGH8_444, 0, false, true),
+            Some(VtCodec::H264)
+        );
+        assert_eq!(
+            direct_eligible(VIDEO_FORMAT_H265_REXT10_444, 0, false, true),
+            Some(VtCodec::Hevc)
+        );
+        assert_eq!(
+            direct_eligible(VIDEO_FORMAT_AV1_HIGH8_444, 0, false, true),
+            Some(VtCodec::Av1)
+        );
+        assert_eq!(
+            direct_eligible(VIDEO_FORMAT_H265_REXT8_444, 1, false, true),
+            None,
+            "packed 4:4:4 is not a plain VideoToolbox surface"
+        );
+        assert_eq!(
+            direct_eligible(VIDEO_FORMAT_PYROWAVE_MAIN10_444, 0, false, true),
+            None
+        );
     }
 
     #[test]

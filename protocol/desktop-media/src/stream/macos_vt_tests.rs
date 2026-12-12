@@ -4,10 +4,11 @@
 use crate::mac_display::{DisplayLatch, DisplayTiming, DisplayTracker};
 use crate::stream::macos_metal_present::PromotionPacer;
 use crate::stream::macos_vt::{
-    VtCodec, VtColorInfo, VtDolbyVision, VtFrameMeta, VtPixelFormat, ZeroReorderQueue,
-    annex_b_to_length_prefixed, direct_eligible, extract_av1c_config, extract_dynamic_metadata,
-    extract_h264_parameter_sets, extract_hevc_parameter_sets, parameter_set_key,
-    select_pixel_format, split_annex_b, vt_actual_format_matches, vt_direct_wanted,
+    VtCodec, VtColorInfo, VtDolbyVision, VtFrameMeta, VtPixelFormat, VtPresentRoute,
+    ZeroReorderQueue, annex_b_to_length_prefixed, direct_eligible, extract_av1c_config,
+    extract_dynamic_metadata, extract_h264_parameter_sets, extract_hevc_parameter_sets,
+    parameter_set_key, select_pixel_format, split_annex_b, vt_actual_format_matches,
+    vt_direct_wanted, vt_present_route, vt444_kernel_parameters,
 };
 use crate::stream::phase::Phase;
 
@@ -283,6 +284,145 @@ fn pixel_format_selection_covers_420_and_444_eight_and_ten_bit() {
 }
 
 #[test]
+fn vt_present_route_sends_sdr_444_to_the_metal_presenter_and_refuses_hdr_444() {
+    // Every native 4:4:4 fourcc VideoToolbox delivers, SDR: the Metal presenter.
+    for format in [
+        VtPixelFormat::Yuv444_8Video,
+        VtPixelFormat::Yuv444_8Full,
+        VtPixelFormat::Yuv444_10Video,
+        VtPixelFormat::Yuv444_10Full,
+    ] {
+        assert_eq!(
+            vt_present_route(format.fourcc(), 1, false),
+            VtPresentRoute::MetalBiplanar444,
+            "{format:?} SDR"
+        );
+        // Shown as HDR, or carrying a PQ/HLG transfer even when not shown as HDR:
+        // refused visibly (sticky FFmpeg), never drawn through the SDR kernel.
+        assert_eq!(
+            vt_present_route(format.fourcc(), 16, false),
+            VtPresentRoute::RefuseHdr444,
+            "{format:?} PQ"
+        );
+        assert_eq!(
+            vt_present_route(format.fourcc(), 18, false),
+            VtPresentRoute::RefuseHdr444,
+            "{format:?} HLG"
+        );
+        assert_eq!(
+            vt_present_route(format.fourcc(), 1, true),
+            VtPresentRoute::RefuseHdr444,
+            "{format:?} shown as HDR"
+        );
+    }
+    // 4:2:0, the legacy unknown and an unrecognized fourcc keep the SDL wrap in every
+    // transfer: inferring NV12/P010 there is the pre-existing behaviour.
+    for fourcc in [
+        VtPixelFormat::Nv12Video.fourcc(),
+        VtPixelFormat::Nv12Full.fourcc(),
+        VtPixelFormat::P010Video.fourcc(),
+        VtPixelFormat::P010Full.fourcc(),
+        0,
+        u32::from_be_bytes(*b"zzzz"),
+    ] {
+        for (trc, hdr) in [(1, false), (16, true), (18, true)] {
+            assert_eq!(
+                vt_present_route(fourcc, trc, hdr),
+                VtPresentRoute::SdlWrap,
+                "fourcc {fourcc:#x} trc {trc} hdr {hdr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vt444_kernel_parameters_map_8_and_10_bit_ranges_onto_code_values() {
+    use nightjar_core::sdp::*;
+    use nightjar_core::session::VideoSetup;
+    // The kernel's luma and chroma: (sample - offset) * scale, as `vt444_presenter.m`
+    // computes it, for the meta `from_setup` builds from each negotiated shape.
+    let luma = |p: &[f32; 8], sample: f32| (sample - p[0]) * p[1];
+    let chroma = |p: &[f32; 8], sample: f32| (sample - p[2]) * p[3];
+    let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    let setup = |format: u32, range: i32| VideoSetup {
+        format,
+        width: 3840,
+        height: 2160,
+        fps: 60,
+        chroma_packing: 0,
+        logical_width: 3840,
+        logical_height: 2160,
+        color_space: COLORSPACE_REC_709,
+        color_range: range,
+    };
+    // 8-bit native 4:4:4, limited and full range.
+    let video = vt444_kernel_parameters(&VtFrameMeta::from_setup(
+        3840,
+        2160,
+        &setup(VIDEO_FORMAT_H264_HIGH8_444, COLOR_RANGE_LIMITED),
+        1,
+    ));
+    assert!(close(luma(&video, 16.0 / 255.0), 0.0) && close(luma(&video, 235.0 / 255.0), 1.0));
+    assert!(close(chroma(&video, 128.0 / 255.0), 0.0) && close(chroma(&video, 240.0 / 255.0), 0.5));
+    let full = vt444_kernel_parameters(&VtFrameMeta::from_setup(
+        3840,
+        2160,
+        &setup(VIDEO_FORMAT_H264_HIGH8_444, COLOR_RANGE_FULL),
+        2,
+    ));
+    assert!(close(luma(&full, 0.0), 0.0) && close(luma(&full, 1.0), 1.0));
+    assert!(close(chroma(&full, 128.0 / 255.0), 0.0));
+    // 10-bit native 4:4:4: samples sit in the high ten bits of the 16-bit planes, so a
+    // code v arrives as (v << 6) / 65535 — the same fact MetalFX's conversion relies on.
+    let sample10 = |v: f32| v * 64.0 / 65535.0;
+    let video10 = vt444_kernel_parameters(&VtFrameMeta::from_setup(
+        3840,
+        2160,
+        &setup(VIDEO_FORMAT_H265_REXT10_444, COLOR_RANGE_LIMITED),
+        3,
+    ));
+    assert!(
+        close(luma(&video10, sample10(64.0)), 0.0) && close(luma(&video10, sample10(940.0)), 1.0)
+    );
+    assert!(
+        close(chroma(&video10, sample10(512.0)), 0.0)
+            && close(chroma(&video10, sample10(960.0)), 0.5)
+    );
+    let full10 = vt444_kernel_parameters(&VtFrameMeta::from_setup(
+        3840,
+        2160,
+        &setup(VIDEO_FORMAT_AV1_HIGH10_444, COLOR_RANGE_FULL),
+        4,
+    ));
+    assert!(
+        close(luma(&full10, sample10(0.0)), 0.0) && close(luma(&full10, sample10(1023.0)), 1.0)
+    );
+    // Matrices: BT.601 for its spaces, BT.709 otherwise (the meta already mapped them).
+    for (space, expected) in [
+        (5, [1.402, -0.3441, -0.7141, 1.772]),
+        (6, [1.402, -0.3441, -0.7141, 1.772]),
+        (1, [1.5748, -0.1873, -0.4681, 1.8556]),
+        (2, [1.5748, -0.1873, -0.4681, 1.8556]),
+    ] {
+        let mut meta = VtFrameMeta::from_setup(
+            3840,
+            2160,
+            &setup(VIDEO_FORMAT_H264_HIGH8_444, COLOR_RANGE_LIMITED),
+            5,
+        );
+        meta.color_space = space;
+        let p = vt444_kernel_parameters(&meta);
+        for (got, want) in p[4..].iter().zip(expected) {
+            assert!(
+                close(*got, want),
+                "space {space}: {:?} against {expected:?}",
+                &p[4..]
+            );
+        }
+    }
+}
+
+#[test]
 fn display_tracker_detects_display_timing_changes() {
     let promotion = DisplayTiming {
         maximum_frames_per_second: 120,
@@ -358,35 +498,41 @@ fn direct_vt_eligibility_filters_codecs_and_chroma_modes() {
         Some(VtCodec::Av1)
     );
 
-    // Native 4:4:4 is refused in every codec until a Metal presenter can create
-    // textures for the 444 fourccs; FFmpeg handles 444 (the decode-side 444 pixel
-    // format selection stays covered by the pixel-format tests below).
+    // Native unpacked 4:4:4 is admitted in every codec at 8 and 10 bits: VideoToolbox
+    // delivers it biplanar (444v/444f/x444/xf44) and the Metal biplanar presenter
+    // draws it (an HDR picture is refused at present time, not here).
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_H264_HIGH8_444, 0, false, true),
-        None
+        Some(VtCodec::H264)
     );
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_H265_REXT8_444, 0, false, true),
-        None
+        Some(VtCodec::Hevc)
     );
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_H265_REXT10_444, 0, false, true),
-        None
+        Some(VtCodec::Hevc)
     );
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_AV1_HIGH8_444, 0, false, true),
-        None
+        Some(VtCodec::Av1)
     );
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_AV1_HIGH10_444, 0, false, true),
-        None
+        Some(VtCodec::Av1)
     );
 
-    // Excluded modes: PyroWave (444 included), packed 4:4:4, software-only, env opt-out.
+    // Excluded modes: PyroWave (444 included), packed 4:4:4 (in 420 too: packing is
+    // never a plain CVPixelBuffer surface), software-only, env opt-out.
     assert_eq!(direct_eligible(VIDEO_FORMAT_PYROWAVE, 0, false, true), None);
     assert_eq!(
         direct_eligible(VIDEO_FORMAT_PYROWAVE_MAIN10_444, 0, false, true),
         None
+    );
+    assert_eq!(
+        direct_eligible(VIDEO_FORMAT_H265_REXT8_444, 1, false, true),
+        None,
+        "packed native 4:4:4 stays with FFmpeg's packed path"
     );
     assert_eq!(direct_eligible(VIDEO_FORMAT_H265, 1, false, true), None);
     assert_eq!(direct_eligible(VIDEO_FORMAT_H265, 0, true, true), None);
