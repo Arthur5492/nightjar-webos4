@@ -64,12 +64,31 @@ const D3D12_NV12_FORMAT: u32 = 103;
 #[cfg(windows)]
 const D3D12_P010_FORMAT: u32 = 104;
 
+/// `DXGI_FORMAT_AYUV`'s value (the 8-bit packed 4:4:4 format), compared as a number
+/// so the shape gate below stays pure.
+#[cfg(windows)]
+const D3D12_AYUV_FORMAT: u32 = 100;
+
+/// `DXGI_FORMAT_Y410`'s value (the 10-bit packed 4:4:4 format), compared as a number
+/// so the shape gate below stays pure.
+#[cfg(windows)]
+const D3D12_Y410_FORMAT: u32 = 101;
+
+/// Whether a D3D12VA lease format is a packed 4:4:4 format (AYUV/Y410), drawn by
+/// `upload_d3d12` through the 4:4:4 surface entry instead of the copied texture.
+/// Pure, so the branch decision is testable without a GPU.
+#[cfg(windows)]
+fn d3d12_format_is_444(format: u32) -> bool {
+    matches!(format, D3D12_AYUV_FORMAT | D3D12_Y410_FORMAT)
+}
+
 /// The pure gate for presenting a native D3D12VA picture: exactly one matched
-/// format/depth pair — NV12 (103) with `ten_bit=false`, or P010 (104) with
+/// format/depth pair — NV12 (103) with `ten_bit=false`, P010 (104) with
+/// `ten_bit=true`, AYUV (100) with `ten_bit=false`, or Y410 (101) with
 /// `ten_bit=true` — a positive display size inside the coded extent, and a
 /// leased/opened texture of exactly the coded size in that format. A mismatched pair
-/// (NV12 claiming 10-bit, P010 claiming 8-bit) fails visibly in `upload_d3d12`, never
-/// by a conversion copy.
+/// (NV12 claiming 10-bit, P010 claiming 8-bit, AYUV claiming 10-bit, …) fails
+/// visibly in `upload_d3d12`, never by a conversion copy.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn d3d12_texture_shape_ok(
@@ -82,12 +101,14 @@ fn d3d12_texture_shape_ok(
     width: u32,
     height: u32,
 ) -> bool {
-    format
-        == if ten_bit {
-            D3D12_P010_FORMAT
-        } else {
-            D3D12_NV12_FORMAT
-        }
+    let format_ok = matches!(
+        (format, ten_bit),
+        (D3D12_NV12_FORMAT, false)
+            | (D3D12_P010_FORMAT, true)
+            | (D3D12_AYUV_FORMAT, false)
+            | (D3D12_Y410_FORMAT, true)
+    );
+    format_ok
         && coded_width > 0
         && coded_height > 0
         && display_width > 0
@@ -943,10 +964,13 @@ impl VideoTexture {
     /// `SharedFrame::copy_to_renderer_texture`), so everything after the copy is the same
     /// downstream: `d3d11_picture` with `copied` set feeds `picture()` (direct pass over
     /// the copied texture, or SDL drawing it), `sdl_texture`/`copy_held` (no-ops once
-    /// copied) and the texture-based enhancement source. The held zero-copy branch is the
-    /// part that cannot be shared here: it requires a `media::Frame` in `held`
-    /// (`d3d11_surface`/`wait_d3d11_ready`/`with_decoder_lock`, all `SharedFrame`-shaped),
-    /// so a D3D12VA picture always takes the copy downstream instead. Any failure — fence
+    /// copied) and the texture-based enhancement source. A packed 4:4:4 lease (AYUV/
+    /// Y410) instead takes the existing 4:4:4 surface draw into the RGBA64F texture
+    /// (`upload_d3d12_444`), as an FFmpeg D3D11VA 4:4:4 picture does. The held
+    /// zero-copy branch is the part that cannot be shared here: it requires a
+    /// `media::Frame` in `held` (`d3d11_surface`/`wait_d3d11_ready`/`with_decoder_lock`,
+    /// all `SharedFrame`-shaped), so a D3D12VA picture always takes the copy downstream
+    /// instead. Any failure — fence
     /// timeout, a refused shared open, a shape mismatch — fails visibly here, which the
     /// decoder takes as `present_refused` and falls back from stickily; pixels are never
     /// read back through the CPU as a substitute.
@@ -988,10 +1012,17 @@ impl VideoTexture {
             self.fail(detail.clone(), detail);
             return false;
         }
+        // A packed 4:4:4 lease (AYUV/Y410) is a `FRAME_D3D11_444` picture: the
+        // surface draw below, exactly as an FFmpeg D3D11VA 4:4:4 picture is shown.
+        let is444 = d3d12_format_is_444(lease.format().0 as u32);
         let info = media::FrameInfo {
             width: meta.coded_width,
             height: meta.coded_height,
-            kind: media::FRAME_D3D11,
+            kind: if is444 {
+                media::FRAME_D3D11_444
+            } else {
+                media::FRAME_D3D11
+            },
             ten_bit: i32::from(meta.ten_bit),
             pts: meta.pts,
             data: [std::ptr::null_mut(); 3],
@@ -1016,25 +1047,6 @@ impl VideoTexture {
         self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && route.is_hlg();
         self.centred_chroma = info.centred_chroma;
-        // The video texture takes the lease's own format (checked as a matched pair
-        // above): NV12 for 8-bit, P010 for 10-bit — never a conversion.
-        let sdl_format = if meta.ten_bit {
-            SDL_PIXELFORMAT_P010
-        } else {
-            SDL_PIXELFORMAT_NV12
-        };
-        if !self.ensure(
-            renderer,
-            sdl_format,
-            meta.coded_width,
-            meta.coded_height,
-            space,
-            white_level,
-        ) {
-            return false;
-        }
-        self.d3d11_picture = true;
-        self.copied = false;
         self.hdr10_plus = meta.hdr10_plus_peak;
         self.dolby_vision = match meta.dolby_vision.map(|raw| {
             media::DolbyVision::of(
@@ -1055,6 +1067,31 @@ impl VideoTexture {
             }
             rpu => rpu.and_then(|rpu| rpu.peak),
         };
+        // Packed 4:4:4 has no SDL texture format: the RGBA64F target and the
+        // surface444 draw are the existing 4:4:4 entry's (mirrored in
+        // `upload_d3d12_444` below), never an NV12/P010 texture ensure.
+        if is444 {
+            return self.upload_d3d12_444(renderer, lease, &meta, &info, white_level);
+        }
+        // The video texture takes the lease's own format (checked as a matched pair
+        // above): NV12 for 8-bit, P010 for 10-bit — never a conversion.
+        let sdl_format = if meta.ten_bit {
+            SDL_PIXELFORMAT_P010
+        } else {
+            SDL_PIXELFORMAT_NV12
+        };
+        if !self.ensure(
+            renderer,
+            sdl_format,
+            meta.coded_width,
+            meta.coded_height,
+            space,
+            white_level,
+        ) {
+            return false;
+        }
+        self.d3d11_picture = true;
+        self.copied = false;
         if self.d3d11.is_null() {
             self.fail(
                 format!(
@@ -1080,6 +1117,94 @@ impl VideoTexture {
             return false;
         }
         match copy_d3d12_lease(renderer, lease, &meta, self.d3d11) {
+            Ok(()) => {
+                self.copied = true;
+                true
+            }
+            Err(detail) => {
+                self.fail(detail.clone(), detail);
+                false
+            }
+        }
+    }
+
+    /// Shows a packed 4:4:4 (AYUV/Y410) native D3D12VA picture through the existing
+    /// 4:4:4 surface draw — the entry an FFmpeg D3D11VA 4:4:4 picture takes
+    /// (`upload_d3d11_444` in `planes`: `planar_target` makes the RGBA64F texture and
+    /// its constants, the plane pass copies the picture's slice into its own texture
+    /// and the `surface444` entry converts it there). No SDL texture format exists
+    /// for AYUV/Y410, so no NV12/P010 texture is ensured on this branch. The copied
+    /// (non-direct) arm is taken: the lease is opened and drawn here under its own
+    /// fence handshake (`draw_d3d12_lease_444`), so nothing is held for a later
+    /// direct draw and `d3d11_picture` stays false (the RGBA64F texture is what SDL
+    /// draws, as for an FFmpeg 4:4:4 picture). Any failure fails visibly here, which
+    /// the decoder takes as `present_refused` and falls back from stickily.
+    #[cfg(windows)]
+    fn upload_d3d12_444(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        lease: &crate::native_decode::d3d12_decode::OutputLease,
+        meta: &media::D3d12Meta,
+        info: &media::FrameInfo,
+        white_level: f32,
+    ) -> bool {
+        self.copied = false;
+        let Some(layout) = media::PlanarLayout::of_d3d11(info) else {
+            self.fail(
+                format!(
+                    "a {}x{} 4:4:4 D3D12VA picture has no size",
+                    info.width, info.height
+                ),
+                "the 4:4:4 picture cannot be drawn".into(),
+            );
+            return false;
+        };
+        let Some(parameters) = self.planar_target(renderer, info, layout, white_level, false)
+        else {
+            return false;
+        };
+        if self.planes.is_none() {
+            if self.d3d11.is_null() {
+                self.fail(
+                    format!(
+                        "the RGBA64F video texture has no Direct3D 11 texture (renderer {})",
+                        crate::sdl::renderer_name(renderer)
+                    ),
+                    "it needs the Direct3D 11 renderer".into(),
+                );
+                return false;
+            }
+            // SAFETY: `d3d11` is the live texture of the renderer's device.
+            match unsafe { super::super::d3d11::PlanesPass::new(self.d3d11) } {
+                Ok(pass) => {
+                    self.planes = Some(pass);
+                    self.pyrowave_format = Some(parameters);
+                }
+                Err(error) => {
+                    self.fail(
+                        format!("the plane shader pass cannot be made: {error}"),
+                        format!("the plane shader pass cannot be made: {error}"),
+                    );
+                    return false;
+                }
+            }
+        }
+        self.finish_direct();
+        self.say_planes_path(false, "4:4:4");
+        // The decode fence, bounded at the session's wait (5 s), before the shared
+        // handle is opened on the presenter device (as in the 4:2:0 branch above).
+        if let Err(error) = lease.wait() {
+            let detail = format!(
+                "waiting for the native D3D12VA decode of the {}x{} picture ran out (fence {}): {error}",
+                meta.coded_width,
+                meta.coded_height,
+                lease.fence_value(),
+            );
+            self.fail(detail.clone(), detail);
+            return false;
+        }
+        let pass = self.planes.as_mut().expect("made above");
+        match draw_d3d12_lease_444(renderer, lease, meta, pass, &parameters) {
             Ok(()) => {
                 self.copied = true;
                 true
@@ -1393,12 +1518,12 @@ impl VideoTexture {
     fn upload_vaapi_take(
         &mut self,
         renderer: *mut SDL_Renderer,
-        lease: crate::native_decode::VaapiOutputLease,
+        lease: Box<crate::native_decode::VaapiOutputLease>,
         meta: media::V4l2Meta,
     ) -> bool {
         let shown = self.upload_vaapi(renderer, &lease, meta);
         if shown {
-            self.held_vaapi = Some(lease);
+            self.held_vaapi = Some(*lease);
         }
         shown
     }
@@ -2005,42 +2130,29 @@ fn d3d12_presenter_must_mark(copy_queued: bool, signal_queued: bool) -> bool {
     copy_queued
 }
 
-/// Opens `lease`'s shared resource as an `ID3D11Texture2D` on the presenter device and
-/// copies slice 0 into the video texture at `target_raw`, the same copy
-/// `SharedFrame::copy_to_renderer_texture` makes for a bridged D3D11VA picture (region
-/// clamped to whole texels). The caller has already waited the lease's fence. Errors are
-/// the visible refusal `upload_d3d12` records; nothing here reads pixels back.
-///
-/// Fence handshake with the decoder session: the session fence and this lease's
-/// per-transient fence are opened here as `ID3D11Fence`s
-/// (`ID3D11Device5::OpenSharedFence` on their shared handles). The copy is queued
-/// behind a context wait on the decode fence (`ID3D11DeviceContext4::Wait`), and a
-/// signal on the per-transient fence (`Context4::Signal`, then `Flush`) is queued
-/// behind the copy — the decoder waits that signal before reusing the transient,
-/// so its D3D12 copy-in can never overwrite this texture while the D3D11 copy
-/// still reads it. The lease is only released (by the caller dropping the picture)
-/// after this returns, with the signal already queued.
-///
-/// Ordering invariant: every fallible setup step (casts, both fence exports and
-/// opens) runs before anything is queued, so a setup failure leaves nothing
-/// queued and the lease's reuse state unambiguous (no copy, no mark). Once the
-/// copy is queued the lease is always marked (`d3d12_presenter_must_mark`): if
-/// the `Signal` itself then fails, the session's bounded reuse wait on the
-/// presenter fence times out and its decode fails visibly instead of
-/// overwriting the transient under the queued copy.
-///
-/// The open is `ID3D11Device1::OpenSharedResource1` — the NT-handle open the windows
-/// crate (0.62) exposes for a `CreateSharedHandle` handle (the SDK's older
-/// `ID3D11Device::OpenSharedHandle` name has no counterpart there) — with
-/// `ID3D11Device::OpenSharedResource` as the fallback when the presenter device has no
-/// `ID3D11Device1`.
+/// A D3D12VA lease opened on the presenter device with both shared fences opened and
+/// the immediate context ready: the setup phase `copy_d3d12_lease` (4:2:0) and
+/// `draw_d3d12_lease_444` (packed 4:4:4) share, with nothing queued yet.
 #[cfg(windows)]
-fn copy_d3d12_lease(
+struct OpenedD3d12Lease {
+    context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    context4: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext4,
+    opened: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    desc: windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC,
+    session_fence11: windows::Win32::Graphics::Direct3D11::ID3D11Fence,
+    presenter_fence11: windows::Win32::Graphics::Direct3D11::ID3D11Fence,
+}
+
+/// Opens `lease`'s shared resource and both fences on the presenter device (see
+/// `OpenedD3d12Lease`), shape-checking the opened texture against `meta`. Every
+/// fallible setup step runs here with nothing queued, so a failure leaves the
+/// lease's reuse state unambiguous (no copy, no mark).
+#[cfg(windows)]
+fn open_d3d12_lease(
     renderer: *mut SDL_Renderer,
     lease: &crate::native_decode::d3d12_decode::OutputLease,
     meta: &media::D3d12Meta,
-    target_raw: *mut c_void,
-) -> Result<(), String> {
+) -> Result<OpenedD3d12Lease, String> {
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::core::Interface;
 
@@ -2102,27 +2214,12 @@ fn copy_d3d12_lease(
             desc.Format.0,
             meta.coded_width,
             meta.coded_height,
-            if meta.ten_bit { "P010" } else { "NV12" },
+            meta.format_name,
         ));
     }
-    // SAFETY: `target_raw` is the live video texture's `ID3D11Texture2D` (`self.d3d11`).
-    let Some(target) = (unsafe { ID3D11Texture2D::from_raw_borrowed(&target_raw) }) else {
-        return Err("the video texture has no Direct3D 11 texture to copy into".into());
-    };
     // SAFETY: `device` is the live presenter device on the presenting thread.
     let context = unsafe { device.GetImmediateContext() }
         .map_err(|e| format!("the presenter device's immediate context: {e}"))?;
-    let region = D3D11_BOX {
-        left: 0,
-        top: 0,
-        front: 0,
-        right: (meta.coded_width as u32 & !1).min(desc.Width),
-        bottom: (meta.coded_height as u32 & !1).min(desc.Height),
-        back: 1,
-    };
-    // Shared-fence handshake (see the doc above), in two phases: first every
-    // fallible setup step — casts, both fence exports and opens — with nothing
-    // queued yet, so a failure here cannot leave a copy queued behind no signal.
     let device5 = device.cast::<ID3D11Device5>().map_err(|e| {
         format!(
             "the presenter device has no ID3D11Device5 to open the native D3D12VA fences with: {e}"
@@ -2157,27 +2254,167 @@ fn copy_d3d12_lease(
     )?;
     let presenter_fence11 =
         presenter_fence11.ok_or("opening the native D3D12VA presenter fence returned no fence")?;
-    // Second phase: queue Wait, copy, Signal. A failed Wait queued nothing (the
-    // copy is not queued yet); once the copy is queued the lease is marked below
-    // whatever the Signal does, so the session can never reuse the transient
-    // under the copy (see the doc above).
+    Ok(OpenedD3d12Lease {
+        context,
+        context4,
+        opened,
+        desc,
+        session_fence11,
+        presenter_fence11,
+    })
+}
+
+/// Opens `lease`'s shared resource as an `ID3D11Texture2D` on the presenter device and
+/// copies slice 0 into the video texture at `target_raw`, the same copy
+/// `SharedFrame::copy_to_renderer_texture` makes for a bridged D3D11VA picture (region
+/// clamped to whole texels). The caller has already waited the lease's fence. Errors are
+/// the visible refusal `upload_d3d12` records; nothing here reads pixels back.
+///
+/// Fence handshake with the decoder session: the session fence and this lease's
+/// per-transient fence are opened here as `ID3D11Fence`s
+/// (`ID3D11Device5::OpenSharedFence` on their shared handles). The copy is queued
+/// behind a context wait on the decode fence (`ID3D11DeviceContext4::Wait`), and a
+/// signal on the per-transient fence (`Context4::Signal`, then `Flush`) is queued
+/// behind the copy — the decoder waits that signal before reusing the transient,
+/// so its D3D12 copy-in can never overwrite this texture while the D3D11 copy
+/// still reads it. The lease is only released (by the caller dropping the picture)
+/// after this returns, with the signal already queued.
+///
+/// Ordering invariant: every fallible setup step (casts, both fence exports and
+/// opens) runs before anything is queued, so a setup failure leaves nothing
+/// queued and the lease's reuse state unambiguous (no copy, no mark). Once the
+/// copy is queued the lease is always marked (`d3d12_presenter_must_mark`): if
+/// the `Signal` itself then fails, the session's bounded reuse wait on the
+/// presenter fence times out and its decode fails visibly instead of
+/// overwriting the transient under the queued copy.
+///
+/// The open is `ID3D11Device1::OpenSharedResource1` — the NT-handle open the windows
+/// crate (0.62) exposes for a `CreateSharedHandle` handle (the SDK's older
+/// `ID3D11Device::OpenSharedHandle` name has no counterpart there) — with
+/// `ID3D11Device::OpenSharedResource` as the fallback when the presenter device has no
+/// `ID3D11Device1`.
+#[cfg(windows)]
+fn copy_d3d12_lease(
+    renderer: *mut SDL_Renderer,
+    lease: &crate::native_decode::d3d12_decode::OutputLease,
+    meta: &media::D3d12Meta,
+    target_raw: *mut c_void,
+) -> Result<(), String> {
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::core::Interface;
+
+    let opened_lease = open_d3d12_lease(renderer, lease, meta)?;
+    let desc = &opened_lease.desc;
+    // SAFETY: `target_raw` is the live video texture's `ID3D11Texture2D` (`self.d3d11`).
+    let Some(target) = (unsafe { ID3D11Texture2D::from_raw_borrowed(&target_raw) }) else {
+        return Err("the video texture has no Direct3D 11 texture to copy into".into());
+    };
+    let region = D3D11_BOX {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: (meta.coded_width as u32 & !1).min(desc.Width),
+        bottom: (meta.coded_height as u32 & !1).min(desc.Height),
+        back: 1,
+    };
+    // Shared-fence handshake (see the doc above): the setup phase in
+    // `open_d3d12_lease` queued nothing, so a failure there cannot leave a copy
+    // queued behind no signal. Now queue Wait, copy, Signal. A failed Wait queued
+    // nothing (the copy is not queued yet); once the copy is queued the lease is
+    // marked below whatever the Signal does, so the session can never reuse the
+    // transient under the copy (see the doc above).
     // SAFETY: both fences are live on the presenter device for this call.
-    unsafe { context4.Wait(&session_fence11, lease.fence_value()) }.map_err(|e| {
+    unsafe {
+        opened_lease
+            .context4
+            .Wait(&opened_lease.session_fence11, lease.fence_value())
+    }
+    .map_err(|e| {
         format!("waiting the native D3D12VA decode fence on the presenter context: {e}")
     })?;
     // SAFETY: Both textures live on the presenter device, the source is its slice 0, the
     // region fits both (shape-checked above), and the caller waited the decode fence.
     unsafe {
-        context.CopySubresourceRegion(target, 0, 0, 0, 0, &opened, 0, Some(&region));
+        opened_lease.context.CopySubresourceRegion(
+            target,
+            0,
+            0,
+            0,
+            0,
+            &opened_lease.opened,
+            0,
+            Some(&region),
+        );
     }
     // SAFETY: `presenter_fence11` is live on the presenter device; the signal queues
     // on the immediate context behind the copy above.
-    let signalled = unsafe { context4.Signal(&presenter_fence11, lease.presenter_fence_value()) };
+    let signalled = unsafe {
+        opened_lease.context4.Signal(
+            &opened_lease.presenter_fence11,
+            lease.presenter_fence_value(),
+        )
+    };
     // SAFETY: `context` is the live presenter immediate context on this thread.
-    unsafe { context.Flush() };
+    unsafe { opened_lease.context.Flush() };
     if d3d12_presenter_must_mark(true, signalled.is_ok()) {
         lease.mark_presenter_copy_signalled();
     }
+    signalled.map_err(|e| format!("signalling the native D3D12VA presenter fence: {e}"))?;
+    Ok(())
+}
+
+/// Draws a packed 4:4:4 lease's slice 0 through `pass` (the 4:4:4 surface entry):
+/// opens the lease as in `copy_d3d12_lease`, queues the decode-fence Wait, draws
+/// with `PlanesPass::draw_opened_surface` (which copies the slice into the pass's
+/// own texture and converts it into the RGBA64F target), then queues the
+/// presenter-fence Signal behind the draw and marks the lease — the same fence
+/// handshake as the 4:2:0 copy, whose ordering invariant the setup phase in
+/// `open_d3d12_lease` preserves (nothing queued before the Wait; once the copy
+/// inside the draw may be queued the lease is always marked). The caller has
+/// already waited the lease's fence; there is no decoder lock to run the copy
+/// under (the lease's only other user is the session, ordered by the fences here).
+#[cfg(windows)]
+fn draw_d3d12_lease_444(
+    renderer: *mut SDL_Renderer,
+    lease: &crate::native_decode::d3d12_decode::OutputLease,
+    meta: &media::D3d12Meta,
+    pass: &mut super::super::d3d11::PlanesPass,
+    parameters: &[u32; 8],
+) -> Result<(), String> {
+    let opened_lease = open_d3d12_lease(renderer, lease, meta)?;
+    // SAFETY: both fences are live on the presenter device for this call.
+    unsafe {
+        opened_lease
+            .context4
+            .Wait(&opened_lease.session_fence11, lease.fence_value())
+    }
+    .map_err(|e| {
+        format!("waiting the native D3D12VA decode fence on the presenter context: {e}")
+    })?;
+    let drawn = pass.draw_opened_surface(
+        &opened_lease.opened,
+        0,
+        (
+            meta.coded_width.max(0) as u32,
+            meta.coded_height.max(0) as u32,
+        ),
+        parameters,
+        &mut |submit: &mut dyn FnMut()| submit(),
+    );
+    // SAFETY: `presenter_fence11` is live on the presenter device; the signal queues
+    // on the immediate context behind the draw above.
+    let signalled = unsafe {
+        opened_lease.context4.Signal(
+            &opened_lease.presenter_fence11,
+            lease.presenter_fence_value(),
+        )
+    };
+    // SAFETY: `context` is the live presenter immediate context on this thread.
+    unsafe { opened_lease.context.Flush() };
+    if d3d12_presenter_must_mark(true, signalled.is_ok()) {
+        lease.mark_presenter_copy_signalled();
+    }
+    drawn.map_err(|e| format!("drawing the native D3D12VA 4:4:4 picture failed: {e}"))?;
     signalled.map_err(|e| format!("signalling the native D3D12VA presenter fence: {e}"))?;
     Ok(())
 }
@@ -2188,7 +2425,9 @@ mod d3d12_tests {
 
     #[test]
     fn d3d12_shape_gate_accepts_only_the_coded_matched_pair_lease() {
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_Y410,
+        };
         assert_eq!(
             D3D12_NV12_FORMAT, DXGI_FORMAT_NV12.0 as u32,
             "the pure gate's NV12 value is DXGI_FORMAT_NV12's"
@@ -2199,6 +2438,26 @@ mod d3d12_tests {
             "the pure gate's P010 value is DXGI_FORMAT_P010's"
         );
         assert_eq!(D3D12_P010_FORMAT, 104, "P010 pin");
+        assert_eq!(
+            D3D12_AYUV_FORMAT, DXGI_FORMAT_AYUV.0 as u32,
+            "the pure gate's AYUV value is DXGI_FORMAT_AYUV's"
+        );
+        assert_eq!(D3D12_AYUV_FORMAT, 100, "AYUV pin");
+        assert_eq!(
+            D3D12_Y410_FORMAT, DXGI_FORMAT_Y410.0 as u32,
+            "the pure gate's Y410 value is DXGI_FORMAT_Y410's"
+        );
+        assert_eq!(D3D12_Y410_FORMAT, 101, "Y410 pin");
+        assert!(
+            d3d12_format_is_444(D3D12_AYUV_FORMAT),
+            "AYUV is packed 4:4:4"
+        );
+        assert!(
+            d3d12_format_is_444(D3D12_Y410_FORMAT),
+            "Y410 is packed 4:4:4"
+        );
+        assert!(!d3d12_format_is_444(D3D12_NV12_FORMAT), "NV12 is 4:2:0");
+        assert!(!d3d12_format_is_444(D3D12_P010_FORMAT), "P010 is 4:2:0");
         let ok = |coded: (i32, i32),
                   display: (i32, i32),
                   ten_bit: bool,
@@ -2229,6 +2488,32 @@ mod d3d12_tests {
         assert!(
             !ok((1920, 1088), (1920, 1080), false, p010, (1920, 1088)),
             "P010 claiming 8-bit is a mismatched pair: refused, never converted"
+        );
+        let ayuv = DXGI_FORMAT_AYUV.0 as u32;
+        assert!(
+            ok((1920, 1088), (1920, 1080), false, ayuv, (1920, 1088)),
+            "the coded AYUV (packed 4:4:4 8-bit) lease"
+        );
+        let y410 = DXGI_FORMAT_Y410.0 as u32;
+        assert!(
+            ok((1920, 1088), (1920, 1080), true, y410, (1920, 1088)),
+            "the coded Y410 (packed 4:4:4 10-bit) lease"
+        );
+        assert!(
+            !ok((1920, 1088), (1920, 1080), true, ayuv, (1920, 1088)),
+            "AYUV claiming 10-bit is a mismatched pair: refused, never converted"
+        );
+        assert!(
+            !ok((1920, 1088), (1920, 1080), false, y410, (1920, 1088)),
+            "Y410 claiming 8-bit is a mismatched pair: refused, never converted"
+        );
+        assert!(
+            !ok((1920, 1088), (1920, 1080), false, ayuv, (1920, 1080)),
+            "display-sized AYUV lease is not the coded resource"
+        );
+        assert!(
+            !ok((1920, 1088), (1920, 1080), true, 102, (1920, 1088)),
+            "Y416 (16-bit packed) is out of scope: refused at any depth"
         );
         assert!(
             !ok((1920, 1088), (1920, 1080), false, nv12, (1280, 720)),

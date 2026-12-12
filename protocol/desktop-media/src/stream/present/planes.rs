@@ -501,7 +501,8 @@ impl VideoTexture {
     /// The plane shader's constants for `info` drawn as `layout`, with the RGBA64F texture made for
     /// them (and a pass made for other constants gone); None, the reason said, when the picture
     /// cannot be drawn. `vulkan`: from Vulkan video's copied planes (flag 256 in place of 64).
-    fn planar_target(
+    /// `pub(super)` so the D3D12VA 4:4:4 branch in `upload` makes its target the same way.
+    pub(super) fn planar_target(
         &mut self,
         renderer: *mut SDL_Renderer,
         info: &FrameInfo,

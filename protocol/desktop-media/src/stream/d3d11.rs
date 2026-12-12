@@ -240,6 +240,16 @@ impl PlanesPass {
         self.draw_texture(source, surface.slice, (width, height), parameters, &mut |copy: &mut dyn FnMut()| frame.with_decoder_lock(copy))
     }
 
+    /// `draw_surface` for an already-opened texture (the native D3D12VA rung's leased
+    /// AYUV/Y410 resource, opened on this pass's device by the presenter): the same
+    /// copy-and-surface-entry draw, with the caller's lock (a no-op submit for a lease
+    /// ordered by its own fence handshake). No FFmpeg bridge generation applies.
+    pub(crate) fn draw_opened_surface(&mut self, source: &ID3D11Texture2D, slice: u32, size: (u32, u32), parameters: &[u32; 8],
+        lock: &mut dyn FnMut(&mut dyn FnMut())) -> Result<(), String> {
+        self.sync_surface_generation(None);
+        self.draw_texture(source, slice, size, parameters, lock)
+    }
+
     /// `draw_surface` for slice `slice` of `source`, whose `size` top-left pixels are the picture.
     /// `lock` runs the copy under the lock of the device's other user (FFmpeg's decoder).
     fn draw_texture(&mut self, source: &ID3D11Texture2D, slice: u32, size: (u32, u32), parameters: &[u32; 8],

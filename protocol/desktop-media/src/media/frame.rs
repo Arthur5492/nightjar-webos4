@@ -723,9 +723,9 @@ impl std::fmt::Debug for VkMeta {
 }
 
 /// Picture metadata for a native D3D12VA picture: sizes and colour facts the presenter
-/// needs. `ten_bit` is always false in the wired rung (the D3D12VA session opens 8-bit
-/// 4:2:0 only) and carried so the presenter branch is format-shaped like the others;
-/// `format_name` names the leased resource's format (`"nv12"`). The dynamic HDR facts come
+/// needs. `ten_bit` is truthful from the parsed depth (10-bit pictures carry it), and
+/// `format_name` names the leased resource's format (`"nv12"`/`"p010"` at 4:2:0,
+/// `"ayuv"`/`"y410"` packed 4:4:4). The dynamic HDR facts come
 /// from the access unit's SEI/RPU (`native_decode::hdr`, as parsed), whose absent VUI
 /// transfer this phase does not mirror reads as colour transfer 0 (unspecified), as the
 /// Vulkan rung's presenter treats a picture of unknown transfer.
@@ -739,7 +739,8 @@ pub struct D3d12Meta {
     pub coded_width: i32,
     pub coded_height: i32,
     pub ten_bit: bool,
-    /// Whole-picture format of the leased resource (`"nv12"` here).
+    /// Whole-picture format of the leased resource (`"nv12"`, `"p010"`, `"ayuv"` or
+    /// `"y410"` here, pairing with `ten_bit` as the presenter's shape gate checks).
     pub format_name: &'static str,
     pub pts: i64,
     /// FFmpeg colour description of the stream (`AVCOL_SPC_*` values, as `FrameInfo` carries).
@@ -828,10 +829,12 @@ pub enum Picture {
     /// the presenter syncs + exports it as DMA-BUFs through the same EGL importer a
     /// VA-API picture's use (`upload_vaapi`, from the lease's descriptor); the lease
     /// keeps the surface out of the pool until the picture goes. Carries the same
-    /// [`V4l2Meta`] shape (both rungs present NV12 through the DMA-BUF importer).
+    /// [`V4l2Meta`] shape (both rungs present NV12 through the DMA-BUF importer). The
+    /// lease is boxed: inline it is 416 bytes (clippy's large-enum-variant), while boxed
+    /// the variant is pointer-sized like the others.
     #[cfg(target_os = "linux")]
     VaapiVideo {
-        lease: crate::native_decode::vaapi_decode::OutputLease,
+        lease: Box<crate::native_decode::vaapi_decode::OutputLease>,
         meta: V4l2Meta,
     },
     GpuPlanes {
@@ -986,7 +989,7 @@ impl Picture {
     #[cfg(target_os = "linux")]
     pub fn take_vaapi(
         &mut self,
-    ) -> Option<(crate::native_decode::vaapi_decode::OutputLease, V4l2Meta)> {
+    ) -> Option<(Box<crate::native_decode::vaapi_decode::OutputLease>, V4l2Meta)> {
         matches!(self, Self::VaapiVideo { .. }).then(|| match std::mem::replace(self, Self::Taken) {
             Self::VaapiVideo { lease, meta } => (lease, meta),
             _ => unreachable!(),
@@ -997,7 +1000,7 @@ impl Picture {
     #[cfg(target_os = "linux")]
     pub fn vaapi_lease(&self) -> Option<&crate::native_decode::vaapi_decode::OutputLease> {
         match self {
-            Self::VaapiVideo { lease, .. } => Some(lease),
+            Self::VaapiVideo { lease, .. } => Some(lease.as_ref()),
             _ => None,
         }
     }
