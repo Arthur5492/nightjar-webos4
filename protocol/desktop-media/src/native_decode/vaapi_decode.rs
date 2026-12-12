@@ -1749,14 +1749,16 @@ mod linux {
     ) -> std::result::Result<GetDisplayDrm, String> {
         let mut failures: Vec<String> = Vec::new();
         if let Some(drm) = drm {
-            match drm.get::<GetDisplayDrm>(b"vaGetDisplayDRM\0") {
+            // SAFETY: libva's exported `vaGetDisplayDRM`, with its va.h signature.
+            match unsafe { drm.get::<GetDisplayDrm>(b"vaGetDisplayDRM\0") } {
                 Ok(function) => return Ok(*function),
                 Err(error) => failures.push(format!("{VA_DRM_LIBRARY}: vaGetDisplayDRM: {error}")),
             }
         } else if let Some(error) = drm_load_error {
             failures.push(error.to_owned());
         }
-        match core.get::<GetDisplayDrm>(b"vaGetDisplayDRM\0") {
+        // SAFETY: libva's exported `vaGetDisplayDRM`, with its va.h signature.
+        match unsafe { core.get::<GetDisplayDrm>(b"vaGetDisplayDRM\0") } {
             Ok(function) => Ok(*function),
             Err(error) => {
                 failures.push(format!("{VA_CORE_LIBRARY}: vaGetDisplayDRM: {error}"));
@@ -3374,14 +3376,17 @@ mod linux_gpu_tests {
     /// merged build that exports it from core resolves via the fallback.
     #[test]
     fn get_display_drm_resolves_from_libva_drm_or_names_both_homes() {
-        let core = match libloading::Library::new(super::VA_CORE_LIBRARY) {
+        // SAFETY: Loading runs the system libva's initializers; `core` stays loaded for the test.
+        let core = match unsafe { libloading::Library::new(super::VA_CORE_LIBRARY) } {
             Ok(library) => library,
             Err(error) => {
                 eprintln!("skipped: cannot load {}: {error}", super::VA_CORE_LIBRARY);
                 return;
             }
         };
-        let (drm, drm_load_error) = match libloading::Library::new(super::VA_DRM_LIBRARY) {
+        // SAFETY: Loading runs libva-drm's initializers; `drm` stays loaded for the test.
+        let (drm, drm_load_error) = match unsafe { libloading::Library::new(super::VA_DRM_LIBRARY) }
+        {
             Ok(library) => (Some(library), None),
             Err(error) => (
                 None,
