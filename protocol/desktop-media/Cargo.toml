@@ -54,6 +54,8 @@ rav1d = { version = "=1.1.0", default-features = false, features = ["bitdepth_8"
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 rusb = { version = "0.9", features = ["vendored"] }
+# libusb's devices as USB/IP ones, and macOS's root helper for a device its drivers keep.
+nightjar-desktop-usb = { path = "../desktop-usb" }
 
 [target.'cfg(windows)'.dependencies]
 sdl3-sys = { version = "0.7", default-features = false, features = ["use-pkg-config"] }
