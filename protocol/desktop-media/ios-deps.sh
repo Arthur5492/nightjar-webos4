@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build static native media libraries (SDL3, Opus, dav1d, decode-only FFmpeg) for iOS/iPadOS
+# Build static native media libraries (SDL3, Opus, libde265, dav1d, decode-only FFmpeg) for iOS/iPadOS
 # (device `iphoneos` or simulator `iphonesimulator`). Prints `NIGHTJAR_IOS_PREFIX=<prefix>` on stdout.
 set -euo pipefail
 cache=${1:?usage: ios-deps.sh <absolute build cache> [iphoneos|iphonesimulator] [arm64|x86_64]}
@@ -30,6 +30,7 @@ esac
 
 sysroot=$(xcrun --sdk "$sdk" --show-sdk-path)
 clang_bin=$(xcrun --sdk "$sdk" --find clang)
+clangxx_bin=$(xcrun --sdk "$sdk" --find clang++)
 ar_bin=$(xcrun --sdk "$sdk" --find ar)
 ranlib_bin=$(xcrun --sdk "$sdk" --find ranlib)
 strip_bin=$(xcrun --sdk "$sdk" --find strip)
@@ -110,10 +111,11 @@ cmake_library SDL \
 cmake_library opus \
   -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF
 
-# libde265 is C++: the helper's flags are the C ones, so the CXX compiler and flags ride along.
+# Use the SDK's C++ driver so CMake links libc++ for C++ targets. In libde265 1.1.3
+# ENABLE_DECODER controls the dec265 command alone. The de265 library is always built.
 cmake_library de265 \
-  -DCMAKE_CXX_COMPILER="$clang_bin" -DCMAKE_CXX_FLAGS="$common_cflags" \
-  -DBUILD_SHARED_LIBS=OFF -DENABLE_SDL=OFF -DENABLE_ENCODER=OFF -DENABLE_SHERLOCK265=OFF
+  -DCMAKE_CXX_COMPILER="$clangxx_bin" -DCMAKE_CXX_FLAGS="$common_cflags" \
+  -DBUILD_SHARED_LIBS=OFF -DENABLE_SDL=OFF -DENABLE_DECODER=OFF -DENABLE_ENCODER=OFF -DENABLE_SHERLOCK265=OFF
 
 cat > "$work/ios.ini" <<EOF
 [binaries]
