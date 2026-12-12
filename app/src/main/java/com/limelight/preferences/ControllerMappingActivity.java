@@ -43,6 +43,7 @@ public class ControllerMappingActivity extends NightjarActivity {
     static final String EXTRA_KEY = "controller.key";
     static final String EXTRA_NAME = "controller.name";
     private boolean capturing;
+    private int previewId = Integer.MIN_VALUE;
     private final androidx.activity.OnBackPressedCallback captureBack =
             new androidx.activity.OnBackPressedCallback(false) {
                 @Override
@@ -128,7 +129,6 @@ public class ControllerMappingActivity extends NightjarActivity {
         UiHelper.notifyNewRootView(this);
 
         if (!selectFromTester(getIntent())) selectSingleConnectedController();
-        refresh();
     }
 
     @Override protected void onNewIntent(android.content.Intent intent) {
@@ -141,6 +141,7 @@ public class ControllerMappingActivity extends NightjarActivity {
     private boolean selectFromTester(android.content.Intent intent) {
         String key = intent.getStringExtra(EXTRA_KEY);
         if (key == null) return false;
+        previewId = Integer.MIN_VALUE;
         deviceKey = key;
         deviceName = intent.getStringExtra(EXTRA_NAME);
         reloadMaps();
@@ -156,12 +157,16 @@ public class ControllerMappingActivity extends NightjarActivity {
 
     @Override protected void onPause() {
         setCapturing(false);
+        previewId = Integer.MIN_VALUE;
         studio.clearInput();
         super.onPause();
     }
 
     private void editControl(int key) {
-        if (capturing) setCapturing(false);
+        if (capturing) {
+            setCapturing(false);
+            refresh();
+        }
         if (key == KeyEvent.KEYCODE_BUTTON_L2) chooseAxisSource(ControllerAxisMap.LT);
         else if (key == KeyEvent.KEYCODE_BUTTON_R2) chooseAxisSource(ControllerAxisMap.RT);
         else if (key == KeyEvent.KEYCODE_DPAD_UP) chooseDpadTarget(0);
@@ -190,6 +195,7 @@ public class ControllerMappingActivity extends NightjarActivity {
     }
 
     protected void select(int vendorId, int productId, String name) {
+        previewId = Integer.MIN_VALUE;
         deviceName = name == null || name.trim().isEmpty() ? getString(R.string.controller_mapping_unnamed) : name.trim();
         deviceKey = ControllerButtonMap.deviceKey(vendorId, productId, name);
         reloadMaps();
@@ -369,17 +375,24 @@ public class ControllerMappingActivity extends NightjarActivity {
                         ControllerButtonMap.sourceForKey(event.getKeyCode(), event.getScanCode()));
     }
 
-    private void selectForPreview(InputDevice device) {
-        if (device == null || device.isVirtual()) return;
+    private boolean selectForPreview(InputDevice device, boolean pressed) {
+        if (device == null || device.isVirtual()) return false;
+        if (device.getId() == previewId) return true;
+        // A second controller's stick drift must never switch which model gets edited.
+        if (!pressed && previewId != Integer.MIN_VALUE) return false;
         String key = ControllerButtonMap.deviceKey(device.getVendorId(), device.getProductId(), device.getName());
-        if (key.equals(deviceKey)) return;
-        select(device.getVendorId(), device.getProductId(), device.getName());
-        refresh();
+        if (!key.equals(deviceKey)) {
+            if (!pressed) return false;
+            select(device.getVendorId(), device.getProductId(), device.getName());
+            refresh();
+        }
+        previewId = device.getId();
+        return true;
     }
 
     @Override public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
-        if (event.isFromSource(InputDevice.SOURCE_JOYSTICK)) {
-            if (!capturing) selectForPreview(event.getDevice());
+        if (!capturing && event.isFromSource(InputDevice.SOURCE_JOYSTICK) &&
+                selectForPreview(event.getDevice(), false)) {
             studio.observe(event);
         }
         return super.dispatchGenericMotionEvent(event);
@@ -387,8 +400,14 @@ public class ControllerMappingActivity extends NightjarActivity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (isControllerEvent(event)) {
-            if (!capturing) selectForPreview(event.getDevice());
+        if ((event.getFlags() & KeyEvent.FLAG_FALLBACK) != 0) {
+            return capturing || super.dispatchKeyEvent(event);
+        }
+        int source = ControllerButtonMap.sourceForKey(event.getKeyCode(), event.getScanCode());
+        boolean chooseDevice = event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 &&
+                ControllerButtonMap.isRemappableSource(source) && source != KeyEvent.KEYCODE_BUTTON_A &&
+                source != KeyEvent.KEYCODE_BUTTON_B;
+        if (!capturing && isControllerEvent(event) && selectForPreview(event.getDevice(), chooseDevice)) {
             studio.observe(event);
         }
         if (capturing && (event.getKeyCode() == KeyEvent.KEYCODE_BACK || event.getKeyCode() == KeyEvent.KEYCODE_ESCAPE)) {
@@ -398,7 +417,6 @@ public class ControllerMappingActivity extends NightjarActivity {
             }
             return true;
         }
-        int source = ControllerButtonMap.sourceForKey(event.getKeyCode(), event.getScanCode());
         if (!capturing || !isControllerEvent(event) || !ControllerButtonMap.isRemappableSource(source)) {
             return super.dispatchKeyEvent(event);
         }

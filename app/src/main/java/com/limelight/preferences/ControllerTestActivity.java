@@ -38,6 +38,7 @@ import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.ui.NightjarActivity;
 import com.limelight.ui.ControllerStudioCardView;
 import com.limelight.ui.ControllerDeadZoneTuning;
+import com.limelight.ui.StepSlider;
 import com.limelight.ui.TopAppBar;
 import com.limelight.utils.UiHelper;
 
@@ -217,7 +218,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         super.onResume();
         resumed = true;
         studio.syncFromPreferences(android.preference.PreferenceManager.getDefaultSharedPreferences(this));
-        studio.showMappings(deviceKey());
+        showControllerMappings();
         // Pausing turned a USB pad's motion reports off.
         outputs.armUsbMotion(usbController);
         outputs.registerSensors();
@@ -337,14 +338,16 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
             return true;
         }
         InputDevice dev = event.getDevice();
-        if (!isController(dev, event.getSource(), event.getKeyCode(), event.getScanCode())
-                || (event.getFlags() & KeyEvent.FLAG_FALLBACK) != 0) {
+        if (!isController(dev, event.getSource(), event.getKeyCode(), event.getScanCode())) {
             return super.dispatchKeyEvent(event);
+        }
+        if ((event.getFlags() & KeyEvent.FLAG_FALLBACK) != 0) {
+            return testing || super.dispatchKeyEvent(event);
         }
         if (usbController == null && (device == null || dev.getId() != device.getId())) {
             select(dev);
         }
-        studio.observe(event);
+        if (usbController == null) studio.observe(event);
         int keyCode = event.getKeyCode();
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
         if (keyCode == KeyEvent.KEYCODE_BUTTON_B || keyCode == KeyEvent.KEYCODE_BACK) {
@@ -365,9 +368,10 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
                 if (event.getRepeatCount() == 0) confirmDown = true;
                 return true;
             }
-            if (!confirmDown || event.isCanceled()) return true;
+            if (!confirmDown) return true;
             confirmDown = false;
-            View focused = getCurrentFocus();
+            if (event.isCanceled()) return true;
+            View focused = getWindow().getDecorView().findFocus();
             if (focused != null && focused.isClickable()) {
                 focused.performClick();
             }
@@ -383,7 +387,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
             if (usbController == null && (device == null || dev.getId() != device.getId())) {
                 select(dev);
             }
-            studio.observe(event);
+            if (usbController == null) studio.observe(event);
             readAxes(event);
             return true;
         }
@@ -399,8 +403,8 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         leftY = event.getAxisValue(MotionEvent.AXIS_Y);
         rightX = layout.rightStickX == -1 ? 0 : event.getAxisValue(layout.rightStickX);
         rightY = layout.rightStickY == -1 ? 0 : event.getAxisValue(layout.rightStickY);
-        leftTrigger = layout.leftTrigger == -1 ? 0 : layout.trigger(event.getAxisValue(layout.leftTrigger));
-        rightTrigger = layout.rightTrigger == -1 ? 0 : layout.trigger(event.getAxisValue(layout.rightTrigger));
+        leftTrigger = layout.leftTriggerValue(event);
+        rightTrigger = layout.rightTriggerValue(event);
         int hat = ControllerTestModel.hatFlags(event.getAxisValue(MotionEvent.AXIS_HAT_X),
                 event.getAxisValue(MotionEvent.AXIS_HAT_Y));
         if (hat != lastHat) {
@@ -426,10 +430,15 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         else if ((newlyPressed & ControllerPacket.LEFT_FLAG) != 0) direction = View.FOCUS_LEFT;
         else if ((newlyPressed & ControllerPacket.RIGHT_FLAG) != 0) direction = View.FOCUS_RIGHT;
         else return;
-        View focused = getCurrentFocus();
+        View focused = getWindow().getDecorView().findFocus();
         if (focused == null) {
             getWindow().getDecorView().requestFocus(direction);
             return;
+        }
+        // Let the slider handle its direction, RTL and bounds just as for DPAD keys.
+        if (focused instanceof StepSlider && (direction == View.FOCUS_LEFT || direction == View.FOCUS_RIGHT)) {
+            int key = direction == View.FOCUS_LEFT ? KeyEvent.KEYCODE_DPAD_LEFT : KeyEvent.KEYCODE_DPAD_RIGHT;
+            if (focused.onKeyDown(key, new KeyEvent(KeyEvent.ACTION_DOWN, key))) return;
         }
         View next = focused.focusSearch(direction);
         if (next != null) {
@@ -592,7 +601,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
                     if ((buttons & ControllerPacket.B_FLAG) != 0) handler.postDelayed(leave, HOLD_TO_LEAVE_MS);
                 }
                 usbButtons = buttons;
-                studio.showUsb(buttons, lx, ly, rx, ry, lt, rt);
+                if (resumed) studio.showUsb(buttons, lx, ly, rx, ry, lt, rt);
                 leftX = lx;
                 leftY = ly;
                 rightX = rx;
@@ -757,6 +766,11 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
                 device.getVendorId(), device.getProductId(), device.getName());
     }
 
+    private void showControllerMappings() {
+        if (usbController == null) studio.showMappings(deviceKey());
+        else studio.showUsbMappings(usbController.getVendorId(), usbController.getProductId());
+    }
+
     private void setTesting(boolean active) {
         testing = active;
         handler.removeCallbacks(leave);
@@ -773,7 +787,7 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
     }
 
     private void render() {
-        studio.showMappings(deviceKey());
+        showControllerMappings();
         remapButton.setEnabled(!testing && deviceKey() != null);
         if (usbController != null) {
             deviceView.setText(getString(R.string.controller_test_usb_device,

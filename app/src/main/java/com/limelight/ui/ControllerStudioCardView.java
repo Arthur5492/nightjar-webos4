@@ -85,7 +85,7 @@ public final class ControllerStudioCardView extends View {
     }
     private String[] badges;
     private int hint;
-    private String caption;
+    private String caption, deadzoneTitle, readout;
     private int lastButtons = -1;
 
     public void setEditor(java.util.function.IntConsumer editor) {
@@ -104,6 +104,11 @@ public final class ControllerStudioCardView extends View {
 
     public void showUsb(int buttons, float lx, float ly, float rx, float ry, float lt, float rt) {
         input.usb(buttons, lx, ly, rx, ry, lt, rt);
+        updateInput();
+    }
+
+    public void showUsbMappings(int vendorId, int productId) {
+        input.selectUsb(vendorId, productId);
         updateInput();
     }
 
@@ -274,12 +279,20 @@ public final class ControllerStudioCardView extends View {
         syncFromPreferences(PreferenceManager.getDefaultSharedPreferences(context));
     }
 
+    private static int percentage(SharedPreferences prefs, String key, int fallback, int min, int max) {
+        try {
+            return clamp(prefs.getInt(key, fallback), min, max);
+        } catch (ClassCastException oldPreference) {
+            return fallback;
+        }
+    }
+
     /** Synchronizes diagram highlights and response curve with the current controller preferences. */
     public void syncFromPreferences(SharedPreferences prefs) {
         if (prefs == null) return;
-        stickDeadzonePercent = clamp(prefs.getInt(PREF_STICK_DZ, 7), -20, 20);
-        stickOuterDeadzonePercent = clamp(prefs.getInt(PREF_STICK_OUTER_DZ, 0), 0, 50);
-        triggerDeadzonePercent = clamp(prefs.getInt(PREF_TRIGGER_DZ, 2), 0, 30);
+        stickDeadzonePercent = percentage(prefs, PREF_STICK_DZ, 7, -20, 20);
+        stickOuterDeadzonePercent = percentage(prefs, PREF_STICK_OUTER_DZ, 0, 0, 50);
+        triggerDeadzonePercent = percentage(prefs, PREF_TRIGGER_DZ, 2, 0, 30);
         swapFaceButtons = prefs.getBoolean(PREF_SWAP_FACE, false);
         motionEnabled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
                 && prefs.getBoolean(PREF_MOTION, Build.VERSION.SDK_INT != Build.VERSION_CODES.S);
@@ -290,6 +303,8 @@ public final class ControllerStudioCardView extends View {
                 ? new String[] {order, getResources().getString(R.string.controller_studio_gyro), touchpad}
                 : new String[] {order, touchpad};
         lastButtons = -1;
+        deadzoneTitle = getResources().getString(R.string.title_seekbar_deadzone);
+        readout = deadzoneReadout();
         input.reload();
         updateInput();
         requestLayout();
@@ -301,6 +316,7 @@ public final class ControllerStudioCardView extends View {
         stickDeadzonePercent = inner;
         stickOuterDeadzonePercent = outer;
         triggerDeadzonePercent = trigger;
+        readout = deadzoneReadout();
         updateInput();
         updateAccessibilitySummary();
     }
@@ -581,11 +597,13 @@ public final class ControllerStudioCardView extends View {
         drawStickWell(canvas, 193, 113, 23, dzShare, ink, moon, accentInk, highContrast);
         drawStick(canvas, 61, 79, 26, state.lx, state.ly, ControllerPacket.LS_CLK_FLAG, ink, accentInk);
         drawStick(canvas, 193, 113, 23, state.rx, state.ry, ControllerPacket.RS_CLK_FLAG, ink, accentInk);
+        // In the editor a tap chooses the original physical source, even with swapped faces.
+        boolean showSwapped = swapFaceButtons && editControl == null;
         for (int i = 0; i < 4; i++) {
             drawKey(canvas, 107 + DX[i] * 18, 115 + DY[i] * 18, 8, 8, ARROWS[i], DIRECTIONS[i],
                     ink, face, edge, moon, onMoon);
             drawKey(canvas, 243 + DX[i] * 22, 87 + DY[i] * 22, 12, 12,
-                    (swapFaceButtons ? SWAPPED : FACE)[i], (swapFaceButtons ? SWAPPED_KEYS : FACE_KEYS)[i],
+                    (showSwapped ? SWAPPED : FACE)[i], (showSwapped ? SWAPPED_KEYS : FACE_KEYS)[i],
                     ink, face, edge, moon, onMoon);
         }
         canvas.restoreToCount(saved);
@@ -703,8 +721,7 @@ public final class ControllerStudioCardView extends View {
 
     private void drawDeadzoneCurve(Canvas canvas, RectF area, int ink, int muted, int moon,
                                    int accentInk, boolean highContrast) {
-        String title = getResources().getString(R.string.title_seekbar_deadzone);
-        String readout = deadzoneReadout();
+        String title = deadzoneTitle;
 
         textPaint.setTextSize(12f * sp);
         float titleW = textPaint.measureText(title);

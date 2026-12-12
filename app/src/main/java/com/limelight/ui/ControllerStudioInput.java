@@ -17,6 +17,7 @@ import com.limelight.binding.input.GamepadStickCalibration;
 import com.limelight.nvstream.jni.NightjarInputJni;
 
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Set;
 
 final class ControllerStudioInput {
@@ -26,10 +27,13 @@ final class ControllerStudioInput {
     private ControllerAxisMap axes = new ControllerAxisMap();
     private ControllerTestModel.Layout layout = new ControllerTestModel.Layout();
     private final int[] normalized = new int[6];
+    private final int[] remapState = new int[1];
+    private int faceQuirks;
     private GamepadStickCalibration calibration = GamepadStickCalibration.IDENTITY;
     private int hat, usb;
     private float x, y, rx, ry, lt, rt;
-    private int deviceId = Integer.MIN_VALUE;
+    private boolean hasAxes;
+    private InputDevice activeDevice;
     private String key;
     final ControllerAxisMap.Report output = new ControllerAxisMap.Report();
     float stickTravel;
@@ -40,43 +44,65 @@ final class ControllerStudioInput {
 
     void reset() {
         held.clear();
+        hasAxes = false;
         usb = hat = 0;
         x = y = rx = ry = lt = rt = 0;
     }
 
     void reload(String deviceKey) {
-        held.clear();
-        key = deviceKey;
-        buttons = key == null ? new ControllerButtonMap() : ControllerButtonMap.load(context, key);
-        axes = key == null ? new ControllerAxisMap() : ControllerAxisMap.load(context, key);
+        if (!Objects.equals(deviceKey, key)) {
+            reset();
+            activeDevice = null;
+            layout = new ControllerTestModel.Layout();
+            calibration = GamepadStickCalibration.IDENTITY;
+            key = deviceKey;
+        }
+        reload();
     }
 
-    void reload() { reload(key); }
+    void reload() {
+        buttons = key == null ? new ControllerButtonMap() : ControllerButtonMap.load(context, key);
+        axes = key == null ? new ControllerAxisMap() : ControllerAxisMap.load(context, key);
+        if (activeDevice != null) {
+            calibration = GamepadStickCalibration.load(context, activeDevice.getVendorId(),
+                    activeDevice.getProductId(), activeDevice.getName(), activeDevice.getDescriptor());
+        }
+    }
 
-    void select(InputDevice device) {
-        if (deviceId == device.getId()) return;
+    void selectUsb(int vendor, int product) {
         reset();
-        deviceId = device.getId();
-        reload(ControllerButtonMap.deviceKey(device.getVendorId(), device.getProductId(), device.getName()));
-        calibration = GamepadStickCalibration.load(context, device.getVendorId(), device.getProductId(),
-                device.getName(), device.getDescriptor());
+        activeDevice = null;
+        layout = new ControllerTestModel.Layout();
+        key = ControllerButtonMap.deviceKey(vendor, product, null);
+        calibration = GamepadStickCalibration.load(context, vendor, product, null, null);
+        reload();
+    }
+
+    private boolean selected(int id) {
+        return activeDevice != null && id == activeDevice.getId();
+    }
+
+    private void select(InputDevice device) {
+        if (selected(device.getId())) return;
+        reset();
+        activeDevice = device;
+        key = ControllerButtonMap.deviceKey(device.getVendorId(), device.getProductId(), device.getName());
+        reload();
         Set<Integer> ranges = new HashSet<>();
         for (InputDevice.MotionRange range : device.getMotionRanges()) {
             if ((range.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) != 0) ranges.add(range.getAxis());
         }
-        layout = ControllerTestModel.layout(ranges, device.getVendorId() == 0x054c &&
-                device.hasKeys(KeyEvent.KEYCODE_BUTTON_C)[0]);
-    }
-
-    void forget() {
-        reset();
-        deviceId = Integer.MIN_VALUE;
-        reload(null);
-        calibration = GamepadStickCalibration.IDENTITY;
+        boolean sony = device.getVendorId() == 0x054c;
+        boolean nonStandard = sony && device.hasKeys(KeyEvent.KEYCODE_BUTTON_C)[0];
+        layout = ControllerTestModel.layout(ranges, nonStandard);
+        faceQuirks = 0;
+        if (sony && layout.triggersIdleNegative) {
+            faceQuirks = nonStandard ? NightjarInputJni.QUIRK_NON_STD_DS4 : NightjarInputJni.QUIRK_LINUX_STD_FACE;
+        }
     }
 
     void removed(int id) {
-        if (deviceId == id) forget();
+        if (selected(id)) reload(null);
     }
 
     boolean key(KeyEvent event) {
@@ -92,8 +118,13 @@ final class ControllerStudioInput {
         if (!ControllerButtonMap.isRemappableSource(source) && ControllerTestModel.buttonFlag(code) == 0) return false;
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             select(device);
-            held.put(source, ControllerTestModel.buttonFlag(code, event.getScanCode(), buttons));
-        } else if (deviceId == device.getId()) {
+            // Keep the original source for user mappings. The default may depend on the
+            // scan code even for a normal Android key (older DualShock drivers).
+            int fallback = NightjarInputJni.remapKeyEvent(false, code, event.getScanCode(),
+                    event.getFlags(), event.hasNoModifiers(), device.getVendorId(), device.getProductId(),
+                    android.os.Build.VERSION.SDK_INT, faceQuirks, remapState);
+            held.put(source, fallback);
+        } else if (selected(device.getId())) {
             held.delete(source);
         }
         return true;
@@ -106,18 +137,20 @@ final class ControllerStudioInput {
         InputDevice device = event.getDevice();
         if (device == null || device.isVirtual()) return false;
         select(device);
+        hasAxes = true;
         hat = ControllerTestModel.hatFlags(event.getAxisValue(MotionEvent.AXIS_HAT_X),
                 event.getAxisValue(MotionEvent.AXIS_HAT_Y));
         x = event.getAxisValue(MotionEvent.AXIS_X);
         y = event.getAxisValue(MotionEvent.AXIS_Y);
         rx = layout.rightStickX < 0 ? 0 : event.getAxisValue(layout.rightStickX);
         ry = layout.rightStickY < 0 ? 0 : event.getAxisValue(layout.rightStickY);
-        lt = layout.leftTrigger < 0 ? 0 : layout.trigger(event.getAxisValue(layout.leftTrigger));
-        rt = layout.rightTrigger < 0 ? 0 : layout.trigger(event.getAxisValue(layout.rightTrigger));
+        lt = layout.leftTriggerValue(event);
+        rt = layout.rightTriggerValue(event);
         return true;
     }
 
     void usb(int flags, float lx, float ly, float rightX, float rightY, float left, float right) {
+        hasAxes = true;
         usb = flags;
         x = lx;
         y = ly;
@@ -134,14 +167,15 @@ final class ControllerStudioInput {
         int touchButtons = stick ? 0 : ControllerTestModel.buttonFlag(touched);
         int flags = hat | buttons.mapButtonFlags(usb | touchButtons, swap);
         for (int i = 0; i < held.size(); i++) {
-            int flag = held.valueAt(i);
-            if (swap && buttons.map(held.keyAt(i)) == ControllerButtonMap.UNMAPPED) {
-                flag = buttons.mapButtonFlags(flag, true);
-            }
-            flags |= flag;
+            int fallback = held.valueAt(i);
+            if (swap) fallback = NightjarInputJni.flipFaceButtonKeyCode(fallback);
+            flags |= ControllerTestModel.mappedButtonFlag(held.keyAt(i), fallback, buttons);
         }
-        float lx = calibration.normalizeLeftX(x), ly = calibration.normalizeLeftY(y);
-        float rightX = calibration.normalizeRightX(rx), rightY = calibration.normalizeRightY(ry);
+        // A controller's offset at rest is meaningful only once there's a real sample.
+        float lx = hasAxes ? calibration.normalizeLeftX(x) : 0;
+        float ly = hasAxes ? calibration.normalizeLeftY(y) : 0;
+        float rightX = hasAxes ? calibration.normalizeRightX(rx) : 0;
+        float rightY = hasAxes ? calibration.normalizeRightY(ry) : 0;
         if (touched == KeyEvent.KEYCODE_BUTTON_THUMBL) { lx = tx; ly = ty; }
         if (touched == KeyEvent.KEYCODE_BUTTON_THUMBR) { rightX = tx; rightY = ty; }
         float left = touched == KeyEvent.KEYCODE_BUTTON_L2 ? tx : lt;
@@ -153,6 +187,10 @@ final class ControllerStudioInput {
         flags &= ~(ControllerTestModel.LT_FLAG | ControllerTestModel.RT_FLAG);
         float lm = (float) Math.hypot(lx, ly), rm = (float) Math.hypot(rightX, rightY);
         stickTravel = Math.min(1f, Math.max(lm, rm));
+        if (stickTravel == 0 && left == 0 && right == 0) {
+            axes.apply(flags, (byte) 0, (byte) 0, (short) 0, (short) 0, (short) 0, (short) 0, output);
+            return;
+        }
         // Use the same signed Y and radial deadzone calculations as a streamed controller report.
         NightjarInputJni.normalizeUsbAxes(lx, ly, rightX, rightY, left, right, inner / 100f,
                 inner / 100f, outer / 100f, triggerZone / 100f, normalized);

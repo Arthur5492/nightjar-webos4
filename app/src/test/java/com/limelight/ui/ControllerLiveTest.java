@@ -18,6 +18,7 @@ import android.view.View;
 import com.limelight.R;
 import com.limelight.binding.input.ControllerAxisMap;
 import com.limelight.binding.input.ControllerButtonMap;
+import com.limelight.binding.input.GamepadStickCalibration;
 import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.preferences.ControllerMappingActivity;
 import com.limelight.preferences.ControllerTestActivity;
@@ -32,6 +33,7 @@ import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
 import org.robolectric.shadows.ShadowInputDevice;
 import org.robolectric.util.ReflectionHelpers;
+import org.robolectric.util.ReflectionHelpers.ClassParameter;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -50,27 +52,160 @@ public class ControllerLiveTest {
     private int pad;
 
     private void connect(Context context) {
+        pad = register(context, 7, 0x045e).getId();
+    }
+
+    private static InputDevice register(Context context, int id, int vendor) {
         InputDevice device = ShadowInputDevice.makeInputDeviceNamed("Studio gamepad");
-        ReflectionHelpers.setField(device, "mId", 7);
+        ReflectionHelpers.setField(device, "mId", id);
         ReflectionHelpers.setField(device, "mIsExternal", true);
-        ReflectionHelpers.setField(device, "mVendorId", 0x045e);
+        ReflectionHelpers.setField(device, "mVendorId", vendor);
         ReflectionHelpers.setField(device, "mProductId", 0xb13);
         ReflectionHelpers.setField(device, "mDescriptor", "studio-controller");
         ReflectionHelpers.setField(device, "mSources", InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_JOYSTICK);
         ReflectionHelpers.setField(device, "mMotionRanges", new ArrayList<InputDevice.MotionRange>());
+        for (int axis : new int[] {MotionEvent.AXIS_RX, MotionEvent.AXIS_RY, MotionEvent.AXIS_Z,
+                MotionEvent.AXIS_RZ, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y}) {
+            ReflectionHelpers.callInstanceMethod(device, "addMotionRange",
+                    ClassParameter.from(int.class, axis),
+                    ClassParameter.from(int.class, InputDevice.SOURCE_JOYSTICK),
+                    ClassParameter.from(float.class, -1f), ClassParameter.from(float.class, 1f),
+                    ClassParameter.from(float.class, 0f), ClassParameter.from(float.class, 0f),
+                    ClassParameter.from(float.class, 0f));
+        }
         InputManager manager = (InputManager) context.getSystemService(Context.INPUT_SERVICE);
         shadowOf(manager).addInputDevice(device);
-        pad = device.getId();
-        assertNotNull(InputDevice.getDevice(pad));
+        assertNotNull(InputDevice.getDevice(id));
         assertFalse(device.isVirtual());
         assertTrue(device.supportsSource(InputDevice.SOURCE_GAMEPAD));
+        return device;
     }
 
     private KeyEvent key(int code, boolean down) {
+        return key(code, down, 0, 0);
+    }
+
+    private KeyEvent key(int code, boolean down, int scan, int flags) {
         KeyEvent event = new KeyEvent(1, 2, down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, code,
-                0, 0, pad, 0, 0, InputDevice.SOURCE_GAMEPAD);
+                0, 0, pad, scan, flags, InputDevice.SOURCE_GAMEPAD);
         shadowOf(event).setDevice(InputDevice.getDevice(pad));
         return event;
+    }
+
+    private void move(ControllerTestActivity activity, float hatX, float hatY, float left, float right) {
+        MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
+        p.id = 0;
+        MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
+        c.setAxisValue(MotionEvent.AXIS_HAT_X, hatX);
+        c.setAxisValue(MotionEvent.AXIS_HAT_Y, hatY);
+        c.setAxisValue(MotionEvent.AXIS_Z, left);
+        c.setAxisValue(MotionEvent.AXIS_RZ, right);
+        MotionEvent event = MotionEvent.obtain(1, 2, MotionEvent.ACTION_MOVE, 1,
+                new MotionEvent.PointerProperties[] {p}, new MotionEvent.PointerCoords[] {c},
+                0, 0, 1, 1, pad, 0, InputDevice.SOURCE_JOYSTICK, 0);
+        shadowOf(event).setDevice(InputDevice.getDevice(pad));
+        try {
+            assertTrue(activity.dispatchGenericMotionEvent(event));
+        } finally {
+            event.recycle();
+        }
+    }
+
+    @Test public void wrongPreferenceTypeFallsBackWithoutOverwritingStoredValue() {
+        Context context = RuntimeEnvironment.getApplication();
+        context.setTheme(R.style.AppTheme);
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        prefs.edit().putString(ControllerStudioCardView.PREF_STICK_DZ, "old")
+                .putBoolean(ControllerStudioCardView.PREF_TRIGGER_DZ, true)
+                .putInt(ControllerStudioCardView.PREF_STICK_OUTER_DZ, 12).apply();
+        ControllerStudioCardView card = new ControllerStudioCardView(context);
+        assertEquals(7, card.stickDeadzonePercent());
+        assertEquals(2, card.triggerDeadzonePercent());
+        assertEquals(12, card.stickOuterDeadzonePercent());
+        assertEquals("old", prefs.getString(ControllerStudioCardView.PREF_STICK_DZ, ""));
+    }
+
+    @Test public void nonstandardDualShockUsesScanCodeUnlessThePlayerMappedThisPhysicalButton() {
+        Context context = RuntimeEnvironment.getApplication();
+        pad = register(context, 9, 0x054c).getId();
+        shadowOf((InputManager) context.getSystemService(Context.INPUT_SERVICE))
+                .addInputDeviceKeys(pad, new int[] {KeyEvent.KEYCODE_BUTTON_C});
+        String model = ControllerButtonMap.deviceKey(0x054c, 0xb13, null);
+        ControllerButtonMap map = new ControllerButtonMap();
+        map.put(KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_B);
+        map.save(context, model);
+        ControllerStudioInput input = new ControllerStudioInput(context);
+        assertTrue(input.key(key(KeyEvent.KEYCODE_BUTTON_A, true, 304, 0)));
+        input.update(7, 0, 2, false, 0, 0, 0);
+        assertEquals(ControllerPacket.X_FLAG, input.output.buttons);
+        input.update(7, 0, 2, true, 0, 0, 0);
+        assertEquals(ControllerPacket.Y_FLAG, input.output.buttons);
+        map.put(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_X);
+        map.save(context, model);
+        input.reload();
+        input.update(7, 0, 2, true, 0, 0, 0);
+        assertEquals(ControllerPacket.X_FLAG, input.output.buttons);
+        input.key(key(KeyEvent.KEYCODE_BUTTON_A, false, 304, 0));
+        input.update(7, 0, 2, true, 0, 0, 0);
+        assertEquals(0, input.output.buttons);
+    }
+
+    @Config(sdk = 29)
+    @Test public void untouchedSignedTriggersStayAtRestUntilEachMovesOnThisDevice() throws Exception {
+        connect(RuntimeEnvironment.getApplication());
+        try (ActivityController<ControllerTestActivity> screen =
+                     Robolectric.buildActivity(ControllerTestActivity.class).setup()) {
+            ControllerTestActivity activity = screen.get();
+            ControllerStudioCardView card = activity.findViewById(R.id.controller_live_card);
+            ControllerStudioInput input = ReflectionHelpers.getField(card, "input");
+            move(activity, 0, 0, 0, 0);
+            assertEquals(0, input.output.lt);
+            assertEquals(0, input.output.rt);
+            assertEquals(0f, (float) ReflectionHelpers.getField(activity, "leftTrigger"), 0f);
+            move(activity, 0, 0, -1, 0);
+            move(activity, 0, 0, 0, 0);
+            assertEquals(127, input.output.lt & 255);
+            assertEquals(0, input.output.rt);
+            assertEquals(.5f, (float) ReflectionHelpers.getField(activity, "leftTrigger"), 0f);
+            assertEquals(0f, (float) ReflectionHelpers.getField(activity, "rightTrigger"), 0f);
+            move(activity, 0, 0, 0, 1);
+            assertEquals(255, input.output.rt & 255);
+            pad = register(activity, 11, 0x1234).getId();
+            move(activity, 0, 0, 0, 0);
+            assertEquals(0, input.output.lt);
+            assertEquals(0, input.output.rt);
+            assertEquals(0f, (float) ReflectionHelpers.getField(activity, "rightTrigger"), 0f);
+        }
+    }
+
+    @Config(sdk = 29)
+    @Test public void hatOnlyDpadAdjustsFocusedSliderOncePerEdgeAndNeverDuringTest() throws Exception {
+        connect(RuntimeEnvironment.getApplication());
+        try (ActivityController<ControllerTestActivity> screen =
+                     Robolectric.buildActivity(ControllerTestActivity.class).setup()) {
+            ControllerTestActivity activity = screen.get();
+            activity.findViewById(R.id.controller_live_tune).performClick();
+            StepSlider inner = activity.findViewById(R.id.controller_live_inner);
+            StepSlider outer = activity.findViewById(R.id.controller_live_outer);
+            shadowOf(android.os.Looper.getMainLooper()).idle();
+            assertTrue(inner.requestFocusFromTouch());
+            int start = inner.getPosition();
+            move(activity, 1, 0, 0, 0);
+            move(activity, 1, 0, 0, 0);
+            assertEquals(start + 1, inner.getPosition());
+            move(activity, 0, 0, 0, 0);
+            move(activity, -1, 0, 0, 0);
+            assertEquals(start, inner.getPosition());
+            move(activity, 0, 1, 0, 0);
+            assertTrue(outer.hasFocus());
+            move(activity, 0, -1, 0, 0);
+            assertTrue(inner.hasFocus());
+            activity.findViewById(R.id.controller_live_toggle).performClick();
+            move(activity, 1, 0, 0, 0);
+            move(activity, 0, 1, 0, 0);
+            assertEquals(start, inner.getPosition());
+            assertTrue(inner.hasFocus());
+        }
     }
 
     @Test public void keysSharingOneMappingStayLitUntilBothAreUp() {
@@ -91,6 +226,43 @@ public class ControllerLiveTest {
         input.update(7, 0, 2, true, 0, 0, 0);
         assertEquals(0, input.output.buttons);
         assertFalse(input.key(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A)));
+    }
+
+    @Test public void calibratedSamplesUseCurrentDeviceAndClearWithoutShowingPhantomDrift() {
+        Context context = RuntimeEnvironment.getApplication();
+        connect(context);
+        ControllerStudioInput input = new ControllerStudioInput(context);
+        MotionEvent event = MotionEvent.obtain(1, 2, MotionEvent.ACTION_MOVE, .15f, -.7f, 0);
+        event.setSource(InputDevice.SOURCE_JOYSTICK);
+        shadowOf(event).setDevice(InputDevice.getDevice(pad));
+        try {
+            assertTrue(input.move(event));
+        } finally {
+            event.recycle();
+        }
+        input.update(7, 0, 2, false, 0, 0, 0);
+        assertTrue(input.output.lx > 4000);
+        assertTrue("up is positive Y to the host", input.output.ly > 20000);
+        GamepadStickCalibration calibration = new GamepadStickCalibration(
+                new GamepadStickCalibration.Axis(.15f, -1, 1), null, null, null);
+        calibration.save(context, 0x045e, 0xb13, null, "studio-controller");
+        input.reload();
+        input.update(7, 0, 2, false, 0, 0, 0);
+        assertEquals(0, input.output.lx);
+        input.reset();
+        input.update(7, 0, 2, false, 0, 0, 0);
+        assertEquals(0, input.output.lx);
+        assertEquals(0, input.output.ly);
+        input.selectUsb(0x045e, 0xb13);
+        input.usb(0, .15f, -.7f, 0, 0, 0, 0);
+        input.update(7, 0, 2, false, 0, 0, 0);
+        assertTrue("USB uses the model's calibration, not an Android descriptor", input.output.lx > 4000);
+        assertTrue(input.output.ly > 20000);
+        calibration.save(context, 0x045e, 0xb13, null, null);
+        input.selectUsb(0x045e, 0xb13);
+        input.usb(0, .15f, -.7f, 0, 0, 0, 0);
+        input.update(7, 0, 2, false, 0, 0, 0);
+        assertEquals(0, input.output.lx);
     }
 
     @Test public void usbAxesAndButtonsReflectRemapsAndDeadZonesImmediately() {
@@ -137,7 +309,14 @@ public class ControllerLiveTest {
             assertTrue(activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_DPAD_DOWN, false)));
             assertEquals(activity.getString(R.string.controller_live_end), toggle.getText().toString());
             assertTrue(toggle.hasFocus());
+            assertTrue(activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_BUTTON_A, true)));
             activity.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
+            assertTrue(activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_BUTTON_A, false)));
+            assertEquals(activity.getString(R.string.controller_live_start), toggle.getText().toString());
+            toggle.performClick();
+            assertTrue(activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_BUTTON_B, true)));
+            shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1));
+            assertTrue(activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_BUTTON_B, false)));
             assertFalse(activity.isFinishing());
             assertEquals(activity.getString(R.string.controller_live_start), toggle.getText().toString());
         }
@@ -204,6 +383,35 @@ public class ControllerLiveTest {
     private static void nudge(ControllerTestActivity activity, int id, int direction) {
         StepSlider slider = activity.findViewById(id);
         assertTrue(slider.onKeyDown(direction, new KeyEvent(KeyEvent.ACTION_DOWN, direction)));
+    }
+
+    @Test public void secondControllerRequiresAPressToChangeTheRemappingTarget() throws Exception {
+        connect(RuntimeEnvironment.getApplication());
+        try (ActivityController<ControllerMappingActivity> screen =
+                     Robolectric.buildActivity(ControllerMappingActivity.class).setup()) {
+            ControllerMappingActivity activity = screen.get();
+            String original = ControllerButtonMap.deviceKey(0x045e, 0xb13, null);
+            assertEquals(original, ReflectionHelpers.getField(activity, "deviceKey"));
+            InputDevice second = register(activity, 11, 0x1234);
+            MotionEvent event = MotionEvent.obtain(1, 2, MotionEvent.ACTION_MOVE, .1f, 0, 0);
+            event.setSource(InputDevice.SOURCE_JOYSTICK);
+            shadowOf(event).setDevice(second);
+            try {
+                activity.dispatchGenericMotionEvent(event);
+            } finally {
+                event.recycle();
+            }
+            assertEquals(original, ReflectionHelpers.getField(activity, "deviceKey"));
+            pad = second.getId();
+            activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_BUTTON_X, true, 0, KeyEvent.FLAG_FALLBACK));
+            activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_DPAD_DOWN, true));
+            activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_DPAD_DOWN, false));
+            assertEquals(original, ReflectionHelpers.getField(activity, "deviceKey"));
+            activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_BUTTON_X, true));
+            activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_BUTTON_X, false));
+            assertEquals(ControllerButtonMap.deviceKey(0x1234, 0xb13, null),
+                    ReflectionHelpers.getField(activity, "deviceKey"));
+        }
     }
 
     @Test public void dragPreviewsTravelAndTapRemapsAStickClickForTheSelectedController() throws Exception {
