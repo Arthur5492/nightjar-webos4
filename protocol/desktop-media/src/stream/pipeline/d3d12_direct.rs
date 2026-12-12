@@ -20,8 +20,10 @@
 //! elsewhere this module is not compiled and no GPU decode runs.
 //!
 //! Depths: H.264 is 8-bit 4:2:0 only; HEVC and AV1 admit 8-bit (NV12) and 10-bit
-//! (P010) 4:2:0, both presented by `upload_d3d12` as matched format pairs (12-bit
-//! refuses at session open, taking the sticky FFmpeg fallback — never a downconvert).
+//! (P010) 4:2:0, both presented by `upload_d3d12` as matched format pairs, plus
+//! packed 4:4:4 (AYUV/Y410) when the stream negotiates packed chroma — unpacked
+//! planar 4:4:4 stays refused (there is no such surface format) (12-bit refuses at
+//! session open, taking the sticky FFmpeg fallback — never a downconvert).
 //! AV1 additionally refuses its unrepresentable shapes visibly in `d3d12_decode`
 //! (show-existing, film grain, frame ids). HEVC pictures with `pic_output_flag` clear
 //! are decoded and kept as references but never queued, exactly like the Vulkan rung.
@@ -76,7 +78,10 @@ pub(super) fn d3d12_presenter_wired() -> bool {
 /// `NIGHTJAR_NATIVE_DECODER`), one of the codecs the session opens, a depth the session
 /// presents (8-bit for every codec; 10-bit only for HEVC/AV1, whose P010 pictures the
 /// presenter shows — 10-bit H.264 and any 12-bit stream the setup flags as 10-bit are
-/// refused at the session open below and fall back stickily), not 4:4:4, unpacked, not
+/// refused at the session open below and fall back stickily), either plain 4:2:0
+/// unpacked or packed 4:4:4 (`chroma_packing == 1`) for HEVC/AV1 (the packed AYUV/Y410
+/// surface the presenter draws through the 4:4:4 surface entry; unpacked planar
+/// 4:4:4 has no surface format and stays refused, as does any H.264 4:4:4), not
 /// refused this stream, and a presenter that can show the session's pictures on a
 /// presenter D3D11 device.
 #[allow(clippy::too_many_arguments)]
@@ -89,13 +94,25 @@ pub(super) fn rung_eligible(
     refused: bool,
     presenter_ready: bool,
 ) -> bool {
+    let packed444 = chroma444 && chroma_packing == 1 && matches!(codec, Codec::Hevc | Codec::Av1);
     native_on
         && matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1)
         && (!ten_bit || matches!(codec, Codec::Hevc | Codec::Av1))
-        && !chroma444
-        && chroma_packing == 0
+        && ((!chroma444 && chroma_packing == 0) || packed444)
         && !refused
         && presenter_ready
+}
+
+/// The `D3d12Meta.format_name` for a picture's leased-resource format: the packed
+/// 4:4:4 formats by depth, else the 4:2:0 pair. Pure, so the meta/lease pairing the
+/// presenter checks is testable without a session.
+fn d3d12_meta_format_name(chroma444: bool, ten_bit: bool) -> &'static str {
+    match (chroma444, ten_bit) {
+        (true, true) => "y410",
+        (true, false) => "ayuv",
+        (false, true) => "p010",
+        (false, false) => "nv12",
+    }
 }
 
 /// The stream's codec as the native parsers see it (the FFmpeg ladder's `codec_of`).
@@ -369,16 +386,16 @@ impl D3d12Direct {
                     ));
                 }
             };
-            // Shape gate per picture: 4:2:0 with a session-presented depth.
-            // H.264 is 8-bit only (a 10-bit H.264 AU refuses here); HEVC/AV1
-            // admit 8 and 10 bits here and let the session open refuse 12-bit
-            // visibly (sticky FFmpeg fallback, never a downconvert). Every
-            // picture's shape is validated before any of them is decoded, so
-            // a refused shape cannot leave an earlier picture of the same AU
-            // already queued. (`display_*, coded_*, ten_bit` below are
-            // per-picture; `ten_bit` is truthful from the parsed depth —
-            // exactly 10 bits — and rides `D3d12Meta`.)
-            let mut shapes: Vec<(u32, u32, u32, u32, bool, bool)> =
+            // Shape gate per picture: 4:2:0, or packed 4:4:4 on the packed rung,
+            // with a session-presented depth. H.264 is 8-bit 4:2:0 only (a 10-bit
+            // or 4:4:4 H.264 AU refuses here); HEVC/AV1 admit 8 and 10 bits here
+            // and let the session open refuse 12-bit visibly (sticky FFmpeg
+            // fallback, never a downconvert). Every picture's shape is validated
+            // before any of them is decoded, so a refused shape cannot leave an
+            // earlier picture of the same AU already queued. (`display_*, coded_*,
+            // ten_bit, chroma444` below are per-picture; `ten_bit` is truthful from
+            // the parsed depth — exactly 10 bits — and both ride `D3d12Meta`.)
+            let mut shapes: Vec<(u32, u32, u32, u32, bool, bool, bool)> =
                 Vec::with_capacity(pictures.len());
             for shape_parsed in &pictures {
                 let shape = match shape_parsed {
@@ -391,17 +408,19 @@ impl D3d12Direct {
                             && info.params.bit_depth_luma == 8
                             && info.params.bit_depth_chroma == 8,
                         info.params.bit_depth_luma == 10,
+                        false,
                     ),
                     Parsed::Hevc(info) => (
                         info.params.display_width,
                         info.params.display_height,
                         info.params.coded_width,
                         info.params.coded_height,
-                        info.params.chroma_format_idc == 1
+                        matches!(info.params.chroma_format_idc, 1 | 3)
                             && !info.params.separate_colour_plane_flag
                             && info.params.bit_depth_luma_minus8
                                 == info.params.bit_depth_chroma_minus8,
                         info.params.bit_depth_luma_minus8 == 2,
+                        info.params.chroma_format_idc == 3,
                     ),
                     Parsed::Av1(info) => (
                         info.frame.render_width,
@@ -409,9 +428,15 @@ impl D3d12Direct {
                         info.frame.frame_width,
                         info.frame.frame_height,
                         !info.params.mono_chrome
-                            && info.params.chroma_subsampling_x
-                            && info.params.chroma_subsampling_y,
+                            && ((info.params.chroma_subsampling_x
+                                && info.params.chroma_subsampling_y)
+                                || (info.params.seq_profile == 1
+                                    && !info.params.chroma_subsampling_x
+                                    && !info.params.chroma_subsampling_y)),
                         info.params.bit_depth == 10,
+                        info.params.seq_profile == 1
+                            && !info.params.chroma_subsampling_x
+                            && !info.params.chroma_subsampling_y,
                     ),
                 };
                 if !shape.4 {
@@ -420,13 +445,13 @@ impl D3d12Direct {
                         .decode_errors
                         .fetch_add(1, Ordering::Relaxed);
                     return Err(match self.codec {
-                        Codec::Hevc => "native D3D12VA only decodes 4:2:0 HEVC with equal \
-                         luma/chroma depths this wave (12-bit refuses at session open; \
-                         other chroma is refused here, not copied)"
+                        Codec::Hevc => "native D3D12VA only decodes 4:2:0 or packed 4:4:4 \
+                         HEVC with equal luma/chroma depths this wave (12-bit refuses at \
+                         session open; mono/4:2:2/other chroma is refused here, not copied)"
                             .to_owned(),
-                        Codec::Av1 => "native D3D12VA only decodes 4:2:0 AV1 this wave \
-                         (12-bit refuses at session open; mono/other chroma is refused \
-                         here, not copied)"
+                        Codec::Av1 => "native D3D12VA only decodes 4:2:0 or packed 4:4:4 \
+                         AV1 this wave (12-bit refuses at session open; mono/4:2:2/other \
+                         chroma is refused here, not copied)"
                             .to_owned(),
                         _ => "native D3D12VA only decodes 8-bit 4:2:0 H.264".to_owned(),
                     });
@@ -439,7 +464,8 @@ impl D3d12Direct {
             // submit (see the `ParameterChange` arm).
             let mut submitted_any = false;
             for (parsed, shape) in pictures.iter().zip(&shapes) {
-                let (display_w, display_h, coded_w, coded_h, _supported_shape, ten_bit) = *shape;
+                let (display_w, display_h, coded_w, coded_h, _supported_shape, ten_bit, chroma444) =
+                    *shape;
                 let sei = match parsed {
                     Parsed::H264(info) => info.sei,
                     Parsed::Hevc(info) => info.sei,
@@ -590,7 +616,7 @@ impl D3d12Direct {
                             coded_width,
                             coded_height,
                             ten_bit,
-                            format_name: if ten_bit { "p010" } else { "nv12" },
+                            format_name: d3d12_meta_format_name(chroma444, ten_bit),
                             pts,
                             color_space: match setup.color_space {
                                 nightjar_core::sdp::COLORSPACE_REC_601 => 5,
@@ -787,11 +813,40 @@ mod tests {
         );
         assert!(
             !rung_eligible(base.0, base.1, base.2, true, base.4, base.5, base.6),
-            "4:4:4"
+            "unpacked planar 4:4:4 (no surface format)"
         );
         assert!(
             !rung_eligible(base.0, base.1, base.2, base.3, 1, base.5, base.6),
-            "packed"
+            "packed without 4:4:4"
+        );
+        // Packed 4:4:4: HEVC/AV1 at 8 bits (AYUV) and 10 bits (Y410) open; H.264
+        // 4:4:4 stays refused (no packed H.264 profile in scope), and unpacked
+        // planar 4:4:4 or any other packing value stays refused for every codec.
+        for codec in [Codec::Hevc, Codec::Av1] {
+            assert!(
+                rung_eligible(true, codec, false, true, 1, false, true),
+                "{codec:?} packed 4:4:4 8-bit opens the rung (AYUV)"
+            );
+            assert!(
+                rung_eligible(true, codec, true, true, 1, false, true),
+                "{codec:?} packed 4:4:4 10-bit opens the rung (Y410)"
+            );
+            assert!(
+                !rung_eligible(true, codec, false, true, 0, false, true),
+                "{codec:?} unpacked planar 4:4:4 stays refused"
+            );
+            assert!(
+                !rung_eligible(true, codec, false, true, 2, false, true),
+                "{codec:?} packing 2 stays refused"
+            );
+        }
+        assert!(
+            !rung_eligible(true, Codec::H264, false, true, 1, false, true),
+            "H.264 packed 4:4:4 stays refused"
+        );
+        assert!(
+            !rung_eligible(true, Codec::H264, true, true, 1, false, true),
+            "H.264 packed 4:4:4 10-bit stays refused"
         );
         assert!(
             !rung_eligible(base.0, base.1, base.2, base.3, base.4, true, base.6),
@@ -801,6 +856,14 @@ mod tests {
             !rung_eligible(base.0, base.1, base.2, base.3, base.4, base.5, false),
             "presenter cannot show its pictures yet"
         );
+    }
+
+    #[test]
+    fn meta_format_name_names_the_leased_format_by_chroma_and_depth() {
+        assert_eq!(d3d12_meta_format_name(false, false), "nv12");
+        assert_eq!(d3d12_meta_format_name(false, true), "p010");
+        assert_eq!(d3d12_meta_format_name(true, false), "ayuv");
+        assert_eq!(d3d12_meta_format_name(true, true), "y410");
     }
 
     #[test]
