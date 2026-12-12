@@ -94,6 +94,12 @@ pub const VA_SURFACE_ATTRIB_MEM_TYPE_VA: u32 = 0x0000_0001;
 pub const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 0x4000_0000;
 /// `VASurfaceAttribMemoryType` (surface-attribute enum value 6 in va.h).
 pub const VA_SURFACE_ATTRIB_MEMORY_TYPE: u32 = 6;
+/// `VASurfaceAttribPixelFormat` (surface-attribute enum value 1 in va.h): the
+/// fourcc a `vaCreateSurfaces` call allocates the surface in.
+pub const VA_SURFACE_ATTRIB_PIXEL_FORMAT: u32 = 1;
+/// `VA_FOURCC_NV12` (va.h): the two-plane 8-bit 4:2:0 fourcc every surface this
+/// session creates carries in its `VASurfaceAttribPixelFormat` attribute.
+pub const VA_FOURCC_NV12: u32 = 0x3231_564e;
 /// `VA_SURFACE_ATTRIB_SETTABLE` (va.h surface-attribute flag for the inputs
 /// `vaCreateSurfaces` accepts).
 pub const VA_SURFACE_ATTRIB_SETTABLE: u32 = 0x0000_0002;
@@ -308,6 +314,31 @@ pub fn pick_surface_mem_type(mask: u32) -> Option<u32> {
 pub fn surface_mem_type_attrib_unsupported_by(vendor: &str) -> bool {
     let vendor = vendor.to_ascii_lowercase();
     vendor.contains("ubit") || vendor.contains("ihd")
+}
+
+/// The attribute list one `vaCreateSurfaces` batch carries, following FFmpeg's
+/// frames allocation (`vaapi_frames_init` in hwcontext_vaapi.c, fed by
+/// `vaapi_decode_find_best_format` in vaapi_decode.c): always a
+/// `VASurfaceAttribPixelFormat` naming the NV12 fourcc (the RT-format argument
+/// alone does not pin the allocated format on every driver — iHD is documented
+/// in FFmpeg as ignoring it), plus a native-VA mem-type attrib unless the
+/// driver carries the iHD `ATTRIB_MEMTYPE` quirk, in which case FFmpeg omits
+/// only the mem-type attrib and still sets the pixel format. Pure so the list
+/// tests on any host.
+pub fn surface_create_attribs(mem_type_attrib_unsupported: bool) -> Vec<VaSurfaceAttrib> {
+    let mut attribs = vec![VaSurfaceAttrib {
+        attrib_type: VA_SURFACE_ATTRIB_PIXEL_FORMAT,
+        flags: VA_SURFACE_ATTRIB_SETTABLE,
+        value: VaGenericValue::integer(VA_FOURCC_NV12 as i32),
+    }];
+    if !mem_type_attrib_unsupported {
+        attribs.push(VaSurfaceAttrib {
+            attrib_type: VA_SURFACE_ATTRIB_MEMORY_TYPE,
+            flags: VA_SURFACE_ATTRIB_SETTABLE,
+            value: VaGenericValue::integer(VA_SURFACE_ATTRIB_MEM_TYPE_VA as i32),
+        });
+    }
+    attribs
 }
 
 /// `VAPictureH264` (va.h). `VA_PADDING_LOW` is 4.
@@ -2067,8 +2098,18 @@ mod linux {
         })
     }
 
-    /// Creates the decode context for `params` on `surfaces` (the one creation path
-    /// both `open` and `flush` use).
+    /// Creates the decode context for `params` (the one creation path both
+    /// `open` and `flush` use). `surfaces` is the session's picture pool; it is
+    /// named in the diagnostic line only — the call itself passes no render
+    /// targets (`NULL`, 0), FFmpeg's sequence on libva >= 1.0
+    /// (`initial_pool_size = 0`, so its fixed surface list stays null in
+    /// `ff_vaapi_decode_init`'s `vaCreateContext`, vaapi_decode.c): the targets
+    /// argument is a hint, and drivers register each picture surface lazily at
+    /// `vaBeginPicture` (iHD's `DdiMediaDecode::BeginPicture` registers the
+    /// current target), so pre-registering the pool at context creation is
+    /// unnecessary. The NUC iHD open reached this call with the pool passed
+    /// and `vaCreateContext` returned `VA_STATUS_ERROR_ALLOCATION_FAILED`
+    /// (0x2); the line below prints every argument so a rerun shows them.
     fn create_context_on(
         fns: &LibvaFns,
         display: *mut c_void,
@@ -2077,22 +2118,27 @@ mod linux {
         params: &VaSessionParams,
     ) -> Result<u32> {
         let mut context = 0u32;
-        // SAFETY: config/surfaces belong to the live display, sized for `params`.
-        check(
-            unsafe {
-                (fns.create_context)(
-                    display,
-                    config,
-                    params.coded_width as c_int,
-                    params.coded_height as c_int,
-                    VA_PROGRESSIVE,
-                    surfaces.as_ptr() as *mut u32,
-                    surfaces.len() as c_int,
-                    &mut context,
-                )
-            },
-            "vaCreateContext",
-        )?;
+        // SAFETY: `config` belongs to the live display, sized for `params`;
+        // render targets are null exactly when the count is zero.
+        let status = unsafe {
+            (fns.create_context)(
+                display,
+                config,
+                params.coded_width as c_int,
+                params.coded_height as c_int,
+                VA_PROGRESSIVE,
+                std::ptr::null_mut(),
+                0,
+                &mut context,
+            )
+        };
+        eprintln!(
+            "nightjar: VA-API vaCreateContext config {config:#x} coded {}x{} flags {VA_PROGRESSIVE:#x} render_targets 0 (null) surfaces {} -> status {status:#x} context {context:#x}",
+            params.coded_width,
+            params.coded_height,
+            surfaces.len(),
+        );
+        check(status, "vaCreateContext")?;
         Ok(context)
     }
 
@@ -2347,7 +2393,7 @@ mod linux {
         }
 
         /// Opens `path` for `params`: display + initialize, profile/entrypoint/
-        /// RT-format/max-size checks, config, exportable surfaces, context. Every
+        /// RT-format/max-size checks, config, context, exportable surfaces. Every
         /// failure refuses visibly with what was missing.
         pub fn open(path: &str, params: VaSessionParams) -> Result<Self> {
             let fns = libva_fns()?;
@@ -2477,20 +2523,21 @@ mod linux {
                     params.coded_height
                 ));
             }
-            let mut config_attribs = [VaConfigAttrib {
-                attrib_type: VA_CONFIG_ATTRIB_RT_FORMAT,
-                value: VA_RT_FORMAT_YUV420,
-            }];
             let mut config = 0u32;
-            // SAFETY: `config_attribs` is live for the call; `config` receives the id.
+            // SAFETY: `config` receives the id. No config attribs: FFmpeg's
+            // `vaapi_decode_make_config` passes `NULL, 0` and lets the driver
+            // pick its default decode config for the profile/entrypoint (the
+            // RT-format and max-size offers were already checked above from
+            // `vaGetConfigAttributes`); the explicit RT-format attrib this
+            // used to pass selected a different driver config atom.
             check(
                 unsafe {
                     (fns.create_config)(
                         display,
                         params.profile,
                         VA_ENTRYPOINT_VLD,
-                        config_attribs.as_mut_ptr(),
-                        config_attribs.len() as c_int,
+                        std::ptr::null_mut(),
+                        0,
                         &mut config,
                     )
                 },
@@ -2528,6 +2575,21 @@ mod linux {
             }
             let count = surface_pool_count(params.max_num_ref_frames) as usize;
             let mut surfaces = vec![0u32; count];
+            // Context before surfaces, with no render targets: FFmpeg's modern
+            // sequence (`ff_vaapi_decode_init` creates the context over a null
+            // surface list, and its frames pool allocates surfaces on demand
+            // afterwards). The pool vec above only sizes the later allocation
+            // (and the context diagnostic's surface count).
+            let context = match create_context_on(fns, display, config, &surfaces, &params) {
+                Ok(context) => context,
+                Err(error) => {
+                    // SAFETY: `config` is live and being abandoned here; `open`
+                    // terminates the display after this returns Err. No surfaces
+                    // exist yet to destroy.
+                    unsafe { (fns.destroy_config)(display, config) };
+                    return Err(error);
+                }
+            };
             // Allocation (not import): the surfaces are driver-allocated decode
             // targets, so — as in FFmpeg's hwcontext frames allocation — the
             // mem-type attrib (when the driver takes it) names the native VA
@@ -2535,22 +2597,14 @@ mod linux {
             // later, and naming it here without an external-buffer descriptor
             // asks iHD for an import instead. iHD takes no mem-type attrib at
             // all (FFmpeg's ATTRIB_MEMTYPE quirk) and defaults to the same VA
-            // allocation.
-            let mut surface_attribs = [VaSurfaceAttrib {
-                attrib_type: VA_SURFACE_ATTRIB_MEMORY_TYPE,
-                flags: VA_SURFACE_ATTRIB_SETTABLE,
-                value: VaGenericValue::integer(VA_SURFACE_ATTRIB_MEM_TYPE_VA as i32),
-            }];
-            let (attrib_list, num_attribs) = if surface_mem_type_attrib_unsupported_by(&vendor) {
-                (std::ptr::null_mut(), 0 as c_uint)
-            } else {
-                (
-                    surface_attribs.as_mut_ptr(),
-                    surface_attribs.len() as c_uint,
-                )
-            };
+            // allocation — but every driver gets the NV12 pixel-format attrib
+            // (see `surface_create_attribs`); the batch this replaces passed
+            // no attribs at all on iHD.
+            let mut surface_attribs =
+                surface_create_attribs(surface_mem_type_attrib_unsupported_by(&vendor));
+            let num_attribs = surface_attribs.len() as c_uint;
             // SAFETY: `config`'s display; `surfaces` sized for the request;
-            // `attrib_list` is null exactly when `num_attribs` is zero.
+            // `surface_attribs` is live for the call and never empty.
             let created = unsafe {
                 (fns.create_surfaces)(
                     display,
@@ -2559,31 +2613,21 @@ mod linux {
                     params.coded_height,
                     surfaces.as_mut_ptr(),
                     count as c_uint,
-                    attrib_list,
+                    surface_attribs.as_mut_ptr(),
                     num_attribs,
                 )
             };
             if created != 0 {
-                // SAFETY: `config` is live and being abandoned on this error path.
-                unsafe { (fns.destroy_config)(display, config) };
+                // SAFETY: `context`/`config` are live and being abandoned on this
+                // error path; any surfaces the driver filled are destroyed first
+                // (`open` terminates the display after this returns Err).
+                unsafe {
+                    (fns.destroy_surfaces)(display, surfaces.as_mut_ptr(), surfaces.len() as c_int);
+                    (fns.destroy_context)(display, context);
+                    (fns.destroy_config)(display, config);
+                };
                 return Err(VaapiDecodeError::Va(created, "vaCreateSurfaces"));
             }
-            let context = match create_context_on(fns, display, config, &surfaces, &params) {
-                Ok(context) => context,
-                Err(error) => {
-                    // SAFETY: `surfaces`/`config` are live and being abandoned here;
-                    // `open` terminates the display after this returns Err.
-                    unsafe {
-                        (fns.destroy_surfaces)(
-                            display,
-                            surfaces.as_mut_ptr(),
-                            surfaces.len() as c_int,
-                        );
-                        (fns.destroy_config)(display, config);
-                    }
-                    return Err(error);
-                }
-            };
             let dpb = (params.codec == Codec::H264).then(|| {
                 Dpb::new(
                     params.max_num_ref_frames,
@@ -2627,9 +2671,9 @@ mod linux {
             &self.inner.params
         }
 
-        /// Flushes the decoder: destroys and recreates the VA context on the same
-        /// surfaces and forgets every DPB occupant (the recreated context starts
-        /// with an empty DPB). Leased surfaces stay leased (their counts survive);
+        /// Flushes the decoder: destroys and recreates the VA context (the same
+        /// surfaces stay the picture pool) and forgets every DPB occupant (the
+        /// recreated context starts with an empty DPB). Leased surfaces stay leased (their counts survive);
         /// the caller drops its attribution state with this. A same-size parameter
         /// change flushes this way; a size change is refused by the caller's key
         /// check and rebuilds the whole session instead.
@@ -3240,6 +3284,42 @@ mod tests {
             "Mesa Gallium driver 25.0 for AMD"
         ));
         assert!(!surface_mem_type_attrib_unsupported_by(""));
+    }
+
+    /// Regression (NUC, Intel iHD): `vaCreateContext` returned
+    /// `VA_STATUS_ERROR_ALLOCATION_FAILED` (0x2) after the surfaces were created
+    /// with no attribs at all on iHD. FFmpeg's frames allocation always sets
+    /// the NV12 `VASurfaceAttribPixelFormat` attrib and omits only the mem-type
+    /// attrib under its iHD quirk; the surface batch now carries exactly that.
+    #[test]
+    fn ihd_surfaces_carry_nv12_pixel_format_without_mem_type_attrib() {
+        assert_eq!(VA_FOURCC_NV12, 0x3231_564e, "va.h fourcc for NV12");
+        assert_eq!(VA_SURFACE_ATTRIB_PIXEL_FORMAT, 1, "va.h enum value");
+
+        let ihd = surface_create_attribs(surface_mem_type_attrib_unsupported_by(
+            "Intel iHD driver - 25.2.3",
+        ));
+        assert_eq!(ihd.len(), 1, "iHD: pixel format only, no mem-type attrib");
+        assert_eq!(ihd[0].attrib_type, VA_SURFACE_ATTRIB_PIXEL_FORMAT);
+        assert_eq!(ihd[0].flags, VA_SURFACE_ATTRIB_SETTABLE);
+        assert_eq!(ihd[0].value.value_type, VA_GENERIC_VALUE_TYPE_INTEGER);
+        assert_eq!(ihd[0].value.i as u32, VA_FOURCC_NV12);
+        assert!(
+            ihd.iter()
+                .all(|attrib| attrib.attrib_type != VA_SURFACE_ATTRIB_MEMORY_TYPE),
+            "the quirk omits the mem-type attrib, never the pixel format"
+        );
+
+        let normal = surface_create_attribs(false);
+        assert_eq!(normal.len(), 2, "other drivers also name the VA mem type");
+        assert!(normal.iter().any(|attrib| {
+            attrib.attrib_type == VA_SURFACE_ATTRIB_PIXEL_FORMAT
+                && attrib.value.i as u32 == VA_FOURCC_NV12
+        }));
+        assert!(normal.iter().any(|attrib| {
+            attrib.attrib_type == VA_SURFACE_ATTRIB_MEMORY_TYPE
+                && attrib.value.i as u32 == VA_SURFACE_ATTRIB_MEM_TYPE_VA
+        }));
     }
 
     #[test]
