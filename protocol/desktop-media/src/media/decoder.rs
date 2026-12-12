@@ -592,20 +592,26 @@ impl VideoDecoder {
                 software: Default::default(),
                 #[cfg(windows)]
                 bind_textures: false,
+                // Linux and macOS (unix): Vulkan video parameters exist only on unix targets.
                 #[cfg(unix)]
                 vulkan: None,
             }),
             name: "rav1d".into(),
             hardware: Hardware::None,
             trims_padding: false,
+            // Linux and macOS (unix): dmabuf frame state exists only on unix targets.
             #[cfg(unix)]
             dmabuf: None,
+            // Linux and macOS (unix): VAAPI-on-renderer state exists only on unix targets.
             #[cfg(unix)]
             vaapi_on_renderer: Err("no FFmpeg decoder".into()),
+            // Linux and macOS (unix): Vulkan map state exists only on unix targets.
             #[cfg(unix)]
             vulkan_map: None,
+            // Linux and macOS (unix): CUDA map state exists only on unix targets.
             #[cfg(unix)]
             cuda_map: None,
+            // Linux and macOS (unix): CUDA fallback state exists only on unix targets.
             #[cfg(unix)]
             cuda_fallback: None,
             spare: None,
