@@ -79,7 +79,7 @@ final class ControlCenterCards {
      * ring stands on its own edge, inside its bounds, so the panel's clip never cuts it and nothing moves.
      */
     static final class Tint extends Drawable {
-        enum Kind { CARD, RAIL, PRIMARY }
+        enum Kind { CARD, RAIL, TAB, PRIMARY }
 
         private final Kind kind;
         private final boolean highContrast;
@@ -109,6 +109,10 @@ final class ControlCenterCards {
                 rimRest = rimOn = 0;
                 // The amber ring would vanish on the amber capsule.
                 ringColor = MaterialColors.getColor(StreamGlass.themed(context), R.attr.glassRingOnMoon, 0xFFFFFFFF);
+            } else if (kind == Kind.TAB) {
+                fillRest = fillOn = rimRest = 0;
+                rimOn = ContextCompat.getColor(context, R.color.nj_color_on_selected);
+                ringColor = ContextCompat.getColor(context, R.color.nj_focus_ring_color);
             } else if (highContrast) {
                 fillRest = 0;
                 fillOn = (moon & 0x00FFFFFF) | 0x40000000;
@@ -210,7 +214,14 @@ final class ControlCenterCards {
                 canvas.drawRoundRect(rect, corner(0), corner(0), paint);
             }
             paint.setStyle(Paint.Style.STROKE);
-            if (rim() != 0) {
+            if (kind == Kind.TAB && on && !focused) {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(rimOn);
+                float inset = rect.width() * 0.18f;
+                canvas.drawRoundRect(rect.left + inset, rect.bottom - 5 * rimWidth,
+                        rect.right - inset, rect.bottom - 2 * rimWidth, rimWidth * 1.5f, rimWidth * 1.5f, paint);
+                paint.setStyle(Paint.Style.STROKE);
+            } else if (rim() != 0) {
                 float inset = rimWidth / 2f;
                 rect.set(getBounds());
                 rect.inset(inset, inset);
@@ -324,7 +335,8 @@ final class ControlCenterCards {
         int iconGap = Math.round((tv ? 8 : 10) * density);
         // Show subtle chevron on non-toggle action/drill-down cards matching ref-menu.png.
         card.setPillCard(icon, iconSize, ink(context, true), on == null, side, vertPad, iconGap);
-        card.setBackground(new Tint(context, Tint.Kind.CARD, Math.round(20 * density)));
+        card.setBackground(new Tint(context, Tint.Kind.CARD, tv ? Math.round(20 * density)
+                : res.getDimension(R.dimen.nj_radius_tile)));
         card.setOn(on);
         if (tv) card.setStateListAnimator(Motion.controlFocus(context));
         write(card, label, state);

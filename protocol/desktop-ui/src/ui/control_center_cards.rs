@@ -165,6 +165,14 @@ pub fn card(ui: &mut Ui, id: Id, width: f32, card: &Card<'_>) -> Response {
                 label
             };
             elided = label.elided || state_g.elided;
+            // Text and controller shortcuts take priority. Add the same visual switch as
+            // Android only where it fits without wrapping or truncating either line.
+            if switch_fits(card, elided, text_w - label.size().x.max(state_g.size().x)) {
+                let center = pos2(rect.right() - PAD_X - 13.0, rect.center().y);
+                let track = Rect::from_center_size(center, vec2(26.0, 14.0));
+                ui.painter().rect_stroke(track, 7, Stroke::new(1.5, state_ink), StrokeKind::Inside);
+                ui.painter().circle_filled(center + vec2(if on {6.0} else {-6.0},0.0), 4.0, state_ink);
+            }
             let gap = if label.rows.len() > 1 { 1.0 } else { 2.0 };
             let total_h = label.size().y + gap + state_g.size().y;
             let top = rect.center().y - total_h / 2.0;
@@ -194,6 +202,10 @@ pub fn card(ui: &mut Ui, id: Id, width: f32, card: &Card<'_>) -> Response {
         None => WidgetInfo::labeled(egui::Role::Button, enabled, &name),
     });
     response
+}
+
+fn switch_fits(card: &Card<'_>, elided: bool, space: f32) -> bool {
+    card.on.is_some() && card.cap.is_none() && !elided && space >= 32.0
 }
 
 /// How wide a card is in `ui`, [`COLUMNS`] to a row.
