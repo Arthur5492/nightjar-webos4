@@ -104,9 +104,11 @@ fn a_saved_app_list_shows_while_the_pc_is_away_unless_a_native_library_is_saved(
     let titles = |pc: &Host| pc.library().map(|l| l.games.iter().map(|g| g.title.clone()).collect::<Vec<_>>());
     assert_eq!(titles(&hosts.list[0]), Some(vec!["Celeste".to_owned()]));
     assert!(crate::console::Source::of(&hosts.list[0].ui_view()).classic);
+    assert_eq!(hosts.list[0].ui_view().cover_request(4), Some("v4"));
     assert_ne!(titles(&hosts.list[1]), Some(vec!["Celeste".to_owned()]), "the native library wins");
     assert!(!crate::console::Source::of(&hosts.list[1].ui_view()).classic);
     assert!(hosts.list[2].library().is_none(), "nothing for a PC not paired");
+    assert_eq!(hosts.list[2].ui_view().cover_request(4), None);
     let _ = std::fs::remove_dir_all(dir);
 }
 

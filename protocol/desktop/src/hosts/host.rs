@@ -382,6 +382,7 @@ impl Host {
             info: self.info.clone(),
             apps: self.apps.clone(),
             art: Arc::clone(&self.art),
+            offline_covers: self.paired() && !self.record.unique_id.is_empty(),
             hero_art: Arc::clone(&self.hero_art),
             ambient: Arc::clone(&self.ambient),
             ambient_glow: Arc::clone(&self.ambient_glow),

@@ -223,8 +223,7 @@ fn a_frame_notes_the_covers_it_draws_or_needs_as_in_use() {
     assert!(noted.contains(&last.id()) && !noted.contains(&first.id()));
 }
 
-/// A cover that was given up for room loads from its file, so it is asked for whether its PC is
-/// up or away. One that was never loaded waits for its PC, as it always did.
+/// Evicted covers and saved tiles on clients with a disk cache can load while the PC is away.
 #[test]
 fn a_cover_given_up_for_room_is_asked_for_again_whether_its_pc_is_up_or_away() {
     let mut f = app_grid(3, 0);
@@ -258,6 +257,44 @@ fn a_cover_given_up_for_room_is_asked_for_again_whether_its_pc_is_up_or_away() {
     // On its way, it is not asked for again.
     assert!(f.hosts.list[0].begin_art(2, "").is_some());
     assert_eq!(asked(&f), [0i32; 0]);
+
+    let pc = &mut f.hosts.list[0];
+    pc.set_classic_apps(Some(crate::config::ClassicApps::of(&[game(3)])));
+    assert!(asked(&f).is_empty(), "a client without offline reads still waits for the PC");
+    f.hosts.list[0].offline_covers = true;
+    assert_eq!(asked(&f), [3], "try the saved tile's file before reconnecting");
+    let pc = &mut f.hosts.list[0];
+    assert_eq!(pc.begin_art(3, "").as_deref(), Some(""));
+    Arc::make_mut(&mut pc.art).remove(&3); // ArtAway: no file
+    assert!(asked(&f).is_empty(), "no disk lookup on every frame");
+    f.hosts.list[0].reach = Reach::Online;
+    assert_eq!(asked(&f), [3], "the PC can provide it now");
+}
+
+#[test]
+fn offline_all_games_requests_only_visible_covers_at_their_saved_versions() {
+    let mut f = app_grid(1, 0);
+    let pc = &mut f.hosts.list[0];
+    let apps: Vec<_> = (1..=150)
+        .map(|id| nightjar_policy::http::App {
+            name: format!("Game {id:03}"),
+            art_version: format!("v{id}"),
+            ..game(id)
+        })
+        .collect();
+    pc.reach = Reach::Offline;
+    pc.info = None;
+    pc.apps = Apps::NotLoaded;
+    pc.offline_covers = true;
+    pc.set_classic_apps(Some(crate::config::ClassicApps::of(&apps)));
+    f.l.go(Screen::AllGames);
+    f.settle();
+    let asked: Vec<_> = f.frame(Vec::new()).into_iter().filter_map(|command| match command {
+        Command::RequestArt { app, version, .. } => Some((app, version)),
+        _ => None,
+    }).collect();
+    assert!(!asked.is_empty() && asked.len() < 100, "only the visible rows: {asked:?}");
+    assert!(asked.iter().all(|(app, version)| version == &format!("v{app}")));
 }
 
 /// Giving a cover up changes nothing on a page that only stands on it: the backdrop was baked

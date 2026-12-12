@@ -866,7 +866,7 @@ pub(super) fn request_cover(
     }
 }
 
-/// Asks for a cover the page needs wherever its card is, when the PC can send it. Every page asks
+/// Asks for a cover the page needs wherever its card is, from disk or its PC. Every page asks
 /// for an app's cover at the one version its PC gives it ([`Host::cover_version`]).
 ///
 /// A cover that is here is noted as in use, so it is not given up for room while a page needs
@@ -878,11 +878,7 @@ pub(super) fn request_cover_unseen(ui: &Ui, view: &View<'_>, host: u64, app: u32
     if let Some(Art::Ready(texture)) = pc.art.get(&(app as i32)) {
         crate::hosts::cover_used(ui.ctx(), texture);
     }
-    if pc.reach != Reach::Online && !pc.art_dropped(app as i32) {
-        return;
-    }
-    let version = pc.cover_version(app as i32);
-    if pc.art_wanted(app as i32, version) {
+    if let Some(version) = pc.cover_request(app as i32) {
         commands.push(Command::RequestArt { host, app: app as i32, version: version.to_owned() });
     }
 }

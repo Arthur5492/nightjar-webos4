@@ -63,10 +63,9 @@ impl Hosts {
         let Some(version) = host.begin_art(app, version) else {
             return;
         };
-        // Only a cover that was given up for room is asked for while its PC is away, for its file.
-        let away = host.reach != Reach::Online;
-        let record = host.connect_record();
-        let cache = store.art_path(&record.unique_id, app, &version);
+        // A saved library or an evicted texture can ask while the PC is away. Read only from disk.
+        let record = (host.reach == Reach::Online).then(|| host.connect_record());
+        let cache = store.art_path(&host.record.unique_id, app, &version);
         let files = self.art_files.clone();
         let scale = self.art_scale;
         self.load_art(move || {
@@ -80,12 +79,10 @@ impl Hosts {
                     None
                 }
             });
-            if cached.is_none() && away {
-                return Some(Event::ArtAway { id, app, version });
-            }
-            let (bytes, decoded) = match cached {
-                Some((bytes, image)) => (Some(bytes), image),
-                None => match client_for(&identity, &record, &record.address).and_then(|c| c.box_art(app).map_err(|e| e.to_string())) {
+            let (bytes, decoded) = match (cached, record) {
+                (Some((bytes, image)), _) => (Some(bytes), image),
+                (None, None) => return Some(Event::ArtAway { id, app, version }),
+                (None, Some(record)) => match client_for(&identity, &record, &record.address).and_then(|c| c.box_art(app).map_err(|e| e.to_string())) {
                     Ok(bytes) => {
                         let decoded = if nightjar_core::http::is_placeholder_box_art(&bytes) {
                             None

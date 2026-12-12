@@ -303,6 +303,89 @@ fn a_cover_that_just_landed_is_not_the_first_to_go() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn a_saved_library_restores_only_the_matching_cover_before_reconnecting() {
+    let ctx = egui::Context::default();
+    let (store, dir) = art_store("restart");
+    let mut saved = library();
+    for (game, app) in saved.games.iter_mut().zip([7, 8]) {
+        game.app_id = app;
+        game.artwork.version = "v1".into();
+    }
+    store.save_library("uid", &saved.into()).unwrap();
+    let bytes = png([20, 200, 20]);
+    cover_file(&store, 7, &bytes);
+    let other = store.art_path("other", 8, "v1");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(other, &bytes).unwrap();
+    for version in ["", "old"] {
+        std::fs::write(store.art_path("uid", 8, version), &bytes).unwrap();
+    }
+
+    let (waker, woken) = telling_waker();
+    let mut hosts = Hosts::without_discovery(vec![paired_record("uid")], waker);
+    hosts.set_identity(Arc::new(ClientIdentity::generate().expect("a key")));
+    hosts.load_cached_libraries(&store);
+    let id = hosts.list[0].id;
+    assert!(hosts.list[0].art.is_empty(), "restoring titles starts no cover jobs");
+    assert_eq!(hosts.list[0].ui_view().cover_request(9), None, "outside the saved library");
+    for app in [7, 8] {
+        let pc = hosts.list[0].ui_view();
+        let version = pc.cover_request(app).expect("a visible saved tile checks its file");
+        assert_eq!(version, "v1");
+        hosts.request_art(id, app, version, &store);
+        assert_eq!(hosts.list[0].ui_view().cover_request(app), None, "already loading");
+        woken.recv_timeout(Duration::from_secs(20)).expect("disk lookup finished");
+        hosts.drain(&ctx);
+        hosts.list[0].reach = Reach::Offline;
+        assert_eq!(hosts.list[0].ui_view().cover_request(app), None, "only once while away");
+    }
+    assert_eq!(cover_pixels(&hosts.list[0], 7), Some([30, 40]));
+    assert!(hosts.list[0].ambient.contains_key(&7));
+    assert!(!hosts.list[0].art.contains_key(&8), "another host or cover version cannot stand in");
+    hosts.list[0].reach = Reach::Online;
+    assert_eq!(hosts.list[0].ui_view().cover_request(7), None);
+    assert_eq!(hosts.list[0].ui_view().cover_request(8), Some("v1"), "retry the miss online");
+    end_pass(&ctx);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_offline_placeholder_never_queues_a_cover_download() {
+    use nightjar_policy::game_info::job::{Keys, Request};
+    struct Offline;
+    impl crate::game_info::Http for Offline {
+        fn send(&self, _: &Request) -> crate::game_info::Answer {
+            panic!("offline cover lookup contacted a service")
+        }
+    }
+
+    let (store, dir) = art_store("offline-placeholder");
+    let (waker, woken) = telling_waker();
+    let mut hosts = Hosts::without_discovery(vec![paired_record("uid")], waker);
+    hosts.set_identity(Arc::new(ClientIdentity::generate().expect("a key")));
+    let mut saved = library();
+    saved.games[0].app_id = 7;
+    saved.games[0].artwork.version = "v1".into();
+    hosts.list[0].native.library = Some(Arc::new(saved));
+    let keys = Keys { steamgriddb: "fixture".into(), ..Keys::default() };
+    hosts.game_info = Some(Arc::new(crate::game_info::GameInfo::new(&dir, keys, Box::new(Offline))));
+    let (worker, jobs) = channel();
+    hosts.cover_worker = Some(worker);
+    cover_file(&store, 7, include_bytes!("../../../../client/tests/fixtures/box-placeholder.png"));
+    let id = hosts.list[0].id;
+    hosts.request_art(id, 7, "v1", &store);
+    woken.recv_timeout(Duration::from_secs(20)).expect("the offline lookup finished");
+    hosts.drain(&egui::Context::default());
+    assert!(!hosts.list[0].art.contains_key(&7), "a miss, ready for another try online");
+    assert!(jobs.try_recv().is_err(), "no SteamGridDB download");
+    hosts.list[0].reach = Reach::Online;
+    hosts.request_art(id, 7, "v1", &store);
+    let job = jobs.recv_timeout(Duration::from_secs(20)).expect("online fallback still works");
+    assert_eq!((job.id, job.app, job.version.as_str()), (id, 7, "v1"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Its PC may be off by the time a cover scrolls back in. The file it was saved to is all
 /// that is read: this PC's address answers nobody.
 #[test]

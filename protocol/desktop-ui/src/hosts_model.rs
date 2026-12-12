@@ -182,6 +182,8 @@ pub struct Host {
     pub info: Option<ServerInfo>,
     pub apps: Apps,
     pub art: Arc<HashMap<i32, Art>>,
+    /// The cover worker can check this PC's disk cache without a network request.
+    pub offline_covers: bool,
     pub hero_art: Arc<HashMap<i32, Art>>,
     pub ambient: Arc<HashMap<i32, egui::TextureHandle>>,
     pub ambient_glow: Arc<HashMap<i32, egui::Color32>>,
@@ -208,6 +210,7 @@ impl Host {
             info: None,
             apps: Apps::NotLoaded,
             art: Arc::new(HashMap::new()),
+            offline_covers: false,
             hero_art: Arc::new(HashMap::new()),
             ambient: Arc::new(HashMap::new()),
             ambient_glow: Arc::new(HashMap::new()),
@@ -249,6 +252,19 @@ impl Host {
 
     pub fn art_dropped(&self, app: i32) -> bool {
         matches!(self.art.get(&app), Some(Art::Dropped))
+    }
+
+    /// A visible tile in a saved library gets one disk lookup before the PC is reached.
+    /// An offline miss leaves its version behind, so later frames wait for the PC.
+    pub fn cover_request(&self, app: i32) -> Option<&str> {
+        if self.reach != Reach::Online && !self.art_dropped(app) {
+            if !self.offline_covers || self.art_versions.contains_key(&app) || self.art.contains_key(&app) {
+                return None;
+            }
+            return self.library_cover_version(app);
+        }
+        let version = self.cover_version(app);
+        self.art_wanted(app, version).then_some(version)
     }
 
     pub fn art_wanted(&self, app: i32, version: &str) -> bool {
@@ -366,10 +382,13 @@ impl Host {
         self.classic = self.classic_apps.as_deref().map(|apps| Arc::new(crate::console::classic_library(apps, running)));
     }
 
+    fn library_cover_version(&self, app: i32) -> Option<&str> {
+        self.library()?.games.iter().find(|g| g.app_id == app as u32).map(|g| g.artwork.version.as_str())
+    }
+
     pub fn cover_version(&self, app: i32) -> &str {
-        let listed = self.library().and_then(|l| l.games.iter().find(|g| g.app_id == app as u32));
-        match (listed, &self.apps) {
-            (Some(game), _) => &game.artwork.version,
+        match (self.library_cover_version(app), &self.apps) {
+            (Some(version), _) => version,
             (None, Apps::Loaded(apps)) => apps.iter().find(|a| a.id == app).map_or("", |a| &a.art_version),
             (None, _) => "",
         }
