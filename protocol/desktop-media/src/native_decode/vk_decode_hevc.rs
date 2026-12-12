@@ -4510,6 +4510,98 @@ mod tests {
             .collect()
     }
 
+    /// The gate hashes in display order: native decode returns pictures in
+    /// decode order, while the FFmpeg reference emits them in display (POC)
+    /// order. Sorting the `(poc, hash)` pairs by POC and taking the first
+    /// `count` makes the two sequences comparable on B-frame clips (the x265
+    /// Main10 fixture reorders; the 8-bit bench clip happens to be in order, where
+    /// the stable sort is a no-op).
+    fn display_order_hashes(poc_hashes: &[(i32, String)], count: usize) -> Vec<String> {
+        let mut sorted: Vec<(i32, String)> = poc_hashes.to_vec();
+        sorted.sort_by_key(|(poc, _)| *poc);
+        sorted
+            .into_iter()
+            .take(count)
+            .map(|(_, hash)| hash)
+            .collect()
+    }
+
+    #[test]
+    fn display_order_hashes_sorts_by_poc_and_takes_the_first_count() {
+        // The Main10 fixture's real first decode-order POCs: native decode
+        // returns hashes for POCs [0, 5, 3, 1, 2, ...] while FFmpeg's first
+        // five are POCs [0, 1, 2, 3, 4] — sorting by POC makes them compare,
+        // and POC 4 (decoded sixth) displaces POC 5 (decoded second).
+        let reordered = vec![
+            (0, "p0".to_owned()),
+            (5, "p5".to_owned()),
+            (3, "p3".to_owned()),
+            (1, "p1".to_owned()),
+            (2, "p2".to_owned()),
+            (4, "p4".to_owned()),
+            (10, "p10".to_owned()),
+            (8, "p8".to_owned()),
+        ];
+        assert_eq!(
+            display_order_hashes(&reordered, 5),
+            ["p0", "p1", "p2", "p3", "p4"],
+            "first five in display (POC) order, late-decode pictures excluded"
+        );
+        // Already-ordered input (the 8-bit bench clip) is unchanged.
+        let in_order = vec![
+            (0, "A".to_owned()),
+            (2, "B".to_owned()),
+            (4, "C".to_owned()),
+        ];
+        assert_eq!(display_order_hashes(&in_order, 5), ["A", "B", "C"]);
+    }
+
+    /// The Main10 fixture really reorders: its first pictures' POCs in decode
+    /// order are not ascending, so the gate's display-order sort is exercised
+    /// (the sorted first pictures are the POCs the FFmpeg reference emits first).
+    #[test]
+    fn hevc_main10_clip_first_pocs_reorder() {
+        let samples = clip10_samples();
+        let mut parser = HevcParser::new();
+        let mut pocs = Vec::new();
+        for au in &samples {
+            let info = parser.parse_access_unit(au).expect("clip AU parses");
+            pocs.push(info.poc);
+            if pocs.len() >= 8 {
+                break;
+            }
+        }
+        eprintln!("hevc-main10 first 8 POCs in decode order: {pocs:?}");
+        let mut sorted = pocs.clone();
+        sorted.sort_unstable();
+        eprintln!("hevc-main10 first 8 POCs in display order: {sorted:?}");
+        assert_eq!(pocs[0], 0, "IDR opens at POC 0");
+        assert_eq!(
+            pocs,
+            [0, 5, 3, 1, 2, 4, 10, 8],
+            "x265 Main10 decode order: POC 5 decodes second, POC 4 sixth"
+        );
+        assert_eq!(sorted, [0, 1, 2, 3, 4, 5, 8, 10], "display (POC) order");
+        assert_ne!(pocs, sorted, "the Main10 clip reorders B-frames");
+        // The 8-bit bench clip codes in display order, which is why the
+        // 8-bit gate passed with a decode-order compare (the sort is a
+        // no-op there).
+        let samples = clip_samples();
+        let mut parser = HevcParser::new();
+        let mut pocs8 = Vec::new();
+        for au in &samples {
+            pocs8.push(parser.parse_access_unit(au).expect("clip AU parses").poc);
+            if pocs8.len() >= 8 {
+                break;
+            }
+        }
+        eprintln!("hevc 8-bit first 8 POCs in decode order: {pocs8:?}");
+        assert!(
+            pocs8.windows(2).all(|w| w[0] < w[1]),
+            "8-bit bench clip POCs ascend in decode order: {pocs8:?}"
+        );
+    }
+
     #[test]
     fn vk10_luma_codes_drop_the_high_bits_padding() {
         let plane: Vec<u8> = [0u16, 1 << 6, 512 << 6, 1023 << 6]
@@ -4537,7 +4629,10 @@ mod tests {
         let first = parser
             .parse_access_unit(&clip.samples[0])
             .expect("first AU parses");
-        assert_eq!(first.params.profile_tier_level.general_profile_idc, 2, "Main10");
+        assert_eq!(
+            first.params.profile_tier_level.general_profile_idc, 2,
+            "Main10"
+        );
         assert_eq!(
             (
                 first.params.bit_depth_luma_minus8,
@@ -6101,7 +6196,11 @@ mod tests {
             session.output_format.as_raw()
         );
         const HASHED: usize = 5;
-        let mut vk_hashes: Vec<String> = Vec::new();
+        // Hash every decoded picture with its POC, then compare in display
+        // (POC) order: native decode returns decode order, FFmpeg display
+        // order, and a reordering clip's first decoded pictures are not its
+        // first displayed ones (see `display_order_hashes`).
+        let mut vk_poc_hashes: Vec<(i32, String)> = Vec::new();
         let mut parser = HevcParser::new();
         for (index, au) in samples.iter().take(30).enumerate() {
             let info = parser
@@ -6111,23 +6210,30 @@ mod tests {
                 .decode_picture(au, &info)
                 .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"))
                 .expect("clip pictures are for output");
-            if vk_hashes.len() < HASHED {
-                let plane = session
-                    .copy_plane0_to_host(decoded.output_image)
-                    .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
-                assert_eq!(
-                    plane.len(),
-                    (params.display_width * params.display_height) as usize
-                        * plane0_bytes_per_sample(session.output_format),
-                    "tight display luma rows (2 bytes/sample at 10-bit)"
-                );
-                vk_hashes.push(format!("{:x}", Sha256::digest(&plane)));
-            }
+            let plane = session
+                .copy_plane0_to_host(decoded.output_image)
+                .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
+            assert_eq!(
+                plane.len(),
+                (params.display_width * params.display_height) as usize
+                    * plane0_bytes_per_sample(session.output_format),
+                "tight display luma rows (2 bytes/sample at 10-bit)"
+            );
+            vk_poc_hashes.push((info.poc, format!("{:x}", Sha256::digest(&plane))));
         }
+        eprintln!(
+            "vk_decode_hevc gate: POCs in decode order (first 8): {:?}",
+            vk_poc_hashes
+                .iter()
+                .take(8)
+                .map(|(poc, _)| *poc)
+                .collect::<Vec<_>>()
+        );
+        let vk_hashes = display_order_hashes(&vk_poc_hashes, HASHED);
         assert_eq!(
             vk_hashes.len(),
             HASHED,
-            "first pictures hashed: {vk_hashes:?}"
+            "first pictures hashed (decode order): {vk_poc_hashes:?}"
         );
         match ffmpeg_luma_hashes(
             &samples,
@@ -6168,7 +6274,10 @@ mod tests {
             .parse_access_unit(&samples[0])
             .expect("first AU parses");
         let params = first.params.clone();
-        assert_eq!(params.profile_tier_level.general_profile_idc, 2, "Main10 fixture");
+        assert_eq!(
+            params.profile_tier_level.general_profile_idc, 2,
+            "Main10 fixture"
+        );
         assert_eq!(
             (params.bit_depth_luma_minus8, params.bit_depth_chroma_minus8),
             (2, 2),
@@ -6204,7 +6313,11 @@ mod tests {
             session.output_format.as_raw()
         );
         const HASHED: usize = 5;
-        let mut vk_hashes: Vec<String> = Vec::new();
+        // Hash every decoded picture with its POC, then compare in display
+        // (POC) order: this x265 clip reorders B-frames, so native decode
+        // order and the FFmpeg display order differ within the first five
+        // pictures (see `display_order_hashes`).
+        let mut vk_poc_hashes: Vec<(i32, String)> = Vec::new();
         let mut parser = HevcParser::new();
         for (index, au) in samples.iter().take(30).enumerate() {
             let info = parser
@@ -6214,19 +6327,33 @@ mod tests {
                 .decode_picture(au, &info)
                 .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"))
                 .expect("clip pictures are for output");
-            if vk_hashes.len() < HASHED {
-                let plane = session
-                    .copy_plane0_to_host(decoded.output_image)
-                    .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
-                assert_eq!(
-                    plane.len(),
-                    (params.display_width * params.display_height) as usize * 2,
-                    "tight display luma rows, 2 bytes/sample at 10-bit"
-                );
-                vk_hashes.push(format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&plane))));
-            }
+            let plane = session
+                .copy_plane0_to_host(decoded.output_image)
+                .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
+            assert_eq!(
+                plane.len(),
+                (params.display_width * params.display_height) as usize * 2,
+                "tight display luma rows, 2 bytes/sample at 10-bit"
+            );
+            vk_poc_hashes.push((
+                info.poc,
+                format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&plane))),
+            ));
         }
-        assert_eq!(vk_hashes.len(), HASHED, "first pictures hashed: {vk_hashes:?}");
+        eprintln!(
+            "vk_decode_hevc Main10 gate: POCs in decode order (first 8): {:?}",
+            vk_poc_hashes
+                .iter()
+                .take(8)
+                .map(|(poc, _)| *poc)
+                .collect::<Vec<_>>()
+        );
+        let vk_hashes = display_order_hashes(&vk_poc_hashes, HASHED);
+        assert_eq!(
+            vk_hashes.len(),
+            HASHED,
+            "first pictures hashed (decode order): {vk_poc_hashes:?}"
+        );
         match ffmpeg_luma10_hashes(
             &samples,
             HASHED,
@@ -6236,7 +6363,10 @@ mod tests {
             Some(ffmpeg_hashes) => {
                 eprintln!("vk_decode_hevc Main10 gate: native hashes  {vk_hashes:?}");
                 eprintln!("vk_decode_hevc Main10 gate: ffmpeg hashes  {ffmpeg_hashes:?}");
-                assert_eq!(vk_hashes, ffmpeg_hashes, "10-bit luma must match FFmpeg exactly");
+                assert_eq!(
+                    vk_hashes, ffmpeg_hashes,
+                    "10-bit luma must match FFmpeg exactly"
+                );
             }
             None => {
                 eprintln!(
@@ -6480,7 +6610,8 @@ mod tests {
                     crate::media::Received::Frame(frame) => {
                         if hashes.len() < count {
                             let info = frame.info();
-                            if info.data[0].is_null() || info.linesize[0] <= 0 || info.ten_bit == 0 {
+                            if info.data[0].is_null() || info.linesize[0] <= 0 || info.ten_bit == 0
+                            {
                                 return None;
                             }
                             let high_bits = match info.kind {
