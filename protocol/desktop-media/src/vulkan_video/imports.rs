@@ -252,13 +252,23 @@ impl CachedImport {
             let mut vkf = frame_fields(frame);
             *vkf.tiling = vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
             for (index, &format) in formats[..layer_count].iter().enumerate() {
-                let (object, modifier, layout) = layer_layout(descriptor, index);
-                if modifier == DRM_FORMAT_MOD_INVALID {
-                    return Err(format!("the driver named no DRM format modifier for layer {index}"));
-                }
-                // Exact-match against the driver's modifier list: unlisted, auxiliary-plane or
-                // non-transferable modifiers are refused here (visible in the log, then FFmpeg
-                // maps the picture) instead of becoming an image that reads as garbage.
+                // The one explicit plan for this layer (`dmabuf::explicit_import`): the layer's
+                // object's own modifier — the descriptor's only modifier for the image, never a
+                // list the driver chooses among — with its plane 0 offset and pitch, as FFmpeg
+                // 7.1's `vulkan_map_from_drm_frame_desc` creates the image.
+                let plan = dmabuf::explicit_import(descriptor, index).map_err(|why| format!("layer {index}: {why}"))?;
+                let (object, modifier) = (plan.object_index, plan.modifier());
+                let layout = vk::SubresourceLayout {
+                    offset: plan.offset,
+                    size: 0,
+                    row_pitch: plan.pitch,
+                    array_pitch: 0,
+                    depth_pitch: 0,
+                };
+                // Exact-match that single modifier against the driver's modifier list: unlisted,
+                // auxiliary-plane or non-transferable modifiers are refused here (visible in the
+                // log, then FFmpeg maps the picture) instead of becoming an image that reads as
+                // garbage.
                 vulkan.modifier_plan(format, modifier, false).map_err(|why| format!("layer {index}: {why}"))?;
                 vulkan.check_importable(format, modifier, vk::ImageUsageFlags::TRANSFER_SRC)?;
                 let (w, h) = layer_extent(index, width, height);
@@ -285,6 +295,9 @@ impl CachedImport {
                 let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
                     .drm_format_modifier(modifier)
                     .plane_layouts(&layouts);
+                // The one memory plane the layout describes, as FFmpeg sets it (ash's
+                // `plane_layouts` already counts the slice; this states it from the plan).
+                explicit.drm_format_modifier_plane_count = plan.plane_count;
                 let mut external = vk::ExternalMemoryImageCreateInfo::default()
                     .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
                 let info = vk::ImageCreateInfo::default()

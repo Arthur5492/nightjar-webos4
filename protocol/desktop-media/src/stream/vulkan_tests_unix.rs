@@ -698,6 +698,50 @@ fn diagnostic_mapped_plane0(rig: &Rig, frame: &media::Frame, case: &Case, look: 
     }
 }
 
+/// How an imported plane's bytes relate to the software plane's, hypothesis by hypothesis:
+/// byte-match counts against the software plane packed row by row (`row_bytes` a row, `height`
+/// rows). `exact` is the copy as packed; `even` counts the software samples at the imported
+/// plane's even positions (stride-2 samples: the NUC iHD pattern, imported
+/// `11 ee 18 e7 1f e0 ...` against software `11 18 1f 26 2d 34 ...`); `low` and `high` read the
+/// imported plane as little-endian 16-bit words (`word & 0xFF` — the even positions again — and
+/// `word >> 8`); `byte_swapped` reads each imported pair swapped; `deinterleaved` reads the
+/// imported plane at twice the row stride, its first `row_bytes` of each doubled row against
+/// the software row.
+struct StrideScores {
+    exact: usize,
+    even: usize,
+    low: usize,
+    high: usize,
+    byte_swapped: usize,
+    deinterleaved: usize,
+}
+
+fn score_plane_strides(imported: &[u8], software: &[u8], row_bytes: usize, height: usize) -> StrideScores {
+    let total = software.len();
+    let exact = imported.iter().zip(software).filter(|(a, b)| a == b).count();
+    let (mut even, mut low, mut high) = (0usize, 0usize, 0usize);
+    for i in 0..(imported.len() / 2).min(total) {
+        let word = u16::from_le_bytes([imported[2 * i], imported[2 * i + 1]]);
+        let sample = u16::from(software[i]);
+        even += usize::from(imported[2 * i] == software[i]);
+        low += usize::from((word & 0xFF) == sample);
+        high += usize::from((word >> 8) == sample);
+    }
+    let byte_swapped = (0..total)
+        .filter(|&j| imported.get(j ^ 1).is_some_and(|byte| *byte == software[j]))
+        .count();
+    let mut deinterleaved = 0usize;
+    for y in 0..height {
+        for x in 0..row_bytes {
+            let (src, dst) = (y * row_bytes + x, y * 2 * row_bytes + x);
+            if src < total && dst < imported.len() && imported[dst] == software[src] {
+                deinterleaved += 1;
+            }
+        }
+    }
+    StrideScores { exact, even, low, high, byte_swapped, deinterleaved }
+}
+
 /// Diagnostic only (prints, no assert): the mapped picture's colour meta against the software
 /// picture's, where each is shown exactly as the presenter draws it (`Frame::info`: matrix,
 /// range, transfer and centred chroma, plus the AVFrame's primaries and raw chroma location the
@@ -822,6 +866,20 @@ fn diagnostic_mapped_plane1_meta(rig: &Rig, frame: &media::Frame, case: &Case, l
         println!("nightjar-diag2: {}: plane 1 row 0 first 128 bytes: {}", case.name, hex(mapped_row));
         println!("nightjar-diag2: {}: software plane 1 row 0 first 128 bytes: {}", case.name, hex(&software_rows[0]));
     }
+    let software_flat: Vec<u8> = software_rows.iter().flat_map(|row| row.iter().copied()).collect();
+    let scores = score_plane_strides(&mapped, &software_flat, row_bytes, height);
+    println!(
+        "nightjar-diag2: {}: plane 1 stride hypotheses against software plane 1 ({} bytes): exact={} even_stride2={} u16_low={} u16_high={} byte_swapped={} row_stride{}_deinterleave={}",
+        case.name,
+        software_flat.len(),
+        scores.exact,
+        scores.even,
+        scores.low,
+        scores.high,
+        scores.byte_swapped,
+        row_bytes * 2,
+        scores.deinterleaved
+    );
 }
 
 /// Diagnostic only (prints, no assert): the mapped picture's final presented pixels, read back
@@ -1066,4 +1124,26 @@ fn decoding_while_the_presenter_waits_for_the_device_keeps_every_queue_under_sdl
         decoded_count, PICTURES as usize,
         "the decoding thread stopped early"
     );
+}
+
+/// The stride scorer on the NUC pattern (software samples at the imported plane's even
+/// positions, their complements at the odd ones): the even-position hypothesis wins outright
+/// and no other reading of the same bytes comes close; an exact copy scores exact everywhere.
+#[test]
+fn plane_stride_scorer_reads_the_even_position_pattern() {
+    let software: Vec<u8> = (0..8192).map(|i| 17u8.wrapping_add((i as u8).wrapping_mul(7))).collect();
+    let mut imported = vec![0u8; 8192];
+    for i in 0..4096 {
+        imported[2 * i] = software[i];
+        imported[2 * i + 1] = !software[i];
+    }
+    let scores = score_plane_strides(&imported, &software, 128, 64);
+    assert_eq!(scores.even, 4096, "every software sample at an even imported position");
+    assert_eq!(scores.low, 4096, "the even positions are the LE words' low bytes");
+    assert_eq!(scores.high, 0, "no complement equals its sample");
+    assert!(scores.exact < scores.even, "exact {} against even {}", scores.exact, scores.even);
+    assert!(scores.byte_swapped < scores.even, "byte-swapped {} against even {}", scores.byte_swapped, scores.even);
+    assert!(scores.deinterleaved < scores.even, "deinterleave {} against even {}", scores.deinterleaved, scores.even);
+    let exact = score_plane_strides(&software, &software, 128, 64);
+    assert_eq!(exact.exact, 8192, "an exact copy matches everywhere");
 }

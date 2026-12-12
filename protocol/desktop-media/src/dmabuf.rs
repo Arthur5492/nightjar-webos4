@@ -149,6 +149,59 @@ pub fn modifier_layer_import(modifier: u64, plane_count: Option<u32>, transfer_s
     }
 }
 
+/// One layer's explicit Vulkan import plan (`vulkan_video::imports`): an image in the layer's
+/// object's own DRM format modifier — the descriptor's one modifier, never a list the driver
+/// chooses among (`VkImageDrmFormatModifierListCreateInfoEXT` is not used), as FFmpeg 7.1's
+/// `vulkan_map_from_drm_frame_desc` creates it (`VkImageDrmFormatModifierExplicitCreateInfoEXT`
+/// with `desc->objects[0].format_modifier`, here the layer's own object's) — with one memory
+/// plane at the descriptor's offset and pitch for the layer's plane 0 (`va_drmcommon.h`'s
+/// `layers[].pitch[plane]`, the values FFmpeg's VAAPI-to-DRM export copies verbatim). The caller
+/// still exact-matches `modifiers[0]` against the driver's modifier properties for the format
+/// (`modifier_layer_import`); refusing here is for a descriptor that cannot describe one plane:
+/// a multi-plane layer, a layer naming no listed object, or no modifier named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExplicitImport {
+    pub object_index: usize,
+    /// The one modifier the image is created with: the layer's object's.
+    pub modifiers: [u64; 1],
+    /// Memory planes the explicit layout describes: a separate layer's one plane.
+    pub plane_count: u32,
+    pub offset: u64,
+    pub pitch: u64,
+}
+
+impl ExplicitImport {
+    pub fn modifier(&self) -> u64 {
+        self.modifiers[0]
+    }
+}
+
+/// `descriptor`'s layer `index` as an [`ExplicitImport`], or why it has no one-plane layout.
+pub fn explicit_import(descriptor: &Descriptor, index: usize) -> Result<ExplicitImport, String> {
+    if index >= descriptor.layers.len() || index >= descriptor.num_layers as usize {
+        return Err(format!("layer {index} is not one of the export's {} layers", descriptor.num_layers));
+    }
+    let layer = &descriptor.layers[index];
+    if layer.num_planes != 1 {
+        return Err(format!("layer {index} has {} planes, not the one plane a separate-layer descriptor carries", layer.num_planes));
+    }
+    let object_index = layer.object_index[0] as usize;
+    if object_index >= descriptor.objects.len() || object_index >= descriptor.num_objects as usize {
+        return Err(format!("layer {index} names object {object_index} of {}", descriptor.num_objects));
+    }
+    let modifier = descriptor.objects[object_index].drm_format_modifier;
+    if modifier == DRM_FORMAT_MOD_INVALID {
+        return Err("the driver named no DRM format modifier for the layer".into());
+    }
+    Ok(ExplicitImport {
+        object_index,
+        modifiers: [modifier],
+        plane_count: 1,
+        offset: u64::from(layer.offset[0]),
+        pitch: u64::from(layer.pitch[0]),
+    })
+}
+
 #[cfg(test)]
 mod modifier_import_tests {
     use super::*;
@@ -199,6 +252,66 @@ mod modifier_import_tests {
         assert_eq!(modifier_layer_import(AMD_TILED, Some(1), true, true, true).unwrap(), LayerImport::Sample, "AMD-tiled: sampled as before");
         assert_eq!(modifier_layer_import(0, Some(1), true, false, true).unwrap(), LayerImport::Copy, "the driver does not sample it");
         assert_eq!(modifier_layer_import(0, Some(1), true, true, false).unwrap(), LayerImport::Copy, "the caller does not want sampling");
+    }
+
+    /// The NUC iHD export (128x128 NV12, one object): luma at offset 0, chroma at 16384, both
+    /// pitches 128 (bytes a row: 128 R8 samples, 64 GR88 samples), the object's modifier
+    /// `fourcc_mod_code(INTEL, 2)` (Y-tiling), the token the driver named.
+    fn nuc_descriptor() -> Descriptor {
+        let mut descriptor = Descriptor {
+            fourcc: fourcc(b"NV12"),
+            width: 128,
+            height: 128,
+            num_objects: 1,
+            num_layers: 2,
+            ..Default::default()
+        };
+        descriptor.objects[0] = Object { fd: 7, size: 24576, drm_format_modifier: 0x0100_0000_0000_0002 };
+        descriptor.layers[0] = Layer {
+            drm_format: DRM_FORMAT_R8,
+            num_planes: 1,
+            object_index: [0, 0, 0, 0],
+            offset: [0, 0, 0, 0],
+            pitch: [128, 0, 0, 0],
+        };
+        descriptor.layers[1] = Layer {
+            drm_format: DRM_FORMAT_GR88,
+            num_planes: 1,
+            object_index: [0, 0, 0, 0],
+            offset: [16384, 0, 0, 0],
+            pitch: [128, 0, 0, 0],
+        };
+        descriptor
+    }
+
+    #[test]
+    fn explicit_import_is_the_descriptors_single_modifier_at_the_layers_layout() {
+        let descriptor = nuc_descriptor();
+        let chroma = explicit_import(&descriptor, 1).unwrap();
+        assert_eq!(chroma.modifiers, [0x0100_0000_0000_0002], "only the descriptor's modifier, no driver list");
+        assert_eq!(chroma.modifier(), 0x0100_0000_0000_0002);
+        assert_eq!(chroma.plane_count, 1);
+        assert_eq!((chroma.object_index, chroma.offset, chroma.pitch), (0, 16384, 128));
+        let luma = explicit_import(&descriptor, 0).unwrap();
+        assert_eq!(luma.modifiers, chroma.modifiers, "one object: both layers carry its modifier");
+        assert_eq!((luma.offset, luma.pitch), (0, 128));
+    }
+
+    #[test]
+    fn explicit_import_refuses_what_a_separate_layer_cannot_describe() {
+        let mut descriptor = nuc_descriptor();
+        descriptor.layers[1].num_planes = 2;
+        assert!(explicit_import(&descriptor, 1).is_err(), "two planes have layouts this plan does not carry");
+
+        let mut descriptor = nuc_descriptor();
+        descriptor.layers[1].object_index[0] = 1;
+        assert!(explicit_import(&descriptor, 1).is_err(), "layer names an object the export does not list");
+
+        let mut descriptor = nuc_descriptor();
+        descriptor.objects[0].drm_format_modifier = DRM_FORMAT_MOD_INVALID;
+        assert!(explicit_import(&descriptor, 1).is_err(), "no modifier named");
+
+        assert!(explicit_import(&nuc_descriptor(), 2).is_err(), "no such layer");
     }
 }
 
