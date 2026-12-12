@@ -18,6 +18,7 @@ use super::ffi::*;
 use super::frame::{Frame, FramePool};
 use super::hardware::{decoder_extra_hw_frames, first_opened, Codec, Hardware, Pictures};
 use super::sw_av1::SwAv1;
+use super::sw_hevc::SwHevc;
 // Linux and macOS (unix): VAAPI render node path helper and node kind.
 #[cfg(unix)]
 use super::hardware::{vaapi_node_path, VaapiNode};
@@ -117,6 +118,46 @@ unsafe fn bind_frames(context: *mut AVCodecContext, format: AVPixelFormat) -> Re
     }
 }
 
+/// A software floor decoder standing in for the whole FFmpeg decoder (`VideoDecoder::sw`):
+/// rav1d for the AV1 software rung, libde265 for the HEVC one, behind the FFmpeg seam.
+pub(super) enum SwDecoder {
+    Av1(Box<SwAv1>),
+    Hevc(Box<SwHevc>),
+}
+
+impl SwDecoder {
+    pub(super) fn send(&mut self, data: &[u8], pts: i64) -> i32 {
+        match self {
+            Self::Av1(sw) => sw.send(data, pts),
+            Self::Hevc(sw) => sw.send(data, pts),
+        }
+    }
+
+    pub(super) fn receive(&mut self) -> Received {
+        match self {
+            Self::Av1(sw) => sw.receive(),
+            Self::Hevc(sw) => sw.receive(),
+        }
+    }
+
+    pub(super) fn flush(&mut self) {
+        match self {
+            Self::Av1(sw) => sw.flush(),
+            Self::Hevc(sw) => sw.flush(),
+        }
+    }
+
+    /// Marks the end of the input, so held pictures drain out of `receive`: libde265's
+    /// end-of-stream flush. rav1d has no end-of-input marker (its held pictures already
+    /// come out of `receive`'s drain), so the AV1 floor does nothing here.
+    pub(super) fn finish(&mut self) {
+        match self {
+            Self::Av1(_) => {}
+            Self::Hevc(sw) => sw.finish(),
+        }
+    }
+}
+
 pub struct VideoDecoder {
     pub(super) context: *mut AVCodecContext,
     /// The codec `context` was opened for: kept to open a new context after a failure, on the
@@ -168,10 +209,11 @@ pub struct VideoDecoder {
     /// The empty frame of the last `receive` that brought no picture, for the next one: each
     /// decoded frame ends with such a call, so this saves an allocation per frame.
     pub(super) spare: Option<Frame>,
-    /// The rav1d software AV1 floor standing in for the whole FFmpeg decoder, when FFmpeg
-    /// could not open an AV1 software decoder at all (`open_for`): `send`/`receive` then go
-    /// to it and `context` is never used. `None` for every FFmpeg decoder.
-    pub(super) sw: Option<Box<SwAv1>>,
+    /// The software floor standing in for the whole FFmpeg decoder, when FFmpeg could not
+    /// open a software decoder at all (`open_for`): rav1d for AV1, libde265 for HEVC.
+    /// `send`/`receive` then go to it and `context` is never used. `None` for every FFmpeg
+    /// decoder.
+    pub(super) sw: Option<SwDecoder>,
     /// The empty frame structures the presenter gives back when it lets a picture go, for the
     /// decoder's next pictures: a stream allocates no frame per picture in steady state.
     pub(super) frames: std::sync::Arc<FramePool>,
@@ -360,10 +402,14 @@ impl VideoDecoder {
                 found = avcodec_find_decoder(id);
             }
             if found.is_null() {
-                // The software rung (AV1 only) with no FFmpeg AV1 decoder at all: the
-                // rav1d floor opens instead, so the last resort is rav1d, not no decoder.
+                // The software rung (AV1 and HEVC floors) with no FFmpeg decoder at all:
+                // the rav1d/libde265 floor opens instead, so the last resort is the floor,
+                // not no decoder.
                 if codec == Codec::Av1 && hardware == Hardware::None {
                     return Self::open_sw_av1(threads);
+                }
+                if codec == Codec::Hevc && hardware == Hardware::None {
+                    return Self::open_sw_hevc(threads);
                 }
                 return Err("No decoder for this codec.".into());
             }
@@ -529,18 +575,34 @@ impl VideoDecoder {
             let status = avcodec_open2(video.context, found, &mut options);
             av_dict_free(&mut options);
             if status < 0 {
-                // The software rung (AV1 only) FFmpeg cannot open its decoder for: rav1d
-                // decodes the stream instead, under its own name. Hardware rungs keep the
-                // error, so the next backend is tried as before.
+                // The software rung (AV1 and HEVC floors) FFmpeg cannot open its decoder
+                // for: rav1d/libde265 decodes the stream instead, under its own name.
+                // Hardware rungs keep the error, so the next backend is tried as before.
                 if codec == Codec::Av1 && hardware == Hardware::None {
                     let frames = video.frames.clone();
-                    video.sw = SwAv1::with_pool(threads, frames).ok().map(Box::new);
+                    video.sw = SwAv1::with_pool(threads, frames)
+                        .ok()
+                        .map(|sw| SwDecoder::Av1(Box::new(sw)));
                     if video.sw.is_some() {
                         eprintln!(
                             "nightjar: FFmpeg cannot open an AV1 software decoder ({}); rav1d decodes this stream in software",
                             error(status)
                         );
                         video.name = "rav1d".into();
+                        return Ok(video);
+                    }
+                }
+                if codec == Codec::Hevc && hardware == Hardware::None {
+                    let frames = video.frames.clone();
+                    video.sw = SwHevc::with_pool(threads, frames)
+                        .ok()
+                        .map(|sw| SwDecoder::Hevc(Box::new(sw)));
+                    if video.sw.is_some() {
+                        eprintln!(
+                            "nightjar: FFmpeg cannot open an HEVC software decoder ({}); libde265 decodes this stream in software",
+                            error(status)
+                        );
+                        video.name = "libde265".into();
                         return Ok(video);
                     }
                 }
@@ -615,7 +677,75 @@ impl VideoDecoder {
             #[cfg(unix)]
             cuda_fallback: None,
             spare: None,
-            sw: Some(Box::new(sw)),
+            sw: Some(SwDecoder::Av1(Box::new(sw))),
+            frames,
+            refused: false,
+            told: false,
+            #[cfg(windows)]
+            d3d11_bridge: None,
+            #[cfg(windows)]
+            d3d11_device: None,
+            #[cfg(windows)]
+            d3d11_removed: D3d11Removal::None,
+            #[cfg(target_os = "linux")]
+            stages: None,
+        })
+    }
+
+    /// The libde265 floor as a `VideoDecoder`, for the HEVC software rung when FFmpeg has
+    /// no HEVC decoder at all: `open_sw_av1`'s shape with the HEVC floor in it (an unopened
+    /// FFmpeg context kept allocated so teardown is the usual one, `send`/`receive` going
+    /// to libde265, which trims the shard padding itself in `SwHevc::send`).
+    fn open_sw_hevc(threads: i32) -> Result<Self, String> {
+        let frames = std::sync::Arc::new(FramePool::new());
+        let sw = SwHevc::with_pool(threads, frames.clone()).map_err(|why| {
+            format!("FFmpeg has no HEVC software decoder, and libde265 cannot open either: {why}")
+        })?;
+        // SAFETY: Allocations FFmpeg owns from here on, as in `open_for`; a null codec context
+        // is never opened or sent to (every entry point branches to `sw` first).
+        let (context, packet) = unsafe { (avcodec_alloc_context3(ptr::null()), av_packet_alloc()) };
+        if context.is_null() || packet.is_null() {
+            return Err("Could not allocate the video decoder.".into());
+        }
+        Ok(Self {
+            context,
+            found: ptr::null(),
+            extra_hw_frames: 0,
+            packet,
+            pool: ptr::null_mut(),
+            pool_size: 0,
+            lent: None,
+            lent_packets: 0,
+            _format: Box::new(Format {
+                hardware: AV_PIX_FMT_NONE,
+                required: false,
+                software: Default::default(),
+                #[cfg(windows)]
+                bind_textures: false,
+                // Linux and macOS (unix): Vulkan video parameters exist only on unix targets.
+                #[cfg(unix)]
+                vulkan: None,
+            }),
+            name: "libde265".into(),
+            hardware: Hardware::None,
+            trims_padding: false,
+            // Linux and macOS (unix): dmabuf frame state exists only on unix targets.
+            #[cfg(unix)]
+            dmabuf: None,
+            // Linux and macOS (unix): VAAPI-on-renderer state exists only on unix targets.
+            #[cfg(unix)]
+            vaapi_on_renderer: Err("no FFmpeg decoder".into()),
+            // Linux and macOS (unix): Vulkan map state exists only on unix targets.
+            #[cfg(unix)]
+            vulkan_map: None,
+            // Linux and macOS (unix): CUDA map state exists only on unix targets.
+            #[cfg(unix)]
+            cuda_map: None,
+            // Linux and macOS (unix): CUDA fallback state exists only on unix targets.
+            #[cfg(unix)]
+            cuda_fallback: None,
+            spare: None,
+            sw: Some(SwDecoder::Hevc(Box::new(sw))),
             frames,
             refused: false,
             told: false,

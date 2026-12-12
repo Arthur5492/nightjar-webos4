@@ -389,8 +389,10 @@ impl VideoDecoder {
     /// Says the input has ended (an empty packet), so the decoder hands out what it still holds:
     /// a V4L2 M2M decoder keeps a lone frame until more input or this comes.
     pub fn drain(&mut self) -> i32 {
-        // rav1d has no end-of-input packet: its held pictures come out of `receive`'s drain.
-        if self.sw.is_some() {
+        // The software floors' end of input: libde265 flushes its held pictures out of
+        // `receive`'s drain; rav1d has no end-of-input packet and already drains so.
+        if let Some(sw) = &mut self.sw {
+            sw.finish();
             return 0;
         }
         unsafe { avcodec_send_packet(self.context, ptr::null()) }

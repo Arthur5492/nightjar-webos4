@@ -205,6 +205,7 @@ fn a_padded_hevc_frame_keeps_its_dolby_vision_rpu() {
 #[test]
 fn a_vaapi_pool_that_maps_keeps_surfaces_for_the_presenters_copies() {
     let mapped = Pictures { vaapi_node: VaapiNode::Mapped(129), ..Pictures::default() };
+    // Linux and macOS (unix): mapped VAAPI pictures hold surfaces for the presenter copies.
     assert_eq!(mapped_extra(Hardware::Vaapi, mapped), if cfg!(unix) { crate::vulkan_video::mapped_held() } else { 0 });
     assert_eq!(mapped_extra(Hardware::Vaapi, Pictures::default()), 0);
     assert_eq!(mapped_extra(Hardware::Cuda, mapped), 0);
