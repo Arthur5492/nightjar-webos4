@@ -624,14 +624,14 @@ fn diagnostic_mapped_plane0(rig: &Rig, frame: &media::Frame, case: &Case, look: 
     };
     {
         use ash::vk::Handle as _;
-        let images = import.images();
         println!(
-            "{}: diagnostic: mapped import size={:?} sampled={} images=[{:#x}, {:#x}]",
+            "{}: diagnostic: mapped import size={:?} sampled={} image={:#x} planes={} layouts={:?}",
             case.name,
             import.size(),
             import.sampled(),
-            images[0].as_raw(),
-            images[1].as_raw(),
+            import.image().as_raw(),
+            import.plane_count(),
+            import.layouts(),
         );
     }
     let gpu: *mut SDL_GPUDevice = rig.device().cast();
@@ -781,9 +781,9 @@ fn score_plane_strides(imported: &[u8], software: &[u8], row_bytes: usize, heigh
 /// picture's, where each is shown exactly as the presenter draws it (`Frame::info`: matrix,
 /// range, transfer and centred chroma, plus the AVFrame's primaries and raw chroma location the
 /// info is read from), and plane 1 of the import copied straight to host memory
-/// (`vulkan_video::diagnostic_plane0` with plane 1: the layer's own chroma image, COLOR aspect
-/// and half-size extent, as the presenter's copy path reads it) against the software decoder's
-/// plane 1. So the next NUC run can tell a mapped picture whose meta the presenter reads
+/// (`vulkan_video::diagnostic_plane0` with plane 1: the `PLANE_1` subresource of the one
+/// combined image at its half-size extent, as the presenter's copy path reads it) against
+/// the software decoder's plane 1. So the next NUC run can tell a mapped picture whose meta the presenter reads
 /// differently from the software one's from one whose chroma pixels themselves are wrong,
 /// while its plane 0 (above) is already known bit-perfect.
 #[cfg(target_os = "linux")]
