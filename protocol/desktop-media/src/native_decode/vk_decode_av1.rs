@@ -1359,6 +1359,34 @@ impl Av1SlotMirror {
     }
 }
 
+/// The single allocation authority for one coded picture's submit: the
+/// reference-name mapping, the distinct reference DPB images, and the setup
+/// DPB image the decode reconstructs into. `Session::decode_picture` builds
+/// its `pSetupReferenceSlot` (and the inactive begin-coding binding) from
+/// `setup_dpb` and applies the mirror refresh with the index read back from
+/// that submitted slot; the pure fixture simulation drives this same planner.
+/// The mirror's slot->DPB assignment and the image the GPU writes therefore
+/// cannot diverge by construction — the show-existing probe asserts the
+/// session's recorded submitted index equals this plan on the laptop.
+/// Read-only on the mirror.
+#[derive(Clone, Debug)]
+struct Av1SetupPlan {
+    ref_names: [i32; 7],
+    ref_dpbs: Vec<usize>,
+    setup_dpb: usize,
+}
+
+fn plan_av1_setup(mirror: &Av1SlotMirror, frame: &Av1FrameInfo) -> Result<Av1SetupPlan> {
+    let ref_names = mirror.resolve_ref_names(frame);
+    let ref_dpbs = mirror.reference_dpbs(frame);
+    let setup_dpb = mirror.allocate(frame, &ref_dpbs)?;
+    Ok(Av1SetupPlan {
+        ref_names,
+        ref_dpbs,
+        setup_dpb,
+    })
+}
+
 /// A live native AV1 Vulkan Video decode session: the probe's chosen
 /// device/queue, the video session + parameters, the DPB/output image pools,
 /// one bitstream staging buffer and one timeline semaphore signalled per
@@ -1440,6 +1468,15 @@ pub struct Session {
     /// picture naming more distinct active references is refused before submit.
     active_reference_pictures: u32,
     slot_mirror: Av1SlotMirror,
+    /// The setup DPB index of the most recent coded submit, read back from the
+    /// submitted `pSetupReferenceSlot.slotIndex` — the exact index the mirror
+    /// refresh was applied with — plus that setup image and the output-pool
+    /// image taken for the picture (`output_pool.take()`'s result). Recorded
+    /// for the ignored show-existing probe's allocation trace; `None`/null
+    /// until the first coded submit.
+    last_setup_dpb: Option<usize>,
+    last_setup_image: vk::Image,
+    last_output_image: vk::Image,
     /// Kept alive for the session: the sequence header inside the video
     /// session points here.
     #[allow(dead_code)]
@@ -2314,6 +2351,9 @@ impl Session {
                 // Capacity is the session slot count, so mirror slots and
                 // image-pool slots always agree.
                 slot_mirror: Av1SlotMirror::new(slots as usize),
+                last_setup_dpb: None,
+                last_setup_image: vk::Image::default(),
+                last_output_image: vk::Image::default(),
                 std_params,
                 seq_params: params.clone(),
                 bitstream_buffer,
@@ -2779,9 +2819,13 @@ impl Session {
             Arc::clone(&self.output_pool),
         ));
         // References resolve against the mirror as it stands before this
-        // picture's refresh; allocation likewise (both read-only here).
-        let ref_names = self.slot_mirror.resolve_ref_names(&info.frame);
-        let ref_dpbs = self.slot_mirror.reference_dpbs(&info.frame);
+        // picture's refresh; allocation likewise (both read-only here). The
+        // plan is the single allocation authority: the setup slot submitted
+        // below is built from `plan.setup_dpb`, and the refresh is applied
+        // with the index read back from that submitted slot.
+        let plan = plan_av1_setup(&self.slot_mirror, &info.frame)?;
+        let ref_names = plan.ref_names;
+        let ref_dpbs = &plan.ref_dpbs;
         if distinct_refs_over_limit(ref_dpbs.len(), self.active_reference_pictures) {
             return unsupported(format!(
                 "picture names {} distinct active references, over this session's {} \
@@ -2790,17 +2834,17 @@ impl Session {
                 self.active_reference_pictures
             ));
         }
-        let setup_dpb = self.slot_mirror.allocate(&info.frame, &ref_dpbs)?;
+        let setup_dpb = plan.setup_dpb;
         // Reference infos, one per distinct DPB image, in name order, each
         // from the reference picture's tracked entry — including its whole
         // stored sign-bias mask (see `build_reference_info`).
         let mut std_references: Vec<StdVideoDecodeAV1ReferenceInfo> = Vec::new();
         let mut dpb_slot_infos: Vec<vk::VideoDecodeAV1DpbSlotInfoKHR> = Vec::new();
         let mut resources: Vec<vk::VideoPictureResourceInfoKHR<'static>> = Vec::new();
-        for &dpb in &ref_dpbs {
+        for &dpb in ref_dpbs {
             resources.push(self.dpb_picture_resource(dpb));
         }
-        for &dpb in &ref_dpbs {
+        for &dpb in ref_dpbs {
             let name = ref_names
                 .iter()
                 .position(|&mapped| mapped == dpb as i32)
@@ -2843,6 +2887,12 @@ impl Session {
             .slot_index(setup_dpb as i32)
             .picture_resource(&setup_resource);
         setup_slot.p_next = ptr::from_ref(&setup_dpb_slot_info).cast_mut().cast();
+        // The setup index actually submitted, read back from the slot struct:
+        // the mirror refresh below applies with this value (and the probe
+        // asserts it against the planner), never a second allocation choice.
+        let submitted_setup_dpb = usize::try_from(setup_slot.slot_index)
+            .expect("the submitted setup slot index comes from plan_av1_setup (>= 0)");
+        debug_assert_eq!(submitted_setup_dpb, setup_dpb);
         // Bind the reconstructed picture's resource in the coding scope as an
         // inactive reference (slotIndex -1) unless already active (see the H.264
         // session); the decode activates the DPB slot inside the scope.
@@ -2873,7 +2923,7 @@ impl Session {
         let (setup_image, setup_layers) = self.dpb_image_and_layers(setup_dpb);
         let mut barrier_images: Vec<(vk::Image, bool, u32)> =
             vec![(setup_image, true, setup_layers)];
-        for &dpb in &ref_dpbs {
+        for &dpb in ref_dpbs {
             let (image, layers) = self.dpb_image_and_layers(dpb);
             barrier_images.push((image, true, layers));
         }
@@ -2892,12 +2942,18 @@ impl Session {
         // The submit is queued in order behind every prior decode, so the
         // driver will hold the picture in the setup slot before anything
         // that reads this mirror records after it: apply the refresh now (a
-        // no-op for a picture that refreshes nothing) and learn the render
-        // size for readback.
-        self.slot_mirror.apply_refresh(&info.frame, setup_dpb);
+        // no-op for a picture that refreshes nothing) with the submitted
+        // setup index, record the actual submitted setup/output images for
+        // the probe's allocation trace, and learn the render size for
+        // readback.
+        self.last_setup_dpb = Some(submitted_setup_dpb);
+        self.last_setup_image = setup_image;
+        self.last_output_image = output_slot.image;
+        self.slot_mirror
+            .apply_refresh(&info.frame, submitted_setup_dpb);
         self.display = (info.frame.render_width, info.frame.render_height);
         Ok(DecodedPicture {
-            slot: setup_dpb,
+            slot: submitted_setup_dpb,
             output_image,
             semaphore_value: value,
             lease,
@@ -4307,15 +4363,21 @@ mod tests {
     /// to hints 0,1,2,3,4 — so #3 is AU2's show-existing presentation and
     /// #5 is AU4's, the only two show-existing pictures among the first
     /// five. This pure simulation drives the session mirror exactly as
-    /// `decode_picture`/`decode_show_existing` do (allocate against the
-    /// pre-refresh references, apply the refresh after the submit for coded
-    /// pictures — hidden ones included — resolve without mutating for
-    /// show-existing) and tracks which hint's pixels each DPB image holds:
-    /// every referenced slot must still name the image its tracked hint
-    /// says it holds (allocation never overwrites a live reference), and
-    /// every show-existing resolution must land on the image holding the
-    /// shown hint — pinned for the two gate failures (AU2 slot 6 -> DPB 4
-    /// holding hint 2, AU4 slot 5 -> DPB 3 holding hint 4 at capacity 9).
+    /// `decode_picture`/`decode_show_existing` do, through the same
+    /// `plan_av1_setup` allocation authority the session submits (plan
+    /// against the pre-refresh references, apply the refresh with the
+    /// planned setup index after the submit for coded pictures — hidden
+    /// ones included — resolve without mutating for show-existing) and
+    /// tracks which hint's pixels each DPB image holds: every referenced
+    /// slot must still name the image its tracked hint says it holds
+    /// (allocation never overwrites a live reference, and the planned setup
+    /// image never aliases one), every refreshed slot must name the planned
+    /// setup image after the apply, and every show-existing resolution must
+    /// land on the image holding the shown hint — pinned for the two gate
+    /// failures (AU2 slot 6 -> DPB 4 holding hint 2, AU4 slot 5 -> DPB 3
+    /// holding hint 4 at capacity 9), with the first AUs' planned setup
+    /// indices pinned (hints 0,16,8,4,2,1,3 -> DPB 0,1,2,3,4,5,5) so any
+    /// allocation-authority change breaks here first.
     #[test]
     fn av1_10bit_clip_mirror_resolves_show_existing_to_the_shown_hint() {
         let samples = clip10_samples();
@@ -4327,11 +4389,14 @@ mod tests {
         let mut content: [Option<u32>; 9] = [None; 9];
         let mut shown_hints: Vec<u32> = Vec::new();
         let mut resolutions: Vec<(usize, u32, usize)> = Vec::new();
+        // (au_idx, pic_idx, hint, planned setup DPB) for every coded picture:
+        // the allocation trace the session planner must reproduce.
+        let mut plans: Vec<(usize, usize, u32, usize)> = Vec::new();
         for (au_idx, au) in samples.iter().enumerate() {
             let pictures = parser
                 .parse_access_unit_multi(au)
                 .unwrap_or_else(|e| panic!("AU {au_idx}: {e}"));
-            for info in &pictures {
+            for (pic_idx, info) in pictures.iter().enumerate() {
                 let frame = &info.frame;
                 if frame.show_existing_frame {
                     let dpb = mirror
@@ -4366,12 +4431,33 @@ mod tests {
                             );
                         }
                     }
-                    let refs = mirror.reference_dpbs(frame);
-                    let dpb = mirror
-                        .allocate(frame, &refs)
+                    let plan = plan_av1_setup(&mirror, frame)
                         .unwrap_or_else(|e| panic!("AU {au_idx} hint {}: {e}", frame.order_hint));
-                    mirror.apply_refresh(frame, dpb);
-                    content[dpb] = Some(frame.order_hint);
+                    assert!(
+                        !plan.ref_dpbs.contains(&plan.setup_dpb),
+                        "AU {au_idx} pic {pic_idx} hint {}: planned setup DPB {} \
+                         aliases a live reference {:?}",
+                        frame.order_hint,
+                        plan.setup_dpb,
+                        plan.ref_dpbs
+                    );
+                    mirror.apply_refresh(frame, plan.setup_dpb);
+                    // Allocation authority: every slot this picture refreshes
+                    // now names the planned (submitted) setup image.
+                    for slot in 0..8 {
+                        if (frame.refresh_frame_flags >> slot) & 1 == 1 {
+                            assert_eq!(
+                                mirror.dpb_of(slot),
+                                Some(plan.setup_dpb),
+                                "AU {au_idx} pic {pic_idx} hint {}: refreshed slot {slot} \
+                                 must name the planned setup DPB {}",
+                                frame.order_hint,
+                                plan.setup_dpb
+                            );
+                        }
+                    }
+                    content[plan.setup_dpb] = Some(frame.order_hint);
+                    plans.push((au_idx, pic_idx, frame.order_hint, plan.setup_dpb));
                 }
                 if picture_is_shown(info) {
                     shown_hints.push(frame.order_hint);
@@ -4386,6 +4472,24 @@ mod tests {
         assert!(
             resolutions.contains(&(4, 4, 3)),
             "AU4 show-existing hint 4 resolves slot 5 to DPB 3: {resolutions:?}"
+        );
+        // Allocation-authority pin: the planned setup DPB for the first coded
+        // pictures (AU0 key, AU1's hidden chain + shown hint 1, AU3 hint 3).
+        // Hint 1 and hint 3 refresh nothing, so both take the one unheld
+        // image (5) as transient reconstruction storage.
+        let first_plans: Vec<(usize, usize, u32, usize)> = plans.iter().take(7).copied().collect();
+        assert_eq!(
+            first_plans,
+            [
+                (0, 0, 0, 0),
+                (1, 0, 16, 1),
+                (1, 1, 8, 2),
+                (1, 2, 4, 3),
+                (1, 3, 2, 4),
+                (1, 4, 1, 5),
+                (3, 0, 3, 5),
+            ],
+            "planned setup DPBs for the first coded pictures: {plans:?}"
         );
         // Gate ordering pin: shown hints in display order are 0..5 first.
         let mut display = shown_hints.clone();
@@ -5641,14 +5745,21 @@ mod tests {
     /// TEMPORARY-DIAGNOSTIC probe (kept ignored, useful on the laptop):
     /// why do the 10-bit gate's show-existing pictures (#3/#5, hints 2/4)
     /// hash wrong while coded pictures — including hints 1/3, which decode
-    /// referencing the same DPB slots — match FFmpeg? For each shown picture
-    /// of the first 6 AUs it prints (a) the plane-0 hash copied DIRECTLY
-    /// from the resolved DPB slot image (`probe_plane0_from_dpb_to_host`),
-    /// (b) the normal show-existing output-lease hash (the gate's path), and
-    /// (c) the expected FFmpeg hash by hint (display hints 0.. are pinned by
-    /// `av1_10bit_clip_mirror_resolves_show_existing_to_the_shown_hint`),
-    /// plus mirror DPB index vs the actual `dpb_images` vector index/layer/
-    /// handle used for the copy source. It asserts nothing.
+    /// referencing the same DPB slots — match FFmpeg? For EVERY picture of
+    /// the first 8 AUs (hidden included; the immediate-setup check drains
+    /// the ring per picture, so this probe's timing is deliberately not the
+    /// gate's) it prints an allocation-trace line: planned setup DPB from
+    /// `plan_av1_setup` on the pre-decode mirror, the session's recorded
+    /// actually-submitted setup index/image and taken output image
+    /// (`last_setup_dpb`/`last_setup_image`/`last_output_image`), the DPB the
+    /// apply_refresh landed on, and — for coded pictures — the plane-0 hash
+    /// copied DIRECTLY from the setup DPB image immediately after its decode
+    /// (`probe_plane0_from_dpb_to_host`), identified against the FFmpeg hash
+    /// by hint. For show-existing pictures it additionally hashes EVERY DPB
+    /// image and identifies which hint each holds. It asserts (aggregated,
+    /// after the full trace prints): the recorded submitted setup index
+    /// equals the plan for every coded picture, and the direct DPB hash
+    /// equals FFmpeg for every show-existing picture.
     ///
     /// Code-reading verdicts this probe tests (vk_decode_av1.rs):
     /// - REFUTED layer suspect: `copy_dpb_slot_to_output` derives the layer
@@ -5656,26 +5767,28 @@ mod tests {
     ///   image via `dpb_image_and_layers`, so `show_existing_src_range`/
     ///   `show_existing_copy_regions` never name a nonexistent layer in
     ///   either mode; the pre-80ed85e780 form used the same derivation.
-    ///   The printout confirms the runtime layer/handle agree.
+    /// - REFUTED allocation-authority suspect at the CPU level:
+    ///   `decode_picture`/planner, the submitted `pSetupReferenceSlot`, and
+    ///   `apply_refresh` already shared one index, and the output pool is a
+    ///   separate image pool from `dpb_images`; the trace now records the
+    ///   submitted index from the slot struct itself and asserts the
+    ///   planner agreement on the laptop, so any runtime divergence (or a
+    ///   future regression) is visible per picture.
     /// - REFUTED for the gate sync suspect: the copy signals the timeline at
     ///   the COPY stage (`run_copy_submit`) but every copy submit is
     ///   fence-waited in place, and `copy_plane0_to_host` never waits the
     ///   timeline (it drains the ring, already empty post-copy), so a
-    ///   stage/value gap cannot change gate hashes. It stays a (lower-rank)
-    ///   presenter-only race candidate. Output/DPB layout restoration
-    ///   barriers are present in the copy submits.
-    /// - Remaining, ranked: (1) transfer-read of the DPB image (or its
-    ///   identity at runtime) is wrong while decode-hardware reference
-    ///   reads are right, (2) the DPB->output copy destination side, (3) the
-    ///   presenter timeline-stage race (production only, not this gate),
-    ///   (4) ring-drain (lowest; coded readbacks rely on it and match).
+    ///   stage/value gap cannot change gate hashes.
+    /// - Remaining, discriminated by this trace: (1) the setup write never
+    ///   lands in the planned DPB image (immediate setup hash already wrong
+    ///   while the coded dst/lease hash matches — hidden pictures' dst is
+    ///   never gate-hashed, so this was invisible until show-existing);
+    ///   (2) an intervening submit overwrites the image (immediate hash
+    ///   right, show-existing direct hash wrong, and the hash-all-DPB dump
+    ///   shows another hint in the resolved slot); (3) transfer-read of the
+    ///   DPB image (or its identity at runtime) is wrong while
+    ///   decode-hardware reference reads are right.
     ///
-    /// Outcomes: (a) matches FFmpeg but (b) does not => DPB content and
-    /// transfer-read are fine; corruption is in the DPB->output copy or the
-    /// lease readback. (a) == (b) != FFmpeg => the DPB pixels via
-    /// transfer-read (or the resolved image identity the print shows) are
-    /// already wrong at copy time. Both matching on the laptop => the gate
-    /// failure is timing/intermittence, not this copy path's steady state.
     /// NEVER RUN HERE: this host is banned from Vulkan decode execution.
     #[test]
     #[ignore = "DIAGNOSTIC probe: needs a GPU with VK_KHR_video_decode_queue + \
@@ -5704,8 +5817,15 @@ mod tests {
             vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16.as_raw(),
             "a Profile 0 10-bit session opens the 10-bit two-plane output, never 8-bit"
         );
-        let ffmpeg_hashes =
-            ffmpeg_luma10_hashes(&samples, 8, params.max_frame_width, params.max_frame_height);
+        // 32 hashes so every DPB content can be identified by hint (this
+        // fixture's shown hints are 0,1,2,... in display order, so hash[i]
+        // is hint i's FFmpeg hash).
+        let ffmpeg_hashes = ffmpeg_luma10_hashes(
+            &samples,
+            32,
+            params.max_frame_width,
+            params.max_frame_height,
+        );
         eprintln!(
             "vk_decode_av1 show-existing probe: mode={} layered={} layered_array_layers={} \
              dpb_images_len={} dpb_format={:#x} output_format={:#x} coded={}x{} \
@@ -5722,53 +5842,135 @@ mod tests {
             session.queue_family,
             session.copy_family == session.queue_family,
         );
+        let identify = |hash: &str| -> String {
+            ffmpeg_hashes
+                .as_ref()
+                .and_then(|hashes| hashes.iter().position(|h| h == hash))
+                .map_or_else(
+                    || format!("?{}", &hash[..hash.len().min(8)]),
+                    |hint_id| format!("hint{hint_id}"),
+                )
+        };
         let mut parser = Av1Parser::new();
-        for (index, au) in samples.iter().take(6).enumerate() {
+        let mut authority_ok = true;
+        let mut show_existing_ok = true;
+        let mut any_show_existing = false;
+        for (index, au) in samples.iter().take(8).enumerate() {
             let pictures = parser
                 .parse_access_unit_multi(au)
                 .unwrap_or_else(|e| panic!("probe AU {index}: {e}"));
-            for info in &pictures {
+            for (pic_idx, info) in pictures.iter().enumerate() {
                 let hint = info.frame.order_hint;
-                // Mirror resolution before decode (show-existing never
-                // mutates the mirror, so this is also the copy's source).
-                let resolved = info.frame.show_existing_frame.then(|| {
+                let frame = &info.frame;
+                // Pre-decode mirror view (read-only): the same planner the
+                // session submits for coded pictures, and the resolved DPB
+                // for show-existing (which never mutates the mirror, so this
+                // is also the copy's source).
+                let planned = if frame.show_existing_frame {
+                    None
+                } else {
+                    Some(
+                        plan_av1_setup(&session.slot_mirror, frame)
+                            .unwrap_or_else(|e| panic!("probe AU {index} pic {pic_idx} plan: {e}")),
+                    )
+                };
+                let resolved = frame.show_existing_frame.then(|| {
                     session
                         .slot_mirror
-                        .resolve_show_existing(&info.frame)
+                        .resolve_show_existing(frame)
                         .unwrap_or_else(|e| panic!("probe AU {index} resolve: {e}"))
                 });
                 let decoded = session
                     .decode_picture(au, info)
                     .unwrap_or_else(|e| panic!("probe native decode AU {index}: {e}"));
-                if !picture_is_shown(info) {
-                    continue;
-                }
-                let lease_plane = session
-                    .copy_plane0_to_host(decoded.output_image)
-                    .unwrap_or_else(|e| panic!("probe lease copy AU {index}: {e}"));
-                let lease_hash =
-                    format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&lease_plane)));
                 let expected = ffmpeg_hashes
                     .as_ref()
                     .and_then(|hashes| hashes.get(hint as usize))
                     .map_or("UNAVAILABLE", String::as_str);
-                match resolved {
-                    Some(dpb) => {
+                let lease_hash = if picture_is_shown(info) {
+                    let lease_plane = session
+                        .copy_plane0_to_host(decoded.output_image)
+                        .unwrap_or_else(|e| panic!("probe lease copy AU {index}: {e}"));
+                    format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&lease_plane)))
+                } else {
+                    "n/a".to_owned()
+                };
+                match planned {
+                    Some(plan) => {
+                        let actual_ok = session.last_setup_dpb == Some(plan.setup_dpb)
+                            && decoded.slot == plan.setup_dpb;
+                        authority_ok &= actual_ok;
+                        // The DPB the apply_refresh landed on (first refreshed
+                        // slot's image after the decode).
+                        let apply_dpb = (0..8)
+                            .find(|&slot| (frame.refresh_frame_flags >> slot) & 1 == 1)
+                            .and_then(|slot| session.slot_mirror.dpb_of(slot));
+                        // Immediate setup-write check: copy plane 0 straight
+                        // from the planned setup DPB image right after this
+                        // decode (drains the ring — probe-only timing).
+                        let (setup_plane, setup_image, setup_layer, setup_vec_idx) =
+                            probe_plane0_from_dpb_to_host(&mut session, plan.setup_dpb)
+                                .unwrap_or_else(|e| {
+                                    panic!("probe setup copy AU {index} pic {pic_idx}: {e}")
+                                });
+                        let setup_hash =
+                            format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&setup_plane)));
+                        eprintln!(
+                            "probe AU {index} pic {pic_idx} kind=coded hint={hint} \
+                             shown={} refresh={:#010b} refs_dpb={:?} \
+                             planned_setup={} actual_setup={:?} decoded_slot={} \
+                             apply_dpb={apply_dpb:?} authority_ok={actual_ok} \
+                             setup_vec_idx={setup_vec_idx} setup_layer={setup_layer} \
+                             setup_handle={:#x} recorded_setup_handle={:#x} \
+                             output_handle={:#x} lease_hash={lease_hash} lease_match={} \
+                             setup_hash={setup_hash} setup_identified={} \
+                             expected_ffmpeg={expected} setup_match={}",
+                            picture_is_shown(info),
+                            frame.refresh_frame_flags,
+                            plan.ref_dpbs,
+                            plan.setup_dpb,
+                            session.last_setup_dpb,
+                            decoded.slot,
+                            setup_image.as_raw(),
+                            session.last_setup_image.as_raw(),
+                            session.last_output_image.as_raw(),
+                            lease_hash == expected,
+                            identify(&setup_hash),
+                            setup_hash == expected,
+                        );
+                    }
+                    None => {
+                        let dpb = resolved.expect("show-existing resolves before decode");
+                        any_show_existing = true;
                         let (direct_plane, src_image, src_layer, vec_idx) =
                             probe_plane0_from_dpb_to_host(&mut session, dpb).unwrap_or_else(|e| {
                                 panic!("probe direct DPB copy AU {index}: {e}")
                             });
                         let direct_hash =
                             format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&direct_plane)));
+                        show_existing_ok &= direct_hash == expected;
+                        // What every DPB image actually holds right now,
+                        // identified by hint against the FFmpeg hashes.
+                        let mut contents: Vec<String> = Vec::new();
+                        for cand in 0..session.slot_mirror.capacity() {
+                            let (plane, _, _, _) =
+                                probe_plane0_from_dpb_to_host(&mut session, cand).unwrap_or_else(
+                                    |e| panic!("probe hash-all AU {index} dpb {cand}: {e}"),
+                                );
+                            let h = format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&plane)));
+                            contents.push(format!("{cand}:{}", identify(&h)));
+                        }
                         eprintln!(
-                            "probe AU {index} kind=show_existing hint={hint} \
+                            "probe AU {index} pic {pic_idx} kind=show_existing hint={hint} \
                              slot_to_show={} mirror_dpb={dpb} decoded_slot={} \
                              images_vec_idx={vec_idx} src_layer={src_layer} \
                              src_handle={:#x} vec_handle={:#x} dpb_format={:#x} \
                              coded={}x{} display={}x{} layered={} \
-                             direct_hash={direct_hash} lease_hash={lease_hash} \
-                             expected_ffmpeg={expected} direct_match={} lease_match={}",
-                            info.frame.frame_to_show_map_idx,
+                             direct_hash={direct_hash} direct_identified={} \
+                             lease_hash={lease_hash} \
+                             expected_ffmpeg={expected} direct_match={} lease_match={} \
+                             dpb_contents=[{}]",
+                            frame.frame_to_show_map_idx,
                             decoded.slot,
                             src_image.as_raw(),
                             session.dpb_images[vec_idx].image.as_raw(),
@@ -5778,23 +5980,30 @@ mod tests {
                             session.display.0,
                             session.display.1,
                             session.is_layered(),
+                            identify(&direct_hash),
                             direct_hash == expected,
                             lease_hash == expected,
-                        );
-                    }
-                    None => {
-                        eprintln!(
-                            "probe AU {index} kind=coded hint={hint} decoded_slot={} \
-                             direct_hash=n/a lease_hash={lease_hash} \
-                             expected_ffmpeg={expected} lease_match={}",
-                            decoded.slot,
-                            lease_hash == expected,
+                            contents.join(","),
                         );
                     }
                 }
             }
         }
-        eprintln!("vk_decode_av1 show-existing probe: done (diagnostic only, no hash asserted)");
+        eprintln!(
+            "vk_decode_av1 show-existing probe: done authority_ok={authority_ok} \
+             show_existing_ok={show_existing_ok}"
+        );
+        assert!(
+            authority_ok,
+            "the session's submitted setup index diverged from plan_av1_setup \
+             (see the allocation trace above)"
+        );
+        if ffmpeg_hashes.is_some() && any_show_existing {
+            assert!(
+                show_existing_ok,
+                "a show-existing direct DPB hash != FFmpeg (see the trace above)"
+            );
+        }
     }
 
     /// Median/p95/mean of bench durations (p95 nearest-rank: `ceil(0.95 * n)`th
