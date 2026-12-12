@@ -246,12 +246,13 @@ public final class PerformanceHudConfig {
     }
 
     /** A submitted frame can still spend several refreshes waiting to be displayed. */
-    public static String shortCaptureLatency(Locale locale, boolean displayConfirmed, long medianUs, long uncertaintyUs) {
+    public static String shortCaptureLatency(Context context, boolean displayConfirmed, long medianUs, long uncertaintyUs) {
         if (medianUs < 0 || uncertaintyUs < 0) {
             return null;
         }
         long medTenths = (medianUs + 50L) / 100L;
-        return String.format(locale, displayConfirmed ? "%.1f ms to screen" : "%.1f ms to submit", medTenths / 10.0);
+        return context.getString(displayConfirmed
+                ? R.string.stats_capture_to_display_short : R.string.stats_capture_to_submit_short, medTenths / 10.0);
     }
 
     /**

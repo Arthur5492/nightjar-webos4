@@ -21,7 +21,6 @@ import com.limelight.ui.OverlayPlacement;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 import org.junit.After;
 import org.junit.Test;
@@ -55,14 +54,14 @@ public class PerformanceHudConfigTest {
         PreferenceManager.getDefaultSharedPreferences(context()).edit().clear().commit();
     }
 
-    private static PerformanceHudConfig.Snapshot sampleSnapshot() {
+    private PerformanceHudConfig.Snapshot sampleSnapshot() {
         return new PerformanceHudConfig.Snapshot(
                 "2560×1440 · HEVC · HDR10 · Rust",
                 119.8f, 119.8f, 120.0f, 120.0f,
                 42.5f, 45.1f, 0.2f,
                 9.0f, 1.0f, 3.2f, 4.1f, 2.4f, 1.1f, false,
                 "Capture to display: 14.5 ms (±0.8 ms)",
-                PerformanceHudConfig.shortCaptureLatency(Locale.US, true, 14_500L, 800L),
+                PerformanceHudConfig.shortCaptureLatency(context(), true, 14_500L, 800L),
                 0);
     }
 
@@ -136,10 +135,17 @@ public class PerformanceHudConfigTest {
 
     @Test
     public void shortCaptureTimeDistinguishesSubmissionFromDisplay() {
-        assertEquals("9.1 ms to submit", PerformanceHudConfig.shortCaptureLatency(Locale.US, false, 9_050, 410));
-        assertEquals("14,2 ms to screen", PerformanceHudConfig.shortCaptureLatency(Locale.GERMANY, true, 14_240, 1_320));
-        assertNull(PerformanceHudConfig.shortCaptureLatency(Locale.US, false, -1, 0));
-        assertNull(PerformanceHudConfig.shortCaptureLatency(Locale.US, true, 0, -1));
+        assertEquals("9.1 ms to submit", PerformanceHudConfig.shortCaptureLatency(context(), false, 9_050, 410));
+        assertEquals("14.2 ms to screen", PerformanceHudConfig.shortCaptureLatency(context(), true, 14_240, 1_320));
+        assertNull(PerformanceHudConfig.shortCaptureLatency(context(), false, -1, 0));
+        assertNull(PerformanceHudConfig.shortCaptureLatency(context(), true, 0, -1));
+    }
+
+    @Test
+    @Config(qualifiers = "de-rDE")
+    public void shortCaptureTimeLocalizesLabelAndDecimalSeparator() {
+        assertEquals("9,1 ms bis Übergabe", PerformanceHudConfig.shortCaptureLatency(context(), false, 9_050, 410));
+        assertEquals("14,2 ms bis Anzeige", PerformanceHudConfig.shortCaptureLatency(context(), true, 14_240, 1_320));
     }
 
     @Test

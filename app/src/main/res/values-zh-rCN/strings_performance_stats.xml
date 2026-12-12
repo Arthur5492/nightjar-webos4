@@ -26,4 +26,6 @@
     <string name="hardware_gpu_encoder">视频编码器：%1$s%%</string>
     <string name="stats_capture_to_display">延迟：%1$s ms (±%2$s ms) 采集到显示</string>
     <string name="stats_capture_to_submit">延迟：%1$s ms (±%2$s ms) 采集到提交</string>
+    <string name="stats_capture_to_display_short">显示用时 %1$.1f ms</string>
+    <string name="stats_capture_to_submit_short">提交用时 %1$.1f ms</string>
 </resources>

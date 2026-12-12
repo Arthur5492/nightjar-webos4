@@ -26,4 +26,6 @@
     <string name="hardware_gpu_encoder">비디오 인코더: %1$s%%</string>
     <string name="stats_capture_to_display">지연 시간: %1$s ms (±%2$s ms) 캡처에서 표시까지</string>
     <string name="stats_capture_to_submit">지연 시간: %1$s ms (±%2$s ms) 캡처에서 제출까지</string>
+    <string name="stats_capture_to_display_short">표시까지 %1$.1f ms</string>
+    <string name="stats_capture_to_submit_short">제출까지 %1$.1f ms</string>
 </resources>

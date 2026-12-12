@@ -26,4 +26,6 @@
     <string name="hardware_gpu_encoder">Koder wideo: %1$s%%</string>
     <string name="stats_capture_to_display">Opóźnienie: %1$s ms (±%2$s ms) od przechwycenia do wyświetlania</string>
     <string name="stats_capture_to_submit">Opóźnienie: %1$s ms (±%2$s ms) od przechwycenia do wysłania</string>
+    <string name="stats_capture_to_display_short">%1$.1f ms do wyświetlenia</string>
+    <string name="stats_capture_to_submit_short">%1$.1f ms do wysłania</string>
 </resources>

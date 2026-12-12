@@ -26,4 +26,6 @@
     <string name="hardware_gpu_encoder">ビデオエンコーダー: %1$s%%</string>
     <string name="stats_capture_to_display">遅延: %1$s ms (±%2$s ms) キャプチャから表示</string>
     <string name="stats_capture_to_submit">遅延: %1$s ms (±%2$s ms) キャプチャから送信</string>
+    <string name="stats_capture_to_display_short">表示まで %1$.1f ms</string>
+    <string name="stats_capture_to_submit_short">送信まで %1$.1f ms</string>
 </resources>

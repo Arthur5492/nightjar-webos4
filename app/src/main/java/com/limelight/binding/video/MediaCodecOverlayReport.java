@@ -328,7 +328,7 @@ final class MediaCodecOverlayReport {
             captureLatencyHudLine = PerformanceOverlay.captureLatencyLine(
                     r.context, displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3], false);
             captureLatencyShort = PerformanceHudConfig.shortCaptureLatency(
-                    locale, displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[3]);
+                    r.context, displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[3]);
             String captureLatencyDebugLine = PerformanceOverlay.captureLatencyLine(
                     displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3], true);
             if (captureLatencyDebugLine != null) {

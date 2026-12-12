@@ -26,4 +26,6 @@
     <string name="hardware_gpu_encoder">Video kodlayıcı: %1$s%%</string>
     <string name="stats_capture_to_display">Gecikme: %1$s ms (±%2$s ms) yakalamadan ekrana</string>
     <string name="stats_capture_to_submit">Gecikme: %1$s ms (±%2$s ms) yakalamadan gönderime</string>
+    <string name="stats_capture_to_display_short">Ekrana %1$.1f ms</string>
+    <string name="stats_capture_to_submit_short">Gönderime %1$.1f ms</string>
 </resources>
