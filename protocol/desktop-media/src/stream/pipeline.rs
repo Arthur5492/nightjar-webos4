@@ -1241,8 +1241,10 @@ impl Decoder {
         // 4:2:0 H.264/HEVC/AV1 at 8 or 10 bits — 10-bit is admitted wherever the presenter
         // matrix accepts the session's two-plane depth (`vk_direct::rung_eligible` no
         // longer gates on depth; the session probe refuses visibly where the driver does
-        // not offer the format), and HLG pictures refuse visibly in the rung — and only
-        // once the presenter can sample the session's images on the renderer's Vulkan
+        // not offer the format); HLG pictures are accepted in the rung — each
+        // picture's meta carries its parsed transfer, which the presenter routes
+        // to its HLG draws — and only once the presenter can sample the session's
+        // images on the renderer's Vulkan
         // device (`vk_direct::presenter_wired`, and this pipeline built with that device —
         // `Hardware::Auto`/`Vulkan` carry the SDL GPU device on Linux). An
         // otherwise-eligible stream that cannot run refuses here, visibly, and takes
