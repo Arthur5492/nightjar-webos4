@@ -1884,6 +1884,7 @@ mod cleanup_tests {
 
 #[cfg(test)]
 mod rung_frame_failed_tests {
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     use super::*;
 
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]

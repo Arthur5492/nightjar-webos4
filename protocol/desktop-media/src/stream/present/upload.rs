@@ -155,7 +155,7 @@ pub(super) enum NativePictureRoute {
     HlgImported,
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux"))]
 impl NativePictureRoute {
     fn is_hlg(self) -> bool {
         !matches!(self, Self::Normal)
