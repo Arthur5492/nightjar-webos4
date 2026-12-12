@@ -95,6 +95,7 @@ use vk::native::{
     StdVideoH265VideoParameterSet, StdVideoH265VpsFlags,
 };
 
+use super::hevc::{self, long_term_lsb_lt, long_term_used};
 use super::types::{
     HevcParams, HevcPictureInfo, HevcPpsRangeExtension, HevcPpsSccExtension, HevcProfileTierLevel,
     HevcScalingLists, HevcShortTermRefPicSet, HevcSpsRangeExtension, HevcSpsSccExtension,
@@ -1608,60 +1609,18 @@ fn predicted_st_ref_pic_set_bits(info: &HevcPictureInfo) -> Result<(u32, u32)> {
     Ok((bits, ref_idx.num_delta_pocs))
 }
 
-/// The LSB of long-term entry `index` for `info`: for an SPS-indexed entry
-/// (`index < num_long_term_sps`) the SPS array value at `lt_idx_sps[index]`
-/// (HEVC §7.4.8 derives `PocLsbLt` exactly there, and parser-built pictures
-/// already carry the same value in `poc_lsb_lt`), falling back to the
-/// picture's signalled array when the SPS index cannot be resolved.
-fn long_term_lsb_lt(info: &HevcPictureInfo, index: usize) -> i32 {
-    if index < usize::from(info.num_long_term_sps)
-        && let Some(&sps_idx) = info.lt_idx_sps.get(index)
-        && let Some(&lsb) = info.params.lt_ref_pic_poc_lsb_sps.get(usize::from(sps_idx))
-    {
-        return lsb as i32;
-    }
-    info.poc_lsb_lt.get(index).copied().unwrap_or(0) as i32
-}
-
-/// Whether long-term entry `index` is used by the current picture: for an
-/// SPS-indexed entry the SPS `used_by_curr_pic_lt_sps_flag` at
-/// `lt_idx_sps[index]` (the §7.4.8 derivation source), falling back to the
-/// picture's signalled array when the SPS index cannot be resolved.
-fn long_term_used(info: &HevcPictureInfo, index: usize) -> bool {
-    if index < usize::from(info.num_long_term_sps)
-        && let Some(&sps_idx) = info.lt_idx_sps.get(index)
-        && let Some(&used) = info
-            .params
-            .used_by_curr_pic_lt_sps_flag
-            .get(usize::from(sps_idx))
-    {
-        return used;
-    }
-    info.used_by_curr_pic_lt
-        .get(index)
-        .copied()
-        .unwrap_or(false)
-}
-
-/// One long-term entry's full POC for `info` (spec §8.3.2 derivation against the
-/// current picture): MSB from `delta_poc_msb_present_flag`/`cycle` when signalled,
-/// else the wrap comparison against the current picture's LSB (the `poc.rs`
-/// `HevcPocState` rule).
+/// A long-term reference with no explicit MSB currently uses the nearest
+/// picture-order cycle. Signalled cycles are shared with other native decoders.
 fn long_term_poc(info: &HevcPictureInfo, index: usize) -> i32 {
+    if let Some(poc) = hevc::long_term_poc(info, index) {
+        return poc;
+    }
     let bits = (u32::from(info.params.log2_max_pic_order_cnt_lsb_minus4) + 4).min(24);
     let max_lsb = 1i32 << bits;
     let curr_lsb = info.pic_order_cnt_lsb as i32;
     let curr_msb = info.poc - curr_lsb;
     let lsb_lt = long_term_lsb_lt(info, index);
-    let msb_lt = if info
-        .delta_poc_msb_present_flag
-        .get(index)
-        .copied()
-        .unwrap_or(false)
-    {
-        let cycle = info.delta_poc_msb_cycle_lt.get(index).copied().unwrap_or(0) as i32;
-        curr_msb - cycle * max_lsb
-    } else if lsb_lt < curr_lsb && curr_lsb - lsb_lt >= max_lsb / 2 {
+    let msb_lt = if lsb_lt < curr_lsb && curr_lsb - lsb_lt >= max_lsb / 2 {
         curr_msb + max_lsb
     } else if lsb_lt > curr_lsb && lsb_lt - curr_lsb > max_lsb / 2 {
         curr_msb - max_lsb

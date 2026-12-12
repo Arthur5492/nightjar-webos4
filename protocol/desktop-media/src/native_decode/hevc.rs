@@ -110,6 +110,58 @@ use super::types::{
 /// Upper bound on slice segments per picture accepted in one access unit (as `h264.rs`).
 const MAX_SLICES_PER_PICTURE: usize = 4096;
 
+/// The LSB of long-term entry `index` for `info`: for an SPS-indexed entry
+/// (`index < num_long_term_sps`) the SPS array value at `lt_idx_sps[index]`
+/// (HEVC §7.4.8 derives `PocLsbLt` exactly there, and parser-built pictures
+/// already carry the same value in `poc_lsb_lt`), falling back to the
+/// picture's signalled array when the SPS index cannot be resolved.
+pub(super) fn long_term_lsb_lt(info: &HevcPictureInfo, index: usize) -> i32 {
+    if index < usize::from(info.num_long_term_sps)
+        && let Some(&sps_idx) = info.lt_idx_sps.get(index)
+        && let Some(&lsb) = info.params.lt_ref_pic_poc_lsb_sps.get(usize::from(sps_idx))
+    {
+        return lsb as i32;
+    }
+    info.poc_lsb_lt.get(index).copied().unwrap_or(0) as i32
+}
+
+/// Whether long-term entry `index` is used by the current picture: for an
+/// SPS-indexed entry the SPS `used_by_curr_pic_lt_sps_flag` at
+/// `lt_idx_sps[index]` (the §7.4.8 derivation source), falling back to the
+/// picture's signalled array when the SPS index cannot be resolved.
+pub(super) fn long_term_used(info: &HevcPictureInfo, index: usize) -> bool {
+    if index < usize::from(info.num_long_term_sps)
+        && let Some(&sps_idx) = info.lt_idx_sps.get(index)
+        && let Some(&used) = info
+            .params
+            .used_by_curr_pic_lt_sps_flag
+            .get(usize::from(sps_idx))
+    {
+        return used;
+    }
+    info.used_by_curr_pic_lt
+        .get(index)
+        .copied()
+        .unwrap_or(false)
+}
+
+/// Derive the full POC when the picture identifies the long-term reference's
+/// MSB cycle. The parser has already accumulated the deltas (H.265 7-52).
+/// Without a cycle, match the LSB against retained pictures in the DPB.
+/// A malformed cycle outside the POC range must never wrap onto a real slot.
+pub(super) fn long_term_poc(info: &HevcPictureInfo, index: usize) -> Option<i32> {
+    if !*info.delta_poc_msb_present_flag.get(index)? {
+        return None;
+    }
+    let bits = u32::from(info.params.log2_max_pic_order_cnt_lsb_minus4) + 4;
+    if bits > 16 {
+        return None;
+    }
+    let cycle = i64::from(*info.delta_poc_msb_cycle_lt.get(index)?);
+    let msb = i64::from(info.poc) - i64::from(info.pic_order_cnt_lsb);
+    i32::try_from(msb - (cycle << bits) + i64::from(long_term_lsb_lt(info, index))).ok()
+}
+
 /// Stateful HEVC parser: parameter sets register as their NAL units are seen and stay
 /// active across access units, as does the POC derivation's previous-picture anchor.
 #[derive(Debug)]
