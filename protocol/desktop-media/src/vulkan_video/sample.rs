@@ -1655,6 +1655,15 @@ impl Planes {
                 return None;
             }
         }
+        #[cfg(test)]
+        eprintln!(
+            "nightjar-diag: presenter sampled wrap: import key {key:#x} images [{:#x}, {:#x}] textures [{:p}, {:p}] size {:?}",
+            images[0].as_raw(),
+            images[1].as_raw(),
+            textures[0],
+            textures[1],
+            import.size(),
+        );
         self.sampling.as_mut()?.wrapped.insert(
             key,
             Wrapped {

@@ -36,29 +36,14 @@ struct ImportDevice {
     memory_fd: ash::khr::external_memory_fd::Device,
     /// The property flags of each of the device's memory types.
     memory_types: Vec<vk::MemoryPropertyFlags>,
-    /// The renderer's queue, its family and the lock SDL holds around it: the copy queue the
-    /// map-time transition (FFmpeg's shape, `import_map_transition`) is submitted on, under
-    /// the lock as every other queue use of this device.
-    queue: vk::Queue,
-    family: u32,
-    /// The SDL queue mutex as a `*mut c_void` (as `SharedDevice::queue_lock` stores it).
-    /// A raw pointer is neither `Send` nor `Sync` whatever it points at, so storing it
-    /// this way does not by itself let this device live in an `Arc`: the `unsafe impl`s
-    /// below declare it both, for the reasons given there.
-    lock: *mut c_void,
 }
 
 // SAFETY: `ImportDevice` is built once by `of` and only ever used through `&self` — no
-// method mutates it, so sharing it cannot race a writer. Field by field: `instance`,
-// `physical_device`, `device` and `memory_fd` are ash handle/function-table wrappers
-// (already `Send`+`Sync`, as `SharedDevice`'s identical fields are), and every call on them
-// acts on a distinct object the caller supplies; `queue` is submitted on only under `lock`,
-// SDL's queue mutex (`transition_imported`, as every other queue use of this device), and
-// the mutex is only touched through SDL's own lock functions, which are built for
-// cross-thread use; `memory_types` is written once at construction and read afterwards;
-// `family` is a plain integer. That leaves `lock: *mut c_void` — the one field that is
-// neither `Send` nor `Sync` (raw pointers never are) — which is never dereferenced in Rust:
-// it is only cast back to `*mut SDL_Mutex` to lock and unlock around that submit.
+// method mutates it, so sharing it cannot race a writer: `instance`, `physical_device`,
+// `device` and `memory_fd` are ash handle/function-table wrappers (already `Send`+`Sync`,
+// as `SharedDevice`'s identical fields are), every call on them acts on a distinct object
+// the caller supplies, and `memory_types` is written once at construction and read
+// afterwards.
 unsafe impl Send for ImportDevice {}
 unsafe impl Sync for ImportDevice {}
 
@@ -89,9 +74,6 @@ impl ImportDevice {
                 device,
                 memory_fd,
                 memory_types,
-                queue: sdl.queue,
-                family: sdl.family,
-                lock: sdl.lock.cast(),
             })
         }
     }
@@ -205,83 +187,6 @@ impl ImportDevice {
             }
             .is_ok()
     }
-
-    /// Executes the map-time transition FFmpeg's DRM mapping executes on a freshly imported
-    /// image (`sample_state::import_map_transition`): one submit on the renderer's queue,
-    /// under SDL's queue lock, waited for on a fence — so the transition to GENERAL has
-    /// actually happened, and been honoured for the imported memory, before any copy or
-    /// sampler reads the picture (FFmpeg submits it on its compute queue at map and tracks
-    /// GENERAL thereafter; contents read black on ANV when no such executed transition
-    /// precedes the first reading barrier).
-    ///
-    /// # Safety
-    /// `images` are live images of `self.device`, freshly created in UNDEFINED and bound to
-    /// their imported memory, not yet read or sampled.
-    unsafe fn transition_imported(&self, images: &[vk::Image]) -> Result<(), String> {
-        // SAFETY: Caller guarantees `images` are fresh imports of this device.
-        unsafe {
-            let pool = self
-                .device
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default().queue_family_index(self.family),
-                    None,
-                )
-                .map_err(|e| format!("a command pool for the import's map-time transition cannot be created ({e})"))?;
-            let run = |device: &ash::Device| -> Result<(), String> {
-                let commands = device
-                    .allocate_command_buffers(
-                        &vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
-                    )
-                    .map_err(|e| format!("a command buffer for the import's map-time transition cannot be allocated ({e})"))?[0];
-                let fence = device
-                    .create_fence(&vk::FenceCreateInfo::default(), None)
-                    .map_err(|e| format!("a fence for the import's map-time transition cannot be created ({e})"))?;
-                let barriers: Vec<vk::ImageMemoryBarrier2<'static>> =
-                    images.iter().map(|&image| super::sample_state::import_map_transition(image)).collect();
-                let recorded = (|| -> Result<(), String> {
-                    device
-                        .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
-                        .map_err(|e| format!("the import's map-time transition cannot be recorded ({e})"))?;
-                    device.cmd_pipeline_barrier2(commands, &vk::DependencyInfo::default().image_memory_barriers(&barriers));
-                    device
-                        .end_command_buffer(commands)
-                        .map_err(|e| format!("the import's map-time transition cannot be recorded ({e})"))?;
-                    let buffers = [commands];
-                    let submit = vk::SubmitInfo::default().command_buffers(&buffers);
-                    // SAFETY: `self.lock` is the renderer's SDL queue mutex for this
-                    // device (`SdlVulkan::lock` at construction), taken only around
-                    // the submit as every other queue use of this device.
-                    let lock = self.lock.cast::<SDL_Mutex>();
-                    SDL_LockMutex(lock);
-                    let submitted = device.queue_submit(self.queue, &[submit], fence);
-                    SDL_UnlockMutex(lock);
-                    submitted.map_err(|e| format!("the import's map-time transition cannot be submitted ({e})"))?;
-                    device
-                        .wait_for_fences(&[fence], true, COPY_WAIT.as_nanos() as u64)
-                        .map_err(|e| format!("the import's map-time transition did not finish ({e})"))
-                })();
-                // A failed wait may leave the submit still pending: its fence (and below,
-                // the pool holding its command buffer) then stays allocated.
-                if recorded.is_ok() {
-                    device.destroy_fence(fence, None);
-                } else {
-                    // Destroying it while the submit may still be pending would be
-                    // undefined; wrap it so the fence stays allocated instead.
-                    let _stays_allocated = std::mem::ManuallyDrop::new(fence);
-                }
-                recorded
-            };
-            let result = run(&self.device);
-            if result.is_ok() {
-                self.device.destroy_command_pool(pool, None);
-            } else {
-                // As the fence above: the pool holding the pending command buffer
-                // stays allocated rather than being destroyed.
-                let _stays_allocated = std::mem::ManuallyDrop::new(pool);
-            }
-            result
-        }
-    }
 }
 
 /// One surface's import: an image per layer, each with its imported memory (a `dup` of the
@@ -324,12 +229,16 @@ impl CachedImport {
     /// with the descriptor's whole-picture (two-memory-plane NV12) modifier ANV/iHD
     /// misplaces the GR88 layer's data (samples at even byte positions, complements
     /// at the odd ones, in the mapped-VAAPI diagnostic), while it honors the supplied
-    /// explicit layouts of a linear-modifier dmabuf image exactly. Like that mapping, a
-    /// real UNDEFINED -> GENERAL transition is then submitted and waited for on the
-    /// renderer's queue before the import is lent (`ImportDevice::transition_imported`),
-    /// and the images are stored in GENERAL from then on: on ANV a first barrier that
-    /// merely claims GENERAL, or truthfully transitions out of UNDEFINED to the reading
-    /// layout, discards the surface VA-API wrote (the mapped picture reads black).
+    /// explicit layouts of a linear-modifier dmabuf image exactly. No map-time transition
+    /// is executed on the fresh images: they are lent in their creation layout (UNDEFINED,
+    /// empty access, `sample_state::fresh_import_layout`), and the first acquire — the
+    /// presenter's copy or the in-place sampler — transitions them straight to the reading
+    /// layout with a read-only destination access. Executing UNDEFINED -> GENERAL with
+    /// `MEMORY_READ | MEMORY_WRITE` destination access first (the 83f60e1 shape, FFmpeg's
+    /// no-sync `prepare_frame` fallback) discarded the surface VA-API wrote on ANV in the
+    /// NUC diagnostic (128/128 matching rows to 0/128); FFmpeg's DMA-BUF sync path
+    /// transitions fresh imports with read-only destination access, and Mesa destroys
+    /// imported contents on a write-access transition out of UNDEFINED (Vulkan-Docs#2652).
     ///
     /// # Safety
     /// `descriptor`'s descriptors are open.
@@ -523,24 +432,13 @@ impl CachedImport {
                     .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline), None)
                     .map_err(|e| format!("a timeline semaphore cannot be created ({e})"))?;
                 vkf.sem_value[index] = 0;
-                // Owned by VA-API, its contents those of the surface: the copy acquires it.
-                // UNDEFINED for now, the creation layout, until the map-time transition
-                // below has executed.
+                // Owned by VA-API, its contents those of the surface: the first acquire
+                // (the presenter's copy or sampler) transitions it from this creation
+                // layout straight to the reading layout; no map-time transition is
+                // executed on a fresh import (see `CachedImport::new`).
                 vkf.layout[index] = super::sample_state::fresh_import_layout();
                 vkf.access.set(index, vk::AccessFlags::empty());
                 vkf.queue_family[index] = vk::QUEUE_FAMILY_EXTERNAL;
-            }
-            // FFmpeg's map-time shape: execute the UNDEFINED -> GENERAL transition on the
-            // renderer's queue and fence-wait it before the import is lent, and only then
-            // store GENERAL (with the transition's destination access) — the layout every
-            // later acquire, the presenter's copy and the in-place sampler alike, truthfully
-            // starts from. An executed transition is what ANV honours for this memory; a
-            // claimed one discards the surface.
-            let images: Vec<vk::Image> = vkf.img[..layer_count].to_vec();
-            vulkan.transition_imported(&images)?;
-            for index in 0..layer_count {
-                vkf.layout[index] = super::sample_state::layout_after_import_map(vkf.layout[index], true);
-                vkf.access.set(index, vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             }
             Ok(import)
         }
@@ -795,9 +693,8 @@ impl SurfaceImports {
             // The exported descriptors close here; the imports hold their own.
             drop(export);
             // A cache hit (verified `lent == 0` with Acquire ordering) is readied for reuse;
-            // a newly created import already executed its map-time transition inside
-            // `CachedImport::new` and is stored in GENERAL, so its first acquire claims
-            // the layout the image is actually in, as they all do.
+            // a newly created import keeps its creation layout (UNDEFINED, empty access),
+            // so its first acquire claims the layout the image is actually in, as they all do.
             if cached {
                 ready_for_reuse(&mut frame_fields(import.frame));
             }
@@ -851,9 +748,29 @@ unsafe fn lend(target: *mut AVFrame, source: *const AVFrame, frames: *mut AVBuff
 /// VA-API as the presenter's copy acquires and releases it (`sample_state::acquire`/`release`),
 /// and the frame's stored layout is left at the release's GENERAL, across the fence wait. The
 /// AVVkFrame semaphores are not touched: the surface was synced on export and this runs on the
-/// test's thread.
+/// test's thread. `diagnostic_plane0_straight` is the same copy with no acquire/release
+/// barriers at all (the image is copied in GENERAL, its stored layout and the frame's
+/// tracking untouched): run before `diagnostic_plane0` on a fresh import it separates a
+/// discard at the acquire barrier (straight perfect, acquired black) from contents already
+/// gone before any diagnostic barrier (both black).
 #[cfg(test)]
 pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten_bit: bool, plane: usize) -> Result<Vec<u8>, String> {
+    // SAFETY: As `diagnostic_plane_copy`.
+    unsafe { diagnostic_plane_copy(import, gpu, ten_bit, plane, false) }
+}
+
+/// The barrier-free straight copy of `diagnostic_plane0` (see its doc).
+///
+/// # Safety
+/// As `diagnostic_plane0`.
+#[cfg(test)]
+pub(crate) unsafe fn diagnostic_plane0_straight(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten_bit: bool, plane: usize) -> Result<Vec<u8>, String> {
+    // SAFETY: As `diagnostic_plane_copy`.
+    unsafe { diagnostic_plane_copy(import, gpu, ten_bit, plane, true) }
+}
+
+#[cfg(test)]
+unsafe fn diagnostic_plane_copy(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten_bit: bool, plane: usize, straight: bool) -> Result<Vec<u8>, String> {
     // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device and `import`'s
     // picture is not being copied or sampled concurrently (the mapped test's own thread).
     unsafe {
@@ -881,6 +798,14 @@ pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevi
         let size = row_bytes * extent_height as usize;
         let now = frame_now(import.0.frame);
         let image = now.img[plane];
+        eprintln!(
+            "nightjar-diag: diagnostic copy plane {plane} straight={straight}: image {:#x} stored_layout={} access={:#x} queue_family={} sem_value={}",
+            image.as_raw(),
+            now.layout[plane].as_raw(),
+            now.access[plane].as_raw(),
+            now.queue_family[plane],
+            now.sem_value[plane],
+        );
         if image == vk::Image::null() {
             return Err(format!("the import has no plane-{plane} image"));
         }
@@ -939,24 +864,30 @@ pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevi
         device
             .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
             .map_err(|e| format!("the diagnostic command buffer cannot be begun ({e})"))?;
-        device.cmd_pipeline_barrier2(
-            commands,
-            &vk::DependencyInfo::default().image_memory_barriers(&[vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(now.access[plane])
-                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                .old_layout(now.layout[plane])
-                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .src_queue_family_index(src_queue)
-                .dst_queue_family_index(dst_queue)
-                .image(image)
-                .subresource_range(range)]),
-        );
+        if !straight {
+            device.cmd_pipeline_barrier2(
+                commands,
+                &vk::DependencyInfo::default().image_memory_barriers(&[vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(now.access[plane])
+                    .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .old_layout(now.layout[plane])
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(src_queue)
+                    .dst_queue_family_index(dst_queue)
+                    .image(image)
+                    .subresource_range(range)]),
+            );
+        }
         device.cmd_copy_image_to_buffer(
             commands,
             image,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            if straight {
+                vk::ImageLayout::GENERAL
+            } else {
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+            },
             buffer,
             &[vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers {
@@ -967,20 +898,22 @@ pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevi
                 })
                 .image_extent(vk::Extent3D { width: extent_width, height: extent_height, depth: 1 })],
         );
-        device.cmd_pipeline_barrier2(
-            commands,
-            &vk::DependencyInfo::default().image_memory_barriers(&[vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                .dst_stage_mask(vk::PipelineStageFlags2::NONE)
-                .dst_access_mask(vk::AccessFlags2::NONE)
-                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .new_layout(after_layout)
-                .src_queue_family_index(dst_queue)
-                .dst_queue_family_index(src_queue)
-                .image(image)
-                .subresource_range(range)]),
-        );
+        if !straight {
+            device.cmd_pipeline_barrier2(
+                commands,
+                &vk::DependencyInfo::default().image_memory_barriers(&[vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+                    .dst_access_mask(vk::AccessFlags2::NONE)
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(after_layout)
+                    .src_queue_family_index(dst_queue)
+                    .dst_queue_family_index(src_queue)
+                    .image(image)
+                    .subresource_range(range)]),
+            );
+        }
         device.end_command_buffer(commands).map_err(|e| format!("the diagnostic command buffer cannot be ended ({e})"))?;
         let buffers = [commands];
         let submit = vk::SubmitInfo::default().command_buffers(&buffers);
@@ -989,7 +922,9 @@ pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevi
         SDL_UnlockMutex(sdl.lock);
         submitted.map_err(|e| format!("the diagnostic copy cannot be submitted ({e})"))?;
         device.wait_for_fences(&[fence], true, COPY_WAIT.as_nanos() as u64).map_err(|e| format!("the diagnostic copy did not finish ({e})"))?;
-        frame_fields(import.0.frame).layout[plane] = after_layout;
+        if !straight {
+            frame_fields(import.0.frame).layout[plane] = after_layout;
+        }
         let mapped = device.map_memory(memory, 0, size as u64, vk::MemoryMapFlags::empty()).map_err(|e| format!("diagnostic staging memory cannot be mapped ({e})"))?;
         let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), size).to_vec();
         device.unmap_memory(memory);

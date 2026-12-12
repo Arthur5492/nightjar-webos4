@@ -507,6 +507,13 @@ impl Planes {
                         depth: 1,
                     },
                 };
+                #[cfg(test)]
+                eprintln!(
+                    "nightjar-diag: presenter plane copy {plane}: src image {:#x} -> dst plane image {:#x} extent {width}x{height} aspect {:#x} separate={separate}",
+                    image.as_raw(),
+                    self.images[plane].0.as_raw(),
+                    aspect.as_raw(),
+                );
                 device.cmd_copy_image(
                     commands,
                     image,

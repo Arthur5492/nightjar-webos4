@@ -593,7 +593,13 @@ fn mapped_vaapi(rig: &Rig, case: &Case, look: Look) -> Result<(VideoDecoder, med
 /// host memory (`vulkan_video::diagnostic_plane0`, bypassing the presenter's copy and draw) and
 /// compares its rows with the software decoder's plane 0 of the same fixture, so the next NUC run
 /// can tell a wrong import layout (descriptor printed at import creation in
-/// `vulkan_video::imports`) from wrong pixels made downstream of a correct one.
+/// `vulkan_video::imports`) from wrong pixels made downstream of a correct one. Before the
+/// acquire-path copy it also runs the barrier-free straight copy
+/// (`vulkan_video::diagnostic_plane0_straight`, run first so no diagnostic barrier has touched
+/// the fresh import yet): straight perfect with acquired black convicts the acquire barrier,
+/// both black convicts contents already gone at import. It prints the import's image handles
+/// (against the presenter copy/wrap lines in `vulkan_video::planes`/`sample`) and whole-plane
+/// hashes with nonzero counts for mapped, straight and software plane 0.
 #[cfg(target_os = "linux")]
 fn diagnostic_mapped_plane0(rig: &Rig, frame: &media::Frame, case: &Case, look: Look) {
     fn hex(bytes: &[u8]) -> String {
@@ -616,13 +622,28 @@ fn diagnostic_mapped_plane0(rig: &Rig, frame: &media::Frame, case: &Case, look: 
         println!("{}: diagnostic: the mapped picture is not one of the kept VAAPI imports", case.name);
         return;
     };
-    println!(
-        "{}: diagnostic: mapped import size={:?} sampled={}",
-        case.name,
-        import.size(),
-        import.sampled()
-    );
+    {
+        use ash::vk::Handle as _;
+        let images = import.images();
+        println!(
+            "{}: diagnostic: mapped import size={:?} sampled={} images=[{:#x}, {:#x}]",
+            case.name,
+            import.size(),
+            import.sampled(),
+            images[0].as_raw(),
+            images[1].as_raw(),
+        );
+    }
     let gpu: *mut SDL_GPUDevice = rig.device().cast();
+    // The barrier-free straight copy first (see the doc): no diagnostic barrier has touched
+    // the fresh import yet.
+    let straight = match unsafe { crate::vulkan_video::diagnostic_plane0_straight(&import, gpu, case.ten, 0) } {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            println!("{}: diagnostic: straight plane 0 cannot be copied to host memory: {error}", case.name);
+            None
+        }
+    };
     // SAFETY: `gpu` is the rig's live renderer device; nothing else uses the picture here.
     let mapped = match unsafe { crate::vulkan_video::diagnostic_plane0(&import, gpu, case.ten, 0) } {
         Ok(bytes) => bytes,
@@ -673,6 +694,20 @@ fn diagnostic_mapped_plane0(rig: &Rig, frame: &media::Frame, case: &Case, look: 
     println!(
         "{}: diagnostic: imported plane 0 rows matching software plane 0: {matches}/{height} (first mismatch row {first_mismatch:?})",
         case.name
+    );
+    let software_flat: Vec<u8> = software_rows.iter().flat_map(|row| row.iter().copied()).collect();
+    let straight_matches = straight.as_ref().filter(|bytes| bytes.len() >= row_bytes * height).map(|bytes| {
+        (0..height).filter(|&y| bytes[y * row_bytes..(y + 1) * row_bytes] == software_rows[y].as_slice()).count()
+    });
+    println!(
+        "{}: diagnostic: plane 0 whole-plane hash acquired {:#018x} software {:#018x} straight {:?} rows matching software {:?}/{height} nonzero acquired={} straight={:?}",
+        case.name,
+        row_hash(&mapped[..row_bytes * height]),
+        row_hash(&software_flat),
+        straight.as_ref().map(|bytes| row_hash(&bytes[..row_bytes * height])),
+        straight_matches,
+        mapped[..row_bytes * height].iter().filter(|&&byte| byte != 0).count(),
+        straight.as_ref().map(|bytes| bytes[..row_bytes * height].iter().filter(|&&byte| byte != 0).count()),
     );
     if height > 0 {
         let mapped_row = &mapped[..row_bytes];
