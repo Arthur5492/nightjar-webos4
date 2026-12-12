@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.res.Resources;
 import android.graphics.Canvas;
+import android.graphics.DashPathEffect;
 import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.RectF;
@@ -33,8 +34,9 @@ final class PadEditorSurface extends View {
     static final float OUTLINE_DP = 3;
     /** In dp, and not in the tokens: the outline's corner radius and a corner handle's weight. */
     private static final float OUTLINE_RADIUS_DP = 10, HANDLE_WEIGHT_DP = 3.5f;
-    /** Every third grid line is drawn: 8 dp lines would hide the game under them. */
+    /** Dots mark every third grid intersection. Snapping still uses the full grid. */
     private static final int GRID_EVERY = 3;
+    private static final PadLayout.Control[] CONTROLS = PadLayout.Control.values();
     /** A guide's light around its line: this many times as wide, at this share of its colour. */
     private static final float GUIDE_SPILL = 4, GUIDE_SPILL_ALPHA = .22f;
 
@@ -47,6 +49,8 @@ final class PadEditorSurface extends View {
             guideSpill = new Paint(Paint.ANTI_ALIAS_FLAG), faint = new Paint(Paint.ANTI_ALIAS_FLAG),
             picked = new Paint(Paint.ANTI_ALIAS_FLAG), under = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
+    private final Paint touchFill = new Paint(), touchEdge = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private float[] gridPoints;
     private final float[] box = new float[4], other = new float[4];
     private final PadPainter.State idle = new PadPainter.State(), pointerIdle = new PadPainter.State();
     private float offsetX, offsetY, pinchDistance, pinchWidth, pinchHeight, anchorX, anchorY, downX, downY;
@@ -71,13 +75,19 @@ final class PadEditorSurface extends View {
         slop = android.view.ViewConfiguration.get(context).getScaledTouchSlop();
         boolean highContrast = com.limelight.ui.AppTheme.isHighContrast(context);
         scrim.setColor(highContrast ? 0xCC000000 : 0x99000000);
-        grid.setColor(highContrast
-                ? ColorUtils.setAlphaComponent(ContextCompat.getColor(context, R.color.nj_hc_color_rim), 0x44)
-                : ContextCompat.getColor(context, R.color.nj_pad_studio_grid_color));
-        grid.setStrokeWidth(Math.max(1, density));
+        grid.setColor(ContextCompat.getColor(context,
+                highContrast ? R.color.nj_hc_color_rim : R.color.nj_pad_studio_grid_color));
+        grid.setStrokeCap(Paint.Cap.ROUND);
+        grid.setStrokeWidth(Math.max(1, 2 * density));
+        grid.setAlpha(highContrast ? 128 : 64);
         int guideColor = ContextCompat.getColor(context,
                 highContrast ? R.color.nj_hc_color_moon : R.color.nj_pad_studio_guide_color);
         float guideWidth = resources.getDimension(R.dimen.nj_pad_studio_guide_width);
+        touchFill.setColor(ColorUtils.setAlphaComponent(guideColor, highContrast ? 48 : 30));
+        touchEdge.setColor(guideColor);
+        touchEdge.setStrokeWidth(guideWidth);
+        touchEdge.setStyle(Paint.Style.STROKE);
+        touchEdge.setPathEffect(new DashPathEffect(new float[] {5 * density, 4 * density}, 0));
         guide.setColor(guideColor);
         guide.setStrokeWidth(highContrast ? Math.max(guideWidth, 2f * density) : guideWidth);
         guideSpill.setColor(ColorUtils.setAlphaComponent(guideColor,
@@ -105,6 +115,16 @@ final class PadEditorSurface extends View {
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
+        float step = gridStep * GRID_EVERY;
+        int cols = (int) (w / step), rows = (int) (h / step);
+        gridPoints = new float[cols * rows * 2];
+        int n = 0;
+        for (int y = 1; y <= rows; y++) {
+            for (int x = 1; x <= cols; x++) {
+                gridPoints[n++] = x * step;
+                gridPoints[n++] = y * step;
+            }
+        }
         updateGestureExclusion(w, h);
     }
 
@@ -134,13 +154,19 @@ final class PadEditorSurface extends View {
     protected void onDraw(Canvas canvas) {
         float width = getWidth(), height = getHeight();
         canvas.drawRect(0, 0, width, height, scrim);
-        float step = gridStep * GRID_EVERY;
-        for (float x = step; x < width; x += step) canvas.drawLine(x, 0, x, height, grid);
-        for (float y = step; y < height; y += step) canvas.drawLine(0, y, width, y, grid);
+        if (gridPoints != null) canvas.drawPoints(gridPoints, grid);
         float base = editor.baseOpacity();
         PadLayout.Control selected = editor.selected();
         PadCustomInspector.drawTouchZones(getContext(), canvas, draft, width, height, density, editor.selectedZoneId());
-        for (PadLayout.Control control : PadLayout.Control.values()) {
+        // The extra touch area sits behind all visible controls in play. Show it there too so
+        // players can see what growing the slider does and where a neighbouring button wins.
+        if (selected != null && editor.onSurface(selected) && draft.spec(selected).reach > PadLayout.MIN_REACH) {
+            draft.bounds(selected, width, height, density, box);
+            touchArea(box, draft.spec(selected).reach, rect);
+            canvas.drawRect(rect, touchFill);
+            canvas.drawRect(rect, touchEdge);
+        }
+        for (PadLayout.Control control : CONTROLS) {
             if (!editor.onSurface(control)) continue;
             PadLayout.Spec spec = draft.spec(control);
             draft.bounds(control, width, height, density, box);
@@ -149,7 +175,7 @@ final class PadEditorSurface extends View {
             painter.setOpacity(Math.max(.35f, base * spec.opacity / 100f));
             painter.draw(canvas, control, box[0], box[1], box[2], box[3], previewState(control));
             painter.setOpacity(1);
-            if (control != selected) outline(canvas, false);
+            if (control != selected && (base * spec.opacity < 35 || !editor.hasSelection())) outline(canvas, false);
         }
         PadCustomInspector.drawCustomButtons(editor.skin(), canvas, draft, width, height, density, base);
         String selectedBtnId = editor.selectedButtonId();
@@ -176,8 +202,17 @@ final class PadEditorSurface extends View {
         }
     }
 
+    /** Match the pixel rounding of ModernController's reach layer, including odd widths and heights. */
+    static void touchArea(float[] bounds, float reach, RectF out) {
+        int width = Math.round(bounds[2]), height = Math.round(bounds[3]);
+        int grownWidth = Math.round(width * reach), grownHeight = Math.round(height * reach);
+        int left = Math.round(bounds[0]) - (grownWidth - width) / 2;
+        int top = Math.round(bounds[1]) - (grownHeight - height) / 2;
+        out.set(left, top, left + grownWidth, top + grownHeight);
+    }
+
     /**
-     * The outline around the control in {@link #box}: a faint line, or for the picked one the studio's amber with a
+     * The outline around the control in {@link #box}: a faint line, or for the picked one the studio's accent with a
      * handle at each corner, which is the outline's own corner drawn heavy for the length of a handle.
      */
     private void outline(Canvas canvas, boolean selected) {

@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Application;
+import android.graphics.RectF;
 import android.graphics.drawable.LayerDrawable;
 import android.view.MotionEvent;
 import android.view.View;
@@ -203,6 +204,41 @@ public class PadStudioInspectorTest extends ModernControllerHarness {
         controller.finishEditing(false);
     }
 
+    @Test public void automaticDockKeepsTheSelectedControlAndHandlesClearInLandscape() {
+        open();
+        View dock = editor.panel();
+        float[] box = new float[4];
+        for (PadLayout.Control control : new PadLayout.Control[] {
+                PadLayout.Control.DPAD, PadLayout.Control.RIGHT_STICK, PadLayout.Control.LEFT_STICK,
+                PadLayout.Control.FACE}) {
+            editor.select(control);
+            settle();
+            editor.draft().bounds(control, editor.getWidth(), editor.getHeight(), density, box);
+            float margin = PadEditorSurface.OUTLINE_DP * density;
+            assertTrue("Dock covers " + control,
+                    dock.getX() >= box[0] + box[2] + margin || dock.getX() + dock.getWidth() <= box[0] - margin
+                    || dock.getY() >= box[1] + box[3] + margin || dock.getY() + dock.getHeight() <= box[1] - margin);
+        }
+        controller.finishEditing(false);
+    }
+
+    @Test public void previewMatchesTheExpandedTouchAreaAfterSaving() {
+        open();
+        PadLayout.Control control = PadLayout.Control.LB;
+        editor.select(control);
+        editor.setReach(175);
+        settle();
+        float[] bounds = editor.draft().bounds(control, editor.getWidth(), editor.getHeight(), density, new float[4]);
+        RectF preview = new RectF();
+        PadEditorSurface.touchArea(bounds, editor.draft().spec(control).reach, preview);
+        controller.finishEditing(true);
+        settle();
+        View area = controller.view(control).reachLayer();
+        assertEquals(View.VISIBLE, area.getVisibility());
+        assertTrue(preview.width() > bounds[2]);
+        assertEquals(new RectF(area.getLeft(), area.getTop(), area.getRight(), area.getBottom()), preview);
+    }
+
     @Test public void everyToolIsNamedFocusableAndAFullTouch() {
         open();
         View bar = view(R.id.pad_studio_bar);
@@ -251,28 +287,45 @@ public class PadStudioInspectorTest extends ModernControllerHarness {
         event.recycle();
     }
 
-    /** A phone held upright: the tools stand above the actions, and both lie whole in the dock. */
-    @Test @Config(qualifiers = "w360dp-h800dp-port-xhdpi")
-    public void aNarrowSurfaceStacksTheToolsAboveTheActions() {
-        frame.getLayoutParams().width = 720;
+    private void portrait(int width) {
+        frame.getLayoutParams().width = width;
         frame.getLayoutParams().height = 1600;
         controller = new ModernController(frame.getContext(), frame, sink, prefs, GAME);
         controller.refreshLayout();
         controller.startEditing();
-        for (int pass = 0; pass < 3; pass++) {
-            org.robolectric.shadows.ShadowLooper.idleMainLooper();
-            frame.measure(View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(1600, View.MeasureSpec.EXACTLY));
-            frame.layout(0, 0, 720, 1600);
-        }
         editor = (PadEditor) frame.getChildAt(frame.getChildCount() - 1);
         density = frame.getResources().getDisplayMetrics().density;
+        editor.select(PadLayout.Control.DPAD);
+        for (int pass = 0; pass < 3; pass++) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            frame.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(1600, View.MeasureSpec.EXACTLY));
+            frame.layout(0, 0, width, 1600);
+        }
+    }
+
+    @Test @Config(qualifiers = "de-w320dp-h800dp-port-xhdpi")
+    public void aSmallPhoneKeepsTheGripAndMovesLongActionsToTheNextRow() {
+        portrait(640);
+        assertTrue(view(R.id.pad_editor_grip).getWidth() >= 48 * density - 1);
+        TextView hide = tool(R.id.pad_editor_hide);
+        TextView haptics = tool(R.id.pad_editor_haptics);
+        assertEquals(1, haptics.getLineCount());
+        assertTrue(haptics.getLeft() >= hide.getRight() || haptics.getTop() >= hide.getBottom());
+        controller.destroy();
+    }
+
+    /** A phone held upright: the tools stand above the actions, and both lie whole in the dock. */
+    @Test @Config(qualifiers = "w360dp-h800dp-port-xhdpi")
+    public void aNarrowSurfaceStacksTheToolsAboveTheActions() {
+        portrait(720);
         View dock = editor.panel(), tools = view(R.id.pad_studio_tools), actions = view(R.id.pad_editor_actions);
         assertTrue("The dock leaves the surface a margin", dock.getWidth() > 0 && dock.getWidth() <= 720 - 2 * 16 * density);
         assertTrue("The tools above the actions", tools.getBottom() <= actions.getTop());
         View more = view(R.id.pad_studio_more), done = view(R.id.pad_editor_done);
         assertTrue("The last tool lies whole in its row", more.getRight() <= tools.getWidth() && more.getWidth() >= 48 * density - 1);
         assertTrue(done.getRight() <= actions.getWidth() && done.getWidth() >= 48 * density - 1);
+        assertEquals("Keep Haptics together", 1, tool(R.id.pad_editor_haptics).getLineCount());
         controller.destroy();
     }
 }

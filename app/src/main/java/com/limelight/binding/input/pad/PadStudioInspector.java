@@ -16,7 +16,7 @@ import com.limelight.R;
  * until there is something to show.
  *
  * <p>Every tool is an icon with its name as description and tooltip, takes a full 48 dp touch and the focus of a
- * controller or keyboard; one that is on is lit amber like a pressed control, one with nothing to do is faint. On a
+ * controller or keyboard; one that is on is lit ruby like a pressed control, one with nothing to do is faint. On a
  * surface too narrow for one row the tools stand above the actions. {@link PadEditorPanel} places the dock, moves it
  * by the grip and fills the tray.
  */
@@ -27,13 +27,14 @@ final class PadStudioInspector {
      * In dp, and not in the tokens: the dock's width with tools and actions on one row and on two, and the room it
      * leaves to each edge of the surface.
      */
-    static final float ROW_WIDTH_DP = 496, STACKED_WIDTH_DP = 400, MARGIN_DP = 16;
+    static final float ROW_WIDTH_DP = 480, STACKED_WIDTH_DP = 400, MARGIN_DP = 16;
 
     private final PadEditor editor;
     private final PadEditorPanel panel;
     private final LinearLayout bar;
-    private final View tools, actions;
+    private final View tools, actions, grip;
     private final MaterialButton add, mirror, undo, more;
+    private final int rowWidth, toolsWidth, gripWidth;
     private int tray = NONE;
 
     PadStudioInspector(View dock, PadEditor editor, PadEditorPanel panel) {
@@ -54,7 +55,18 @@ final class PadStudioInspector {
         tool(dock, R.id.pad_editor_preset).setOnClickListener(v -> editor.choosePreset());
         tool(dock, R.id.pad_editor_reset).setOnClickListener(v -> editor.resetDraft());
         tool(dock, R.id.pad_editor_cancel).setOnClickListener(v -> editor.finishEditing(false));
-        dock.findViewById(R.id.pad_editor_done).setOnClickListener(v -> editor.finishEditing(true));
+        View done = dock.findViewById(R.id.pad_editor_done);
+        done.setOnClickListener(v -> editor.finishEditing(true));
+        // Keep the grip and every icon a full touch. Allow longer translations and larger text
+        // to widen the bar or put the actions on their own row.
+        int free = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED);
+        tools.measure(free, free);
+        actions.measure(free, free);
+        float density = dock.getResources().getDisplayMetrics().density;
+        grip = dock.findViewById(R.id.pad_editor_grip);
+        gripWidth = grip.getMeasuredWidth();
+        toolsWidth = dock.getPaddingLeft() + tools.getMeasuredWidth() + dock.getPaddingRight();
+        rowWidth = Math.max(Math.round(ROW_WIDTH_DP * density), toolsWidth + actions.getMeasuredWidth());
     }
 
     /** An icon tool: its description is its tooltip too, for a long press and a pointer that hovers. */
@@ -97,18 +109,21 @@ final class PadStudioInspector {
     }
 
     /** Whether tools and actions share one row on a surface {@code surfaceWidth} pixels wide. */
-    static boolean oneRow(int surfaceWidth, float density) {
-        return surfaceWidth - 2 * MARGIN_DP * density >= ROW_WIDTH_DP * density;
+    boolean oneRow(int surfaceWidth, float density) {
+        return surfaceWidth - 2 * MARGIN_DP * density >= rowWidth;
     }
 
     /** The dock's width on that surface, in pixels: never wider than the surface leaves room for. */
-    static int width(int surfaceWidth, float density) {
+    int width(int surfaceWidth, float density) {
+        if (oneRow(surfaceWidth, density)) return rowWidth;
+        // On a very narrow phone give up the outer margin before shrinking the grip.
         float most = surfaceWidth - 2 * MARGIN_DP * density;
-        return Math.max(0, Math.round(Math.min((oneRow(surfaceWidth, density) ? ROW_WIDTH_DP : STACKED_WIDTH_DP) * density, most)));
+        return Math.min(surfaceWidth, Math.max(toolsWidth, Math.round(Math.min(STACKED_WIDTH_DP * density, most))));
     }
 
     /** Arranges the bar: tools and actions on one row, or the tools above the actions. */
-    void arrange(boolean row) {
+    void arrange(boolean row, int width) {
+        grip.getLayoutParams().width = Math.min(gripWidth, Math.max(0, width - toolsWidth + gripWidth));
         bar.setOrientation(row ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
         LinearLayout.LayoutParams above = (LinearLayout.LayoutParams) tools.getLayoutParams();
         above.width = row ? LinearLayout.LayoutParams.WRAP_CONTENT : LinearLayout.LayoutParams.MATCH_PARENT;
