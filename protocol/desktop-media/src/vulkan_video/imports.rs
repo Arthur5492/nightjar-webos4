@@ -41,7 +41,9 @@ struct ImportDevice {
     /// the lock as every other queue use of this device.
     queue: vk::Queue,
     family: u32,
-    lock: *mut SDL_Mutex,
+    /// The SDL queue mutex as a `*mut c_void` (as `SharedDevice::queue_lock` stores it),
+    /// so this device is `Send`/`Sync` and can live in an `Arc`.
+    lock: *mut c_void,
 }
 
 impl ImportDevice {
@@ -73,7 +75,7 @@ impl ImportDevice {
                 memory_types,
                 queue: sdl.queue,
                 family: sdl.family,
-                lock: sdl.lock,
+                lock: sdl.lock.cast(),
             })
         }
     }
@@ -230,9 +232,13 @@ impl ImportDevice {
                         .map_err(|e| format!("the import's map-time transition cannot be recorded ({e})"))?;
                     let buffers = [commands];
                     let submit = vk::SubmitInfo::default().command_buffers(&buffers);
-                    SDL_LockMutex(self.lock);
+                    // SAFETY: `self.lock` is the renderer's SDL queue mutex for this
+                    // device (`SdlVulkan::lock` at construction), taken only around
+                    // the submit as every other queue use of this device.
+                    let lock = self.lock.cast::<SDL_Mutex>();
+                    SDL_LockMutex(lock);
                     let submitted = device.queue_submit(self.queue, &[submit], fence);
-                    SDL_UnlockMutex(self.lock);
+                    SDL_UnlockMutex(lock);
                     submitted.map_err(|e| format!("the import's map-time transition cannot be submitted ({e})"))?;
                     device
                         .wait_for_fences(&[fence], true, COPY_WAIT.as_nanos() as u64)
@@ -243,7 +249,9 @@ impl ImportDevice {
                 if recorded.is_ok() {
                     device.destroy_fence(fence, None);
                 } else {
-                    std::mem::forget(fence);
+                    // Destroying it while the submit may still be pending would be
+                    // undefined; wrap it so the fence stays allocated instead.
+                    let _stays_allocated = std::mem::ManuallyDrop::new(fence);
                 }
                 recorded
             };
@@ -251,7 +259,9 @@ impl ImportDevice {
             if result.is_ok() {
                 self.device.destroy_command_pool(pool, None);
             } else {
-                std::mem::forget(pool);
+                // As the fence above: the pool holding the pending command buffer
+                // stays allocated rather than being destroyed.
+                let _stays_allocated = std::mem::ManuallyDrop::new(pool);
             }
             result
         }
