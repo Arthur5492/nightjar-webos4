@@ -5475,28 +5475,34 @@ mod tests {
         }
     }
 
-    /// DIAGNOSTIC (temporary probe, kept ignored with its test below): copies
-    /// plane 0 of DPB slot `dpb` DIRECTLY into host staging, bypassing the
-    /// show-existing DPB->output copy, and hashes it exactly like the gate
-    /// (display rows, `vk10_luma_code_bytes` reduction). Adaptation of
-    /// `copy_plane0_to_host` to a DPB image: the source rests in
-    /// `VIDEO_DECODE_DPB_KHR` with READ|WRITE decode access (not the output
-    /// pool's `VIDEO_DECODE_DST_KHR`/WRITE), so the plane-0 range/access and
-    /// the restore barrier name the DPB role, and the layer is the one the
-    /// production copy derives (`dpb_view_and_layer`: the slot in layered
-    /// mode, 0 for a separate 1-layer image). Submits reuse the session's
-    /// fenced `run_copy_submit` on the copy queue with the same
-    /// release/acquire hand-off `copy_dpb_slot_to_output` runs when the copy
-    /// family differs. Returns the plane plus `(src_image, src_layer,
-    /// images-vec-index)` for the probe print.
-    fn probe_plane0_from_dpb_to_host(
+    /// DIAGNOSTIC (temporary probe, kept ignored with its test below): shared
+    /// core of the probe's host copies. Copies `src_aspect` of `src_image`
+    /// (one layer at `src_layer`, resting in `src_layout` with `src_access`)
+    /// into LINEAR staging of `staging_format` and extracts tight display
+    /// rows exactly like the gate (`vk10_luma_code_bytes` hashes downstream).
+    /// Adaptation of `copy_plane0_to_host`: the caller names the source's
+    /// resting role (DPB `VIDEO_DECODE_DPB_KHR`/READ|WRITE vs output pool's
+    /// `VIDEO_DECODE_DST_KHR`/WRITE) so the range/access and restore barriers
+    /// match it. Submits reuse the session's fenced `run_copy_submit` on the
+    /// copy queue with the same release/acquire hand-off
+    /// `copy_dpb_slot_to_output` runs when the copy family differs. With
+    /// `whole_image` the source aspect is COLOR into same-format staging and
+    /// the extraction is plane 0 of that staging read at its LINEAR pitch
+    /// (packed bytes, full pitch rows, bounded by the allocation) instead of
+    /// display-cropped R16 rows. Returns the plane plus the staging
+    /// `(offset, pitch, row_bytes)` actually used for extraction.
+    #[allow(clippy::too_many_arguments)]
+    fn probe_plane0_to_host_from(
         session: &mut Session,
-        dpb: usize,
-    ) -> Result<(Vec<u8>, vk::Image, u32, usize)> {
+        src_image: vk::Image,
+        src_layer: u32,
+        src_layout: vk::ImageLayout,
+        src_access: vk::AccessFlags2,
+        src_aspect: vk::ImageAspectFlags,
+        staging_format: vk::Format,
+        whole_image: bool,
+    ) -> Result<(Vec<u8>, u64, u64, usize)> {
         session.drain_ring()?;
-        let (src_image, _) = session.dpb_image_and_layers(dpb);
-        let (_, src_layer) = session.dpb_view_and_layer(dpb);
-        let vec_idx = if session.is_layered() { 0 } else { dpb };
         let (width, height) = (session.coded.width, session.coded.height);
         let (display_width, display_height) =
             (session.display.0 as usize, session.display.1 as usize);
@@ -5507,7 +5513,7 @@ mod tests {
             let staging = session.device.create_image(
                 &vk::ImageCreateInfo::default()
                     .image_type(vk::ImageType::TYPE_2D)
-                    .format(plane0_staging_format(session.output_format))
+                    .format(staging_format)
                     .extent(vk::Extent3D {
                         width,
                         height,
@@ -5565,7 +5571,7 @@ mod tests {
                 return Err(VkAv1DecodeError::Vulkan(e));
             }
             let plane0_range = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                aspect_mask: src_aspect,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: src_layer,
@@ -5594,16 +5600,19 @@ mod tests {
                     .subresource_range(range)
             };
             const DECODE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::VIDEO_DECODE_KHR;
-            let read_write =
-                vk::AccessFlags2::VIDEO_DECODE_READ_KHR | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR;
+            // The resting decode access of the source (READ|WRITE for a DPB
+            // slot, WRITE for an output-pool image); every barrier below
+            // names it through this one variable.
+            let read_write = src_access;
             const COPY_STAGE: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::COPY;
             const TREAD: vk::AccessFlags2 = vk::AccessFlags2::TRANSFER_READ;
             const TWRITE: vk::AccessFlags2 = vk::AccessFlags2::TRANSFER_WRITE;
-            let dpb_layout = pool_initial_layout(true);
+            // The source's resting layout, restored by the post barriers.
+            let dpb_layout = src_layout;
             let ignored = vk::QUEUE_FAMILY_IGNORED;
             let copy = vk::ImageCopy {
                 src_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                    aspect_mask: src_aspect,
                     mip_level: 0,
                     base_array_layer: src_layer,
                     layer_count: 1,
@@ -5764,14 +5773,39 @@ mod tests {
                 cleanup(&session.device, staging, Some(memory));
                 return Err(e);
             }
-            let layout = session.device.get_image_subresource_layout(
-                staging,
-                vk::ImageSubresource {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    array_layer: 0,
-                },
-            );
+            // Extraction shape: the per-plane read keeps the gate's
+            // display-cropped rows off the COLOR layout of the R16 staging;
+            // the whole-image read takes plane 0 of the same-format LINEAR
+            // staging at its own (LINEAR-valid) PLANE_0 layout, full pitch
+            // rows bounded by the allocation so a surprising pitch cannot
+            // read out of bounds.
+            let (layout, rows, row_bytes) = if whole_image {
+                let layout = session.device.get_image_subresource_layout(
+                    staging,
+                    vk::ImageSubresource {
+                        aspect_mask: vk::ImageAspectFlags::PLANE_0,
+                        mip_level: 0,
+                        array_layer: 0,
+                    },
+                );
+                let pitch = layout.row_pitch as usize;
+                let available = (requirements.size as usize).saturating_sub(layout.offset as usize);
+                let rows = available
+                    .checked_div(pitch)
+                    .map_or(0, |by_pitch| (height as usize).min(by_pitch));
+                (layout, rows, pitch)
+            } else {
+                let layout = session.device.get_image_subresource_layout(
+                    staging,
+                    vk::ImageSubresource {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        array_layer: 0,
+                    },
+                );
+                (layout, display_height, display_width * sample_bytes)
+            };
+            let (staging_offset, staging_pitch) = (layout.offset, layout.row_pitch);
             let mapped = session.device.map_memory(
                 memory,
                 0,
@@ -5779,19 +5813,440 @@ mod tests {
                 vk::MemoryMapFlags::empty(),
             )?;
             let base = mapped.cast::<u8>();
-            let row_bytes = display_width * sample_bytes;
-            let mut plane = Vec::with_capacity(row_bytes * display_height);
-            for y in 0..display_height {
-                let start = layout.offset as usize + y * layout.row_pitch as usize;
+            let mut plane = Vec::with_capacity(row_bytes * rows);
+            for y in 0..rows {
+                let start = staging_offset as usize + y * staging_pitch as usize;
                 // SAFETY: staging is host-visible/coherent and the fence in
                 // `run_copy_submit` made the copy visible (as in
-                // `copy_plane0_to_host`).
+                // `copy_plane0_to_host`); whole-image rows are bounded by
+                // the allocation check above.
                 let row = std::slice::from_raw_parts(base.add(start), row_bytes);
                 plane.extend_from_slice(row);
             }
             session.device.unmap_memory(memory);
             cleanup(&session.device, staging, Some(memory));
-            Ok((plane, src_image, src_layer, vec_idx))
+            Ok((plane, staging_offset, staging_pitch, row_bytes))
+        }
+    }
+
+    /// DPB-direct plane-0 read of slot `dpb` (the probe's original check):
+    /// the source rests in `VIDEO_DECODE_DPB_KHR` with READ|WRITE decode
+    /// access, at the layer the production copy derives
+    /// (`dpb_view_and_layer`). Returns plane + `(src_image, src_layer,
+    /// images-vec-index, staging_offset, staging_pitch, row_bytes)`.
+    type ProbeDpbPlaneRead = (Vec<u8>, vk::Image, u32, usize, u64, u64, usize);
+
+    fn probe_plane0_from_dpb_to_host(
+        session: &mut Session,
+        dpb: usize,
+    ) -> Result<ProbeDpbPlaneRead> {
+        let (src_image, _) = session.dpb_image_and_layers(dpb);
+        let (_, src_layer) = session.dpb_view_and_layer(dpb);
+        let vec_idx = if session.is_layered() { 0 } else { dpb };
+        let read_write =
+            vk::AccessFlags2::VIDEO_DECODE_READ_KHR | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR;
+        let (plane, offset, pitch, row_bytes) = probe_plane0_to_host_from(
+            session,
+            src_image,
+            src_layer,
+            pool_initial_layout(true),
+            read_write,
+            vk::ImageAspectFlags::PLANE_0,
+            plane0_staging_format(session.output_format),
+            false,
+        )?;
+        Ok((
+            plane, src_image, src_layer, vec_idx, offset, pitch, row_bytes,
+        ))
+    }
+
+    /// Output-image plane-0 read with the same extraction-core shape as the
+    /// DPB-direct read, so the byte diagnostics compare like with like: the
+    /// source rests in `VIDEO_DECODE_DST_KHR` with WRITE decode access, at
+    /// layer 0. Returns `(plane, staging_offset, staging_pitch, row_bytes)`.
+    fn probe_plane0_from_output_to_host(
+        session: &mut Session,
+        image: vk::Image,
+    ) -> Result<(Vec<u8>, u64, u64, usize)> {
+        probe_plane0_to_host_from(
+            session,
+            image,
+            0,
+            pool_initial_layout(false),
+            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+            vk::ImageAspectFlags::PLANE_0,
+            plane0_staging_format(session.output_format),
+            false,
+        )
+    }
+
+    /// ONE alternative read of DPB slot `dpb`: a whole-image single
+    /// COLOR-aspect copy (no per-plane split) into same-format LINEAR
+    /// staging, plane 0 then read back at the staging's packed LINEAR
+    /// layout. If this agrees with the lease/FFmpeg while the per-plane
+    /// read does not, the per-plane copy regions are the bug; if it
+    /// disagrees the same way, the DPB image's own memory layout is the
+    /// suspect. Returns `(packed_plane0, staging_offset, staging_pitch,
+    /// row_bytes)` where `row_bytes` is the full staging pitch.
+    fn probe_whole_color_from_dpb_to_host(
+        session: &mut Session,
+        dpb: usize,
+    ) -> Result<(Vec<u8>, u64, u64, usize)> {
+        let (src_image, _) = session.dpb_image_and_layers(dpb);
+        let (_, src_layer) = session.dpb_view_and_layer(dpb);
+        let read_write =
+            vk::AccessFlags2::VIDEO_DECODE_READ_KHR | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR;
+        probe_plane0_to_host_from(
+            session,
+            src_image,
+            src_layer,
+            pool_initial_layout(true),
+            read_write,
+            vk::ImageAspectFlags::COLOR,
+            session.format,
+            true,
+        )
+    }
+
+    /// Lowercase hex of the first `max` bytes, space-separated (probe dumps).
+    fn probe_hex_prefix(bytes: &[u8], max: usize) -> String {
+        bytes
+            .iter()
+            .take(max)
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Hex of the first `max` bytes of plane row `row` (tight rows of
+    /// `row_bytes`), or `<oob>` past the end. Diagnostic only.
+    fn probe_row_prefix(plane: &[u8], row_bytes: usize, row: usize, max: usize) -> String {
+        if row_bytes == 0 {
+            return "<no-rows>".to_owned();
+        }
+        plane
+            .chunks_exact(row_bytes)
+            .nth(row)
+            .map_or_else(|| "<oob>".to_owned(), |r| probe_hex_prefix(r, max))
+    }
+
+    /// Per-row SHA-256 match summary between two tight planes: how many rows
+    /// hash identically, and the first mismatching row index. Diagnostic only.
+    fn probe_row_match_summary(a: &[u8], b: &[u8], row_bytes: usize) -> String {
+        use sha2::{Digest, Sha256};
+        if row_bytes == 0 {
+            return "rows=0 (row_bytes=0)".to_owned();
+        }
+        let mut matches = 0usize;
+        let mut first_mismatch: Option<usize> = None;
+        let mut rows = 0usize;
+        for (y, (ra, rb)) in a
+            .chunks_exact(row_bytes)
+            .zip(b.chunks_exact(row_bytes))
+            .enumerate()
+        {
+            rows += 1;
+            if Sha256::digest(ra) == Sha256::digest(rb) {
+                matches += 1;
+            } else if first_mismatch.is_none() {
+                first_mismatch = Some(y);
+            }
+        }
+        format!(
+            "rows={rows} match={matches} mismatch={} first_mismatch={first_mismatch:?} \
+             a_len={} b_len={}",
+            rows - matches,
+            a.len(),
+            b.len()
+        )
+    }
+
+    /// Per-row SHA-256 digests of the reduced 10-bit code bytes of a tight
+    /// Vulkan plane row set (the representation FFmpeg row hashes use).
+    fn probe_reduced_row_hashes(plane: &[u8], row_bytes: usize) -> Vec<String> {
+        use sha2::{Digest, Sha256};
+        if row_bytes == 0 {
+            return Vec::new();
+        }
+        plane
+            .chunks_exact(row_bytes)
+            .map(|r| format!("{:x}", Sha256::digest(vk10_luma_code_bytes(r))))
+            .collect()
+    }
+
+    /// Match count + first mismatch between two per-row digest lists.
+    fn probe_row_hash_compare(label: &str, mine: &[String], ffmpeg: &[String]) -> String {
+        let rows = mine.len().min(ffmpeg.len());
+        let matches = mine[..rows]
+            .iter()
+            .zip(&ffmpeg[..rows])
+            .filter(|(x, y)| x == y)
+            .count();
+        let first_mismatch = (0..rows).find(|&y| mine[y] != ffmpeg[y]);
+        format!(
+            "{label}: rows={rows} match={matches} mismatch={} first_mismatch={first_mismatch:?}",
+            rows - matches
+        )
+    }
+
+    /// Per-row SHA-256 digests (reduced 10-bit codes) of the first `count`
+    /// software-decoded pictures, in emission order — the row-level oracle
+    /// `ffmpeg_luma10_hashes` computes whole-plane hashes from, kept per row
+    /// for the probe's byte diagnostics. `None` when no usable reference.
+    fn probe_ffmpeg_luma10_row_hashes(
+        samples: &[Vec<u8>],
+        count: usize,
+        display_width: u32,
+        display_height: u32,
+    ) -> Option<Vec<Vec<String>>> {
+        use sha2::{Digest, Sha256};
+        let mut decoder = crate::media::VideoDecoder::open(
+            crate::media::Codec::Av1,
+            crate::media::Hardware::None,
+            2,
+            false,
+        )
+        .ok()?;
+        let mut frames = Vec::new();
+        for (index, sample) in samples.iter().enumerate() {
+            if frames.len() >= count {
+                break;
+            }
+            let pts = index as i64;
+            let mut status = decoder.send(sample, pts);
+            if status == crate::media::AGAIN {
+                while matches!(decoder.receive(), crate::media::Received::Frame(_)) {}
+                status = decoder.send(sample, pts);
+            }
+            if status < 0 {
+                return None;
+            }
+            loop {
+                match decoder.receive() {
+                    crate::media::Received::Frame(frame) => {
+                        if frames.len() < count {
+                            let info = frame.info();
+                            if info.data[0].is_null() || info.linesize[0] <= 0 || info.ten_bit == 0
+                            {
+                                return None;
+                            }
+                            let high_bits = match info.kind {
+                                crate::media::FRAME_YUV420P10 => false,
+                                crate::media::FRAME_P010 => true,
+                                _ => return None,
+                            };
+                            let rows = (info.height.max(0) as usize).min(display_height as usize);
+                            let width = (display_width as usize * 2).min(info.linesize[0] as usize);
+                            let mut frame_rows = Vec::with_capacity(rows);
+                            // SAFETY: the software frame's plane 0 is host memory of
+                            // linesize[0] x height, live while `frame` is (same
+                            // contract as `ffmpeg_luma10_hashes`).
+                            unsafe {
+                                for y in 0..rows {
+                                    let start = info.data[0].add(y * info.linesize[0] as usize);
+                                    let row = std::slice::from_raw_parts(start, width);
+                                    let mut digest = Sha256::new();
+                                    for word in row.as_chunks::<2>().0 {
+                                        let stored = u16::from_le_bytes(*word);
+                                        let code = if high_bits {
+                                            stored >> 6
+                                        } else {
+                                            stored & 0x3FF
+                                        };
+                                        digest.update(code.to_le_bytes());
+                                    }
+                                    frame_rows.push(format!("{:x}", digest.finalize()));
+                                }
+                            }
+                            frames.push(frame_rows);
+                        }
+                    }
+                    crate::media::Received::None => break,
+                    crate::media::Received::Error => return None,
+                }
+            }
+        }
+        (frames.len() == count).then_some(frames)
+    }
+
+    /// Byte-level print for one pictured hint: hex prefixes (first 128
+    /// bytes) of plane-0 rows 0/1/540 from the DPB-direct copy and the
+    /// output-lease copy side by side with their staging shapes, the
+    /// per-row DPB==lease match summary, and — when the software reference
+    /// is available — reduced-code per-row compares of both copies against
+    /// FFmpeg. Diagnostic only: prints, never asserts.
+    #[allow(clippy::too_many_arguments)]
+    fn probe_print_byte_diagnostics(
+        tag: &str,
+        dpb_plane: &[u8],
+        dpb_offset: u64,
+        dpb_pitch: u64,
+        dpb_row_bytes: usize,
+        lease_plane: &[u8],
+        lease_offset: u64,
+        lease_pitch: u64,
+        lease_row_bytes: usize,
+        ffmpeg_rows: Option<&[String]>,
+    ) {
+        eprintln!(
+            "probe-bytes {tag}: dpb_direct staging_offset={dpb_offset} staging_pitch={dpb_pitch} \
+             buffer_row_bytes={dpb_row_bytes} len={} | lease staging_offset={lease_offset} \
+             staging_pitch={lease_pitch} buffer_row_bytes={lease_row_bytes} len={}",
+            dpb_plane.len(),
+            lease_plane.len()
+        );
+        for row in [0usize, 1, 540] {
+            eprintln!(
+                "probe-bytes {tag} row{row} dpb={} lease={}",
+                probe_row_prefix(dpb_plane, dpb_row_bytes, row, 128),
+                probe_row_prefix(lease_plane, lease_row_bytes, row, 128)
+            );
+        }
+        if dpb_row_bytes == lease_row_bytes && dpb_row_bytes != 0 {
+            eprintln!(
+                "probe-rows {tag} dpb-vs-lease (raw row sha256): {}",
+                probe_row_match_summary(dpb_plane, lease_plane, dpb_row_bytes)
+            );
+        } else {
+            eprintln!(
+                "probe-rows {tag} dpb-vs-lease: SKIPPED (row_bytes differ: dpb={dpb_row_bytes} \
+                 lease={lease_row_bytes})"
+            );
+        }
+        match ffmpeg_rows {
+            Some(ffmpeg) => {
+                eprintln!(
+                    "probe-rows {tag} {}",
+                    probe_row_hash_compare(
+                        "dpb-vs-ffmpeg (reduced codes)",
+                        &probe_reduced_row_hashes(dpb_plane, dpb_row_bytes),
+                        ffmpeg
+                    )
+                );
+                eprintln!(
+                    "probe-rows {tag} {}",
+                    probe_row_hash_compare(
+                        "lease-vs-ffmpeg (reduced codes)",
+                        &probe_reduced_row_hashes(lease_plane, lease_row_bytes),
+                        ffmpeg
+                    )
+                );
+            }
+            None => eprintln!(
+                "probe-rows {tag} ffmpeg-row-compare: UNAVAILABLE (no software reference rows)"
+            ),
+        }
+    }
+
+    /// Creation/memory facts for one picture image: `get_image_memory_
+    /// requirements2` size/alignment/memoryTypeBits, the DEVICE_LOCAL memory
+    /// type `make_picture_image` picks from those bits (recomputed — the
+    /// slot stores only the memory handle), the bind offset used (0), the
+    /// create flags, OPTIMAL tiling, coded extent and array layers, plus raw
+    /// `get_image_subresource_layout` values for the PLANE_0 / PLANE_1 /
+    /// COLOR aspects. OPTIMAL layouts are unspecified per spec, so insane
+    /// looking values are flagged but still printed. Diagnostic only.
+    fn probe_print_image_facts(
+        session: &Session,
+        label: &str,
+        image: vk::Image,
+        format: vk::Format,
+        create_flags: vk::ImageCreateFlags,
+        array_layers: u32,
+    ) {
+        use ash::vk::Handle;
+        // SAFETY: plain Vulkan queries on this session's device and images.
+        unsafe {
+            let mem_props = session
+                .instance
+                .get_physical_device_memory_properties(session.physical_device);
+            let mut requirements2 = vk::MemoryRequirements2::default();
+            session.device.get_image_memory_requirements2(
+                &vk::ImageMemoryRequirementsInfo2::default().image(image),
+                &mut requirements2,
+            );
+            let mr = requirements2.memory_requirements;
+            let chosen = find_memory_type(
+                &mem_props,
+                mr.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            );
+            eprintln!(
+                "probe-mem {label}: image={:#x} format={:#x} create_flags={:#x} tiling=OPTIMAL \
+                 extent={}x{}x1 array_layers={array_layers} req_size={} req_alignment={} \
+                 req_memoryTypeBits={:#x} chosen_memory_type={chosen:?} bind_offset=0",
+                image.as_raw(),
+                format.as_raw(),
+                create_flags.as_raw(),
+                session.coded.width,
+                session.coded.height,
+                mr.size,
+                mr.alignment,
+                mr.memory_type_bits
+            );
+            for (name, aspect) in [
+                ("PLANE_0", vk::ImageAspectFlags::PLANE_0),
+                ("PLANE_1", vk::ImageAspectFlags::PLANE_1),
+                ("COLOR", vk::ImageAspectFlags::COLOR),
+            ] {
+                let layout = session.device.get_image_subresource_layout(
+                    image,
+                    vk::ImageSubresource {
+                        aspect_mask: aspect,
+                        mip_level: 0,
+                        array_layer: 0,
+                    },
+                );
+                let insane =
+                    layout.row_pitch == 0 || layout.offset > mr.size || layout.row_pitch > mr.size;
+                eprintln!(
+                    "probe-mem {label} layout {name}: offset={} row_pitch={} size={} \
+                     array_pitch={} depth_pitch={} insane_looking={insane} \
+                     (OPTIMAL tiling: unspecified per spec, printed raw)",
+                    layout.offset,
+                    layout.row_pitch,
+                    layout.size,
+                    layout.array_pitch,
+                    layout.depth_pitch
+                );
+            }
+        }
+    }
+
+    /// Whole-image COLOR-aspect alternative read of DPB slot `dpb`, printed
+    /// against the lease and FFmpeg hashes. The packed 3PACK16 plane-0 bytes
+    /// and the R16-expanded lease bytes differ by construction, so the
+    /// `>> 6`-reduced hash is the comparison shape; a match indicts the
+    /// per-plane copy regions, a mismatch with identical structure does not
+    /// by itself clear the DPB layout (see the row-0 hex). Diagnostic only.
+    fn probe_print_whole_color(
+        session: &mut Session,
+        dpb: usize,
+        tag: &str,
+        lease_hash: &str,
+        expected_ffmpeg: &str,
+    ) {
+        use sha2::{Digest, Sha256};
+        match probe_whole_color_from_dpb_to_host(session, dpb) {
+            Ok((packed, offset, pitch, row_bytes)) => {
+                let raw_hash = format!("{:x}", Sha256::digest(&packed));
+                let reduced_hash = format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&packed)));
+                eprintln!(
+                    "probe-whole {tag} dpb={dpb}: staging_offset={offset} staging_pitch={pitch} \
+                     row_bytes={row_bytes} packed_len={} raw_hash={raw_hash} \
+                     reduced_hash={reduced_hash} reduced_matches_lease={} \
+                     reduced_matches_ffmpeg={} raw_matches_lease={} raw_matches_ffmpeg={} row0={}",
+                    packed.len(),
+                    reduced_hash == lease_hash,
+                    reduced_hash == expected_ffmpeg,
+                    raw_hash == lease_hash,
+                    raw_hash == expected_ffmpeg,
+                    probe_row_prefix(&packed, row_bytes, 0, 128)
+                );
+            }
+            Err(e) => {
+                eprintln!("probe-whole {tag} dpb={dpb}: FAILED (diagnostic only): {e:?}");
+            }
         }
     }
 
@@ -5841,6 +6296,18 @@ mod tests {
     ///   shows another hint in the resolved slot); (3) transfer-read of the
     ///   DPB image (or its identity at runtime) is wrong while
     ///   decode-hardware reference reads are right.
+    ///
+    /// Byte-level additions for hint 0 (keyframe, single-picture AU 0 — the
+    /// cleanest case) and hint 2 (AU 1 show-existing): hex prefixes (first
+    /// 128 bytes) of plane-0 rows 0/1/540 from the DPB-direct copy and the
+    /// output-lease copy side by side with the staging pitch/row sizes each
+    /// extraction used, per-row DPB==lease match counts with the first
+    /// mismatching row, reduced-code per-row compares against FFmpeg when
+    /// the software reference is available, DPB0 vs output-pool
+    /// creation/memory facts (requirements2, chosen memory type, bind
+    /// offset, create flags, raw subresource layouts), and one whole-image
+    /// COLOR-aspect DPB read as a packed plane-0 alternative. All of it is
+    /// diagnostic-only print: the only asserts stay the authority ones.
     ///
     /// NEVER RUN HERE: this host is banned from Vulkan decode execution.
     #[test]
@@ -5904,6 +6371,63 @@ mod tests {
                     |hint_id| format!("hint{hint_id}"),
                 )
         };
+        // Row-level FFmpeg oracle for the byte diagnostics (first 8 shown
+        // pictures in emission order; this fixture's shown hints are
+        // 0,1,2,... so row set [hint] is hint's reference, like the hashes).
+        let ffmpeg_row_hashes = probe_ffmpeg_luma10_row_hashes(
+            &samples,
+            8,
+            params.max_frame_width,
+            params.max_frame_height,
+        );
+        match &ffmpeg_row_hashes {
+            Some(frames) => eprintln!(
+                "vk_decode_av1 show-existing probe: ffmpeg row hashes available for \
+                 {} frame(s) (byte diagnostics compare per row)",
+                frames.len()
+            ),
+            None => eprintln!(
+                "vk_decode_av1 show-existing probe: ffmpeg row hashes unavailable; \
+                 byte diagnostics skip the FFmpeg row compare (DPB-vs-lease only)"
+            ),
+        }
+        // Creation/memory facts for DPB slot 0 vs the first pooled output
+        // image (taken and returned, so the decode loop below is unaffected;
+        // the returned slot is the next take, i.e. hint 0's lease image).
+        if let Some(dpb0) = session.dpb_images.first() {
+            let layers = if session.is_layered() {
+                session.layered_array_layers
+            } else {
+                1
+            };
+            probe_print_image_facts(
+                &session,
+                "dpb0",
+                dpb0.image,
+                session.format,
+                session.dpb_create_flags,
+                layers,
+            );
+        } else {
+            eprintln!("probe-mem dpb0: no DPB images in this session");
+        }
+        match session.output_pool.take() {
+            Some(slot) => {
+                probe_print_image_facts(
+                    &session,
+                    "output0-pool",
+                    slot.image,
+                    session.output_format,
+                    session.output_create_flags,
+                    1,
+                );
+                session.output_pool.give_back(slot);
+            }
+            None => eprintln!(
+                "probe-mem output0-pool: output pool empty (mode={:?})",
+                session.mode()
+            ),
+        }
         let mut parser = Av1Parser::new();
         let mut authority_ok = true;
         let mut show_existing_ok = true;
@@ -5940,13 +6464,17 @@ mod tests {
                     .as_ref()
                     .and_then(|hashes| hashes.get(hint as usize))
                     .map_or("UNAVAILABLE", String::as_str);
-                let lease_hash = if picture_is_shown(info) {
-                    let lease_plane = session
+                // The production lease plane is retained (not just its hash)
+                // so the hint 0/2 byte diagnostics can cross-check the
+                // probe-core lease read against it.
+                let (lease_hash, lease_plane) = if picture_is_shown(info) {
+                    let plane = session
                         .copy_plane0_to_host(decoded.output_image)
                         .unwrap_or_else(|e| panic!("probe lease copy AU {index}: {e}"));
-                    format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&lease_plane)))
+                    let hash = format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&plane)));
+                    (hash, Some(plane))
                 } else {
-                    "n/a".to_owned()
+                    ("n/a".to_owned(), None)
                 };
                 match planned {
                     Some(plan) => {
@@ -5961,11 +6489,18 @@ mod tests {
                         // Immediate setup-write check: copy plane 0 straight
                         // from the planned setup DPB image right after this
                         // decode (drains the ring — probe-only timing).
-                        let (setup_plane, setup_image, setup_layer, setup_vec_idx) =
-                            probe_plane0_from_dpb_to_host(&mut session, plan.setup_dpb)
-                                .unwrap_or_else(|e| {
-                                    panic!("probe setup copy AU {index} pic {pic_idx}: {e}")
-                                });
+                        let (
+                            setup_plane,
+                            setup_image,
+                            setup_layer,
+                            setup_vec_idx,
+                            setup_offset,
+                            setup_pitch,
+                            setup_row_bytes,
+                        ) = probe_plane0_from_dpb_to_host(&mut session, plan.setup_dpb)
+                            .unwrap_or_else(|e| {
+                                panic!("probe setup copy AU {index} pic {pic_idx}: {e}")
+                            });
                         let setup_hash =
                             format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&setup_plane)));
                         eprintln!(
@@ -5991,14 +6526,72 @@ mod tests {
                             identify(&setup_hash),
                             setup_hash == expected,
                         );
+                        // Byte-level diagnostics for the cleanest case: the
+                        // hint 0 keyframe (single-picture AU 0), DPB-direct
+                        // setup copy vs output-lease copy of the same picture.
+                        if hint == 0 {
+                            if let Some(prod_lease) = &lease_plane {
+                                eprintln!(
+                                    "probe-bytes hint0 production-lease len={} hash={lease_hash}",
+                                    prod_lease.len()
+                                );
+                            }
+                            match probe_plane0_from_output_to_host(
+                                &mut session,
+                                decoded.output_image,
+                            ) {
+                                Ok((lease_probe_plane, lease_offset, lease_pitch, lease_rb)) => {
+                                    let probe_hash = format!(
+                                        "{:x}",
+                                        Sha256::digest(vk10_luma_code_bytes(&lease_probe_plane))
+                                    );
+                                    eprintln!(
+                                        "probe-bytes hint0 lease-probe hash={probe_hash} \
+                                         matches_production_lease={}",
+                                        probe_hash == lease_hash
+                                    );
+                                    probe_print_byte_diagnostics(
+                                        "hint0",
+                                        &setup_plane,
+                                        setup_offset,
+                                        setup_pitch,
+                                        setup_row_bytes,
+                                        &lease_probe_plane,
+                                        lease_offset,
+                                        lease_pitch,
+                                        lease_rb,
+                                        ffmpeg_row_hashes
+                                            .as_ref()
+                                            .and_then(|f| f.get(hint as usize))
+                                            .map(Vec::as_slice),
+                                    );
+                                }
+                                Err(e) => eprintln!(
+                                    "probe-bytes hint0 lease-probe FAILED (diagnostic only): {e:?}"
+                                ),
+                            }
+                            probe_print_whole_color(
+                                &mut session,
+                                plan.setup_dpb,
+                                "hint0",
+                                &lease_hash,
+                                expected,
+                            );
+                        }
                     }
                     None => {
                         let dpb = resolved.expect("show-existing resolves before decode");
                         any_show_existing = true;
-                        let (direct_plane, src_image, src_layer, vec_idx) =
-                            probe_plane0_from_dpb_to_host(&mut session, dpb).unwrap_or_else(|e| {
-                                panic!("probe direct DPB copy AU {index}: {e}")
-                            });
+                        let (
+                            direct_plane,
+                            src_image,
+                            src_layer,
+                            vec_idx,
+                            direct_offset,
+                            direct_pitch,
+                            direct_row_bytes,
+                        ) = probe_plane0_from_dpb_to_host(&mut session, dpb)
+                            .unwrap_or_else(|e| panic!("probe direct DPB copy AU {index}: {e}"));
                         let direct_hash =
                             format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&direct_plane)));
                         show_existing_ok &= direct_hash == expected;
@@ -6006,10 +6599,10 @@ mod tests {
                         // identified by hint against the FFmpeg hashes.
                         let mut contents: Vec<String> = Vec::new();
                         for cand in 0..session.slot_mirror.capacity() {
-                            let (plane, _, _, _) =
-                                probe_plane0_from_dpb_to_host(&mut session, cand).unwrap_or_else(
-                                    |e| panic!("probe hash-all AU {index} dpb {cand}: {e}"),
-                                );
+                            let (plane, ..) = probe_plane0_from_dpb_to_host(&mut session, cand)
+                                .unwrap_or_else(|e| {
+                                    panic!("probe hash-all AU {index} dpb {cand}: {e}")
+                                });
                             let h = format!("{:x}", Sha256::digest(vk10_luma_code_bytes(&plane)));
                             contents.push(format!("{cand}:{}", identify(&h)));
                         }
@@ -6038,6 +6631,59 @@ mod tests {
                             lease_hash == expected,
                             contents.join(","),
                         );
+                        // Byte-level diagnostics for hint 2 (AU 1
+                        // show-existing): post-copy DPB-direct vs the
+                        // show-existing lease of the same picture — these
+                        // should be identical after the DPB->output copy.
+                        if hint == 2 {
+                            if let Some(prod_lease) = &lease_plane {
+                                eprintln!(
+                                    "probe-bytes hint2 production-lease len={} hash={lease_hash}",
+                                    prod_lease.len()
+                                );
+                            }
+                            match probe_plane0_from_output_to_host(
+                                &mut session,
+                                decoded.output_image,
+                            ) {
+                                Ok((lease_probe_plane, lease_offset, lease_pitch, lease_rb)) => {
+                                    let probe_hash = format!(
+                                        "{:x}",
+                                        Sha256::digest(vk10_luma_code_bytes(&lease_probe_plane))
+                                    );
+                                    eprintln!(
+                                        "probe-bytes hint2 lease-probe hash={probe_hash} \
+                                         matches_production_lease={}",
+                                        probe_hash == lease_hash
+                                    );
+                                    probe_print_byte_diagnostics(
+                                        "hint2",
+                                        &direct_plane,
+                                        direct_offset,
+                                        direct_pitch,
+                                        direct_row_bytes,
+                                        &lease_probe_plane,
+                                        lease_offset,
+                                        lease_pitch,
+                                        lease_rb,
+                                        ffmpeg_row_hashes
+                                            .as_ref()
+                                            .and_then(|f| f.get(hint as usize))
+                                            .map(Vec::as_slice),
+                                    );
+                                }
+                                Err(e) => eprintln!(
+                                    "probe-bytes hint2 lease-probe FAILED (diagnostic only): {e:?}"
+                                ),
+                            }
+                            probe_print_whole_color(
+                                &mut session,
+                                dpb,
+                                "hint2",
+                                &lease_hash,
+                                expected,
+                            );
+                        }
                     }
                 }
             }
