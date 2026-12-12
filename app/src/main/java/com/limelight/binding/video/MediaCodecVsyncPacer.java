@@ -714,7 +714,24 @@ final class MediaCodecVsyncPacer {
     }
 
     long smoothDisplayNs(long releaseNs) {
-        return holdStampNs(releaseNs, heldRefreshes(true), true);
+        int refreshes = heldRefreshes(true);
+        // A 1:1 stream has no fractional hold. Untimed releases in a burst can then
+        // land on the same refresh and leave the next one empty. Give each output
+        // a turn on the same bounded grid as Balanced, without its queue draining.
+        if (refreshes == 1 &&
+                r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS &&
+                !r.hostFrameTimes && !holdsNothingForVrr() && r.vulkanRenderer == null) {
+            // Forget a previous fractional cadence when the display changes modes.
+            if (holdStampActive) holdStampNs(releaseNs, 1, true);
+            long target = planRefreshSlot(releaseNs, refreshSlot, false);
+            // Without a usable grid keep MediaCodec's untimed release overload.
+            return refreshSlot.vsyncNs != 0 ? target : 0;
+        }
+        if (refreshSlot.vsyncNs != 0) {
+            r.refreshSlots.reset();
+            refreshSlot.vsyncNs = 0;
+        }
+        return holdStampNs(releaseNs, refreshes, true);
     }
 
     private long holdStampNs(long releaseNs, int refreshes, boolean everyFrame) {
@@ -799,12 +816,12 @@ final class MediaCodecVsyncPacer {
         if (!slotPlateauLogged) {
             slotPlateauLogged = true;
             LimeLog.info(String.format(Locale.US,
-                    "Balanced: each output takes the next free refresh, one per refresh (%.2f ms, due %.2f ms before it)",
+                    "Frame pacing: each output takes the next free refresh, one per refresh (%.2f ms, due %.2f ms before it)",
                     intervalNs / 1e6, (intervalNs / 2) / 1e6));
         }
         if (slot.shared && !slotSharedLogged) {
             slotSharedLogged = true;
-            LimeLog.info("Balanced: a surplus output shares the refresh already claimed, replacing the older buffer there");
+            LimeLog.info("Frame pacing: a surplus output shares the refresh already claimed, replacing the older buffer there");
         }
         return slot.targetNs;
     }
