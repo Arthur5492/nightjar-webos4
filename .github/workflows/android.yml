@@ -152,7 +152,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
+      # Match the wrapper before falling back to an older build after a Gradle file changes.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: gradle-cache
+        with: &gradle-build
+          path: &gradle-build-paths |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/wrapper
+          key: gradle-build-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-${{ hashFiles('**/*.gradle', 'gradle.properties') }}
+          restore-keys: |
+            gradle-build-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: 'protocol -> target'
@@ -237,6 +247,11 @@ jobs:
             docs/screenshots/
             app/build/emulator-smoke/
           if-no-files-found: warn
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        with:
+          path: *gradle-build-paths
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -249,7 +264,22 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
+      # Lint and JVM tests resolve different artifacts. Keep their downloads under each job's
+      # own key, without duplicating transforms or the build cache. A cold job can still use the
+      # APK cache: cache versions include the paths, so that fallback must use the build paths.
+      - &restore-gradle-dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: gradle-cache
+        with:
+          path: &gradle-dependency-paths |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-${{ github.job }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-${{ hashFiles('**/*.gradle', 'gradle.properties') }}
+          restore-keys: gradle-${{ github.job }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-
+      - &restore-gradle-build-fallback
+        if: steps.gradle-cache.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *gradle-build
       - name: Configure a disposable signing key for the release variants
         run: |
           keytool -genkeypair -keystore "$RUNNER_TEMP/validation.p12" -storetype PKCS12 \
@@ -264,6 +294,11 @@ jobs:
         run: >-
           bash scripts/ci-gradle.sh --no-daemon --max-workers=4
           :app:lintDebug :app:lintRelease
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        with: &save-gradle-dependencies
+          path: *gradle-dependency-paths
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
   unit-tests:
     name: unit-tests (${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
@@ -281,7 +316,20 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
+      - *restore-gradle-dependencies
+      - *restore-gradle-build-fallback
+      # Robolectric downloads its instrumented SDKs outside Gradle. These large jars survive
+      # app version bumps, so cache them separately by the Robolectric dependency declaration.
+      - name: Identify the Robolectric dependency
+        id: robolectric
+        run: |
+          digest=$(grep -F 'org.robolectric:robolectric:' app/build.gradle | sha256sum)
+          echo "hash=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: robolectric-cache
+        with:
+          path: &robolectric-path ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-android-${{ steps.robolectric.outputs.hash }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: 'protocol -> target'
@@ -292,6 +340,14 @@ jobs:
         run: >-
           bash scripts/ci-gradle.sh --no-daemon --max-workers=4
           -PtestShard=${{ matrix.shard }}/2 :app:testDebugUnitTest
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: success() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.gradle-cache.outputs.cache-hit != 'true'
+        with: *save-gradle-dependencies
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: success() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.robolectric-cache.outputs.cache-hit != 'true'
+        with:
+          path: *robolectric-path
+          key: ${{ steps.robolectric-cache.outputs.cache-primary-key }}
   native:
     runs-on: ubuntu-latest
     timeout-minutes: 30
