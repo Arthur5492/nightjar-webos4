@@ -267,7 +267,7 @@ impl CachedImport {
                 // `vulkan_map_from_drm_frame_desc`, which receives the same numbers.
                 #[cfg(test)]
                 eprintln!(
-                    "nightjar-diag: VAAPI import layer {index}: descriptor num_objects={} num_layers={} layer.object_index[0]={} offset={} pitch={} object.fd={} object.size={} layer_modifier={modifier:#x} objects0_modifier={:#x} vk_format={} extent={w}x{h} layout_offset={} row_pitch={} sampled={sampled} usage={usage:?}",
+                    "nightjar-diag: VAAPI import layer {index}: descriptor num_objects={} num_layers={} layer.object_index[0]={} offset={} pitch={} object.fd={} object.size={} layer_modifier={modifier:#x} objects0_modifier={:#x} vk_format={} extent={w}x{h} layout_offset={} row_pitch={} sampled={sampled} usage={:#x}",
                     descriptor.num_objects,
                     descriptor.num_layers,
                     descriptor.layers[index].object_index[0],
@@ -279,6 +279,7 @@ impl CachedImport {
                     format.as_raw(),
                     layout.offset,
                     layout.row_pitch,
+                    usage.as_raw(),
                 );
                 let layouts = [layout];
                 let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
@@ -350,9 +351,9 @@ impl CachedImport {
                     .map_err(|e| format!("layer {index}'s imported memory cannot be bound ({e})"))?;
                 #[cfg(test)]
                 eprintln!(
-                    "nightjar-diag: VAAPI import layer {index}: allocation_size={} memory_type={kind} types={:?} fd_type_bits={:#x} image_type_bits={:#x} dedicated_prefers={} dedicated_requires={}",
+                    "nightjar-diag: VAAPI import layer {index}: allocation_size={} memory_type={kind} types={:#x} fd_type_bits={:#x} image_type_bits={:#x} dedicated_prefers={} dedicated_requires={}",
                     requirements.size,
-                    vulkan.memory_types[kind as usize],
+                    vulkan.memory_types[kind as usize].as_raw(),
                     fd_properties.memory_type_bits,
                     requirements.memory_type_bits,
                     dedicated.prefers_dedicated_allocation != vk::FALSE,
@@ -678,7 +679,6 @@ unsafe fn lend(target: *mut AVFrame, source: *const AVFrame, frames: *mut AVBuff
 /// touched: the surface was synced on export and this runs on the test's thread.
 #[cfg(test)]
 pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten_bit: bool) -> Result<Vec<u8>, String> {
-    use ash::vk::Handle;
     // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device and `import`'s
     // picture is not being copied or sampled concurrently (the mapped test's own thread).
     unsafe {
@@ -796,7 +796,8 @@ pub(crate) unsafe fn diagnostic_plane0(import: &ImportRef, gpu: *mut SDL_GPUDevi
                 .subresource_range(range)]),
         );
         device.end_command_buffer(commands).map_err(|e| format!("the diagnostic command buffer cannot be ended ({e})"))?;
-        let submit = vk::SubmitInfo::default().command_buffers(&[commands]);
+        let buffers = [commands];
+        let submit = vk::SubmitInfo::default().command_buffers(&buffers);
         SDL_LockMutex(sdl.lock);
         let submitted = device.queue_submit(sdl.queue, &[submit], fence);
         SDL_UnlockMutex(sdl.lock);
