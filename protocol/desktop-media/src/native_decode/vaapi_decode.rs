@@ -8,7 +8,9 @@
 //!
 //! Hand-FFI exactly like `dmabuf::linux` loads libva for the FFmpeg path: `libva.so.2`
 //! is dlopen'ed at runtime through the existing `libloading` dependency — no link-time
-//! libva dependency and no new crate. The `#[repr(C)]` structs below are checked in
+//! libva dependency and no new crate (`vaGetDisplayDRM` alone comes from
+//! `libva-drm.so.2`, with core libva as the merged-build fallback). The
+//! `#[repr(C)]` structs below are checked in
 //! from the libva headers (`va/va.h`, `va/va_dec_hevc.h`, `va/va_drmcommon.h` at
 //! intel/libva master, fetched for this module) with their sizes asserted in tests.
 //! Nothing here has been run against a real VA-API driver: the GPU gate is the
@@ -1631,6 +1633,17 @@ pub fn hevc_ref_list_indices(
 
 // ---- Linux session (dlopen'ed libva) ----
 
+/// Core libva: home of every entry point the session resolves except display
+/// creation — `vaInitialize`/`vaTerminate`, the profile/entrypoint/config
+/// queries, and the surface/context/buffer/picture calls (`va.h`).
+const VA_CORE_LIBRARY: &str = "libva.so.2";
+/// `vaGetDisplayDRM`'s home on split libva packaging (Debian libva 2.22
+/// exports it here, not from core `libva.so.2`; resolving it there fails with
+/// "undefined symbol: vaGetDisplayDRM" — the NUC probe's failure). X11/Wayland
+/// display creation (`vaGetDisplay` in libva-x11, `vaGetDisplayWayland` in
+/// libva-wayland) is never resolved here.
+const VA_DRM_LIBRARY: &str = "libva-drm.so.2";
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::super::dpb::{Dpb, RefFrame};
@@ -1639,7 +1652,7 @@ mod linux {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
-    type GetDisplayDrm = unsafe extern "C" fn(c_int) -> *mut c_void;
+    pub(super) type GetDisplayDrm = unsafe extern "C" fn(c_int) -> *mut c_void;
     type Initialize = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
     type Terminate = unsafe extern "C" fn(*mut c_void) -> c_int;
     type QueryVendorString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
@@ -1688,8 +1701,13 @@ mod linux {
     type RenderPicture = unsafe extern "C" fn(*mut c_void, u32, *mut u32, c_int) -> c_int;
     type EndPicture = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
 
-    /// libva's entry points this session calls, resolved once from `libva.so.2`
-    /// (the same library `dmabuf::linux` loads for the FFmpeg path).
+    /// libva's entry points this session calls: the core symbols from
+    /// `libva.so.2` (the same library `dmabuf::linux` loads for the FFmpeg
+    /// path) and `vaGetDisplayDRM` from `libva-drm.so.2` with a core fallback
+    /// for merged builds. Both libraries stay loaded in this struct for the
+    /// rest of the process (it lives in the `OnceLock` below, mirroring
+    /// `dmabuf::linux::Libva`'s `_library`), so no function pointer or display
+    /// made through them can ever be unmapped under a live session.
     struct LibvaFns {
         get_display_drm: GetDisplayDrm,
         initialize: Initialize,
@@ -1712,26 +1730,70 @@ mod linux {
         render_picture: RenderPicture,
         end_picture: EndPicture,
         _library: libloading::Library,
+        /// `libva-drm.so.2` when it loaded (the usual split packaging);
+        /// `None` on merged builds where core libva exported
+        /// `vaGetDisplayDRM` instead. Kept loaded for the process lifetime,
+        /// like `_library` above.
+        _drm_library: Option<libloading::Library>,
+    }
+
+    /// Resolves `vaGetDisplayDRM`: from `libva-drm.so.2` when it loaded, else
+    /// (absent library, or a DRM library lacking the symbol) from core
+    /// `libva.so.2` for merged builds. The error names every library/symbol
+    /// that failed, so the probe's per-node refusal line says which home was
+    /// missing instead of a bare "undefined symbol".
+    pub(super) fn resolve_get_display_drm(
+        core: &libloading::Library,
+        drm: Option<&libloading::Library>,
+        drm_load_error: Option<&str>,
+    ) -> std::result::Result<GetDisplayDrm, String> {
+        let mut failures: Vec<String> = Vec::new();
+        if let Some(drm) = drm {
+            match drm.get::<GetDisplayDrm>(b"vaGetDisplayDRM\0") {
+                Ok(function) => return Ok(*function),
+                Err(error) => failures.push(format!("{VA_DRM_LIBRARY}: vaGetDisplayDRM: {error}")),
+            }
+        } else if let Some(error) = drm_load_error {
+            failures.push(error.to_owned());
+        }
+        match core.get::<GetDisplayDrm>(b"vaGetDisplayDRM\0") {
+            Ok(function) => Ok(*function),
+            Err(error) => {
+                failures.push(format!("{VA_CORE_LIBRARY}: vaGetDisplayDRM: {error}"));
+                Err(failures.join("; "))
+            }
+        }
     }
 
     fn libva_fns() -> Result<&'static LibvaFns> {
         static FNS: OnceLock<std::result::Result<LibvaFns, String>> = OnceLock::new();
         FNS.get_or_init(|| unsafe {
             // SAFETY: libva's exported functions, with their va.h signatures.
-            let library = libloading::Library::new("libva.so.2")
-                .map_err(|e| format!("cannot load libva.so.2: {e}"))?;
+            let library = libloading::Library::new(VA_CORE_LIBRARY)
+                .map_err(|e| format!("cannot load {VA_CORE_LIBRARY}: {e}"))?;
+            // `vaGetDisplayDRM` lives in libva-drm on split packaging, not in
+            // core (the NUC probe's "undefined symbol" failure); its absence
+            // is not fatal — merged builds export it from core (see
+            // `resolve_get_display_drm`), and a both-homes-missing error
+            // still names this load failure.
+            let (drm_library, drm_load_error) = match libloading::Library::new(VA_DRM_LIBRARY) {
+                Ok(library) => (Some(library), None),
+                Err(error) => (None, Some(format!("cannot load {VA_DRM_LIBRARY}: {error}"))),
+            };
+            let get_display_drm =
+                resolve_get_display_drm(&library, drm_library.as_ref(), drm_load_error.as_deref())?;
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {
                     *library.get::<$ty>($name).map_err(|e| {
                         format!(
-                            "{}: {e}",
+                            "{VA_CORE_LIBRARY}: {}: {e}",
                             core::str::from_utf8(&$name[..$name.len() - 1]).unwrap_or("?")
                         )
                     })?
                 };
             }
             Ok(LibvaFns {
-                get_display_drm: sym!(b"vaGetDisplayDRM\0", GetDisplayDrm),
+                get_display_drm,
                 initialize: sym!(b"vaInitialize\0", Initialize),
                 terminate: sym!(b"vaTerminate\0", Terminate),
                 query_vendor_string: sym!(b"vaQueryVendorString\0", QueryVendorString),
@@ -1757,6 +1819,7 @@ mod linux {
                 render_picture: sym!(b"vaRenderPicture\0", RenderPicture),
                 end_picture: sym!(b"vaEndPicture\0", EndPicture),
                 _library: library,
+                _drm_library: drm_library,
             })
         })
         .as_ref()
@@ -2901,6 +2964,19 @@ mod tests {
     use super::*;
     use crate::latency_bench::{H264_CLIP, HEVC_CLIP};
 
+    /// Regression (NUC, Debian libva 2.22): the probe enumerated
+    /// `/dev/dri/renderD128` but failed with `libva.so.2: undefined symbol:
+    /// vaGetDisplayDRM`, because display-from-fd creation is exported by
+    /// `libva-drm.so.2`, not core libva. The Linux loader must therefore
+    /// resolve it from the DRM library first (core only as the merged-build
+    /// fallback — see `linux::resolve_get_display_drm`).
+    #[test]
+    fn va_get_display_drm_home_is_libva_drm_not_core_libva() {
+        assert_eq!(VA_DRM_LIBRARY, "libva-drm.so.2");
+        assert_eq!(VA_CORE_LIBRARY, "libva.so.2");
+        assert_ne!(VA_DRM_LIBRARY, VA_CORE_LIBRARY);
+    }
+
     #[test]
     fn va_struct_sizes_match_the_c_headers() {
         use std::mem::size_of;
@@ -3288,6 +3364,39 @@ mod linux_gpu_tests {
         assert_eq!(paths, expected);
     }
 
+    /// Regression (NUC, Debian libva 2.22): `vaGetDisplayDRM` must resolve
+    /// from `libva-drm.so.2` (core `libva.so.2` does not export it there —
+    /// the probe failed with "undefined symbol: vaGetDisplayDRM" while
+    /// enumerating `renderD128` fine). No device is touched. Skips (like
+    /// the GPU test below) on a host with no libva at all; when neither
+    /// library provides the symbol, the error must name both homes and the
+    /// symbol so the probe's per-node refusal line is diagnosable, while a
+    /// merged build that exports it from core resolves via the fallback.
+    #[test]
+    fn get_display_drm_resolves_from_libva_drm_or_names_both_homes() {
+        let core = match libloading::Library::new(super::VA_CORE_LIBRARY) {
+            Ok(library) => library,
+            Err(error) => {
+                eprintln!("skipped: cannot load {}: {error}", super::VA_CORE_LIBRARY);
+                return;
+            }
+        };
+        let (drm, drm_load_error) = match libloading::Library::new(super::VA_DRM_LIBRARY) {
+            Ok(library) => (Some(library), None),
+            Err(error) => (
+                None,
+                Some(format!("cannot load {}: {error}", super::VA_DRM_LIBRARY)),
+            ),
+        };
+        if let Err(error) =
+            super::linux::resolve_get_display_drm(&core, drm.as_ref(), drm_load_error.as_deref())
+        {
+            assert!(error.contains(super::VA_DRM_LIBRARY), "{error}");
+            assert!(error.contains(super::VA_CORE_LIBRARY), "{error}");
+            assert!(error.contains("vaGetDisplayDRM"), "{error}");
+        }
+    }
+
     /// Regression: `Picture::VaapiVideo`'s lease is boxed (clippy's
     /// large-enum-variant on the inline 416-byte lease), so a picture stays
     /// smaller than the lease itself.
@@ -3304,7 +3413,7 @@ mod linux_gpu_tests {
     /// needs a Linux host with a render node and libva (the NUC) — run explicitly
     /// with `--ignored`. No claim is made from this test existing.
     #[test]
-    #[ignore = "needs a VA-API device and libva.so.2 (Linux host/NUC): cargo test -- --ignored vaapi"]
+    #[ignore = "needs a VA-API device and libva.so.2/libva-drm.so.2 (Linux host/NUC): cargo test -- --ignored vaapi"]
     fn first_hevc_au_decodes_and_exports_on_real_hardware() {
         let clip = crate::mp4::read(crate::latency_bench::HEVC_CLIP).expect("bundled HEVC clip");
         let mut parser = crate::native_decode::HevcParser::new();
