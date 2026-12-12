@@ -566,4 +566,3 @@ fn vendored_libde265(
         "libde265: the vendored build installed no libde265.a to link"
     );
 }
-

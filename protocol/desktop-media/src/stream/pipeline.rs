@@ -292,7 +292,7 @@ impl Decoder {
             setup: None,
             pyrowave: None,
             early: false,
-            native_decoders: true,
+            native_decoders: false,
             gpu: None,
             dmabuf: false,
             kms_planes: false,
@@ -1767,12 +1767,12 @@ mod cleanup_tests {
     use super::*;
 
     #[test]
-    fn native_decoders_default_on_and_the_builder_sets_them() {
+    fn native_decoders_require_opt_in_and_the_builder_sets_them() {
         let shared = Shared::new(Arc::new(|| {}), 8);
         let decoder = Decoder::new(shared.clone(), Hardware::None);
-        assert!(decoder.native_decoders, "native decoders are on by default, matching the setting default");
-        let decoder = Decoder::new(shared, Hardware::None).with_native_decoders(false);
-        assert!(!decoder.native_decoders, "the builder stores the setting for the rungs' resolver");
+        assert!(!decoder.native_decoders, "native decoders require explicit opt-in");
+        let decoder = Decoder::new(shared, Hardware::None).with_native_decoders(true);
+        assert!(decoder.native_decoders, "the builder stores the setting for the rungs' resolver");
     }
 
     #[test]

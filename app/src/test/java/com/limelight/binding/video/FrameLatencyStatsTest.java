@@ -97,6 +97,39 @@ public class FrameLatencyStatsTest {
         assertArrayEquals(new double[] {1, 9, 9, 9}, stats.summarize()[2], 0);
     }
 
+    @Test public void captureToSubmitEndsAtThePlannedPresentOfAScheduledRelease() {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        decodedAndReleased(stats, 1);
+        stats.onOutputHandedOff(0, 6_000_000, 14_000_000, true);
+        assertEquals(14_000_000, stats.lastCaptureSubmitNs);
+        decodedAndReleased(stats, 2);
+        stats.onScheduledHandedOff(0, 9_000_000, 0, false, 1, 10_000_000, 18_000_000, true);
+        assertEquals(18_000_000, stats.lastCaptureSubmitNs);
+        // A release without a planned present keeps the release time.
+        decodedAndReleased(stats, 3);
+        stats.onOutputReleased(0, 8_000_000, true, true);
+        assertEquals(8_000_000, stats.lastCaptureSubmitNs);
+    }
+
+    @Test public void ourStackCountsOnlyTheQueueAndDisplayWaitsWorthReporting() throws Exception {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        stats.onFrameReceived(1_000_000);
+        stats.onDecoderInput(1, 1, 1_000_000, 1_000_000, 3_000_000, (char) 0);
+        stats.onDecoderQueued(1, 3_000_000);
+        stats.onDecoderOutput(0, 1, 100_000_000);
+        stats.onOutputHandedOff(0, 100_000_000, 105_000_000, true);
+        stats.onFrameRendered(1, 300_000_000);
+        StringWriter csv = new StringWriter();
+        stats.writeCsv(csv);
+        String[] header = FrameLatencyStats.CSV_HEADER.trim().split(",", -1);
+        String[] fields = csv.toString().trim().split(",", -1);
+        assertEquals("our_stack_ms", header[header.length - 1]);
+        assertEquals(header.length, fields.length);
+        // 2 ms of queue wait plus 5 ms of display wait; the 97 ms decode and the 195 ms the
+        // compositor and the panel then take are not ours and stay in their own columns.
+        assertEquals("7.000000", fields[fields.length - 1]);
+    }
+
     @Test public void framesWithoutRenderCallbacksStillHaveADisplayWaitAtTheHandOff() {
         FrameLatencyStats stats = new FrameLatencyStats();
         decodedAndReleased(stats, 1);

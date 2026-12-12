@@ -377,7 +377,7 @@ pub(super) fn default_settings() -> Settings {
         background_controllers: false,
         decoder: DecoderPreference::Auto,
         pyrowave_decoder: PyroWaveDecoder::default(),
-        native_decoders: true,
+        native_decoders: false,
         renderer: Renderer::Auto,
         graphics_card: GraphicsCard::Automatic,
         display_output: DisplayOutput::Automatic,

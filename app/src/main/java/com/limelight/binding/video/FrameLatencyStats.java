@@ -57,7 +57,7 @@ class FrameLatencyStats {
             // game's cadence, frames behind it in the decoder, its input-to-output time above the
             // ten second minimum, frames in front of the compositor, and why it was dropped.
             "sched_vsync_ns,sched_hold_ms,sched_late,queue_depth,residency_excess_ms,in_flight," +
-            "drop_reason,release_timestamp_ns,handoff_ns\n";
+            "drop_reason,release_timestamp_ns,handoff_ns,our_stack_ms\n";
 
     /** Reads the host-to-client clock offset and round trip (microseconds) into out[0..1]; false before an exchange. */
     interface ClockOffsetSource {
@@ -258,7 +258,7 @@ class FrameLatencyStats {
             }
         }
         if (releasedFrameNumber >= 0) {
-            recordCaptureSubmit(releasedFrameNumber, releaseNs);
+            recordCaptureSubmit(releasedFrameNumber, handoffNs(releaseNs, displayAtNs));
         }
         if (cw != null) cw.onReleased(releaseNs, hasRenderCallback);
     }
@@ -408,7 +408,7 @@ class FrameLatencyStats {
             }
         }
         if (releasedFrameNumber >= 0) {
-            recordCaptureSubmit(releasedFrameNumber, releaseNs);
+            recordCaptureSubmit(releasedFrameNumber, handoffNs(releaseNs, displayAtNs));
         }
         if (cw != null) cw.onReleased(releaseNs, hasRenderCallback);
     }
@@ -436,10 +436,14 @@ class FrameLatencyStats {
     private final java.util.concurrent.atomic.AtomicLong lastCaptureClockTickNs =
             new java.util.concurrent.atomic.AtomicLong(0);
 
-    private void recordCaptureSubmit(int frameNumber, long releaseNs) {
-        com.limelight.nvstream.jni.MoonBridge.recordCaptureLatencySubmit(frameNumber, releaseNs);
+    /** The timestamp the capture-clock tracker last received; package-private for tests. */
+    long lastCaptureSubmitNs;
+
+    private void recordCaptureSubmit(int frameNumber, long submitNs) {
+        lastCaptureSubmitNs = submitNs;
+        com.limelight.nvstream.jni.MoonBridge.recordCaptureLatencySubmit(frameNumber, submitNs);
         long prev = lastCaptureClockTickNs.get();
-        if (releaseNs - prev >= 180_000_000L && lastCaptureClockTickNs.compareAndSet(prev, releaseNs)) {
+        if (submitNs - prev >= 180_000_000L && lastCaptureClockTickNs.compareAndSet(prev, submitNs)) {
             com.limelight.nvstream.jni.MoonBridge.tickCaptureClockProbe();
         }
     }
