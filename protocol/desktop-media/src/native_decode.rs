@@ -39,6 +39,7 @@ pub mod hevc;
 pub mod poc;
 pub mod types;
 pub mod v4l2_decode;
+pub mod vaapi_decode;
 pub mod vk_decode;
 pub mod vk_decode_av1;
 pub mod vk_decode_hevc;
@@ -53,16 +54,21 @@ pub use types::{
     Av1CdefInfo, Av1DecoderModelInfo, Av1FilmGrainInfo, Av1FrameInfo, Av1FrameType,
     Av1GlobalMotionInfo, Av1LoopFilterInfo, Av1LoopRestorationInfo, Av1OperatingPoint,
     Av1PictureInfo, Av1SegmentationInfo, Av1SeqParams, Av1TileGroupInfo, Av1TileInfo, Av1TileRange,
-    Av1TimingInfo, Codec, CodecParams, H264Params, H264VuiParams, HevcParams, HevcPictureInfo,
-    HevcPpsRangeExtension, HevcPpsSccExtension, HevcPredWeightTable, HevcProfileTierLevel,
-    HevcRefPicListModification, HevcScalingLists, HevcShortTermRefPicSet, HevcSliceInfo,
-    HevcSpsRangeExtension, HevcSpsSccExtension, HevcVpsParams, HevcVuiParams, MmcoOp, ParseError,
-    PictureInfo, RefMarking, RefPicListModification, SliceInfo, SliceKind,
+    Av1TimingInfo, Codec, CodecParams, H264Params, H264PredWeightTable, H264VuiParams, HevcParams,
+    HevcPictureInfo, HevcPpsRangeExtension, HevcPpsSccExtension, HevcPredWeightTable,
+    HevcProfileTierLevel, HevcRefPicListModification, HevcScalingLists, HevcShortTermRefPicSet,
+    HevcSliceInfo, HevcSpsRangeExtension, HevcSpsSccExtension, HevcVpsParams, HevcVuiParams,
+    MmcoOp, ParseError, PictureInfo, RefMarking, RefPicListModification, SliceInfo, SliceKind,
 };
 #[cfg(target_os = "linux")]
 pub use v4l2_decode::{
     DecodedPicture as V4l2DecodedPicture, OutputLease as V4l2OutputLease, Session as V4l2Session,
     V4l2DecodeError,
+};
+#[cfg(target_os = "linux")]
+pub use vaapi_decode::{
+    DecodedPicture as VaapiDecodedPicture, OutputLease as VaapiOutputLease,
+    Session as VaapiSession, VaapiDecodeError,
 };
 #[cfg(target_os = "linux")]
 pub use vk_decode::{OutputLease, Session as VkVideoSession, VkDecodeError};

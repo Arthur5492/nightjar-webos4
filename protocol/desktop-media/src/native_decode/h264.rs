@@ -25,8 +25,8 @@ use cros_codecs::codec::h264::parser::{
 use super::hdr;
 use super::poc::{PocInput, PocState};
 use super::types::{
-    Codec, CodecParams, H264Params, MmcoOp, ParseError, PictureInfo, RefMarking,
-    RefPicListModification, SliceInfo, SliceKind,
+    Codec, CodecParams, H264Params, H264PredWeightTable, MmcoOp, ParseError, PictureInfo,
+    RefMarking, RefPicListModification, SliceInfo, SliceKind,
 };
 
 /// Upper bound on slices per picture accepted in one access unit; real streams use a
@@ -129,11 +129,51 @@ impl H264Parser {
                         }
                     };
                     let header = &slice.header;
+                    // The pred-weight table cros parsed (zeroed when weighted prediction
+                    // does not apply to this slice, mirroring cros's own condition):
+                    // mirrored only where it applies, so a builder never signals the
+                    // zeroed defaults as a real table.
+                    let weighted_applies = self
+                        .cros
+                        .get_pps(header.pic_parameter_set_id)
+                        .is_some_and(|pps| {
+                            (pps.weighted_pred_flag
+                                && matches!(
+                                    header.slice_type,
+                                    CrosSliceType::P | CrosSliceType::Sp
+                                ))
+                                || (pps.weighted_bipred_idc == 1
+                                    && header.slice_type == CrosSliceType::B)
+                        });
+                    let pred_weight_table = weighted_applies.then(|| {
+                        let table = &header.pred_weight_table;
+                        H264PredWeightTable {
+                            luma_log2_weight_denom: table.luma_log2_weight_denom,
+                            chroma_log2_weight_denom: table.chroma_log2_weight_denom,
+                            luma_weight_l0: table.luma_weight_l0,
+                            luma_offset_l0: table.luma_offset_l0,
+                            chroma_weight_l0: table.chroma_weight_l0,
+                            chroma_offset_l0: table.chroma_offset_l0,
+                            luma_weight_l1: table.luma_weight_l1,
+                            luma_offset_l1: table.luma_offset_l1,
+                            chroma_weight_l1: table.chroma_weight_l1,
+                            chroma_offset_l1: table.chroma_offset_l1,
+                        }
+                    });
                     slices.push(SliceInfo {
                         nal_range,
                         first_mb_in_slice: header.first_mb_in_slice,
                         header_bit_size: header.header_bit_size,
                         header_emulation_prevention_bytes: header.n_emulation_prevention_bytes,
+                        direct_spatial_mv_pred_flag: header.direct_spatial_mv_pred_flag,
+                        cabac_init_idc: header.cabac_init_idc,
+                        slice_qp_delta: header.slice_qp_delta,
+                        disable_deblocking_filter_idc: header.disable_deblocking_filter_idc,
+                        slice_alpha_c0_offset_div2: header.slice_alpha_c0_offset_div2,
+                        slice_beta_offset_div2: header.slice_beta_offset_div2,
+                        field_pic_flag: header.field_pic_flag,
+                        bottom_field_flag: header.bottom_field_flag,
+                        pred_weight_table,
                     });
                     let mapped = FirstSlice {
                         slice_type: match header.slice_type {

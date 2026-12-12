@@ -1109,6 +1109,22 @@ pub struct Av1PictureInfo {
     pub sei: crate::native_decode::SeiMetadata,
 }
 
+/// H.264 `pred_weight_table( )` (§7.3.3.2), mirrored verbatim from cros-codecs
+/// (32 entries; `luma_offset_l1` keeps cros's `i16` width, the others its `i8`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct H264PredWeightTable {
+    pub luma_log2_weight_denom: u8,
+    pub chroma_log2_weight_denom: u8,
+    pub luma_weight_l0: [i16; 32],
+    pub luma_offset_l0: [i8; 32],
+    pub chroma_weight_l0: [[i16; 2]; 32],
+    pub chroma_offset_l0: [[i8; 2]; 32],
+    pub luma_weight_l1: [i16; 32],
+    pub luma_offset_l1: [i16; 32],
+    pub chroma_weight_l1: [[i16; 2]; 32],
+    pub chroma_offset_l1: [[i8; 2]; 32],
+}
+
 /// One slice's location and header extent inside its access unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceInfo {
@@ -1123,6 +1139,27 @@ pub struct SliceInfo {
     /// slice *data* of this NAL starts `ceil(header_bit_size / 8)` RBSP bytes plus these
     /// bytes after the NAL header byte; Phase 2 recomputes the exact feeding offset.
     pub header_emulation_prevention_bytes: usize,
+    /// `direct_spatial_mv_pred_flag` from this slice's header (B slices).
+    pub direct_spatial_mv_pred_flag: bool,
+    /// `cabac_init_idc` from this slice's header (0 when CABAC init is not signalled).
+    pub cabac_init_idc: u8,
+    /// `slice_qp_delta` syntax value.
+    pub slice_qp_delta: i8,
+    /// `disable_deblocking_filter_idc` from this slice's header.
+    pub disable_deblocking_filter_idc: u8,
+    /// `slice_alpha_c0_offset_div2` syntax value.
+    pub slice_alpha_c0_offset_div2: i8,
+    /// `slice_beta_offset_div2` syntax value.
+    pub slice_beta_offset_div2: i8,
+    /// `field_pic_flag` from this slice's header (false for frame pictures).
+    pub field_pic_flag: bool,
+    /// `bottom_field_flag` from this slice's header.
+    pub bottom_field_flag: bool,
+    /// This slice's resolved pred-weight table, present only when weighted
+    /// prediction applies to it (P/SP with `weighted_pred_flag`, or B with
+    /// `weighted_bipred_idc == 1`); the values a session builder mirrors onto
+    /// its slice parameters.
+    pub pred_weight_table: Option<H264PredWeightTable>,
 }
 
 /// One `memory_management_control_operation` (H.264 table 7-9), normalised. Field meaning
