@@ -595,8 +595,12 @@ impl SurfaceImports {
             };
             // The exported descriptors close here; the imports hold their own.
             drop(export);
-            // Exclusive: either newly created or verified `lent == 0` with Acquire ordering.
-            ready_for_reuse(&mut frame_fields(import.frame));
+            // A cache hit (verified `lent == 0` with Acquire ordering) is readied for reuse;
+            // a newly created import keeps its creation layout (UNDEFINED), so its first
+            // acquire claims the layout the image is actually in.
+            if cached {
+                ready_for_reuse(&mut frame_fields(import.frame));
+            }
             lend(target, source, frames, import)?;
             Ok(cached)
         }

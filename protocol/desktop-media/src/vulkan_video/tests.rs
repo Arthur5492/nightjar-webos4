@@ -224,11 +224,12 @@ fn the_shipped_ffmpeg_is_built_with_libdrm_for_the_mapping() {
 }
 
 /// An imported image is FFmpeg's `VK_QUEUE_FAMILY_EXTERNAL` in UNDEFINED layout: the copy
-/// acquires it from outside Vulkan without dropping its contents; decoder images move no family.
+/// acquires it from outside Vulkan in the layout it is actually in (UNDEFINED for a fresh
+/// import, as FFmpeg stores it); decoder images move no family.
 #[test]
 fn an_imported_picture_is_acquired_from_outside_vulkan_and_a_decoded_one_is_not() {
     let (layout, from, to) = acquire(vk::QUEUE_FAMILY_EXTERNAL, vk::ImageLayout::UNDEFINED, 0);
-    assert_eq!((layout.as_raw(), from, to), (vk::ImageLayout::GENERAL.as_raw(), vk::QUEUE_FAMILY_EXTERNAL, 0));
+    assert_eq!((layout.as_raw(), from, to), (vk::ImageLayout::UNDEFINED.as_raw(), vk::QUEUE_FAMILY_EXTERNAL, 0));
     let (layout, from, to) = acquire(vk::QUEUE_FAMILY_IGNORED, vk::ImageLayout::VIDEO_DECODE_DPB_KHR, 0);
     assert_eq!((layout.as_raw(), from, to), (vk::ImageLayout::VIDEO_DECODE_DPB_KHR.as_raw(), vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED));
     assert_eq!(acquire(2, vk::ImageLayout::GENERAL, 2).1, vk::QUEUE_FAMILY_IGNORED);

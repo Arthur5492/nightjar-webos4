@@ -82,20 +82,18 @@ impl Drop for HeldFrame {
 
 /// The old layout and the queue families of a picture image's barrier before the copy: an
 /// imported image (`VK_QUEUE_FAMILY_EXTERNAL`, FFmpeg's DMA-BUF import or a kept one of
-/// `VaapiMap`) is acquired from outside Vulkan by the renderer's `family`, from GENERAL when it
-/// was left UNDEFINED (whose contents a transition may drop), and released back after the copy
-/// (`release`); FFmpeg's own images are shared and need no transfer.
+/// `VaapiMap`) is acquired from outside Vulkan by the renderer's `family`, and released back
+/// after the copy (`release`); FFmpeg's own images are shared and need no transfer. The old
+/// layout is the stored one as-is: a fresh import is UNDEFINED (its creation `initialLayout`,
+/// as FFmpeg stores it in the `AVVkFrame`), a released one GENERAL. Claiming GENERAL for a
+/// fresh import would not match its current layout, and on ANV the first transition then
+/// reads black instead of the surface VA-API wrote.
 pub(super) fn acquire(
     owner: u32,
     layout: vk::ImageLayout,
     family: u32,
 ) -> (vk::ImageLayout, u32, u32) {
     if owner == vk::QUEUE_FAMILY_EXTERNAL {
-        let layout = if layout == vk::ImageLayout::UNDEFINED {
-            vk::ImageLayout::GENERAL
-        } else {
-            layout
-        };
         (layout, vk::QUEUE_FAMILY_EXTERNAL, family)
     } else {
         (layout, vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
@@ -488,4 +486,33 @@ pub fn sampled_pass_actions(evicted: bool, had_sampled: bool, sampled_hit: bool)
 #[cfg(test)]
 pub(super) fn native_output_count(dpb_slots: usize) -> usize {
     dpb_slots + 2
+}
+
+#[cfg(test)]
+mod acquire_tests {
+    use super::*;
+
+    /// A fresh import is acquired in UNDEFINED, the layout it was created with (`initialLayout`):
+    /// claiming GENERAL would not match its current layout, and the mapped-VAAPI picture on
+    /// ANV/iHD then reads black. A released import, left in GENERAL by `release`, is acquired
+    /// from GENERAL; a shared image moves no queue family.
+    #[test]
+    fn an_import_is_acquired_in_the_layout_it_is_actually_in() {
+        let families = |acquired: (vk::ImageLayout, u32, u32)| (acquired.0.as_raw(), acquired.1, acquired.2);
+        assert_eq!(
+            families(acquire(vk::QUEUE_FAMILY_EXTERNAL, vk::ImageLayout::UNDEFINED, 3)),
+            (vk::ImageLayout::UNDEFINED.as_raw(), vk::QUEUE_FAMILY_EXTERNAL, 3),
+            "fresh import: creation layout, acquired from outside Vulkan"
+        );
+        assert_eq!(
+            families(acquire(vk::QUEUE_FAMILY_EXTERNAL, vk::ImageLayout::GENERAL, 3)),
+            (vk::ImageLayout::GENERAL.as_raw(), vk::QUEUE_FAMILY_EXTERNAL, 3),
+            "released import: GENERAL, where `release` left it"
+        );
+        assert_eq!(
+            families(acquire(vk::QUEUE_FAMILY_IGNORED, vk::ImageLayout::UNDEFINED, 3)),
+            (vk::ImageLayout::UNDEFINED.as_raw(), vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED),
+            "shared image: layout as stored, no ownership transfer"
+        );
+    }
 }
