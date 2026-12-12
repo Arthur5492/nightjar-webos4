@@ -21,6 +21,7 @@ import com.limelight.ui.OverlayPlacement;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import org.junit.After;
 import org.junit.Test;
@@ -35,6 +36,7 @@ import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /** Robolectric unit tests for 4-style Performance HUD and free-drag snapping math. */
@@ -60,7 +62,7 @@ public class PerformanceHudConfigTest {
                 42.5f, 45.1f, 0.2f,
                 9.0f, 1.0f, 3.2f, 4.1f, 2.4f, 1.1f, false,
                 "Capture to display: 14.5 ms (±0.8 ms)",
-                "14.5 ms e2e",
+                PerformanceHudConfig.shortCaptureLatency(Locale.US, true, 14_500L, 800L),
                 0);
     }
 
@@ -85,28 +87,59 @@ public class PerformanceHudConfigTest {
         PerformanceHudConfig.Snapshot snap = sampleSnapshot();
         HardwareMetrics hw = sampleHardware();
 
-        String mini = PerformanceHudConfig.defaults().withStyle(PerformanceHudConfig.Style.MINI)
+        PerformanceHudConfig optedIn = PerformanceHudConfig.defaults()
+                .withMetric(PerformanceHudConfig.METRIC_CAPTURE_LATENCY, true);
+        String mini = optedIn.withStyle(PerformanceHudConfig.Style.MINI)
                 .format(context(), snap, hw, null, null).toString();
         assertFalse("Mini stays single line", mini.contains("\n"));
         assertTrue(mini.contains("120 FPS"));
         assertTrue(mini.contains("2.4ms dec"));
-        assertTrue(mini.contains("14.5 ms e2e"));
+        assertTrue(mini.contains("14.5 ms to screen"));
         assertTrue(mini.contains("43M") || mini.contains("42M"));
         assertTrue(mini.contains("CPU 37%"));
 
-        String detailed = PerformanceHudConfig.defaults().withStyle(PerformanceHudConfig.Style.DETAILED)
+        String detailed = optedIn.withStyle(PerformanceHudConfig.Style.DETAILED)
                 .format(context(), snap, hw, null, null).toString();
         assertTrue("Detailed is multi-line", detailed.contains("\n"));
         assertTrue(detailed.contains("Capture to display: 14.5 ms"));
         assertTrue(detailed.contains("CPU"));
 
-        String classic = PerformanceHudConfig.defaults().withStyle(PerformanceHudConfig.Style.CLASSIC)
+        String classic = optedIn.withStyle(PerformanceHudConfig.Style.CLASSIC)
                 .format(context(), snap, hw, null, null).toString();
         assertTrue(classic.contains("FPS:"));
         assertTrue(classic.contains("BITRATE:"));
         assertTrue(classic.contains("DEC:"));
-        assertTrue(classic.contains("LAT: 14.5 ms e2e"));
+        assertTrue(classic.contains("LAT: 14.5 ms to screen"));
         assertTrue(classic.contains("PC: CPU 37%"));
+    }
+
+    @Test
+    public void captureTimingIsOptInAndSurvivesSavingAndChangingStyle() {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context());
+        PerformanceHudConfig fresh = PerformanceHudConfig.load(prefs);
+        assertTrue(fresh.isDefaultContentPresentation());
+        assertFalse(fresh.hasMetric(PerformanceHudConfig.METRIC_CAPTURE_LATENCY));
+        for (PerformanceHudConfig.Style style : PerformanceHudConfig.Style.values()) {
+            String text = fresh.withStyle(style).format(context(), sampleSnapshot(), null, null, null).toString();
+            assertFalse(text.contains("14.5"));
+            assertTrue(text.contains("FPS"));
+        }
+        PerformanceHudConfig enabled = fresh.withMetric(PerformanceHudConfig.METRIC_CAPTURE_LATENCY, true);
+        SharedPreferences.Editor editor = prefs.edit();
+        enabled.save(editor);
+        editor.commit();
+        PerformanceHudConfig saved = PerformanceHudConfig.load(prefs);
+        assertFalse(saved.isDefaultContentPresentation());
+        assertTrue(saved.format(context(), sampleSnapshot(), null, null, null).toString().contains("14.5 ms to screen"));
+        assertTrue(saved.withMetric(PerformanceHudConfig.METRIC_CAPTURE_LATENCY, false).isDefaultContentPresentation());
+    }
+
+    @Test
+    public void shortCaptureTimeDistinguishesSubmissionFromDisplay() {
+        assertEquals("9.1 ms to submit", PerformanceHudConfig.shortCaptureLatency(Locale.US, false, 9_050, 410));
+        assertEquals("14,2 ms to screen", PerformanceHudConfig.shortCaptureLatency(Locale.GERMANY, true, 14_240, 1_320));
+        assertNull(PerformanceHudConfig.shortCaptureLatency(Locale.US, false, -1, 0));
+        assertNull(PerformanceHudConfig.shortCaptureLatency(Locale.US, true, 0, -1));
     }
 
     @Test
@@ -124,7 +157,7 @@ public class PerformanceHudConfigTest {
         String text = onlyFpsAndDecode.format(context(), snap, hw, null, null).toString();
         assertTrue(text.contains("FPS"));
         assertTrue(text.contains("dec"));
-        assertFalse(text.contains("e2e"));
+        assertFalse(text.contains("to screen"));
         assertFalse(text.contains("CPU"));
         assertFalse(text.contains("ms RTT"));
 

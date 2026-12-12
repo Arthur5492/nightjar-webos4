@@ -31,9 +31,6 @@ pub struct Measures {
     pub render_ms: Option<f32>,
     /// Frames dropped because the decode queue overflowed: this device's, never in `loss_percent`.
     pub decoder_drops: Option<u64>,
-    /// Clock-synced end-to-end capture-to-display (or capture-to-submit) latency with conservative
-    /// uncertainty bound.
-    pub capture_latency: Option<CaptureLatencyStats>,
 }
 
 /// The Compact line: the mark's health and the values after it, empty until one is measured.
@@ -217,13 +214,15 @@ pub fn statistics(stream: &str, m: &Measures) -> Vec<(String, String)> {
         lines.push(("Host incl. send".into(), format!("{} ms", value(m.host_to_network_ms, 1))));
     }
     lines.push(("Client".into(), format!("{} ms decode · {} ms render", value(m.decode_ms, 2), value(m.render_ms, 2))));
-    if let Some(latency) = m.capture_latency {
-        lines.push((latency.label().into(), latency.format_hud(false)));
-    }
     if let Some(drops) = m.decoder_drops {
         lines.push(("Decoder drops".into(), decoder_drops_line(drops)));
     }
     lines
+}
+
+/// Keep the capture interval, clock uncertainty and p95 together in Debug and copied diagnostics.
+pub(super) fn debug_capture_latency(latency: CaptureLatencyStats) -> (String, String) {
+    (latency.label().into(), latency.format_hud(true))
 }
 
 /// "12 frames, the decoder fell behind": frames dropped over a full decode queue, apart from the
@@ -331,12 +330,11 @@ mod tests {
             decode_ms: Some(1.234),
             render_ms: Some(0.5),
             decoder_drops: None,
-            capture_latency: None,
         }
     }
 
     #[test]
-    fn statistics_surfaces_capture_latency_with_conservative_bound() {
+    fn debug_keeps_capture_endpoint_p95_and_conservative_bound() {
         let stats = CaptureLatencyStats {
             display_confirmed: true,
             median_us: 14_250,
@@ -345,11 +343,15 @@ mod tests {
             eligible: 120,
             displayed: 120,
         };
-        let lines = statistics("s", &Measures { capture_latency: Some(stats), ..measured() });
-        assert!(lines.iter().any(|(k, v)| k == "Latency" && v == "14.3 ms (±1.1 ms) capture to display"), "{lines:?}");
-        let submit = CaptureLatencyStats { display_confirmed: false, ..stats };
-        let submit_lines = statistics("s", &Measures { capture_latency: Some(submit), ..measured() });
-        assert!(submit_lines.iter().any(|(k, v)| k == "Latency" && v == "14.3 ms (±1.1 ms) capture to submit"), "{submit_lines:?}");
+        assert_eq!(
+            debug_capture_latency(stats),
+            ("Latency".to_owned(), "14.3 ms (±1.1 ms) · p95 16.8 ms capture to display".to_owned())
+        );
+        let submit = CaptureLatencyStats { display_confirmed: false, displayed: 0, ..stats };
+        assert_eq!(
+            debug_capture_latency(submit),
+            ("Latency".to_owned(), "14.3 ms (±1.1 ms) · p95 16.8 ms capture to submit".to_owned())
+        );
     }
 
     // Regression (nightjar#80): a decoder that fell behind showed its queue drops as network loss.
@@ -413,6 +415,7 @@ mod tests {
             "1.23 ms decode · 0.50 ms render",
         ]);
         let reported = statistics("s", &Measures { host_to_network_ms: Some(9.5), ..measured() });
+        assert!(!reported.iter().any(|(label, _)| label == "Latency"), "{reported:?}");
         assert_eq!(reported[5], ("Host incl. send".to_owned(), "9.5 ms".to_owned()));
         assert_eq!(reported[4].0, "Host processing", "the report never replaces Host processing");
         let empty = statistics("s", &Measures::default());

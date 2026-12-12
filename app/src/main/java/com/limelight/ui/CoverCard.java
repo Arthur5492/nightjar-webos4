@@ -38,6 +38,14 @@ public class CoverCard extends LinearLayout {
     public static final class Group {
         private final Set<CoverCard> cards = Collections.newSetFromMap(new WeakHashMap<>());
         private CoverCard focused;
+        private boolean titleAboveShelf;
+
+        /** TV Home already names the focused cover above the shelves. Keep the art and store badge clear. */
+        public void setTitleAboveShelf(boolean above) {
+            if (titleAboveShelf == above) return;
+            titleAboveShelf = above;
+            for (CoverCard card : cards) card.invalidate();
+        }
 
         private void set(CoverCard card) {
             CoverCard before = focused;
@@ -341,7 +349,8 @@ public class CoverCard extends LinearLayout {
             if (shadow != null) shadow.draw(canvas, l, t + shadowY, r, b + shadowY, shadowPaint);
         }
         super.dispatchDraw(canvas);
-        if ((focused || isHovered()) && focusTitle != null && focusTitle.length() > 0) {
+        if ((focused || isHovered()) && focusTitle != null && focusTitle.length() > 0
+                && (group == null || !group.titleAboveShelf)) {
             drawFocusOverlay(canvas, l, t, r, b);
         }
         drawFinish(canvas, l, t, r, b);

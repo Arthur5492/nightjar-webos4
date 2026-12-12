@@ -261,8 +261,8 @@ public final class PerformanceOverlay {
     /**
      * Formats clock-synced end-to-end capture-to-display (or capture-to-submit) latency with a
      * conservative upward-rounded uncertainty bound matching desktop's {@code CaptureLatencyStats::format_hud}.
-     * When {@code context != null} and {@code !includeP95} (Statistics mode), uses localized strings
-     * and the context's {@link Locale} decimal formatting; Debug mode ({@code includeP95}) keeps the
+     * The detailed custom HUD uses localized strings and the context's {@link Locale} decimal
+     * formatting. Debug mode ({@code includeP95}) keeps the
      * concise diagnostic English format with p95.
      */
     public static String captureLatencyLine(Context context, boolean displayConfirmed, long medianUs, long p95Us,
@@ -296,12 +296,6 @@ public final class PerformanceOverlay {
     public static String captureLatencyLine(boolean displayConfirmed, long medianUs, long p95Us,
                                             long uncertaintyUs, boolean includeP95) {
         return captureLatencyLine(null, displayConfirmed, medianUs, p95Us, uncertaintyUs, includeP95);
-    }
-
-    /** Appends the clock-synced capture-to-display latency line to the Statistics overlay when present. */
-    public static CharSequence withCaptureLatency(CharSequence statistics, String line) {
-        if (line == null || line.isEmpty()) return statistics;
-        return TextUtils.concat(statistics, "\n", line);
     }
 
     public static Health health(float shownFps, float receivedFps, float networkMs, float frameLossPercent,

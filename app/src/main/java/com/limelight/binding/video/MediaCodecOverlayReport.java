@@ -321,14 +321,14 @@ final class MediaCodecOverlayReport {
         decode.append('\n').append(t.thermalStats());
         MoonBridge.tickCaptureClockProbe();
         long[] captureLatencyBuf = new long[4];
-        String captureLatencyStatsLine = null;
+        String captureLatencyHudLine = null;
         String captureLatencyShort = null;
         if (MoonBridge.captureLatencyStats(captureLatencyBuf)) {
             boolean displayConfirmed = captureLatencyBuf[0] != 0;
-            captureLatencyStatsLine = PerformanceOverlay.captureLatencyLine(
+            captureLatencyHudLine = PerformanceOverlay.captureLatencyLine(
                     r.context, displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3], false);
             captureLatencyShort = PerformanceHudConfig.shortCaptureLatency(
-                    locale, captureLatencyBuf[1], captureLatencyBuf[3]);
+                    locale, displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[3]);
             String captureLatencyDebugLine = PerformanceOverlay.captureLatencyLine(
                     displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3], true);
             if (captureLatencyDebugLine != null) {
@@ -344,7 +344,6 @@ final class MediaCodecOverlayReport {
                 networkMs, varianceMs, t.shownHostProcessingMs,
                 PerformanceOverlay.average(timings, FrameLatencyStats.HOST_SENT_STAGE), t.shownDecodeTimeMs,
                 PerformanceOverlay.average(timings, 2), !mediaCodec);
-        statsText = PerformanceOverlay.withCaptureLatency(statsText, captureLatencyStatsLine);
         statsText = PerformanceOverlay.withDecoderDrops(r.context, statsText, fps.decoderDrops);
         r.perfListener.onPerfSnapshot(new PerformanceHudConfig.Snapshot(
                 stream,
@@ -362,7 +361,7 @@ final class MediaCodecOverlayReport {
                 t.shownDecodeTimeMs,
                 PerformanceOverlay.average(timings, 2),
                 !mediaCodec,
-                captureLatencyStatsLine,
+                captureLatencyHudLine,
                 captureLatencyShort,
                 fps.decoderDrops));
         r.perfListener.onPerfUpdate(video.toString(), network, decode.toString(),

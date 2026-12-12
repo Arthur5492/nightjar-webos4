@@ -633,13 +633,16 @@ final class GameStreamUiSetup {
      * (guarded) and say plainly that some makers also gate autostart, which Android cannot
      * grant for us. No promise is made that either keeps a stream alive.
      */
-    private static void maybeShowBatteryHint(Game game) {
+    static void maybeShowBatteryHint(Game game) {
         if (DualScreen.isSecond(game.getIntent())) return;
-        PowerManager power = (PowerManager) game.getSystemService(Context.POWER_SERVICE);
-        if (power == null || power.isIgnoringBatteryOptimizations(game.getPackageName())) return;
         android.content.SharedPreferences hints =
                 game.getSharedPreferences("stream_hints", Context.MODE_PRIVATE);
         if (hints.getBoolean("battery_hint_shown", false)) return;
+        PowerManager power = (PowerManager) game.getSystemService(Context.POWER_SERVICE);
+        if (power == null || power.isIgnoringBatteryOptimizations(game.getPackageName())) return;
+        // Even a mains-powered TV can report optimizations enabled. Only query the TV features
+        // when we would otherwise cover the stream with the one-time phone prompt.
+        if (game.streamConnection.isAndroidTv()) return;
         DualScreen.saveSettings(hints, game.getIntent(),
                 editor -> editor.putBoolean("battery_hint_shown", true));
         LimeLog.warning("Battery optimisation is on for Nightjar; a long stream may be killed in the background on some devices");
