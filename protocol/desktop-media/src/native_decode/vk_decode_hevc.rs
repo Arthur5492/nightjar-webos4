@@ -8,10 +8,15 @@
 //! presenter's in-place sampling (`Planes::sample_vk_image`, Linux) works unchanged.
 //!
 //! Supported subset (everything else refuses visibly, never silently): 8-bit 4:2:0
-//! (the presenter samples the one two-plane `G8_B8R8_2PLANE_420_UNORM` image) and
+//! (the presenter samples the one two-plane `G8_B8R8_2PLANE_420_UNORM` image),
 //! 10-bit 4:2:0 Main10 (the two-plane `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`
-//! image, sampled as `R16`/`R16G16` planes; other depths and chroma are refused here
-//! and at the rung, not copied), one SPS/PPS/VPS set
+//! image, sampled as `R16`/`R16G16` planes), and 8-/10-bit 4:4:4 (the two-plane
+//! `G8_B8R8_2PLANE_444_UNORM` / `G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16` images,
+//! sampled as full-resolution `R8`/`R8G8` or `R16`/`R16G16` planes; the probed
+//! profile carries `TYPE_444` so the caps query only answers with 4:4:4 formats,
+//! and a driver offering only 3-plane 4:4:4 refuses visibly at the format pick).
+//! 4:2:2, mono and other depths refuse here and at the rung, not copied. One
+//! SPS/PPS/VPS set
 //! per session (a parameter-set change is `ParameterChange`, as in the H.264 path), and
 //! distinct output images only (coincident DPB output cannot be leased).
 //!
@@ -217,9 +222,10 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T> {
     Err(VkHevcDecodeError::Unsupported(why.into()))
 }
 
-/// The session-parameter checks every open runs first: 8- or 10-bit 4:2:0 at one depth
-/// for luma and chroma (the presenter samples the two-plane image of that depth; other
-/// depths and chroma are refused, never copied), no separate colour planes,
+/// The session-parameter checks every open runs first: 8- or 10-bit 4:2:0 or
+/// 4:4:4 at one depth for luma and chroma (the presenter samples the two-plane
+/// image of that depth and chroma; 4:2:2, mono and other depths are refused,
+/// never copied), no separate colour planes,
 /// inter-predicted SPS short-term sets are handed over with their reconstructed
 /// per-reference flags (see the module header), SPS long-term counts past the
 /// std 32-entry array refuse, and a usable DPB size (the largest
@@ -229,10 +235,10 @@ fn open_params(params: &HevcParams) -> Result<(vk::Extent2D, u32)> {
         (params.bit_depth_luma_minus8, params.bit_depth_chroma_minus8),
         (0, 0) | (2, 2)
     );
-    if params.chroma_format_idc != 1 || !depth_ok {
+    if !matches!(params.chroma_format_idc, 1 | 3) || !depth_ok {
         return bad(
-            "only 8- or 10-bit 4:2:0 HEVC opens in the native Vulkan session \
-             (one depth for luma and chroma; other depths and chroma are refused here)",
+            "only 8- or 10-bit 4:2:0/4:4:4 HEVC opens in the native Vulkan session \
+             (one depth for luma and chroma; 4:2:2, mono and other depths are refused here)",
         );
     }
     if params.coded_width == 0 || params.coded_height == 0 {
@@ -241,7 +247,7 @@ fn open_params(params: &HevcParams) -> Result<(vk::Extent2D, u32)> {
     if params.separate_colour_plane_flag {
         return bad(
             "HEVC separate_colour_plane_flag streams refuse in the native Vulkan \
-             session (the session and presenter assume one packed 4:2:0 image)",
+             session (the session and presenter assume one two-plane image)",
         );
     }
     if params.num_long_term_ref_pics_sps > 32 {
@@ -583,12 +589,16 @@ fn session_fingerprint(params: &HevcParams) -> HevcSessionFingerprint {
     }
 }
 
-/// `general_profile_idc` (raw PTL value) to `StdVideoH265ProfileIdc`; only the two
-/// profiles an 8-bit/10-bit 4:2:0 stream can carry are mirrored.
+/// `general_profile_idc` (raw PTL value) to `StdVideoH265ProfileIdc`; only the
+/// profiles an 8-bit/10-bit 4:2:0 or 4:4:4 stream can carry are mirrored: Main,
+/// Main 10, and Format Range Extensions (4 — the profile an 8-/10-bit 4:4:4
+/// encoder signals; the std value is 4 in ash's `StdVideoH265ProfileIdc` table).
+/// Still Picture (3) and SCC Extensions (9) keep refusing visibly.
 fn std_profile_idc(general_profile_idc: u8) -> Option<u32> {
     Some(match general_profile_idc {
         1 => vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN,
         2 => vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10,
+        4 => vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS,
         _ => return None,
     })
 }
@@ -1465,9 +1475,11 @@ impl OwnedStdHevcParams {
 }
 
 /// The `VkVideoProfileInfoKHR` (+ usage-hints and H.265 chain) for `params`:
-/// 4:2:0, the SPS depths (8 or 10 bits), the PTL's general profile. Returns the
-/// usage-hints struct alongside so every caller keeps the whole chain alive:
-/// chain them (then the usage struct) via
+/// the SPS chroma (4:2:0 or 4:4:4 — the caps/format queries then only answer
+/// with formats of that chroma, and the shared pick requires the two-plane
+/// format of it), the SPS depths (8 or 10 bits), the PTL's general profile.
+/// Returns the usage-hints struct alongside so every caller keeps the whole
+/// chain alive: chain them (then the usage struct) via
 /// `profile.push_next(&mut usage).push_next(&mut h265_profile)`, mirroring the
 /// H.264 session (`vk_decode::video_profile`).
 fn video_profile_hevc(
@@ -1485,12 +1497,22 @@ fn video_profile_hevc(
     let depth = |minus8: u8| match minus8 {
         0 => Ok(vk::VideoComponentBitDepthFlagsKHR::TYPE_8),
         2 => Ok(vk::VideoComponentBitDepthFlagsKHR::TYPE_10),
-        _ => bad("only 8- or 10-bit 4:2:0 HEVC opens in the native Vulkan session"),
+        _ => bad("only 8- or 10-bit 4:2:0/4:4:4 HEVC opens in the native Vulkan session"),
+    };
+    let subsampling = match params.chroma_format_idc {
+        1 => vk::VideoChromaSubsamplingFlagsKHR::TYPE_420,
+        3 => vk::VideoChromaSubsamplingFlagsKHR::TYPE_444,
+        _ => {
+            return bad(
+                "only 4:2:0 or 4:4:4 HEVC opens in the native Vulkan session \
+                 (4:2:2 and mono are refused here)",
+            );
+        }
     };
     Ok((
         vk::VideoProfileInfoKHR::default()
             .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
-            .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+            .chroma_subsampling(subsampling)
             .luma_bit_depth(depth(params.bit_depth_luma_minus8)?)
             .chroma_bit_depth(depth(params.bit_depth_chroma_minus8)?),
         vk::VideoDecodeUsageInfoKHR::default()
@@ -4496,6 +4518,63 @@ mod tests {
         crate::mp4::read(HEVC_MAIN10_CLIP).unwrap().samples
     }
 
+    /// The 8-bit 4:4:4 counterpart clip (256x256, libx265 `high444` / `yuv444p`;
+    /// ffprobe reports profile Rext), shared with the D3D12 packed-4:4:4 wave.
+    const HEVC_MAIN444_CLIP: &[u8] = include_bytes!("../../tests/fixtures/hevc-main444.mp4");
+    /// The 10-bit 4:4:4 counterpart (`yuv444p10le`, profile Rext).
+    const HEVC_MAIN444_10BIT_CLIP: &[u8] =
+        include_bytes!("../../tests/fixtures/hevc-main444-10bit.mp4");
+
+    fn clip444_samples(ten_bit: bool) -> Vec<Vec<u8>> {
+        let clip = if ten_bit {
+            HEVC_MAIN444_10BIT_CLIP
+        } else {
+            HEVC_MAIN444_CLIP
+        };
+        crate::mp4::read(clip).unwrap().samples
+    }
+
+    /// The 4:4:4 fixtures parse as 4:4:4 at their depths and admit at the
+    /// session-open checks (capacity params + probed profile): the CPU half of
+    /// the ignored Vulkan 4:4:4 gates below, run everywhere so a stale fixture
+    /// fails fast.
+    #[test]
+    fn hevc_444_fixtures_parse_as_444_and_admit() {
+        for (ten_bit, minus8) in [(false, 0u8), (true, 2u8)] {
+            let samples = clip444_samples(ten_bit);
+            let mut parser = HevcParser::new();
+            let info = parser
+                .parse_access_unit(&samples[0])
+                .expect("first AU parses");
+            assert_eq!(info.params.chroma_format_idc, 3, "HEVC 4:4:4 fixture");
+            assert_eq!(
+                (
+                    info.params.bit_depth_luma_minus8,
+                    info.params.bit_depth_chroma_minus8
+                ),
+                (minus8, minus8),
+                "HEVC 444 fixture depth"
+            );
+            assert_eq!(
+                info.params.profile_tier_level.general_profile_idc, 4,
+                "RExt fixture profile"
+            );
+            assert!(
+                open_params(&info.params).is_ok(),
+                "HEVC 4:4:4 admits at session open"
+            );
+            let (profile, _, _) = video_profile_hevc(&info.params).unwrap();
+            assert!(
+                profile.chroma_subsampling == vk::VideoChromaSubsamplingFlagsKHR::TYPE_444,
+                "probed profile is 4:4:4"
+            );
+            assert!(
+                to_std_ptl(&info.params.profile_tier_level).is_ok(),
+                "RExt PTL converts to the std profile"
+            );
+        }
+    }
+
     /// A Vulkan 10-bit plane-0 copy (`copy_plane0_to_host`, samples in the high bits of
     /// each 16-bit word) reduced to true 10-bit codes packed little-endian — the same
     /// code values a low-bits `yuv420p10le` software plane holds. `>> 6` is exact for a
@@ -4837,12 +4916,24 @@ mod tests {
                 "minus8 {luma}/{chroma} refuses"
             );
         }
-        let mut not420 = at_depth(2, 2);
-        not420.chroma_format_idc = 3;
-        assert!(
-            matches!(open_params(&not420), Err(VkHevcDecodeError::BadParams(_))),
-            "10-bit non-4:2:0 refuses"
-        );
+        // 4:4:4 opens at both depths (the two-plane 4:4:4 formats); 4:2:2 and
+        // mono stay refused — there is no 4:2:2 presenter format in scope.
+        for minus8 in [0, 2] {
+            let mut chroma444 = at_depth(minus8, minus8);
+            chroma444.chroma_format_idc = 3;
+            assert!(
+                open_params(&chroma444).is_ok(),
+                "8-/10-bit 4:4:4 opens (minus8 {minus8})"
+            );
+        }
+        for idc in [0, 2] {
+            let mut other = at_depth(2, 2);
+            other.chroma_format_idc = idc;
+            assert!(
+                matches!(open_params(&other), Err(VkHevcDecodeError::BadParams(_))),
+                "chroma_format_idc {idc} refuses"
+            );
+        }
         // The probed profile carries the SPS depths, so the format pick follows them.
         let (profile8, _, _) = video_profile_hevc(&at_depth(0, 0)).unwrap();
         assert!(
@@ -5131,6 +5222,41 @@ mod tests {
             Some(vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN)
         );
         assert_eq!(std_profile_idc(3), None, "unsupported profile refuses");
+        assert_eq!(
+            std_profile_idc(4),
+            Some(
+                vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS
+            ),
+            "the 4:4:4 (RExt) profile maps"
+        );
+        assert_eq!(
+            std_profile_idc(2),
+            Some(vk::native::StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN_10)
+        );
+        assert_eq!(std_profile_idc(9), None, "SCC extensions refuse visibly");
+    }
+
+    #[test]
+    fn hevc_444_profile_and_fingerprint_cover_chroma() {
+        let (_au, info) = first_picture();
+        // The probed profile carries TYPE_444 for a 4:4:4 SPS (4:2:0 keeps
+        // TYPE_420) so the caps query answers only with 4:4:4 formats.
+        let mut chroma444 = info.params.clone();
+        chroma444.chroma_format_idc = 3;
+        chroma444.profile_tier_level.general_profile_idc = 4;
+        let (profile444, _, _) = video_profile_hevc(&chroma444).unwrap();
+        assert!(profile444.chroma_subsampling == vk::VideoChromaSubsamplingFlagsKHR::TYPE_444);
+        let (profile420, _, _) = video_profile_hevc(&info.params).unwrap();
+        assert!(profile420.chroma_subsampling == vk::VideoChromaSubsamplingFlagsKHR::TYPE_420);
+        // A 420 -> 444 switch under the same SPS id must name a parameter
+        // change (the fingerprint carries chroma_format_idc), never decode
+        // against the open-time 4:2:0 session.
+        let base = session_fingerprint(&info.params);
+        let mut chroma_only = info.params.clone();
+        chroma_only.chroma_format_idc = 3;
+        let mutated = session_fingerprint(&chroma_only);
+        assert_ne!(base, mutated, "chroma_format_idc only, same SPS id");
+        assert!(base.refusal(&mutated).starts_with("SPS parameter-set"));
     }
 
     #[test]
@@ -6378,6 +6504,139 @@ mod tests {
         }
     }
 
+    /// Shared body of the 4:4:4 gates below: decode the fixture natively, assert
+    /// the session opened the two-plane 4:4:4 output of the fixture's depth
+    /// (never a 4:2:0 format), hash plane 0 of the first pictures in display
+    /// (POC) order, and compare against the software FFmpeg path's luma
+    /// (`ffmpeg_luma_hashes` at 8-bit, code-reduced `ffmpeg_luma10_hashes` at
+    /// 10-bit). A device without video decode reports its caps and returns.
+    /// NEVER RUN HERE: this host is banned from Vulkan decode execution.
+    fn run_hevc_444_gate(ten_bit: bool) {
+        use sha2::{Digest, Sha256};
+        let samples = clip444_samples(ten_bit);
+        let mut parser = HevcParser::new();
+        let first = parser
+            .parse_access_unit(&samples[0])
+            .expect("first AU parses");
+        let params = first.params.clone();
+        assert_eq!(params.chroma_format_idc, 3, "4:4:4 fixture");
+        assert_eq!(
+            params.bit_depth_luma_minus8 == 2,
+            ten_bit,
+            "fixture depth matches the gate"
+        );
+        let mut session = match Session::open(&params, 8 << 20) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!(
+                    "vk_decode_hevc {} 4:4:4 gate: UNSUPPORTED here: {error}",
+                    if ten_bit { "10-bit" } else { "8-bit" }
+                );
+                return;
+            }
+        };
+        let expected = if ten_bit {
+            vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16
+        } else {
+            vk::Format::G8_B8R8_2PLANE_444_UNORM
+        };
+        assert_eq!(
+            session.output_format.as_raw(),
+            expected.as_raw(),
+            "a 4:4:4 session opens the two-plane 4:4:4 output of its depth, never 4:2:0"
+        );
+        eprintln!(
+            "vk_decode_hevc 4:4:4 gate: mode={} dpb_format={} output_format={}",
+            session.mode(),
+            session.format.as_raw(),
+            session.output_format.as_raw()
+        );
+        const HASHED: usize = 5;
+        let mut vk_poc_hashes: Vec<(i32, String)> = Vec::new();
+        let mut parser = HevcParser::new();
+        for (index, au) in samples.iter().take(30).enumerate() {
+            let info = parser
+                .parse_access_unit(au)
+                .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+            let decoded = session
+                .decode_picture(au, &info)
+                .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"))
+                .expect("clip pictures are for output");
+            let plane = session
+                .copy_plane0_to_host(decoded.output_image)
+                .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
+            let sample_bytes = plane0_bytes_per_sample(session.output_format);
+            assert_eq!(
+                plane.len(),
+                (params.display_width * params.display_height) as usize * sample_bytes,
+                "tight display luma rows ({sample_bytes} bytes/sample)"
+            );
+            let digest = if ten_bit {
+                Sha256::digest(vk10_luma_code_bytes(&plane))
+            } else {
+                Sha256::digest(&plane)
+            };
+            vk_poc_hashes.push((info.poc, format!("{digest:x}")));
+        }
+        let vk_hashes = display_order_hashes(&vk_poc_hashes, HASHED);
+        assert_eq!(
+            vk_hashes.len(),
+            HASHED,
+            "first pictures hashed (decode order): {vk_poc_hashes:?}"
+        );
+        let ffmpeg_hashes = if ten_bit {
+            ffmpeg_luma10_hashes(
+                &samples,
+                HASHED,
+                params.display_width,
+                params.display_height,
+            )
+        } else {
+            ffmpeg_luma_hashes(
+                &samples,
+                HASHED,
+                params.display_width,
+                params.display_height,
+            )
+        };
+        match ffmpeg_hashes {
+            Some(ffmpeg_hashes) => {
+                eprintln!("vk_decode_hevc 4:4:4 gate: native hashes  {vk_hashes:?}");
+                eprintln!("vk_decode_hevc 4:4:4 gate: ffmpeg hashes  {ffmpeg_hashes:?}");
+                assert_eq!(vk_hashes, ffmpeg_hashes, "luma must match FFmpeg exactly");
+            }
+            None => {
+                eprintln!(
+                    "vk_decode_hevc 4:4:4 gate: no FFmpeg luma reference available here; \
+                     native hashes (stability across runs not compared): {vk_hashes:?}"
+                );
+            }
+        }
+    }
+
+    /// The 8-bit 4:4:4 gate (see `run_hevc_444_gate`): the session must lease
+    /// `G8_B8R8_2PLANE_444_UNORM` and plane-0 hashes must match FFmpeg's
+    /// software `yuv444p` luma exactly. Presenter sampling of the 4:4:4 image
+    /// is not gate-verified here (decode-to-output readback only).
+    #[test]
+    #[ignore = "needs a GPU with VK_KHR_video_decode_queue + VK_KHR_video_decode_h265 \
+                (8-bit 4:4:4); run with --ignored --nocapture on a suitable host \
+                (never the banned one)"]
+    fn vk_decode_hevc_main444_clip_luma_matches_ffmpeg() {
+        run_hevc_444_gate(false);
+    }
+
+    /// The 10-bit 4:4:4 gate (see `run_hevc_444_gate`): the session must lease
+    /// `G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16` and true 10-bit luma codes
+    /// must match FFmpeg's software `yuv444p10le` plane exactly.
+    #[test]
+    #[ignore = "needs a GPU with VK_KHR_video_decode_queue + VK_KHR_video_decode_h265 \
+                (10-bit 4:4:4); run with --ignored --nocapture on a suitable host \
+                (never the banned one)"]
+    fn vk_decode_hevc_main444_10bit_clip_luma10_matches_ffmpeg() {
+        run_hevc_444_gate(true);
+    }
+
     /// Median/p95/mean of bench durations (p95 nearest-rank: `ceil(0.95 * n)`th
     /// smallest). Empty input reads as zero so a degenerate clip cannot panic
     /// the timing print.
@@ -6574,10 +6833,10 @@ mod tests {
     /// of the first `count` software-decoded pictures, reduced to true 10-bit codes
     /// packed little-endian — the representation `vk10_luma_code_bytes` produces from
     /// the Vulkan copy, so the Main10 gate compares codes, not stored layouts. The
-    /// software plane's layout is read from its frame kind: `FRAME_YUV420P10` samples
-    /// sit in the low bits, `FRAME_P010` samples in the high bits; any other kind, or a
-    /// non-10-bit frame, yields `None` (no usable reference) rather than a hash over
-    /// the wrong plane.
+    /// software plane's layout is read from its frame kind: `FRAME_YUV420P10` and
+    /// `FRAME_YUV444P10` samples sit in the low bits, `FRAME_P010` samples in the
+    /// high bits; any other kind, or a non-10-bit frame, yields `None` (no usable
+    /// reference) rather than a hash over the wrong plane.
     fn ffmpeg_luma10_hashes(
         samples: &[Vec<u8>],
         count: usize,
@@ -6616,7 +6875,9 @@ mod tests {
                                 return None;
                             }
                             let high_bits = match info.kind {
-                                crate::media::FRAME_YUV420P10 => false,
+                                crate::media::FRAME_YUV420P10 | crate::media::FRAME_YUV444P10 => {
+                                    false
+                                }
                                 crate::media::FRAME_P010 => true,
                                 _ => return None,
                             };

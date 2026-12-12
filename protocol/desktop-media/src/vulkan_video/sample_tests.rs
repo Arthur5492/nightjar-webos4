@@ -346,7 +346,7 @@ fn vulkan_video_plane_views_use_the_copy_paths_plane_formats() {
 }
 
 #[test]
-fn native_vulkan_sampling_needs_the_420_image_of_the_planes_depth_at_the_planes_size() {
+fn native_vulkan_sampling_needs_the_two_plane_image_of_the_planes_depth_and_chroma() {
     use super::sample_state::native_vk_sampleable;
     // The exact two-plane 4:2:0 formats of each depth (`device::picture_format`), viewed as
     // R8/R8G8 or R16/R16G16 by the probe and the wrap (`plane_format`).
@@ -369,33 +369,59 @@ fn native_vulkan_sampling_needs_the_420_image_of_the_planes_depth_at_the_planes_
             "{depth} planes: {refused:?}"
         );
     }
-    // A 4:4:4 presenter never takes a native 4:2:0 picture, at either depth, and a 4:4:4
-    // two-plane format is refused at the 4:2:0 planes too.
+    // A 4:4:4 presenter takes the 4:4:4 two-plane format of its depth, and
+    // refuses a 4:2:0 picture (and the depth-swapped 4:4:4 format); the 4:2:0
+    // planes likewise refuse every 4:4:4 two-plane format.
+    let eight444 = vk::Format::G8_B8R8_2PLANE_444_UNORM;
+    let ten444 = vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16;
+    assert_eq!(
+        native_vk_sampleable(eight444, 1920, 1080, 1920, 1080, false, true),
+        Ok(())
+    );
+    assert_eq!(
+        native_vk_sampleable(ten444, 1920, 1080, 1920, 1080, true, true),
+        Ok(())
+    );
     for (format, ten_bit) in [
-        (eight, false),
-        (ten, true),
-        (vk::Format::G8_B8R8_2PLANE_444_UNORM, false),
-        (vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16, true),
+        (eight, true),
+        (ten, false),
+        (eight444, true),
+        (ten444, false),
     ] {
+        // The refusal names the planes' shape the format failed to match.
+        let depth = if ten_bit { "10-bit" } else { "8-bit" };
         let refused = native_vk_sampleable(format, 1920, 1080, 1920, 1080, ten_bit, true);
         assert!(
-            refused.is_err_and(|why| why.contains("4:4:4")),
+            refused.is_err_and(|why| {
+                why.contains(depth) && why.contains("4:4:4") && why.contains("two-plane")
+            }),
             "444 planes, format {}: {refused:?}",
             format.as_raw()
         );
     }
+    // Packed/interleaved 4:4:4 formats are not two-plane pictures: refused at
+    // the 4:4:4 planes (and at the 4:2:0 planes) at either depth.
     for (format, ten_bit) in [
         (vk::Format::G8_B8R8_2PLANE_444_UNORM, false),
         (vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16, true),
         (vk::Format::R8G8B8A8_UNORM, false),
         (vk::Format::A2B10G10R10_UNORM_PACK32, true),
     ] {
-        let refused = native_vk_sampleable(format, 1920, 1080, 1920, 1080, ten_bit, false);
-        assert!(
-            refused.is_err_and(|why| why.contains("two-plane")),
-            "format {}: {refused:?}",
-            format.as_raw()
-        );
+        for chroma444 in [false, true] {
+            // The exact-format 4:4:4 entry at the 4:4:4 planes is the Ok case
+            // asserted above; every other pairing must refuse as two-plane.
+            let exact =
+                chroma444 && ((format == eight444 && !ten_bit) || (format == ten444 && ten_bit));
+            if exact {
+                continue;
+            }
+            let refused = native_vk_sampleable(format, 1920, 1080, 1920, 1080, ten_bit, chroma444);
+            assert!(
+                refused.is_err_and(|why| why.contains("two-plane")),
+                "format {} chroma444={chroma444}: {refused:?}",
+                format.as_raw()
+            );
+        }
     }
     // The coded size must be the planes' size, in both dimensions, at either depth.
     for (format, ten_bit) in [(eight, false), (ten, true)] {

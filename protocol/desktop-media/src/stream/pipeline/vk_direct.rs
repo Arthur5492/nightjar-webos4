@@ -127,13 +127,16 @@ unsafe fn shared_device(_gpu: *mut c_void, _codec: Codec) -> Result<SharedDevice
 /// The native rung's pure gate: native decoders on (the shared resolver's verdict:
 /// the `native_decoders` setting, overridden by `NIGHTJAR_NATIVE_DECODER`), a capable
 /// codec (H.264, HEVC or AV1,
-/// at 8 or 10 bits — the presenter samples the two-plane 4:2:0 image of the
-/// session's chosen depth, `native_vk_sampleable`, and the session's probe
-/// refuses visibly when the driver does not offer that format, so depth alone
-/// no longer excludes a codec), not 4:4:4, unpacked, not refused this stream,
-/// and a presenter that can sample the session's output. `ten_bit` stays a
-/// parameter (the call site's negotiated depth) but no longer gates: both
-/// depths are eligible for every codec here.
+/// at 8 or 10 bits — the presenter samples the two-plane image of the
+/// session's chosen depth and chroma, `native_vk_sampleable`, and the
+/// session's probe refuses visibly when the driver does not offer that
+/// format, so depth alone no longer excludes a codec), unpacked, not refused
+/// this stream, and a presenter that can sample the session's output.
+/// 4:4:4 is eligible unpacked (`chroma_packing == 0`) for HEVC/AV1 only: the
+/// Vulkan 4:4:4 formats are planar two-plane, while packed 4:4:4
+/// (`chroma_packing != 0`, the D3D12VA AYUV/Y410 route) and H.264 4:4:4 stay
+/// refused here. `ten_bit` stays a parameter (the call site's negotiated
+/// depth) but no longer gates: both depths are eligible for every codec here.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rung_eligible(
     native_on: bool,
@@ -146,7 +149,7 @@ pub(super) fn rung_eligible(
 ) -> bool {
     native_on
         && matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1)
-        && !chroma444
+        && (!chroma444 || matches!(codec, Codec::Hevc | Codec::Av1))
         && chroma_packing == 0
         && !refused
         && presenter_ready
@@ -536,14 +539,16 @@ impl VkDirect {
                     ));
                 }
             };
-            // 8- or 10-bit 4:2:0 at one depth, all codecs: the presenter samples
-            // the two-plane image of the picture's depth (`Planes::sample_vk_image`
-            // validates format against the planes' depth), and each session's
-            // probe refuses visibly when the driver does not offer that format.
-            // Other depths and chroma are refused here, visibly, and never
-            // silently copied through another path. Every picture's shape is
-            // validated before any of them is decoded, so a refused shape
-            // cannot leave an earlier picture of the same AU already queued.
+            // 8- or 10-bit 4:2:0 (all codecs) or 4:4:4 (HEVC `chroma_format_idc`
+            // 3, AV1 profile 1 with no subsampling) at one depth: the presenter
+            // samples the two-plane image of the picture's depth and chroma
+            // (`Planes::sample_vk_image` validates format against the planes),
+            // and each session's probe refuses visibly when the driver does not
+            // offer that format. Other depths and chroma (4:2:2, mono) are
+            // refused here, visibly, and never silently copied through another
+            // path. Every picture's shape is validated before any of them is
+            // decoded, so a refused shape cannot leave an earlier picture of
+            // the same AU already queued.
             // (`display_*, coded_*, ten_bit` below are per-picture.)
             let mut shapes: Vec<(u32, u32, u32, u32, bool, bool)> =
                 Vec::with_capacity(pictures.len());
@@ -566,7 +571,7 @@ impl VkDirect {
                         info.params.display_height,
                         info.params.coded_width,
                         info.params.coded_height,
-                        info.params.chroma_format_idc == 1
+                        matches!(info.params.chroma_format_idc, 1 | 3)
                             && matches!(
                                 (
                                     info.params.bit_depth_luma_minus8,
@@ -583,8 +588,11 @@ impl VkDirect {
                         info.frame.frame_height,
                         matches!(info.params.bit_depth, 8 | 10)
                             && !info.params.mono_chrome
-                            && info.params.chroma_subsampling_x
-                            && info.params.chroma_subsampling_y,
+                            && ((info.params.chroma_subsampling_x
+                                && info.params.chroma_subsampling_y)
+                                || (info.params.seq_profile == 1
+                                    && !info.params.chroma_subsampling_x
+                                    && !info.params.chroma_subsampling_y)),
                         info.params.bit_depth == 10,
                     ),
                 };
@@ -594,11 +602,11 @@ impl VkDirect {
                         .decode_errors
                         .fetch_add(1, Ordering::Relaxed);
                     return Err(match self.codec {
-                        Codec::Hevc => "native Vulkan HEVC only decodes 8- or 10-bit 4:2:0 \
-                         (other depths and chroma are refused here, not copied)"
+                        Codec::Hevc => "native Vulkan HEVC only decodes 8- or 10-bit \
+                         4:2:0/4:4:4 (other depths and chroma are refused here, not copied)"
                             .to_owned(),
-                        Codec::Av1 => "native Vulkan AV1 only decodes 8- or 10-bit 4:2:0 \
-                         (other depths and chroma are refused here, not copied)"
+                        Codec::Av1 => "native Vulkan AV1 only decodes 8- or 10-bit \
+                         4:2:0/4:4:4 (other depths and chroma are refused here, not copied)"
                             .to_owned(),
                         _ => "native Vulkan video only decodes 8- or 10-bit 4:2:0 H.264".to_owned(),
                     });
@@ -611,7 +619,7 @@ impl VkDirect {
             // submit (see the `ParameterChange` arm).
             let mut submitted_any = false;
             for (parsed, shape) in pictures.iter().zip(&shapes) {
-                let (display_w, display_h, coded_w, coded_h, _supported_420, ten_bit) = *shape;
+                let (display_w, display_h, coded_w, coded_h, _supported_shape, ten_bit) = *shape;
                 let sei = match parsed {
                     Parsed::H264(info) => info.sei,
                     Parsed::Hevc(info) => info.sei,
@@ -990,14 +998,25 @@ mod tests {
                 rung_eligible(base.0, codec, true, base.3, base.4, base.5, base.6),
                 "{codec:?} 10-bit opens the rung like its 8-bit self"
             );
-            assert!(
-                !rung_eligible(base.0, codec, true, true, base.4, base.5, base.6),
-                "{codec:?} 10-bit 4:4:4 stays excluded"
-            );
+        }
+        // Unpacked 4:4:4 opens for HEVC/AV1 at both depths (planar two-plane
+        // Vulkan formats, sampled by the 4:4:4 presenter); H.264 4:4:4 and
+        // packed 4:4:4 (any codec) stay excluded.
+        for codec in [Codec::Hevc, Codec::Av1] {
+            for ten_bit in [false, true] {
+                assert!(
+                    rung_eligible(base.0, codec, ten_bit, true, 0, base.5, base.6),
+                    "{codec:?} unpacked 4:4:4 opens (ten_bit={ten_bit})"
+                );
+                assert!(
+                    !rung_eligible(base.0, codec, ten_bit, true, 1, base.5, base.6),
+                    "{codec:?} packed 4:4:4 stays excluded (ten_bit={ten_bit})"
+                );
+            }
         }
         assert!(
-            !rung_eligible(base.0, base.1, base.2, true, base.4, base.5, base.6),
-            "4:4:4"
+            !rung_eligible(base.0, Codec::H264, base.2, true, base.4, base.5, base.6),
+            "H.264 4:4:4"
         );
         assert!(
             !rung_eligible(base.0, base.1, base.2, base.3, 1, base.5, base.6),

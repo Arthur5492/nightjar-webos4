@@ -47,6 +47,17 @@ pub(super) const PREFERRED_FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_U
 /// presenter samples as `R16`/`R16G16` planes.
 pub(super) const PREFERRED_FORMAT_10BIT: vk::Format =
     vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+/// The two-plane 8-bit 4:4:4 format (`VK_EXT_ycbcr_2plane_444_formats`, folded into
+/// Vulkan core and ash 0.38 as `G8_B8R8_2PLANE_444_UNORM`): the same constant FFmpeg's
+/// Vulkan pictures use (`vulkan_video::device::picture_format(false, true)`) and the
+/// presenter samples as full-resolution `R8`/`R8G8` planes. HEVC/AV1 4:4:4 sessions
+/// pick it when the probed profile says 4:4:4; true 3-plane 4:4:4 driver formats are
+/// never picked (the presenter has no third plane to sample them through).
+pub(super) const PREFERRED_FORMAT_444: vk::Format = vk::Format::G8_B8R8_2PLANE_444_UNORM;
+/// The two-plane 10-bit 4:4:4 format (`G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16`, the
+/// presenter-side `picture_format(true, true)` constant), sampled as `R16`/`R16G16`.
+pub(super) const PREFERRED_FORMAT_444_10BIT: vk::Format =
+    vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16;
 
 /// Cap on DPB slots an H.264/AV1 session opens with, below any driver's advertised
 /// maximum: distinct output images are `slots + 2`, and the presenter's texture wrap
@@ -246,9 +257,11 @@ fn align_coded_extent(
     Ok(aligned)
 }
 
-/// Whether `format` is the 10-bit two-plane 4:2:0 format ([`PREFERRED_FORMAT_10BIT`]).
+/// Whether `format` is a 10-bit two-plane format ([`PREFERRED_FORMAT_10BIT`] 4:2:0 or
+/// [`PREFERRED_FORMAT_444_10BIT`] 4:4:4): both store 10-bit samples in the high bits of
+/// 16-bit words, so the plane-0 staging helpers below treat them alike.
 pub(super) fn ten_bit_two_plane_format(format: vk::Format) -> bool {
-    format == PREFERRED_FORMAT_10BIT
+    format == PREFERRED_FORMAT_10BIT || format == PREFERRED_FORMAT_444_10BIT
 }
 
 /// Bytes per luma sample of a two-plane 4:2:0 picture of `format`'s depth (16-bit words,
@@ -4498,17 +4511,30 @@ unsafe fn probe_formats(
     }
 }
 
-/// The two-plane 4:2:0 format a probed `profile`'s depths require: both components at
-/// 8 bits take [`PREFERRED_FORMAT`], both at 10 bits [`PREFERRED_FORMAT_10BIT`]; any other
-/// pairing (including an empty depth flags word) has no sampler-visible format, so the
-/// probe refuses it as unsupported rather than picking a format the presenter cannot draw.
+/// The two-plane format a probed `profile`'s chroma and depths require: 4:2:0 at
+/// 8 bits takes [`PREFERRED_FORMAT`], at 10 bits [`PREFERRED_FORMAT_10BIT`]; 4:4:4
+/// takes the [`PREFERRED_FORMAT_444`] / [`PREFERRED_FORMAT_444_10BIT`] pair (the
+/// sessions build the profile's `chromaSubsampling` from the stream's chroma, so a
+/// 4:4:4 stream probes for — and only accepts — the 4:4:4 two-plane formats, never
+/// a 4:2:0 substitute). Every other chroma (4:2:2, mono, absent) and every other
+/// depth pairing (including an empty depth flags word) has no sampler-visible
+/// format, so the probe refuses it as unsupported rather than picking a format
+/// the presenter cannot draw.
 fn preferred_format_for_profile(profile: &vk::VideoProfileInfoKHR<'_>) -> Option<vk::Format> {
     let depth8 = vk::VideoComponentBitDepthFlagsKHR::TYPE_8;
     let depth10 = vk::VideoComponentBitDepthFlagsKHR::TYPE_10;
+    let (eight, ten) = if profile.chroma_subsampling == vk::VideoChromaSubsamplingFlagsKHR::TYPE_420
+    {
+        (PREFERRED_FORMAT, PREFERRED_FORMAT_10BIT)
+    } else if profile.chroma_subsampling == vk::VideoChromaSubsamplingFlagsKHR::TYPE_444 {
+        (PREFERRED_FORMAT_444, PREFERRED_FORMAT_444_10BIT)
+    } else {
+        return None;
+    };
     if profile.luma_bit_depth == depth8 && profile.chroma_bit_depth == depth8 {
-        Some(PREFERRED_FORMAT)
+        Some(eight)
     } else if profile.luma_bit_depth == depth10 && profile.chroma_bit_depth == depth10 {
-        Some(PREFERRED_FORMAT_10BIT)
+        Some(ten)
     } else {
         None
     }
@@ -5245,8 +5271,9 @@ mod tests {
 
     #[test]
     fn a_profiles_depths_pick_the_two_plane_format_of_that_depth() {
-        let profile = |luma, chroma| {
+        let profile = |luma, chroma, subsampling| {
             vk::VideoProfileInfoKHR::default()
+                .chroma_subsampling(subsampling)
                 .luma_bit_depth(luma)
                 .chroma_bit_depth(chroma)
         };
@@ -5254,25 +5281,55 @@ mod tests {
             vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
             vk::VideoComponentBitDepthFlagsKHR::TYPE_10,
         );
+        let c420 = vk::VideoChromaSubsamplingFlagsKHR::TYPE_420;
+        let c444 = vk::VideoChromaSubsamplingFlagsKHR::TYPE_444;
         assert!(
-            preferred_format_for_profile(&profile(d8, d8)) == Some(PREFERRED_FORMAT),
-            "8-bit profile -> 8-bit two-plane"
+            preferred_format_for_profile(&profile(d8, d8, c420)) == Some(PREFERRED_FORMAT),
+            "8-bit 4:2:0 profile -> 8-bit two-plane 4:2:0"
         );
         assert!(
-            preferred_format_for_profile(&profile(d10, d10)) == Some(PREFERRED_FORMAT_10BIT),
-            "10-bit profile -> 10-bit two-plane"
+            preferred_format_for_profile(&profile(d10, d10, c420)) == Some(PREFERRED_FORMAT_10BIT),
+            "10-bit 4:2:0 profile -> 10-bit two-plane 4:2:0"
         );
+        // 4:4:4 profiles pick the 4:4:4 two-plane pair, never a 4:2:0 substitute.
+        assert!(
+            preferred_format_for_profile(&profile(d8, d8, c444)) == Some(PREFERRED_FORMAT_444),
+            "8-bit 4:4:4 profile -> 8-bit two-plane 4:4:4"
+        );
+        assert!(
+            preferred_format_for_profile(&profile(d10, d10, c444))
+                == Some(PREFERRED_FORMAT_444_10BIT),
+            "10-bit 4:4:4 profile -> 10-bit two-plane 4:4:4"
+        );
+        // 4:2:2 (and absent chroma) has no presenter-visible format here.
+        let c422 = vk::VideoChromaSubsamplingFlagsKHR::TYPE_422;
+        let empty_chroma = vk::VideoChromaSubsamplingFlagsKHR::empty();
+        for subsampling in [c422, empty_chroma] {
+            for depth in [d8, d10] {
+                assert!(
+                    preferred_format_for_profile(&profile(depth, depth, subsampling)).is_none(),
+                    "chroma 0x{:x} picks no format",
+                    subsampling.as_raw()
+                );
+            }
+        }
         assert!(ten_bit_two_plane_format(PREFERRED_FORMAT_10BIT));
+        assert!(ten_bit_two_plane_format(PREFERRED_FORMAT_444_10BIT));
         assert!(!ten_bit_two_plane_format(PREFERRED_FORMAT));
+        assert!(!ten_bit_two_plane_format(PREFERRED_FORMAT_444));
         assert_eq!(plane0_bytes_per_sample(PREFERRED_FORMAT), 1);
         assert_eq!(plane0_bytes_per_sample(PREFERRED_FORMAT_10BIT), 2);
+        assert_eq!(plane0_bytes_per_sample(PREFERRED_FORMAT_444), 1);
+        assert_eq!(plane0_bytes_per_sample(PREFERRED_FORMAT_444_10BIT), 2);
         assert!(plane0_staging_format(PREFERRED_FORMAT) == vk::Format::R8_UNORM);
         assert!(plane0_staging_format(PREFERRED_FORMAT_10BIT) == vk::Format::R16_UNORM);
+        assert!(plane0_staging_format(PREFERRED_FORMAT_444) == vk::Format::R8_UNORM);
+        assert!(plane0_staging_format(PREFERRED_FORMAT_444_10BIT) == vk::Format::R16_UNORM);
         // Mixed or absent depths have no presenter-visible format.
         let empty = vk::VideoComponentBitDepthFlagsKHR::empty();
         for (luma, chroma) in [(d8, d10), (d10, d8), (empty, empty), (d10, empty)] {
             assert!(
-                preferred_format_for_profile(&profile(luma, chroma)).is_none(),
+                preferred_format_for_profile(&profile(luma, chroma, c420)).is_none(),
                 "mixed or absent depths pick no format"
             );
         }

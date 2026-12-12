@@ -8,10 +8,15 @@
 //!
 //! Supported subset (everything else refuses visibly, never silently): 8-bit
 //! 4:2:0 (the presenter samples the one two-plane `G8_B8R8_2PLANE_420_UNORM`
-//! image) and 10-bit 4:2:0 (the two-plane
+//! image), 10-bit 4:2:0 (the two-plane
 //! `G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16` image, sampled as `R16`/`R16G16`
-//! planes; 12-bit and non-4:2:0 chroma are refused here and at the rung
-//! predicate, not copied), one sequence per session (a sequence change is
+//! planes), and 8-/10-bit 4:4:4 at sequence profile 1 (the two-plane
+//! `G8_B8R8_2PLANE_444_UNORM` / `G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16`
+//! images, sampled as full-resolution planes; the probed profile carries
+//! `TYPE_444` so the caps query only answers with 4:4:4 formats, and a driver
+//! offering only 3-plane 4:4:4 refuses visibly at the format pick). 12-bit,
+//! mono, 4:2:2 and profile 2 refuse here and at the rung predicate, not
+//! copied. One sequence per session (a sequence change is
 //! `BadParams`),
 //! distinct output images only. `show_existing_frame` pictures carry no tile
 //! data and the std picture info has no show flag, so they are not submitted:
@@ -250,20 +255,22 @@ fn unsupported<T>(why: impl Into<String>) -> Result<T> {
     Err(VkAv1DecodeError::Unsupported(why.into()))
 }
 
-/// The session-parameter checks every open runs first: 8- or 10-bit 4:2:0 (the
-/// presenter samples the two-plane image of that depth; 12-bit and non-420
-/// chroma are refused, never copied), a usable coded extent, a std-mappable
-/// profile, and no frame-id numbers (`expectedFrameId` is not exposed by cros â€”
-/// module header).
+/// The session-parameter checks every open runs first: 8- or 10-bit 4:2:0
+/// (the presenter samples the two-plane image of that depth) or 8-/10-bit
+/// 4:4:4 at sequence profile 1 (`subsampling_x == subsampling_y == 0`; the
+/// presenter samples the two-plane 4:4:4 image of that depth), a usable
+/// coded extent, a std-mappable profile, and no frame-id numbers
+/// (`expectedFrameId` is not exposed by cros â€” module header). 12-bit, mono,
+/// 4:2:2, profile-2 and 4:4:4 outside profile 1 are refused, never copied.
 fn open_params(params: &Av1SeqParams) -> Result<(vk::Extent2D, u32)> {
-    if !matches!(params.bit_depth, 8 | 10)
-        || params.mono_chrome
-        || !params.chroma_subsampling_x
-        || !params.chroma_subsampling_y
-    {
+    let is_420 = params.chroma_subsampling_x && params.chroma_subsampling_y;
+    let is_444 =
+        params.seq_profile == 1 && !params.chroma_subsampling_x && !params.chroma_subsampling_y;
+    if !matches!(params.bit_depth, 8 | 10) || params.mono_chrome || !(is_420 || is_444) {
         return bad(
-            "only 8- or 10-bit 4:2:0 AV1 opens in the native Vulkan session \
-             (12-bit and non-420 chroma are refused here)",
+            "only 8- or 10-bit 4:2:0 AV1 (any profile) and 8-/10-bit 4:4:4 AV1 \
+             profile 1 open in the native Vulkan session (12-bit, mono, 4:2:2, \
+             profile 2 and other 4:4:4 are refused here)",
         );
     }
     if params.seq_profile > 2 {
@@ -971,7 +978,10 @@ impl OwnedStdAv1Picture {
 }
 
 /// The `VkVideoProfileInfoKHR` (+ usage-hints and AV1 chain) for `params`:
-/// 4:2:0, the sequence depths (8 or 10 bits), the sequence profile.
+/// the sequence chroma (4:2:0, or 4:4:4 when neither subsampling flag is set
+/// — the caps/format queries then only answer with 4:4:4 formats, and the
+/// shared pick requires the two-plane 4:4:4 format of it), the sequence
+/// depths (8 or 10 bits), the sequence profile.
 /// `film_grain_support` follows the sequence flag (the probe then refuses
 /// devices that cannot apply grain). Returns the usage-hints struct alongside
 /// so every caller keeps the whole chain alive: chain them (then the usage
@@ -996,13 +1006,23 @@ fn video_profile_av1(
         8 => vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
         10 => vk::VideoComponentBitDepthFlagsKHR::TYPE_10,
         _ => {
-            return bad("only 8- or 10-bit 4:2:0 AV1 opens in the native Vulkan session");
+            return bad("only 8- or 10-bit 4:2:0/4:4:4 AV1 opens in the native Vulkan session");
         }
+    };
+    let subsampling = if params.chroma_subsampling_x && params.chroma_subsampling_y {
+        vk::VideoChromaSubsamplingFlagsKHR::TYPE_420
+    } else if !params.chroma_subsampling_x && !params.chroma_subsampling_y {
+        vk::VideoChromaSubsamplingFlagsKHR::TYPE_444
+    } else {
+        return bad(
+            "only 4:2:0 or 4:4:4 AV1 opens in the native Vulkan session \
+             (4:2:2 is refused here)",
+        );
     };
     Ok((
         vk::VideoProfileInfoKHR::default()
             .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_AV1)
-            .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+            .chroma_subsampling(subsampling)
             .luma_bit_depth(depth)
             .chroma_bit_depth(depth),
         vk::VideoDecodeUsageInfoKHR::default()
@@ -3964,6 +3984,57 @@ mod tests {
         crate::mp4::read(AV1_PROFILE0_10BIT_CLIP).unwrap().samples
     }
 
+    /// The 8-bit Profile 1 (4:4:4) fixture, shared with the D3D12 packed-4:4:4
+    /// wave (ffprobe reports profile High / `yuv444p`).
+    const AV1_PROFILE1_CLIP: &[u8] = include_bytes!("../../tests/fixtures/av1-profile1.mp4");
+    /// The 10-bit Profile 1 (4:4:4) fixture (`yuv444p10le`).
+    const AV1_PROFILE1_10BIT_CLIP: &[u8] =
+        include_bytes!("../../tests/fixtures/av1-profile1-10bit.mp4");
+
+    fn clip_profile1_samples(ten_bit: bool) -> Vec<Vec<u8>> {
+        let clip = if ten_bit {
+            AV1_PROFILE1_10BIT_CLIP
+        } else {
+            AV1_PROFILE1_CLIP
+        };
+        crate::mp4::read(clip).unwrap().samples
+    }
+
+    /// The Profile 1 fixtures parse as 4:4:4 at their depths and admit at the
+    /// session-open checks: the CPU half of the ignored Vulkan 4:4:4 gates
+    /// below, run everywhere so a stale fixture fails fast.
+    #[test]
+    fn av1_profile1_fixtures_parse_as_444_and_admit() {
+        for ten_bit in [false, true] {
+            let samples = clip_profile1_samples(ten_bit);
+            let mut parser = Av1Parser::new();
+            let info = parser
+                .parse_access_unit(&samples[0])
+                .expect("first AU parses");
+            assert_eq!(info.params.seq_profile, 1, "Profile 1 fixture");
+            assert_eq!(
+                info.params.bit_depth == 10,
+                ten_bit,
+                "Profile 1 fixture depth"
+            );
+            assert!(
+                !info.params.mono_chrome
+                    && !info.params.chroma_subsampling_x
+                    && !info.params.chroma_subsampling_y,
+                "AV1 Profile 1 fixture is 4:4:4"
+            );
+            assert!(
+                open_params(&info.params).is_ok(),
+                "AV1 Profile 1 4:4:4 admits at session open"
+            );
+            let (profile, _, _) = video_profile_av1(&info.params).unwrap();
+            assert!(
+                profile.chroma_subsampling == vk::VideoChromaSubsamplingFlagsKHR::TYPE_444,
+                "probed profile is 4:4:4"
+            );
+        }
+    }
+
     /// A Vulkan 10-bit plane-0 copy (`copy_plane0_to_host`, samples in the high bits of
     /// each 16-bit word) reduced to true 10-bit codes packed little-endian — the same
     /// code values a low-bits `yuv420p10le` software plane holds. `>> 6` is exact for a
@@ -5024,6 +5095,74 @@ mod tests {
     }
 
     #[test]
+    fn av1_444_admits_profile1_only_and_profiles_444() {
+        let (_au, info) = first_picture();
+        // (seq_profile, subsampling_x, subsampling_y, bit_depth, mono) -> opens
+        let case = |profile: u8, sub_x: bool, sub_y: bool, depth: u32, mono: bool| {
+            let mut params = info.params.clone();
+            params.seq_profile = profile;
+            params.chroma_subsampling_x = sub_x;
+            params.chroma_subsampling_y = sub_y;
+            params.bit_depth = depth;
+            params.mono_chrome = mono;
+            params
+        };
+        for params in [
+            case(0, true, true, 8, false),
+            case(0, true, true, 10, false),
+            case(1, false, false, 8, false),
+            case(1, false, false, 10, false),
+        ] {
+            assert!(
+                open_params(&params).is_ok(),
+                "profile {} subsampling {}/{} depth {} opens",
+                params.seq_profile,
+                params.chroma_subsampling_x,
+                params.chroma_subsampling_y,
+                params.bit_depth
+            );
+        }
+        for params in [
+            case(0, false, false, 8, false),  // 4:4:4 outside profile 1
+            case(2, false, false, 10, false), // profile 2
+            case(1, false, true, 8, false),   // 4:2:2
+            case(1, false, false, 12, false), // 12-bit 4:4:4
+            case(0, true, true, 12, false),   // 12-bit 4:2:0
+            case(0, true, true, 8, true),     // mono
+        ] {
+            assert!(
+                matches!(open_params(&params), Err(VkAv1DecodeError::BadParams(_))),
+                "profile {} subsampling {}/{} depth {} mono {} refuses",
+                params.seq_profile,
+                params.chroma_subsampling_x,
+                params.chroma_subsampling_y,
+                params.bit_depth,
+                params.mono_chrome
+            );
+        }
+        // The probed profile carries TYPE_444 for profile-1 4:4:4 so the caps
+        // query answers only with 4:4:4 formats; 4:2:2 has no profile here.
+        let (profile444, _, _) = video_profile_av1(&case(1, false, false, 8, false)).unwrap();
+        assert!(profile444.chroma_subsampling == vk::VideoChromaSubsamplingFlagsKHR::TYPE_444);
+        let (profile420, _, _) = video_profile_av1(&case(0, true, true, 8, false)).unwrap();
+        assert!(profile420.chroma_subsampling == vk::VideoChromaSubsamplingFlagsKHR::TYPE_420);
+        assert!(
+            video_profile_av1(&case(1, false, true, 8, false)).is_err(),
+            "4:2:2 has no probed profile here"
+        );
+        // The session identity check is full `Av1SeqParams` equality
+        // (`info.params != self.seq_params` in `decode_picture`), which
+        // carries profile/subsampling/depth: a 420 -> 444 switch under the
+        // same sequence names a parameter change, never decodes against the
+        // open-time 4:2:0 prober.
+        assert_ne!(
+            case(1, true, true, 8, false),
+            case(1, false, false, 8, false),
+            "420 -> 444 at profile 1 changes the session identity"
+        );
+    }
+
+    #[test]
     fn refusals_name_the_unmirrored_or_unrepresentable_field() {
         let (_au, info) = first_picture();
 
@@ -5310,6 +5449,143 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Shared body of the Profile 1 (4:4:4) gates below: decode the fixture
+    /// natively, assert the session opened the two-plane 4:4:4 output of the
+    /// fixture's depth (never a 4:2:0 format), hash plane 0 of shown pictures
+    /// in display (order-hint) order, and compare against the software FFmpeg
+    /// path's luma (`ffmpeg_luma_hashes` at 8-bit, code-reduced
+    /// `ffmpeg_luma10_hashes` at 10-bit). A device without video decode
+    /// reports its caps and returns. NEVER RUN HERE: this host is banned from
+    /// Vulkan decode execution.
+    fn run_av1_profile1_gate(ten_bit: bool) {
+        use sha2::{Digest, Sha256};
+        let samples = clip_profile1_samples(ten_bit);
+        let mut parser = Av1Parser::new();
+        let first = parser
+            .parse_access_unit(&samples[0])
+            .expect("first AU parses");
+        let params = first.params.clone();
+        assert_eq!(params.seq_profile, 1, "Profile 1 fixture");
+        assert_eq!(params.bit_depth == 10, ten_bit, "fixture depth");
+        assert!(
+            !params.chroma_subsampling_x && !params.chroma_subsampling_y,
+            "Profile 1 fixture is 4:4:4"
+        );
+        let mut session = match Session::open(&params, 8 << 20) {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!(
+                    "vk_decode_av1 Profile1{} gate: UNSUPPORTED here: {error}",
+                    if ten_bit { "-10" } else { "" }
+                );
+                return;
+            }
+        };
+        let expected = if ten_bit {
+            vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16
+        } else {
+            vk::Format::G8_B8R8_2PLANE_444_UNORM
+        };
+        assert_eq!(
+            session.output_format.as_raw(),
+            expected.as_raw(),
+            "a Profile 1 session opens the two-plane 4:4:4 output of its depth, never 4:2:0"
+        );
+        eprintln!(
+            "vk_decode_av1 Profile1 gate: mode={} dpb_format={} output_format={}",
+            session.mode(),
+            session.format.as_raw(),
+            session.output_format.as_raw()
+        );
+        const HASHED: usize = 5;
+        let mut vk_hint_hashes: Vec<(u32, String)> = Vec::new();
+        let mut parser = Av1Parser::new();
+        for (index, au) in samples.iter().take(30).enumerate() {
+            let pictures = parser
+                .parse_access_unit_multi(au)
+                .unwrap_or_else(|e| panic!("AU {index}: {e}"));
+            for info in &pictures {
+                let decoded = session
+                    .decode_picture(au, info)
+                    .unwrap_or_else(|e| panic!("native decode AU {index}: {e}"));
+                if picture_is_shown(info) {
+                    let plane = session
+                        .copy_plane0_to_host(decoded.output_image)
+                        .unwrap_or_else(|e| panic!("plane copy AU {index}: {e}"));
+                    let sample_bytes = plane0_bytes_per_sample(session.output_format);
+                    assert_eq!(
+                        plane.len(),
+                        (params.max_frame_width * params.max_frame_height) as usize * sample_bytes,
+                        "tight display luma rows ({sample_bytes} bytes/sample)"
+                    );
+                    let digest = if ten_bit {
+                        Sha256::digest(vk10_luma_code_bytes(&plane))
+                    } else {
+                        Sha256::digest(&plane)
+                    };
+                    vk_hint_hashes.push((info.frame.order_hint, format!("{digest:x}")));
+                }
+            }
+        }
+        let vk_hashes = display_order_hashes(&vk_hint_hashes, HASHED);
+        assert_eq!(
+            vk_hashes.len(),
+            HASHED,
+            "first pictures hashed (decode order): {vk_hint_hashes:?}"
+        );
+        let ffmpeg_hashes = if ten_bit {
+            ffmpeg_luma10_hashes(
+                &samples,
+                HASHED,
+                params.max_frame_width,
+                params.max_frame_height,
+            )
+        } else {
+            ffmpeg_luma_hashes(
+                &samples,
+                HASHED,
+                params.max_frame_width,
+                params.max_frame_height,
+            )
+        };
+        match ffmpeg_hashes {
+            Some(ffmpeg_hashes) => {
+                eprintln!("vk_decode_av1 Profile1 gate: native hashes  {vk_hashes:?}");
+                eprintln!("vk_decode_av1 Profile1 gate: ffmpeg hashes  {ffmpeg_hashes:?}");
+                assert_eq!(vk_hashes, ffmpeg_hashes, "luma must match FFmpeg exactly");
+            }
+            None => {
+                eprintln!(
+                    "vk_decode_av1 Profile1 gate: no FFmpeg luma reference available here; \
+                     native hashes (stability across runs not compared): {vk_hashes:?}"
+                );
+            }
+        }
+    }
+
+    /// The 8-bit Profile 1 gate (see `run_av1_profile1_gate`): the session
+    /// must lease `G8_B8R8_2PLANE_444_UNORM` and plane-0 hashes must match
+    /// FFmpeg's software `yuv444p` luma exactly. Presenter sampling of the
+    /// 4:4:4 image is not gate-verified here (decode-to-output readback only).
+    #[test]
+    #[ignore = "needs a GPU with VK_KHR_video_decode_queue + VK_KHR_video_decode_av1 \
+                (8-bit 4:4:4); run with --ignored --nocapture on a suitable host \
+                (never the banned one)"]
+    fn vk_decode_av1_profile1_clip_luma_matches_ffmpeg() {
+        run_av1_profile1_gate(false);
+    }
+
+    /// The 10-bit Profile 1 gate (see `run_av1_profile1_gate`): the session
+    /// must lease `G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16` and true 10-bit
+    /// luma codes must match FFmpeg's software `yuv444p10le` plane exactly.
+    #[test]
+    #[ignore = "needs a GPU with VK_KHR_video_decode_queue + VK_KHR_video_decode_av1 \
+                (10-bit 4:4:4); run with --ignored --nocapture on a suitable host \
+                (never the banned one)"]
+    fn vk_decode_av1_profile1_10bit_clip_luma10_matches_ffmpeg() {
+        run_av1_profile1_gate(true);
     }
 
     /// DIAGNOSTIC (temporary probe, kept ignored with its test below): shared
@@ -5961,7 +6237,9 @@ mod tests {
                                 return None;
                             }
                             let high_bits = match info.kind {
-                                crate::media::FRAME_YUV420P10 => false,
+                                crate::media::FRAME_YUV420P10 | crate::media::FRAME_YUV444P10 => {
+                                    false
+                                }
                                 crate::media::FRAME_P010 => true,
                                 _ => return None,
                             };
@@ -7596,10 +7874,10 @@ mod tests {
     /// of the first `count` software-decoded pictures, reduced to true 10-bit codes
     /// packed little-endian — the representation `vk10_luma_code_bytes` produces from
     /// the Vulkan copy, so the Profile 0 gate compares codes, not stored layouts. The
-    /// software plane's layout is read from its frame kind: `FRAME_YUV420P10` samples
-    /// sit in the low bits, `FRAME_P010` samples in the high bits; any other kind, or a
-    /// non-10-bit frame, yields `None` (no usable reference) rather than a hash over
-    /// the wrong plane.
+    /// software plane's layout is read from its frame kind: `FRAME_YUV420P10` and
+    /// `FRAME_YUV444P10` samples sit in the low bits, `FRAME_P010` samples in the
+    /// high bits; any other kind, or a non-10-bit frame, yields `None` (no usable
+    /// reference) rather than a hash over the wrong plane.
     fn ffmpeg_luma10_hashes(
         samples: &[Vec<u8>],
         count: usize,
@@ -7638,7 +7916,9 @@ mod tests {
                                 return None;
                             }
                             let high_bits = match info.kind {
-                                crate::media::FRAME_YUV420P10 => false,
+                                crate::media::FRAME_YUV420P10 | crate::media::FRAME_YUV444P10 => {
+                                    false
+                                }
                                 crate::media::FRAME_P010 => true,
                                 _ => return None,
                             };
