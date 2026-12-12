@@ -97,6 +97,43 @@ impl ImportDevice {
         Ok(())
     }
 
+    /// `modifier`'s memory-plane count and tiling features for `format`, from the driver's
+    /// modifier list for the format; none when it lists no such modifier (`modifier_layer_import`).
+    fn modifier_properties(&self, format: vk::Format, modifier: u64) -> Option<vk::DrmFormatModifierPropertiesEXT> {
+        // SAFETY: `self.instance` and `self.physical_device` are valid Vulkan handles.
+        unsafe {
+            let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+            let mut properties = vk::FormatProperties2::default().push_next(&mut list);
+            self.instance.get_physical_device_format_properties2(self.physical_device, format, &mut properties);
+            let count = list.drm_format_modifier_count as usize;
+            if count == 0 {
+                return None;
+            }
+            let mut modifiers = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
+            let mut list = vk::DrmFormatModifierPropertiesListEXT::default().drm_format_modifier_properties(&mut modifiers);
+            let mut properties = vk::FormatProperties2::default().push_next(&mut list);
+            self.instance.get_physical_device_format_properties2(self.physical_device, format, &mut properties);
+            modifiers.into_iter().find(|properties| properties.drm_format_modifier == modifier)
+        }
+    }
+
+    /// How a layer in `format` with `modifier` may be imported (`dmabuf::modifier_layer_import`):
+    /// the descriptor's modifier matched exactly against the driver's list for the format.
+    fn modifier_plan(&self, format: vk::Format, modifier: u64, want_sampled: bool) -> Result<dmabuf::LayerImport, String> {
+        let properties = self.modifier_properties(format, modifier);
+        let (plane_count, features) = match &properties {
+            Some(properties) => (Some(properties.drm_format_modifier_plane_count), properties.drm_format_modifier_tiling_features),
+            None => (None, vk::FormatFeatureFlags::empty()),
+        };
+        dmabuf::modifier_layer_import(
+            modifier,
+            plane_count,
+            features.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
+            features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            want_sampled,
+        )
+    }
+
     /// Waits up to `COPY_WAIT` for each of `frame`'s semaphores to reach its value, the last
     /// copy's signal: then the GPU no longer reads its images.
     unsafe fn wait(&self, frame: &FrameNow) -> bool {
@@ -179,7 +216,9 @@ impl CachedImport {
             } else {
                 (import_layers(descriptor, ten_bit)?, 2usize)
             };
-            // Sampled in place only for 4:2:0 when the driver takes every layer with that usage:
+            // Sampled in place only for 4:2:0 when the driver takes every layer with that usage
+            // and lists its modifier for the format with the sampled tiling feature
+            // (`modifier_plan`, which also never samples an Intel-tiled surface in place):
             // a surface it does not (and all interleaved 4:4:4 surfaces) is copied from.
             let sampled = !interleaved
                 && sample
@@ -189,6 +228,7 @@ impl CachedImport {
                         && vulkan
                             .check_importable(format, modifier, vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED)
                             .is_ok()
+                        && vulkan.modifier_plan(format, modifier, true).is_ok_and(|plan| plan == dmabuf::LayerImport::Sample)
                 });
             let usage = if sampled {
                 vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED
@@ -216,6 +256,10 @@ impl CachedImport {
                 if modifier == DRM_FORMAT_MOD_INVALID {
                     return Err(format!("the driver named no DRM format modifier for layer {index}"));
                 }
+                // Exact-match against the driver's modifier list: unlisted, auxiliary-plane or
+                // non-transferable modifiers are refused here (visible in the log, then FFmpeg
+                // maps the picture) instead of becoming an image that reads as garbage.
+                vulkan.modifier_plan(format, modifier, false).map_err(|why| format!("layer {index}: {why}"))?;
                 vulkan.check_importable(format, modifier, vk::ImageUsageFlags::TRANSFER_SRC)?;
                 let (w, h) = layer_extent(index, width, height);
                 let layouts = [layout];

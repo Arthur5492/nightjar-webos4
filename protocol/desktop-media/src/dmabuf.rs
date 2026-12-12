@@ -114,6 +114,68 @@ pub fn layer_attributes(descriptor: &Descriptor, index: usize, width: u32, heigh
     LayerAttributes { values, len: len + 1 }
 }
 
+/// How one exported layer may enter Vulkan (`vulkan_video::imports`): copied into the
+/// presenter's planes, or sampled where the decoder wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerImport {
+    Copy,
+    Sample,
+}
+
+/// Whether a layer exported in `modifier` may be imported as a Vulkan explicit-modifier
+/// image, and whether in place: `plane_count` is the modifier's memory-plane count for the
+/// layer's Vulkan format (`VkDrmFormatModifierPropertiesEXT`), none when the driver does
+/// not list the modifier for that format; `transfer_src` and `sampled_image` are its tiling
+/// features. A separate-layer descriptor carries one plane's layout, so a modifier with
+/// more memory planes (an auxiliary/CCS plane) cannot be described from it and is refused
+/// (the caller falls back visibly). Sampling in place is taken only where verified: an
+/// Intel-tiled surface (vendor 1, any non-linear token: Y-tile, Tile4) is copied instead,
+/// because the mapped-VAAPI picture test on ANV/iHD reads black and sampled-in-place is
+/// the one presenter route FFmpeg's own mapped frames never take (they are copied).
+pub fn modifier_layer_import(modifier: u64, plane_count: Option<u32>, transfer_src: bool, sampled_image: bool, want_sampled: bool) -> Result<LayerImport, String> {
+    if modifier == DRM_FORMAT_MOD_INVALID {
+        return Err("the driver named no DRM format modifier for the layer".into());
+    }
+    match plane_count {
+        None => Err(format!("the driver does not list modifier {modifier:#x} for the layer's Vulkan format")),
+        Some(1) => {
+            if !transfer_src {
+                return Err(format!("the driver does not transfer from modifier {modifier:#x} images"));
+            }
+            let intel_tiled = modifier != 0 && modifier >> 56 == 1;
+            Ok(if want_sampled && sampled_image && !intel_tiled { LayerImport::Sample } else { LayerImport::Copy })
+        }
+        Some(planes) => Err(format!("modifier {modifier:#x} has {planes} memory planes, but a separate-layer descriptor carries one plane's layout")),
+    }
+}
+
+#[cfg(test)]
+mod modifier_import_tests {
+    use super::*;
+
+    /// `I915_FORMAT_MOD_Y_TILED` (`fourcc_mod_code(INTEL, 2)`).
+    const INTEL_Y_TILED: u64 = (1 << 56) | 2;
+    /// An AMD-vendor tiled modifier (vendor 2).
+    const AMD_TILED: u64 = (2 << 56) | 0x8020;
+
+    #[test]
+    fn modifier_layer_import_refuses_what_a_separate_layer_cannot_describe() {
+        assert!(modifier_layer_import(DRM_FORMAT_MOD_INVALID, Some(1), true, true, true).is_err(), "no modifier named");
+        assert!(modifier_layer_import(INTEL_Y_TILED, None, true, true, true).is_err(), "modifier not listed for the format");
+        assert!(modifier_layer_import(INTEL_Y_TILED, Some(2), true, true, false).is_err(), "auxiliary plane with no layout in the descriptor");
+        assert!(modifier_layer_import(0, Some(1), false, true, false).is_err(), "no transfer out of the image");
+    }
+
+    #[test]
+    fn modifier_layer_import_samples_only_where_verified() {
+        assert_eq!(modifier_layer_import(0, Some(1), true, true, true).unwrap(), LayerImport::Sample, "linear, sampled, wanted");
+        assert_eq!(modifier_layer_import(INTEL_Y_TILED, Some(1), true, true, true).unwrap(), LayerImport::Copy, "Intel-tiled on ANV/iHD: copied, never sampled in place");
+        assert_eq!(modifier_layer_import(AMD_TILED, Some(1), true, true, true).unwrap(), LayerImport::Sample, "AMD-tiled: sampled as before");
+        assert_eq!(modifier_layer_import(0, Some(1), true, false, true).unwrap(), LayerImport::Copy, "the driver does not sample it");
+        assert_eq!(modifier_layer_import(0, Some(1), true, true, false).unwrap(), LayerImport::Copy, "the caller does not want sampling");
+    }
+}
+
 fn fourcc_name(code: u32) -> String {
     let bytes = code.to_le_bytes();
     if bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
