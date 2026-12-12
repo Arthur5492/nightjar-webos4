@@ -5,15 +5,16 @@ use crate::native_decode::Codec;
 use nightjar_core::sdp::{COLORSPACE_REC_709, VIDEO_FORMAT_H264, VIDEO_FORMAT_H265};
 use nightjar_core::video::{FrameType, VideoConfig, VideoEvent, VideoReceiver};
 
-const FRAMES: usize = 24;
+const GOP: usize = 24;
+const FRAMES: usize = GOP * 2;
 
 /// Feed the first IDR and following inter frames as single-block host packets without parity.
 /// This builds genuine padded Frames, with the same parameter-set handling as a live stream.
 fn clip_frames(format: u32, bytes: &[u8]) -> Vec<Frame> {
-    // The bundled HEVC clip carries a 2.5 KiB parameter-set/SEI prefix. As on the host,
-    // include the IDR NAL header in the first packet so the receiver can identify it.
-    const PAYLOAD: usize = 4096 - 16;
+    // The bundled HEVC prefix SEI spans packets, so the IDR arrives in a later packet.
+    const PAYLOAD: usize = 1024 - 16;
     let clip = crate::mp4::read(bytes).expect("bundled clip");
+    assert_eq!(clip.samples.len(), GOP);
     let mut receiver = VideoReceiver::new(VideoConfig {
         format,
         packet_size: PAYLOAD + 16,
@@ -27,9 +28,9 @@ fn clip_frames(format: u32, bytes: &[u8]) -> Vec<Frame> {
     });
     let mut sequence = 0u32;
     let mut events = Vec::new();
-    for (index, sample) in clip.samples.iter().take(FRAMES).enumerate() {
+    for (index, sample) in clip.samples.iter().cycle().take(FRAMES).enumerate() {
         let number = index as u32 + 1;
-        let mut data = vec![1, 0, 0, if index == 0 { 2 } else { 1 }];
+        let mut data = vec![1, 0, 0, if index % GOP == 0 { 2 } else { 1 }];
         let last = (sample.len() + 7) % PAYLOAD + 1;
         data.extend_from_slice(&(last as u16).to_le_bytes());
         data.extend_from_slice(&[0, 0]);
@@ -59,12 +60,14 @@ fn clip_frames(format: u32, bytes: &[u8]) -> Vec<Frame> {
         })
         .collect();
     assert_eq!(frames.len(), FRAMES);
-    assert_eq!(frames[0].frame_type, FrameType::Idr);
-    assert!(
-        frames[1..]
-            .iter()
-            .all(|frame| frame.frame_type == FrameType::P)
-    );
+    for gop in frames.chunks_exact(GOP) {
+        assert_eq!(gop[0].frame_type, FrameType::Idr);
+        assert!(
+            gop[1..]
+                .iter()
+                .all(|frame| frame.frame_type == FrameType::P)
+        );
+    }
     frames
 }
 

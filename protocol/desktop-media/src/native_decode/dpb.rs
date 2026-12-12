@@ -221,6 +221,18 @@ impl Dpb {
             // long_term_reference_flag is set, else 0.
             self.max_long_term_frame_idx_plus1 =
                 u32::from(info.ref_marking.long_term_reference_flag);
+        } else if info.is_reference
+            && !info.ref_marking.adaptive
+            && self
+                .slots
+                .iter()
+                .filter(|s| s.state == SlotState::LongTerm)
+                .count()
+                >= self.max_num_ref_frames
+        {
+            // Sliding-window marking cannot evict a long-term picture. Do not let
+            // the extra decode slot turn into an extra reference on a bad stream.
+            return Err(DpbError::Exhausted);
         }
         let protected = self.protected_slots(info);
         let index = self.allocate(info, &protected)?;
@@ -257,18 +269,26 @@ impl Dpb {
         Ok(index)
     }
 
-    /// Short-term reference slots as list entries, in slot order.
-    fn short_term_refs(&self) -> Vec<RefFrame> {
+    /// All active reference pictures before slice-list truncation, in slot order.
+    /// Hardware may need a retained reference again even if this slice skips it.
+    pub(super) fn references(&self) -> impl Iterator<Item = RefFrame> + '_ {
         self.slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.state == SlotState::ShortTerm)
+            .filter(|(_, s)| matches!(s.state, SlotState::ShortTerm | SlotState::LongTerm))
             .map(|(slot, s)| RefFrame {
                 slot,
                 frame_num: s.frame_num,
                 poc: s.poc,
-                long_term_frame_idx: None,
+                long_term_frame_idx: (s.state == SlotState::LongTerm)
+                    .then_some(s.long_term_frame_idx),
             })
+    }
+
+    /// Short-term reference slots as list entries, in slot order.
+    fn short_term_refs(&self) -> Vec<RefFrame> {
+        self.references()
+            .filter(|r| r.long_term_frame_idx.is_none())
             .collect()
     }
 
@@ -276,16 +296,8 @@ impl Dpb {
     /// long-term frame index for frame pictures, §8.2.4.2.1/.3).
     fn long_term_refs(&self) -> Vec<RefFrame> {
         let mut refs: Vec<RefFrame> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.state == SlotState::LongTerm)
-            .map(|(slot, s)| RefFrame {
-                slot,
-                frame_num: s.frame_num,
-                poc: s.poc,
-                long_term_frame_idx: Some(s.long_term_frame_idx),
-            })
+            .references()
+            .filter(|r| r.long_term_frame_idx.is_some())
             .collect();
         refs.sort_by_key(|r| r.long_term_frame_idx);
         refs
@@ -683,6 +695,41 @@ mod tests {
         assert_eq!(Dpb::new(0, 16).capacity(), 1, "at least one slot");
         assert_eq!(Dpb::new(3, 16).capacity(), 3);
         assert_eq!(Dpb::new(99, 16).capacity(), MAX_DPB_SLOTS, "sane bound");
+        assert_eq!(Dpb::with_decode_slot(99, 16).capacity(), MAX_DPB_SLOTS + 1);
+    }
+
+    #[test]
+    fn decode_slot_keeps_the_only_reference_until_the_current_picture_replaces_it() {
+        let mut dpb = Dpb::with_decode_slot(1, 16);
+        let mut first = info(0, 0);
+        first.is_idr = true;
+        let mut previous = dpb.apply_picture(&first).unwrap();
+        for number in 1..24 {
+            let next = info(number % 16, number as i32 * 2);
+            let refs = dpb.default_ref_lists_for(&next);
+            assert_eq!(refs.l0[0].slot, previous);
+            let target = dpb.apply_picture(&next).unwrap();
+            assert_ne!(target, previous, "must not overwrite the source");
+            assert_eq!(dpb.len(), 1, "SPS permits only one reference");
+            assert_eq!(dpb.slot_of(next.frame_num), Some(target));
+            previous = target;
+        }
+    }
+
+    #[test]
+    fn decode_slot_preserves_long_term_pictures_within_the_sps_limit() {
+        let mut dpb = Dpb::with_decode_slot(2, 16);
+        dpb.apply_picture(&info(0, 0)).unwrap();
+        assert!(dpb.mark_long_term(0, 0));
+        dpb.apply_picture(&info(1, 2)).unwrap();
+        let mut next = info(2, 4);
+        next.num_ref_idx_l0_active = 2;
+        dpb.apply_picture(&next).unwrap();
+        assert!(dpb.is_long_term_pinned(0));
+        assert_eq!(dpb.slot_of(1), None, "expired short-term reference");
+        assert!(dpb.mark_long_term(2, 1));
+        assert_eq!(dpb.apply_picture(&info(3, 6)), Err(DpbError::Exhausted));
+        assert_eq!(dpb.len(), 2);
     }
 
     #[test]

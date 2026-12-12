@@ -13,14 +13,13 @@
 //! `#[repr(C)]` structs below are checked in
 //! from the libva headers (`va/va.h`, `va/va_dec_hevc.h`, `va/va_drmcommon.h` at
 //! intel/libva master, fetched for this module) with their sizes asserted in tests.
-//! Nothing here has been run against a real VA-API driver: the GPU gate is the
-//! ignored test at the bottom of the Linux module, to run on a Linux host with a
-//! render node (the NUC) — do not claim GPU verification from this module landing.
+//! The ignored GPU tests here and in `stream::pipeline::vaapi_submit_tests` require
+//! a Linux host with a VA-API render node.
 //!
 //! Session semantics the pipeline rung (`stream::pipeline::vaapi_direct`) relies on:
 //! decode is synchronous per access unit (no queue/FIFO attribution like V4L2's), a
 //! lease keeps its surface out of the pool until it drops, and the surface pool is
-//! sized like the V4L2 capture ring (`max_refs + 2` clamped 4..=16). The driver owns
+//! sized for references, a decode target and display slack. The driver owns
 //! picture references through the picture-parameter buffers: every decode names the
 //! current DPB contents (our surface pool's occupied reference slots) and the active
 //! reference lists, in VA-API's stateless shape. `flush` destroys and recreates the
@@ -43,6 +42,7 @@
 
 use std::fmt;
 
+use super::dpb::{Dpb, MAX_DPB_SLOTS, RefFrame};
 use super::types::{Codec, CodecParams, HevcParams, HevcPictureInfo, PictureInfo, SliceKind};
 use super::v4l2_decode::capture_buffer_count;
 
@@ -659,8 +659,8 @@ impl Default for VaIqMatrixHevc {
 // ---- pure picture-entry helpers ----
 
 /// One H.264 DPB entry the builders consume: a pool surface plus its identity
-/// (`frame_idx` is the DPB index VA carries in `VAPictureH264`, here the surface's
-/// pool slot), field POCs and reference flags as the session computed them.
+/// (`frame_idx` is the frame number or long-term index), field POCs and reference
+/// flags as the session computed them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VaRefH264 {
     pub surface: u32,
@@ -775,6 +775,16 @@ pub struct VaSessionParams {
     )
 )]
 impl VaSessionParams {
+    fn surface_count(self) -> usize {
+        if self.codec == Codec::H264 {
+            // Even the largest legal DPB needs a distinct decode target and room
+            // for a retained presenter lease beyond the 16 reference pictures.
+            (self.max_num_ref_frames as usize).clamp(2, MAX_DPB_SLOTS) + 2
+        } else {
+            surface_pool_count(self.max_num_ref_frames) as usize
+        }
+    }
+
     /// From H.264 parser parameters (`PictureInfo::params`).
     pub fn h264(params: &CodecParams) -> Result<Self> {
         if params.codec != Codec::H264 {
@@ -975,16 +985,105 @@ impl SurfacePool {
             })
             .collect()
     }
-
-    /// The occupied slot holding `poc` (the most recent when POCs repeat), if any.
-    pub fn slot_of_poc(&self, poc: i32) -> Option<usize> {
-        self.slots
-            .iter()
-            .position(|slot| slot.entry.is_some_and(|entry| entry.poc == poc))
-    }
 }
 
 // ---- pure H.264 builders ----
+
+/// Logical DPB slots can be reused as soon as marking retires a picture, while
+/// a presenter may still hold its physical surface. Keep their identities separate.
+struct H264Dpb {
+    dpb: Dpb,
+    /// Surface ID and bottom-field POC offset, indexed by logical DPB slot.
+    targets: Vec<(u32, i32)>,
+}
+
+struct H264Picture {
+    target: usize,
+    curr: VaRefH264,
+    refs: Vec<VaRefH264>,
+    list0: Vec<VaRefH264>,
+    list1: Vec<VaRefH264>,
+}
+
+impl H264Dpb {
+    fn new(params: &VaSessionParams) -> Self {
+        let dpb = Dpb::with_decode_slot(
+            params.max_num_ref_frames,
+            1u32 << (u32::from(params.log2_max_frame_num_minus4) + 4),
+        );
+        Self {
+            targets: vec![(VA_INVALID_SURFACE, 0); dpb.capacity()],
+            dpb,
+        }
+    }
+
+    fn reference(&self, frame: RefFrame) -> VaRefH264 {
+        let (surface, delta) = self.targets[frame.slot];
+        VaRefH264 {
+            surface,
+            frame_idx: frame.long_term_frame_idx.unwrap_or(frame.frame_num),
+            flags: if frame.long_term_frame_idx.is_some() {
+                VA_PICTURE_H264_LONG_TERM_REFERENCE
+            } else {
+                VA_PICTURE_H264_SHORT_TERM_REFERENCE
+            },
+            top_poc: frame.poc,
+            bottom_poc: frame.poc + delta,
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        pool: &SurfacePool,
+        surfaces: &[u32],
+        info: &PictureInfo,
+    ) -> Result<H264Picture> {
+        // Snapshot the pre-marking DPB. An IDR uses no prior pictures, including
+        // when the new sequence restarts its POC and frame numbers at zero.
+        let (refs, list0, list1) = if info.is_idr {
+            (Vec::<VaRefH264>::new(), Vec::new(), Vec::new())
+        } else {
+            let lists = self.dpb.default_ref_lists_for(info);
+            (
+                self.dpb.references().map(|r| self.reference(r)).collect(),
+                lists.l0.into_iter().map(|r| self.reference(r)).collect(),
+                lists.l1.into_iter().map(|r| self.reference(r)).collect(),
+            )
+        };
+        let target = pool
+            .slots
+            .iter()
+            .zip(surfaces)
+            .position(|(slot, surface)| {
+                slot.lease_count == 0 && !refs.iter().any(|r| r.surface == *surface)
+            })
+            .ok_or(VaapiDecodeError::PipelineFull)?;
+        let index = self.dpb.apply_picture(info).map_err(|error| {
+            VaapiDecodeError::Unsupported(format!("H.264 DPB refused the picture: {error}"))
+        })?;
+        self.targets[index] = (surfaces[target], info.delta_poc_bottom);
+        let curr = VaRefH264 {
+            surface: surfaces[target],
+            frame_idx: info.frame_num,
+            flags: if !info.is_reference {
+                0
+            } else if self.dpb.is_long_term_pinned(info.frame_num) {
+                VA_PICTURE_H264_LONG_TERM_REFERENCE
+            } else {
+                VA_PICTURE_H264_SHORT_TERM_REFERENCE
+            },
+            top_poc: info.poc,
+            bottom_poc: info.poc + info.delta_poc_bottom,
+        };
+        Ok(H264Picture {
+            target,
+            curr,
+            refs,
+            list0,
+            list1,
+        })
+    }
+}
 
 fn set_bits(word: &mut u32, shift: u32, width: u32, value: u32) {
     let mask = ((1u32 << width) - 1) << shift;
@@ -1867,7 +1966,6 @@ const VA_DRM_LIBRARY: &str = "libva-drm.so.2";
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::super::dpb::{Dpb, RefFrame};
     use super::*;
     use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2315,7 +2413,7 @@ mod linux {
         pool: SurfacePool,
         /// H.264 DPB for reference-list derivation and marking (HEVC tracks its
         /// references through the pool's POC stamps, above).
-        dpb: Option<Dpb>,
+        dpb: Option<H264Dpb>,
     }
 
     struct Inner {
@@ -2744,7 +2842,7 @@ mod linux {
                     ));
                 }
             }
-            let count = surface_pool_count(params.max_num_ref_frames) as usize;
+            let count = params.surface_count();
             let mut surfaces = vec![0u32; count];
             // Surfaces before the context, passed as its render targets:
             // FFmpeg initializes its frames pool (allocating surfaces) before
@@ -2802,12 +2900,7 @@ mod linux {
                     return Err(error);
                 }
             };
-            let dpb = (params.codec == Codec::H264).then(|| {
-                Dpb::with_decode_slot(
-                    params.max_num_ref_frames,
-                    1u32 << (u32::from(params.log2_max_frame_num_minus4) + 4),
-                )
-            });
+            let dpb = (params.codec == Codec::H264).then(|| H264Dpb::new(&params));
             Ok(Arc::new(Inner {
                 _file: file,
                 path: path.to_owned(),
@@ -2879,10 +2972,7 @@ mod linux {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.pool.clear_occupants();
             if let Some(dpb) = state.dpb.as_mut() {
-                *dpb = Dpb::with_decode_slot(
-                    self.inner.params.max_num_ref_frames,
-                    1u32 << (u32::from(self.inner.params.log2_max_frame_num_minus4) + 4),
-                );
+                *dpb = H264Dpb::new(&self.inner.params);
             }
             Ok(())
         }
@@ -2949,94 +3039,23 @@ mod linux {
                 .io_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (target, curr, refs, list0, list1) = {
+            let H264Picture {
+                target,
+                curr,
+                refs,
+                list0,
+                list1,
+            } = {
                 let mut state = self
                     .inner
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Scoped DPB borrows (the guard derefs to the whole state, so the
-                // pool and DPB cannot be borrowed across each other).
-                let lists = {
-                    let dpb = state.dpb.as_ref().ok_or(VaapiDecodeError::BadParams(
-                        "H.264 decode on a non-H.264 session",
-                    ))?;
-                    if info.is_idr {
-                        super::super::dpb::RefLists::default()
-                    } else {
-                        dpb.default_ref_lists_for(info)
-                    }
-                };
-                let mut protected: Vec<i32> = Vec::new();
-                for reference in lists.l0.iter().chain(lists.l1.iter()) {
-                    if !protected.contains(&reference.poc) {
-                        protected.push(reference.poc);
-                    }
-                }
-                let slot = state
-                    .pool
-                    .alloc(&protected)
-                    .ok_or(VaapiDecodeError::PipelineFull)?;
-                let pinned = {
-                    let dpb = state.dpb.as_mut().ok_or(VaapiDecodeError::BadParams(
-                        "H.264 decode on a non-H.264 session",
-                    ))?;
-                    dpb.apply_picture(info).map_err(|error| {
-                        VaapiDecodeError::Unsupported(format!(
-                            "H.264 DPB refused the picture: {error}"
-                        ))
-                    })?;
-                    dpb.is_long_term_pinned(info.frame_num)
-                };
-                let occupied = state.pool.occupied();
-                let to_ref = |entry: &PoolEntry| VaRefH264 {
-                    surface: self.inner.surfaces[entry.slot],
-                    frame_idx: entry.slot as u32,
-                    flags: if entry.pinned {
-                        VA_PICTURE_H264_LONG_TERM_REFERENCE
-                    } else {
-                        VA_PICTURE_H264_SHORT_TERM_REFERENCE
-                    },
-                    top_poc: entry.poc,
-                    bottom_poc: entry.bottom_poc,
-                };
-                let refs: Vec<VaRefH264> = occupied
-                    .iter()
-                    .filter(|entry| entry.slot != slot && entry.is_reference)
-                    .map(to_ref)
-                    .collect();
-                let resolve = |frame: &RefFrame| -> Option<VaRefH264> {
-                    let pool_slot = state.pool.slot_of_poc(frame.poc)?;
-                    let entry = occupied.iter().find(|e| e.slot == pool_slot)?;
-                    Some(to_ref(entry))
-                };
-                let list0: Vec<VaRefH264> = lists.l0.iter().filter_map(resolve).collect();
-                let list1: Vec<VaRefH264> = lists.l1.iter().filter_map(resolve).collect();
-                let curr = VaRefH264 {
-                    surface: self.inner.surfaces[slot],
-                    frame_idx: slot as u32,
-                    flags: if !info.is_reference {
-                        0
-                    } else if pinned {
-                        VA_PICTURE_H264_LONG_TERM_REFERENCE
-                    } else {
-                        VA_PICTURE_H264_SHORT_TERM_REFERENCE
-                    },
-                    top_poc: info.poc,
-                    bottom_poc: info.poc + info.delta_poc_bottom,
-                };
-                // Stamp now (before the VA calls): if a VA call fails the session is
-                // dropped by the caller (sticky fallback), never reused half-marked.
-                state.pool.stamp(PoolEntry {
-                    slot,
-                    poc: info.poc,
-                    poc_lsb: info.poc_lsb,
-                    frame_num: info.frame_num,
-                    bottom_poc: info.poc + info.delta_poc_bottom,
-                    is_reference: info.is_reference,
-                    pinned,
-                });
-                (slot, curr, refs, list0, list1)
+                let State { dpb, pool } = &mut *state;
+                let dpb = dpb.as_mut().ok_or(VaapiDecodeError::BadParams(
+                    "H.264 decode on a non-H.264 session",
+                ))?;
+                dpb.prepare(pool, &self.inner.surfaces, info)?
             };
             let pic = build_h264_picture_params(info, curr, &refs)?;
             let iq = build_h264_iq_matrix(info)?;
@@ -3108,45 +3127,43 @@ mod linux {
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let occupied = state.pool.occupied();
-                let flags_for = |entry: &PoolEntry| {
-                    hevc_curr_flags(
+                if info.is_idr {
+                    // Retire the prior sequence without releasing any live leases.
+                    state.pool.clear_occupants();
+                }
+                let mut refs = Vec::new();
+                let mut poc_refs = Vec::new();
+                let mut protected = Vec::new();
+                // Use exactly the same reference set and ordering for allocation,
+                // picture parameters and the slice indices into those parameters.
+                for entry in state.pool.occupied().into_iter().filter(|e| e.is_reference) {
+                    let flags = hevc_curr_flags(
                         entry.poc,
                         entry.poc_lsb,
                         info.poc,
                         &info.short_term_ref_pic_set.delta_poc_s0,
                         &info.short_term_ref_pic_set.delta_poc_s1,
                         &info.poc_lsb_lt,
-                    )
-                };
-                let protected: Vec<i32> = occupied
-                    .iter()
-                    .filter(|entry| entry.is_reference && flags_for(entry) != 0)
-                    .map(|entry| entry.poc)
-                    .collect();
+                    );
+                    if flags == 0 {
+                        continue;
+                    }
+                    protected.push(entry.poc);
+                    refs.push(VaRefHevc {
+                        surface: self.inner.surfaces[entry.slot],
+                        poc: entry.poc,
+                        flags,
+                    });
+                    poc_refs.push(HevcPocRef {
+                        poc: entry.poc,
+                        poc_lsb: entry.poc_lsb,
+                    });
+                }
                 let slot = state
                     .pool
                     .alloc(&protected)
                     .ok_or(VaapiDecodeError::PipelineFull)?;
-                let refs: Vec<VaRefHevc> = occupied
-                    .iter()
-                    .filter(|entry| entry.slot != slot && entry.is_reference)
-                    .map(|entry| VaRefHevc {
-                        surface: self.inner.surfaces[entry.slot],
-                        poc: entry.poc,
-                        flags: flags_for(entry),
-                    })
-                    .collect();
-                let poc_refs: Vec<HevcPocRef> = occupied
-                    .iter()
-                    .filter(|entry| entry.slot != slot && entry.is_reference)
-                    .map(|entry| HevcPocRef {
-                        poc: entry.poc,
-                        poc_lsb: entry.poc_lsb,
-                    })
-                    .collect();
                 let (l0, n0, l1, n1) = hevc_ref_list_indices(info, &poc_refs);
-                let _ = (l0, l1);
                 // Truncate to the active counts the slice header resolved.
                 let active0 = (info.num_ref_idx_l0_active_minus1 as usize + 1).min(n0);
                 let active1 = (info.num_ref_idx_l1_active_minus1 as usize + 1).min(n1);
@@ -3739,6 +3756,50 @@ mod tests {
             flags & VA_PICTURE_HEVC_RPS_ST_CURR_AFTER,
             0,
             "12 is not 10+2's occupant here (poc 8)"
+        );
+    }
+
+    #[test]
+    fn h264_surface_reuse_obeys_both_dpb_marking_and_presenter_leases() {
+        let clip = crate::mp4::read(H264_CLIP).unwrap();
+        let mut parser = crate::native_decode::Parser::new();
+        let first = parser
+            .parse_access_unit(Codec::H264, &clip.samples[0])
+            .unwrap();
+        let mut params = VaSessionParams::h264(&first.params).unwrap();
+        assert_eq!(params.max_num_ref_frames, 1);
+        let mut dpb = H264Dpb::new(&params);
+        let mut pool = SurfacePool::new(params.surface_count());
+        let surfaces = [11, 12, 13, 14];
+        let idr = dpb.prepare(&pool, &surfaces, &first).unwrap();
+        assert!(idr.refs.is_empty() && idr.list0.is_empty());
+        // The presenter keeps the IDR beyond the frame where it stops being a reference.
+        pool.acquire_lease(idr.target);
+        let mut previous = idr.curr;
+        for sample in &clip.samples[1..] {
+            let info = parser.parse_access_unit(Codec::H264, sample).unwrap();
+            let next = dpb.prepare(&pool, &surfaces, &info).unwrap();
+            assert_eq!(next.refs, [previous]);
+            assert_eq!(next.list0, [previous]);
+            assert_ne!(next.target, idr.target);
+            assert_ne!(next.curr.surface, previous.surface);
+            assert_eq!(next.curr.frame_idx, info.frame_num);
+            previous = next.curr;
+        }
+        let restart = dpb.prepare(&pool, &surfaces, &first).unwrap();
+        assert!(restart.refs.is_empty() && restart.list0.is_empty());
+        assert_ne!(restart.target, idr.target);
+        pool.release_lease(idr.target);
+        assert_eq!(
+            dpb.prepare(&pool, &surfaces, &first).unwrap().target,
+            idr.target
+        );
+
+        params.max_num_ref_frames = 16;
+        assert_eq!(
+            params.surface_count(),
+            18,
+            "references + target + presenter"
         );
     }
 
