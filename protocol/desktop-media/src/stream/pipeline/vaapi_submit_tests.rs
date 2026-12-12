@@ -60,7 +60,7 @@ fn clip_frames(format: u32, bytes: &[u8]) -> Vec<Frame> {
         })
         .collect();
     assert_eq!(frames.len(), FRAMES);
-    for gop in frames.chunks_exact(GOP) {
+    for gop in frames.as_chunks::<GOP>().0 {
         assert_eq!(gop[0].frame_type, FrameType::Idr);
         assert!(
             gop[1..]
