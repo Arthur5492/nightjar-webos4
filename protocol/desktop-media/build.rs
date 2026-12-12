@@ -190,21 +190,13 @@ fn main() {
         for syslib in ["iconv", "z", "bz2", "c++"] {
             println!("cargo:rustc-link-lib={syslib}");
         }
-        // `rustc` passes `-nodefaultlibs`, omitting Clang's runtime builtins archive that provides
-        // `___isPlatformVersionAtLeast` for `@available(...)` checks inside static `libSDL3.a`.
-        let res_out = std::process::Command::new(&clang_bin)
-            .arg("--print-resource-dir")
-            .output()
-            .unwrap_or_else(|e| panic!("{clang_bin} --print-resource-dir: {e}"));
-        assert!(res_out.status.success(), "clang --print-resource-dir failed");
-        let res_dir = String::from_utf8(res_out.stdout)
-            .expect("UTF-8 clang resource dir")
-            .trim()
-            .to_owned();
-        let rt_dir = std::path::PathBuf::from(res_dir).join("lib").join("darwin");
-        let rt_lib = if ios_sim { "clang_rt.iossim" } else { "clang_rt.ios" };
-        println!("cargo:rustc-link-search=native={}", rt_dir.display());
-        println!("cargo:rustc-link-lib=static:-bundle={rt_lib}");
+        // Static SDL3 uses __isPlatformVersionAtLeast for @available checks on all iOS targets.
+        let rt_lib = if ios_sim {
+            "clang_rt.iossim"
+        } else {
+            "clang_rt.ios"
+        };
+        link_apple_builtins(sdk, rt_lib);
         ios_sdk_path = Some(sysroot);
     }
 
@@ -276,6 +268,11 @@ fn main() {
         &target_arch,
         &std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default(),
     );
+    // The static libde265 AVX dispatch in sse.cc calls __cpu_indicator_init and reads
+    // __cpu_model. This follows the target slice, including Intel builds on Apple Silicon.
+    if target_os == "macos" && target_arch == "x86_64" {
+        link_apple_builtins("macosx", "clang_rt.osx");
+    }
     match prefix {
         Some(prefix) if ios => {
             bindings = bindings.clang_arg(format!("-I{prefix}/include"));
@@ -328,6 +325,32 @@ fn main() {
             std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("media.rs"),
         )
         .expect("write FFmpeg bindings");
+}
+
+/// rustc passes -nodefaultlibs. Restore Clang's builtins at the final link so the linker
+/// selects just the needed members of the SDK's archive, without bundling it into the rlib.
+fn link_apple_builtins(sdk: &str, runtime: &str) {
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    let output = std::process::Command::new("xcrun")
+        .args(["--sdk", sdk, "clang", "--print-resource-dir"])
+        .output()
+        .unwrap_or_else(|e| panic!("xcrun --sdk {sdk} clang --print-resource-dir: {e}"));
+    assert!(
+        output.status.success(),
+        "clang --print-resource-dir failed for {sdk}"
+    );
+    let resources = String::from_utf8(output.stdout).expect("UTF-8 clang resource dir");
+    let dir = std::path::Path::new(resources.trim())
+        .join("lib")
+        .join("darwin");
+    let archive = dir.join(format!("lib{runtime}.a"));
+    assert!(
+        archive.is_file(),
+        "missing {sdk} compiler builtins: {}",
+        archive.display()
+    );
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    println!("cargo:rustc-link-lib=static:-bundle={runtime}");
 }
 
 /// The pinned vendored libde265 release the fallback build (and the deps scripts) use.
