@@ -129,7 +129,10 @@ final class ControllerStudioInput {
 
     /** Test touch input is transient. A finger never changes or releases a hardware key. */
     void update(int inner, int outer, int triggerZone, boolean swap, int touched, float tx, float ty) {
-        int flags = hat | buttons.mapButtonFlags(usb | ControllerTestModel.buttonFlag(touched), swap);
+        // Touching a stick models its travel. L3/R3 come only from an actual click report.
+        boolean stick = touched == KeyEvent.KEYCODE_BUTTON_THUMBL || touched == KeyEvent.KEYCODE_BUTTON_THUMBR;
+        int touchButtons = stick ? 0 : ControllerTestModel.buttonFlag(touched);
+        int flags = hat | buttons.mapButtonFlags(usb | touchButtons, swap);
         for (int i = 0; i < held.size(); i++) {
             int flag = held.valueAt(i);
             if (swap && buttons.map(held.keyAt(i)) == ControllerButtonMap.UNMAPPED) {

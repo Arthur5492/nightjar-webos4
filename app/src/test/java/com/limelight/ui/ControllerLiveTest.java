@@ -19,6 +19,7 @@ import com.limelight.R;
 import com.limelight.binding.input.ControllerAxisMap;
 import com.limelight.binding.input.ControllerButtonMap;
 import com.limelight.nvstream.input.ControllerPacket;
+import com.limelight.preferences.ControllerMappingActivity;
 import com.limelight.preferences.ControllerTestActivity;
 
 import org.junit.Test;
@@ -205,6 +206,47 @@ public class ControllerLiveTest {
         assertTrue(slider.onKeyDown(direction, new KeyEvent(KeyEvent.ACTION_DOWN, direction)));
     }
 
+    @Test public void dragPreviewsTravelAndTapRemapsAStickClickForTheSelectedController() throws Exception {
+        connect(RuntimeEnvironment.getApplication());
+        try (ActivityController<ControllerMappingActivity> screen =
+                     Robolectric.buildActivity(ControllerMappingActivity.class).setup()) {
+            ControllerMappingActivity activity = screen.get();
+            ControllerStudioCardView card = ReflectionHelpers.getField(activity, "studio");
+            ControllerStudioInput input = ReflectionHelpers.getField(card, "input");
+            previewPage(activity, "controller-mapping.png");
+            float scale = ReflectionHelpers.getField(card, "diagramScale");
+            float x = ((float) ReflectionHelpers.getField(card, "diagramLeft")) + 61 * scale;
+            float y = ((float) ReflectionHelpers.getField(card, "diagramTop")) + 79 * scale;
+            assertTrue(scale > 0);
+            touch(card, MotionEvent.ACTION_DOWN, x, y);
+            touch(card, MotionEvent.ACTION_MOVE, x + 21 * scale, y);
+            assertTrue(input.output.lx > 29000);
+            assertEquals(0, input.output.buttons);
+            card.observe(key(KeyEvent.KEYCODE_BUTTON_THUMBL, true));
+            assertEquals(ControllerPacket.LS_CLK_FLAG, input.output.buttons);
+            touch(card, MotionEvent.ACTION_UP, x + 21 * scale, y);
+            assertEquals(0, input.output.lx);
+            assertEquals(ControllerPacket.LS_CLK_FLAG, input.output.buttons);
+            card.observe(key(KeyEvent.KEYCODE_BUTTON_THUMBL, false));
+            assertEquals(0, input.output.buttons);
+            assertNull(org.robolectric.shadows.ShadowDialog.getLatestDialog());
+            touch(card, MotionEvent.ACTION_DOWN, x, y);
+            touch(card, MotionEvent.ACTION_UP, x, y);
+            androidx.appcompat.app.AlertDialog dialog =
+                    (androidx.appcompat.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            assertTrue(dialog.isShowing());
+            android.widget.ListView choices = dialog.getListView();
+            assertEquals("A", choices.getItemAtPosition(1));
+            choices.performItemClick(choices.getChildAt(1), 1, 1);
+            shadowOf(android.os.Looper.getMainLooper()).idle();
+            String model = ControllerButtonMap.deviceKey(0x045e, 0xb13, null);
+            assertEquals(KeyEvent.KEYCODE_BUTTON_A,
+                    ControllerButtonMap.load(activity, model).map(KeyEvent.KEYCODE_BUTTON_THUMBL));
+            card.observe(key(KeyEvent.KEYCODE_BUTTON_THUMBL, true));
+            assertEquals(ControllerPacket.A_FLAG, input.output.buttons);
+        }
+    }
+
     @Test public void touchPreviewWithoutHardwareHasLiveButtonsAndAlwaysReleasesOnCancel() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         context.setTheme(R.style.AppTheme);
@@ -226,6 +268,18 @@ public class ControllerLiveTest {
                 assertTrue(card.getContentDescription().toString().contains(context.getString(R.string.controller_test_pressed, "A")));
                 touch(card, MotionEvent.ACTION_CANCEL, 0, 0);
                 assertTrue(card.getContentDescription().toString().contains(context.getString(R.string.controller_live_try)));
+                ControllerStudioInput input = ReflectionHelpers.getField(card, "input");
+                touch(card, MotionEvent.ACTION_DOWN, left + 193 * scale, top + 113 * scale);
+                touch(card, MotionEvent.ACTION_MOVE, left + 193 * scale, top + 133 * scale);
+                assertTrue(input.output.ry < -27000);
+                assertEquals(0, input.output.buttons);
+                touch(card, MotionEvent.ACTION_UP, left + 193 * scale, top + 133 * scale);
+                assertEquals(0, input.output.ry);
+                touch(card, MotionEvent.ACTION_DOWN, left + 49 * scale, top + 14 * scale);
+                touch(card, MotionEvent.ACTION_MOVE, left + 126 * scale, top + 14 * scale);
+                assertEquals(255, input.output.lt & 255);
+                touch(card, MotionEvent.ACTION_CANCEL, 0, 0);
+                assertEquals(0, input.output.lt);
                 card.showUsb(ControllerPacket.A_FLAG | ControllerPacket.UP_FLAG | ControllerPacket.LB_FLAG,
                         .68f, .43f, -.55f, -.78f, .4f, .85f);
                 bitmap.eraseColor(android.graphics.Color.TRANSPARENT);
@@ -248,7 +302,6 @@ public class ControllerLiveTest {
     }
 
     private static void previewPage(android.app.Activity activity, String name) throws IOException {
-        if (System.getenv("NIGHTJAR_PREVIEW_OUTPUT") == null) return;
         View root = activity.getWindow().getDecorView();
         root.measure(View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(1600, View.MeasureSpec.EXACTLY));
