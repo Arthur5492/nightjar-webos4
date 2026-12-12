@@ -305,7 +305,7 @@ pub fn build_h264_slice_control(ranges: &[(u32, u32)]) -> Vec<SliceH264Short> {
 }
 
 /// Pure `DXVA_PicParams_H264` builder: `info` is Phase 1's picture, `all_refs` every DPB
-/// reference slot (the post-allocation DPB contents, not the active-count-truncated default
+/// reference slot (the DPB contents before marking, not the active-count-truncated default
 /// lists — a slice-header ref-list modification may select any DPB reference, so DXVA's single
 /// combined `RefFrameList` must carry them all), `curr_slot` the DPB slot this picture decodes
 /// into (its `CurrPic` index, excluded from the references), `dpb_capacity` the DPB slot count
@@ -1962,11 +1962,10 @@ fn av1_error(error: VkAv1DecodeError) -> D3d12DecodeError {
     }
 }
 
-/// The session parameters every open checks first: H.264, 8-bit 4:2:0, frame pictures only
-/// (field-picture POC/ref semantics are not mirrored for DXVA here), the SPS/PPS ids, the coded
-/// extent the pools are made at, and the frame-number width the DPB is sized with.
-#[cfg(windows)]
-fn open_params(params: &CodecParams) -> Result<(u8, u8, u32, u32, u32, u32)> {
+/// H.264 sessions decode into a distinct surface while the previous pictures
+/// are still in use. The SPS reference limit excludes that current target.
+#[cfg(any(windows, test))]
+fn h264_open_params(params: &CodecParams) -> Result<(u32, u32, Dpb)> {
     if params.codec != Codec::H264 {
         return Err(D3d12DecodeError::BadParams(
             "only H.264 sessions open in Phase 3 (HEVC pic-params are absent from the windows crate; see module header)",
@@ -1986,12 +1985,12 @@ fn open_params(params: &CodecParams) -> Result<(u8, u8, u32, u32, u32, u32)> {
         ));
     }
     Ok((
-        h264.sps_id,
-        h264.pps_id,
         params.coded_width,
         params.coded_height,
-        params.max_num_ref_frames,
-        u32::from(h264.log2_max_frame_num_minus4),
+        Dpb::with_decode_slot(
+            params.max_num_ref_frames,
+            1u32 << (u32::from(h264.log2_max_frame_num_minus4) + 4),
+        ),
     ))
 }
 
@@ -2105,8 +2104,8 @@ fn apply_picture_guarded(dpb: &mut Dpb, info: &PictureInfo) -> Result<usize> {
     })
 }
 
-/// Every post-allocation DPB reference for the submitted `RefFrameList`
-/// (L0-then-L1 order, deduplicated, current slot excluded): the DXVA combined
+/// Every live DPB reference for the submitted `RefFrameList`
+/// (L0-then-L1 order, deduplicated): the DXVA combined
 /// list must carry every short- and long-term reference, since a slice-header
 /// modification may select any of them — more than `info`'s signalled active
 /// counts. `Dpb::default_ref_lists_for` truncates to those counts, so this asks
@@ -2116,7 +2115,10 @@ fn apply_picture_guarded(dpb: &mut Dpb, info: &PictureInfo) -> Result<usize> {
 /// result keeps the spec list-0 order (past descending POC, future ascending,
 /// long-term ascending). Pure.
 #[cfg(any(windows, test))]
-fn all_refs_after_insert(dpb: &Dpb, info: &PictureInfo, current_slot: usize) -> Vec<RefFrame> {
+fn h264_references(dpb: &Dpb, info: &PictureInfo) -> Vec<RefFrame> {
+    if info.is_idr {
+        return Vec::new();
+    }
     let mut full = info.clone();
     let active = u8::try_from(dpb.capacity()).unwrap_or(u8::MAX);
     full.num_ref_idx_l0_active = active;
@@ -2127,11 +2129,25 @@ fn all_refs_after_insert(dpb: &Dpb, info: &PictureInfo, current_slot: usize) -> 
     let lists = dpb.default_ref_lists_for(&full);
     let mut refs: Vec<RefFrame> = Vec::new();
     for reference in lists.l0.iter().chain(lists.l1.iter()) {
-        if reference.slot != current_slot && !refs.iter().any(|seen| seen.slot == reference.slot) {
+        if !refs.iter().any(|seen| seen.slot == reference.slot) {
             refs.push(*reference);
         }
     }
     refs
+}
+
+/// Sliding-window and MMCO marking retire references for the *next* picture.
+/// Capture the surfaces needed by this decode first, including its barriers.
+#[cfg(any(windows, test))]
+fn reserve_h264_picture(dpb: &mut Dpb, info: &PictureInfo) -> Result<(usize, Vec<RefFrame>)> {
+    let references = h264_references(dpb, info);
+    // The allocator uses empty and transient slots first. If none remain,
+    // even an unlisted reference could be selected by a slice modification.
+    if references.len() == dpb.capacity() {
+        return Err(D3d12DecodeError::ReferenceEvicted);
+    }
+    let slot = apply_picture_guarded(dpb, info)?;
+    Ok((slot, references))
 }
 
 /// The `ReferenceFrames` texture array is indexed by DPB slot: entry `i` is slot
@@ -2779,9 +2795,8 @@ mod session_impl {
         /// `ID3D12VideoDevice`, probed, and given a video-decode queue/decoder/heap/pools).
         /// Refuses visibly when the configuration is unsupported.
         pub fn open_on_device(device: ID3D12Device, params: &CodecParams) -> Result<Self> {
-            let (_sps_id, _pps_id, width, height, max_refs, log2_frame_num) = open_params(params)?;
+            let (width, height, dpb) = h264_open_params(params)?;
             let sizing = SessionSizing::from_params(params)?;
-            let dpb = Dpb::new(max_refs, 1u32 << (log2_frame_num + 4));
             let capacity = dpb.capacity();
             let state = SessionState::H264 {
                 sizing,
@@ -3293,7 +3308,8 @@ mod session_impl {
             // the fatal `ReferenceEvicted` — before the bottom-POC map below or
             // any GPU submit, with the DPB unmutated. The pipeline falls back
             // visibly; never a submit against a wrong reference.
-            let slot_index = {
+            let capacity = self.state.capacity();
+            let (slot_index, all_refs, bottom_poc_by_slot) = {
                 let SessionState::H264 {
                     dpb,
                     bottom_poc_by_slot,
@@ -3302,28 +3318,11 @@ mod session_impl {
                 else {
                     unreachable!("state matched H.264 above")
                 };
-                let slot_index = apply_picture_guarded(dpb, info)?;
+                let (slot_index, references) = reserve_h264_picture(dpb, info)?;
                 bottom_poc_by_slot[slot_index] =
                     Some(info.poc.saturating_add(info.delta_poc_bottom));
-                slot_index
+                (slot_index, references, bottom_poc_by_slot.as_slice())
             };
-            // `RefFrameList` carries every post-allocation DPB reference (any
-            // slice-header modification may select one), excluding the current
-            // slot; the builder also excludes it defensively.
-            let (all_refs, bottom_poc_by_slot) = match &self.state {
-                SessionState::H264 {
-                    dpb,
-                    bottom_poc_by_slot,
-                    ..
-                } => (
-                    all_refs_after_insert(dpb, info, slot_index),
-                    bottom_poc_by_slot.as_slice(),
-                ),
-                SessionState::Hevc { .. } | SessionState::Av1 { .. } => {
-                    unreachable!("state matched H.264 above")
-                }
-            };
-            let capacity = self.state.capacity();
             self.next_transient = (transient_index - capacity + 1) % self.transient_count;
             // Every picture decodes into its DPB slot (the `CurrPic` surface in the pic
             // params); the lease below is the transient copied from it after decode.
@@ -5085,6 +5084,54 @@ mod tests {
     }
 
     #[test]
+    fn h264_session_keeps_the_previous_surface_through_frame_number_wrap() {
+        let clip = crate::mp4::read(H264_CLIP).unwrap();
+        let mut parser = Parser::new();
+        let mut pictures = clip
+            .samples
+            .iter()
+            .map(|sample| parser.parse_access_unit(Codec::H264, sample).unwrap());
+        let idr = pictures.next().unwrap();
+        assert!(idr.is_idr);
+        assert_eq!(idr.params.max_num_ref_frames, 1);
+        let (_, _, mut dpb) = h264_open_params(&idr.params).unwrap();
+        let surfaces = reference_texture_slots(dpb.capacity());
+        let mut previous = None;
+        let mut wrapped = false;
+        for info in std::iter::once(idr).chain(pictures) {
+            let (slot, refs) = reserve_h264_picture(&mut dpb, &info).unwrap();
+            let params = build_h264_pic_params(&info, &refs, slot, dpb.capacity(), &[], 1).unwrap();
+            assert_eq!(params.num_ref_frames, 1);
+            assert_eq!(
+                params.curr_pic,
+                h264_pic_entry(surfaces[slot] as u32, false)
+            );
+            if let Some((last_slot, last_frame, last_poc)) = previous {
+                assert_ne!(slot, last_slot);
+                assert_eq!(refs.len(), 1);
+                assert_eq!(refs[0].slot, last_slot);
+                assert_eq!(refs[0].frame_num, last_frame);
+                assert_eq!(refs[0].poc, last_poc);
+                assert_eq!(
+                    params.ref_frame_list[0],
+                    h264_pic_entry(surfaces[last_slot] as u32, false)
+                );
+                assert_eq!(params.ref_frame_list[1], 0xff);
+                wrapped |= info.frame_num < last_frame;
+            } else {
+                assert!(refs.is_empty());
+            }
+            previous = Some((slot, info.frame_num, info.poc));
+        }
+        assert!(wrapped);
+        let next_idr = parser
+            .parse_access_unit(Codec::H264, &clip.samples[0])
+            .unwrap();
+        let (_, refs) = reserve_h264_picture(&mut dpb, &next_idr).unwrap();
+        assert!(refs.is_empty(), "the next IDR starts a fresh reference set");
+    }
+
+    #[test]
     fn pic_params_mirror_the_clip_sps_pps_and_dpb_lists() {
         let clip = crate::mp4::read(H264_CLIP).unwrap();
         let mut parser = Parser::new();
@@ -5279,12 +5326,10 @@ mod tests {
 
     #[test]
     fn guarded_apply_picture_uses_spec_lists_and_protects_listed_refs() {
-        // Full pool (3 slots); the current P picture's spec list names only
-        // frame 2 (active count 1). The DPB's protected allocation evicts the
-        // lowest-POC unlisted picture (frame 0) and keeps the listed frame 2,
-        // while the submitted reference set still carries frame 1 beyond the
-        // active count.
-        let mut dpb = Dpb::new(3, 16);
+        // The current P picture names only frame 2 (active count 1).
+        // DXVA gets all three prior references even though frame 0 retires
+        // when this picture enters the sliding window.
+        let mut dpb = Dpb::with_decode_slot(3, 16);
         for frame_num in 0..3 {
             dpb.apply_picture(&synthetic_picture(frame_num, frame_num as i32 * 2))
                 .unwrap();
@@ -5296,15 +5341,14 @@ mod tests {
         let lists = dpb.default_ref_lists_for(&current);
         assert_eq!(lists.l0.len(), 1);
         assert_eq!(lists.l0[0].frame_num, 2, "spec list names only frame 2");
-        let slot = apply_picture_guarded(&mut dpb, &current).unwrap();
+        let (slot, refs) = reserve_h264_picture(&mut dpb, &current).unwrap();
         assert_eq!(dpb.slot_of(3), Some(slot));
-        assert_eq!(dpb.slot_of(0), None, "lowest-POC unlisted made room");
+        assert_eq!(dpb.slot_of(0), None, "oldest reference retired");
         assert!(dpb.slot_of(2).is_some(), "the listed reference survived");
-        let refs = all_refs_after_insert(&dpb, &current, slot);
         assert_eq!(
             refs.iter().map(|r| r.frame_num).collect::<Vec<_>>(),
-            vec![2, 1],
-            "full post-allocation set, beyond the active count"
+            vec![2, 1, 0],
+            "full pre-marking set, beyond the active count"
         );
     }
 
@@ -5329,6 +5373,12 @@ mod tests {
             "Exhausted must surface as ReferenceEvicted"
         );
         assert_eq!(dpb.len(), 2, "Exhausted mutates nothing");
+        assert!(dpb.slot_of(0).is_some() && dpb.slot_of(1).is_some());
+        current.num_ref_idx_l0_active = 1;
+        assert!(matches!(
+            reserve_h264_picture(&mut dpb, &current),
+            Err(D3d12DecodeError::ReferenceEvicted)
+        ));
         assert!(dpb.slot_of(0).is_some() && dpb.slot_of(1).is_some());
     }
 
@@ -5360,8 +5410,7 @@ mod tests {
             vec![4, 5, 2, 1, 0, 3],
             "spec B list 1"
         );
-        let slot = apply_picture_guarded(&mut dpb, &current).unwrap();
-        let refs = all_refs_after_insert(&dpb, &current, slot);
+        let (slot, refs) = reserve_h264_picture(&mut dpb, &current).unwrap();
         assert_eq!(
             refs.iter().map(|r| r.frame_num).collect::<Vec<_>>(),
             vec![2, 1, 0, 4, 5, 3],
