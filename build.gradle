@@ -1,6 +1,9 @@
 // Top-level build file where you can add configuration options common to all sub-projects/modules.
 buildscript {
     repositories {
+        if (System.getenv('NIGHTJAR_CENTRAL_MIRROR') == '1') {
+            maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+        }
         mavenCentral()
         google()
     }
@@ -11,6 +14,9 @@ buildscript {
 
 allprojects {
     repositories {
+        if (System.getenv('NIGHTJAR_CENTRAL_MIRROR') == '1') {
+            maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+        }
         mavenCentral()
         google()
         maven { url 'https://jitpack.io' }

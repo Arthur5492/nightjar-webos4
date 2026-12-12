@@ -182,7 +182,7 @@ jobs:
           echo 'BP_KEY_PASSWORD=validation' >> "$GITHUB_ENV"
       - name: Build debug and release APKs
         run: >-
-          bash gradlew --no-daemon --max-workers=4
+          bash scripts/ci-gradle.sh --no-daemon --max-workers=4
           :app:assembleDebug :app:assembleRelease
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -215,7 +215,7 @@ jobs:
       - name: Build arm64 test APK
         if: inputs.prerelease_tag
         run: |
-          bash gradlew --no-daemon --max-workers=2 -PabiFilters=arm64-v8a :app:assembleDebug
+          bash scripts/ci-gradle.sh --no-daemon --max-workers=2 -PabiFilters=arm64-v8a :app:assembleDebug
           cp app/build/outputs/apk/debug/app-debug.apk nightjar-arm64-debug.apk
       - name: Publish pre-release
         if: inputs.prerelease_tag
@@ -262,7 +262,7 @@ jobs:
       # The release variant lints as the release scripts build it; debug is the dev build.
       - name: Lint debug and release
         run: >-
-          bash gradlew --no-daemon --max-workers=4
+          bash scripts/ci-gradle.sh --no-daemon --max-workers=4
           :app:lintDebug :app:lintRelease
   unit-tests:
     name: unit-tests (${{ matrix.shard }}/2)
@@ -290,7 +290,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - name: Run the unit tests
         run: >-
-          bash gradlew --no-daemon --max-workers=4
+          bash scripts/ci-gradle.sh --no-daemon --max-workers=4
           -PtestShard=${{ matrix.shard }}/2 :app:testDebugUnitTest
   native:
     runs-on: ubuntu-latest
