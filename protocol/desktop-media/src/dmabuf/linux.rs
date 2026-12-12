@@ -112,6 +112,39 @@ unsafe fn export_surface(display: *mut c_void, surface: c_uint) -> Result<Descri
     Ok(descriptor)
 }
 
+/// Syncs one surface on `display` (`vaSyncSurface`): blocks until its decode finished.
+///
+/// # Safety
+/// `display` is a live `VADisplay` and `surface` belongs to it.
+pub(crate) unsafe fn sync_surface(display: *mut c_void, surface: c_uint) -> Result<(), String> {
+    let va = libva()?;
+    // SAFETY: Caller guarantees `display` is a live `VADisplay` and `surface` belongs to it.
+    let status = unsafe { (va.sync)(display, surface) };
+    if status != 0 {
+        return Err(format!("vaSyncSurface failed ({status:#x})"));
+    }
+    Ok(())
+}
+
+/// Syncs a surface and exports it as a DMA-BUF [`Descriptor`]
+/// (`DRM_PRIME_2 | READ_ONLY | SEPARATE_LAYERS`), for a display/surface pair the caller owns
+/// (the native VA-API session's leases; the FFmpeg path above syncs separately because its
+/// `Export` defers the export until the presenter needs it). The descriptor's fds are the
+/// caller's to close.
+///
+/// # Safety
+/// `display` is a live `VADisplay` and `surface` belongs to it and has finished decoding (or
+/// the sync may wait for that).
+pub(crate) unsafe fn sync_and_export_surface(
+    display: *mut c_void,
+    surface: c_uint,
+) -> Result<Descriptor, String> {
+    // SAFETY: Caller guarantees the display/surface pair.
+    unsafe { sync_surface(display, surface)? };
+    // SAFETY: Same guarantee.
+    unsafe { export_surface(display, surface) }
+}
+
 /// Syncs a VAAPI frame's surface once its decoding is done (moonlight-qt syncs first too),
 /// and exports it unless imports are cached (`caching`): then the presenter exports it only
 /// when it has no import of the surface yet.
@@ -120,7 +153,6 @@ unsafe fn export_surface(display: *mut c_void, surface: c_uint) -> Result<Descri
 /// `frame` is a live `AV_PIX_FMT_VAAPI` frame with its frames context, which outlives the
 /// export (the export goes with the frame).
 pub unsafe fn export(frame: *const AVFrame, decline: &Arc<AtomicBool>) -> Result<Export, String> {
-    let va = libva()?;
     // SAFETY: Caller guarantees `frame` is a live `AV_PIX_FMT_VAAPI` frame with its frames context.
     unsafe {
         let frame = &*frame;
@@ -132,10 +164,7 @@ pub unsafe fn export(frame: *const AVFrame, decline: &Arc<AtomicBool>) -> Result
         // AVVAAPIDeviceContext begins with the VADisplay.
         let display = *device.hwctx.cast::<*mut c_void>();
         let surface = frame.data[3] as usize as c_uint;
-        let status = (va.sync)(display, surface);
-        if status != 0 {
-            return Err(format!("vaSyncSurface failed ({status:#x})"));
-        }
+        sync_surface(display, surface)?;
         let generation = Generation { frames: (*frame.hw_frames_ctx).data as usize, width: frame.width.max(0) as u32, height: frame.height.max(0) as u32 };
         let export = Export { display, surface, frames: frame.hw_frames_ctx, generation, exported: std::cell::OnceCell::new(), decline: decline.clone() };
         if !caching() {
