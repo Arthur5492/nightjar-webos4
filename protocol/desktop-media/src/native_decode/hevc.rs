@@ -262,6 +262,14 @@ impl HevcParser {
                         }
                     };
                     let header = &slice.header;
+                    let entry_point_offset_minus1: Vec<u32> = header
+                        .entry_point_offset_minus1
+                        .iter()
+                        .take(usize::try_from(header.num_entry_point_offsets).unwrap_or(usize::MAX))
+                        .copied()
+                        .collect();
+                    let entry_point_offsets =
+                        cumulative_entry_point_offsets(&entry_point_offset_minus1);
                     slices.push(HevcSliceInfo {
                         nal_range,
                         segment_address: header.segment_address,
@@ -270,6 +278,8 @@ impl HevcParser {
                         header_bit_size: header.header_bit_size as usize,
                         header_emulation_prevention_bytes: header.n_emulation_prevention_bytes
                             as usize,
+                        entry_point_offset_minus1,
+                        entry_point_offsets,
                     });
                     // Only the segment that starts the picture may supply the
                     // pic-wide header: a dependent (or merely non-first
@@ -977,6 +987,23 @@ fn pred_weight_table(
         delta_chroma_weight_l1: table.delta_chroma_weight_l1,
         delta_chroma_offset_l1: table.delta_chroma_offset_l1,
     })
+}
+
+/// Cumulative entry-point positions from the signalled
+/// `entry_point_offset_minus1[i]` values: each value plus 1 is subset `i`'s
+/// size in bytes (HEVC slice-segment-header semantics; cros-codecs exposes the
+/// raw signalled values), so the offset of subset `i + 1` relative to the
+/// slice data start is the prefix sum through `i`. Saturating arithmetic keeps
+/// the result monotonic for a crafted maximal (32-bit) signalled value instead
+/// of wrapping.
+fn cumulative_entry_point_offsets(entry_point_offset_minus1: &[u32]) -> Vec<u32> {
+    let mut total = 0u32;
+    let mut offsets = Vec::with_capacity(entry_point_offset_minus1.len());
+    for &minus1 in entry_point_offset_minus1 {
+        total = total.saturating_add(minus1.saturating_add(1));
+        offsets.push(total);
+    }
+    offsets
 }
 
 /// Trims a cros-codecs error string to a bounded message for `ParseError::Malformed`.
@@ -2031,6 +2058,73 @@ mod tests {
             display_size(100, 100, 5, 0, 0, 0, 0),
             Err(ParseError::Malformed(_))
         ));
+    }
+
+    /// The bench clip's slice segments signal tile/WPP entry points: the parser
+    /// mirrors the raw `entry_point_offset_minus1` values per slice segment and
+    /// derives the cumulative byte positions relative to the slice data start
+    /// (prefix sums of minus1 + 1), so a VA-API subsets buffer and a monotonicity
+    /// check both have grounded inputs. Regression for VA-API HEVC refusing these
+    /// tiled streams wholesale.
+    #[test]
+    fn clip_slices_carry_entry_point_offsets() {
+        let clip = crate::mp4::read(HEVC_CLIP).unwrap();
+        let mut parser = HevcParser::new();
+        for (index, au) in clip.samples.iter().enumerate().take(2) {
+            let info = parser.parse_access_unit(au).expect("clip AU parses");
+            assert!(
+                info.params.tiles_enabled_flag || info.params.entropy_coding_sync_enabled_flag,
+                "AU{index} signals tiles or WPP sync"
+            );
+            assert_eq!(info.slices.len(), 1, "AU{index} is one slice segment");
+            let slice = &info.slices[0];
+            assert!(
+                !slice.entry_point_offsets.is_empty(),
+                "AU{index} entry points are present"
+            );
+            assert_eq!(
+                slice.entry_point_offset_minus1.len(),
+                slice.entry_point_offsets.len(),
+                "AU{index}: raw and cumulative forms agree in length"
+            );
+            if index == 0 {
+                assert_eq!(
+                    slice.entry_point_offset_minus1.len() as u32,
+                    info.num_entry_point_offsets,
+                    "the pic-wide count is the first segment's count"
+                );
+                assert_eq!(
+                    slice.entry_point_offset_minus1, info.entry_point_offset_minus1,
+                    "the pic-wide minus-1 values are the first segment's"
+                );
+            }
+            // Cumulative derivation: each step adds that subset's size.
+            let mut total = 0u32;
+            for (position, (&minus1, &offset)) in slice
+                .entry_point_offset_minus1
+                .iter()
+                .zip(slice.entry_point_offsets.iter())
+                .enumerate()
+            {
+                total += minus1 + 1;
+                assert_eq!(
+                    offset, total,
+                    "AU{index} offset {position} is the prefix sum"
+                );
+                if position > 0 {
+                    assert!(
+                        offset > slice.entry_point_offsets[position - 1],
+                        "AU{index} offsets strictly increase at {position}"
+                    );
+                }
+            }
+            // The last subset still starts inside this segment's NAL payload.
+            let nal_len = slice.nal_range.end - slice.nal_range.start;
+            assert!(
+                (*slice.entry_point_offsets.last().unwrap() as usize) < nal_len,
+                "AU{index} last entry point starts inside the NAL ({nal_len} bytes)"
+            );
+        }
     }
 
     #[test]

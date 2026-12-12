@@ -558,6 +558,22 @@ pub struct HevcSliceInfo {
     pub header_bit_size: usize,
     /// Emulation-prevention bytes inside the slice header, as counted by the parser.
     pub header_emulation_prevention_bytes: usize,
+    /// The segment's signalled `entry_point_offset_minus1[i]` values, verbatim
+    /// from cros-codecs (trimmed to its `num_entry_point_offsets`): per the HEVC
+    /// spec each value plus 1 is the size in bytes of subset `i` of the slice
+    /// segment data (the subsets are tile columns or WPP rows within this
+    /// segment), *not* a cumulative position. Empty when tiles and WPP sync are
+    /// both off, and for dependent segments (whose headers signal no entry
+    /// points). This is the form the VA-API subsets buffer carries.
+    pub entry_point_offset_minus1: Vec<u32>,
+    /// Cumulative entry-point positions derived from
+    /// `entry_point_offset_minus1`: `entry_point_offsets[i]` is the byte offset
+    /// of subset `i + 1`'s first byte relative to the first byte of this
+    /// segment's slice data (the byte after the slice segment header), i.e. the
+    /// prefix sum of the first `i + 1` subset sizes (`minus1 + 1` each). Same
+    /// length as `entry_point_offset_minus1`, strictly increasing wherever the
+    /// derivation did not saturate at `u32::MAX` on a crafted maximal value.
+    pub entry_point_offsets: Vec<u32>,
 }
 
 /// HEVC `ref_pic_list_modification( )` (HEVC §7.3.8): explicit list entries,

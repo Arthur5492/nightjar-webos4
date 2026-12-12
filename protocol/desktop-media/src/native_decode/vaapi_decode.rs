@@ -30,8 +30,9 @@
 //! Refusals are typed and visible, never silent: no libva/display, profile or VLD
 //! entrypoint missing, RT_FORMAT NV12 unsupported, surface memory not exportable as
 //! DRM-PRIME-2, picture over the config's max size, AV1 or 10-bit or interlaced or
-//! separate-colour-plane streams (this wave), HEVC entry-point-offset (tile subset)
-//! streams, and weighted-prediction edge cases the pure builders document.
+//! separate-colour-plane streams (this wave), HEVC entry-point subsets past the
+//! driver subsets capacity, and weighted-prediction edge cases the pure builders
+//! document.
 #![cfg_attr(
     not(target_os = "linux"),
     allow(
@@ -85,6 +86,17 @@ pub const VA_IQ_MATRIX_BUFFER_TYPE: u32 = 1;
 pub const VA_SLICE_PARAMETER_BUFFER_TYPE: u32 = 4;
 /// `VASliceDataBufferType`.
 pub const VA_SLICE_DATA_BUFFER_TYPE: u32 = 5;
+/// `VASubsetsParameterBufferType` (va.h): the HEVC subsets buffer carrying every
+/// slice segment's `entry_point_offset_minus1` values concatenated in slice
+/// order (each entry a `u32`); per-slice counts and start positions are the slice
+/// parameter fields.
+pub const VA_SUBSETS_PARAMETER_BUFFER_TYPE: u32 = 57;
+/// Capacity, in entries, of Intel media-driver's
+/// `CODEC_HEVC_SUBSET_PARAMS::entry_point_offset_minus1[]`
+/// (`CODEC_HEVC_MAX_ENTRY_POINT_OFFSETS` in `codec_def_decode_hevc.h`): a picture
+/// whose segments signal more entry points than this cannot be represented to the
+/// iHD driver and refuses visibly instead of truncating.
+pub const HEVC_SUBSET_MAX_ENTRY_POINTS: usize = 440;
 /// `VA_INVALID_ID` / `VA_INVALID_SURFACE`.
 pub const VA_INVALID_SURFACE: u32 = 0xffff_ffff;
 /// `VA_SURFACE_ATTRIB_MEM_TYPE_VA`.
@@ -199,7 +211,8 @@ pub enum VaapiDecodeError {
     /// A libva call returned a non-success `VAStatus` (status, operation).
     Va(i32, &'static str),
     /// Session parameters or a picture this module refuses (codec, bit depth, chroma,
-    /// interlace, size, tile entry points, a builder field that does not fit).
+    /// interlace, size, entry-point subsets over capacity, a builder field that
+    /// does not fit).
     BadParams(&'static str),
     /// Every surface is leased to a shown picture or is a live reference: decoding this
     /// access unit would overwrite one of them. The caller drops a lease (the presenter
@@ -1575,6 +1588,47 @@ pub fn hevc_slice_type_raw(kind: SliceKind) -> u32 {
     }
 }
 
+/// Refuses a picture whose total entry-point count exceeds the driver subsets
+/// capacity (see [`HEVC_SUBSET_MAX_ENTRY_POINTS`]), with the capacity named.
+fn check_hevc_subset_capacity(total: usize) -> Result<()> {
+    if total > HEVC_SUBSET_MAX_ENTRY_POINTS {
+        return bad_params(
+            "HEVC entry-point offsets exceed the VA-API subsets capacity (440 entries)",
+        );
+    }
+    Ok(())
+}
+
+/// The index of slice segment `slice_index`'s first entry point inside the
+/// picture's subsets array: the summed entry-point counts of every preceding
+/// segment (the VA-API concatenation order).
+fn hevc_subset_start(info: &HevcPictureInfo, slice_index: usize) -> Result<usize> {
+    let mut total = 0usize;
+    for slice in info.slices.iter().take(slice_index) {
+        total = total
+            .checked_add(slice.entry_point_offset_minus1.len())
+            .ok_or(VaapiDecodeError::Overflow)?;
+    }
+    Ok(total)
+}
+
+/// Pure `VASubsetsParameterBufferType` payload builder: every slice segment's
+/// signalled `entry_point_offset_minus1` values concatenated in slice order, as
+/// the libva header specifies (per-slice counts and start positions ride the
+/// slice parameters' `num_entry_point_offsets` /
+/// `entry_offset_to_subset_array` fields). The raw minus-1 values are the
+/// driver's form — iHD derives each subset's byte length as value + 1 — not the
+/// parser's cumulative `entry_point_offsets`. A total past
+/// [`HEVC_SUBSET_MAX_ENTRY_POINTS`] refuses visibly.
+pub fn build_hevc_subsets_buffer(info: &HevcPictureInfo) -> Result<Vec<u32>> {
+    let mut subsets = Vec::new();
+    for slice in &info.slices {
+        subsets.extend_from_slice(&slice.entry_point_offset_minus1);
+        check_hevc_subset_capacity(subsets.len())?;
+    }
+    Ok(subsets)
+}
+
 /// Pure `VASliceParameterBufferHEVC` (long format) builder for slice segment
 /// `slice_index` of `info`: `list0`/`list1` are indices into the picture's
 /// `ReferenceFrames` array (0xFF past each list's end), `slice_data_offset`/
@@ -1583,11 +1637,15 @@ pub fn hevc_slice_type_raw(kind: SliceKind) -> u32 {
 /// header). `slice_data_byte_offset` is the HEVC header's definition: the 2-byte
 /// NAL header plus the slice header's RBSP size rounded up to bytes (the parser's
 /// `header_bit_size` is behind the NAL header; `slice_data_num_emu_prevn_bytes`
-/// carries the header's emulation-prevention count separately). Slice-header
-/// fields are the first independent slice segment's (dependent segments inherit
-/// them in the bitstream; the VA struct signals the dependent flag itself).
-/// Entry-point offsets are refused by the session before this builder runs
-/// (`num_entry_point_offsets` stays 0 here).
+/// carries the header's emulation-prevention count separately) — entry-point
+/// subsets therefore start at this offset in the slice data buffer, exactly as
+/// FFmpeg's `sh->data_offset` positions its first subset. Slice-header fields
+/// are the first independent slice segment's (dependent segments inherit them
+/// in the bitstream; the VA struct signals the dependent flag itself).
+/// Entry-point counts and subset-array start positions come from the slices'
+/// mirrored `entry_point_offset_minus1` values (see
+/// [`build_hevc_subsets_buffer`]); a count (or running total) past the driver
+/// capacity refuses visibly.
 pub fn build_hevc_slice_params(
     info: &HevcPictureInfo,
     slice_index: usize,
@@ -1602,6 +1660,13 @@ pub fn build_hevc_slice_params(
         .ok_or(VaapiDecodeError::BadParams(
             "slice index outside the picture",
         ))?;
+    let subset_start = hevc_subset_start(info, slice_index)?;
+    let entry_point_count = slice.entry_point_offset_minus1.len();
+    check_hevc_subset_capacity(
+        subset_start
+            .checked_add(entry_point_count)
+            .ok_or(VaapiDecodeError::Overflow)?,
+    )?;
     let last = slice_index + 1 == info.slices.len();
     let mut flags = 0u32;
     set_bits(&mut flags, 0, 1, u32::from(last));
@@ -1652,8 +1717,10 @@ pub fn build_hevc_slice_params(
         slice_beta_offset_div2: info.beta_offset_div2,
         slice_tc_offset_div2: info.tc_offset_div2,
         five_minus_max_num_merge_cand: info.five_minus_max_num_merge_cand,
-        num_entry_point_offsets: 0,
-        entry_offset_to_subset_array: 0,
+        num_entry_point_offsets: u16::try_from(entry_point_count)
+            .map_err(|_| VaapiDecodeError::Overflow)?,
+        entry_offset_to_subset_array: u16::try_from(subset_start)
+            .map_err(|_| VaapiDecodeError::Overflow)?,
         slice_data_num_emu_prevn_bytes: u16::try_from(slice.header_emulation_prevention_bytes)
             .map_err(|_| VaapiDecodeError::Overflow)?,
         ..Default::default()
@@ -3017,15 +3084,12 @@ mod linux {
             })
         }
 
-        /// Decodes one HEVC access unit (`info` from the Phase 1 parser). Streams
-        /// with entry-point offsets (tile subsets) are refused visibly before any
-        /// buffer is built: the subset buffer type is not sent this wave.
+        /// Decodes one HEVC access unit (`info` from the Phase 1 parser).
+        /// Entry-point subsets (tiles/WPP rows inside a slice segment) ride the
+        /// `VASubsetsParameterBufferType` buffer from `build_hevc_subsets_buffer`;
+        /// a count past the driver capacity refuses visibly there, before any
+        /// buffer is created.
         pub fn decode_hevc(&self, au: &[u8], info: &HevcPictureInfo) -> Result<DecodedPicture> {
-            if info.num_entry_point_offsets > 0 {
-                return bad_params(
-                    "HEVC entry-point-offset (tile subset) streams are refused by the VA-API rung",
-                );
-            }
             let _guard = self
                 .inner
                 .io_lock
@@ -3093,6 +3157,9 @@ mod linux {
                 (slot, refs, list0, list1)
             };
             let pic = build_hevc_picture_params(info, self.inner.surfaces[target], &refs)?;
+            // Built (and capacity-checked) before any buffer is created; the
+            // `u32` entries are the driver's native-endian subset words.
+            let subsets = build_hevc_subsets_buffer(info)?;
             let iq = if info.params.scaling_list_enabled_flag {
                 Some(build_hevc_iq_matrix(info)?)
             } else {
@@ -3126,6 +3193,13 @@ mod linux {
                     VA_IQ_MATRIX_BUFFER_TYPE,
                     iq as *const VaIqMatrixHevc as *mut c_void,
                     std::mem::size_of::<VaIqMatrixHevc>(),
+                ));
+            }
+            if !subsets.is_empty() {
+                specs.push((
+                    VA_SUBSETS_PARAMETER_BUFFER_TYPE,
+                    subsets.as_ptr() as *mut c_void,
+                    subsets.len() * std::mem::size_of::<u32>(),
                 ));
             }
             for (slice_params, data) in &slice_buffers {
@@ -3792,6 +3866,101 @@ mod tests {
             (slice.long_slice_flags >> 2) & 0b11,
             hevc_slice_type_raw(info.slice_type),
             "HEVC raw slice_type"
+        );
+    }
+
+    /// Regression (NUC iHD gate): the bench clip's first AU carries WPP entry
+    /// points the VA-API rung refused wholesale (`num_entry_point_offsets > 0`).
+    /// The slice parameters now carry the segment's count and subsets-array
+    /// start, and the subsets buffer carries its raw `entry_point_offset_minus1`
+    /// values.
+    #[test]
+    fn hevc_tiled_clip_slice_params_carry_entry_point_subsets() {
+        let clip = crate::mp4::read(HEVC_CLIP).expect("bundled HEVC clip");
+        let mut parser = crate::native_decode::HevcParser::new();
+        let info = parser
+            .parse_access_unit(&clip.samples[0])
+            .expect("first AU parses");
+        assert!(
+            info.num_entry_point_offsets > 0,
+            "the clip AU is the entry-point stream the gate refused"
+        );
+        let slice = build_hevc_slice_params(&info, 0, &[], &[], 3, 100).unwrap();
+        assert_eq!(
+            slice.num_entry_point_offsets as u32, info.num_entry_point_offsets,
+            "slice count mirrors the signalled count"
+        );
+        assert_eq!(
+            slice.entry_offset_to_subset_array, 0,
+            "first segment starts the array"
+        );
+        let subsets = build_hevc_subsets_buffer(&info).unwrap();
+        assert_eq!(
+            subsets, info.slices[0].entry_point_offset_minus1,
+            "subsets buffer carries the raw minus-1 values"
+        );
+        assert_eq!(subsets.len(), slice.num_entry_point_offsets as usize);
+        // Pinned from the clip's first AU (WPP sync: 17 CTB rows, hence 16 entry
+        // points; sizes are the signalled minus-1 values, row 0 largest on the IDR).
+        assert_eq!(slice.num_entry_point_offsets, 16);
+        assert_eq!(subsets[..3], [11011, 10568, 10420]);
+        assert_eq!(subsets[15], 91, "last WPP row's signalled size minus 1");
+        assert_eq!(info.slices[0].entry_point_offsets[0], 11012);
+        // A second segment's offsets start after the first segment's in the array.
+        let mut two = info.clone();
+        let mut second = two.slices[0].clone();
+        second.entry_point_offset_minus1 = vec![10, 20];
+        second.entry_point_offsets = vec![11, 31];
+        two.slices.push(second);
+        let second_params = build_hevc_slice_params(&two, 1, &[], &[], 3, 100).unwrap();
+        assert_eq!(second_params.num_entry_point_offsets, 2);
+        assert_eq!(
+            second_params.entry_offset_to_subset_array, slice.num_entry_point_offsets,
+            "second segment starts where the first segment's entries end"
+        );
+        let mut expected = subsets.clone();
+        expected.extend_from_slice(&[10, 20]);
+        assert_eq!(build_hevc_subsets_buffer(&two).unwrap(), expected);
+        assert_eq!(VA_SUBSETS_PARAMETER_BUFFER_TYPE, 57);
+    }
+
+    /// Past the iHD subsets capacity (440 entries) the builders refuse visibly
+    /// with the capacity named, instead of truncating into the driver struct.
+    #[test]
+    fn hevc_entry_point_overflow_refuses_with_the_capacity_named() {
+        let clip = crate::mp4::read(HEVC_CLIP).expect("bundled HEVC clip");
+        let mut parser = crate::native_decode::HevcParser::new();
+        let mut info = parser
+            .parse_access_unit(&clip.samples[0])
+            .expect("first AU parses");
+        let over = HEVC_SUBSET_MAX_ENTRY_POINTS + 1;
+        info.slices[0].entry_point_offset_minus1 = vec![0; over];
+        info.slices[0].entry_point_offsets = (1..=over as u32).collect();
+        info.num_entry_point_offsets = over as u32;
+        let named_capacity = |error: &VaapiDecodeError| {
+            matches!(error, VaapiDecodeError::BadParams(message)
+                if message.contains("440"))
+        };
+        assert!(
+            named_capacity(&build_hevc_subsets_buffer(&info).unwrap_err()),
+            "subsets builder refuses over-capacity counts"
+        );
+        assert!(
+            named_capacity(&build_hevc_slice_params(&info, 0, &[], &[], 3, 100).unwrap_err()),
+            "slice builder refuses over-capacity counts"
+        );
+        // Exactly at capacity still builds (the boundary is inclusive).
+        info.slices[0].entry_point_offset_minus1 = vec![0; HEVC_SUBSET_MAX_ENTRY_POINTS];
+        info.slices[0].entry_point_offsets = (1..=HEVC_SUBSET_MAX_ENTRY_POINTS as u32).collect();
+        assert_eq!(
+            build_hevc_subsets_buffer(&info).unwrap().len(),
+            HEVC_SUBSET_MAX_ENTRY_POINTS
+        );
+        assert_eq!(
+            build_hevc_slice_params(&info, 0, &[], &[], 3, 100)
+                .unwrap()
+                .num_entry_point_offsets as usize,
+            HEVC_SUBSET_MAX_ENTRY_POINTS
         );
     }
 
