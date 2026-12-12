@@ -2803,7 +2803,7 @@ mod linux {
                 }
             };
             let dpb = (params.codec == Codec::H264).then(|| {
-                Dpb::new(
+                Dpb::with_decode_slot(
                     params.max_num_ref_frames,
                     1u32 << (u32::from(params.log2_max_frame_num_minus4) + 4),
                 )
@@ -2879,7 +2879,7 @@ mod linux {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.pool.clear_occupants();
             if let Some(dpb) = state.dpb.as_mut() {
-                *dpb = Dpb::new(
+                *dpb = Dpb::with_decode_slot(
                     self.inner.params.max_num_ref_frames,
                     1u32 << (u32::from(self.inner.params.log2_max_frame_num_minus4) + 4),
                 );

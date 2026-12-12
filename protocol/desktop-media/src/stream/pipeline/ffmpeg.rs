@@ -717,6 +717,18 @@ impl Decoder {
         }
         // The next decoder starts from a key frame.
         if self.presenter_refused() { return DecodeStatus::NeedIdr; }
+        // A native VA-API session replaces the FFmpeg decoder. Submit even its first
+        // picture here, before the empty-FFmpeg-slot early return below.
+        #[cfg(target_os = "linux")]
+        if let Some(vaapi) = self.vaapi_direct.as_mut() {
+            return match vaapi.submit_frame(frame) {
+                Ok(status) => status,
+                Err(reason) => {
+                    self.fallback_from_vaapi_direct(&reason);
+                    DecodeStatus::NeedIdr
+                }
+            };
+        }
         let Some(decoder) = self.decoder.as_mut() else {
             return DecodeStatus::Ok;
         };

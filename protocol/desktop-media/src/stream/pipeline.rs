@@ -1129,6 +1129,14 @@ impl Decoder {
             self.installed_us = session::now_us();
             return Ok(());
         }
+        // Several native backends can be eligible on Linux. A rejected one must
+        // return to FFmpeg, not install another native decoder in the middle of
+        // fallback (which expects a populated FFmpeg slot).
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let native_on = native_decoders_enabled(self.native_decoders);
+        #[cfg(target_os = "linux")]
+        let native_on = native_on && !self.v4l2_refused && !self.vk_refused && !self.vaapi_refused;
+
         // Native D3D12VA (Windows): only when native decoders are enabled (the
         // `native_decoders` setting, with `NIGHTJAR_NATIVE_DECODER=1` forcing on and `=0`
         // forcing off — the same switch as the Vulkan rung below), and only for the
@@ -1145,7 +1153,6 @@ impl Decoder {
         #[cfg(windows)]
         {
             use crate::native_decode::Codec as NativeCodec;
-            let native_on = native_decoders_enabled(self.native_decoders);
             let native_codec = match codec_of(setup) {
                 media::Codec::H264 => NativeCodec::H264,
                 media::Codec::Hevc => NativeCodec::Hevc,
@@ -1225,7 +1232,6 @@ impl Decoder {
         #[cfg(target_os = "linux")]
         {
             use crate::native_decode::Codec as NativeCodec;
-            let native_on = native_decoders_enabled(self.native_decoders);
             let native_codec = match codec_of(setup) {
                 media::Codec::H264 => NativeCodec::H264,
                 media::Codec::Hevc => NativeCodec::Hevc,
@@ -1314,7 +1320,6 @@ impl Decoder {
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             use crate::native_decode::Codec as NativeCodec;
-            let native_on = native_decoders_enabled(self.native_decoders);
             let native_codec = match codec_of(setup) {
                 media::Codec::H264 => NativeCodec::H264,
                 media::Codec::Hevc => NativeCodec::Hevc,
@@ -1394,7 +1399,6 @@ impl Decoder {
         #[cfg(target_os = "linux")]
         {
             use crate::native_decode::Codec as NativeCodec;
-            let native_on = native_decoders_enabled(self.native_decoders);
             let native_codec = match codec_of(setup) {
                 media::Codec::H264 => NativeCodec::H264,
                 media::Codec::Hevc => NativeCodec::Hevc,
@@ -1762,6 +1766,9 @@ impl VideoDecoder for Decoder {
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, target_os = "linux"))]
+mod vaapi_submit_tests;
+
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
@@ -2034,6 +2041,47 @@ mod rung_frame_failed_tests {
             |decoder| decoder.d3d12_direct.is_some(),
             |decoder| decoder.d3d12_direct.is_none() && decoder.d3d12_refused,
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn vaapi_submit_waits_for_an_idr_and_falls_back_on_a_bad_keyframe() {
+        let shared = Shared::new(Arc::new(|| {}), 8);
+        let mut decoder = Decoder::new(shared.clone(), Hardware::None);
+        let setup = rung_setup();
+        decoder.setup(&setup).unwrap();
+        decoder.decoder = None;
+        decoder.vaapi_direct = Some(vaapi_direct::VaapiDirect::new(setup, shared.clone()));
+
+        // No parameter sets yet. This must reach the native parser, even on a host without a GPU.
+        let mut frame = Frame::default();
+        assert_eq!(decoder.submit(&frame), DecodeStatus::NeedIdr);
+        assert!(decoder.vaapi_direct.is_some());
+        frame.frame_type = nightjar_core::video::FrameType::Idr;
+        assert_eq!(decoder.submit(&frame), DecodeStatus::NeedIdr);
+        assert!(decoder.vaapi_direct.is_none() && decoder.vaapi_refused);
+        assert!(decoder.decoder.is_some() && !decoder.failing.given_up);
+        assert_eq!(shared.counters.decode_errors.load(Ordering::Relaxed), 1);
+        no_failure_notice(&shared);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn vaapi_submit_presenter_refusal_reopens_ffmpeg_before_feeding_the_frame() {
+        let shared = Shared::new(Arc::new(|| {}), 8);
+        let mut decoder = Decoder::new(shared.clone(), Hardware::None);
+        let setup = rung_setup();
+        decoder.setup(&setup).unwrap();
+        decoder.decoder = None;
+        decoder.vaapi_direct = Some(vaapi_direct::VaapiDirect::new(setup, shared.clone()));
+        shared.present_refused.store(decoder.installed_us.max(1), Ordering::Relaxed);
+
+        assert_eq!(decoder.submit(&Frame::default()), DecodeStatus::NeedIdr);
+        assert!(decoder.vaapi_direct.is_none() && decoder.vaapi_refused);
+        assert!(decoder.decoder.is_some() && !decoder.failing.given_up);
+        assert_eq!(shared.present_refused.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.counters.decode_errors.load(Ordering::Relaxed), 0);
+        no_failure_notice(&shared);
     }
 
     #[test]

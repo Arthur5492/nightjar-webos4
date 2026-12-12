@@ -18,15 +18,15 @@ use std::fmt;
 
 use super::types::{MmcoOp, PictureInfo, SliceKind};
 
-/// Hard ceiling on DPB slots. H.264 itself caps references at 16 (`max_num_ref_frames` is a
-/// 4-bit-scale value in practice); the pool never grows past the SPS bound either way.
+/// H.264 allows at most 16 reference pictures. A separate decode target can sit
+/// alongside those references while the current picture is being decoded.
 pub const MAX_DPB_SLOTS: usize = 16;
 
 /// Why a DPB operation failed. The buffer is left untouched by `Exhausted` inserts only in
 /// the sense that no slot was allocated; MMCO validation runs before any marking mutates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DpbError {
-    /// Every slot is pinned long-term (or capacity is 0): nothing may be evicted.
+    /// Every slot is protected by the current picture or pinned long-term.
     Exhausted,
     /// A marking operation outside 1..=6 was signalled.
     UnknownMmco(u8),
@@ -37,7 +37,7 @@ impl fmt::Display for DpbError {
         match self {
             Self::Exhausted => write!(
                 f,
-                "decoded picture buffer exhausted: all slots are long-term pinned"
+                "decoded picture buffer exhausted: all slots are protected or pinned"
             ),
             Self::UnknownMmco(op) => write!(f, "unknown memory management control operation {op}"),
         }
@@ -107,11 +107,21 @@ pub struct Dpb {
 impl Dpb {
     /// A pool of `min(max(1, max_num_ref_frames), MAX_DPB_SLOTS)` slots.
     pub fn new(max_num_ref_frames: u32, max_frame_num: u32) -> Self {
-        let capacity = (max_num_ref_frames as usize).clamp(1, MAX_DPB_SLOTS);
+        Self::with_capacity(max_num_ref_frames, max_frame_num, 0)
+    }
+
+    /// Keep a distinct target while this picture reads the entire reference set.
+    /// The extra slot does not increase the SPS reference budget after marking.
+    pub fn with_decode_slot(max_num_ref_frames: u32, max_frame_num: u32) -> Self {
+        Self::with_capacity(max_num_ref_frames, max_frame_num, 1)
+    }
+
+    fn with_capacity(max_num_ref_frames: u32, max_frame_num: u32, extra: usize) -> Self {
+        let max_num_ref_frames = (max_num_ref_frames as usize).clamp(1, MAX_DPB_SLOTS);
         Self {
-            slots: vec![Slot::EMPTY; capacity],
+            slots: vec![Slot::EMPTY; max_num_ref_frames + extra],
             max_frame_num: max_frame_num.max(1),
-            max_num_ref_frames: capacity,
+            max_num_ref_frames,
             max_long_term_frame_idx_plus1: 0,
         }
     }
@@ -461,16 +471,16 @@ impl Dpb {
         }
     }
 
-    /// Annex C sliding-window marking (mode 0): while short-term references exceed the SPS
+    /// Annex C sliding-window marking (mode 0): while total references exceed the SPS
     /// bound, unmark the one with the smallest PicNum (never the picture just inserted).
     fn sliding_window(&mut self, current_slot: usize, current_frame_num: u32) {
         loop {
-            let short_term_count = self
+            let reference_count = self
                 .slots
                 .iter()
-                .filter(|s| s.state == SlotState::ShortTerm)
+                .filter(|s| matches!(s.state, SlotState::ShortTerm | SlotState::LongTerm))
                 .count();
-            if short_term_count <= self.max_num_ref_frames {
+            if reference_count <= self.max_num_ref_frames {
                 return;
             }
             let victim = self
