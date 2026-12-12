@@ -263,7 +263,7 @@ The **Error correction** setting and host-side automatic bitrate also work with 
 | macOS | macOS 13 or later, on Apple Silicon or Intel. |
 | iOS, iPadOS | iOS or iPadOS 16 or later, on iPhone or iPad (arm64). |
 | Windows | Windows 10 or 11, x86-64 or ARM64 (a native build for each). HDR needs an HDR display with HDR turned on in Windows. PyroWave GPU decoding needs Vulkan 1.3. |
-| Linux | x86-64 with glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or later; aarch64 packages for ARM handhelds and boards. Hardware decoding through VA-API, Vulkan video, V4L2 M2M or NVDEC. |
+| Linux | x86-64 with glibc 2.35 or newer: Ubuntu 22.04, Debian 12, Fedora 36 or later; aarch64 packages for ARM handhelds and boards. Hardware decoding through VA-API (including the native VA-API decoder for 8-bit H.264/HEVC), Vulkan video, V4L2 M2M or NVDEC. |
 | PC | A Moonlight-compatible host. The host's own requirements apply. |
 
 Use the built-in decoder benchmark to measure your own device; community-submitted results live in [device results](docs/devices.md#devices).

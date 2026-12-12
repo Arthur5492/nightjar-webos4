@@ -824,6 +824,16 @@ pub enum Picture {
         lease: crate::native_decode::v4l2_decode::OutputLease,
         meta: V4l2Meta,
     },
+    /// A picture decoded by the native VA-API session into a leased pool surface:
+    /// the presenter syncs + exports it as DMA-BUFs through the same EGL importer a
+    /// VA-API picture's use (`upload_vaapi`, from the lease's descriptor); the lease
+    /// keeps the surface out of the pool until the picture goes. Carries the same
+    /// [`V4l2Meta`] shape (both rungs present NV12 through the DMA-BUF importer).
+    #[cfg(target_os = "linux")]
+    VaapiVideo {
+        lease: crate::native_decode::vaapi_decode::OutputLease,
+        meta: V4l2Meta,
+    },
     GpuPlanes {
         lease: crate::stream::gpu_planes::Lease,
         fence_value: u64,
@@ -856,6 +866,8 @@ impl Picture {
             Self::D3d12Video { meta, .. } => Some((meta.coded_width, meta.coded_height)),
             #[cfg(target_os = "linux")]
             Self::V4l2Video { meta, .. } => Some((meta.coded_width, meta.coded_height)),
+            #[cfg(target_os = "linux")]
+            Self::VaapiVideo { meta, .. } => Some((meta.coded_width, meta.coded_height)),
             _ => None,
         }
     }
@@ -872,6 +884,8 @@ impl Picture {
             Self::D3d12Video { .. } => true,
             #[cfg(target_os = "linux")]
             Self::V4l2Video { .. } => true,
+            #[cfg(target_os = "linux")]
+            Self::VaapiVideo { .. } => true,
             _ => false,
         }
     }
@@ -968,6 +982,26 @@ impl Picture {
         }
     }
 
+    /// Moves a native VA-API lease and its metadata out of `self`.
+    #[cfg(target_os = "linux")]
+    pub fn take_vaapi(
+        &mut self,
+    ) -> Option<(crate::native_decode::vaapi_decode::OutputLease, V4l2Meta)> {
+        matches!(self, Self::VaapiVideo { .. }).then(|| match std::mem::replace(self, Self::Taken) {
+            Self::VaapiVideo { lease, meta } => (lease, meta),
+            _ => unreachable!(),
+        })
+    }
+
+    /// The native VA-API lease, for a presenter that borrows the picture.
+    #[cfg(target_os = "linux")]
+    pub fn vaapi_lease(&self) -> Option<&crate::native_decode::vaapi_decode::OutputLease> {
+        match self {
+            Self::VaapiVideo { lease, .. } => Some(lease),
+            _ => None,
+        }
+    }
+
     pub fn is_taken(&self) -> bool {
         matches!(self, Self::Taken)
     }
@@ -982,6 +1016,8 @@ impl Picture {
             Self::D3d12Video { .. } => "d3d12va (direct)".into(),
             #[cfg(target_os = "linux")]
             Self::V4l2Video { .. } => "v4l2 (direct)".into(),
+            #[cfg(target_os = "linux")]
+            Self::VaapiVideo { .. } => "vaapi (direct)".into(),
             Self::GpuPlanes { .. } => "PyroWave GPU planes".into(),
             Self::Taken => "taken".into(),
         }

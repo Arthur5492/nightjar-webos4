@@ -1180,6 +1180,7 @@ fn native_pictures_route_hlg_by_kind_and_leave_sdr_pq_unspecified_unchanged() {
         (NativePictureKind::Vk, NativePictureRoute::HlgPlanes),
         (NativePictureKind::D3d12, NativePictureRoute::HlgCopied),
         (NativePictureKind::V4l2, NativePictureRoute::HlgImported),
+        (NativePictureKind::Vaapi, NativePictureRoute::HlgImported),
     ];
     for (kind, hlg_route) in kinds {
         assert_eq!(

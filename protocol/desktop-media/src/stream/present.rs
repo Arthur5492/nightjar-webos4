@@ -197,6 +197,10 @@ pub struct VideoTexture {
     /// capture buffer (dropping it would requeue the buffer for the driver to reuse).
     #[cfg(target_os = "linux")]
     held_v4l2: Option<crate::native_decode::V4l2OutputLease>,
+    /// A native VA-API picture's lease, kept while the imported texture samples its
+    /// surface (dropping it would return the surface to the pool for decode reuse).
+    #[cfg(target_os = "linux")]
+    held_vaapi: Option<crate::native_decode::VaapiOutputLease>,
     /// A picture could not be imported: the stream's pictures are mapped to memory from then on.
     #[cfg(unix)]
     dmabuf_declined: bool,
@@ -324,6 +328,8 @@ impl Default for VideoTexture {
             held_vt: None,
             #[cfg(target_os = "linux")]
             held_v4l2: None,
+            #[cfg(target_os = "linux")]
+            held_vaapi: None,
             #[cfg(unix)]
             dmabuf_declined: false,
             #[cfg(windows)]

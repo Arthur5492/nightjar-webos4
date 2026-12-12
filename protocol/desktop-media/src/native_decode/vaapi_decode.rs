@@ -1726,9 +1726,12 @@ mod linux {
                 .map_err(|e| format!("cannot load libva.so.2: {e}"))?;
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {
-                    *library
-                        .get::<$ty>($name)
-                        .map_err(|e| format!("{}: {e}", &$name[..$name.len() - 1]))?
+                    *library.get::<$ty>($name).map_err(|e| {
+                        format!(
+                            "{}: {e}",
+                            core::str::from_utf8(&$name[..$name.len() - 1]).unwrap_or("?")
+                        )
+                    })?
                 };
             }
             Ok(LibvaFns {
@@ -2573,13 +2576,17 @@ mod linux {
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let dpb = state.dpb.as_mut().ok_or(VaapiDecodeError::BadParams(
-                    "H.264 decode on a non-H.264 session",
-                ))?;
-                let lists = if info.is_idr {
-                    super::super::dpb::RefLists::default()
-                } else {
-                    dpb.default_ref_lists_for(info)
+                // Scoped DPB borrows (the guard derefs to the whole state, so the
+                // pool and DPB cannot be borrowed across each other).
+                let lists = {
+                    let dpb = state.dpb.as_ref().ok_or(VaapiDecodeError::BadParams(
+                        "H.264 decode on a non-H.264 session",
+                    ))?;
+                    if info.is_idr {
+                        super::super::dpb::RefLists::default()
+                    } else {
+                        dpb.default_ref_lists_for(info)
+                    }
                 };
                 let mut protected: Vec<i32> = Vec::new();
                 for reference in lists.l0.iter().chain(lists.l1.iter()) {
@@ -2591,10 +2598,17 @@ mod linux {
                     .pool
                     .alloc(&protected)
                     .ok_or(VaapiDecodeError::PipelineFull)?;
-                dpb.apply_picture(info).map_err(|error| {
-                    VaapiDecodeError::Unsupported(format!("H.264 DPB refused the picture: {error}"))
-                })?;
-                let pinned = dpb.is_long_term_pinned(info.frame_num);
+                let pinned = {
+                    let dpb = state.dpb.as_mut().ok_or(VaapiDecodeError::BadParams(
+                        "H.264 decode on a non-H.264 session",
+                    ))?;
+                    dpb.apply_picture(info).map_err(|error| {
+                        VaapiDecodeError::Unsupported(format!(
+                            "H.264 DPB refused the picture: {error}"
+                        ))
+                    })?;
+                    dpb.is_long_term_pinned(info.frame_num)
+                };
                 let occupied = state.pool.occupied();
                 let to_ref = |entry: &PoolEntry| VaRefH264 {
                     surface: self.inner.surfaces[entry.slot],

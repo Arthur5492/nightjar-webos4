@@ -107,6 +107,7 @@ pub(super) enum NativePictureKind {
     Vk,
     D3d12,
     V4l2,
+    Vaapi,
 }
 
 /// How the presenter shows one native picture. Only the HLG transfer (18)
@@ -152,6 +153,7 @@ pub(super) fn native_picture_route(kind: NativePictureKind, color_trc: i32) -> N
         NativePictureKind::Vk => NativePictureRoute::HlgPlanes,
         NativePictureKind::D3d12 => NativePictureRoute::HlgCopied,
         NativePictureKind::V4l2 => NativePictureRoute::HlgImported,
+        NativePictureKind::Vaapi => NativePictureRoute::HlgImported,
     }
 }
 
@@ -474,6 +476,20 @@ impl VideoTexture {
             #[cfg(windows)]
             media::Picture::D3d12Video { lease, meta } => this.upload_d3d12(renderer, lease, *meta),
             #[cfg(target_os = "linux")]
+            #[cfg(target_os = "linux")]
+            media::Picture::VaapiVideo { lease, meta } => {
+                // Retain a second lease in `held_vaapi` (mirroring the V4L2 branch
+                // above) so dropping the borrowed `Decoded` picture cannot return
+                // the surface to the pool under the texture just bound from it;
+                // the surface re-enters the pool only once both leases drop.
+                let retained = lease.clone_ref();
+                let shown = this.upload_vaapi(renderer, lease, *meta);
+                if shown {
+                    this.held_vaapi = Some(retained);
+                }
+                shown
+            }
+            #[cfg(target_os = "linux")]
             media::Picture::V4l2Video { lease, meta } => match lease.clone_ref() {
                 // Retain a dup lease in `held_v4l2` (mirroring `upload_v4l2_take`) so
                 // dropping the borrowed `Decoded` picture cannot requeue the capture
@@ -519,6 +535,11 @@ impl VideoTexture {
             media::Picture::VkVideo { lease, meta } => this.upload_vk(renderer, lease, *meta),
             #[cfg(windows)]
             media::Picture::D3d12Video { lease, meta } => this.upload_d3d12(renderer, lease, *meta),
+            #[cfg(target_os = "linux")]
+            media::Picture::VaapiVideo { .. } => decoded
+                .picture
+                .take_vaapi()
+                .is_some_and(|(lease, meta)| this.upload_vaapi_take(renderer, lease, meta)),
             #[cfg(target_os = "linux")]
             media::Picture::V4l2Video { .. } => decoded
                 .picture
@@ -1231,6 +1252,153 @@ impl VideoTexture {
         let shown = self.upload_v4l2(renderer, &lease, meta);
         if shown {
             self.held_v4l2 = Some(lease);
+        }
+        shown
+    }
+
+    /// Shows a native VA-API picture: syncs + exports the lease's surface as
+    /// DMA-BUFs (`lease.descriptor()`, `vaSyncSurface` + `vaExportSurfaceHandle`
+    /// DRM-PRIME-2 separate layers) and imports them through the same EGL importer
+    /// `upload_v4l2` uses. The rung admits 8-bit NV12 only, so a 10-bit meta here
+    /// is a shape mismatch and fails visibly like every other refusal on this
+    /// path; pixels are never mapped through the CPU as a substitute. (`pub(crate)`
+    /// like `upload_v4l2`: the pipeline rung tests pin this entry by name.)
+    #[cfg(target_os = "linux")]
+    pub(crate) fn upload_vaapi(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        lease: &crate::native_decode::VaapiOutputLease,
+        meta: media::V4l2Meta,
+    ) -> bool {
+        macro_rules! fail {
+            ($detail:expr) => {{
+                let detail = $detail;
+                self.fail(detail.clone(), detail);
+                return false;
+            }};
+        }
+        if meta.ten_bit {
+            fail!(format!(
+                "a 10-bit native VA-API picture ({}x{}) cannot be imported: the DMA-BUF importer takes NV12 (R8/GR88) layers only; falling back to FFmpeg",
+                meta.coded_width, meta.coded_height
+            ));
+        }
+        let (lease_w, lease_h) = lease.coded_size();
+        if (lease_w, lease_h)
+            != (
+                meta.coded_width.max(0) as u32,
+                meta.coded_height.max(0) as u32,
+            )
+            || meta.coded_width <= 0
+            || meta.coded_height <= 0
+        {
+            fail!(format!(
+                "native VA-API picture's lease does not match its metadata ({}x{} coded, {}x{} display, lease {lease_w}x{lease_h}): refusing to present it",
+                meta.coded_width, meta.coded_height, meta.width, meta.height
+            ));
+        }
+        let descriptor = match lease.descriptor() {
+            Ok(descriptor) => *descriptor,
+            Err(error) => {
+                fail!(format!(
+                    "native VA-API picture ({lease_w}x{lease_h}) could not be exported as DMA-BUFs ({error}); falling back to FFmpeg"
+                ));
+            }
+        };
+        let info = media::FrameInfo {
+            width: meta.coded_width,
+            height: meta.coded_height,
+            kind: media::FRAME_DMABUF,
+            ten_bit: 0,
+            pts: meta.pts,
+            data: [std::ptr::null_mut(); 3],
+            linesize: [0; 3],
+            color_space: meta.color_space,
+            color_range: meta.color_range,
+            color_trc: meta.color_trc,
+            centred_chroma: meta.centred_chroma,
+        };
+        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
+        let route = native_picture_route(NativePictureKind::Vaapi, info.color_trc);
+        // SAFETY: The live renderer belongs to the presenting thread.
+        let white_level = if hdr {
+            unsafe { hdr_white_level(renderer) }
+        } else {
+            1.0
+        };
+        let space = colorspace_for(&info, hdr);
+        self.hdr_frame = hdr_pq_frame(hdr, &info);
+        self.hlg_frame = hdr && route.is_hlg();
+        self.centred_chroma = info.centred_chroma;
+        if !self.imported && !self.texture.is_null() {
+            self.destroy();
+        }
+        let hint = c"SDL_RENDER_OPENGL_NV12_RG_SHADER";
+        crate::sdl::set_hint(hint.as_ptr(), c"1");
+        let made = self.ensure(
+            renderer,
+            SDL_PIXELFORMAT_NV12,
+            meta.coded_width,
+            meta.coded_height,
+            space,
+            white_level,
+        );
+        // SAFETY: a hint name.
+        unsafe { SDL_ResetHint(hint.as_ptr()) };
+        if !made {
+            let detail = self
+                .failure
+                .take()
+                .unwrap_or_else(|| "SDL made no NV12 texture".into());
+            self.fail(detail.clone(), detail);
+            return false;
+        }
+        self.imported = true;
+        if self.importer.is_none() {
+            match crate::dmabuf::Importer::new() {
+                Ok(importer) => self.importer = Some(importer),
+                Err(error) => {
+                    fail!(format!(
+                        "importing a native VA-API picture failed (no DMA-BUF importer: {error}); falling back to FFmpeg"
+                    ));
+                }
+            }
+        }
+        let importer = self.importer.as_mut().expect("made above");
+        // SAFETY: on the renderer's thread, with its live texture; the descriptor's
+        // fds are the lease's exported DMA-BUFs, open for the call.
+        let result = unsafe {
+            importer.import_descriptor(
+                renderer,
+                self.texture,
+                &descriptor,
+                meta.coded_width as u32,
+                meta.coded_height as u32,
+            )
+        };
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                fail!(format!(
+                    "importing a native VA-API picture as DMA-BUF failed ({error}); falling back to FFmpeg"
+                ));
+            }
+        }
+    }
+
+    /// `upload_vaapi` for the taken picture: on success the texture keeps the lease
+    /// (`held_vaapi`, replacing the previous picture's only once this one is bound),
+    /// so the surface cannot re-enter the pool under the picture being sampled.
+    #[cfg(target_os = "linux")]
+    fn upload_vaapi_take(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        lease: crate::native_decode::VaapiOutputLease,
+        meta: media::V4l2Meta,
+    ) -> bool {
+        let shown = self.upload_vaapi(renderer, &lease, meta);
+        if shown {
+            self.held_vaapi = Some(lease);
         }
         shown
     }
