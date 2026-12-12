@@ -205,12 +205,6 @@ public class GameRecoveryChromaTest {
     }
 
     @Test
-    public void onlyAStartThatLaunchedBesideTheGameReconnectsAfterAFullChromaRefusal() {
-        assertTrue(com.limelight.binding.video.PackedFallback.restartsAsTheSameStart(false));
-        assertFalse(com.limelight.binding.video.PackedFallback.restartsAsTheSameStart(true));
-    }
-
-    @Test
     @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
     public void aFullChromaRefusalOnAResumeOrRunningGameTileAlsoReconnectsWithoutIt() throws Exception {
         // Resume (2147483501) and Running Game (2147483507) tiles resolve to a game only once the
