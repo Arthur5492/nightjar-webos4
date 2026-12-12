@@ -94,6 +94,9 @@ pub const VA_SURFACE_ATTRIB_MEM_TYPE_VA: u32 = 0x0000_0001;
 pub const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 0x4000_0000;
 /// `VASurfaceAttribMemoryType` (surface-attribute enum value 6 in va.h).
 pub const VA_SURFACE_ATTRIB_MEMORY_TYPE: u32 = 6;
+/// `VA_SURFACE_ATTRIB_SETTABLE` (va.h surface-attribute flag for the inputs
+/// `vaCreateSurfaces` accepts).
+pub const VA_SURFACE_ATTRIB_SETTABLE: u32 = 0x0000_0002;
 /// `VAGenericValueTypeInteger`.
 pub const VA_GENERIC_VALUE_TYPE_INTEGER: u32 = 1;
 /// `VA_PROGRESSIVE` (vaCreateContext flag for progressive pictures).
@@ -233,15 +236,34 @@ pub struct VaConfigAttrib {
     pub value: u32,
 }
 
-/// `VAGenericValue` narrowed to the integer case this module sets (va.h: type word +
-/// the 8-byte union, whose `i` member is read here): the pointer member stays unused,
-/// so the tail word is padding.
+/// `VAGenericValue` (va.h): a type word followed by the value union. The union
+/// holds pointer/function members, so on 64-bit targets it is 8-byte aligned:
+/// four padding bytes sit between `value_type` and `i`, and `i` occupies the
+/// union's low word (`reserved` is its high word). On 32-bit targets the union
+/// is 4 bytes: no padding, no high word. (The previous layout put `i` at
+/// offset 4 — that padding word — so every `vaQuerySurfaceAttributes` mem-type
+/// mask read back as 0 on iHD, NUC-verified.)
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VaGenericValue {
     pub value_type: u32,
+    #[cfg(target_pointer_width = "64")]
+    pub padding: u32,
     pub i: i32,
+    #[cfg(target_pointer_width = "64")]
     pub reserved: u32,
+}
+
+impl VaGenericValue {
+    /// The integer generic value (`VAGenericValueTypeInteger`) this module sets
+    /// and reads: mem-type masks travel in its `i` member.
+    pub fn integer(i: i32) -> Self {
+        Self {
+            value_type: VA_GENERIC_VALUE_TYPE_INTEGER,
+            i,
+            ..Default::default()
+        }
+    }
 }
 
 /// `VASurfaceAttrib` (va.h): type, flags, generic value.
@@ -251,6 +273,41 @@ pub struct VaSurfaceAttrib {
     pub attrib_type: u32,
     pub flags: u32,
     pub value: VaGenericValue,
+}
+
+/// The supported surface memory-type mask from `vaQuerySurfaceAttributes`
+/// results: the OR of every `VASurfaceAttribMemoryType` entry's integer value
+/// (drivers return one such entry; OR-ing also tolerates repeats). Pure so the
+/// parsing tests on any host with synthetic attrib arrays.
+pub fn surface_mem_type_mask(attribs: &[VaSurfaceAttrib]) -> u32 {
+    attribs
+        .iter()
+        .filter(|attrib| attrib.attrib_type == VA_SURFACE_ATTRIB_MEMORY_TYPE)
+        .fold(0u32, |mask, attrib| mask | attrib.value.i as u32)
+}
+
+/// The exportable surface memory type a queried mask prefers: DRM-PRIME-2 (the
+/// type `crate::dmabuf` exports leases as) when offered, else the native VA
+/// type, else `None` (no usable surface memory — the session refuses). Pure.
+pub fn pick_surface_mem_type(mask: u32) -> Option<u32> {
+    if mask & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 != 0 {
+        Some(VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
+    } else if mask & VA_SURFACE_ATTRIB_MEM_TYPE_VA != 0 {
+        Some(VA_SURFACE_ATTRIB_MEM_TYPE_VA)
+    } else {
+        None
+    }
+}
+
+/// Whether `vendor` (the `vaQueryVendorString` answer) names a driver that
+/// cannot take a `VASurfaceAttribMemoryType` attribute in `vaCreateSurfaces`:
+/// FFmpeg's `AV_VAAPI_DRIVER_QUIRK_ATTRIB_MEMTYPE` case (hwcontext_vaapi.c:
+/// "Intel iHD" matched on "ubit", and its frames allocation then omits the
+/// mem-type attrib — the driver defaults to a native VA allocation, which it
+/// can still export as DRM-PRIME-2). Pure so the match tests on any host.
+pub fn surface_mem_type_attrib_unsupported_by(vendor: &str) -> bool {
+    let vendor = vendor.to_ascii_lowercase();
+    vendor.contains("ubit") || vendor.contains("ihd")
 }
 
 /// `VAPictureH264` (va.h). `VA_PADDING_LOW` is 4.
@@ -2439,9 +2496,12 @@ mod linux {
                 },
                 "vaCreateConfig",
             )?;
-            // Surface memory: ask what the config supports, prefer the exportable
-            // DRM-PRIME-2 type the presenter imports through.
-            let mem_type = {
+            // Surface memory: ask what the just-created config supports (the
+            // FFmpeg hwcontext sequence: config first, then attrib query — a
+            // bare display/profile query is not enough), and require an
+            // exportable type, preferring DRM-PRIME-2. The refusal names the
+            // raw query result (attrib count + mem-type mask) for diagnosis.
+            {
                 let mut surface_attribs = [VaSurfaceAttrib::default(); 64];
                 let mut num = surface_attribs.len() as c_uint;
                 // SAFETY: `config` is live; the array is sized for the query.
@@ -2457,36 +2517,40 @@ mod linux {
                     "vaQuerySurfaceAttributes",
                 )?;
                 let count = (num as usize).min(surface_attribs.len());
-                let mut supported = 0u32;
-                for attrib in &surface_attribs[..count] {
-                    if attrib.attrib_type == VA_SURFACE_ATTRIB_MEMORY_TYPE {
-                        supported |= attrib.value.i as u32;
-                    }
-                }
-                if supported & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 != 0 {
-                    VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2
-                } else if supported & VA_SURFACE_ATTRIB_MEM_TYPE_VA != 0 {
-                    VA_SURFACE_ATTRIB_MEM_TYPE_VA
-                } else {
+                let supported = surface_mem_type_mask(&surface_attribs[..count]);
+                if pick_surface_mem_type(supported).is_none() {
                     // SAFETY: `config` is live and being abandoned on this error path.
                     unsafe { (fns.destroy_config)(display, config) };
                     return unsupported(format!(
-                        "VA-API on {path} ({vendor}) offers no exportable surface memory (mask {supported:#x})"
+                        "VA-API on {path} ({vendor}) offers no exportable surface memory (attribs {count}, mem-type mask {supported:#x})"
                     ));
                 }
-            };
+            }
             let count = surface_pool_count(params.max_num_ref_frames) as usize;
             let mut surfaces = vec![0u32; count];
+            // Allocation (not import): the surfaces are driver-allocated decode
+            // targets, so — as in FFmpeg's hwcontext frames allocation — the
+            // mem-type attrib (when the driver takes it) names the native VA
+            // type; DRM-PRIME-2 is the *export* type the lease path applies
+            // later, and naming it here without an external-buffer descriptor
+            // asks iHD for an import instead. iHD takes no mem-type attrib at
+            // all (FFmpeg's ATTRIB_MEMTYPE quirk) and defaults to the same VA
+            // allocation.
             let mut surface_attribs = [VaSurfaceAttrib {
                 attrib_type: VA_SURFACE_ATTRIB_MEMORY_TYPE,
-                flags: 0,
-                value: VaGenericValue {
-                    value_type: VA_GENERIC_VALUE_TYPE_INTEGER,
-                    i: mem_type as i32,
-                    reserved: 0,
-                },
+                flags: VA_SURFACE_ATTRIB_SETTABLE,
+                value: VaGenericValue::integer(VA_SURFACE_ATTRIB_MEM_TYPE_VA as i32),
             }];
-            // SAFETY: `config`'s display; `surfaces` sized for the request.
+            let (attrib_list, num_attribs) = if surface_mem_type_attrib_unsupported_by(&vendor) {
+                (std::ptr::null_mut(), 0 as c_uint)
+            } else {
+                (
+                    surface_attribs.as_mut_ptr(),
+                    surface_attribs.len() as c_uint,
+                )
+            };
+            // SAFETY: `config`'s display; `surfaces` sized for the request;
+            // `attrib_list` is null exactly when `num_attribs` is zero.
             let created = unsafe {
                 (fns.create_surfaces)(
                     display,
@@ -2495,8 +2559,8 @@ mod linux {
                     params.coded_height,
                     surfaces.as_mut_ptr(),
                     count as c_uint,
-                    surface_attribs.as_mut_ptr(),
-                    surface_attribs.len() as c_uint,
+                    attrib_list,
+                    num_attribs,
                 )
             };
             if created != 0 {
@@ -2983,8 +3047,33 @@ mod tests {
     fn va_struct_sizes_match_the_c_headers() {
         use std::mem::size_of;
         assert_eq!(size_of::<VaConfigAttrib>(), 8, "VAConfigAttrib");
-        assert_eq!(size_of::<VaGenericValue>(), 12, "VAGenericValue (int case)");
-        assert_eq!(size_of::<VaSurfaceAttrib>(), 20, "VASurfaceAttrib");
+        // `VAGenericValue`'s union holds a pointer member: 8-byte aligned on
+        // 64-bit (type word, padding, low+high words), 4-byte on 32-bit.
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<VaGenericValue>(), 16, "VAGenericValue");
+            assert_eq!(size_of::<VaSurfaceAttrib>(), 24, "VASurfaceAttrib");
+            assert_eq!(
+                std::mem::offset_of!(VaGenericValue, i),
+                8,
+                "VAGenericValue.i sits in the union, after the type word + padding"
+            );
+            assert_eq!(
+                std::mem::offset_of!(VaSurfaceAttrib, value),
+                8,
+                "VASurfaceAttrib.value follows type + flags"
+            );
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(size_of::<VaGenericValue>(), 8, "VAGenericValue");
+            assert_eq!(size_of::<VaSurfaceAttrib>(), 16, "VASurfaceAttrib");
+            assert_eq!(
+                std::mem::offset_of!(VaGenericValue, i),
+                4,
+                "VAGenericValue.i follows the type word"
+            );
+        }
         assert_eq!(size_of::<VaPictureH264>(), 36, "VAPictureH264");
         assert_eq!(
             size_of::<VaPictureParamsH264>(),
@@ -3056,6 +3145,101 @@ mod tests {
             !probe_offers(&[VA_PROFILE_HEVC_MAIN], &[VA_ENTRYPOINT_VLD], Codec::Av1),
             "AV1 refuses this wave"
         );
+    }
+
+    /// Regression (NUC, Intel iHD): the queried mem-type mask read as 0x0 and
+    /// session open refused a driver that does offer DRM-PRIME-2, because
+    /// `VaGenericValue.i` was laid out over the union's padding word. The mask
+    /// parsing now reads the integer member (see the size/offset pins above);
+    /// these synthetic attrib arrays pin the mask/pick rules around it.
+    #[test]
+    fn surface_mem_type_mask_and_pick_read_the_memory_attrib() {
+        fn attrib(attrib_type: u32, i: i32) -> VaSurfaceAttrib {
+            VaSurfaceAttrib {
+                attrib_type,
+                flags: VA_SURFACE_ATTRIB_SETTABLE,
+                value: VaGenericValue::integer(i),
+            }
+        }
+        let integer = VaGenericValue::integer(VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 as i32);
+        assert_eq!(integer.value_type, VA_GENERIC_VALUE_TYPE_INTEGER);
+        assert_eq!(
+            integer.i as u32, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+            "the mask value lives in the union's integer member"
+        );
+        // DRM_PRIME_2 present (iHD's answer alongside VA): mask carries both
+        // bits, pick prefers the exportable type.
+        let both = (VA_SURFACE_ATTRIB_MEM_TYPE_VA | VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) as i32;
+        let attribs = [
+            attrib(1, 0x5652_314e), // PixelFormat (NV12 fourcc): not mem-type
+            attrib(VA_SURFACE_ATTRIB_MEMORY_TYPE, both),
+        ];
+        assert_eq!(
+            surface_mem_type_mask(&attribs),
+            VA_SURFACE_ATTRIB_MEM_TYPE_VA | VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2
+        );
+        assert_eq!(
+            pick_surface_mem_type(surface_mem_type_mask(&attribs)),
+            Some(VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
+        );
+        // VA-only: mask is the VA bit, pick falls back to it.
+        let va_only = [attrib(
+            VA_SURFACE_ATTRIB_MEMORY_TYPE,
+            VA_SURFACE_ATTRIB_MEM_TYPE_VA as i32,
+        )];
+        assert_eq!(
+            surface_mem_type_mask(&va_only),
+            VA_SURFACE_ATTRIB_MEM_TYPE_VA
+        );
+        assert_eq!(
+            pick_surface_mem_type(surface_mem_type_mask(&va_only)),
+            Some(VA_SURFACE_ATTRIB_MEM_TYPE_VA)
+        );
+        // PRIME_2 alone (no VA bit): still picked.
+        assert_eq!(
+            pick_surface_mem_type(VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2),
+            Some(VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
+        );
+        // Absent: no memory attrib (or a zero one) masks to 0 and picks none —
+        // the graceful-skip refusal; unrelated attribs never leak bits in.
+        assert_eq!(surface_mem_type_mask(&[]), 0);
+        assert_eq!(surface_mem_type_mask(&[attrib(1, 123)]), 0);
+        assert_eq!(
+            surface_mem_type_mask(&[attrib(VA_SURFACE_ATTRIB_MEMORY_TYPE, 0)]),
+            0
+        );
+        assert_eq!(pick_surface_mem_type(0), None);
+        // Repeated memory attribs OR together.
+        let repeated = [
+            attrib(
+                VA_SURFACE_ATTRIB_MEMORY_TYPE,
+                VA_SURFACE_ATTRIB_MEM_TYPE_VA as i32,
+            ),
+            attrib(
+                VA_SURFACE_ATTRIB_MEMORY_TYPE,
+                VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 as i32,
+            ),
+        ];
+        assert_eq!(
+            surface_mem_type_mask(&repeated),
+            VA_SURFACE_ATTRIB_MEM_TYPE_VA | VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2
+        );
+    }
+
+    #[test]
+    fn ihd_vendor_names_the_mem_type_attrib_quirk() {
+        // FFmpeg's iHD quirk match (`AV_VAAPI_DRIVER_QUIRK_ATTRIB_MEMTYPE`):
+        // surfaces are allocated with no mem-type attrib on such drivers.
+        assert!(surface_mem_type_attrib_unsupported_by(
+            "Intel iHD driver - 25.2.3"
+        ));
+        assert!(surface_mem_type_attrib_unsupported_by(
+            "Intel(R) HD Graphics (UBIT)"
+        ));
+        assert!(!surface_mem_type_attrib_unsupported_by(
+            "Mesa Gallium driver 25.0 for AMD"
+        ));
+        assert!(!surface_mem_type_attrib_unsupported_by(""));
     }
 
     #[test]
