@@ -107,7 +107,7 @@ impl HostRecord {
     /// Whether there is a MAC to wake the PC by: serverinfo's, one its `/wake` listed, or one the
     /// user added. Every wake gate asks this.
     pub fn can_wake(&self) -> bool {
-        self.mac.is_some() || !self.wake_macs.is_empty() || !self.own_wake_macs.is_empty()
+        nightjar_policy::wol::can_wake(self.mac.as_deref(), &self.wake_macs, &self.own_wake_macs)
     }
 
     /// Keeps `text` as this device's name for the PC. Empty (or blank) restores the PC's own name.

@@ -743,4 +743,5 @@
     <string name="decoder_cpu_warmup_light">輕度</string>
     <string name="decoder_cpu_warmup_balanced">平衡</string>
     <string name="decoder_cpu_warmup_strong">強力</string>
+    <string name="decoder_cpu_warmup_sustained">持續執行（耗電量高）</string>
 </resources>

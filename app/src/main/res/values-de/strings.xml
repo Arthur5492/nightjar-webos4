@@ -743,4 +743,5 @@
     <string name="decoder_cpu_warmup_light">Leicht</string>
     <string name="decoder_cpu_warmup_balanced">Ausgewogen</string>
     <string name="decoder_cpu_warmup_strong">Stark</string>
+    <string name="decoder_cpu_warmup_sustained">Dauerbetrieb (hoher Akkuverbrauch)</string>
 </resources>

@@ -42,6 +42,109 @@ public class MediaCodecPhaseReportTest {
     @Before public void resetBridge() {
         SlackBridge.slacks.clear();
         SlackBridge.intervals.clear();
+        OneFrameCodec.onHandoff = null;
+    }
+
+    @Test public void onlyRepeatedDeadlineConflictsSeparateLowestLatencyFramesAtPanelRate() throws Exception {
+        checkLatencyConflicts(false);
+        checkLatencyConflicts(true);
+    }
+
+    private static void checkLatencyConflicts(boolean hostTakesReports) throws Exception {
+        SlackBridge.slacks.clear();
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(100_000);
+            renderer.hostPhaseLock = hostTakesReports;
+            renderer.refreshSlotsEnabled = true;
+            renderer.vsyncIntervalNs = INTERVAL_NS;
+            renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
+            try {
+                for (int i = 0; i < 50; i++) {
+                    long sync = VSYNC_NS + i * INTERVAL_NS;
+                    long latch = sync + INTERVAL_NS - DEADLINE_NS;
+                    renderer.onFrameTimeline(sync, sync + INTERVAL_NS, latch);
+                    // The preceding frame just missed the latch, so its successor
+                    // can replace it even though releases are nearly a frame apart.
+                    long ready = latch - (i < 10 ? (i % 2 == 0 ? 100_000 : 700_000) : 3_000_000);
+                    long stamp = releaseOutput(renderer, i, ready);
+                    if (i < 3 || i >= 42) {
+                        assertEquals("direct before repeated conflicts and once clear", ready, stamp);
+                        assertEquals(ready, renderer.frameLatencyStats.lastCaptureSubmitNs);
+                    } else if (i >= 4 && i < 10) {
+                        assertEquals("one turn per output", sync + 2 * INTERVAL_NS - INTERVAL_NS / 2, stamp);
+                        long hold = i % 2 == 0 ? 0 : INTERVAL_NS;
+                        assertEquals("count only the extra turn", ready + hold, renderer.frameLatencyStats.lastCaptureSubmitNs);
+                    }
+                }
+                assertEquals(hostTakesReports ? 50 : 0, SlackBridge.slacks.size());
+                if (hostTakesReports) {
+                    assertEquals("phase uses readiness, including during recovery", 100_000L,
+                            SlackBridge.slacks.get(6).longValue());
+                    assertEquals(700_000L, SlackBridge.slacks.get(7).longValue());
+                }
+            } finally {
+                renderer.videoDecoder.release();
+            }
+        }
+    }
+
+    @Test public void latencyRecoveryNeedsALiveFixedTimelineAndResetsAfterAFlush() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(100_000);
+            renderer.vsyncIntervalNs = INTERVAL_NS;
+            renderer.refreshSlotsEnabled = true;
+            renderer.hostPhaseLock = false;
+            for (int i = 0; i < 64; i++) {
+                long sync = VSYNC_NS + i * INTERVAL_NS;
+                long latch = sync + INTERVAL_NS - DEADLINE_NS;
+                long ready = latch - (i % 2 == 0 ? 100_000 : 700_000);
+                renderer.outputHasArrSupport = i < 16;
+                renderer.prefs.vrr = i >= 16 && i < 24;
+                renderer.refreshSlotsEnabled = i < 24 || i >= 32;
+                if (i >= 32 && i < 40) renderer.vsyncPacer.doFrame(sync);
+                else renderer.onFrameTimeline(sync, sync + INTERVAL_NS, latch);
+                if (i == 48) renderer.vsyncPacer.resetPacingOnRecovery();
+                if (i == 56) renderer.setStreamFrameRateMilliHz(50_000);
+                boolean recovery = (i >= 43 && i < 48) || (i >= 51 && i < 56);
+                long stamp = renderer.vsyncPacer.latencyDisplayNs(ready);
+                // The first slot takes the earliest turn. A timestamp half a period
+                // before it may be in the past on displays with a short latch lead.
+                long firstSlot = sync + INTERVAL_NS / 2;
+                long expected = i == 43 || i == 51 ? firstSlot : firstSlot + INTERVAL_NS;
+                assertEquals("frame " + i, recovery ? expected : ready, stamp);
+                if (!recovery) assertEquals(ready, renderer.vsyncPacer.refreshSlotHandoffNs(ready, stamp));
+            }
+        }
+    }
+
+    @Test public void latencyReportsTheSameReadyPhaseWhenTheCodecHandoffBlocks() throws Exception {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(100_000);
+            samplePhase(renderer);
+            renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
+            try {
+                long[] handoffDelays = {0, 4_000_000L, 6_000_000L, 0};
+                for (int i = 0; i < handoffDelays.length; i++) {
+                    long ready = VSYNC_NS + i * INTERVAL_NS + 5_000_000L;
+                    long delay = handoffDelays[i];
+                    renderer.vsyncTimeNs = VSYNC_NS + i * INTERVAL_NS;
+                    // The handoff can cross the latch and even the next callback.
+                    // The decoder provided every frame at precisely the same phase.
+                    OneFrameCodec.onHandoff = () -> {
+                        renderer.testClockNs = ready + delay;
+                        renderer.vsyncTimeNs = renderer.testClockNs - renderer.testClockNs % INTERVAL_NS;
+                    };
+                    releaseOutput(renderer, i, ready);
+                }
+                assertEquals(Collections.nCopies(handoffDelays.length, 3_000_000L), SlackBridge.slacks);
+            } finally {
+                OneFrameCodec.onHandoff = null;
+                renderer.videoDecoder.release();
+            }
+        }
     }
 
     @Test public void pcFrameTimesReportsThePhaseWithRoomBeforeTheLatch() {
@@ -122,7 +225,6 @@ public class MediaCodecPhaseReportTest {
                 ReflectionHelpers.callInstanceMethod(renderer, "startRendererThread");
                 Thread thread = ReflectionHelpers.getField(renderer, "rendererThread");
                 thread.join(5000);
-                long doneNs = System.nanoTime();
                 assertFalse("Renderer did not finish its output turn", thread.isAlive());
 
                 assertEquals(0, OneFrameCodec.dropped);
@@ -130,12 +232,12 @@ public class MediaCodecPhaseReportTest {
                         OneFrameCodec.dueNs - OneFrameCodec.releasedAtNs > deadlineNs / 2);
                 assertEquals(1, SlackBridge.slacks.size());
                 long slackNs = SlackBridge.slacks.get(0);
-                // Ready after the release call returned and before the renderer thread ended.
+                // Ready after starting the renderer and by the time the codec gets the frame.
                 long latchNs = deadlineNs + MediaCodecDecoderRenderer.SCHEDULED_LATCH_ROOM_NS;
                 assertTrue("slack " + slackNs, slackNs <= MediaCodecDecoderRenderer.latchSlackNs(
-                        OneFrameCodec.releasedAtNs, vsyncNs, intervalNs, latchNs));
+                        vsyncNs, vsyncNs, intervalNs, latchNs));
                 assertTrue("slack " + slackNs, slackNs >= MediaCodecDecoderRenderer.latchSlackNs(
-                        doneNs, vsyncNs, intervalNs, latchNs));
+                        OneFrameCodec.releasedAtNs, vsyncNs, intervalNs, latchNs));
             } finally {
                 renderer.stop();
                 codec.release();
@@ -232,15 +334,15 @@ public class MediaCodecPhaseReportTest {
             try {
                 long release = VSYNC_NS + 3_000_000L;
                 long first = VSYNC_NS + 2 * interval - interval / 2;
-                assertEquals(first, releaseSmoothOutput(renderer, 0, release));
+                assertEquals(first, releaseOutput(renderer, 0, release));
                 assertEquals("first available refresh", release, renderer.frameLatencyStats.lastCaptureSubmitNs);
                 long second = release + 1_000_000L;
-                assertEquals(first + interval, releaseSmoothOutput(renderer, 1, second));
+                assertEquals(first + interval, releaseOutput(renderer, 1, second));
                 assertEquals("one extra refresh", second + interval, renderer.frameLatencyStats.lastCaptureSubmitNs);
                 assertEquals("the third frame shares the second's refresh", first + interval,
-                        releaseSmoothOutput(renderer, 2, release + 2_000_000L));
+                        releaseOutput(renderer, 2, release + 2_000_000L));
                 assertEquals("a later frame resumes at the first available refresh", first + 5 * interval,
-                        releaseSmoothOutput(renderer, 3, release + 5 * interval));
+                        releaseOutput(renderer, 3, release + 5 * interval));
             } finally {
                 renderer.videoDecoder.release();
             }
@@ -259,11 +361,11 @@ public class MediaCodecPhaseReportTest {
                 try {
                     long release = VSYNC_NS + 3_000_000L;
                     long expected = fps > 120 ? release : VSYNC_NS + interval - interval / 2;
-                    assertEquals(fps + " fps on 120 Hz", expected, releaseSmoothOutput(renderer, 0, release));
+                    assertEquals(fps + " fps on 120 Hz", expected, releaseOutput(renderer, 0, release));
                     if (fps == 120) {
                         renderer.refreshSlotsEnabled = false;
                         assertEquals("debug switch restores untimed release", 0L,
-                                releaseSmoothOutput(renderer, 1, release + interval));
+                                releaseOutput(renderer, 1, release + interval));
                     }
                 } finally {
                     renderer.videoDecoder.release();
@@ -272,7 +374,7 @@ public class MediaCodecPhaseReportTest {
         }
     }
 
-    private static long releaseSmoothOutput(MediaCodecDecoderRenderer renderer, int index, long nowNs) {
+    private static long releaseOutput(MediaCodecDecoderRenderer renderer, int index, long nowNs) {
         renderer.testClockNs = nowNs;
         long ptsUs = index + 1L;
         long inputNs = nowNs - 1_000_000L;
@@ -483,6 +585,7 @@ public class MediaCodecPhaseReportTest {
         static FrameLatencyStats stats;
         static int dequeues, dropped;
         static long releasedAtNs, dueNs;
+        static Runnable onHandoff;
 
         @Implementation public int dequeueOutputBuffer(MediaCodec.BufferInfo info, long timeoutUs) {
             if (dequeues++ > 0) {
@@ -512,6 +615,7 @@ public class MediaCodecPhaseReportTest {
         @Implementation public void releaseOutputBuffer(int index, long timestampNs) {
             releasedAtNs = System.nanoTime();
             dueNs = timestampNs;
+            if (onHandoff != null) onHandoff.run();
         }
     }
 }

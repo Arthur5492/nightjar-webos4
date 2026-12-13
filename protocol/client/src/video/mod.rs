@@ -594,8 +594,43 @@ impl VideoReceiver {
     }
 
     /// Processes one datagram from the video socket received at `now_us` (any monotonic
-    /// microsecond clock; it also stamps completed frames).
+    /// microsecond clock; it also stamps completed frames). A standalone datagram
+    /// gets the classic receiver's immediate loss prediction.
     pub fn receive(&mut self, datagram: &[u8], now_us: u64, sink: &mut impl VideoSink) {
+        self.receive_packet(datagram, now_us, sink);
+        self.predict_loss(now_us, 0, sink);
+    }
+
+    /// One packet from a socket read. Check for speculative loss only after all the
+    /// queued packets, including when a duplicate ends the read.
+    pub(crate) fn receive_in_batch(
+        &mut self,
+        datagram: &[u8],
+        now_us: u64,
+        last: bool,
+        sink: &mut impl VideoSink,
+    ) {
+        // A short burst can span multiple reads. This bounds speculation by the
+        // packets' arrival times. We never sleep or hold back a completed picture.
+        const REORDER_GRACE_US: u64 = 1_000;
+        self.receive_packet(datagram, now_us, sink);
+        if last {
+            self.predict_loss(now_us, REORDER_GRACE_US, sink);
+        }
+    }
+
+    fn predict_loss(&mut self, now_us: u64, grace_us: u64, sink: &mut impl VideoSink) {
+        let mut io = Io {
+            sink,
+            pools: &mut self.pools,
+            stats: &mut self.stats,
+            now_us,
+        };
+        self.queue
+            .predict_loss(&mut self.depacketizer, &mut io, grace_us);
+    }
+
+    fn receive_packet(&mut self, datagram: &[u8], now_us: u64, sink: &mut impl VideoSink) {
         self.stats.packets_received += 1;
         let datagram = &datagram[..datagram.len().min(self.max_datagram_size())];
         let header = if self.decryptor.is_some() {

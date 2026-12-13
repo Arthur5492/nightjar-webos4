@@ -592,9 +592,65 @@ fn smoothness_on_fractional_panel_does_not_falsely_drop_one_refresh_old_frames()
 }
 
 #[test]
+fn balanced_follows_the_stream_clock_through_bursts_on_faster_displays() {
+    // With no flip timestamps, the next turn may open half a refresh early. Repeated
+    // early takes must not subtract half a refresh from *every* stream period.
+    for refresh in [8_333, 6_944, 11_111] {
+        let mut pacer =
+            Pacer::new(PacingMode::Vsync, refresh).with_frame_pacing(FramePacing::Balanced, 60);
+        let mut taken = 0;
+        for tick in 0..900 {
+            let now = 1_000_000 + tick * refresh as u64;
+            // A new picture on every refresh exercises the newest-frame queue under load.
+            pacer.accept(decoded(now));
+            if let Some(picture) = pacer.take_due(now).0 {
+                assert_eq!(picture.decoded.ready_us, now);
+                let target = 1_000_000 + taken * 1_000_000 / 60;
+                assert!(
+                    now.abs_diff(target) <= refresh as u64 / 2 + 1,
+                    "{refresh} us display: frame {taken} taken at {now}, expected near {target}"
+                );
+                taken += 1;
+            }
+        }
+        assert!(taken > 300);
+    }
+}
+
+#[test]
+fn balanced_tracks_fractional_rate_changes_and_restarts_after_a_pause() {
+    let mut pacer =
+        Pacer::new(PacingMode::Vsync, 8_333).with_frame_pacing(FramePacing::Balanced, 60);
+    pacer.accept(decoded(100_000));
+    assert!(pacer.take_due(100_000).0.is_some());
+    let start = 105_000;
+    pacer.accept(decoded(start));
+    assert!(pacer.next_due().unwrap() > start);
+    pacer.set_fps_millihz(59_940);
+    assert_eq!(pacer.next_due(), Some(start));
+    assert!(pacer.take_due(start).0.is_some());
+    // At 59.94 fps, rounding to 60 fps would lose over a refresh in ten seconds.
+    for frame in 1..=600 {
+        let target = start + frame * 1_000_000_000 / 59_940;
+        pacer.accept(decoded(target - 6_000));
+        pacer.set_fps_millihz(59_940);
+        let gate = pacer.next_due().unwrap();
+        assert!(gate.abs_diff(target - 4_166) <= 1, "frame {frame}: {gate}");
+        assert!(pacer.take_due(gate).0.is_some());
+    }
+    let late = 11_000_000;
+    pacer.accept(decoded(late));
+    assert!(pacer.take_due(late).0.is_some());
+    pacer.accept(decoded(late + 100));
+    assert_eq!(pacer.next_due(), Some(late + 12_516));
+    pacer.set_min_interval_us(6_944);
+    assert_eq!(pacer.next_due(), Some(late + 100));
+}
+
+#[test]
 fn balanced_paces_newest_frame_to_stream_cadence_on_faster_displays() {
     // 60 fps stream (16_666 us) on 144 Hz display (6_944 us refresh, held_refreshes == 1):
-    // Balanced spaces turns by frame_us - refresh_us / 2 (13_194 us) and always shows the newest
+    // Balanced opens the first turn at frame_us - refresh_us / 2 (13_194 us) and shows the newest
     // waiting frame when the turn opens, unlike Latency which shows immediately at the next V-Sync.
     let mut balanced =
         Pacer::new(PacingMode::Vsync, 6_944).with_frame_pacing(FramePacing::Balanced, 60);

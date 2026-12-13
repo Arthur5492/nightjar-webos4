@@ -557,6 +557,75 @@ fn frames_that_only_move_later_stay_less_than_a_picture_past_the_margin() {
     }
 }
 
+fn picture_window(lock: &mut PhaseLock, period: i64, lead: i64) -> i64 {
+    lock.on_report(&Report { frames: 30, period_ns: period as u32, lead_ns: lead as i32, spread_ns: 550_000 });
+    (0..30).map(|_| lock.next_interval_ns(period) - period).sum()
+}
+
+#[test]
+fn a_picture_move_that_did_not_change_the_lead_is_not_repeated() {
+    // At 60 fps on 120 Hz the report covers a held turn (two refreshes).
+    // Taking the next picture of a 120 fps game can move the turn along
+    // with it. Another move would only stretch a frame to three refreshes
+    // at every report, without gaining any room before the latch.
+    let mut lock = PhaseLock::default();
+    lock.set_step(GAME);
+    assert_eq!(picture_window(&mut lock, SIXTY, 600_000), GAME);
+    for window in 0..20 {
+        lock.set_step(GAME);
+        let lead = if window % 2 == 0 { 580_000 } else { 600_000 };
+        assert_eq!(picture_window(&mut lock, SIXTY, lead), 0, "window {window}");
+    }
+    assert!(lock.drift_ns.unwrap().abs() < 1_000);
+    // A real change in where frames land lets the lock move them again.
+    assert_eq!(picture_window(&mut lock, SIXTY, -3_000_000), GAME);
+}
+
+#[test]
+fn a_new_source_or_refresh_can_move_a_previously_unmoved_picture() {
+    for source_changed in [false, true] {
+        let mut lock = PhaseLock::default();
+        lock.set_step(GAME);
+        assert_eq!(picture_window(&mut lock, SIXTY, 600_000), GAME);
+        assert_eq!(picture_window(&mut lock, SIXTY, 600_000), 0);
+        assert_eq!(picture_window(&mut lock, SIXTY, 600_000), 0);
+        if source_changed {
+            lock.set_step(SIXTY / 3);
+            assert_eq!(picture_window(&mut lock, SIXTY, 600_000), 2 * (SIXTY / 3));
+        } else {
+            assert_eq!(picture_window(&mut lock, 16_683_333, 600_000), GAME);
+        }
+    }
+}
+
+#[test]
+fn an_effective_picture_move_can_arrive_a_report_late_and_keep_following_drift() {
+    for stale in [false, true] {
+        let mut lock = PhaseLock::default();
+        lock.set_step(GAME);
+        let mut lead = 600_000;
+        assert_eq!(picture_window(&mut lock, SIXTY, lead), GAME);
+        if stale {
+            assert_eq!(picture_window(&mut lock, SIXTY, lead), 0);
+        }
+        // On 60 Hz the same move gains a different place before the latch.
+        lead -= GAME;
+        assert_eq!(picture_window(&mut lock, SIXTY, lead), 0);
+        assert_eq!(lock.drift_ns, Some(0));
+        // The game now runs 10 us early per frame, enough to need a further
+        // move in these 20 windows. Account for the actual shift of each one.
+        let mut total = 0;
+        for _ in 0..20 {
+            lead = wrap_half(lead + 30 * 10_000, SIXTY);
+            let shift = picture_window(&mut lock, SIXTY, lead);
+            lead = wrap_half(lead - shift, SIXTY);
+            total += shift;
+        }
+        assert_eq!(total, GAME);
+        assert!((lock.drift_ns.unwrap() - 10_000).abs() < 100);
+    }
+}
+
 #[test]
 fn a_correction_left_from_one_mode_never_applies_in_the_other() {
     let report = |lead_ns: i64| Report { frames: 30, period_ns: SIXTY as u32, lead_ns: lead_ns as i32, spread_ns: 0 };

@@ -798,4 +798,5 @@
     <string name="decoder_cpu_warmup_light">Light</string>
     <string name="decoder_cpu_warmup_balanced">Balanced</string>
     <string name="decoder_cpu_warmup_strong">Strong</string>
+    <string name="decoder_cpu_warmup_sustained">Sustained (high battery use)</string>
 </resources>

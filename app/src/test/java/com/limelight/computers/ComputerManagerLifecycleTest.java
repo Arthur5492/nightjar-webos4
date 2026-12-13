@@ -526,10 +526,13 @@ public class ComputerManagerLifecycleTest {
             Manager service = controller.get();
             try {
                 ComputerDetails details = new ComputerDetails();
-                details.uuid = "nv-host";
-                details.localAddress = new ComputerDetails.AddressTuple("127.0.0.1", srv.port);
+                // A manual connection can teach us a LAN address. A confirmed local
+                // address takes precedence over LocalIP (PollSavesOnlyChangesTest).
+                details.manualAddress = new ComputerDetails.AddressTuple("127.0.0.1", srv.port);
 
                 assertTrue(service.pollComputer(details));
+                assertEquals("nv-host", details.uuid);
+                assertEquals(details.manualAddress, details.activeAddress);
                 assertEquals(new ComputerDetails.AddressTuple("192.168.1.50", srv.port), details.localAddress);
                 assertTrue(details.sessionIdle);
                 assertTrue(details.nvidiaServer);

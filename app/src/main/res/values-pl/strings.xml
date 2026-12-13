@@ -743,4 +743,5 @@
     <string name="decoder_cpu_warmup_light">Lekkie</string>
     <string name="decoder_cpu_warmup_balanced">Zrównoważone</string>
     <string name="decoder_cpu_warmup_strong">Mocne</string>
+    <string name="decoder_cpu_warmup_sustained">Ciągłe (duże zużycie baterii)</string>
 </resources>

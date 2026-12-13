@@ -413,8 +413,8 @@ final class MediaCodecFramePresenter {
                 displayAtNs = displayQueueDrop ? 0 : r.vsyncPacer.planRefreshSlot(releaseNs);
                 handoffAtNs = displayQueueDrop ? 0 : r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
             } else {
-                displayAtNs = r.vsyncPacer.heldDisplayNs(releaseNs);
-                handoffAtNs = displayAtNs;
+                displayAtNs = displayQueueDrop ? 0 : r.vsyncPacer.latencyDisplayNs(releaseNs);
+                handoffAtNs = displayQueueDrop ? 0 : r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
             }
             if (displayQueueDrop) {
                 dropForDisplayQueue(lastIndex, releaseNs);
@@ -422,18 +422,14 @@ final class MediaCodecFramePresenter {
             } else {
                 countRenderRelease(lastIndex, releaseNs, handoffAtNs, displayAtNs);
                 releaseOutputFrame(lastIndex, displayAtNs);
+                // A codec handoff may block past the latch. Report the time the frame was
+                // ready to submit, before that wait, just as on the Choreographer path.
+                if (!exceedsRefresh) r.vsyncPacer.reportPhaseSlack(releaseNs);
             }
         }
         // Artemis counts the frame it presents. Its decode time ended when the
         // decoder returned it; release and pacing waits are not decode time.
         r.frameLatencyStats.onArtemisDecodeCounted(lastPtsUs);
-        // A scheduled frame is only stamped with its due time, never waited for (ScheduledRelease):
-        // now is when it is ready in either mode, not when it is shown. Skip when stream rate
-        // exceeds display refresh (e.g. 240/480/1000 Hz on a 60 Hz TV).
-        if (!exceedsRefresh) {
-            r.vsyncPacer.reportPhaseSlack(r.nowNs());
-        }
-
         if (shown) r.noteFrameRendered();
         return outIndex;
     }
@@ -509,7 +505,9 @@ final class MediaCodecFramePresenter {
     }
 
     private void resetSlotsAfterDrop() {
-        if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED ||
+        if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY) {
+            r.vsyncPacer.resetLatencyRecovery();
+        } else if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED ||
                 r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS) {
             r.refreshSlots.reset();
         }

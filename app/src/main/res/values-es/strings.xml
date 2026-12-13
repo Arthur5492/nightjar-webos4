@@ -743,4 +743,5 @@
     <string name="decoder_cpu_warmup_light">Suave</string>
     <string name="decoder_cpu_warmup_balanced">Equilibrado</string>
     <string name="decoder_cpu_warmup_strong">Fuerte</string>
+    <string name="decoder_cpu_warmup_sustained">Continuo (alto consumo de batería)</string>
 </resources>

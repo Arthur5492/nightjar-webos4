@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use nightjar_policy::hosts::{
-    EndpointSlot, HostReachState, filter_probe_plan_for_vpn, has_non_wan_candidate,
+    CandidateSlot, EndpointSlot, HostReachState, filter_probe_plan_for_vpn, has_non_wan_candidate,
     is_wan_candidate, probe_plan_with_extras, punches_now,
 };
 
@@ -187,18 +187,31 @@ impl HostManager {
         candidate.sync_shared_from_slots();
         let uuid = win.info.unique_id.clone();
         let mut taken_tunnel = None;
+        let mut superseded = None;
         let snap = {
             let _rem_guard = self
                 .inner
                 .removal_lock
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // A discovery can identify a pinned PC by another adapter. That response
+            // says nothing about reachability at the address the user selected.
+            if let Some(saved) = self.get_snapshot(&uuid)
+                && saved.pinned_endpoint.as_ref().is_some_and(|pin| {
+                    pin.address != win.candidate.address || pin.port != win.candidate.port
+                })
+            {
+                return saved;
+            }
             let mut snap = self.upsert_tuple(candidate);
             if let Some(arc) = self.get_tuple(&uuid) {
                 let mut t = arc.lock().unwrap_or_else(|e| e.into_inner());
                 if t.removal_tombstone {
                     return snap;
                 }
+                // Invalidate a poll of the old address before publishing the new
+                // snapshot. Cancel its sockets after dropping the tuple locks.
+                superseded = t.active_cancel.take();
                 t.poll_state.record_poll_success(self.now_ms());
                 apply_server_info(
                     &mut t.snapshot,
@@ -237,6 +250,9 @@ impl HostManager {
             }
             snap
         };
+        if let Some(poll) = superseded {
+            poll.cancel();
+        }
         internet::stop_taken(taken_tunnel);
         self.emit(&snap);
         snap
@@ -718,12 +734,13 @@ pub(super) fn apply_server_info(
     candidate: &nightjar_policy::hosts::ProbeCandidate,
     vpn_active: bool,
 ) {
+    if snap.entry.shared.unique_id.is_empty() {
+        snap.entry.shared.unique_id.clone_from(&info.unique_id);
+    }
     if !info.hostname.is_empty() && info.hostname != "UNKNOWN" {
         snap.entry.shared.name = info.hostname.clone();
     }
-    if let Some(ref mac) = info.mac_address {
-        snap.entry.shared.mac = Some(mac.clone());
-    }
+    nightjar_policy::wol::remember_mac(&mut snap.entry.shared.mac, info.mac_address.as_deref());
     if info.https_port != 0 {
         snap.entry.shared.https_port = info.https_port;
     }
@@ -734,12 +751,19 @@ pub(super) fn apply_server_info(
         address: candidate.address.clone(),
         port: answered_port,
     });
-    if let Some(ref local_ip) = info.local_ip
+    // LocalIP can name a different adapter. A successful LAN probe is better
+    // evidence, and a reply via another path must not lose the old LAN address.
+    if candidate.slot != CandidateSlot::Local
+        && let Some(ref local_ip) = info.local_ip
         && !local_ip.is_empty()
         && !local_ip.starts_with("127.")
         && !(vpn_active && is_wan_candidate(candidate) && snap.entry.local_endpoint.is_none())
     {
-        snap.entry.local_endpoint = EndpointSlot::new(local_ip, answered_port);
+        replace_slot_keeping_other(
+            &mut snap.entry.local_endpoint,
+            EndpointSlot::new(local_ip, answered_port),
+            &mut snap.entry.shared.other_addresses,
+        );
     }
     if let Some(ref external_ip) = info.external_ip
         && !external_ip.is_empty()
@@ -772,9 +796,7 @@ pub(super) fn merge_entry_in_memory(dst: &mut HostEntry, src: HostEntry) {
     if !src.shared.name.is_empty() {
         dst.shared.name = src.shared.name;
     }
-    if src.shared.mac.is_some() {
-        dst.shared.mac = src.shared.mac;
-    }
+    nightjar_policy::wol::remember_mac(&mut dst.shared.mac, src.shared.mac.as_deref());
     replace_slot_keeping_other(
         &mut dst.local_endpoint,
         src.local_endpoint,

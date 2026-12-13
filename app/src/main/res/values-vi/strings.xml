@@ -743,4 +743,5 @@
     <string name="decoder_cpu_warmup_light">Nhẹ</string>
     <string name="decoder_cpu_warmup_balanced">Cân bằng</string>
     <string name="decoder_cpu_warmup_strong">Mạnh</string>
+    <string name="decoder_cpu_warmup_sustained">Liên tục (tốn nhiều pin)</string>
 </resources>

@@ -225,6 +225,9 @@ pub struct PhaseLock {
     hold_frames: i64,
     /// Frames since the last move of a picture.
     since_move: i64,
+    /// Lead just before a picture moved. A fractional hold can move the latch
+    /// with the picture, leaving the lead unchanged.
+    lead_before_move_ns: Option<i64>,
     locked: bool,
     /// How much earlier frames reach the client each frame at an interval of exactly the
     /// client's period: the trim that holds them in place. Measured from report to report and
@@ -271,6 +274,7 @@ impl PhaseLock {
             step_ns: 0,
             hold_frames: 0,
             since_move: i64::MAX,
+            lead_before_move_ns: None,
             locked: false,
             drift_ns: None,
             drift_lead_ns: None,
@@ -296,6 +300,9 @@ impl PhaseLock {
             if step_ns > 0 {
                 self.trim_ns = 0;
             }
+        }
+        if self.step_ns != step_ns {
+            self.lead_before_move_ns = None;
         }
         self.step_ns = step_ns;
     }
@@ -358,7 +365,26 @@ impl PhaseLock {
         let window = i64::from(report.frames);
         let frames = window.max(1);
         let limit = Self::trim_limit_ns(period, frames);
-        let across = self.since_move < window + window / 2 && spread > period / 4;
+        let recent_move = self.since_move < window + window / 2;
+        let across = recent_move && spread > period / 4;
+        if let Some(before) = self.lead_before_move_ns.filter(|_| !across) {
+            // A 120 fps game at 60 fps on 120 Hz can move its held turn one refresh
+            // later along with the picture. Spending another picture every report
+            // then gains no room before the latch. Allow a little jitter around
+            // the old lead (under 0.7 ms for a picture at 120 fps).
+            let distance = wrap_half(self.step_ns, period).abs();
+            if spread > period / 4 || wrap_half(lead - before, period).abs() >= distance / 12 {
+                self.lead_before_move_ns = None;
+            } else if recent_move {
+                // This report may still describe frames from before the move.
+                // Keep the expected shift for the next drift sample.
+                self.pending_ns = 0;
+                return;
+            } else {
+                // The latch moved too. The unchanged lead is not clock drift.
+                self.drift_shift_ns = 0;
+            }
+        }
         if spread > period / 2 {
             // Frames all over the refresh (a busy host): the drift learned before still holds for
             // one bad window; measure it afresh from the next narrow window.
@@ -380,7 +406,7 @@ impl PhaseLock {
             let step = self.step_ns % period;
             self.trim_ns = 0;
             self.pending_ns = 0;
-            if step < period / 16 || step > period - period / 16 || across {
+            if step < period / 16 || step > period - period / 16 || across || self.lead_before_move_ns.is_some() {
                 return;
             }
             // How far the early edge is past the target now, round the refresh (under the
@@ -455,7 +481,12 @@ impl PhaseLock {
         let step = if self.hold_frames > 0 { 0 } else { self.pending_ns.clamp(-max, max) };
         self.hold_frames = (self.hold_frames - 1).max(0);
         self.pending_ns -= step;
-        self.since_move = if self.step_ns > 0 && step != 0 { 0 } else { self.since_move.saturating_add(1) };
+        if self.step_ns > 0 && step != 0 {
+            self.since_move = 0;
+            self.lead_before_move_ns = self.drift_lead_ns;
+        } else {
+            self.since_move = self.since_move.saturating_add(1);
+        }
         self.drift_frames += 1;
         self.drift_shift_ns += self.trim_ns + step;
         self.period_ns + self.trim_ns + step

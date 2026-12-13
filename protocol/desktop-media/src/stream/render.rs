@@ -64,7 +64,12 @@ impl Streaming {
         let refreshes = self.vsync_refreshes();
         // The turns are on a new grid, and a display mode may restart its refresh count: the old
         // grid's aim and lateness say nothing about them. A stream at one rate keeps its turns.
-        self.held_anchor.restart_on_rate_change(self.vrr.refreshes, refreshes);
+        if self
+            .held_anchor
+            .restart_on_rate_change(self.vrr.refreshes, refreshes)
+        {
+            self.held_clock = phase::HeldClock::default();
+        }
         self.vrr.set_refreshes(refreshes);
         let probe = self.race_probe.as_ref();
         // Once per hold: a swap chain whose statistics failed tries the hold again every few seconds.
@@ -592,14 +597,28 @@ impl Streaming {
             let now = session::now_us();
             let mut row = crate::timing_csv::Glass::default();
             for shown in self.glass.poll(now) {
-                if let Some(glass_us) = shown.glass_us() {
+                if self.vrr.check
+                    && self.vrr.fallback == PacingMode::Vsync
+                    && self.pacer.mode == PacingMode::HostTimes
+                    && self.settings.fractional_vsync
+                    && let Some(probe) = self.race_probe.as_mut()
+                    && let Some(hz) = self.plan.display.reported_refresh_hz()
+                {
+                    probe.observe_wayland(
+                        shown,
+                        hz,
+                        self.shared.fps_millihz.load(Ordering::Relaxed),
+                    );
+                }
+                let Some(answer) = crate::timing_csv::Glass::presented(shown) else {
+                    continue;
+                };
+                if let Some(glass_us) = answer.at_us {
                     self.doctor.shown(0, shown.ready_us, glass_us);
                     self.held_clock.shown(shown.frame, glass_us);
                     self.capture_latency.record_display(u64::from(shown.frame), glass_us, 0);
                 }
-                if let wl_presentation::Outcome::Presented { to_glass_ns, flags } = shown.outcome {
-                    row = crate::timing_csv::Glass { frame: Some(shown.frame), to_glass_us: to_glass_ns.map(|ns| ns / 1000), flags: Some(flags) };
-                }
+                row = answer;
             }
             (row, self.glass.timing(now))
         };
@@ -670,7 +689,9 @@ impl Streaming {
             self.held_draw.reset();
         }
         // A held stream's turns count from its pictures, not its redraws (`phase::HeldAnchor`).
-        if let Some(p) = picture.as_ref().filter(|_| !flipped.refused && self.vrr.held(self.pacer.mode) > 1) {
+        if let Some(p) = picture.as_ref().filter(|_| {
+            !flipped.refused && !flipped.present_failed && self.vrr.held(self.pacer.mode) > 1
+        }) {
             if cfg!(windows) {
                 self.held_anchor.presented(phase::last_present_count(renderer));
             } else {

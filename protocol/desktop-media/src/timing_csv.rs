@@ -49,6 +49,10 @@
 //! `present_count` (the chain's count for this present), `stat_present_count`,
 //! `stat_present_refresh` and `stat_sync_refresh` (DXGI_FRAME_STATISTICS' PresentCount,
 //! PresentRefreshCount and SyncRefreshCount) and `stat_sync_ns` (SyncQPCTime on the session clock).
+//!
+//! On Wayland, `glass_ns` dates `glass_frame` on the session clock. The compositor answers
+//! asynchronously. Its `present_to_glass_ms` starts at the feedback request, before the
+//! fractional V-Sync wait, so adding this duration to `present_ns` would count the wait twice.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -87,11 +91,11 @@ pub const SCHEDULER_COLUMNS: [&str; 10] = [
 ];
 
 /// The desktop's own columns after those.
-pub const EXTRA_COLUMNS: [&str; 16] = [
+pub const EXTRA_COLUMNS: [&str; 17] = [
     "early", "first_block_ns", "due_ns", "present_begin_ns", "present_count", "stat_present_count", "stat_present_refresh",
     "stat_sync_refresh", "stat_sync_ns",
     "scan_line_at_present", "in_vblank_at_present", "race_reason", "present_ns",
-    "glass_frame", "present_to_glass_ms", "presentation_flags",
+    "glass_frame", "present_to_glass_ms", "presentation_flags", "glass_ns",
 ];
 
 pub fn header() -> String {
@@ -142,10 +146,29 @@ pub struct Row {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Glass {
     pub frame: Option<u32>,
-    /// From the present call to the glass (µs), None when the compositor's clock cannot time it.
+    /// From the feedback request to the glass (µs), None for an untimed answer.
     pub to_glass_us: Option<u64>,
     /// `wp_presentation_feedback.kind` bits.
     pub flags: Option<u32>,
+    /// Presentation timestamp of `frame` on the session clock.
+    pub at_us: Option<u64>,
+}
+
+impl Glass {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn presented(shown: &crate::stream::wl_presentation::Shown) -> Option<Self> {
+        use crate::stream::wl_presentation::Outcome;
+
+        let Outcome::Presented { to_glass_ns, flags } = shown.outcome else {
+            return None;
+        };
+        Some(Self {
+            frame: Some(shown.frame),
+            to_glass_us: to_glass_ns.map(|ns| ns / 1000),
+            flags: Some(flags),
+            at_us: shown.glass_us(),
+        })
+    }
 }
 
 /// `IDXGISwapChain::GetFrameStatistics` and the chain's present count, read after a present.
@@ -393,7 +416,7 @@ pub fn extra_fields(row: &Row) -> String {
     let count = |n: u32| if n == 0 { String::new() } else { n.to_string() };
     let flip = &row.flip;
     format!(
-        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         row.early, timestamp(row.first_block_us), timestamp(row.due_us), timestamp(row.begin_us), count(flip.present_count),
         count(flip.stat_present_count), count(flip.stat_present_refresh), count(flip.stat_sync_refresh), timestamp(flip.stat_sync_us),
         row.scan.line.map_or_else(String::new, |line| line.to_string()),
@@ -403,6 +426,7 @@ pub fn extra_fields(row: &Row) -> String {
         row.glass.frame.map_or_else(String::new, |n| n.to_string()),
         row.glass.to_glass_us.map_or_else(String::new, |us| milliseconds(us * 1000)),
         row.glass.flags.map_or_else(String::new, crate::stream::wl_presentation::flag_names),
+        row.glass.at_us.map_or_else(String::new, timestamp),
     )
 }
 

@@ -3,7 +3,7 @@
 
 pub use nightjar_core::wol::{WakeStep as Step, WakeWait, Wakes, targets};
 
-use nightjar_core::wol::{Links, WakeHost, plan, send_udp};
+use nightjar_core::wol::{Links, WakeHost, prepare};
 use nightjar_desktop_config::config::HostRecord;
 
 fn read_links() -> Links {
@@ -37,8 +37,7 @@ pub fn wake(host: &HostRecord) -> Result<(), String> {
         own_wake_macs: &host.own_wake_macs,
         fallback_http_port: host.http_port,
     };
-    let plan = plan(&wake_host, &read_links())?;
-    send_udp(&plan)
+    prepare(&wake_host, &read_links())?.send()
 }
 
 fn collect_endpoints(host: &HostRecord) -> Vec<(String, u16)> {

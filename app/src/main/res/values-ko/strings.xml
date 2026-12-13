@@ -743,4 +743,5 @@
     <string name="decoder_cpu_warmup_light">약하게</string>
     <string name="decoder_cpu_warmup_balanced">균형</string>
     <string name="decoder_cpu_warmup_strong">강하게</string>
+    <string name="decoder_cpu_warmup_sustained">지속 실행(배터리 소모 높음)</string>
 </resources>

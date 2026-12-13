@@ -65,8 +65,14 @@ pub fn drop_queued_frames(mode: i32) -> bool {
         Some(FramePacingMode::MaxSmoothness | FramePacingMode::CapFps)
     )
 }
+/// Open the turn at the nearest refresh. A full refresh of look-ahead puts the
+/// previous tick right on the boundary at 2x, 3x and 4x, so a few microseconds
+/// of jitter can alternate short and long turns without changing the frame count.
+pub fn frame_due_from_ns(due_ns: i64, iv_ns: i64) -> i64 {
+    due_ns.saturating_sub(iv_ns.max(0) / 2)
+}
 pub fn is_frame_due(due_ns: i64, vsync_ns: i64, iv_ns: i64) -> bool {
-    i128::from(vsync_ns) + i128::from(iv_ns) >= i128::from(due_ns)
+    vsync_ns >= frame_due_from_ns(due_ns, iv_ns)
 }
 pub fn frame_interval_ns(fps_mhz: i32) -> Option<i64> {
     (MIN_FPS_MILLI_HZ..=MAX_FPS_MILLI_HZ)
@@ -663,6 +669,47 @@ pub fn fps_follows_display(vrr: bool, fps: i32, panel_max_hz: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balanced_uses_even_turns_when_decode_straddles_the_previous_refresh() {
+        // A frame can be ready just before or just after the refresh *before* its turn.
+        // Counting frames alone misses alternating short and long gaps at the same FPS.
+        for (fps, multiple) in [
+            (60_000, 2),
+            (59_940, 2),
+            (45_000, 2),
+            (40_000, 3),
+            (30_000, 4),
+        ] {
+            let hz = i64::from(fps) * multiple;
+            let period = 1_000_000_000_000_i64;
+            let refresh = (period + hz / 2) / hz;
+            let at = |tick: i64| 1_000_000_000 + (tick * period + hz / 2) / hz;
+            let mut due = 0;
+            let mut frame = 0;
+            let mut missed = false;
+            for tick in 0..1200 {
+                let vsync = at(tick) + [0, 2000, 5000, -6000, 8000, -1000, 3000][tick as usize % 7];
+                if !is_frame_due(due, vsync, refresh) {
+                    continue;
+                }
+                let ready = at(frame * multiple) - refresh
+                    + [350_000, -320_000, -120_000, 210_000, -60_000][frame as usize % 5];
+                if ready > vsync {
+                    missed = true;
+                    continue;
+                }
+                assert_eq!(tick, frame * multiple, "{fps} mHz, frame {frame}");
+                due =
+                    next_frame_time_ns_for_vsync(if missed { 0 } else { due }, vsync, refresh, fps)
+                        .unwrap();
+                missed = false;
+                frame += 1;
+            }
+            assert_eq!(frame, 1200 / multiple);
+        }
+    }
+
     fn pm(id: i32, hz: f32, alts: &[f32]) -> PanelMode<'_> {
         PanelMode {
             id,
@@ -720,10 +767,8 @@ mod tests {
         let late_vsync = due_60 + iv_120;
         let next_late = next_frame_time_ns_for_vsync(due_60, late_vsync, iv_120, 60_000).unwrap();
         assert_eq!(next_late, late_vsync + 16_666_666);
-        // The due grid looks one full refresh ahead: due at the later vsync already counts at the
-        // one before it, but not a whole refresh early.
-        assert!(!is_frame_due(next_late, late_vsync, iv_120));
-        assert!(is_frame_due(next_late, late_vsync + iv_120, iv_120));
+        assert!(!is_frame_due(next_late, late_vsync + iv_120, iv_120));
+        assert!(is_frame_due(next_late, late_vsync + 2 * iv_120, iv_120));
         let jittered_late = late_vsync - 5_000;
         assert_eq!(
             next_frame_time_ns_for_vsync(due_60, jittered_late, iv_120, 60_000),
@@ -746,9 +791,7 @@ mod tests {
                 due_90 = next_frame_time_ns_for_vsync(due_90, v, iv_90, 60_000).unwrap();
             }
         }
-        // 60 fps on 90 Hz normal 3:2 pulldown keeps 600 frames in 900 ticks; the one-refresh
-        // look-ahead can show the window's boundary frame a refresh early, hence one either way.
-        assert!(rendered_90.abs_diff(600_i32) <= 1, "{rendered_90}");
+        assert_eq!(rendered_90, 600);
         // 59.94 fps on 60 Hz with +-5 us jitter keeps exact rate over 10 minutes.
         let iv_60 = 16_666_667_i64;
         let mut due_frac = 0_i64;
@@ -761,10 +804,7 @@ mod tests {
                 due_frac = next_frame_time_ns_for_vsync(due_frac, v, iv_60, 59_940).unwrap();
             }
         }
-        assert!(
-            rendered_frac.abs_diff(59_940 * 600 / 1000_i32) <= 1,
-            "{rendered_frac}"
-        );
+        assert_eq!(rendered_frac, 59_940 * 600 / 1000);
         assert_eq!(negotiated_frame_rate_milli_hz(59_940, 60), 59_940);
         assert_eq!(negotiated_frame_rate_milli_hz(59_940, 59), 59_000);
         assert_eq!(limited_frame_rate(60, 60.0), 59);

@@ -743,4 +743,5 @@
     <string name="decoder_cpu_warmup_light">Léger</string>
     <string name="decoder_cpu_warmup_balanced">Équilibré</string>
     <string name="decoder_cpu_warmup_strong">Fort</string>
+    <string name="decoder_cpu_warmup_sustained">En continu (forte consommation)</string>
 </resources>

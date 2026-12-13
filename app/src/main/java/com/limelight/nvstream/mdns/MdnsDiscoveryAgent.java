@@ -19,22 +19,30 @@ import java.net.NetworkInterface;
 import java.net.Socket;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public abstract class MdnsDiscoveryAgent implements AutoCloseable {
+    private static final int DISCOVERY_SETTLE_MS = 3000;
     protected MdnsDiscoveryListener listener;
 
     private final long handle = NightjarDiscoveryJni.mdnsCreate();
     private final HandleReaper.Token handleToken =
             HandleReaper.register(this, handle, NightjarDiscoveryJni::mdnsDestroy);
     private final ConcurrentHashMap<String, InetAddress> addrCache = new ConcurrentHashMap<>();
+    // Identity distinguishes a new announcement at the same address after a goodbye.
+    private final Set<MdnsComputer> probing = Collections.newSetFromMap(new IdentityHashMap<>());
+    private ScheduledExecutorService retries;
 
     public MdnsDiscoveryAgent(MdnsDiscoveryListener listener) {
         this.listener = listener;
@@ -42,7 +50,10 @@ public abstract class MdnsDiscoveryAgent implements AutoCloseable {
 
     @Override
     public void close() {
-        handleToken.close();
+        synchronized (probing) {
+            cancelProbes();
+            handleToken.close();
+        }
     }
 
     public abstract void startDiscovery(final int discoveryIntervalMs);
@@ -50,7 +61,18 @@ public abstract class MdnsDiscoveryAgent implements AutoCloseable {
     public abstract void stopDiscovery();
 
     protected final long resetDiscovery() {
-        return NightjarDiscoveryJni.mdnsReset(handle);
+        synchronized (probing) {
+            cancelProbes();
+            return NightjarDiscoveryJni.mdnsReset(handle);
+        }
+    }
+
+    private void cancelProbes() {
+        probing.clear();
+        if (retries != null) {
+            retries.shutdownNow();
+            retries = null;
+        }
     }
 
     protected final long getDiscoveryGeneration() {
@@ -76,7 +98,7 @@ public abstract class MdnsDiscoveryAgent implements AutoCloseable {
         Inet6Address v6GlobalAddr = getBestIpv6Address(v6Addrs);
 
         for (Inet4Address v4Addr : v4Addrs) {
-            if (!addComputer(new MdnsComputer(name, v4Addr, v6GlobalAddr, port), generation)) {
+            if (!addComputer(new MdnsComputer(name, v4Addr, v6GlobalAddr, port), generation, true)) {
                 return;
             }
         }
@@ -84,30 +106,65 @@ public abstract class MdnsDiscoveryAgent implements AutoCloseable {
             Inet6Address v6LocalAddr = getLocalAddress(v6Addrs);
 
             if (v6LocalAddr != null || v6GlobalAddr != null) {
-                addComputer(new MdnsComputer(name, v6LocalAddr, v6GlobalAddr, port), generation);
+                addComputer(new MdnsComputer(name, v6LocalAddr, v6GlobalAddr, port), generation, true);
             }
         }
     }
 
-    private boolean addComputer(MdnsComputer computer, long generation) {
-        String localKey = keyOf(computer.getLocalAddress());
-        String v6Key = keyOf(computer.getIpv6Address());
-        int decision = NightjarDiscoveryJni.mdnsBeginCandidate(
-                handle, computer.getName(), computer.getPort(), localKey, v6Key, generation);
-        if (decision == 0) {
-            return false;
+    private boolean addComputer(MdnsComputer computer, long generation, boolean announced) {
+        synchronized (probing) {
+            int decision = NightjarDiscoveryJni.mdnsBeginCandidate(handle, computer.getName(),
+                    computer.getPort(), keyOf(computer.getLocalAddress()), keyOf(computer.getIpv6Address()), generation);
+            if (decision != 2) return decision != 0;
+            probing.add(computer);
         }
-        // The probe can block on the network, so it runs without any Rust or Java lock held.
-        if (decision == 2 && listener.notifyComputerAdded(computer)) {
-            NightjarDiscoveryJni.mdnsMarkAnswered(
-                    handle, computer.getName(), computer.getPort(), localKey, v6Key);
-        }
+        probe(computer, generation, announced);
         return true;
+    }
+
+    private void probe(MdnsComputer computer, long generation, boolean mayRetry) {
+        // The probe can block on the network, so it runs without any Rust or Java lock held.
+        boolean answered = listener.notifyComputerAdded(computer);
+        synchronized (probing) {
+            if (!probing.contains(computer)) return;
+            if (answered || !mayRetry) {
+                probing.remove(computer);
+                NightjarDiscoveryJni.mdnsFinishCandidate(handle, computer.getName(), computer.getPort(),
+                        keyOf(computer.getLocalAddress()), keyOf(computer.getIpv6Address()), generation, answered);
+            } else {
+                // A waking PC can announce its new lease before /serverinfo starts.
+                // NSD may never send another update. Recheck that announcement once.
+                retryLater(() -> {
+                    synchronized (probing) {
+                        if (!probing.contains(computer)) return;
+                    }
+                    probe(computer, generation, false);
+                });
+            }
+        }
+    }
+
+    void retryLater(Runnable probe) {
+        if (retries == null) {
+            retries = Executors.newSingleThreadScheduledExecutor(task -> new Thread(task, "mDNS recheck"));
+        }
+        retries.schedule(probe, DISCOVERY_SETTLE_MS, TimeUnit.MILLISECONDS);
+    }
+
+    protected final void serviceLost(String name, long generation) {
+        synchronized (probing) {
+            if (generation != getDiscoveryGeneration()) return;
+            probing.removeIf(computer -> computer.getName().equals(name));
+            NightjarDiscoveryJni.mdnsServiceLost(handle, name, generation);
+        }
     }
 
     // A deleted PC must be able to return the next time discovery finds it.
     public void forgetAnsweredComputers() {
-        NightjarDiscoveryJni.mdnsForgetAnswered(handle);
+        synchronized (probing) {
+            cancelProbes();
+            NightjarDiscoveryJni.mdnsForgetAnswered(handle);
+        }
     }
 
     public List<MdnsComputer> getComputerSet() {
@@ -182,10 +239,8 @@ public abstract class MdnsDiscoveryAgent implements AutoCloseable {
     // nothing in its settle window, sweep our own IPv4 subnets once, unicast:
     // /24-or-smaller only (never a wider net), batches of 32 short TCP connects
     // to the serverinfo port, first answer per subnet wins, and the answer is
-    // then taken through the exact mDNS reporting path above — the listener
-    // polls /serverinfo, so only a real host becomes a computer. While mDNS
-    // found anything this never runs: zero extra traffic in the normal case.
-    private static final int FALLBACK_SETTLE_MS = 3000;
+    // checked once by the same /serverinfo listener, so only a real host
+    // becomes a computer. Skip the sweep when mDNS found any computers.
     private static final int FALLBACK_PORT = 47989;
     private static final int FALLBACK_CONNECT_MS = 400;
     private static final int FALLBACK_BATCH = 32;
@@ -193,7 +248,7 @@ public abstract class MdnsDiscoveryAgent implements AutoCloseable {
     protected final void armUnicastFallback(final long generation) {
         Thread probe = new Thread(() -> {
             try {
-                Thread.sleep(FALLBACK_SETTLE_MS);
+                Thread.sleep(DISCOVERY_SETTLE_MS);
             } catch (InterruptedException e) {
                 return;
             }
@@ -235,8 +290,7 @@ public abstract class MdnsDiscoveryAgent implements AutoCloseable {
                     }
                     if (hit != null) {
                         LimeLog.info("mDNS: unicast probe heard " + hit.getHostAddress());
-                        reportNewComputer(hit.getHostAddress(), FALLBACK_PORT,
-                                new Inet4Address[]{hit}, new Inet6Address[0], generation);
+                        addComputer(new MdnsComputer(hit.getHostAddress(), hit, null, FALLBACK_PORT), generation, false);
                         break; // first success per subnet
                     }
                 }

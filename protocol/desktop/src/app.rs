@@ -508,6 +508,22 @@ pub(crate) fn launcher_wait_slice_ms(remaining: Duration, pad_wait: Duration) ->
     ceil_ms(remaining.min(pad_wait))
 }
 
+/// Picture and navigation waits were measured at loop entry. Only egui's repaint
+/// delay is relative to the time after polling the controllers and dispatching events.
+fn stream_deadline(
+    started: Instant,
+    polled: Instant,
+    picture_in: Duration,
+    repeat_in: Option<Duration>,
+    repaint_in: Option<Duration>,
+) -> Instant {
+    let wait = repeat_in.map_or(picture_in, |next| {
+        picture_in.min(next + Duration::from_millis(1))
+    });
+    let deadline = started + wait;
+    repaint_in.map_or(deadline, |next| deadline.min(polled + next))
+}
+
 /// Adaptive polling cadence for `SDL_UpdateJoysticks()` with `SDL_HINT_AUTO_UPDATE_JOYSTICKS=0`.
 ///
 /// SDL3's automatic joystick update forces `SDL_WaitEventTimeout` to wake every 1 ms whenever
@@ -816,14 +832,14 @@ impl App {
             match wait {
                 stream::Wait::Now => {}
                 stream::Wait::For(duration) => {
-                    // A held direction in the stream menu wakes the loop for its next step.
-                    let duration = self.nav_repeat.next(now).map_or(duration, |next| duration.min(next + Duration::from_millis(1)));
-                    // An animating menu wakes it for egui's next frame, at most once per refresh.
-                    let duration = match self.gui.repaint_in(menu_frame) {
-                        Some(wait) if menu_visible => duration.min(wait),
-                        _ => duration,
+                    let repeat_in = self.nav_repeat.next(now);
+                    let repaint_in = if menu_visible {
+                        self.gui.repaint_in(menu_frame)
+                    } else {
+                        None
                     };
-                    let deadline = Instant::now() + duration;
+                    let deadline =
+                        stream_deadline(now, Instant::now(), duration, repeat_in, repaint_in);
                     loop {
                         let now = Instant::now();
                         let remaining = deadline.saturating_duration_since(now);

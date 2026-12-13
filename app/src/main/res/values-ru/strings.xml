@@ -743,4 +743,5 @@
     <string name="decoder_cpu_warmup_light">Лёгкий</string>
     <string name="decoder_cpu_warmup_balanced">Сбалансированный</string>
     <string name="decoder_cpu_warmup_strong">Сильный</string>
+    <string name="decoder_cpu_warmup_sustained">Постоянно (быстрый разряд батареи)</string>
 </resources>

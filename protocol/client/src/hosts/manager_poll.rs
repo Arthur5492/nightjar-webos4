@@ -264,7 +264,16 @@ impl HostManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut t = arc.lock().unwrap_or_else(|e| e.into_inner());
-            if t.removal_tombstone || t.snapshot.entry.server_certificate_der() != cert_der {
+            // A discovery or pin change can supersede this poll between the last
+            // network cancellation check and acquiring the commit locks.
+            if t.removal_tombstone
+                || !t
+                    .active_cancel
+                    .as_ref()
+                    .is_some_and(|c| c.ptr_eq(&pass_cancel))
+                || t.snapshot.pinned_endpoint != snap_before.pinned_endpoint
+                || t.snapshot.entry.server_certificate_der() != cert_der
+            {
                 return false;
             }
             let (changed, stop_internet) = self.commit_poll_outcome(

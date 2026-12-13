@@ -743,4 +743,5 @@
     <string name="decoder_cpu_warmup_light">弱</string>
     <string name="decoder_cpu_warmup_balanced">バランス</string>
     <string name="decoder_cpu_warmup_strong">強</string>
+    <string name="decoder_cpu_warmup_sustained">連続（バッテリー消費大）</string>
 </resources>

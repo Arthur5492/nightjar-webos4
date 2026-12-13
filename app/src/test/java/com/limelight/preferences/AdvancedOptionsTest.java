@@ -122,13 +122,16 @@ public class AdvancedOptionsTest {
             StreamSettings screen = controller.get();
             ListPreference warmup = (ListPreference) open(screen, "advanced").findPreference("list_decoder_cpu_warmup");
             assertNotNull(warmup);
-            assertArrayEquals(new String[]{"off", "light", "balanced", "strong"}, warmup.getEntryValues());
+            assertArrayEquals(new String[]{"off", "light", "balanced", "strong", "sustained"}, warmup.getEntryValues());
+            assertEquals(warmup.getEntryValues().length, warmup.getEntries().length);
             assertEquals("off", PreferenceConfiguration.readPreferences(screen).decoderCpuWarmup);
             prefs().edit().putBoolean("checkbox_phone_performance_hints", false).commit();
             warmup.setValue("light");
             PreferenceConfiguration config = PreferenceConfiguration.readPreferences(screen);
             assertEquals("light", config.decoderCpuWarmup);
             assertFalse(config.phonePerformanceHints);
+            warmup.setValue("sustained");
+            assertEquals("sustained", PreferenceConfiguration.readPreferences(screen).decoderCpuWarmup);
         }
     }
 

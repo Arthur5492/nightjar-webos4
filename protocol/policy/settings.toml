@@ -2360,7 +2360,7 @@ xml_default = "latency"
 scope = "layer"
 desktop_key = "frame_pacing"
 shown_while = { parent = "checkbox_vrr", on = false }
-advice = "Lowest latency by default; a main row of Display & image. Lowest latency for response; Balanced for cadence, showing only the newest frame at each refresh; Balanced with FPS limit to cap pacing; Smoothest video to retain frames at the cost of delay. With a PC that takes phase-lock reports (Rubylight), frames are timed to the screen (the overlay's and problem report's “Timed to your screen”) except with Balanced on the vsync queue, an upscaler, Render through Vulkan, Frame Warp or an adaptive refresh screen. Hidden while Variable refresh rate is on."
+advice = "Lowest latency by default; a main row of Display & image. Lowest latency for response; Balanced for cadence, showing only the newest frame at each refresh; Balanced with FPS limit to cap pacing; Smoothest video to retain frames at the cost of delay. On Android 13 and later, if the stream matches a fixed refresh rate and frames repeatedly compete for the same refresh, Lowest latency can hold a frame for one extra refresh. With a PC that takes phase-lock reports (Rubylight), frames are timed to the screen (the overlay's and problem report's “Timed to your screen”) except with Balanced on the vsync queue, an upscaler, Render through Vulkan, Frame Warp or an adaptive refresh screen. Hidden while Variable refresh rate is on."
 
 [[android_setting]]
 key = "more_display"
@@ -3915,7 +3915,7 @@ tier = "main"
 kind = "list"
 xml_default = "off"
 scope = "global"
-advice = "Off by default on Android 10 and later. Try Light on the next stream if decode time rises when the CPU idles. Balanced and Strong add more background CPU work and can increase heat and battery use. Warm-up pauses in Battery Saver, when the device gets hot or when the stream leaves the foreground. Android chooses which cores to use."
+advice = "Off by default on Android 10 and later. Try Light if decoding slows when the CPU idles, then Balanced or Strong for longer bursts. Sustained keeps up to three workers running continuously and uses the most battery. Android chooses the cores. Warm-up pauses in Battery Saver, when the device gets hot or when the stream leaves the foreground."
 
 [[android_setting]]
 key = "gpu_driver"

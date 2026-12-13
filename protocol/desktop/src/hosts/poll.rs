@@ -15,6 +15,12 @@ use super::{
 use crate::config::HostRecord;
 
 pub enum Event {
+    /// A supplementary LAN check has no answer. A concurrent full poll
+    /// (possibly via the internet) can still find the PC.
+    LanMiss {
+        id: u64,
+        seq: u64,
+    },
     Info {
         id: u64,
         seq: u64,
@@ -509,13 +515,31 @@ impl Hosts {
     /// woken (`waking`) and those in their recheck window are: a wake waits for its PC's answer,
     /// and a quit or a stream's end for the PC's new state. The others wait for the window.
     pub fn poll(&mut self, shown: bool, waking: Option<u64>) {
-        #[cfg(target_os = "ios")]
-        {
-            self.discovering = IOS_BONJOUR_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+        self.poll_tracked(shown, waking);
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(super) fn update_discovery_state(&mut self) {
+        self.discovering = IOS_BONJOUR_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+    }
+
+    /// A background poll can spend most of a wake waiting for the internet
+    /// path. Check locally on the interactive worker in the meantime, with
+    /// only one check outstanding and no second tunnel attempt.
+    pub(super) fn check_waking_lan(&mut self, now: Instant, waking: Option<u64>) -> bool {
+        let Some(id) = waking else { return false };
+        if self.get(id).is_some_and(|host| {
+            host.reach != Reach::Online
+                && host.background_poll.is_some()
+                && host.asked_poll.is_none()
+                && host
+                    .last_poll
+                    .is_none_or(|t| now.saturating_duration_since(t) >= super::POLL_INTERVAL)
+        }) {
+            self.check_lan(id);
+            return true;
         }
-        for id in self.due(Instant::now(), shown, waking) {
-            self.start_poll(id, Lane::Background);
-        }
+        false
     }
 
     /// The hosts [`Self::poll`] asks at `now`.
@@ -589,6 +613,14 @@ impl Hosts {
     }
 
     pub(super) fn start_poll(&mut self, id: u64, lane: Lane) {
+        self.poll_worker(id, lane, false);
+    }
+
+    pub(super) fn check_lan(&mut self, id: u64) {
+        self.poll_worker(id, Lane::Asked, true);
+    }
+
+    fn poll_worker(&mut self, id: u64, lane: Lane, lan_only: bool) {
         let Some(identity) = self.identity.clone() else {
             return;
         };
@@ -604,18 +636,37 @@ impl Hosts {
             Lane::Background => host.background_poll = Some(seq),
         }
         let record = host.record.clone();
+        let announced = host.announced.clone();
         let likely_online = host.reach == Reach::Online;
         let away = host.reach == Reach::Offline;
         let poll = move || {
-            let internet_enabled = internet_enabled_for(&record);
+            let internet_enabled = !lan_only && internet_enabled_for(&record);
             let mut failure = PollFailure::default();
             let mut tried = Vec::new();
-            for address in poll_addresses_for(&record, internet_enabled) {
+            let addresses = if lan_only {
+                lan_check_addresses(&record, &announced)
+            } else {
+                let mut addresses = poll_addresses_for(&record, internet_enabled);
+                if record.pinned_address.is_none() && !announced.is_empty() {
+                    addresses.retain(|a| !announced.contains(a));
+                    addresses.splice(..0, announced.iter().cloned());
+                }
+                addresses
+            };
+            for address in addresses {
                 let result = client_for(&identity, &record, &address).and_then(|c| {
                     c.server_info_checked(likely_online)
                         .map_err(|e| poll_error(&e))
                 });
                 match result {
+                    Ok((info, _))
+                        if (lan_only || announced.contains(&address))
+                            && !record.unique_id.is_empty()
+                            && info.unique_id != record.unique_id =>
+                    {
+                        failure.failed(ANOTHER_PC_ANSWERS.into());
+                        tried.push(address);
+                    }
                     Ok((info, path)) => {
                         return Some(Event::Info {
                             id,
@@ -630,6 +681,9 @@ impl Hosts {
                         failure.failed(e);
                     }
                 }
+            }
+            if lan_only {
+                return Some(Event::LanMiss { id, seq });
             }
             // Every direct path failed: a punched one, where the PC gave this device its key, once
             // the PC reads as away (`punches_now`), or while its stored address is a tunnel or a
@@ -774,6 +828,23 @@ pub(crate) fn poll_addresses(record: &HostRecord) -> Vec<String> {
 pub(crate) fn poll_addresses_for(record: &HostRecord, internet_enabled: bool) -> Vec<String> {
     let reply = internet_enabled.then(|| internet_reply(record)).flatten();
     nightjar_core::hosts::poll::desktop_poll_addresses(&record.to_shared_fields(), reply.as_ref())
+}
+
+/// Keep the interactive worker free of DDNS and internet timeouts while the full
+/// poll is out. A partial mDNS update can omit a working interface, so check the
+/// announcement first and then the remaining saved LAN addresses.
+pub(super) fn lan_check_addresses(record: &HostRecord, announced: &[String]) -> Vec<String> {
+    let mut addresses = Vec::new();
+    let hints = announced.iter().filter(|_| record.pinned_address.is_none());
+    for address in hints.cloned().chain(poll_addresses_for(record, false)) {
+        if !addresses.contains(&address)
+            && !nightjar_policy::hosts::poll::is_wan_address(&address)
+            && !away_address(record, &address)
+        {
+            addresses.push(address);
+        }
+    }
+    addresses
 }
 
 /// The PC's stored internet play reply, read again.
