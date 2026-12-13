@@ -112,3 +112,8 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.sonora-simd]
 opt-level = 2
+
+# Optimize the desktop UI crate in dev/test (while keeping debug assertions) so regular
+# builds, unit tests, and ignored CPU screenshot tests share one compiled profile.
+[profile.dev.package.nightjar-desktop-ui]
+opt-level = 2

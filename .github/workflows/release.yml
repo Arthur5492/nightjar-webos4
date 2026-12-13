@@ -12,8 +12,10 @@ name: Release
 # main run is green. rc.yml runs this for every green main run with a release candidate tag. The signing key and passwords are repository secrets,
 # see "Releasing from CI" in docs/building.md.
 #
-# Run it by hand with dry_run (the default) to build and verify without
-# publishing; this is the first step before a real tag.
+# Run it by hand with dry_run (the default) on main to build, sign and verify without
+# publishing; this is the first step before a real tag. When a stable vX.Y.Z tag is pushed
+# on that exact commit and its verified dry-run artifacts and provenance are still intact,
+# the tag run promotes those exact verified binaries instead of rebuilding from scratch.
 
 on:
   push:
@@ -24,6 +26,10 @@ on:
         description: Build and verify only; publish nothing
         type: boolean
         default: true
+      allow_incomplete:
+        description: Allow publishing a stable release even if a continue-on-error platform (macOS universal, iOS) is missing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,12 +46,18 @@ jobs:
   preflight:
     # Seconds, not an hour: a tag that does not match versionName fails here, before the
     # desktop builds start. The release job checks it again next to the signing steps.
+    # For stable tags (non-prerelease, never dry_run and never RCs), also checks whether a
+    # verified dry_run=true build from main on this exact commit SHA can be promoted safely.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      version_code: ${{ steps.version.outputs.version_code }}
+      promote_run: ${{ steps.promote.outputs.run_id }}
+      promote_windows_signed: ${{ steps.promote.outputs.windows_signed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -60,11 +72,243 @@ jobs:
             echo "::error::no versionName in app/build.gradle"
             exit 1
           fi
+          version_code=$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=\?[[:space:]]*\([0-9][0-9]*\).*/\1/p' app/build.gradle | head -n 1)
+          if [ -z "$version_code" ]; then
+            echo "::error::no versionCode in app/build.gradle"
+            exit 1
+          fi
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match versionName \"$version\" in app/build.gradle"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
+      - name: Check for a verified dry-run build to promote
+        id: promote
+        # Never skip dry_run=true (Defender scans its signed Windows artifact), and never promote
+        # prereleases / RCs. Only stable tag publications may promote a verified main dry run.
+        if: github.ref_type == 'tag' && !inputs.dry_run && !contains(steps.version.outputs.version, '-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          EXPECTED_WINDOWS_SIGNED: ${{ vars.CERTUM_SIGNING == 'true' }}
+          EXPECTED_CERT_SHA256: 312ed322c7c29d1aec4fae4a3979ebcb557af44d821d7f4746c0968548eb630b
+          GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          repo = os.environ["GH_REPO"]
+          head_sha = os.environ["GITHUB_SHA"]
+          workflow_sha = os.environ["GITHUB_WORKFLOW_SHA"]
+          version = os.environ["VERSION"]
+          version_code = os.environ["VERSION_CODE"]
+          expected_windows_signed = os.environ.get("EXPECTED_WINDOWS_SIGNED") == "true"
+          expected_cert = os.environ["EXPECTED_CERT_SHA256"]
+
+          def emit(run_id="", windows_signed=""):
+              with open(out_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"run_id={run_id}\n")
+                  fh.write(f"windows_signed={windows_signed}\n")
+
+          def notice(msg):
+              print(f"::notice::{msg}")
+
+          if os.environ.get("GITHUB_REF_TYPE") != "tag" or "-" in version:
+              notice("Promotion only applies to stable tags; running a full build.")
+              emit()
+              raise SystemExit(0)
+
+          required_files = {
+              "desktop-linux-x86_64": {
+                  f"nightjar-desktop-{version}-linux-x86_64.tar.gz",
+                  f"nightjar-desktop-{version}-linux-x86_64.deb",
+                  f"nightjar-desktop-{version}-linux-x86_64.rpm",
+                  f"nightjar-desktop-{version}-x86_64.AppImage",
+                  f"nightjar-desktop-{version}-x86_64.flatpak",
+              },
+              "windows-release": {
+                  f"nightjar-desktop-{version}-windows-x86_64.zip",
+                  f"nightjar-desktop-{version}-windows-x86_64-setup.exe",
+                  f"nightjar-desktop-{version}-windows-arm64.zip",
+                  f"nightjar-desktop-{version}-windows-arm64-setup.exe",
+              },
+              "desktop-macos-universal": {
+                  f"nightjar-desktop-{version}-macos-universal.dmg",
+              },
+              "android-release": {
+                  f"nightjar-{version}.apk",
+                  "nightjar.apk",
+                  f"nightjar-{version}.aab",
+                  f"nightjar-{version}-mapping.txt",
+                  f"nightjar-{version}-play-mapping.txt",
+                  f"nightjar-{version}-native-debug-symbols.zip",
+              },
+              "webos-release": {
+                  f"com.butterpollo.nightjar_{version}_arm.ipk",
+              },
+              "ios-release": {
+                  f"nightjar-ios-{version}-arm64.ipa",
+              },
+          }
+          optional_files = {
+              "desktop-linux-aarch64": {
+                  f"nightjar-desktop-{version}-linux-aarch64.tar.gz",
+                  f"nightjar-desktop-{version}-linux-aarch64.deb",
+                  f"nightjar-desktop-{version}-linux-aarch64.rpm",
+                  f"nightjar-desktop-{version}-aarch64.AppImage",
+                  f"nightjar-desktop-{version}-aarch64.flatpak",
+              },
+          }
+          all_known_files = {**required_files, **optional_files}
+          required_artifacts = ["release-provenance", *required_files.keys()]
+          sha256_re = re.compile(r"^[0-9a-f]{64}$")
+          min_expiry = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)
+
+          def check_artifacts(run_id):
+              raw = subprocess.check_output(
+                  ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"],
+                  text=True,
+              )
+              pages = json.loads(raw)
+              by_name = {}
+              for page in pages:
+                  for art in page.get("artifacts", []):
+                      if art.get("expired"):
+                          continue
+                      expires_at = art.get("expires_at")
+                      if not expires_at:
+                          continue
+                      exp = datetime.datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+                      if exp < min_expiry:
+                          continue
+                      by_name.setdefault(art["name"], []).append(art)
+              return by_name
+
+          def validate_candidate(run_id):
+              by_name = check_artifacts(run_id)
+              for art_name in required_artifacts:
+                  matches = by_name.get(art_name, [])
+                  if len(matches) != 1:
+                      return f"artifact {art_name} count={len(matches)} (missing, expired, expiring soon, or duplicated)"
+
+              with tempfile.TemporaryDirectory() as tmp:
+                  subprocess.run(
+                      ["gh", "run", "download", str(run_id), "-R", repo, "-n", "release-provenance", "-D", tmp],
+                      check=True,
+                      stdout=subprocess.DEVNULL,
+                  )
+                  prov_file = Path(tmp) / "provenance.json"
+                  if not prov_file.is_file():
+                      return "provenance.json missing from release-provenance artifact"
+                  prov = json.loads(prov_file.read_text(encoding="utf-8"))
+
+              if prov.get("schema") != 1:
+                  return f"unsupported provenance schema {prov.get('schema')!r}"
+              if str(prov.get("run_id")) != str(run_id):
+                  return f"provenance run_id {prov.get('run_id')!r} != {run_id}"
+              if prov.get("event_name") != "workflow_dispatch" or prov.get("dry_run") is not True:
+                  return "provenance is not from a workflow_dispatch dry_run=true build"
+              if prov.get("head_sha") != head_sha:
+                  return f"provenance head_sha {prov.get('head_sha')!r} != {head_sha}"
+              if prov.get("head_ref") != "refs/heads/main":
+                  return f"provenance head_ref {prov.get('head_ref')!r} != refs/heads/main"
+              expected_wf_ref = f"{repo}/.github/workflows/release.yml@refs/heads/main"
+              if prov.get("workflow_ref") != expected_wf_ref:
+                  return f"provenance workflow_ref {prov.get('workflow_ref')!r} != {expected_wf_ref!r}"
+              if prov.get("workflow_sha") != workflow_sha:
+                  return f"provenance workflow_sha {prov.get('workflow_sha')!r} != {workflow_sha}"
+              if prov.get("version") != version or "-" in str(prov.get("version", "")):
+                  return f"provenance version {prov.get('version')!r} != {version!r}"
+              if str(prov.get("version_code")) != str(version_code):
+                  return f"provenance version_code {prov.get('version_code')!r} != {version_code!r}"
+
+              signing = prov.get("signing")
+              if not isinstance(signing, dict):
+                  return "provenance missing signing metadata"
+              if signing.get("android_signed") is not True or signing.get("android_cert_sha256") != expected_cert:
+                  return "provenance Android signing status/certificate mismatch"
+              if signing.get("windows_signed") is not expected_windows_signed:
+                  return f"provenance windows_signed={signing.get('windows_signed')!r} != expected {expected_windows_signed!r}"
+
+              prov_artifacts = prov.get("artifacts")
+              if not isinstance(prov_artifacts, dict):
+                  return "provenance missing artifacts map"
+              for art_name in required_files:
+                  if art_name not in prov_artifacts:
+                      return f"provenance missing required artifact {art_name}"
+              for art_name, entries in prov_artifacts.items():
+                  if art_name not in all_known_files:
+                      return f"provenance lists unexpected artifact {art_name!r}"
+                  if len(by_name.get(art_name, [])) != 1:
+                      return f"provenance artifact {art_name} is missing, expired, or duplicated"
+                  if not isinstance(entries, list):
+                      return f"provenance entries for {art_name} are not a list"
+                  names = set()
+                  for item in entries:
+                      if not isinstance(item, dict):
+                          return f"malformed provenance entry in {art_name}"
+                      fname = item.get("file")
+                      digest = item.get("sha256")
+                      size = item.get("size")
+                      if not isinstance(fname, str) or not fname or "/" in fname or "\\" in fname:
+                          return f"invalid filename {fname!r} in {art_name}"
+                      if not isinstance(digest, str) or not sha256_re.fullmatch(digest):
+                          return f"invalid sha256 for {fname} in {art_name}"
+                      if not isinstance(size, int) or size <= 0:
+                          return f"invalid size for {fname} in {art_name}"
+                      names.add(fname)
+                  if names != all_known_files[art_name]:
+                      return f"provenance file set mismatch for {art_name}: got {sorted(names)}, expected {sorted(all_known_files[art_name])}"
+              return None
+
+          try:
+              raw_runs = subprocess.check_output(
+                  [
+                      "gh", "run", "list", "-R", repo,
+                      "--workflow", "release.yml",
+                      "--event", "workflow_dispatch",
+                      "--branch", "main",
+                      "--status", "completed",
+                      "--limit", "20",
+                      "--json", "databaseId,headSha,headBranch,conclusion,event,createdAt",
+                  ],
+                  text=True,
+              )
+              runs = json.loads(raw_runs)
+              candidates = [
+                  r for r in runs
+                  if r.get("conclusion") == "success"
+                  and r.get("event") == "workflow_dispatch"
+                  and r.get("headBranch") == "main"
+                  and r.get("headSha") == head_sha
+              ]
+              for run in candidates:
+                  run_id = run["databaseId"]
+                  reason = validate_candidate(run_id)
+                  if reason is None:
+                      win_signed = "true" if expected_windows_signed else "false"
+                      notice(f"Promoting verified dry-run #{run_id} for v{version} ({head_sha}); skipping redundant builds.")
+                      emit(str(run_id), win_signed)
+                      raise SystemExit(0)
+                  notice(f"Dry-run #{run_id} is not eligible for promotion: {reason}")
+              notice(f"No eligible dry-run build found for v{version} ({head_sha}); running a full trusted build.")
+              emit()
+          except SystemExit:
+              raise
+          except Exception as exc:
+              notice(f"Promotion check failed closed ({exc}); running a full trusted build.")
+              emit()
+          PY
 
   desktop-linux:
     # The Linux desktop client: protocol/desktop/package-linux.sh builds it (SDL3 from
@@ -79,6 +323,7 @@ jobs:
     # Both architectures build natively, each with the same steps and start checks. The packaging
     # tools' hashes are the ones GitHub lists for each architecture's assets.
     needs: preflight
+    if: needs.preflight.outputs.promote_run == ''
     # An aarch64 failure shows as a failed leg and a warning at the release; x86_64, Windows and
     # Android still ship.
     continue-on-error: ${{ matrix.arch == 'aarch64' }}
@@ -366,6 +611,7 @@ jobs:
     # x86_64 with the runner's MSYS2 (UCRT64, gcc) and Rust's GNU toolchain, ARM64 (Snapdragon X
     # and other Windows on Arm PCs) with MSYS2's CLANGARM64 (clang, libc++) and Rust's gnullvm.
     needs: preflight
+    if: needs.preflight.outputs.promote_run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -600,6 +846,7 @@ jobs:
   # release publishes what this job hands it, and a failed signing publishes nothing.
   sign-windows:
     needs: [preflight, desktop-windows]
+    if: needs.preflight.outputs.promote_run == ''
     runs-on: windows-latest
     timeout-minutes: 40
     # The secrets' environment (main and v* tags only) only when signing, so dry runs from
@@ -681,6 +928,7 @@ jobs:
     # (macos-vulkan.sh), so PyroWave can decode on the GPU on macOS 26 when the user picks it;
     # KosmicKrisp builds against the macOS 26 SDK, hence that leg's runner. The Intel app has none.
     needs: preflight
+    if: needs.preflight.outputs.promote_run == ''
     # A Mac failure shows as a failed leg, and the final job's check names the missing archive as a
     # warning, so Windows, Linux and Android still ship.
     continue-on-error: true
@@ -825,6 +1073,7 @@ jobs:
     # into a single Universal macOS .dmg (lipo fat binary + shared dylibs, arm64-only KosmicKrisp
     # runtime dylibs preserved cleanly, /Applications Finder symlink via hdiutil).
     needs: [preflight, desktop-macos]
+    if: needs.preflight.outputs.promote_run == ''
     continue-on-error: true
     runs-on: macos-26
     timeout-minutes: 20
@@ -871,6 +1120,7 @@ jobs:
     # The signed APKs and bundle, built beside the desktop jobs instead of after them (the
     # release took 37 minutes with this job waiting 25 of them).
     needs: preflight
+    if: needs.preflight.outputs.promote_run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -1021,12 +1271,13 @@ jobs:
           cp "$RUNNER_TEMP/apk-mapping/mapping.txt" "android/nightjar-$VERSION-mapping.txt"
           cp app/build/outputs/mapping/release/mapping.txt "android/nightjar-$VERSION-play-mapping.txt"
           cp app/build/outputs/native-debug-symbols/release/native-debug-symbols.zip "android/nightjar-$VERSION-native-debug-symbols.zip"
-      # For the release job only: the shortest retention, so a dry run's signed build does not linger.
+      # Kept for 5 days so a validated dry run on main can be promoted when the stable tag is
+      # pushed without expiring overnight.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: android-release
           path: android/
-          retention-days: 1
+          retention-days: 5
           if-no-files-found: error
       # Fallback: the keystore is already gone after the build unless a step failed.
       - name: Remove the keystore
@@ -1039,6 +1290,7 @@ jobs:
     # 2.28), downloads webosbrew's SDL-webOS 2.30.12 (verified by SHA-256) and packs
     # com.butterpollo.nightjar_<version>_arm.ipk with scripts/package-webos.py.
     needs: preflight
+    if: needs.preflight.outputs.promote_run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -1108,10 +1360,11 @@ jobs:
     # Apple VideoToolbox/Metal/MetalFX/CoreHaptics bridges, packages an ad-hoc-signed sideloadable
     # .ipa (Payload/Nightjar.app), and verifies it with verify_ios_bundle.py.
     needs: preflight
+    if: needs.preflight.outputs.promote_run == ''
     # An iOS runner or Xcode failure shows as a failed leg and a warning at the release, so
     # Android, Windows, Linux, macOS and webOS still ship.
     continue-on-error: true
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 75
     permissions:
       contents: read
@@ -1134,11 +1387,14 @@ jobs:
           rustup toolchain install 1.98.1 --profile minimal --no-self-update
           rustup target add aarch64-apple-ios
           xcodebuild -version
-      # The static media libraries ios.yml caches on main; restored only, so a release never writes it.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The static iOS device media libraries (shared with ios.yml's ios-device job); tag runs
+      # restore only so a tag build never writes caches, while dry runs on main warm the cache.
+      - name: Restore static iOS device media cache
+        id: ios-media-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: protocol/target/ios-native/*/prefix
-          key: ios-media-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/ios-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch') }}
+          path: protocol/target/ios-native/iphoneos-*/prefix
+          key: ios-media-device-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/ios-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch') }}
       - name: Rust version
         id: rustc
         run: echo "version=$(rustc -V | tr ' ()' '---')" >> "$GITHUB_OUTPUT"
@@ -1166,6 +1422,12 @@ jobs:
           ls -lh "$ipa"
           mkdir -p ../dist
           cp "$ipa" "../dist/nightjar-ios-${VERSION}-arm64.ipa"
+      - name: Save static iOS device media cache
+        if: github.ref_type != 'tag' && steps.ios-media-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: protocol/target/ios-native/iphoneos-*/prefix
+          key: ${{ steps.ios-media-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ios-release
@@ -1174,17 +1436,45 @@ jobs:
 
   release:
     needs: [preflight, desktop-linux, desktop-windows, sign-windows, desktop-macos-universal, android, webos, ios]
+    # Runs either after all build/sign jobs succeed (normal/dry-run/RC/fallback) OR when
+    # preflight selected a verified main dry_run build to promote (all build/sign jobs skipped).
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success' && (
+        (needs.preflight.outputs.promote_run != '' &&
+          needs.desktop-linux.result == 'skipped' &&
+          needs.desktop-windows.result == 'skipped' &&
+          needs.sign-windows.result == 'skipped' &&
+          needs.desktop-macos-universal.result == 'skipped' &&
+          needs.android.result == 'skipped' &&
+          needs.webos.result == 'skipped' &&
+          needs.ios.result == 'skipped') ||
+        (needs.preflight.outputs.promote_run == '' &&
+          needs.desktop-linux.result == 'success' &&
+          needs.desktop-windows.result == 'success' &&
+          needs.sign-windows.result == 'success' &&
+          needs.desktop-macos-universal.result == 'success' &&
+          needs.android.result == 'success' &&
+          needs.webos.result == 'success' &&
+          needs.ios.result == 'success')
+      ) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write # uploads to the release for this tag
+      actions: read   # downloads verified dry-run artifacts when promoting
     outputs:
       published: ${{ steps.publish.outputs.published }}
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
+      VERSION_CODE: ${{ needs.preflight.outputs.version_code }}
       # Only a tag push (or a manual run on a tag with dry_run off) publishes.
       PUBLISH: ${{ github.ref_type == 'tag' && !inputs.dry_run }}
-      WINDOWS_SIGNED: ${{ needs.sign-windows.outputs.signed }}
+      PROMOTE_RUN: ${{ needs.preflight.outputs.promote_run }}
+      WINDOWS_SIGNED: ${{ needs.preflight.outputs.promote_run != '' && needs.preflight.outputs.promote_windows_signed || needs.sign-windows.outputs.signed }}
+      EXPECTED_WINDOWS_SIGNED: ${{ vars.CERTUM_SIGNING == 'true' }}
+      EXPECTED_CERT_SHA256: 312ed322c7c29d1aec4fae4a3979ebcb557af44d821d7f4746c0968548eb630b
+      ALLOW_INCOMPLETE: ${{ inputs.allow_incomplete == true }}
+      GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
     steps:
       - name: Check out release scripts and changelog
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1196,6 +1486,7 @@ jobs:
             fastlane/metadata/android/en-US/changelogs
             scripts/gen_flatpak_repo_meta.py
       - name: Fetch the desktop packages
+        if: needs.preflight.outputs.promote_run == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: desktop-*
@@ -1204,47 +1495,409 @@ jobs:
       # The Windows zips and installers sign-windows handed on (signed when CERTUM_SIGNING is on)
       # replace the build jobs' copies.
       - name: Fetch the Windows packages
+        if: needs.preflight.outputs.promote_run == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-release
           path: windows
       - name: Use the Windows packages
+        if: needs.preflight.outputs.promote_run == ''
         run: |
           rm -f desktop/nightjar-desktop-*-windows-*
           cp windows/nightjar-desktop-*-windows-* desktop/
       - name: Fetch the signed Android build
+        if: needs.preflight.outputs.promote_run == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-release
           path: android
       - name: Fetch the webOS package
+        if: needs.preflight.outputs.promote_run == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: webos-release
           path: webos
       - name: Fetch the iOS package
+        if: needs.preflight.outputs.promote_run == ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ios-release
           path: ios
+      - name: Download and verify promoted artifacts
+        if: needs.preflight.outputs.promote_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          repo = os.environ["GH_REPO"]
+          run_id = os.environ["PROMOTE_RUN"]
+          head_sha = os.environ["GITHUB_SHA"]
+          workflow_sha = os.environ["GITHUB_WORKFLOW_SHA"]
+          version = os.environ["VERSION"]
+          version_code = os.environ["VERSION_CODE"]
+          expected_windows_signed = os.environ.get("EXPECTED_WINDOWS_SIGNED") == "true"
+          windows_signed = os.environ.get("WINDOWS_SIGNED") == "true"
+          expected_cert = os.environ["EXPECTED_CERT_SHA256"]
+
+          def fail(msg):
+              print(f"::error::Promotion verification failed (fail closed): {msg}")
+              raise SystemExit(1)
+
+          if not run_id or "-" in version or os.environ.get("GITHUB_REF_TYPE") != "tag":
+              fail("promotion is only valid for stable tags with a non-empty promote_run")
+
+          staged = Path("promoted")
+          prov_dir = staged / "release-provenance"
+          prov_dir.mkdir(parents=True, exist_ok=True)
+          subprocess.run(
+              ["gh", "run", "download", run_id, "-R", repo, "-n", "release-provenance", "-D", str(prov_dir)],
+              check=True,
+          )
+          prov_path = prov_dir / "provenance.json"
+          if not prov_path.is_file():
+              fail("provenance.json missing from release-provenance artifact")
+          prov = json.loads(prov_path.read_text(encoding="utf-8"))
+
+          if prov.get("schema") != 1:
+              fail(f"unsupported provenance schema {prov.get('schema')!r}")
+          if str(prov.get("run_id")) != str(run_id):
+              fail(f"provenance run_id {prov.get('run_id')!r} != {run_id!r}")
+          if prov.get("event_name") != "workflow_dispatch" or prov.get("dry_run") is not True:
+              fail("provenance is not from a workflow_dispatch dry_run=true build")
+          if prov.get("head_sha") != head_sha:
+              fail(f"provenance head_sha {prov.get('head_sha')!r} != {head_sha!r}")
+          if prov.get("head_ref") != "refs/heads/main":
+              fail(f"provenance head_ref {prov.get('head_ref')!r} != refs/heads/main")
+          expected_wf_ref = f"{repo}/.github/workflows/release.yml@refs/heads/main"
+          if prov.get("workflow_ref") != expected_wf_ref:
+              fail(f"provenance workflow_ref {prov.get('workflow_ref')!r} != {expected_wf_ref!r}")
+          if prov.get("workflow_sha") != workflow_sha:
+              fail(f"provenance workflow_sha {prov.get('workflow_sha')!r} != {workflow_sha!r}")
+          if prov.get("version") != version:
+              fail(f"provenance version {prov.get('version')!r} != {version!r}")
+          if str(prov.get("version_code")) != str(version_code):
+              fail(f"provenance version_code {prov.get('version_code')!r} != {version_code!r}")
+
+          signing = prov.get("signing") or {}
+          if signing.get("android_signed") is not True or signing.get("android_cert_sha256") != expected_cert:
+              fail("provenance Android signing status/certificate mismatch")
+          if signing.get("windows_signed") is not expected_windows_signed or signing.get("windows_signed") is not windows_signed:
+              fail(f"provenance windows_signed={signing.get('windows_signed')!r} disagrees with expected={expected_windows_signed!r} / env={windows_signed!r}")
+
+          required_artifacts = {
+              "desktop-linux-x86_64": ["desktop"],
+              "windows-release": ["windows", "desktop"],
+              "desktop-macos-universal": ["desktop"],
+              "android-release": ["android"],
+              "webos-release": ["webos"],
+              "ios-release": ["ios"],
+          }
+          allowed_artifacts = {
+              **required_artifacts,
+              "desktop-linux-aarch64": ["desktop"],
+          }
+          prov_artifacts = prov.get("artifacts")
+          if not isinstance(prov_artifacts, dict):
+              fail("provenance missing artifacts map")
+          missing_required = [name for name in required_artifacts if name not in prov_artifacts]
+          if missing_required:
+              fail(f"provenance missing required artifacts: {', '.join(missing_required)}")
+
+          for out_dir in ("desktop", "windows", "android", "webos", "ios"):
+              Path(out_dir).mkdir(parents=True, exist_ok=True)
+
+          verified_count = 0
+          for art_name, entries in prov_artifacts.items():
+              if art_name not in allowed_artifacts:
+                  fail(f"unexpected artifact {art_name!r} in provenance.json")
+              art_dir = staged / art_name
+              art_dir.mkdir(parents=True, exist_ok=True)
+              subprocess.run(
+                  ["gh", "run", "download", run_id, "-R", repo, "-n", art_name, "-D", str(art_dir)],
+                  check=True,
+              )
+              expected_map = {item["file"]: item for item in entries}
+              actual_entries = list(art_dir.iterdir())
+              actual_names = set()
+              for p in actual_entries:
+                  if p.is_symlink() or not p.is_file():
+                      fail(f"unexpected non-regular entry {p} in artifact {art_name}")
+                  actual_names.add(p.name)
+              if actual_names != set(expected_map):
+                  fail(f"file set mismatch in {art_name}: got {sorted(actual_names)}, expected {sorted(expected_map)}")
+              for fname, meta in sorted(expected_map.items()):
+                  fpath = art_dir / fname
+                  h = hashlib.sha256()
+                  size = 0
+                  with fpath.open("rb") as fh:
+                      for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                          h.update(chunk)
+                          size += len(chunk)
+                  digest = h.hexdigest()
+                  if digest != meta["sha256"] or size != meta["size"]:
+                      fail(
+                          f"SHA-256/size mismatch for {art_name}/{fname}: "
+                          f"got {digest} ({size}B), expected {meta['sha256']} ({meta['size']}B)"
+                      )
+                  for dest_dir in allowed_artifacts[art_name]:
+                      shutil.copy2(fpath, Path(dest_dir) / fname)
+                  verified_count += 1
+                  print(f"verified {art_name}/{fname} ({size} bytes) sha256={digest}")
+
+          print(f"::notice::Verified {verified_count} promoted files from dry-run #{run_id} against provenance.json")
+          PY
       - name: Check the release packages
         run: |
-          for file in "desktop/nightjar-desktop-$VERSION-linux-aarch64."{tar.gz,deb,rpm} "desktop/nightjar-desktop-$VERSION-aarch64."{AppImage,flatpak}; do
-            test -s "$file" || echo "::warning::$file is missing: the aarch64 leg failed, this release goes out without it"
-          done
-          dmg="desktop/nightjar-desktop-$VERSION-macos-universal.dmg"
-          test -s "$dmg" || echo "::warning::$dmg is missing: the macOS universal leg failed, this release goes out without it"
-          ipa="ios/nightjar-ios-$VERSION-arm64.ipa"
-          test -s "$ipa" || echo "::warning::$ipa is missing: the iOS leg failed, this release goes out without it"
-          for file in "desktop/nightjar-desktop-$VERSION-linux-x86_64."{tar.gz,deb,rpm} "desktop/nightjar-desktop-$VERSION-x86_64."{AppImage,flatpak} \
-              "desktop/nightjar-desktop-$VERSION-windows-"{x86_64,arm64}.zip "desktop/nightjar-desktop-$VERSION-windows-"{x86_64,arm64}-setup.exe; do
-            test -s "$file" || { echo "::error::$file is missing from the desktop artifacts"; exit 1; }
-          done
-          ipk="webos/com.butterpollo.nightjar_${VERSION}_arm.ipk"
-          test -s "$ipk" || { echo "::error::$ipk is missing from the webOS artifacts"; exit 1; }
-          mkdir -p ios
+          mkdir -p desktop windows android webos ios
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          publish = os.environ.get("PUBLISH") == "true"
+          is_prerelease = "-" in version
+          is_stable_publish = publish and not is_prerelease
+          allow_incomplete = os.environ.get("ALLOW_INCOMPLETE") == "true"
+          promote_run = os.environ.get("PROMOTE_RUN", "")
+
+          groups = [
+              (
+                  "Linux x86_64",
+                  "required",
+                  [
+                      f"desktop/nightjar-desktop-{version}-linux-x86_64.tar.gz",
+                      f"desktop/nightjar-desktop-{version}-linux-x86_64.deb",
+                      f"desktop/nightjar-desktop-{version}-linux-x86_64.rpm",
+                      f"desktop/nightjar-desktop-{version}-x86_64.AppImage",
+                      f"desktop/nightjar-desktop-{version}-x86_64.flatpak",
+                  ],
+              ),
+              (
+                  "Windows x86_64 + ARM64",
+                  "required",
+                  [
+                      f"desktop/nightjar-desktop-{version}-windows-x86_64.zip",
+                      f"desktop/nightjar-desktop-{version}-windows-x86_64-setup.exe",
+                      f"desktop/nightjar-desktop-{version}-windows-arm64.zip",
+                      f"desktop/nightjar-desktop-{version}-windows-arm64-setup.exe",
+                  ],
+              ),
+              (
+                  "Android (signed)",
+                  "required",
+                  [
+                      f"android/nightjar-{version}.apk",
+                      "android/nightjar.apk",
+                      f"android/nightjar-{version}.aab",
+                      f"android/nightjar-{version}-mapping.txt",
+                      f"android/nightjar-{version}-play-mapping.txt",
+                      f"android/nightjar-{version}-native-debug-symbols.zip",
+                  ],
+              ),
+              (
+                  "LG webOS",
+                  "required",
+                  [f"webos/com.butterpollo.nightjar_{version}_arm.ipk"],
+              ),
+              (
+                  "macOS universal",
+                  "stable-required",
+                  [f"desktop/nightjar-desktop-{version}-macos-universal.dmg"],
+              ),
+              (
+                  "iOS / iPadOS",
+                  "stable-required",
+                  [f"ios/nightjar-ios-{version}-arm64.ipa"],
+              ),
+              (
+                  "Linux aarch64",
+                  "optional",
+                  [
+                      f"desktop/nightjar-desktop-{version}-linux-aarch64.tar.gz",
+                      f"desktop/nightjar-desktop-{version}-linux-aarch64.deb",
+                      f"desktop/nightjar-desktop-{version}-linux-aarch64.rpm",
+                      f"desktop/nightjar-desktop-{version}-aarch64.AppImage",
+                      f"desktop/nightjar-desktop-{version}-aarch64.flatpak",
+                  ],
+              ),
+          ]
+
+          source_label = f"promoted from dry-run #{promote_run}" if promote_run else "fresh build"
+          rows = []
+          hard_errors = []
+
+          for label, tier, paths in groups:
+              present = [p for p in paths if Path(p).is_file() and Path(p).stat().st_size > 0]
+              missing = [p for p in paths if p not in present]
+              if not missing:
+                  status = "present"
+              elif tier == "required":
+                  status = "MISSING (error)"
+                  for m in missing:
+                      print(f"::error::{m} is missing ({label})")
+                  hard_errors.append(f"{label}: {', '.join(missing)}")
+              elif tier == "stable-required":
+                  if is_stable_publish and not allow_incomplete:
+                      status = "MISSING (blocks stable publish)"
+                      for m in missing:
+                          print(
+                              f"::error::Refusing to publish incomplete stable release v{version}: "
+                              f"{m} is missing ({label} leg failed). Re-run once fixed, or dispatch manually "
+                              f"with dry_run=false and allow_incomplete=true to override."
+                          )
+                      hard_errors.append(f"{label}: {', '.join(missing)}")
+                  else:
+                      status = "MISSING (warning)"
+                      extra = " (dry run will not be eligible for stable tag promotion)" if not publish and not is_prerelease else ""
+                      for m in missing:
+                          print(f"::warning::{m} is missing: the {label} leg failed{extra}")
+              else:
+                  status = "MISSING (optional warning)"
+                  for m in missing:
+                      print(f"::warning::{m} is missing: the {label} leg failed, this release goes out without it")
+              rows.append((label, f"{len(present)}/{len(paths)}", status))
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"### Release Asset Completeness Audit (`v{version}` — {source_label})\n\n")
+                  fh.write("| Platform | Files | Status |\n| --- | --- | --- |\n")
+                  for label, count, status in rows:
+                      fh.write(f"| {label} | {count} | {status} |\n")
+                  fh.write("\n")
+
+          if hard_errors:
+              raise SystemExit(1)
+          PY
           ls -l desktop android webos ios
+      - name: Generate release provenance
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run && github.ref == 'refs/heads/main' && !contains(needs.preflight.outputs.version, '-') && needs.preflight.outputs.promote_run == ''
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          version_code = os.environ["VERSION_CODE"]
+
+          artifact_specs = [
+              ("desktop-linux-x86_64", "desktop", [
+                  f"nightjar-desktop-{version}-linux-x86_64.tar.gz",
+                  f"nightjar-desktop-{version}-linux-x86_64.deb",
+                  f"nightjar-desktop-{version}-linux-x86_64.rpm",
+                  f"nightjar-desktop-{version}-x86_64.AppImage",
+                  f"nightjar-desktop-{version}-x86_64.flatpak",
+              ], True),
+              ("desktop-linux-aarch64", "desktop", [
+                  f"nightjar-desktop-{version}-linux-aarch64.tar.gz",
+                  f"nightjar-desktop-{version}-linux-aarch64.deb",
+                  f"nightjar-desktop-{version}-linux-aarch64.rpm",
+                  f"nightjar-desktop-{version}-aarch64.AppImage",
+                  f"nightjar-desktop-{version}-aarch64.flatpak",
+              ], False),
+              ("windows-release", "windows", [
+                  f"nightjar-desktop-{version}-windows-x86_64.zip",
+                  f"nightjar-desktop-{version}-windows-x86_64-setup.exe",
+                  f"nightjar-desktop-{version}-windows-arm64.zip",
+                  f"nightjar-desktop-{version}-windows-arm64-setup.exe",
+              ], True),
+              ("desktop-macos-universal", "desktop", [
+                  f"nightjar-desktop-{version}-macos-universal.dmg",
+              ], False),
+              ("android-release", "android", [
+                  f"nightjar-{version}.apk",
+                  "nightjar.apk",
+                  f"nightjar-{version}.aab",
+                  f"nightjar-{version}-mapping.txt",
+                  f"nightjar-{version}-play-mapping.txt",
+                  f"nightjar-{version}-native-debug-symbols.zip",
+              ], True),
+              ("webos-release", "webos", [
+                  f"com.butterpollo.nightjar_{version}_arm.ipk",
+              ], True),
+              ("ios-release", "ios", [
+                  f"nightjar-ios-{version}-arm64.ipa",
+              ], False),
+          ]
+
+          artifacts = {}
+          for art_name, subdir, filenames, must_exist in artifact_specs:
+              paths = [Path(subdir) / name for name in filenames]
+              if all(p.is_file() and p.stat().st_size > 0 for p in paths):
+                  entries = []
+                  for name, p in zip(filenames, paths):
+                      h = hashlib.sha256()
+                      size = 0
+                      with p.open("rb") as fh:
+                          for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                              h.update(chunk)
+                              size += len(chunk)
+                      entries.append({"file": name, "subdir": subdir, "sha256": h.hexdigest(), "size": size})
+                  artifacts[art_name] = entries
+              elif must_exist:
+                  raise SystemExit(f"Required artifact files missing for {art_name}")
+
+          provenance = {
+              "schema": 1,
+              "run_id": int(os.environ["RUN_ID"]),
+              "run_attempt": int(os.environ["RUN_ATTEMPT"]),
+              "event_name": os.environ["GITHUB_EVENT_NAME"],
+              "dry_run": True,
+              "head_sha": os.environ["GITHUB_SHA"],
+              "head_ref": os.environ["GITHUB_REF"],
+              "workflow_ref": os.environ["WORKFLOW_REF"],
+              "workflow_sha": os.environ["GITHUB_WORKFLOW_SHA"],
+              "version": version,
+              "version_code": version_code,
+              "signing": {
+                  "android_signed": True,
+                  "android_cert_sha256": os.environ["EXPECTED_CERT_SHA256"],
+                  "windows_signed": os.environ.get("WINDOWS_SIGNED") == "true",
+              },
+              "artifacts": artifacts,
+          }
+
+          out_dir = Path("provenance")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          (out_dir / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+
+          required_for_promotion = [
+              "desktop-linux-x86_64",
+              "windows-release",
+              "desktop-macos-universal",
+              "android-release",
+              "webos-release",
+              "ios-release",
+          ]
+          missing = [name for name in required_for_promotion if name not in artifacts]
+          if missing:
+              print(f"::warning::Dry-run provenance uploaded, but missing {', '.join(missing)} so tag v{version} will run a full build instead of promoting.")
+          else:
+              print(f"::notice::Dry-run provenance uploaded for v{version} ({os.environ['GITHUB_SHA']}); eligible for verified tag promotion for up to 5 days.")
+          PY
+      - name: Upload release provenance
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run && github.ref == 'refs/heads/main' && !contains(needs.preflight.outputs.version, '-') && needs.preflight.outputs.promote_run == ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-provenance
+          path: provenance/provenance.json
+          retention-days: 7
+          if-no-files-found: error
       - name: Generate nightjar.flatpakref
         env:
           PAGES_BASE_URL: https://ramazankara.github.io/nightjar
@@ -1370,30 +2023,136 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      actions: read # downloads verified dry-run artifacts when promoting
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
+      VERSION_CODE: ${{ needs.preflight.outputs.version_code }}
+      PROMOTE_RUN: ${{ needs.preflight.outputs.promote_run }}
+      EXPECTED_WINDOWS_SIGNED: ${{ vars.CERTUM_SIGNING == 'true' }}
+      EXPECTED_CERT_SHA256: 312ed322c7c29d1aec4fae4a3979ebcb557af44d821d7f4746c0968548eb630b
+      GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
       PUBLISH_PAGES: ${{ github.ref_type == 'tag' && !inputs.dry_run && !contains(needs.preflight.outputs.version, '-') && needs.release.outputs.published == 'true' }}
       PAGES_BASE_URL: https://ramazankara.github.io/nightjar
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Fetch the webOS package
+        if: needs.preflight.outputs.promote_run == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: webos-release
           path: webos
       - name: Fetch the Linux desktop packages
+        if: needs.preflight.outputs.promote_run == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: desktop-linux-*
           path: linux
           merge-multiple: true
       - name: Fetch the macOS desktop packages
+        if: needs.preflight.outputs.promote_run == ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: desktop-macos-*
           path: macos
           merge-multiple: true
+      - name: Fetch and verify promoted packages
+        if: needs.preflight.outputs.promote_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          repo = os.environ["GH_REPO"]
+          run_id = os.environ["PROMOTE_RUN"]
+          head_sha = os.environ["GITHUB_SHA"]
+          workflow_sha = os.environ["GITHUB_WORKFLOW_SHA"]
+          version = os.environ["VERSION"]
+          version_code = os.environ["VERSION_CODE"]
+          expected_windows_signed = os.environ.get("EXPECTED_WINDOWS_SIGNED") == "true"
+          expected_cert = os.environ["EXPECTED_CERT_SHA256"]
+
+          def fail(msg):
+              print(f"::error::Pages promotion verification failed (fail closed): {msg}")
+              raise SystemExit(1)
+
+          staged = Path("promoted")
+          prov_dir = staged / "release-provenance"
+          prov_dir.mkdir(parents=True, exist_ok=True)
+          subprocess.run(
+              ["gh", "run", "download", run_id, "-R", repo, "-n", "release-provenance", "-D", str(prov_dir)],
+              check=True,
+          )
+          prov = json.loads((prov_dir / "provenance.json").read_text(encoding="utf-8"))
+          expected_wf_ref = f"{repo}/.github/workflows/release.yml@refs/heads/main"
+          signing = prov.get("signing") or {}
+          if (
+              prov.get("schema") != 1
+              or str(prov.get("run_id")) != str(run_id)
+              or prov.get("event_name") != "workflow_dispatch"
+              or prov.get("dry_run") is not True
+              or prov.get("head_sha") != head_sha
+              or prov.get("head_ref") != "refs/heads/main"
+              or prov.get("workflow_ref") != expected_wf_ref
+              or prov.get("workflow_sha") != workflow_sha
+              or prov.get("version") != version
+              or str(prov.get("version_code")) != str(version_code)
+              or signing.get("android_signed") is not True
+              or signing.get("android_cert_sha256") != expected_cert
+              or signing.get("windows_signed") is not expected_windows_signed
+          ):
+              fail("provenance metadata mismatch")
+
+          prov_artifacts = prov.get("artifacts") or {}
+          targets = [
+              ("webos-release", "webos", True),
+              ("desktop-linux-x86_64", "linux", True),
+              ("desktop-linux-aarch64", "linux", False),
+              ("desktop-macos-universal", "macos", True),
+          ]
+          for out_dir in ("webos", "linux", "macos"):
+              Path(out_dir).mkdir(parents=True, exist_ok=True)
+
+          for art_name, dest_dir, required in targets:
+              entries = prov_artifacts.get(art_name)
+              if entries is None:
+                  if required:
+                      fail(f"provenance missing required artifact {art_name}")
+                  continue
+              art_dir = staged / art_name
+              art_dir.mkdir(parents=True, exist_ok=True)
+              subprocess.run(
+                  ["gh", "run", "download", run_id, "-R", repo, "-n", art_name, "-D", str(art_dir)],
+                  check=True,
+              )
+              expected_map = {item["file"]: item for item in entries}
+              actual_names = set()
+              for p in art_dir.iterdir():
+                  if p.is_symlink() or not p.is_file():
+                      fail(f"unexpected non-regular entry {p} in {art_name}")
+                  actual_names.add(p.name)
+              if actual_names != set(expected_map):
+                  fail(f"file set mismatch in {art_name}: got {sorted(actual_names)}, expected {sorted(expected_map)}")
+              for fname, meta in sorted(expected_map.items()):
+                  fpath = art_dir / fname
+                  h = hashlib.sha256()
+                  size = 0
+                  with fpath.open("rb") as fh:
+                      for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                          h.update(chunk)
+                          size += len(chunk)
+                  if h.hexdigest() != meta["sha256"] or size != meta["size"]:
+                      fail(f"SHA-256/size mismatch for {art_name}/{fname}")
+                  shutil.copy2(fpath, Path(dest_dir) / fname)
+                  print(f"verified {art_name}/{fname} -> {dest_dir}/{fname}")
+          PY
       - name: Generate the LG webOS Homebrew Channel repository
         run: |
           ipk="webos/com.butterpollo.nightjar_${VERSION}_arm.ipk"

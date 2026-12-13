@@ -1,5 +1,7 @@
 name: macOS desktop
 
+# Main is mirrored from RamazanKara/Rubylight only after nightjar-macos.yml passes there,
+# so this workflow runs on pull requests and manual dispatches rather than duplicating main pushes.
 on:
   pull_request:
     paths:
@@ -10,17 +12,11 @@ on:
       - 'app/src/main/assets/**'
       - 'app/src/main/res/**'
       - '.github/workflows/macos.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'protocol/**'
-      - 'scripts/**'
-      - 'packaging/homebrew/**'
-      - 'app/build.gradle'
-      - 'app/src/main/assets/**'
-      - 'app/src/main/res/**'
-      - '.github/workflows/macos.yml'
   workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -81,18 +77,19 @@ jobs:
           cargo nextest run --locked --no-fail-fast -p nightjar-desktop -p nightjar-desktop-config -p nightjar-desktop-ui -p nightjar-desktop-media -p nightjar-desktop-usb -p nightjar-core -p nightjar-policy -p rubylight-protocol -E 'not test(unbatched_mouse_motion_reaches_the_host_at_the_mouse_pace)'
           cargo test --doc --locked -p nightjar-desktop -p nightjar-desktop-config -p nightjar-desktop-ui -p nightjar-desktop-media -p nightjar-desktop-usb -p nightjar-core -p nightjar-policy -p rubylight-protocol
       # The ignored screenshot tests render every screen; writing PNGs to the
-      # runner temp (NIGHTJAR_SHOTS) keeps the repo clean. They used to run in
-      # CI never; this catches render panics/crashes only — no pixel baseline
-      # exists to diff against yet.
+      # runner temp (NIGHTJAR_SHOTS) keeps the repo clean. They catch render
+      # panics/crashes only — no pixel baseline exists to diff against yet.
+      # Run on Apple Silicon only; Intel keeps native build, relocated bundle,
+      # clippy, and unit tests.
       - name: Run desktop screenshot tests
+        if: runner.arch == 'ARM64'
         env:
           NIGHTJAR_SHOTS: ${{ runner.temp }}/nightjar-shots
         run: |
           native_prefix=$(desktop-media/macos-deps.sh "$PWD/target/macos-native")
           export NIGHTJAR_FFMPEG_DIR="$native_prefix" PKG_CONFIG_PATH="$native_prefix/lib/pkgconfig"
           mkdir -p "$NIGHTJAR_SHOTS"
-          # Optimize the test-only CPU rasterizer while retaining debug assertions and every screen.
-          cargo --config profile.test.package.nightjar-desktop-ui.opt-level=2 test -p nightjar-desktop -p nightjar-desktop-ui --locked screenshot -- --ignored
+          cargo test -p nightjar-desktop -p nightjar-desktop-ui --locked screenshot -- --ignored
       - name: Build and verify the Apple Silicon DMG
         if: runner.arch == 'ARM64'
         run: |
