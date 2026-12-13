@@ -22,6 +22,17 @@ const SECTIONS: [(&str, &str); 6] = [
     (en("More help"), en("More help")),
 ];
 
+/// Whether this device has the section titled `section`: keyboard shortcuts where a keyboard is
+/// what `source` says is in hand (`InputSource::names_keys`), no sharing without files or a
+/// pasteboard (`crate::device`).
+fn shown(section: &str, source: crate::input_source::InputSource) -> bool {
+    match section {
+        s if s == SECTIONS[1].1 => source.names_keys(),
+        s if s == SECTIONS[3].1 => crate::device::HAS_FILES || crate::device::HAS_CLIPBOARD,
+        _ => true,
+    }
+}
+
 /// The common problems on Windows and Linux and their one-line fixes (`docs/TROUBLESHOOTING.md`).
 /// Only Windows asks about private networks.
 const PROBLEMS: [(&str, &str); 5] = [
@@ -72,6 +83,7 @@ impl Launcher {
     }
 
     pub(super) fn help_page(&mut self, ui: &mut Ui, view: &View<'_>, commands: &mut Vec<Command>) {
+        let source = self.input_source;
         let ctx = ui.ctx().clone();
         let jump_id = Id::unique("help-jump");
         let mut jump: Option<&'static str> = ctx.data(|d| d.get_temp(jump_id));
@@ -85,7 +97,7 @@ impl Launcher {
         // iPhone Duo: the chips scroll away with the page. Its narrow screens wrap them onto two rows,
         // too much to keep over the page, and the chrome's shade would dim the upper one.
         let duo = safe_area::duo(&ctx).is_some();
-        let below = chrome::PAGE_TOP + if duo { 0.0 } else { chips_h + space::S };
+        let below = chrome::page_top(&ctx) + if duo { 0.0 } else { chips_h + space::S };
         let mut heads: Vec<(&'static str, f32)> = Vec::new();
         let mut head = |ui: &mut Ui, title: &'static str, jump: &mut Option<&'static str>| {
             heads.push((title, ui.cursor().top() + space::L));
@@ -95,14 +107,18 @@ impl Launcher {
         head(ui, en("Getting started"), &mut jump);
         self.help_start(ui, width, view, commands);
 
-        head(ui, en("Keyboard shortcuts"), &mut jump);
-        self.help_keyboard(ui, width);
+        if shown(en("Keyboard shortcuts"), self.input_source) {
+            head(ui, en("Keyboard shortcuts"), &mut jump);
+            self.help_keyboard(ui, width);
+        }
 
         head(ui, en("Controllers"), &mut jump);
         self.help_controller(ui, width, view);
 
-        head(ui, en("Sharing"), &mut jump);
-        self.help_sharing(ui, width);
+        if shown(en("Sharing"), self.input_source) {
+            head(ui, en("Sharing"), &mut jump);
+            self.help_sharing(ui, width);
+        }
 
         head(ui, en("Troubleshooting"), &mut jump);
         self.help_problems(ui, width, commands);
@@ -113,8 +129,16 @@ impl Launcher {
 
         // The section in view: the last whose heading has reached the chips' foot.
         let view_top = ui.clip_rect().top();
-        let current = heads.iter().rev().find(|(_, y)| *y <= view_top + below + space::L).map_or(SECTIONS[0].1, |(title, _)| *title);
-        let top = if duo { slot.top() } else { slot.top().max(view_top + chrome::PAGE_TOP) };
+        let current = heads
+            .iter()
+            .rev()
+            .find(|(_, y)| *y <= view_top + below + space::L)
+            .map_or(SECTIONS[0].1, |(title, _)| *title);
+        let top = if duo {
+            slot.top()
+        } else {
+            slot.top().max(view_top + chrome::page_top(&ctx))
+        };
         let bar = Rect::from_min_size(Pos2::new(slot.left(), top), vec2(width, chips_h));
         if top > slot.top() {
             // Held: the page goes by under a backing of its own, not through the chips.
@@ -125,8 +149,16 @@ impl Launcher {
         let across = if duo { Align::Min } else { Align::Center };
         let mut chips = ui.new_child(UiBuilder::new().id_salt("help-chips").max_rect(bar).layout(Layout::left_to_right(across).with_main_wrap(true)));
         chips.spacing_mut().item_spacing = vec2(space::S, space::S);
-        for (n, (name, section)) in SECTIONS.iter().enumerate() {
-            let tone = if *section == current { Tone::Selected } else { Tone::Chip };
+        for (n, (name, section)) in SECTIONS
+            .iter()
+            .filter(|(_, section)| shown(section, source))
+            .enumerate()
+        {
+            let tone = if *section == current {
+                Tone::Selected
+            } else {
+                Tone::Chip
+            };
             let chip = button(&mut chips, None, tr(name), tone, Size::CHIP);
             self.focus_item(&chip, &format!("help-jump-{n}"), n == 0);
             if chip.clicked() {
@@ -149,6 +181,7 @@ impl Launcher {
     }
 
     fn help_start(&mut self, ui: &mut Ui, width: f32, view: &View<'_>, commands: &mut Vec<Command>) {
+        let source = self.input_source;
         let style = Style::of(view.pads);
         let quit = self.settings.gamepad_quit_combo;
         let steps: [(&str, &str); 3] = [
@@ -179,24 +212,38 @@ impl Launcher {
                             }
                             self.add_host_dialog();
                         }
-                        if let Some(chord) = shortcuts::chord_for(Scope::Launcher, Action::AddPc) {
+                        if let Some(chord) = shortcuts::chord_for(Scope::Launcher, Action::AddPc)
+                            .filter(|_| source.names_keys())
+                        {
                             glyphs::show(ui, &glyphs::chord(chord, false));
                         }
                     });
                 }
-                1 => {
+                1 if crate::device::HAS_BROWSER => {
                     let guide = link_button(ui, "Pairing guide");
                     self.focus_item(&guide, "help-pairing", false);
                     if guide.clicked() {
                         commands.push(Command::OpenGuide("pairing.md"));
                     }
                 }
+                // The pairing guide is a web page: nothing under step 2 where there is no browser.
+                1 => {}
                 _ => {
                     ui.label(RichText::new(tr(Action::StreamControls.label())).font(semibold(text::CAPTION)).color(ON_SURFACE_VARIANT));
                     ui.add_space(space::XS);
-                    let mut pieces = shortcuts::chord_for(Scope::Stream, Action::StreamControls).map(|c| glyphs::chord(c, false)).unwrap_or_default();
-                    if let Some(pad) = shortcuts::pad_in(Scope::Stream).find(|b| b.action == Action::StreamControls) {
-                        let press = style.stream_press_with(pad, quit, self.settings.back_opens_menu, self.settings.gamepad_menu_combo);
+                    let mut pieces = shortcuts::chord_for(Scope::Stream, Action::StreamControls)
+                        .filter(|_| source.names_keys())
+                        .map(|c| glyphs::chord(c, false))
+                        .unwrap_or_default();
+                    if let Some(pad) = shortcuts::pad_in(Scope::Stream)
+                        .find(|b| b.action == Action::StreamControls)
+                    {
+                        let press = style.stream_press_with(
+                            pad,
+                            quit,
+                            self.settings.back_opens_menu,
+                            self.settings.gamepad_menu_combo,
+                        );
                         // No controller way ("Off") goes unsaid beside the keyboard's.
                         let off = matches!(press.as_slice(), [Piece::Word(word)] if word == tr("Off"));
                         if !(off && !pieces.is_empty()) {
@@ -393,34 +440,55 @@ impl Launcher {
                 separator(ui);
                 ui.add_space(space::S);
             }
-            let words = |ui: &mut Ui| {
-                ui.label(RichText::new(tr("Anything else")).font(semibold(text::BODY)).color(ON_SURFACE));
-                ui.label(RichText::new(tr("Attach nightjar.log from the log folder to a bug report.")).font(regular(text::LABEL)).color(ON_SURFACE_VARIANT));
-            };
-            let mut button = |ui: &mut Ui| {
-                let logs = quiet_button(ui, "Open log folder");
-                self.focus_item(&logs, "help-logs", false);
-                if logs.clicked() {
-                    commands.push(Command::OpenLogs);
-                }
-            };
-            if safe_area::duo_narrow(ui.ctx()) {
-                words(ui);
-                ui.add_space(space::XS);
-                button(ui);
-                return;
-            }
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() - 200.0).max(160.0));
+            if crate::device::HAS_FILES {
+                let words = |ui: &mut Ui| {
+                    ui.label(
+                        RichText::new(tr("Anything else"))
+                            .font(semibold(text::BODY))
+                            .color(ON_SURFACE),
+                    );
+                    ui.label(
+                        RichText::new(tr(
+                            "Attach nightjar.log from the log folder to a bug report.",
+                        ))
+                        .font(regular(text::LABEL))
+                        .color(ON_SURFACE_VARIANT),
+                    );
+                };
+                let mut button = |ui: &mut Ui| {
+                    let logs = quiet_button(ui, "Open log folder");
+                    self.focus_item(&logs, "help-logs", false);
+                    if logs.clicked() {
+                        commands.push(Command::OpenLogs);
+                    }
+                };
+                if safe_area::duo_narrow(ui.ctx()) {
                     words(ui);
+                    ui.add_space(space::XS);
+                    button(ui);
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 200.0).max(160.0));
+                        words(ui);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), button);
                 });
-                ui.with_layout(Layout::right_to_left(Align::Center), button);
-            });
+            }
         });
     }
 
     fn help_links(&mut self, ui: &mut Ui, commands: &mut Vec<Command>) {
+        // The guides and release notes are web pages: none on an Apple TV, which has no browser.
+        if crate::device::HAS_BROWSER {
+            self.web_links(ui, commands);
+            ui.add_space(space::M);
+        }
+        ui.label(RichText::new(trf("Nightjar {}", &[&crate::VERSION])).font(regular(text::CAPTION)).color(ON_SURFACE_VARIANT));
+    }
+
+    fn web_links(&mut self, ui: &mut Ui, commands: &mut Vec<Command>) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(space::S, space::S);
             let links: [(&str, &'static str); 3] = [
@@ -441,8 +509,6 @@ impl Launcher {
                 commands.push(Command::OpenWebUi(RELEASES.into()));
             }
         });
-        ui.add_space(space::M);
-        ui.label(RichText::new(trf("Nightjar {}", &[&crate::VERSION])).font(regular(text::CAPTION)).color(ON_SURFACE_VARIANT));
     }
 
     /// One shortcut: what it does on the left, its keys or buttons on the right. The row takes

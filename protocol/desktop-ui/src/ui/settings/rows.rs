@@ -505,7 +505,9 @@ impl Rows<'_> {
             return false;
         }
         let at = section_index(self.section);
-        let folded = !main_row(id);
+        // An Apple TV lists every row: a fold is one more stop for the remote (as its section list
+        // has none).
+        let folded = !main_row(id) && !cfg!(target_os = "tvos");
         // A section without main rows here (Advanced on most computers) lists its rows straight away.
         let behind = folded && self.mains > 0;
         if folded { self.folded += 1 } else { self.mains += 1 }

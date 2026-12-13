@@ -13,8 +13,14 @@ impl Launcher {
                 self.dialog = Dialog::Shortcut { id: None, name: String::new(), chord: String::new(), error: None };
                 self.focus_dialog = true;
             }
-            if quiet_button(ui, "Import…").clicked() { commands.push(Command::ImportShortcuts); }
-            if quiet_button(ui, "Export…").clicked() { commands.push(Command::ExportShortcuts); }
+            if crate::device::HAS_FILES {
+                if quiet_button(ui, "Import…").clicked() {
+                    commands.push(Command::ImportShortcuts);
+                }
+                if quiet_button(ui, "Export…").clicked() {
+                    commands.push(Command::ExportShortcuts);
+                }
+            }
         });
         ui.add_space(16.0);
         column(ui, SETTINGS_W, |ui| {
@@ -263,6 +269,10 @@ impl Launcher {
             match &web_ui {
                 None => {}
                 // The last row of the PC's group.
+                // No browser here (an Apple TV): the address, to open on another device.
+                Some(Ok(url)) if !crate::device::HAS_BROWSER => {
+                    value_row(ui, tr("The PC’s web UI"), url)
+                }
                 Some(Ok(url)) => {
                     // The address goes inside the card it belongs to, not loose under it.
                     let about = format!("{}
@@ -318,7 +328,7 @@ impl Launcher {
                 Some(CheckState::Done(report)) => remote_report(ui, report),
             }
             self.connection_address(ui, host, commands);
-            if caps.has(nightjar_policy::http::Feature::SharedFolders) {
+            if caps.has(nightjar_policy::http::Feature::SharedFolders) && crate::device::HAS_FILES {
                 self.shared_folders(ui, id, commands);
             }
             if caps.has(nightjar_policy::http::Feature::Coop) {
@@ -594,7 +604,11 @@ impl Launcher {
             self.dialog = Dialog::ProfileName { id: None, name: String::new(), settings: Overrides::default(), error: None };
             self.focus_dialog = true;
         }
-        if let Some(screen) = self.profiles.screen.clone() {
+        // An Apple TV has one screen, and tvOS keeps Wi-Fi names from apps without Apple's own
+        // entitlement: no profile per screen, no network choices, no mobile data. Its profiles
+        // are the active one and the saved ones.
+        let one_screen_no_ssid = cfg!(target_os = "tvos");
+        if let Some(screen) = self.profiles.screen.clone().filter(|_| !one_screen_no_ssid) {
             ui.add_space(16.0);
             section(ui, "This screen");
             ui.label(trf("Nightjar is on {}.", &[&screen.name]));
@@ -616,84 +630,121 @@ impl Launcher {
                 dirty = true;
             }
         }
-        ui.add_space(16.0);
-        section(ui, "Network choices");
-        ui.label(self.network.description(&self.profiles.home_wifi));
-        if self.network.link_mbps > 0 { ui.label(trf("Link speed: {} Mbps", &[&self.network.link_mbps])); }
-        let selected = self.profiles.selected(self.network.kind(&self.profiles.home_wifi));
-        let selected_name = selected.map(|id| self.profiles.entries.iter().find(|p| p.id == id)
-            .map_or(tr("Missing profile; main settings apply"), |p| p.name.as_str())).unwrap_or(tr("Main settings"));
-        ui.label(trf("Next stream: {}, then PC and game overrides.", &[&selected_name]));
-        let before_auto = self.profiles.automatic;
-        row(ui, "Choose automatically", "Select a profile when a stream starts on this network.", |ui| toggle(ui, &mut self.profiles.automatic));
-        dirty |= self.profiles.automatic != before_auto;
-        ui.add_enabled_ui(self.profiles.automatic, |ui| {
-            for (id, title, selected) in [("mobile-profile", en("Mobile or metered"), &mut self.profiles.mobile),
-                ("home-profile", en("Home Wi-Fi"), &mut self.profiles.home), ("wifi-profile", en("Other Wi-Fi"), &mut self.profiles.wifi)] {
-                let before_rule = *selected;
-                let name = self.profiles.entries.iter().find(|p| Some(p.id) == before_rule).map_or(tr("Active profile"), |p| p.name.as_str());
-                row(ui, title, "An unset rule follows your active profile.", |ui| {
-                    Combo::from_id_salt(id).selected_text(name).show_ui(ui, |ui| {
-                        ui.selectable_value(selected, None, tr("Active profile"));
-                        for profile in &self.profiles.entries { ui.selectable_value(selected, Some(profile.id), &profile.name); }
-                    }).response
-                });
-                dirty |= *selected != before_rule;
+        if !one_screen_no_ssid {
+            ui.add_space(16.0);
+            section(ui, "Network choices");
+            ui.label(self.network.description(&self.profiles.home_wifi));
+            if self.network.link_mbps > 0 {
+                ui.label(trf("Link speed: {} Mbps", &[&self.network.link_mbps]));
             }
-            ui.label(tr("Home Wi-Fi names stay on this device. Names are case-sensitive."));
-            if !self.ssid_supported {
-                ui.label(tr("macOS restricts Wi-Fi network names (SSIDs) without Location Services permission, so Wi-Fi connections match Other Wi-Fi instead of Home Wi-Fi."));
-            }
-            ui.add_enabled_ui(self.ssid_supported, |ui| {
-                button_line(ui, |ui| {
-                    let edit = ui.add(egui::TextEdit::singleline(&mut self.home_wifi_name).hint_text(tr("Wi-Fi name")).char_limit(32));
-                    // Trimmed, so a name typed with stray spaces is added as it will be matched, and
-                    // Enter in the field adds it as the button does.
-                    let name = self.home_wifi_name.trim().to_owned();
-                    let valid = self.ssid_supported && !name.is_empty() && name.len() <= 32
-                        && !self.profiles.home_wifi.contains(&name) && self.profiles.home_wifi.len() < 50;
-                    let submitted = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if ui.add_enabled(valid, egui::Button::new(tr("Add"))).clicked() || (valid && submitted) {
-                        self.profiles.home_wifi.push(name);
-                        self.home_wifi_name.clear();
-                        dirty = true;
-                    }
-                    if self.ssid_supported
-                        && let Some(ssid) = &self.network.ssid
-                        && ui.add_enabled(!self.profiles.home_wifi.contains(ssid) && self.profiles.home_wifi.len() < 50, egui::Button::new(tr("Add current Wi-Fi"))).clicked() {
-                            self.profiles.home_wifi.push(ssid.clone());
+            let selected = self
+                .profiles
+                .selected(self.network.kind(&self.profiles.home_wifi));
+            let selected_name = selected
+                .map(|id| {
+                    self.profiles
+                        .entries
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map_or(tr("Missing profile; main settings apply"), |p| {
+                            p.name.as_str()
+                        })
+                })
+                .unwrap_or(tr("Main settings"));
+            ui.label(trf(
+                "Next stream: {}, then PC and game overrides.",
+                &[&selected_name],
+            ));
+            let before_auto = self.profiles.automatic;
+            row(
+                ui,
+                en("Choose automatically"),
+                en("Select a profile when a stream starts on this network."),
+                |ui| toggle(ui, &mut self.profiles.automatic),
+            );
+            dirty |= self.profiles.automatic != before_auto;
+            ui.add_enabled_ui(self.profiles.automatic, |ui| {
+                for (id, title, selected) in [("mobile-profile", en("Mobile or metered"), &mut self.profiles.mobile),
+                    ("home-profile", en("Home Wi-Fi"), &mut self.profiles.home), ("wifi-profile", en("Other Wi-Fi"), &mut self.profiles.wifi)] {
+                    let before_rule = *selected;
+                    let name = self.profiles.entries.iter().find(|p| Some(p.id) == before_rule).map_or(tr("Active profile"), |p| p.name.as_str());
+                    row(ui, title, "An unset rule follows your active profile.", |ui| {
+                        Combo::from_id_salt(id).selected_text(name).show_ui(ui, |ui| {
+                            ui.selectable_value(selected, None, tr("Active profile"));
+                            for profile in &self.profiles.entries { ui.selectable_value(selected, Some(profile.id), &profile.name); }
+                        }).response
+                    });
+                    dirty |= *selected != before_rule;
+                }
+                ui.label(tr("Home Wi-Fi names stay on this device. Names are case-sensitive."));
+                if !self.ssid_supported {
+                    ui.label(tr("macOS restricts Wi-Fi network names (SSIDs) without Location Services permission, so Wi-Fi connections match Other Wi-Fi instead of Home Wi-Fi."));
+                }
+                ui.add_enabled_ui(self.ssid_supported, |ui| {
+                    button_line(ui, |ui| {
+                        let edit = ui.add(egui::TextEdit::singleline(&mut self.home_wifi_name).hint_text(tr("Wi-Fi name")).char_limit(32));
+                        // Trimmed, so a name typed with stray spaces is added as it will be matched, and
+                        // Enter in the field adds it as the button does.
+                        let name = self.home_wifi_name.trim().to_owned();
+                        let valid = self.ssid_supported && !name.is_empty() && name.len() <= 32
+                            && !self.profiles.home_wifi.contains(&name) && self.profiles.home_wifi.len() < 50;
+                        let submitted = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.add_enabled(valid, egui::Button::new(tr("Add"))).clicked() || (valid && submitted) {
+                            self.profiles.home_wifi.push(name);
+                            self.home_wifi_name.clear();
                             dirty = true;
                         }
+                        if self.ssid_supported
+                            && let Some(ssid) = &self.network.ssid
+                            && ui.add_enabled(!self.profiles.home_wifi.contains(ssid) && self.profiles.home_wifi.len() < 50, egui::Button::new(tr("Add current Wi-Fi"))).clicked() {
+                                self.profiles.home_wifi.push(ssid.clone());
+                                dirty = true;
+                            }
+                    });
                 });
+                if self.ssid_supported && self.profiles.automatic && self.wants_text_pad() {
+                    ui.add_space(space::S);
+                    text_pad(ui, &mut self.home_wifi_name, Some(32));
+                }
+                let wifi_before = self.profiles.home_wifi.len();
+                self.profiles.home_wifi.retain(|name| {
+                    !ui.horizontal(|ui| { ui.label(name); text_button(ui, "Remove").clicked() }).inner
+                });
+                dirty |= self.profiles.home_wifi.len() != wifi_before;
             });
-            if self.ssid_supported && self.profiles.automatic && self.wants_text_pad() {
-                ui.add_space(space::S);
-                text_pad(ui, &mut self.home_wifi_name, Some(32));
-            }
-            let wifi_before = self.profiles.home_wifi.len();
-            self.profiles.home_wifi.retain(|name| {
-                !ui.horizontal(|ui| { ui.label(name); text_button(ui, "Remove").clicked() }).inner
-            });
-            dirty |= self.profiles.home_wifi.len() != wifi_before;
-        });
-        let before_limit = self.profiles.mobile_limit_kbps;
-        let limit_resp = row(ui, "Mobile data bitrate limit", "Also applies to metered Wi-Fi or Ethernet, after all profile, PC and game overrides. 0 means no limit.", |ui| {
-            step_value(ui, &mut self.profiles.mobile_limit_kbps, 0..=500_000, 1000.0, |d| d.speed(100).suffix(" kbps"))
-        });
-        let drag_dirty_id = Id::unique("mobile-limit-drag-dirty");
-        let limit_edited = self.profiles.mobile_limit_kbps != before_limit || limit_resp.changed();
-        if limit_resp.dragged() {
-            if limit_edited {
-                ui.ctx().data_mut(|d| d.insert_temp(drag_dirty_id, true));
-            }
-        } else {
-            let was_dragging = ui.ctx().data_mut(|d| {
-                let had = d.get_temp::<bool>(drag_dirty_id).unwrap_or(false);
-                d.remove::<bool>(drag_dirty_id);
-                had
-            });
-            if was_dragging || limit_edited {
-                dirty = true;
+            let before_limit = self.profiles.mobile_limit_kbps;
+            let limit_resp = row(
+                ui,
+                en("Mobile data bitrate limit"),
+                en(
+                    "Also applies to metered Wi-Fi or Ethernet, after all profile, PC and game overrides. 0 means no limit.",
+                ),
+                |ui| {
+                    step_value(
+                        ui,
+                        &mut self.profiles.mobile_limit_kbps,
+                        0..=500_000,
+                        1000.0,
+                        |d| d.speed(100).suffix(" kbps"),
+                    )
+                },
+            );
+            let drag_dirty_id = Id::unique("mobile-limit-drag-dirty");
+            let limit_edited =
+                self.profiles.mobile_limit_kbps != before_limit || limit_resp.changed();
+            if limit_resp.dragged() {
+                if limit_edited {
+                    ui.ctx().data_mut(|d| d.insert_temp(drag_dirty_id, true));
+                }
+            } else {
+                let was_dragging = ui.ctx().data_mut(|d| {
+                    let had = d.get_temp::<bool>(drag_dirty_id).unwrap_or(false);
+                    d.remove::<bool>(drag_dirty_id);
+                    had
+                });
+                if was_dragging || limit_edited {
+                    dirty = true;
+                }
             }
         }
         section(ui, "Saved profiles");

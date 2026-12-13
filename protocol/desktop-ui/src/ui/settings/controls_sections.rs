@@ -140,30 +140,110 @@ pub(super) fn draw_controls_sections(
         rows.note(super::tv::system_keys_note().to_owned(), *ON_SURFACE_VARIANT);
     }
     let tv = rows.tv;
-    setting_row(ui, s, rows, &["capture_system_keys", "system_keys_fullscreen_only"], "Send system keys", if cfg!(target_os = "macos") { en("Command+Q, Command+W and the Command key—and, where macOS allows, Command+Tab, Command+Space and Mission Control—go to the PC while it has your input. They work on this Mac again once you release input or open the Control Center; In full screen sends them only in full screen.") } else if cfg!(target_os = "ios") { en("Send system shortcuts like Command+Tab and the Command key to the PC instead of this device. In full screen only captures them when full screen. macOS keeps some system shortcuts (such as Command+Tab) on this device; those cannot be captured.") } else if video_driver() == "wayland" { en("Send system shortcuts like Alt+Tab and Windows key to the PC instead of this device. In full screen only captures them when full screen. On Wayland the compositor keeps Alt+Tab and the Super key on this desktop; those cannot be captured.") } else { en("Send system shortcuts like Alt+Tab and Windows key to the PC instead of this device. In full screen only captures them when full screen.") }, |ui, s| {
-        let saved = SystemKeys::from_saved(s.capture_system_keys, s.system_keys_fullscreen_only);
-        // A TV app is always full screen: treat a synced FullScreen choice as Always.
-        let current = if tv && saved == SystemKeys::FullScreen { SystemKeys::Always } else { saved };
-        let mut choice = current;
-        let response = Combo::from_id_salt("system-keys").selected_text(tr(system_keys_name(current))).show_ui(ui, |ui| {
-            for each in SystemKeys::ALL {
-                if tv && each == SystemKeys::FullScreen {
-                    continue;
-                }
-                ui.selectable_value(&mut choice, each, tr(system_keys_name(each)));
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["capture_system_keys", "system_keys_fullscreen_only"],
+        en("Send system keys"),
+        if cfg!(target_os = "macos") {
+            en(
+                "Command+Q, Command+W and the Command key—and, where macOS allows, Command+Tab, Command+Space and Mission Control—go to the PC while it has your input. They work on this Mac again once you release input or open the Control Center; In full screen sends them only in full screen.",
+            )
+        } else if cfg!(any(target_os = "ios", target_os = "tvos")) {
+            en(
+                "Send system shortcuts like Command+Tab and the Command key to the PC instead of this device. In full screen only captures them when full screen. macOS keeps some system shortcuts (such as Command+Tab) on this device; those cannot be captured.",
+            )
+        } else if video_driver() == "wayland" {
+            en(
+                "Send system shortcuts like Alt+Tab and Windows key to the PC instead of this device. In full screen only captures them when full screen. On Wayland the compositor keeps Alt+Tab and the Super key on this desktop; those cannot be captured.",
+            )
+        } else {
+            en(
+                "Send system shortcuts like Alt+Tab and Windows key to the PC instead of this device. In full screen only captures them when full screen.",
+            )
+        },
+        |ui, s| {
+            let saved =
+                SystemKeys::from_saved(s.capture_system_keys, s.system_keys_fullscreen_only);
+            // A TV app is always full screen: treat a synced FullScreen choice as Always.
+            let current = if tv && saved == SystemKeys::FullScreen {
+                SystemKeys::Always
+            } else {
+                saved
+            };
+            let mut choice = current;
+            let response = Combo::from_id_salt("system-keys")
+                .selected_text(tr(system_keys_name(current)))
+                .show_ui(ui, |ui| {
+                    for each in SystemKeys::ALL {
+                        if tv && each == SystemKeys::FullScreen {
+                            continue;
+                        }
+                        ui.selectable_value(&mut choice, each, tr(system_keys_name(each)));
+                    }
+                })
+                .response;
+            if choice != current {
+                (s.capture_system_keys, s.system_keys_fullscreen_only) = choice.to_saved();
             }
-        }).response;
-        if choice != current {
-            (s.capture_system_keys, s.system_keys_fullscreen_only) = choice.to_saved();
-        }
-        response
-    });
-    if cfg!(any(target_os = "macos", target_os = "ios")) {
-        rows.unused(!s.swap_macos_modifiers, || trf("Not used with {}", &[&tr("Swap Command and Option keys")]));
+            response
+        },
+    );
+    if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
+        rows.unused(!s.swap_macos_modifiers, || {
+            trf("Not used with {}", &[&tr("Swap Command and Option keys")])
+        });
     }
-    setting_row(ui, s, rows, &["right_alt_as_meta"], if cfg!(any(target_os = "macos", target_os = "ios")) { en("Right Option as Windows key") } else { en("Right Alt as Windows key") }, if cfg!(any(target_os = "macos", target_os = "ios")) { en("Map Right Option to the Windows key. Leave off if you need Right Option for typing special characters.") } else { en("Map Right Alt to the Windows/Command key. Leave off if you need AltGr for typing special characters.") }, |ui, s| toggle(ui, &mut s.right_alt_as_meta));
-    if cfg!(any(target_os = "macos", target_os = "ios")) {
-        setting_row(ui, s, rows, &["swap_macos_modifiers"], "Swap Command and Option keys", "Send Command as Alt and Option as the Windows key so Mac keys match a Windows keyboard. Option as Windows key requires Send system keys.", |ui, s| toggle(ui, &mut s.swap_macos_modifiers));
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["right_alt_as_meta"],
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )) {
+            en("Right Option as Windows key")
+        } else {
+            en("Right Alt as Windows key")
+        },
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )) {
+            en(
+                "Map Right Option to the Windows key. Leave off if you need Right Option for typing special characters.",
+            )
+        } else {
+            en(
+                "Map Right Alt to the Windows/Command key. Leave off if you need AltGr for typing special characters.",
+            )
+        },
+        |ui, s| toggle(ui, &mut s.right_alt_as_meta),
+    );
+    if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["swap_macos_modifiers"],
+            en("Swap Command and Option keys"),
+            en(
+                "Send Command as Alt and Option as the Windows key so Mac keys match a Windows keyboard. Option as Windows key requires Send system keys.",
+            ),
+            |ui, s| toggle(ui, &mut s.swap_macos_modifiers),
+        );
     }
 
     rows.section(ui, en("Audio"));

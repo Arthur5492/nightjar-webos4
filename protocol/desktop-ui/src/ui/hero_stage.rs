@@ -597,15 +597,28 @@ impl Launcher {
         }
         let star = console::favourite_of(source, game);
         let next = pos2(play_rect.right() + BUTTON_GAP, buttons_y);
+        let mut row_end = play_rect.right();
         match second_action(away, problem.is_some(), state.detail.end != EndAction::None, star.is_some()) {
             Second::Retry => {
-                let rect = Rect::from_min_size(next, vec2(capsule_width(ui, tr("Try again")), HERO_PLAY_H));
-                self.list_retry(ui, rect, "hero-retry", std::mem::take(first), host.id, commands);
+                let rect = Rect::from_min_size(
+                    next,
+                    vec2(capsule_width(ui, tr("Try again")), HERO_PLAY_H),
+                );
+                row_end = rect.right();
+                self.list_retry(
+                    ui,
+                    rect,
+                    "hero-retry",
+                    std::mem::take(first),
+                    host.id,
+                    commands,
+                );
             }
             Second::End => {
                 let closing = host.native.acting;
                 let label = tr("Quit game");
                 let rect = Rect::from_min_size(next, vec2(capsule_width(ui, label), HERO_PLAY_H));
+                row_end = rect.right();
                 let end = danger_capsule(ui, rect, Id::unique("hero-end"), Icon::Power, label, label, !closing);
                 let end_first = !closing && std::mem::take(first);
                 self.focus_item(&end, "hero-end", end_first);
@@ -632,6 +645,7 @@ impl Launcher {
                 };
                 let glyph = if starred { Icon::StarOn } else { Icon::Star };
                 let rect = Rect::from_min_size(next, Vec2::splat(HERO_PLAY_H));
+                row_end = rect.right();
                 let r = icon_capsule(ui, rect, Id::unique("hero-star"), glyph, said, true);
                 let star_first = std::mem::take(first);
                 self.focus_item(&r, "hero-star", star_first);
@@ -652,6 +666,19 @@ impl Launcher {
                 }
             }
             Second::None => {}
+        }
+        // Where the button hints go on a TV while focus is on these buttons: beside them
+        // (`buttons_row`); with focus further down the page they stay with what has it.
+        let on_hero = ui.ctx().memory(|m| m.focused()).is_some_and(|id| {
+            ["hero-play", "hero-star", "hero-end", "hero-retry"]
+                .into_iter()
+                .any(|name| id == Id::unique(name))
+        });
+        if on_hero {
+            let pass = ui.ctx().cumulative_pass_nr();
+            let row = Rect::from_min_max(play_rect.min, pos2(row_end, play_rect.bottom()));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(buttons_row_id(), (pass, row)));
         }
 
         Rect::from_min_max(
@@ -712,6 +739,19 @@ pub(in crate::ui) fn request_hero_art(view: &View<'_>, host: u64, app: u32, comm
             version: version.to_owned(),
         });
     }
+}
+
+fn buttons_row_id() -> Id {
+    Id::unique("hero-buttons-row")
+}
+
+/// The hero's row of buttons, where this pass drew one: the design's TV Home names its buttons
+/// beside them ("Select Play · Hold Select Favourite") and not in a corner over the shelves.
+pub(in crate::ui) fn buttons_row(ctx: &egui::Context) -> Option<Rect> {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(u64, Rect)>(buttons_row_id()))
+        .filter(|row| row.0 == pass)
+        .map(|row| row.1)
 }
 
 #[cfg(test)]

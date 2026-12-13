@@ -2212,3 +2212,5 @@
 ["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "G-Sync, FreeSync veya uyarlanabilir ekranları gelen karelere eşitler (Kare zamanlamanın yerini alır). Açık, dengeli hareketle yırtılmayı önler; En hızlı, kareleri anında gösterir ve yırtılma olabilir."]
 ["Display phase lock", "Ekran faz kilidi"]
 ["Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter with no extra delay. Leave on unless display refresh timing is unstable.", "Uyumlu bir PC'ye ekran yenileme zamanlamasını bildirerek karelerin tarama öncesinde ulaşmasını sağlar, ek gecikme olmadan gecikmeyi ve takılmayı azaltır. Ekran yenileme zamanlaması kararsız değilse açık bırakın."]
+["Choose an app", "Uygulama seçin"]
+["Play/Pause on the remote opens the Control Center", "Uzaktan kumandadaki Oynat/Duraklat, Kontrol Merkezi'ni açar"]

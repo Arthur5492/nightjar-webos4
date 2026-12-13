@@ -135,9 +135,21 @@ pub fn card(ui: &mut Ui, id: Id, width: f32, card: &Card<'_>) -> Response {
     let trail_w = if let Some(cap) = card.cap {
         let cap_g = line(ui, cap, semibold(text::CAPTION), quiet, 42.0);
         let pill_w = cap_g.size().x + 10.0;
-        let pill = Rect::from_center_size(pos2(rect.right() - PAD_X - pill_w / 2.0, rect.center().y), vec2(pill_w, 20.0));
-        ui.painter().rect_stroke(pill, 6, Stroke::new(1.0, ob::NIGHT_OUTLINE_VARIANT), StrokeKind::Inside);
-        ui.painter().galley(pill.center() - cap_g.size() / 2.0, cap_g, quiet);
+        let pill = Rect::from_center_size(
+            pos2(rect.right() - PAD_X - pill_w / 2.0, rect.center().y),
+            vec2(pill_w, 20.0),
+        );
+        ui.painter().rect_stroke(
+            pill,
+            6,
+            Stroke::new(1.0, ob::NIGHT_OUTLINE_VARIANT),
+            StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            crate::glyphs::centred_on_ink(&cap_g, pill.center()),
+            cap_g,
+            quiet,
+        );
         pill_w + 8.0
     } else if card.on.is_none() {
         let c = pos2(rect.right() - PAD_X - 3.0, rect.center().y);

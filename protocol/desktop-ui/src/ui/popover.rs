@@ -243,14 +243,23 @@ pub fn menu(
         items.len() as f32 * row_h + (items.len().saturating_sub(1) as f32) * row_gap + pad_y * 2.0;
     let height = content_h.min(max_h);
 
-    let x = anchor
-        .left()
-        .clamp(12.0, (screen.right() - width - 12.0).max(12.0));
+    // Inside the screen's safe area (a TV's overscan) as the pages are.
+    let safe = super::safe_area::safe_area(ctx);
+    let (left, right) = (
+        super::chrome::side_clear(safe.left),
+        super::chrome::side_clear(safe.right),
+    );
+    let (left, right) = (
+        screen.left() + left.max(12.0),
+        screen.right() - right.max(12.0),
+    );
+    let bottom = screen.bottom() - safe.bottom.max(12.0);
+    let x = anchor.left().clamp(left, (right - width).max(left));
     let below_y = anchor.bottom() + 8.0;
-    let y = if below_y + height <= screen.bottom() - 12.0 {
+    let y = if below_y + height <= bottom {
         below_y
     } else {
-        (anchor.top() - height - 8.0).max(12.0)
+        (anchor.top() - height - 8.0).max(screen.top() + safe.top + 12.0)
     };
     let popup_rect = Rect::from_min_size(pos2(x, y), vec2(width, height));
 
@@ -410,7 +419,16 @@ pub fn menu(
                                 ui.painter()
                                     .rect_filled(row_rect, CornerRadius::same(12), bg_fill);
                             }
-                            if focused && !item.selected {
+                            // On a TV focus has to read from across the room, the chosen row too:
+                            // a ring outside the row in the popover's ink.
+                            if focused && cfg!(target_os = "tvos") {
+                                ui.painter().rect_stroke(
+                                    row_rect.expand(3.0),
+                                    CornerRadius::same(15),
+                                    Stroke::new(3.0, palette.ink),
+                                    StrokeKind::Outside,
+                                );
+                            } else if focused && !item.selected {
                                 ui.painter().rect_stroke(
                                     row_rect.shrink(1.0),
                                     CornerRadius::same(12),

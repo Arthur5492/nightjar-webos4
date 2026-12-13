@@ -138,10 +138,10 @@ pub fn host_options(host: &Host) -> Vec<HostOption> {
     if host.pair_another_option().is_some() {
         options.push(HostOption::PairAnother);
     }
-    if files::offers_files(host) {
+    if crate::device::HAS_FILES && files::offers_files(host) {
         options.push(HostOption::Files);
     }
-    if offers_mic_only(host) {
+    if crate::device::HAS_MICROPHONE && offers_mic_only(host) {
         options.push(HostOption::MicOnly);
     }
     options.push(HostOption::Settings);

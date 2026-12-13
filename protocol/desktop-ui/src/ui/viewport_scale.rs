@@ -6,10 +6,32 @@
 
 use nightjar_policy::viewport_scale::{scale, FormFactor, Viewport};
 
+/// The interface size a TV's 1920×1080 plane gets: Nightjar's TV rule (as on Android TV), rounded to
+/// an Interface size step. The webOS app starts at it; on Apple TV it is Auto's size.
+pub fn tv_percent() -> u32 {
+    let viewport = Viewport {
+        width_dp: 1920.0,
+        height_dp: 1080.0,
+        dpi: 0.0,
+        form: FormFactor::Tv,
+        user_scale_pct: 100,
+        tv_compact: false,
+    };
+    let percent = (scale(&viewport).ui * 100.0).round() as u32;
+    crate::config::UI_ZOOM_STEPS
+        .iter()
+        .copied()
+        .min_by_key(|step| step.abs_diff(percent))
+        .unwrap_or(150)
+}
+
 /// Auto's size in percent for a monitor `height_points` tall (the OS scale divided out) at the
 /// OS scale `os_scale`. A system that already scales its screen keeps 100 %, and so does a screen
-/// whose size is not known.
+/// whose size is not known. An Apple TV is a TV at couch distance whatever its scale: the TV size.
 pub fn auto_percent(height_points: Option<f32>, os_scale: f32) -> u32 {
+    if cfg!(target_os = "tvos") {
+        return tv_percent();
+    }
     let Some(height) = height_points.filter(|h| h.is_finite() && *h > 0.0) else {
         return 100;
     };

@@ -378,10 +378,11 @@ impl Launcher {
         };
         // iPhone Duo has no header row here (its Back stands on the side rail).
         let header = if safe_area::duo(&ctx).is_some() { 0.0 } else { chrome::BACK_SIZE + space::L };
-        let page_top = (origin.y - chrome::PAGE_TOP - header).min(window.top());
+        let page_top = (origin.y - chrome::page_top(&ctx) - header).min(window.top());
         // iPhone Duo half open like a laptop: the art, the title and Play fill the upper half, and the
         // rows start below the fold.
-        let fold = safe_area::duo_fold_across(&ctx).map(|fold| fold.translate(vec2(0.0, origin.y - chrome::PAGE_TOP - header)));
+        let fold = safe_area::duo_fold_across(&ctx)
+            .map(|fold| fold.translate(vec2(0.0, origin.y - chrome::page_top(&ctx) - header)));
         let banner_h = match fold {
             Some(fold) => fold.bottom() - page_top,
             None => (window.height() * 0.48).clamp(280.0, 420.0),

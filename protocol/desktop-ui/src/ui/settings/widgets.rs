@@ -61,6 +61,7 @@ impl Launcher {
 
     /// The search field: a magnifier, the words, and a way to clear them. Ctrl+F reaches it.
     pub(super) fn search_field(&mut self, ui: &mut Ui) {
+        let keys_named = self.input_source.names_keys();
         let view = &mut self.settings_view;
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(vec2(width, CONTROL_HEIGHT), Sense::hover());
@@ -104,7 +105,7 @@ impl Launcher {
         }
         // The shortcut, where the field is empty and waiting, and only where the placeholder ends
         // before it: a long one (French) in a narrow column keeps the field to itself.
-        if view.query.is_empty() && !focused && safe_area::shows_focus(ui.ctx()) {
+        if view.query.is_empty() && !focused && keys_named && safe_area::shows_focus(ui.ctx()) {
             let shortcut = if cfg!(target_os = "macos") { "Cmd+F" } else { tr("Ctrl+F") };
             let key = ui.painter().layout_no_wrap(shortcut.to_owned(), regular(text::CAPTION), *OUTLINE);
             let at = Pos2::new(rect.right() - 14.0 - key.size().x, rect.center().y - key.size().y / 2.0);
@@ -190,6 +191,18 @@ impl Launcher {
             if item.clicked() {
                 self.settings_view.open(name);
             }
+        }
+        // Nothing folds on an Apple TV (`rail_folded`): Profiles closes the list.
+        if !fold_drawn && !searching {
+            let item = section_item(ui, en("Profiles"), false, Badge::None, egui::Role::Link);
+            name_for_readers(
+                ui,
+                &item,
+                en("Profiles"),
+                en("Different settings for different networks."),
+            );
+            self.focus_item(&item, "profiles-link", false);
+            profiles = item.clicked();
         }
         if toggled {
             self.toggle_more_settings(commands);
@@ -428,80 +441,163 @@ pub(super) fn settings_row(
                 ui.horizontal(|ui| out = Some(control(ui)));
             });
         } else {
-        ui.horizontal(|ui| {
-            let text_w = (ui.available_width() - CONTROL_W - reset_w - space::L).max(180.0);
-            let painter = ui.painter().clone();
-            let label_g = painter.layout(tr(label).to_owned(), semibold(text::BODY), *ON_SURFACE, text_w);
-            // With keys or a controller in the hand the focused row's hint wraps whole and the row
-            // grows for it. Under a pointer no row changes size, or the rows below would move away
-            // from under it: the hint keeps one line and its whole text comes as a tooltip.
-            let open_id = Id::unique(("settings-hint-open", label));
-            let was_open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-            let hint_g = if was_open {
-                painter.layout(tr(hint).to_owned(), regular(text::CAPTION), *ON_SURFACE_VARIANT, text_w)
-            } else {
-                let mut job = egui::text::LayoutJob::simple_singleline(tr(hint).to_owned(), regular(text::CAPTION), *ON_SURFACE_VARIANT);
-                job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
-                painter.layout_job(job)
-            };
-            let note_g = note.map(|(text, color)| painter.layout(text.clone(), regular(text::CAPTION), *color, text_w));
-            let state_g = state.as_ref().map(|(text, color)| painter.layout_no_wrap(text.clone(), regular(text::CAPTION), *color));
-            let (label_h, hint_h) = (label_g.size().y, hint_g.size().y);
-            let note_h = note_g.as_ref().map_or(0.0, |g| GAP + g.size().y);
-            let full = label_h + GAP + hint_h + note_h;
-            // Where a list choice's box lands under it: where the value comes from sits beside it.
-            let to_state = (COMBO_HEIGHT + 18.0).max(full + GAP);
-            let height = state_g.as_ref().map_or(full, |g| to_state + g.size().y);
-            let (text_rect, text) = ui.allocate_exact_size(vec2(text_w, height), Sense::hover());
-            if state.is_some() {
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| out = Some(control(ui)));
-            } else {
-                // Centred on the row as it is with a one-line hint: a hint that wraps grows the row
-                // downwards and the control stays under the pointer that opened it.
-                let wrapped = hint_h - hint_h / hint_g.rows.len().max(1) as f32;
-                let free = ui.available_rect_before_wrap();
-                let slot = Rect::from_min_max(Pos2::new(free.left(), text_rect.top()), Pos2::new(free.right(), text_rect.bottom() - wrapped));
-                ui.scope_builder(UiBuilder::new().max_rect(slot).layout(Layout::right_to_left(Align::Center)), |ui| out = Some(control(ui)));
-            }
-            // The hint while the pointer is over the row or focus is in it.
-            let row = ui.min_rect().expand2(vec2(18.0, 8.0));
-            let focused = focus_in_row(ui, row);
-            let active = focused || ui.rect_contains_pointer(row);
-            // Any focused row wraps its full subtitle cleanly (preventing mid-sentence clipping on
-            // Recommended and clicked rows), while pointer hover alone stays one line so rows below
-            // never shift away from the cursor.
-            let _ = KEYS_IN_HAND;
-            let open = focused;
-            if open != was_open {
-                // One more pass lays the hint out whole, or back to one line.
-                ui.data_mut(|d| d.insert_temp(open_id, open));
-                ui.ctx().request_repaint();
-            }
-            if hint_g.elided {
-                text.on_hover_text(tr(hint).to_owned());
-            }
-            let t = spring::animate(ui.ctx(), Id::unique(("settings-hint", label)), if active { 1.0 } else { 0.0 }, spring::FOCUS).clamp(0.0, 1.0);
-            let content = ui.min_rect();
-            // A layered row keeps its lines in place; another one centres its label until the hint comes.
-            let top = if state.is_some() {
-                content.top()
-            } else {
-                content.center().y - (label_h + note_h + t * (GAP + hint_h)) / 2.0
-            };
-            painter.galley(Pos2::new(text_rect.left(), top), label_g, *ON_SURFACE);
-            let mut below = top + label_h + GAP;
-            if t > 0.01 {
-                painter.galley_with_override_text_color(Pos2::new(text_rect.left(), below), hint_g, ON_SURFACE_VARIANT.gamma_multiply(t));
-            }
-            below += if state.is_some() { hint_h + GAP } else { t * (hint_h + GAP) };
-            if let Some(note_g) = note_g {
-                let color = note.map_or(*ON_SURFACE_VARIANT, |(_, c)| *c);
-                painter.galley(Pos2::new(text_rect.left(), below), note_g, color);
-            }
-            if let (Some(state_g), Some((_, color))) = (state_g, &state) {
-                painter.galley(Pos2::new(text_rect.left(), content.top() + to_state), state_g, *color);
-            }
-        });
+            ui.horizontal(|ui| {
+                let row_w = ui.available_width();
+                let text_w = (row_w - CONTROL_W - reset_w - space::L).max(180.0);
+                let painter = ui.painter().clone();
+                let label_g = painter.layout(
+                    tr(label).to_owned(),
+                    semibold(text::BODY),
+                    *ON_SURFACE,
+                    text_w,
+                );
+                // With keys or a controller in the hand the focused row's hint wraps whole and the row
+                // grows for it. Under a pointer no row changes size, or the rows below would move away
+                // from under it: the hint keeps one line and its whole text comes as a tooltip.
+                let open_id = Id::unique(("settings-hint-open", label));
+                let was_open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+                // On an Apple TV the focused row's hint runs the row's whole width under the label and
+                // the control, two lines and not a narrow column of six beside an empty one.
+                let across = cfg!(target_os = "tvos") && was_open && state.is_none();
+                let hint_g = if across {
+                    painter.layout(
+                        tr(hint).to_owned(),
+                        regular(text::CAPTION),
+                        *ON_SURFACE_VARIANT,
+                        row_w,
+                    )
+                } else if was_open {
+                    painter.layout(
+                        tr(hint).to_owned(),
+                        regular(text::CAPTION),
+                        *ON_SURFACE_VARIANT,
+                        text_w,
+                    )
+                } else {
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        tr(hint).to_owned(),
+                        regular(text::CAPTION),
+                        *ON_SURFACE_VARIANT,
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+                    painter.layout_job(job)
+                };
+                let note_g = note.map(|(text, color)| {
+                    painter.layout(text.clone(), regular(text::CAPTION), *color, text_w)
+                });
+                let state_g = state.as_ref().map(|(text, color)| {
+                    painter.layout_no_wrap(text.clone(), regular(text::CAPTION), *color)
+                });
+                let (label_h, hint_h) = (label_g.size().y, hint_g.size().y);
+                let note_h = note_g.as_ref().map_or(0.0, |g| GAP + g.size().y);
+                let full = label_h + GAP + hint_h + note_h;
+                // Where a list choice's box lands under it: where the value comes from sits beside it.
+                let to_state = (COMBO_HEIGHT + 18.0).max(full + GAP);
+                // The label's line, as tall as the control beside it, when the hint goes under both,
+                // and clear of the control's focus ring (gap and ring, 7 on a TV) and a little more.
+                let top_h = label_h.max(COMBO_HEIGHT) + if across { 10.0 } else { 0.0 };
+                let height = if across {
+                    top_h + GAP + hint_h + note_h
+                } else {
+                    state_g.as_ref().map_or(full, |g| to_state + g.size().y)
+                };
+                let (text_rect, text) =
+                    ui.allocate_exact_size(vec2(text_w, height), Sense::hover());
+                if state.is_some() {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        out = Some(control(ui))
+                    });
+                } else if across {
+                    let free = ui.available_rect_before_wrap();
+                    let slot = Rect::from_min_max(
+                        Pos2::new(free.left(), text_rect.top()),
+                        Pos2::new(free.right(), text_rect.top() + top_h - 10.0),
+                    );
+                    ui.scope_builder(
+                        UiBuilder::new()
+                            .max_rect(slot)
+                            .layout(Layout::right_to_left(Align::Center)),
+                        |ui| out = Some(control(ui)),
+                    );
+                } else {
+                    // Centred on the row as it is with a one-line hint: a hint that wraps grows the row
+                    // downwards and the control stays under the pointer that opened it.
+                    let wrapped = hint_h - hint_h / hint_g.rows.len().max(1) as f32;
+                    let free = ui.available_rect_before_wrap();
+                    let slot = Rect::from_min_max(
+                        Pos2::new(free.left(), text_rect.top()),
+                        Pos2::new(free.right(), text_rect.bottom() - wrapped),
+                    );
+                    ui.scope_builder(
+                        UiBuilder::new()
+                            .max_rect(slot)
+                            .layout(Layout::right_to_left(Align::Center)),
+                        |ui| out = Some(control(ui)),
+                    );
+                }
+                // The hint while the pointer is over the row or focus is in it.
+                let row = ui.min_rect().expand2(vec2(18.0, 8.0));
+                let focused = focus_in_row(ui, row);
+                let active = focused || ui.rect_contains_pointer(row);
+                // Any focused row wraps its full subtitle cleanly (preventing mid-sentence clipping on
+                // Recommended and clicked rows), while pointer hover alone stays one line so rows below
+                // never shift away from the cursor.
+                let _ = KEYS_IN_HAND;
+                let open = focused;
+                if open != was_open {
+                    // One more pass lays the hint out whole, or back to one line.
+                    ui.data_mut(|d| d.insert_temp(open_id, open));
+                    ui.ctx().request_repaint();
+                }
+                if hint_g.elided {
+                    text.on_hover_text(tr(hint).to_owned());
+                }
+                let t = spring::animate(
+                    ui.ctx(),
+                    Id::unique(("settings-hint", label)),
+                    if active { 1.0 } else { 0.0 },
+                    spring::FOCUS,
+                )
+                .clamp(0.0, 1.0);
+                let content = ui.min_rect();
+                // A layered row keeps its lines in place; another one centres its label until the hint comes.
+                let top = if state.is_some() {
+                    content.top()
+                } else if across {
+                    content.top() + (top_h - 10.0 - label_h) / 2.0
+                } else {
+                    content.center().y - (label_h + note_h + t * (GAP + hint_h)) / 2.0
+                };
+                painter.galley(Pos2::new(text_rect.left(), top), label_g, *ON_SURFACE);
+                let mut below = if across {
+                    content.top() + top_h + GAP
+                } else {
+                    top + label_h + GAP
+                };
+                if t > 0.01 {
+                    painter.galley_with_override_text_color(
+                        Pos2::new(text_rect.left(), below),
+                        hint_g,
+                        ON_SURFACE_VARIANT.gamma_multiply(t),
+                    );
+                }
+                below += if state.is_some() {
+                    hint_h + GAP
+                } else {
+                    t * (hint_h + GAP)
+                };
+                if let Some(note_g) = note_g {
+                    let color = note.map_or(*ON_SURFACE_VARIANT, |(_, c)| *c);
+                    painter.galley(Pos2::new(text_rect.left(), below), note_g, color);
+                }
+                if let (Some(state_g), Some((_, color))) = (state_g, &state) {
+                    painter.galley(
+                        Pos2::new(text_rect.left(), content.top() + to_state),
+                        state_g,
+                        *color,
+                    );
+                }
+            });
         }
         if let Some((kind, picture, caption)) = card.take() {
             let legend: Vec<(Mark, &str)> = kind.legend().iter().map(|(mark, meaning)| (*mark, tr(meaning))).collect();

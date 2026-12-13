@@ -58,9 +58,9 @@ fn the_section_key_table_is_what_the_page_draws() {
         "fractional_vsync" => true,
         "phase_lock" => true,
         "renderer" | "display_output" | "steamos_dock_vrr_recovery" => cfg!(target_os = "linux"),
-        "swap_macos_modifiers" => cfg!(any(target_os = "macos", target_os = "ios")),
+        "swap_macos_modifiers" => cfg!(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
         "graphics_card" => graphics_card_here(),
-        other if crate::ui::settings::ios::is_ios_only(other) => cfg!(target_os = "ios"),
+        other if crate::ui::settings::ios::is_ios_only(other) => cfg!(any(target_os = "ios", target_os = "tvos")),
         _ => true,
     };
     for vrr in [false, true] {

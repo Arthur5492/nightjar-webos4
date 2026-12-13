@@ -12,6 +12,12 @@ pub(super) const BAR_TOP: f32 = 20.0;
 pub(super) const BAR_H: f32 = t::SIZE_TOP_CAPSULE_HEIGHT;
 /// Where a page's content starts: Home's hero, or a page's own first line.
 pub(super) const PAGE_TOP: f32 = 88.0;
+
+/// [`PAGE_TOP`] below the screen's top safe area (a TV's overscan margin, an iPhone's notch held
+/// upright), where the chrome's capsules sit too: what a page measures "below the chrome" from.
+pub(super) fn page_top(ctx: &egui::Context) -> f32 {
+    PAGE_TOP + safe_area::safe_area(ctx).top
+}
 /// The brand's width with its wordmark, near enough.
 const BRAND_WORDED_W: f32 = 118.0;
 /// The round Back, at rest at the head of a page and held in the brand's place once scrolled there.
@@ -63,10 +69,27 @@ pub(super) fn page_margin(width: f32) -> f32 {
     ((width - CONTENT_MAX) / 2.0).max((width * 0.0375).clamp(24.0, 48.0))
 }
 
+/// How far in from a side the chrome and pages keep, past the screen's safe area `inset` there: on
+/// an Apple TV the design's TV margin (`layout.safeTv`), at least the system's overscan; elsewhere
+/// 12 past the safe area (a notch held sideways).
+pub(super) fn side_clear(inset: f32) -> f32 {
+    if cfg!(target_os = "tvos") {
+        crate::ui::design_tokens::LAYOUT_SAFE_TV.max(inset)
+    } else {
+        inset + 12.0
+    }
+}
+
+/// A page's left and right margins: [`page_margin`], or clear of the screen's safe area where
+/// that is wider (a TV's overscan, an iPhone's notch held sideways), as the top bar's capsules are.
+pub(super) fn page_margins(ctx: &egui::Context, width: f32) -> (f32, f32) {
+    safe_area::page_sides(ctx, page_margin(width))
+}
+
 /// Where the brand sits in a window with `safe` insets: aligned to the top bar's `left_edge`.
 fn brand_rect_with_safe(screen: Rect, safe: safe_area::SafeAreaInsets) -> Rect {
     let margin = page_margin(screen.width());
-    let left = screen.left() + margin.max(safe.left + 12.0);
+    let left = screen.left() + margin.max(side_clear(safe.left));
     let width = if screen.width() >= WORDMARK_GOES_BELOW {
         BRAND_WORDED_W
     } else {
@@ -118,7 +141,7 @@ pub(super) fn brand_alpha(screen: Rect, slot_top: Option<f32>) -> f32 {
 /// respecting `safe.top` and `safe.left`.
 fn back_column_with_safe(screen: Rect, safe: safe_area::SafeAreaInsets) -> Rect {
     let margin = page_margin(screen.width());
-    let left = screen.left() + margin.max(safe.left + 12.0);
+    let left = screen.left() + margin.max(side_clear(safe.left));
     Rect::from_min_size(
         pos2(left, screen.top() + safe.top + BACK_HELD_AT),
         vec2(BACK_SIZE, PAGE_TOP - BACK_HELD_AT + BACK_SIZE),
@@ -192,8 +215,8 @@ impl Launcher {
         // The destinations are in the bottom bar, or in iPhone Duo's side rail.
         let use_bottom_tabs = safe_area::uses_bottom_tab_bar(ctx, screen) || safe_area::duo(ctx).is_some();
         let margin = page_margin(screen.width());
-        let left_edge = screen.left() + margin.max(safe.left + 12.0);
-        let right_edge = screen.right() - margin.max(safe.right + 12.0);
+        let left_edge = screen.left() + margin.max(side_clear(safe.left));
+        let right_edge = screen.right() - margin.max(side_clear(safe.right));
         let bar = Rect::from_min_max(
             pos2(left_edge, screen.top() + BAR_TOP + safe.top),
             pos2(right_edge.max(left_edge + 120.0), screen.top() + BAR_TOP + safe.top + BAR_H),

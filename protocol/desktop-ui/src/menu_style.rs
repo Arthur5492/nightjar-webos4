@@ -122,9 +122,30 @@ fn action_row(ui: &mut Ui, glyph: Icon, label: &str, trail: Trail<'_>, ink: Colo
     response
 }
 
+fn keys_named_id() -> egui::Id {
+    egui::Id::unique("menu-keys-named")
+}
+
+/// Whether the menu's rows name the keys that do them: where a keyboard is in hand
+/// (`InputSource::names_keys`), set by the menu's owner each frame; named until it says.
+pub fn set_keys_named(ctx: &egui::Context, named: bool) {
+    ctx.data_mut(|d| d.insert_temp(keys_named_id(), named));
+}
+
+fn stream_keys(ui: &Ui, shortcut: Option<Action>) -> Option<String> {
+    let named = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(keys_named_id()))
+        .unwrap_or(true);
+    shortcut
+        .filter(|_| named)
+        .and_then(|a| shortcuts::chord_for(Scope::Stream, a))
+        .map(Chord::text)
+}
+
 /// An action: its icon, its label and, right, the keys that do it in a stream.
 pub fn action(ui: &mut Ui, glyph: Icon, label: &str, shortcut: Option<Action>) -> Response {
-    let keys = shortcut.and_then(|a| shortcuts::chord_for(Scope::Stream, a)).map(Chord::text);
+    let keys = stream_keys(ui, shortcut);
     action_keys(ui, glyph, label, keys.as_deref())
 }
 
@@ -138,10 +159,19 @@ pub fn action_keys(ui: &mut Ui, glyph: Icon, label: &str, keys: Option<&str>) ->
 
 /// The way out of the stream, in the error colour: set apart under a line by its caller.
 pub fn danger(ui: &mut Ui, glyph: Icon, label: &str, shortcut: Option<Action>) -> Response {
-    let keys = shortcut.and_then(|a| shortcuts::chord_for(Scope::Stream, a)).map(Chord::text);
-    let response = action_row(ui, glyph, label, keys.as_deref().map_or(Trail::None, Trail::Keys), *ERROR);
-    let spoken = keys.map(|k| format!("{label}, {k}")).unwrap_or_else(|| label.to_owned());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &spoken));
+    let keys = stream_keys(ui, shortcut);
+    let response = action_row(
+        ui,
+        glyph,
+        label,
+        keys.as_deref().map_or(Trail::None, Trail::Keys),
+        *ERROR,
+    );
+    let spoken = keys
+        .map(|k| format!("{label}, {k}"))
+        .unwrap_or_else(|| label.to_owned());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &spoken));
     response
 }
 
@@ -310,7 +340,7 @@ pub fn primary(ui: &mut Ui, label: &str, keys: Option<&str>) -> Response {
     if let Some(g) = keys_galley {
         let cap = Rect::from_min_size(Pos2::new(rect.right() - PAD - g.size().x - 14.0, rect.center().y - 12.0), vec2(g.size().x + 14.0, 24.0));
         painter.rect_stroke(cap, CornerRadius::same(radius::SMALL), Stroke::new(1.0, ink.gamma_multiply(0.5)), StrokeKind::Inside);
-        painter.galley(cap.center() - g.size() / 2.0, g, ink);
+        painter.galley(crate::glyphs::centred_on_ink(&g, cap.center()), g, ink);
     }
     ring(ui, rect, &response, r as u8);
     if elided {
@@ -385,10 +415,26 @@ pub fn tile(ui: &mut Ui, width: f32, glyph: Icon, label: &str, detail: Option<&s
         painter.galley(Pos2::new(rect.center().x, label_top + galley.size().y + 1.0), g, *ON_SURFACE_VARIANT);
     }
     if let Some(keys) = hotkey {
-        let g = painter.layout_no_wrap(keys.to_owned(), semibold(text::CAPTION), *ON_SURFACE_VARIANT);
-        let cap = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.top() + 8.0), vec2(g.size().x + 10.0, 16.0));
-        painter.rect_stroke(cap, CornerRadius::same(radius::SMALL), Stroke::new(1.0, ON_SURFACE_VARIANT.gamma_multiply(0.6)), StrokeKind::Inside);
-        painter.galley(cap.center() - g.size() / 2.0, g, *ON_SURFACE_VARIANT);
+        let g = painter.layout_no_wrap(
+            keys.to_owned(),
+            semibold(text::CAPTION),
+            *ON_SURFACE_VARIANT,
+        );
+        let cap = Rect::from_min_size(
+            Pos2::new(rect.left() + 10.0, rect.top() + 8.0),
+            vec2(g.size().x + 10.0, 16.0),
+        );
+        painter.rect_stroke(
+            cap,
+            CornerRadius::same(radius::SMALL),
+            Stroke::new(1.0, ON_SURFACE_VARIANT.gamma_multiply(0.6)),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            crate::glyphs::centred_on_ink(&g, cap.center()),
+            g,
+            *ON_SURFACE_VARIANT,
+        );
     }
     ring(ui, rect, &response, TILE_CORNER as u8);
     let mut spoken = label.to_owned();

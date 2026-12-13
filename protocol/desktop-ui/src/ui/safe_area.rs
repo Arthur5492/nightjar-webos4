@@ -178,13 +178,13 @@ pub fn shows_hover(ctx: &Context, hovered: bool) -> bool {
     hovered && duo(ctx).is_none()
 }
 
-/// A page's left and right margins: `margin` at both sides, and on iPhone Duo clear of the rail too.
+/// Keep pages clear of the iPhone Duo rail, camera cutouts and TV overscan.
 pub fn page_sides(ctx: &Context, margin: f32) -> (f32, f32) {
-    let mobile = mobile_context(ctx);
-    if mobile.duo.is_none() {
-        return (margin, margin);
-    }
-    (margin.max(mobile.safe.left + 12.0), margin.max(mobile.safe.right + 12.0))
+    let safe = safe_area(ctx);
+    (
+        margin.max(super::chrome::side_clear(safe.left)),
+        margin.max(super::chrome::side_clear(safe.right)),
+    )
 }
 
 /// iPhone Duo's inner screen held sideways: the x range the fold takes, half open or flat, which a

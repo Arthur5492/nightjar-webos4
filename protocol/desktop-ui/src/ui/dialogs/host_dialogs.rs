@@ -28,7 +28,9 @@ impl Launcher {
                         .map(|o| MenuRow {
                             icon: o.icon(),
                             label: o.label(),
-                            hint: (*o == enter).then_some(en("Enter")),
+                            // The key that does it from the card, where a keyboard is in hand.
+                            hint: (*o == enter && self.input_source.names_keys())
+                                .then_some(en("Enter")),
                             destructive: o.destructive(),
                             blocked: match o {
                                 HostOption::Sleep => host.sleep_option().and_then(Result::err),
@@ -79,10 +81,24 @@ impl Launcher {
                 match view.hosts.get(id).and_then(|host| game_menu(host, game, &self.favourites, &self.hidden_games, show_library).map(|menu| (host, menu))) {
                     Some((host, (title, mut actions))) => {
                         actions.extend(open_on_start_action(host, game, &self.favourites, self.open_game.as_ref()));
+                        // The keys that do the same from the card, where a keyboard is in hand.
+                        let keys = self.input_source.names_keys();
                         let rows: Vec<MenuRow> = actions
                             .iter()
                             .enumerate()
-                            .map(|(n, a)| a.row(n == 0 && *a != GameAction::Library, *a == GameAction::Unstar && matches!(game, GameTarget::Library { favourite: true, .. })))
+                            .map(|(n, a)| {
+                                a.row(
+                                    keys && n == 0 && *a != GameAction::Library,
+                                    keys && *a == GameAction::Unstar
+                                        && matches!(
+                                            game,
+                                            GameTarget::Library {
+                                                favourite: true,
+                                                ..
+                                            }
+                                        ),
+                                )
+                            })
                             .collect();
                         let on = trf("On {}", &[&host.display_name()]);
                         let (outcome, took) = popover(ctx, "game-menu", self.menu_anchor, &title, Some((on, *ON_SURFACE_VARIANT)), &rows, None, focus_first);

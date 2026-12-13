@@ -68,11 +68,21 @@ pub struct State {
     /// Horizontal arrow started from this page widget; keep it inside the page if focus strays
     /// into the footer on an odd-card row.
     horiz_from: Option<Id>,
+    /// Where the scrolling page showed last frame, for Up and Down ([`vertical_target`]).
+    page_area: Option<Rect>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { tab: DrawerTab::Quick, focus: None, open: false, on_tabs: false, step: None, horiz_from: None }
+        Self {
+            tab: DrawerTab::Quick,
+            focus: None,
+            open: false,
+            on_tabs: false,
+            step: None,
+            horiz_from: None,
+            page_area: None,
+        }
     }
 }
 
@@ -286,7 +296,7 @@ fn header(ui: &mut Ui, rect: Rect, frame: &Frame<'_>) -> f32 {
                 ui.painter().galley(pos2(rect.right() - w, rect.top() + 4.0), g, quiet);
                 w + 10.0
             }
-            InputSource::None => 0.0,
+            InputSource::None | InputSource::Remote => 0.0,
         }
     };
     let title = line(ui, frame.title, bold(text::CARD_TITLE), ink, (rect.width() - hint_w).max(80.0));
@@ -518,6 +528,43 @@ pub fn show(
                     )
                 })
         });
+    // Up and Down go by the page's rows first, scrolled out of sight or not (`vertical_target`).
+    let down = ctx.input(|i| {
+        if i.pointer.any_pressed() || i.pointer.any_released() {
+            return None;
+        }
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::Key {
+                key: Key::ArrowUp,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.any() => Some(false),
+            egui::Event::Key {
+                key: Key::ArrowDown,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.any() => Some(true),
+            _ => None,
+        })
+    });
+    if let Some(down) = down
+        && let Some(page) = state.page_area
+        && !ctx.text_edit_focused()
+        && !egui::Popup::is_any_open(ctx)
+        && let Some(focused) = ctx.memory(|m| m.focused())
+        && let Some(target) = vertical_target(ctx, focused, down, page)
+    {
+        ctx.memory_mut(|m| {
+            if let Some(id) = target {
+                m.request_focus(id);
+            }
+            // egui's own pick (end of the pass) would undo this one.
+            m.move_focus(egui::FocusDirection::None);
+        });
+        ctx.request_repaint();
+    }
     let mut shown = Shown::default();
     let mut footer_area = Rect::NOTHING;
     let mut page_area = Rect::NOTHING;
@@ -613,7 +660,100 @@ pub fn show(
         let leaving = ctx.read_response(id).is_some_and(|r| footer_area.intersects(r.rect));
         state.focus = (!leaving).then_some(id);
     }
+    state.page_area = (page_area.height() > 8.0).then_some(page_area);
     shown
+}
+
+/// Where Up (`down` false) or Down goes from `focused`, by last frame's layout: Some(None) to stay,
+/// None when `focused` is not the Control Center's. egui's own pick weighs a page row scrolled out
+/// of sight where it is laid out, beyond the page's visible part: from the last row in sight,
+/// Return to stream scored nearer than the next row; and from Return to stream that row, laid
+/// out under it, scored as the way down, so Down went back into the page. Here a page row goes to
+/// the page's next row, in sight or not (the page scrolls to it), and leaves the page only past
+/// its first or last row; from the tab bar or the footer only what shows counts.
+fn vertical_target(ctx: &Context, focused: Id, down: bool, page: Rect) -> Option<Option<Id>> {
+    let (from, widgets) = ctx.viewport(|v| {
+        let from = *v.prev_pass.widgets.get(focused)?;
+        let widgets: Vec<egui::WidgetRect> = v
+            .prev_pass
+            .widgets
+            .get_layer(from.layer_id)
+            .copied()
+            .collect();
+        Some((from, widgets))
+    })?;
+    if from.layer_id.id != Id::unique("control-center") {
+        return None;
+    }
+    // A row the page's scroll hides entirely is clipped to nothing; only the page clips.
+    let in_page = |w: &egui::WidgetRect| {
+        !w.interact_rect.is_positive() || page.contains(w.interact_rect.center())
+    };
+    let candidates = || {
+        widgets
+            .iter()
+            .filter(|w| w.id != focused && w.visible && w.enabled && w.sense.is_focusable())
+    };
+    let shown_outside = || {
+        candidates()
+            .filter(|w| w.interact_rect.is_positive() && !in_page(w))
+            .map(|w| (w.id, w.interact_rect))
+    };
+    Some(if in_page(&from) {
+        nearest(
+            from.rect,
+            down,
+            candidates().filter(|w| in_page(w)).map(|w| (w.id, w.rect)),
+        )
+        .or_else(|| nearest(from.interact_rect, down, shown_outside()))
+    } else {
+        let shown_in_page = candidates()
+            .filter(|w| w.interact_rect.is_positive() && in_page(w))
+            .map(|w| (w.id, w.interact_rect));
+        nearest(
+            from.interact_rect,
+            down,
+            shown_in_page.chain(shown_outside()),
+        )
+    })
+}
+
+/// The nearest of `candidates` below `from` (above it unless `down`), scored as egui scores its
+/// own moves; of two equally near, the one more in line, then the left one (Disconnect before Quit
+/// game under Return to stream).
+fn nearest(from: Rect, down: bool, candidates: impl Iterator<Item = (Id, Rect)>) -> Option<Id> {
+    // As egui: ranges that overlap by half the shorter are level.
+    fn range_diff(a: egui::Rangef, b: egui::Rangef) -> f32 {
+        if a.intersection(b).span() >= 0.5 * b.span().min(a.span()) {
+            0.0
+        } else {
+            a.center() - b.center()
+        }
+    }
+    let way = if down { 1.0 } else { -1.0 };
+    candidates
+        .filter_map(|(id, rect)| {
+            let to = vec2(
+                range_diff(rect.x_range(), from.x_range()),
+                range_diff(rect.y_range(), from.y_range()),
+            );
+            let cos = to.normalized().y * way;
+            // Within 45° of straight up or down (a NaN, for a candidate level both ways, is not).
+            (cos >= std::f32::consts::FRAC_1_SQRT_2).then(|| {
+                (
+                    to.length() / (cos * cos),
+                    (rect.center().x - from.center().x).abs(),
+                    rect.left(),
+                    id,
+                )
+            })
+        })
+        .min_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then(a.1.total_cmp(&b.1))
+                .then(a.2.total_cmp(&b.2))
+        })
+        .map(|(.., id)| id)
 }
 
 #[cfg(test)]

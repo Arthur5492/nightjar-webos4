@@ -2212,3 +2212,5 @@
 ["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "將 G-Sync、FreeSync 或自適應更新顯示器與收到的影格同步（取代影格調步）。開啟可防撕裂並保持均勻動作；最快會立即顯示影格但可能撕裂。"]
 ["Display phase lock", "顯示相位鎖定"]
 ["Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter with no extra delay. Leave on unless display refresh timing is unstable.", "向相容的電腦回報螢幕更新時序，讓畫面在掃描輸出前及時送達，在不增加延遲的情況下降低延遲與卡頓。除非螢幕更新時序不穩定，否則請保持開啟。"]
+["Choose an app", "選擇應用程式"]
+["Play/Pause on the remote opens the Control Center", "按遙控器上的播放/暫停鍵開啟控制中心"]

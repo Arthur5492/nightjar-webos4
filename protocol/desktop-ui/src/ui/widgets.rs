@@ -510,13 +510,14 @@ pub(crate) enum ToTop {
 /// runs out at the window's edges, and the wheel works anywhere on it. Only the words and covers keep
 /// the margin. Returns how far it has scrolled.
 pub(super) fn page_scroll(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug + Copy, to_top: ToTop, add: impl FnOnce(&mut Ui)) -> f32 {
-    page_scroll_from(ui, id, to_top, chrome::PAGE_TOP, add)
+    let top = chrome::page_top(ui.ctx());
+    page_scroll_from(ui, id, to_top, top, add)
 }
 
 /// [`page_scroll`] for a page whose head starts `top` down, with no chrome to clear.
 pub(crate) fn page_scroll_from(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug + Copy, to_top: ToTop, top: f32, add: impl FnOnce(&mut Ui)) -> f32 {
     let full = ui.ctx().content_rect();
-    let (left, right) = super::safe_area::page_sides(ui.ctx(), chrome::page_margin(full.width()));
+    let (left, right) = chrome::page_margins(ui.ctx(), full.width());
     ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
         let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink(false);
         if to_top == ToTop::Now {
@@ -542,7 +543,9 @@ pub(crate) fn page_scroll_from(ui: &mut Ui, id: impl std::hash::Hash + std::fmt:
                 ui.add_space(top);
                 add(ui);
                 flush_group_run(ui.ctx());
-                ui.add_space(space::XXL);
+                // Room past the last row for the screen's bottom safe area too (a TV's overscan, a
+                // home indicator), so the page scrolls its last focus clear of it.
+                ui.add_space(space::XXL + safe_area::safe_area(ui.ctx()).bottom);
             });
         });
         ui.spacing_mut().scroll.bar_outer_margin = bar_margin;
@@ -636,7 +639,8 @@ pub(crate) fn section(ui: &mut Ui, title: &str) {
 
 /// A section heading, white as every label (amber is the action's); scrolls itself to the top when `jump` names it (a section chip was used).
 pub(super) fn section_at(ui: &mut Ui, title: &str, jump: &mut Option<&'static str>) {
-    section_below(ui, title, jump, chrome::PAGE_TOP);
+    let below = chrome::page_top(ui.ctx());
+    section_below(ui, title, jump, below);
 }
 
 /// [`section_at`] for a page that keeps `below` of the window's top over its rows (the chrome, and
@@ -713,6 +717,15 @@ pub(crate) fn flush_group_run(ctx: &egui::Context) {
 /// Tightened height for single-line settings and PC details rows (36 px inner + 2×6 px padding).
 pub(crate) const GROUP_ROW_H: f32 = 48.0;
 
+/// A settings row's inner margin, across and down. On an Apple TV every control is reached by
+/// focus, and its ring stands 6 out from the control (gap and ring): the row leaves it clear of the
+/// row's edges and the lines between rows, as a pointer's hover needs no room.
+const ROW_MARGIN: (i8, i8) = if cfg!(target_os = "tvos") {
+    (28, 12)
+} else {
+    (16, 6)
+};
+
 /// One row of a settings group, as wide as the column up to [`SETTINGS_W`]. A row placed right
 /// after another joins its group. `add` draws what the row holds, inside its margins.
 pub(crate) fn group_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Rect {
@@ -748,7 +761,10 @@ pub(crate) fn group_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Rect {
     let run = match earlier {
         Some(run) => {
             ui.add_space(-gap);
-            let line = Rect::from_min_max(Pos2::new(run.left + 18.0, run.bottom - 0.5), Pos2::new(run.right, run.bottom + 0.5));
+            let line = Rect::from_min_max(
+                Pos2::new(run.left + f32::from(ROW_MARGIN.0) + 2.0, run.bottom - 0.5),
+                Pos2::new(run.right, run.bottom + 0.5),
+            );
             painter.rect_filled(line, CornerRadius::ZERO, shade::TINT_SEPARATOR.get());
             run
         }
@@ -765,10 +781,17 @@ pub(crate) fn group_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Rect {
     };
     let rect = Frame::new()
         // iPhone Duo: room between the controls of two rows for a fingertip.
-        .inner_margin(Margin::symmetric(16, if super::safe_area::duo(ui.ctx()).is_some() { 12 } else { 6 }))
+        .inner_margin(Margin::symmetric(
+            ROW_MARGIN.0,
+            if super::safe_area::duo(ui.ctx()).is_some() {
+                12
+            } else {
+                ROW_MARGIN.1
+            },
+        ))
         .show(ui, |ui| {
             // The frame's margin comes on top of the width set inside it.
-            ui.set_width(width - 2.0 * 16.0);
+            ui.set_width(width - 2.0 * f32::from(ROW_MARGIN.0));
             ui.set_min_height(36.0);
             add(ui);
         })

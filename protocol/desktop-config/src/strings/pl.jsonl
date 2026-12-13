@@ -2212,3 +2212,5 @@
 ["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "Synchronizuje ekrany G-Sync, FreeSync lub z adaptacyjnym odświeżaniem z napływającymi klatkami (zastępuje Tempo klatek). Wł. zapobiega rozrywaniu przy równym ruchu; Najszybciej wyświetla klatki natychmiast, lecz może powodować rozrywanie."]
 ["Display phase lock", "Blokada fazy ekranu"]
 ["Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter with no extra delay. Leave on unless display refresh timing is unstable.", "Przekazuje zgodnemu komputerowi taktowanie odświeżania ekranu, aby klatki trafiały tuż przed wyświetleniem, zmniejszając opóźnienie i zacięcia bez dodatkowego opóźnienia. Pozostaw włączone, chyba że taktowanie ekranu jest niestabilne."]
+["Choose an app", "Wybierz aplikację"]
+["Play/Pause on the remote opens the Control Center", "Odtwórz/Pauza na pilocie otwiera Centrum sterowania"]

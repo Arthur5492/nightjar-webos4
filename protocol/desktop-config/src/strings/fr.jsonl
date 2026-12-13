@@ -2212,3 +2212,5 @@
 ["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "Synchronise les écrans G-Sync, FreeSync ou adaptatifs aux images reçues (remplace Frame pacing). Activé évite les déchirures avec un mouvement régulier ; Le plus rapide affiche aussitôt avec risque de déchirure."]
 ["Display phase lock", "Verrouillage de phase d'affichage"]
 ["Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter with no extra delay. Leave on unless display refresh timing is unstable.", "Communique le rythme de rafraîchissement de l'écran à un PC compatible pour livrer les images juste avant le balayage, réduisant la latence et les saccades sans délai supplémentaire. Laissez activé sauf si le rafraîchissement de l'écran est instable."]
+["Choose an app", "Choisir une application"]
+["Play/Pause on the remote opens the Control Center", "Lecture/Pause sur la télécommande ouvre le Centre de contrôle"]

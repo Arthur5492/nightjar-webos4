@@ -351,7 +351,7 @@ pub fn popover(
         ui.set_width(width);
         // egui lays a new area out in at most 600x400 points: let the menu take the available room
         // less its margins instead, so it scrolls only when the window is too short.
-        let avail_h = menu_room(screen, anchor).height();
+        let avail_h = menu_room(ctx, screen, anchor).height();
         let edge_pad = 16.0;
         let frame_pad = 2.0 * MENU_MARGIN;
         let list_pad = 4.0 * MENU_RING;
@@ -415,11 +415,16 @@ pub fn popover(
     (outcome, focused)
 }
 
-/// Where a menu by its anchor may go: below the top bar, which it never covers. A sheet in the
-/// middle takes the whole window.
-fn menu_room(screen: Rect, anchor: Anchor) -> Rect {
+/// Where a menu by its anchor may go: below the top bar, which it never covers, and inside the
+/// screen's safe area (a TV's overscan, a notch, a home indicator). A sheet in the middle takes
+/// the whole safe area.
+fn menu_room(ctx: &egui::Context, screen: Rect, anchor: Anchor) -> Rect {
+    let safe = safe_area::safe_area(ctx);
     let clear = if anchor == Anchor::Center { 0.0 } else { chrome::BAR_TOP + chrome::BAR_H };
-    Rect::from_min_max(Pos2::new(screen.left(), screen.top() + clear), screen.max)
+    Rect::from_min_max(
+        Pos2::new(screen.left() + safe.left, screen.top() + safe.top + clear),
+        Pos2::new(screen.right() - safe.right, screen.bottom() - safe.bottom),
+    )
 }
 
 /// What every menu stands on: a clear layer that takes the pointer and, by its anchor, the raised
@@ -447,9 +452,21 @@ fn menu_shell(ctx: &egui::Context, name: &str, anchor: Anchor, add: impl FnOnce(
         })
         .inner;
     let frame = Frame::new().inner_margin(Margin::same(MENU_MARGIN as i8));
-    let area = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(place(anchor, size, menu_room(screen, anchor))).constrain(false).show(ctx, |ui| {
-        frame.show(ui, |ui| glass_behind(ui, glass::Material::Panel, design_tokens::RADIUS_GROUP, MENU_MARGIN, |ui| add(ui, id)));
-    });
+    let area = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(place(anchor, size, menu_room(ctx, screen, anchor)))
+        .constrain(false)
+        .show(ctx, |ui| {
+            frame.show(ui, |ui| {
+                glass_behind(
+                    ui,
+                    glass::Material::Panel,
+                    design_tokens::RADIUS_GROUP,
+                    MENU_MARGIN,
+                    |ui| add(ui, id),
+                )
+            });
+        });
     // The menu holds the keyboard while open; a click outside closes it (on the release, so
     // nothing under it takes that click).
     ctx.memory_mut(|m| m.set_modal_layer(area.response.layer_id));
@@ -490,7 +507,7 @@ pub fn pc_sheet(ctx: &egui::Context, anchor: Anchor, hosts: &[Host], current: u6
             .fold(0.0_f32, f32::max);
         let width = (PC_ROW_WORDS + widest + PC_ROW_MARK + 8.0).clamp(280.0, 420.0).min(screen.width() - 32.0);
         ui.set_width(width);
-        let avail_h = menu_room(screen, anchor).height();
+        let avail_h = menu_room(ctx, screen, anchor).height();
         let edge_pad = 16.0;
         let frame_pad = 2.0 * MENU_MARGIN;
         let list_pad = 4.0 * MENU_RING;

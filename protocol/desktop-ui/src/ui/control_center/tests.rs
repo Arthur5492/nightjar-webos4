@@ -184,6 +184,8 @@ impl Demo {
                 &dock,
                 &frame,
                 |ui, tab| {
+                    // As the app's page does: it scrolls to the row that takes the focus.
+                    crate::gui::follow_focus_under(ui, "control-center-demo", 0.0);
                     let focus_first = ctx.memory(|m| m.focused().is_none());
                     if let Some(ver) = confirm_host_update {
                         stream_menu::confirm_update_host(ui, ver, focus_first);
@@ -1053,4 +1055,87 @@ fn on_a_half_open_duo_the_control_center_keeps_to_one_side_of_the_fold() {
     let g = duo_geometry(sideways, safe, Duo { fold: Some(upright), ..Duo::default() }).expect("half open");
     assert_eq!((g.placement, g.panel.left()), (Placement::Dock, upright.right()));
     assert!(duo_geometry(sideways, safe, Duo::default()).is_none());
+}
+
+/// Down goes through every row of a page that scrolls, those out of sight included, before it
+/// reaches the footer, and from Return to stream on to the first way out, never back into the
+/// page. egui's own pick weighed a row out of sight where it is laid out, past the visible part:
+/// from the last row in sight Down went to Return to stream, and Down from there back to that row.
+#[test]
+fn down_walks_a_scrolling_page_to_its_end_before_the_footer_and_never_back() {
+    let ctx = context();
+    let mut demo = Demo::new();
+    demo.size = vec2(1280.0, 560.0);
+    demo.picture_switches = true;
+    demo.audio_surround_row = true;
+    demo.settle(&ctx);
+    // Onto the Picture tab, then into its page.
+    for k in [Key::ArrowUp, Key::ArrowRight, Key::ArrowDown] {
+        demo.frame(&ctx, key(k, Modifiers::NONE));
+        demo.settle(&ctx);
+    }
+    assert_eq!(demo.state.tab, DrawerTab::Picture);
+    let page = demo.state.page_area.expect("the page showed");
+    let rows = |ctx: &Context| -> Vec<egui::WidgetRect> {
+        ctx.viewport(|v| {
+            v.prev_pass
+                .widgets
+                .layers()
+                .flat_map(|(_, ws)| ws.iter().copied())
+                .filter(|w| {
+                    w.sense.is_focusable()
+                        && w.enabled
+                        && (!w.interact_rect.is_positive()
+                            || page.contains(w.interact_rect.center()))
+                })
+                .collect()
+        })
+    };
+    assert!(
+        rows(&ctx).iter().any(|w| !w.interact_rect.is_positive()),
+        "the page has rows out of sight"
+    );
+    let last_row = rows(&ctx)
+        .iter()
+        .max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom()))
+        .map(|w| w.id)
+        .unwrap();
+    // In sight under the page: a row out of sight below it is laid out there too.
+    let in_footer = |ctx: &Context, id: Id| {
+        ctx.read_response(id)
+            .is_some_and(|r| r.interact_rect.is_positive() && r.rect.top() > page.bottom())
+    };
+    let mut walked = Vec::new();
+    for _ in 0..60 {
+        let from = focused(&ctx).expect("something has the focus");
+        demo.frame(&ctx, key(Key::ArrowDown, Modifiers::NONE));
+        demo.settle(&ctx);
+        let to = focused(&ctx).expect("something has the focus");
+        if in_footer(&ctx, to) && !in_footer(&ctx, from) {
+            assert_eq!(from, last_row, "the footer only after the page's last row");
+        }
+        if in_footer(&ctx, from) {
+            assert!(
+                in_footer(&ctx, to),
+                "never from the footer back into the page"
+            );
+        }
+        if to == from {
+            break;
+        }
+        walked.push(to);
+    }
+    let return_at = walked
+        .iter()
+        .position(|id| in_footer(&ctx, *id))
+        .expect("Down reached the footer");
+    let after = walked
+        .get(return_at + 1)
+        .and_then(|id| ctx.read_response(*id))
+        .expect("and went on to a way out");
+    let first = ctx.read_response(walked[return_at]).unwrap();
+    assert!(
+        after.rect.center().x < first.rect.center().x,
+        "the left way out (Disconnect) first, under Return to stream"
+    );
 }

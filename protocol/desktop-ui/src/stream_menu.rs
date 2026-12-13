@@ -18,6 +18,31 @@ use crate::strings::{en, tr};
 use crate::theme::{regular, semibold, space, text, ERROR, ON_SURFACE};
 use crate::ui::Tone;
 
+fn pad_style_id() -> egui::Id {
+    egui::Id::unique("stream-menu-pad-style")
+}
+
+/// Names the tiles' buttons as the controllers in hand carry them (a DualSense's △ □ L1 R1),
+/// and none with no controller, since a remote or a keyboard can't press them. Until it is set
+/// they read as an Xbox controller's.
+pub fn set_pad_style(ctx: &egui::Context, style: Option<crate::glyphs::Style>) {
+    ctx.data_mut(|d| d.insert_temp(pad_style_id(), style));
+}
+
+/// `key` as the controller in hand labels it, or None with no controller.
+fn hotkey_cap(ctx: &egui::Context, key: Hotkey) -> Option<&'static str> {
+    use nightjar_policy::input_glyphs::Face;
+    let style = ctx
+        .data(|d| d.get_temp(pad_style_id()))
+        .unwrap_or(Some(crate::glyphs::Style::Xbox))?;
+    Some(match key {
+        Hotkey::Y => style.face(Face::North),
+        Hotkey::X => style.face(Face::West),
+        Hotkey::Lb => style.left_shoulder(),
+        Hotkey::Rb => style.right_shoulder(),
+    })
+}
+
 /// The page the stream menu shows; Escape or B goes from any other back to the grid.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -458,7 +483,7 @@ fn cards_for_modules(
                         label,
                         state,
                         on: *on,
-                        cap: hotkey.map(Hotkey::cap),
+                        cap: hotkey.and_then(|key| hotkey_cap(ui.ctx(), key)),
                     },
                 )
             }
@@ -502,7 +527,13 @@ pub fn dock_footer(ui: &mut Ui, dock: &Dock, back: Option<&str>) -> Option<Leave
     if exits.is_empty() {
         return picked;
     }
-    let cap = |way: Leave| dock.buttons.iter().find(|(_, id)| leave(id) == Some(way)).map(|(key, _)| key.cap());
+    let ctx = ui.ctx().clone();
+    let cap = |way: Leave| {
+        dock.buttons
+            .iter()
+            .find(|(_, id)| leave(id) == Some(way))
+            .and_then(|(key, _)| hotkey_cap(&ctx, *key))
+    };
     ui.add_space(menu_style::TILE_GAP - ui.spacing().item_spacing.y);
     let count = exits.len() as f32;
     let width = ((ui.available_width() - menu_style::TILE_GAP * (count - 1.0)) / count).floor();

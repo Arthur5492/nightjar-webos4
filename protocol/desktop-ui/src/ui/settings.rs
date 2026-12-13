@@ -26,9 +26,10 @@ pub(super) const SECTION_COUNT: usize = 10;
 /// game's or profile's settings list every section they have: they are the detail already.
 pub(super) const RAIL_MAIN: [&str; 5] = [en("Recommended"), en("Controller"), en("Mouse & keyboard"), en("Audio"), en("App")];
 
-/// Whether this section's entry sits behind "More settings" on the main settings.
+/// Whether this section's entry sits behind "More settings" on the main settings. An Apple TV
+/// lists every section: a fold is one more stop for the remote, and its few sections fit.
 pub(super) fn rail_folded(section: &str) -> bool {
-    !RAIL_MAIN.contains(&section)
+    !cfg!(target_os = "tvos") && !RAIL_MAIN.contains(&section)
 }
 
 /// Shared default [`Settings`] instance so per-frame settings rendering and diff checks never
@@ -119,8 +120,15 @@ pub(super) const MOBILE_BITRATES_KBPS: [u32; 8] = [0, 3_000, 5_000, 10_000, 15_0
 
 /// The page lays the section list beside the rows from this width on; below it, chips.
 const SIDE_LIST_FROM: f32 = 940.0;
-const SIDE_LIST_W: f32 = 236.0;
-const SIDE_INSET: f32 = 6.0;
+/// The section list's width; narrower on an Apple TV, whose 960 dp canvas keeps it beside the rows.
+const SIDE_LIST_W: f32 = if cfg!(target_os = "tvos") {
+    208.0
+} else {
+    236.0
+};
+/// The section list's inner margin: on an Apple TV room for the focus ring (6 out from an item)
+/// inside the list's edge.
+const SIDE_INSET: f32 = if cfg!(target_os = "tvos") { 12.0 } else { 6.0 };
 const SIDE_ITEM_H: f32 = 44.0;
 /// The width a row's control column takes, as on the other settings pages.
 const CONTROL_W: f32 = 240.0;
@@ -361,7 +369,10 @@ impl Launcher {
         // over the rows, and width enough for the list beside them.
         let duo = safe_area::duo(ui.ctx()).is_some();
         let fold = safe_area::duo_column_gap(ui.ctx(), ui.ctx().content_rect());
-        let wide = ui.available_width() >= SIDE_LIST_FROM || fold.is_some();
+        // An Apple TV lists the sections down the side, as its own Settings does: a remote's Down
+        // then always goes into the rows, never along a wrapped run of chips.
+        let wide =
+            cfg!(target_os = "tvos") || ui.available_width() >= SIDE_LIST_FROM || fold.is_some();
         let page = ui.available_rect_before_wrap();
         // The list's right edge and the rows' left one: there, the two sides of the fold.
         let (list_right, rows_left) = fold
@@ -374,7 +385,7 @@ impl Launcher {
         let rows_rect = if wide {
             let height_id = Id::unique("settings-side-height");
             let height = ui.data(|d| d.get_temp::<f32>(height_id)).unwrap_or(0.0);
-            let view_top = ui.clip_rect().top() + chrome::PAGE_TOP;
+            let view_top = ui.clip_rect().top() + chrome::page_top(ui.ctx());
             let fits = height <= ui.clip_rect().bottom() - view_top;
             let top = if fits { page.top().max(view_top) } else { page.top() };
             let list = Rect::from_min_max(Pos2::new(page.left(), top), Pos2::new(list_right, page.bottom()));
@@ -393,13 +404,13 @@ impl Launcher {
             let section_chips = |ui: &mut Ui| {
                 // The list's order on a wide window: the simple sections, More settings, then
                 // Profiles (a page of its own, not a section) and the sections of detail.
-                let open = layered || self.settings_view.rail_open();
+                let open = layered || self.settings_view.rail_open() || cfg!(target_os = "tvos");
                 let mut toggled = false;
                 let mut opened_at = None;
                 let mut current_at = None;
                 for folded in [false, true] {
                     if folded && !layered {
-                        if !self.settings_view.searching() {
+                        if !self.settings_view.searching() && !cfg!(target_os = "tvos") {
                             let more = section_chip(ui, en("More settings"), false, size);
                             more.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, tr("More settings")));
                             self.focus_item(&more, "rail-more", false);
@@ -493,10 +504,13 @@ impl Launcher {
         let keys = !matches!(self.input_source, crate::input_source::InputSource::None);
         column.data_mut(|d| d.insert_temp(Id::unique(KEYS_IN_HAND), keys));
         let screen = self.screen;
-        // Android's Presets, above the rows of a section they change; a PC's, game's or profile's
-        // settings and a search have none.
+        self.section_title(&mut column);
+        // Android's Presets, under the section's title and above the rows they change; a PC's,
+        // game's or profile's settings and a search have none.
         if !layered && !self.settings_view.searching() && preset_section(self.settings_view.section) {
             self.presets_row(&mut column);
+            // A card of its own: the rows' group would otherwise join it.
+            column.add_space(space::L);
         }
         self.settings_rows(&mut column, view, commands);
         // Neither child moved the page along: the rows and the list are what it holds.
@@ -508,6 +522,9 @@ impl Launcher {
                     ui.memory_mut(|m| m.request_focus(entry));
                 }
             self.left_to_sections(ui, rows_rect, &entries);
+            if wide {
+                self.right_to_rows(ui, &entries);
+            }
             if !wide {
                 self.chips_to_rows(ui, rows_rect, &chips, &entries);
             }
@@ -598,6 +615,11 @@ impl Launcher {
             let mut measured = wide;
             let mut chip = |ui: &mut Ui, at: usize| {
                 let preset = Preset::ALL[at];
+                // An Apple TV runs on mains power: nothing for Battery saver to save.
+                if cfg!(target_os = "tvos") && preset == Preset::BatterySaver {
+                    measured[at] = 0.0;
+                    return;
+                }
                 let chip = section_chip(ui, preset_label(preset), chosen == Some(preset), Size::CHIP);
                 name_for_readers(ui, &chip, preset_label(preset), en("One-tap sets of resolution, frame rate and bitrate."));
                 self.focus_item(&chip, preset_key(preset), false);
@@ -641,6 +663,30 @@ impl Launcher {
         }
     }
 
+    /// Right from an entry in the section list goes to the open section's first row, as Left from
+    /// the rows comes back to its entry: the rows are what the list opens, and the nearest control
+    /// to the right of an entry low in the list is some row's halfway down (Streaming's opacity).
+    fn right_to_rows(&mut self, ui: &Ui, entries: &[(&'static str, Id)]) {
+        if egui::Popup::is_any_open(ui.ctx()) {
+            return;
+        }
+        let Some(id) = ui.memory(|m| m.focused()) else {
+            return;
+        };
+        if !entries.iter().any(|&(_, entry)| entry == id) {
+            return;
+        }
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowRight))
+        {
+            // egui's own move is cancelled; the first row takes focus next frame.
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            self.settings_view.focus_rows = true;
+            ui.ctx().request_repaint();
+        }
+    }
+
     /// Left from a control in the rows goes to the open section's entry in the list (its chip
     /// on a narrow window), never to whatever egui's nearest-widget search finds above, such as
     /// the header, another chip or another row's Reset. egui moves the focus at the end of the
@@ -674,6 +720,30 @@ impl Launcher {
             // The frame that corrects the move, even when nothing else asks for one.
             ui.ctx().request_repaint();
         }
+    }
+
+    /// The open section's name over its presets and rows, or what a search found.
+    fn section_title(&self, ui: &mut Ui) {
+        if self.settings_view.searching() {
+            ui.label(
+                RichText::new(trf("Results for “{}”", &[&self.settings_view.query.trim()]))
+                    .font(semibold(text::SECTION))
+                    .color(PAPER),
+            );
+        } else {
+            // Under a layer's own title and notice, the section is one step down.
+            let size = if self.screen != Screen::Settings {
+                text::SECTION
+            } else {
+                chrome::PAGE_TITLE
+            };
+            ui.label(
+                RichText::new(tr(self.settings_view.section))
+                    .font(semibold(size))
+                    .color(PAPER),
+            );
+        }
+        ui.add_space(space::M);
     }
 
     /// The open section's rows, or every row the search finds.
@@ -780,15 +850,6 @@ impl Launcher {
         let open_hdr_cal;
         let open_color_lut;
         {
-            if searching {
-                ui.label(RichText::new(trf("Results for “{}”", &[&self.settings_view.query.trim()])).font(semibold(text::SECTION)).color(PAPER));
-            } else {
-                // Under a layer's own title and notice, the section is one step down.
-                let size = if layered { text::SECTION } else { chrome::PAGE_TITLE };
-                ui.label(RichText::new(tr(open)).font(semibold(size)).color(PAPER));
-            }
-            ui.add_space(space::M);
-
             // The GPU decoder's probe runs in the background, on the renderer's adapter and the HDR
             // plane format, and only when it matters: PyroWave is selected or the codec menu is
             // open. PyroWave is not offered while it fails, and the reason is shown with the
@@ -799,8 +860,8 @@ impl Launcher {
                 s.hdr,
                 s.renderer == crate::config::Renderer::Auto,
             );
-            // A TV has no GPU decoder to ask (its PyroWave streams as Automatic).
-            let gpu_decoder_error = if s.codec.is_pyrowave() && !self.tv {
+            // A TV without PyroWave has no decoder to ask (its PyroWave streams as Automatic).
+            let gpu_decoder_error = if s.codec.is_pyrowave() && tv::pyrowave_offered(self.tv) {
                 run_gpu_probe(ui, probe_device, gpu_mode, ten_bit, auto_renderer)
             } else {
                 None

@@ -234,7 +234,8 @@ impl Launcher {
                                 }
                             }
                         }
-                        if quiet_button(ui, "Paste link").clicked() {
+                        if crate::device::HAS_CLIPBOARD && quiet_button(ui, "Paste link").clicked()
+                        {
                             commands.push(Command::AddFromClipboard);
                             close = true;
                         }

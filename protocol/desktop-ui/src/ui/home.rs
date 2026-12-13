@@ -236,7 +236,7 @@ impl Launcher {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let mut first = true;
                     // The hero's art lies under everything on the page, from its top.
-                    let under = Under { slot: ui.painter().add(egui::Shape::Noop), page_top: ui.cursor().top() - chrome::PAGE_TOP };
+                    let under = Under { slot: ui.painter().add(egui::Shape::Noop), page_top: ui.cursor().top() - chrome::page_top(ui.ctx()) };
                     // A failed read stays on screen beside the last good data.
                     for host in &view.hosts.list {
                         if let Some(error) = &host.native.error {
@@ -383,14 +383,13 @@ impl Launcher {
                             continue;
                         }
                         // The hero stands above its own shelf (unless Grid shows every game whole); the count and All still hold it.
+                        // A shelf that held only the hero keeps it, or it would stand empty under its count.
+                        let all: Vec<&console::Entry> = row.game_indices.iter().map(|&idx| &entries[idx]).collect();
                         let games: Vec<&console::Entry> = if this.settings.home_layout == HomeLayout::Grid {
-                            row.game_indices.iter().map(|&idx| &entries[idx]).collect()
+                            all
                         } else {
-                            row.game_indices
-                                .iter()
-                                .map(|&idx| &entries[idx])
-                                .filter(|e| !e.copies.iter().any(|c| is_hero(c.host, c.app_id)))
-                                .collect()
+                            let rest: Vec<&console::Entry> = all.iter().copied().filter(|e| !e.copies.iter().any(|c| is_hero(c.host, c.app_id))).collect();
+                            if rest.is_empty() { all } else { rest }
                         };
                         let (shown, more) = if whole { (games.len(), false) } else { console::fit_row(games.len(), columns) };
                         // What a screen reader says for the tile: whose games it opens, and how many.

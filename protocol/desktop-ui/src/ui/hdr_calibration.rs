@@ -53,7 +53,8 @@ impl Launcher {
     /// Initializes an interactive calibration session for the current display and opens the
     /// full-screen calibration page.
     pub fn open_hdr_calibration(&mut self) {
-        if self.tv {
+        // A webOS TV has no HDR output of its own to calibrate; an Apple TV draws HDR as an iPhone.
+        if self.tv && !cfg!(target_os = "tvos") {
             return;
         }
         let existing = self.hdr_calibration_store.get(&self.current_display_id);
