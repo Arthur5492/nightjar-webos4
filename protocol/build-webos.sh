@@ -3,7 +3,7 @@
 # `ares-install`): protocol/target/webos/com.butterpollo.nightjar_<version>_arm.ipk.
 #
 # Needs rustup with the armv7-unknown-linux-gnueabi target and zig, which compiles the C parts
-# (ring) and links against a glibc older than any webOS 24-26 TV's. No LG SDK or sysroot: the
+# (ring) and links against a glibc older than any webOS 4-26 TV's. No LG SDK or sysroot: the
 # app opens SDL2, NDL DirectMedia and libopus at run time.
 #
 # SDL2 is webosbrew's SDL-webOS 2.30.12 (the build moonlight-tv ships), downloaded once from its
@@ -18,13 +18,17 @@
 #   NIGHTJAR_WEBOS_OPUS=<libopus.so.0>       ship this libopus in lib/ instead of the TV's
 #   NIGHTJAR_WEBOS_SDL=<libSDL2-2.0.so.0>    ship this SDL build instead of SDL-webOS 2.30.12
 #   NIGHTJAR_WEBOS_SDL=system                ship none and use the TV's own SDL
-#   NIGHTJAR_WEBOS_GLIBC=2.28                the glibc version linked against
+#   NIGHTJAR_WEBOS_GLIBC=2.17                the glibc version linked against: the oldest Rust's
+#                                            standard library supports; webOS 4 lacks 2.25 and later
+#
+# On Windows, run it in Git Bash: the zig wrappers are then small programs built with rustc.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$here/.."
 target=armv7-unknown-linux-gnueabi
-glibc="${NIGHTJAR_WEBOS_GLIBC:-2.28}"
+export NIGHTJAR_WEBOS_GLIBC="${NIGHTJAR_WEBOS_GLIBC:-2.17}"
+glibc="$NIGHTJAR_WEBOS_GLIBC"
 tools="$here/target/webos-tools"
 out="$here/target/webos"
 
@@ -32,6 +36,17 @@ command -v zig >/dev/null || { echo "zig is needed as the cross compiler (https:
 rustup target list --installed 2>/dev/null | grep -qx "$target" || rustup target add "$target"
 
 mkdir -p "$tools"
+zig_cc="$tools/zig-cc"
+zig_ar="$tools/zig-ar"
+case "$(uname -s)" in
+MINGW* | MSYS*)
+    # cargo starts the linker and compiler as Windows programs, by their Windows paths.
+    zig_cc="$(cygpath -m "$tools/zig-cc.exe")"
+    zig_ar="$(cygpath -m "$tools/zig-ar.exe")"
+    rustc -O -o "$tools/zig-cc.exe" "$here/webos/tools/zig-wrapper.rs"
+    cp "$tools/zig-cc.exe" "$tools/zig-ar.exe"
+    ;;
+esac
 cat > "$tools/zig-cc" <<EOF
 #!/usr/bin/env bash
 # zig cc for the TV: drops the target flags cc-rs and rustc add for gcc and clang.
@@ -50,10 +65,10 @@ exec zig ar "$@"
 EOF
 chmod +x "$tools/zig-cc" "$tools/zig-ar"
 
-export CC_armv7_unknown_linux_gnueabi="$tools/zig-cc"
-export AR_armv7_unknown_linux_gnueabi="$tools/zig-ar"
-export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER="$tools/zig-cc"
-# Cortex-A9 is the oldest core webOS 5+ TVs have; -soft-float keeps the soft-float calling
+export CC_armv7_unknown_linux_gnueabi="$zig_cc"
+export AR_armv7_unknown_linux_gnueabi="$zig_ar"
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER="$zig_cc"
+# Cortex-A9 is the oldest core webOS 4+ TVs have; -soft-float keeps the soft-float calling
 # convention but lets the compiler use the FPU, as plx-native's shipping webOS Rust app does.
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_RUSTFLAGS="-C target-cpu=cortex-a9 -C target-feature=-neon,-soft-float"
 
@@ -93,7 +108,7 @@ case "${NIGHTJAR_WEBOS_SDL:-}" in
     "") fetch_sdl; extra+=(--sdl "$sdl_lib") ;;
     *) extra+=(--sdl "$NIGHTJAR_WEBOS_SDL") ;;
 esac
-python3 "$root/scripts/package-webos.py" \
+"${PYTHON:-python3}" "$root/scripts/package-webos.py" \
     --binary "$here/target/$target/release/nightjar" \
     --package-dir "$here/webos/package" \
     --version "$version" \

@@ -50,7 +50,7 @@ Developer Mode expires after 50 hours unless you extend it in the Developer Mode
 
 ## Build the .ipk
 
-On Linux or macOS, with [rustup](https://rustup.rs) and [zig](https://ziglang.org) installed:
+On Linux, macOS or Windows (in Git Bash), with [rustup](https://rustup.rs) and [zig](https://ziglang.org) installed:
 
 ```bash
 protocol/build-webos.sh
