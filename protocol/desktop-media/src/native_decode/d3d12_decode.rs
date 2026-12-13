@@ -4145,9 +4145,9 @@ mod session_impl {
                 COPY_PRE_TRANSITIONS[1].1,
             );
             unsafe { copy_list.ResourceBarrier(&copy_barriers) };
-            // Both pools have one mip and one array slice. Copy each plane
-            // explicitly: on the Radeon 780M a whole-resource copy left UV
-            // zero in the shared NV12 texture even though the source had colour.
+            // Both pools have one mip and one array slice. Subresource zero
+            // contains only luma. Copy the UV plane separately so the shared
+            // NV12 or P010 texture also receives the decoded colour.
             let location = |index: usize| D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::ManuallyDrop::new(Some(self.resources[index].clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
