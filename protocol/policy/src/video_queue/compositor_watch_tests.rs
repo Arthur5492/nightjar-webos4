@@ -92,7 +92,8 @@ fn remembered_probe_requires_fresh_callback_evidence() {
     assert!(!w.start_remembered_probe(now));
     assert!(!w.is_locked_on());
 
-    // Samples from before attachment and fewer than 15 fresh releases cannot prove recovery.
+    // A late release notification from before attachment cannot count as the 15th release.
+    w.on_released(now - 1, true);
     feed_second(&mut w, now, 14, |_| FRAME_60_NS, |_| Some(FRAME_60_NS));
     assert_eq!(w.poll(now + SEC_NS, false, false), CompositorAction::None);
     assert!(!w.is_callback_recovery_locked());
@@ -110,6 +111,43 @@ fn remembered_probe_requires_fresh_callback_evidence() {
     assert!(w.is_callback_recovery_locked());
     assert!(!w.start_remembered_probe(now + 2 * SEC_NS));
     w.reset_window();
+    assert!(w.is_callback_recovery_locked());
+}
+
+#[test]
+fn remembered_probe_ignores_batched_callbacks_for_earlier_frames() {
+    let start = 10 * SEC_NS;
+    let old = start - SEC_NS;
+    // A frame handed off before the probe can even reach the display after it starts.
+    for (handoff, render) in [(old, old), (old, start), (0, old)] {
+        let mut w = CompositorWatch::new();
+        assert!(w.start_remembered_probe(start));
+        feed_second(&mut w, start, 15, |_| FRAME_60_NS, |_| None);
+        for i in 0..8 {
+            let gap = i * FRAME_60_NS;
+            let handoff_ns = if handoff == 0 { 0 } else { handoff + gap };
+            w.on_rendered(handoff_ns, render + gap, start + SEC_NS);
+        }
+        assert_eq!(w.poll(start + SEC_NS, false, false), CompositorAction::None);
+        assert!(!w.is_locked_on(), "handoff={handoff}, render={render}");
+        assert_eq!(
+            w.poll(start + TRIGGER1_PROBE_NS, false, false),
+            CompositorAction::Stop
+        );
+    }
+}
+
+#[test]
+fn remembered_probe_accepts_fresh_renders_without_handoff_timestamps() {
+    let start = 10 * SEC_NS;
+    let mut w = CompositorWatch::new();
+    assert!(w.start_remembered_probe(start));
+    for i in 0..15 {
+        let timestamp = start + i * FRAME_60_NS;
+        w.on_released(timestamp, true);
+        w.on_rendered(0, timestamp, timestamp);
+    }
+    assert_eq!(w.poll(start + SEC_NS, false, false), CompositorAction::None);
     assert!(w.is_callback_recovery_locked());
 }
 

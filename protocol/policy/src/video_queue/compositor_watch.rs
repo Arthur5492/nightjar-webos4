@@ -183,6 +183,18 @@ impl CompositorWatch {
         true
     }
 
+    // Video can start before the connection callback arms the probe. MediaCodec can deliver
+    // those earlier frames in a batch afterwards, even though we cleared the sample bucket.
+    fn remembered_probe_start(&self) -> Option<u64> {
+        match self.state {
+            State::ProbingTrigger1 {
+                started_ns,
+                remembered: true,
+            } => Some(started_ns),
+            _ => None,
+        }
+    }
+
     /// Resets warmup grace and active sampling window (e.g. decoder/display reconfigure) while
     /// preserving any already-proven `LockedOn` decision.
     pub fn reset_window(&mut self) {
@@ -208,6 +220,11 @@ impl CompositorWatch {
 
     /// Records a codec output buffer released for presentation (`render == true`).
     pub fn on_released(&mut self, release_ns: u64, expects_render_callback: bool) {
+        if let Some(start) = self.remembered_probe_start()
+            && release_ns < start
+        {
+            return;
+        }
         self.bucket.released = self.bucket.released.saturating_add(1);
         if expects_render_callback {
             self.bucket.expected_cb = self.bucket.expected_cb.saturating_add(1);
@@ -227,6 +244,11 @@ impl CompositorWatch {
 
     /// Records a delivered `OnFrameRendered` callback (`render_ns` presentation timestamp).
     pub fn on_rendered(&mut self, handoff_ns: u64, render_ns: u64, _now_ns: u64) {
+        if let Some(start) = self.remembered_probe_start()
+            && (render_ns < start || (handoff_ns != 0 && handoff_ns < start))
+        {
+            return;
+        }
         if render_ns == 0
             || render_ns >= MAX_SENTINEL_NS
             || (handoff_ns != 0
@@ -284,13 +306,7 @@ impl CompositorWatch {
 
         // Check the deadline even on an empty or partial bucket. A stale record must not
         // consume an ordinary retry or promote the next probe to the opaque fallback.
-        let remembered = matches!(
-            self.state,
-            State::ProbingTrigger1 {
-                remembered: true,
-                ..
-            }
-        );
+        let remembered = self.remembered_probe_start().is_some();
         let elapsed = now_ns.saturating_sub(warmup_start);
         let expired = remembered && elapsed >= TRIGGER1_PROBE_NS;
         if expired {
