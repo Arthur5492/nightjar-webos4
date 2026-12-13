@@ -34,8 +34,8 @@
 //! The copy cannot ride the video-decode command list (the windows crate's
 //! `ID3D12VideoDecodeCommandList` vtable offers `DecodeFrame`/`ResourceBarrier` but no
 //! texture copy), so it runs on a separate direct list — ordered after the decode by
-//! a GPU-side `copy_queue.Wait(decode_fence, value)` queued before the copy list
-//! executes, never a CPU wait: submitting a picture acknowledges it and moves on.
+//! a GPU-side wait at each switch between decode and copy. The next decode cannot
+//! overtake the copy's signal on the shared fence or reuse its source mid-copy.
 //! The bitstream staging buffer is a ring of three (one per in-flight decode): a
 //! buffer is overwritten only after a bounded CPU wait for *its* fence at reuse
 //! (every third submit), and submit entry polls the session fence non-blockingly
@@ -2024,6 +2024,64 @@ impl SubmittedFence {
 #[cfg(windows)]
 const STAGING_RING_DEPTH: usize = 3;
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Queue {
+    Decode,
+    Copy,
+}
+
+/// Both queues signal one fence. On every queue change, order the new work
+/// after the previous signal. Otherwise decode 3 could pass a stalled copy 2,
+/// releasing its allocator and letting the presenter read an unfinished frame.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Timeline {
+    last: Option<Queue>,
+    value: u64,
+    signal_failed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl Timeline {
+    fn check(&self) -> Result<()> {
+        if self.signal_failed {
+            return Err(D3d12DecodeError::Windows(
+                "previous queue signal failed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        queue: Queue,
+        wait: impl FnOnce(u64) -> Result<()>,
+        execute_and_signal: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<u64> {
+        self.check()?;
+        if self.last.is_some_and(|last| last != queue) {
+            wait(self.value)?;
+        }
+        self.last = Some(queue);
+        self.value += 1;
+        // After execution a failed signal leaves work with no completion
+        // marker. Only teardown may touch this queue again.
+        self.signal_failed = true;
+        execute_and_signal(self.value)?;
+        self.signal_failed = false;
+        Ok(self.value)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn completed_value(value: u64) -> Result<u64> {
+    if value == u64::MAX {
+        return Err(D3d12DecodeError::Windows("decode device removed".into()));
+    }
+    Ok(value)
+}
+
 /// Pure confirmed-decode accounting for async submission: every acknowledged
 /// picture submit records the session-fence value that completes it (the copy
 /// signal for a leased picture, the decode signal for a not-for-output one),
@@ -2261,10 +2319,12 @@ mod session_impl {
     /// A presenter's lease on one decoded output resource: while any lease of a transient
     /// is alive the transient ring never reuses it. `fence_value` is the session fence value
     /// the transient-copy submit signalled — pixels in the transient are final at that
-    /// value (the decode fence completed before the copy was even submitted; see the
-    /// module header). The lease never aliases a DPB slot, so eviction/reuse of the slot
+    /// value. The GPU orders the copy after decode. The lease never aliases a DPB
+    /// slot, so eviction/reuse of the slot
     /// the picture decoded into cannot overwrite a shown picture.
     pub struct OutputLease {
+        #[cfg(test)]
+        source_index: usize,
         resource: ID3D12Resource,
         device: ID3D12Device,
         fence: ID3D12Fence,
@@ -2309,17 +2369,7 @@ mod session_impl {
         /// caller's ordering point before it opens the shared handle on another device (the
         /// presenter), mirroring [`Session::wait`] for a lease that outlives the session call.
         pub fn wait(&self) -> Result<()> {
-            let deadline = Instant::now() + WAIT;
-            loop {
-                let completed = unsafe { self.fence.GetCompletedValue() };
-                if completed >= self.fence_value {
-                    return Ok(());
-                }
-                if Instant::now() >= deadline {
-                    return Err(D3d12DecodeError::Timeout);
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            Session::wait_fence(&self.fence, self.fence_value)
         }
 
         /// The decoded picture's transient resource (NV12/P010, coded extent), copied from
@@ -2548,11 +2598,11 @@ mod session_impl {
         fn as_argument(&mut self) -> (*mut std::ffi::c_void, u32) {
             match self {
                 Self::H264(qmatrix) => (
-                    ptr::addr_of_mut!(*qmatrix).cast(),
+                    ptr::from_mut(qmatrix.as_mut()).cast(),
                     std::mem::size_of::<QmatrixH264>() as u32,
                 ),
                 Self::Hevc(qmatrix) => (
-                    ptr::addr_of_mut!(*qmatrix).cast(),
+                    ptr::from_mut(qmatrix.as_mut()).cast(),
                     std::mem::size_of::<QmatrixHevc>() as u32,
                 ),
             }
@@ -2626,7 +2676,7 @@ mod session_impl {
         decoder: mf::ID3D12VideoDecoder,
         decoder_heap: mf::ID3D12VideoDecoderHeap,
         fence: ID3D12Fence,
-        fence_next: u64,
+        timeline: Timeline,
         /// Confirmed-decode accounting for async submits (see `PictureTracker`).
         tracker: PictureTracker,
         feedback: u32,
@@ -3111,7 +3161,7 @@ mod session_impl {
                                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                                 Flags: D3D12_RESOURCE_FLAG_NONE,
                             },
-                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_GENERIC_READ,
                             None,
                             &mut bitstream,
                         )
@@ -3161,7 +3211,7 @@ mod session_impl {
                 decoder,
                 decoder_heap,
                 fence,
-                fence_next: 0,
+                timeline: Timeline::default(),
                 tracker: PictureTracker::default(),
                 feedback: 0,
                 configuration,
@@ -3199,17 +3249,40 @@ mod session_impl {
         /// completed value, retires every allocator/list the GPU has passed,
         /// and advances the confirmed-decode count over the submits it covers.
         /// Returns the confirmed count.
-        fn poll_confirmed(&mut self) -> u64 {
-            let completed = unsafe { self.fence.GetCompletedValue() };
+        fn poll_confirmed(&mut self) -> Result<u64> {
+            self.timeline.check()?;
+            let completed = completed_value(unsafe { self.fence.GetCompletedValue() })?;
             self.retired.retain(|(_, _, value)| *value > completed);
-            self.tracker.poll_completed(completed)
+            Ok(self.tracker.poll_completed(completed))
         }
 
         /// How many decodes the GPU has confirmed complete, after a
         /// non-blocking poll. Pipeline stall accounting keys off this, not
         /// submit returns.
         pub fn confirmed_decoded(&mut self) -> u64 {
-            self.poll_confirmed()
+            self.poll_confirmed().unwrap_or(self.tracker.confirmed)
+        }
+
+        fn execute(
+            &mut self,
+            engine: Queue,
+            allocator: ID3D12CommandAllocator,
+            list: ID3D12CommandList,
+        ) -> Result<u64> {
+            let queue = match engine {
+                Queue::Decode => &self.queue,
+                Queue::Copy => &self.copy_queue,
+            };
+            self.timeline.submit(
+                engine,
+                |value| win(unsafe { queue.Wait(&self.fence, value) }, "queue Wait"),
+                |value| {
+                    // Retain both objects even if Signal fails after execution.
+                    self.retired.push((allocator, list.clone(), value));
+                    unsafe { queue.ExecuteCommandLists(&[Some(list)]) };
+                    win(unsafe { queue.Signal(&self.fence, value) }, "queue Signal")
+                },
+            )
         }
 
         fn transition(
@@ -3627,7 +3700,7 @@ mod session_impl {
             };
             let capacity = self.state.capacity();
             self.next_transient = (transient_index - capacity + 1) % self.transient_count;
-            self.copy_slot_to_transient(referenced, transient_index, Some(self.fence_next))
+            self.copy_slot_to_transient(referenced, transient_index)
                 .map(Some)
         }
 
@@ -3670,7 +3743,7 @@ mod session_impl {
             // Submit-entry health poll: confirms completed submits and retires
             // their allocators/lists, so in-flight state stays bounded by the
             // ring depth plus retired lists the GPU has not passed yet.
-            self.poll_confirmed();
+            self.poll_confirmed()?;
             // Claim the next staging ring buffer. Reuse waits (bounded, the
             // session's [`WAIT`] via `wait_fence`) only this buffer's previous
             // submit — every third submit at most; a timeout is fatal, as the
@@ -3678,7 +3751,7 @@ mod session_impl {
             let staging_index = self.next_bitstream;
             if let Some(previous) = self.bitstreams[staging_index].submitted.wait_target() {
                 Self::wait_fence(&self.fence, previous)?;
-                self.poll_confirmed();
+                self.poll_confirmed()?;
             }
             self.next_bitstream = (staging_index + 1) % STAGING_RING_DEPTH;
             // SAFETY: staging buffer is ours, upload-heap, mapped for the session's life; this
@@ -3966,23 +4039,7 @@ mod session_impl {
             }
             close?;
             let command_list: ID3D12CommandList = win(list.cast(), "cast to ID3D12CommandList")?;
-            unsafe {
-                self.queue
-                    .ExecuteCommandLists(&[Some(command_list.clone())])
-            };
-            self.fence_next += 1;
-            let decode_fence_value = self.fence_next;
-            // The list is already executed, so its allocator must stay alive until the
-            // GPU finishes it: retire it on the session list before propagating a
-            // Signal failure (dropping it here would free the allocator under the
-            // GPU). The retired fence value is the one the failed Signal targeted.
-            let signal = win(
-                unsafe { self.queue.Signal(&self.fence, decode_fence_value) },
-                "queue Signal",
-            );
-            self.retired
-                .push((allocator, command_list, decode_fence_value));
-            signal?;
+            let decode_fence_value = self.execute(Queue::Decode, allocator, command_list)?;
             self.bitstreams[staging_index]
                 .submitted
                 .record(decode_fence_value);
@@ -4010,38 +4067,30 @@ mod session_impl {
             };
             // No CPU wait for the decode: the copy queues a GPU-side
             // `copy_queue.Wait` on `decode_fence_value` before executing.
-            self.copy_slot_to_transient(output_index, transient_index, Some(decode_fence_value))
+            self.copy_slot_to_transient(output_index, transient_index)
                 .map(Some)
         }
 
         /// Copies DPB slot `output_index` into transient `transient_index` on
-        /// the direct queue and leases the transient. Ordering is GPU-side:
-        /// `decode_wait` (the session-fence value the source slot's decode
-        /// signalled; the last signalled value for the show-existing bypass)
-        /// and the transient-reuse presenter-fence wait are both queued as
-        /// `copy_queue.Wait`s before the copy list executes — no CPU wait on
-        /// either. Shared by the decode submit tail above and the
-        /// show-existing bypass.
+        /// the direct queue and leases the transient. Shared by the decode
+        /// submit tail and AV1 show-existing (including consecutive copies).
         fn copy_slot_to_transient(
             &mut self,
             output_index: usize,
             transient_index: usize,
-            decode_wait: Option<u64>,
         ) -> Result<OutputLease> {
             let capacity = self.state.capacity();
 
             // Submit-entry health poll (the show-existing bypass reaches here
             // without going through `submit_prepared`'s).
-            self.poll_confirmed();
+            self.poll_confirmed()?;
             // Transient copy (HIGH-3): the lease must never alias the DPB slot, or the
             // next allocation that evicts this slot would overwrite a picture still being
             // shown. The copy cannot ride the video-decode list (its vtable has no texture
             // copy — see the module header), so it is submitted on the direct queue,
-            // GPU-ordered after the decode by the `copy_queue.Wait` queued below — no
-            // later decode can reuse the slot before the copy has read it (the decode
-            // queue and this copy queue both execute in submission order behind that
-            // wait), and the slot is then free for DPB reuse regardless of the
-            // transient's lease. Both resources rest in COMMON here (the decode list's
+            // GPU-ordered by the timeline waits in both directions. The slot is
+            // then free for DPB reuse regardless of the transient's lease.
+            // Both resources rest in COMMON here (the decode list's
             // post-barriers returned the slot above; the transient rests there between
             // leases) and visit COPY_SOURCE/COPY_DEST only around the copy itself
             // ([`COPY_PRE_TRANSITIONS`]) — a direct list must not name the
@@ -4096,23 +4145,31 @@ mod session_impl {
                 COPY_PRE_TRANSITIONS[1].1,
             );
             unsafe { copy_list.ResourceBarrier(&copy_barriers) };
-            let mut src = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(self.resources[output_index].clone())),
+            // Both pools have one mip and one array slice. Copy each plane
+            // explicitly: on the Radeon 780M a whole-resource copy left UV
+            // zero in the shared NV12 texture even though the source had colour.
+            let location = |index: usize| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(self.resources[index].clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: 0,
-                },
+                ..Default::default()
             };
-            let mut dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(
-                    self.resources[transient_index].clone(),
-                )),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: 0,
-                },
+            let mut src = location(output_index);
+            let mut dst = location(transient_index);
+            let planes = match self.format.0 as u32 {
+                DECODE_FORMAT_NV12 | DECODE_FORMAT_P010 => 2,
+                _ => 1,
             };
-            unsafe { copy_list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+            for plane in 0..planes {
+                src.Anonymous.SubresourceIndex = plane;
+                dst.Anonymous.SubresourceIndex = plane;
+                unsafe { copy_list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+            }
+            // SAFETY: release each recording clone once. The session owns
+            // the textures until the GPU has finished with the command list.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut src.pResource);
+                std::mem::ManuallyDrop::drop(&mut dst.pResource);
+            }
             let mut copy_after_barriers = Vec::new();
             Self::transition(
                 &mut copy_after_barriers,
@@ -4127,15 +4184,8 @@ mod session_impl {
                 COPY_PRE_TRANSITIONS[1].0,
             );
             unsafe { copy_list.ResourceBarrier(&copy_after_barriers) };
-            // Same Close discipline as the decode list: capture, drop the ManuallyDrop
-            // clones (copy locations and barriers — CopyTextureRegion/ResourceBarrier
-            // copied them into the recording), then propagate.
+            // Release the recording clones in the barriers even if Close fails.
             let copy_close = win(unsafe { copy_list.Close() }, "copy command list Close");
-            // SAFETY: each holds the single clone taken above for recording, dropped once.
-            unsafe {
-                std::mem::ManuallyDrop::drop(&mut src.pResource);
-                std::mem::ManuallyDrop::drop(&mut dst.pResource);
-            }
             for barrier in copy_barriers
                 .iter_mut()
                 .chain(copy_after_barriers.iter_mut())
@@ -4151,38 +4201,16 @@ mod session_impl {
             copy_close?;
             let copy_command_list: ID3D12CommandList =
                 win(copy_list.cast(), "cast copy list to ID3D12CommandList")?;
-            // GPU-side ordering, queued on the copy queue before the copy list
-            // executes (zero CPU block): first the decode completion this copy
-            // reads, then the presenter's finished copy out of the transient
-            // this copy overwrites.
-            unsafe {
-                if let Some(value) = decode_wait {
-                    win(
-                        self.copy_queue.Wait(&self.fence, value),
-                        "copy queue Wait(decode fence)",
-                    )?;
-                }
-                if let Some(target) = presenter_wait {
-                    win(
+            if let Some(target) = presenter_wait {
+                win(
+                    unsafe {
                         self.copy_queue
-                            .Wait(&self.presenter_fences[transient_slot], target),
-                        "copy queue Wait(presenter fence)",
-                    )?;
-                }
-                self.copy_queue
-                    .ExecuteCommandLists(&[Some(copy_command_list.clone())])
-            };
-            self.fence_next += 1;
-            let fence_value = self.fence_next;
-            // Same allocator-lifetime rule as the decode submit above: the executed
-            // copy list's allocator retires before a Signal failure propagates.
-            let signal = win(
-                unsafe { self.copy_queue.Signal(&self.fence, fence_value) },
-                "copy queue Signal",
-            );
-            self.retired
-                .push((copy_allocator, copy_command_list, fence_value));
-            signal?;
+                            .Wait(&self.presenter_fences[transient_slot], target)
+                    },
+                    "copy queue Wait(presenter fence)",
+                )?;
+            }
+            let fence_value = self.execute(Queue::Copy, copy_allocator, copy_command_list)?;
             // This picture's confirmed-tracking completion is the copy signal.
             self.tracker.record(fence_value);
             // The slot is restored to COMMON by the copy's after-barriers (already the
@@ -4198,6 +4226,8 @@ mod session_impl {
             // SAFETY: the transient resource is live on this device; GetDesc is a plain read.
             let desc = unsafe { self.resources[transient_index].GetDesc() };
             Ok(OutputLease {
+                #[cfg(test)]
+                source_index: output_index,
                 resource: self.resources[transient_index].clone(),
                 device: self.device.clone(),
                 fence: self.fence.clone(),
@@ -4216,7 +4246,7 @@ mod session_impl {
         fn wait_fence(fence: &ID3D12Fence, value: u64) -> Result<()> {
             let deadline = Instant::now() + WAIT;
             loop {
-                let completed = unsafe { fence.GetCompletedValue() };
+                let completed = completed_value(unsafe { fence.GetCompletedValue() })?;
                 if completed >= value {
                     return Ok(());
                 }
@@ -4233,11 +4263,61 @@ mod session_impl {
         }
     }
 
+    impl Drop for Session {
+        fn drop(&mut self) {
+            if self.retired.is_empty() {
+                return;
+            }
+            // The final signal covers both queues. If Signal failed after
+            // execution, try to mark that same queue's tail for teardown only.
+            if self.timeline.signal_failed
+                && let Some(last) = self.timeline.last
+            {
+                let queue = match last {
+                    Queue::Decode => &self.queue,
+                    Queue::Copy => &self.copy_queue,
+                };
+                let _ = unsafe { queue.Signal(&self.fence, self.timeline.value) };
+            }
+            if matches!(
+                self.wait(self.timeline.value),
+                Err(D3d12DecodeError::Timeout)
+            ) {
+                // A removed device can be released. A live, wedged queue could
+                // still touch the recording and its resources after our bound.
+                eprintln!("nightjar: D3D12 decode drain timed out, retaining in-flight resources");
+                std::mem::forget((
+                    self.queue.clone(),
+                    self.copy_queue.clone(),
+                    self.decoder.clone(),
+                    self.decoder_heap.clone(),
+                    self.fence.clone(),
+                    std::mem::take(&mut self.presenter_fences),
+                    std::mem::take(&mut self.retired),
+                    std::mem::take(&mut self.bitstreams),
+                    std::mem::take(&mut self.resources),
+                    std::mem::take(&mut self.ref_only),
+                ));
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         use crate::latency_bench::H264_CLIP;
         use crate::native_decode::Parser;
+
+        #[test]
+        fn matrix_arguments_point_at_the_entire_matrix_allocation() {
+            for mut arg in [AuxArg::H264(Box::default()), AuxArg::Hevc(Box::default())] {
+                let (expected, size) = match &mut arg {
+                    AuxArg::H264(matrix) => (ptr::from_mut(&mut **matrix).cast(), 224),
+                    AuxArg::Hevc(matrix) => (ptr::from_mut(&mut **matrix).cast(), 1000),
+                };
+                assert_eq!(arg.as_argument(), (expected, size));
+            }
+        }
 
         /// 10-bit counterparts of the bundled bench clips (1920x1080@60, 24 frames:
         /// HEVC Main10 via libx265 `yuv420p10le`, AV1 Profile 0 via libsvtav1
@@ -4310,21 +4390,39 @@ mod session_impl {
             assert_lease_readback(&session, &lease);
         }
 
-        /// Copies the lease's transient to a readback buffer on a direct queue and
-        /// asserts non-zero pixels at the leased extent. Shared by the ignored GPU gates.
+        /// These gates read the first picture before any slot reuse. Verify
+        /// both decoded planes and the copy the presenter would receive.
         fn assert_lease_readback(session: &Session, lease: &OutputLease) {
-            let desc = texture_desc(lease.width(), lease.height(), lease.format());
-            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let original = read_planes(session, &session.resources[lease.source_index]);
+            let copied = read_planes(session, lease.resource());
+            assert_eq!(copied.len(), original.len());
+            for (plane, (src, dst)) in original.iter().zip(&copied).enumerate() {
+                assert!(src.iter().any(|&b| b != 0), "empty decoded plane {plane}");
+                assert!(src == dst, "copy differs from decoded plane {plane}");
+            }
+        }
+
+        fn read_planes(session: &Session, source: &ID3D12Resource) -> Vec<Vec<u8>> {
+            use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
+
+            let desc = unsafe { source.GetDesc() };
+            let planes = match desc.Format {
+                DXGI_FORMAT_NV12 | DXGI_FORMAT_P010 => 2,
+                _ => 1,
+            };
+            let mut footprints = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+            let mut rows = [0u32; 2];
+            let mut row_bytes = [0u64; 2];
             let mut total: u64 = 0;
             unsafe {
                 session.device.GetCopyableFootprints(
                     &desc,
                     0,
-                    1,
+                    planes as u32,
                     0,
-                    Some(ptr::addr_of_mut!(footprint)),
-                    None,
-                    None,
+                    Some(footprints.as_mut_ptr()),
+                    Some(rows.as_mut_ptr()),
+                    Some(row_bytes.as_mut_ptr()),
                     Some(&mut total),
                 )
             };
@@ -4405,7 +4503,7 @@ mod session_impl {
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                 Anonymous: D3D12_RESOURCE_BARRIER_0 {
                     Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(Some(lease.resource.clone())),
+                        pResource: std::mem::ManuallyDrop::new(Some(source.clone())),
                         Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                         StateBefore: D3D12_RESOURCE_STATE_COMMON,
                         StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -4414,30 +4512,38 @@ mod session_impl {
             };
             barriers.push(copy_barrier);
             unsafe { list.ResourceBarrier(&barriers) };
-            let src = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::ManuallyDrop::new(Some(lease.resource.clone())),
+            let mut src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(source.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: 0,
-                },
+                ..Default::default()
             };
-            let dst = D3D12_TEXTURE_COPY_LOCATION {
+            let mut dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::ManuallyDrop::new(Some(readback.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: footprint,
-                },
+                ..Default::default()
             };
-            unsafe { list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+            for (plane, footprint) in footprints[..planes].iter().enumerate() {
+                src.Anonymous.SubresourceIndex = plane as u32;
+                dst.Anonymous.PlacedFootprint = *footprint;
+                unsafe { list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+            }
+            // SAFETY: release each recording clone once. The session owns
+            // the source and the readback stays alive until the copy completes.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut src.pResource);
+                std::mem::ManuallyDrop::drop(&mut dst.pResource);
+                let mut transition =
+                    std::mem::ManuallyDrop::take(&mut barriers[0].Anonymous.Transition);
+                std::mem::ManuallyDrop::drop(&mut transition.pResource);
+            }
             win(unsafe { list.Close() }, "copy list Close").expect("close copy list");
             let list_any: ID3D12CommandList = win(list.cast(), "cast copy list").expect("cast");
+            let readback_fence: ID3D12Fence =
+                unsafe { session.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+                    .expect("readback fence");
             unsafe { copy_queue.ExecuteCommandLists(&[Some(list_any)]) };
-            win(
-                unsafe { copy_queue.Signal(&session.fence, lease.fence_value() + 1) },
-                "copy Signal",
-            )
-            .expect("signal copy fence");
-            session.wait(lease.fence_value() + 1).expect("copy fence");
+            unsafe { copy_queue.Signal(&readback_fence, 1) }.expect("signal copy fence");
+            Session::wait_fence(&readback_fence, 1).expect("copy fence");
             let mut mapped: *mut std::ffi::c_void = ptr::null_mut();
             win(
                 unsafe { readback.Map(0, None, Some(&mut mapped)) },
@@ -4445,12 +4551,19 @@ mod session_impl {
             )
             .expect("map readback");
             let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), total as usize) };
-            let nonzero = bytes.iter().filter(|&&b| b != 0).count();
+            let mut result = Vec::new();
+            for (plane, footprint) in footprints[..planes].iter().enumerate() {
+                let pitch = footprint.Footprint.RowPitch as usize;
+                let width = row_bytes[plane] as usize;
+                let mut pixels = Vec::with_capacity(width * rows[plane] as usize);
+                for row in 0..rows[plane] as usize {
+                    let start = footprint.Offset as usize + row * pitch;
+                    pixels.extend_from_slice(&bytes[start..start + width]);
+                }
+                result.push(pixels);
+            }
             unsafe { readback.Unmap(0, None) };
-            assert!(
-                nonzero > 0,
-                "decoded picture readback is all zero ({total} bytes)"
-            );
+            result
         }
 
         /// NEVER RUN on this host (see the H.264 gate): the HEVC equivalent for the
@@ -4569,7 +4682,7 @@ mod session_impl {
                             .wait()
                             .unwrap_or_else(|e| panic!("bench ready wait AU {index}: {e}")),
                         None => session
-                            .wait(session.fence_next)
+                            .wait(session.timeline.value)
                             .unwrap_or_else(|e| panic!("bench ready wait AU {index}: {e}")),
                     }
                     let ready_elapsed = start.elapsed();
@@ -4949,6 +5062,73 @@ mod tests {
     }
 
     #[test]
+    fn shared_fence_orders_decode_copy_and_show_existing_in_both_directions() {
+        use Queue::{Copy, Decode};
+        let mut timeline = Timeline::default();
+        for (engine, expected_wait, signal) in [
+            (Decode, None, 1),
+            (Copy, Some(1), 2),
+            (Decode, Some(2), 3), // hidden picture, no copy
+            (Decode, None, 4),
+            (Copy, Some(4), 5),
+            (Copy, None, 6), // AV1 show-existing
+            (Decode, Some(6), 7),
+        ] {
+            let mut waited = None;
+            let submitted = timeline
+                .submit(
+                    engine,
+                    |target| {
+                        waited = Some(target);
+                        Ok(())
+                    },
+                    |value| {
+                        assert_eq!(value, signal);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(waited, expected_wait);
+            assert_eq!(submitted, signal);
+        }
+    }
+
+    #[test]
+    fn queue_failures_keep_the_correct_drain_target_and_block_unfenced_reuse() {
+        let mut timeline = Timeline::default();
+        timeline
+            .submit(Queue::Decode, |_| unreachable!(), |_| Ok(()))
+            .unwrap();
+        assert!(
+            timeline
+                .submit(
+                    Queue::Copy,
+                    |_| Err(D3d12DecodeError::Timeout),
+                    |_| unreachable!()
+                )
+                .is_err()
+        );
+        assert_eq!((timeline.last, timeline.value), (Some(Queue::Decode), 1));
+        assert!(
+            timeline
+                .submit(Queue::Copy, |_| Ok(()), |_| Err(D3d12DecodeError::Timeout))
+                .is_err()
+        );
+        assert_eq!((timeline.last, timeline.value), (Some(Queue::Copy), 2));
+        assert!(
+            timeline
+                .submit(Queue::Decode, |_| unreachable!(), |_| unreachable!())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn removed_device_does_not_confirm_pending_pictures() {
+        assert_eq!(completed_value(2).unwrap(), 2);
+        assert!(completed_value(u64::MAX).is_err());
+    }
+
+    #[test]
     fn picture_tracker_confirms_in_order_by_final_fence_value() {
         // Async accounting: a leased picture completes at its copy signal, a
         // not-for-output one at its decode signal; confirmation advances only
@@ -4965,7 +5145,7 @@ mod tests {
             2,
             "picture 2 landed; 3 waits its copy"
         );
-        assert_eq!(tracker.poll_completed(u64::MAX), 3);
+        assert_eq!(tracker.poll_completed(5), 3);
     }
 
     #[test]
