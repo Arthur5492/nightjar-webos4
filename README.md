@@ -4,6 +4,14 @@
 
 <h3 align="center">Every PC. Every game. Every screen.</h3>
 
+> **This is nightjar-webos4**, a fork of [RamazanKara/nightjar](https://github.com/RamazanKara/nightjar) that also runs on **LG TVs with webOS 4** (2018 and 2019), with 4K60 HEVC and HDR10. It is experimental and tested on one TV.
+>
+> - **Install:** this fork has no releases. [Build the `.ipk`](docs/webos.md#build-the-ipk) and install it [with webOS Dev Manager](docs/webos.md#install-with-webos-dev-manager). It takes the place of the official Nightjar on the TV, because both have the same app id; an update from the official Homebrew Channel repository replaces it in turn.
+> - **How it works:** [The webOS 4 media path](docs/webos4.md).
+> - **Branches:** `main` is for every webOS 4 TV. `lg-50um7360psa` adds the setup notes and tools for that one TV.
+>
+> The links and downloads below are the original project's.
+
 <p align="center">
   Stream your PC to a phone, handheld, TV or computer on one shared Rust streaming engine built for immediate response, Real VRR cadence, zero-latency cursor, Frame Warp 2 and true HDR.<br>
   Free and open source. No accounts, no ads, no tracking.
