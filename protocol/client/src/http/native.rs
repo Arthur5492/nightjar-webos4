@@ -638,6 +638,7 @@ mod tests {
                 usb: false,
                 shared_folders: false,
                 restart_shutdown: false,
+                sleep: false,
                 pairing_approve: false,
             }
         );

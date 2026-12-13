@@ -123,6 +123,10 @@ final class PcViewActions {
                 view.hostActions.sleep(computer.details);
                 return true;
 
+            case HostMenu.HIBERNATE:
+                view.hostActions.pcPower(computer.details, NativePcPower.Action.HIBERNATE);
+                return true;
+
             case HostMenu.RESTART:
                 view.hostActions.pcPower(computer.details, NativePcPower.Action.RESTART);
                 return true;

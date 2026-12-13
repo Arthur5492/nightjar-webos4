@@ -51,8 +51,8 @@ impl Usbfs {
         }
     }
 
-    /// The speed sysfs has for this descriptor's device node, where it is readable.
-    fn sysfs_speed(&self) -> Option<u32> {
+    /// Reads a sysfs attribute for this descriptor's device node, where it is readable.
+    fn sysfs_attr(&self, attr: &str) -> Option<String> {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(self.fd(), &mut stat) } != 0 {
             return None;
@@ -60,9 +60,19 @@ impl Usbfs {
         let dev = stat.st_rdev as u64;
         let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
         let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-        let megabits =
-            std::fs::read_to_string(format!("/sys/dev/char/{major}:{minor}/speed")).ok()?;
+        std::fs::read_to_string(format!("/sys/dev/char/{major}:{minor}/{attr}")).ok()
+    }
+
+    /// The speed sysfs has for this descriptor's device node, where it is readable.
+    fn sysfs_speed(&self) -> Option<u32> {
+        let megabits = self.sysfs_attr("speed")?;
         super::speed_of_megabits(megabits.trim())
+    }
+
+    /// The active configuration sysfs has for this device node, where it is readable.
+    fn sysfs_configuration(&self) -> Option<u8> {
+        let text = self.sysfs_attr("bConfigurationValue")?;
+        super::parse_sysfs_configuration(&text)
     }
 
     fn with_uint(&self, request: u32, value: u32) -> Result<(), Errno> {
@@ -105,6 +115,9 @@ impl Kernel for Usbfs {
     }
 
     fn configuration(&self) -> Result<u8, Errno> {
+        if let Some(configuration) = self.sysfs_configuration() {
+            return Ok(configuration);
+        }
         let mut value = [0u8];
         match self.control_in(0x80, 8, 0, 0, &mut value)? {
             1 => Ok(value[0]),

@@ -561,4 +561,69 @@ public class UsbForwardingTest {
             gate.countDown();
         }
     }
+
+    /**
+     * nightjar#369: On Android TV / Leanback, enabling the catch-all USB_DEVICE_ATTACHED
+     * component makes Android pop up a USB permission dialog for built-in TV devices (e.g. USB
+     * webcams) on every cold boot, even when USB forwarding is turned on. Keep it disabled on TV.
+     */
+    @Test
+    public void leanbackNeverEnablesTheCatchAllUsbAttachedFilter() {
+        shadowOf(context.getPackageManager()).setSystemFeature(
+                android.content.pm.PackageManager.FEATURE_LEANBACK, true);
+        UsbForwarding.syncPersistentPermission(context, true);
+        assertFalse("Leanback must keep UsbAttachedActivity.Forwarding disabled", filterEnabled());
+
+        prefs.usbForwarding = true;
+        new UsbForwarding(context, usbManager, prefs, bridge, null, worker, text -> { });
+        assertFalse("enabling USB forwarding on TV must not re-enable the catch-all filter", filterEnabled());
+
+        UsbDevice webcam = device("/dev/bus/usb/001/010", "Built-in Camera", 0, 0x046d, 0x0825);
+        shadowUsb().addOrUpdateUsbDevice(webcam, false);
+        forwarding.choose(webcam);
+        assertFalse("choosing a device on TV must not re-enable the catch-all filter", filterEnabled());
+    }
+
+    /**
+     * nightjar#369: Users can hide unwanted USB models from forwarding. Hiding a device removes it
+     * from candidates and auto-forwarding, detaches it if currently forwarded, ignores hotplug/manual
+     * attaches, and can be reversed through allCandidates().
+     */
+    @Test
+    public void ignoredDevicesAreHiddenDetachedAndExcludedFromAutoAndAttach() {
+        UsbDevice webcam = device("/dev/bus/usb/001/010", "Built-in Camera", 0, 0x046d, 0x0825);
+        UsbDevice tablet = tablet();
+        shadowUsb().addOrUpdateUsbDevice(webcam, true);
+        shadowUsb().addOrUpdateUsbDevice(tablet, true);
+
+        // Attach webcam and mark it automatic first.
+        forwarding.setAuto(Collections.singletonList(webcam), new boolean[] {true});
+        assertTrue(UsbForwarding.isAutoForwarded(context, webcam));
+        forwarding.choose(webcam);
+        worker.runAll();
+        bridge.changed("[" + entry(7, "attached", null) + "]");
+        assertTrue(forwarding.isForwarded(webcam));
+
+        // Hide the webcam: removed from candidates & auto, detached from PC, kept in allCandidates.
+        forwarding.setIgnored(Collections.singletonList(webcam), new boolean[] {true});
+        worker.runAll();
+        assertTrue(forwarding.isIgnored(webcam));
+        assertFalse("hiding clears automatic forwarding", UsbForwarding.isAutoForwarded(context, webcam));
+        assertEquals(Collections.singletonList(7), bridge.detached);
+        assertEquals(1, forwarding.candidates().size());
+        assertEquals(tablet.getDeviceName(), forwarding.candidates().get(0).getDeviceName());
+        assertEquals(2, forwarding.allCandidates().size());
+
+        // Choosing or hotplugging an ignored device does nothing.
+        bridge.attached.clear();
+        forwarding.choose(webcam);
+        worker.runAll();
+        assertTrue("ignored device must not attach manually", bridge.attached.isEmpty());
+
+        // Unhiding restores the device to candidates without re-enabling auto.
+        forwarding.setIgnored(Collections.singletonList(webcam), new boolean[] {false});
+        assertFalse(forwarding.isIgnored(webcam));
+        assertFalse(UsbForwarding.isAutoForwarded(context, webcam));
+        assertEquals(2, forwarding.candidates().size());
+    }
 }

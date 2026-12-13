@@ -72,4 +72,9 @@ pub struct Permissions {
     /// them too. Missing from older hosts, which then reads as not granted.
     #[serde(default)]
     pub pairing_approve: bool,
+    /// The device may put the PC to sleep or hibernate it: its own `allow_sleep`
+    /// flag, never a permission bit. Missing from older hosts, which then reads
+    /// as not granted.
+    #[serde(default)]
+    pub sleep: bool,
 }

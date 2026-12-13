@@ -390,14 +390,22 @@ pub(super) fn save_stream_settings(
                 }
             }
         }
-        // A device ticked or unticked for automatic USB forwarding in the stream controls.
+        // A device ticked or unticked for automatic USB forwarding or hidden in the stream controls.
+        let mut usb_settings_changed = false;
         if let Some(auto) = streaming.usb.as_mut().and_then(crate::usb::Panel::take_auto_change) {
             settings.usb_auto = auto;
-            if let Err(e) = store.save_settings(settings) {
-                eprintln!("nightjar: saving settings failed: {e}");
-                if first_save_failure(save_failed_told) {
-                    streaming.show_toast(save_failed_text(store.dir()));
-                }
+            usb_settings_changed = true;
+        }
+        if let Some(ignored) = streaming.usb.as_mut().and_then(crate::usb::Panel::take_ignored_change) {
+            settings.usb_ignored = ignored;
+            usb_settings_changed = true;
+        }
+        if usb_settings_changed
+            && let Err(e) = store.save_settings(settings)
+        {
+            eprintln!("nightjar: saving settings failed: {e}");
+            if first_save_failure(save_failed_told) {
+                streaming.show_toast(save_failed_text(store.dir()));
             }
         }
 }

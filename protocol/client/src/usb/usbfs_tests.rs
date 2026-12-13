@@ -84,6 +84,8 @@ struct Machine {
     no_speed: Option<Errno>,
     slow: bool,
     qualifier: bool,
+    /// What `configuration()` returns; defaults to `Ok(1)` when `None`.
+    configuration_result: Option<Result<u8, Errno>>,
     /// Replaces [`descriptors`].
     raw: Option<Vec<u8>>,
     gone: bool,
@@ -247,7 +249,7 @@ impl Kernel for FakeKernel {
     }
 
     fn configuration(&self) -> Result<u8, Errno> {
-        Ok(1)
+        self.machine().configuration_result.unwrap_or(Ok(1))
     }
 
     fn speed(&self) -> Result<u32, Errno> {

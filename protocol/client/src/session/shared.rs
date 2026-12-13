@@ -365,8 +365,9 @@ impl Parts {
         }
     }
 
-    /// LiStopConnection's order: input, audio, video, control, then the audio socket. The
-    /// route poll stops first, so no roam moves a stream that is stopping.
+    /// Stops the session threads cleanly: signals control teardown before potentially blocking
+    /// audio/video decoder cleanup so the host hears the disconnect even if media cleanup stalls,
+    /// while still joining every thread within the teardown deadline.
     pub(super) fn teardown(&mut self) {
         // Marked dead first, so no thread reports a termination or takes new work while the
         // joins below run (and an abandoned thread stays abandoned).
@@ -381,6 +382,12 @@ impl Parts {
             let _ = join_bounded(thread, "roam poll", deadline, &log);
         }
         *self.microphone.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        // Signal the control thread to flush final input releases and send the ENet disconnect
+        // before synchronous audio/video decoder cleanup runs, so a slow or hung decoder release
+        // cannot leave the host streaming to a ghost session (nightjar#366).
+        if let Some(control) = &self.control {
+            control.stop();
+        }
         if let Some(stream) = self.audio.take()
             && let Some(renderer) = stream.stop_until(deadline)
         {
@@ -401,9 +408,6 @@ impl Parts {
         if let Some(mut decoder) = self.video_decoder.take() {
             decoder.stop();
             decoder.cleanup();
-        }
-        if let Some(control) = &self.control {
-            control.stop();
         }
         if let Some(thread) = self.control_thread.take() {
             let _ = join_bounded(thread, "ControlRecv", deadline, &log);

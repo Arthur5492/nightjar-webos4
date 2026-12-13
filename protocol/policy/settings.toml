@@ -4731,6 +4731,13 @@ scope = "ui_state"
 override_allowed = false
 
 [[desktop_setting]]
+key = "usb_ignored"
+rust_type = "Vec<String>"
+default_expr = "Vec::new()"
+scope = "ui_state"
+override_allowed = false
+
+[[desktop_setting]]
 key = "clipboard_sync"
 rust_type = "bool"
 default_expr = "false"

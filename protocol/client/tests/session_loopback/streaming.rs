@@ -280,6 +280,98 @@ fn stop_disconnects_the_control_stream() {
     assert!(r.setup.is_none() && r.audio_setup.is_none());
 }
 
+/// Regression for nightjar#366: a stalled decoder cleanup must not keep ENet connected and leave
+/// the host streaming to a ghost session after the client already began tearing down.
+#[test]
+fn stop_disconnects_control_before_stalled_decoder_cleanup() {
+    use nightjar_core::session::{DecodeStatus, VideoDecoder};
+    use nightjar_core::video::Frame;
+    use std::sync::mpsc;
+
+    struct BlockingCleanupDecoder {
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl VideoDecoder for BlockingCleanupDecoder {
+        fn setup(&mut self, _setup: &VideoSetup) -> Result<(), i32> {
+            Ok(())
+        }
+        fn submit(&mut self, _frame: &Frame) -> DecodeStatus {
+            DecodeStatus::Ok
+        }
+        fn cleanup(&mut self) {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+    }
+
+    struct ReleaseGuard(Option<mpsc::Sender<()>>);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let host = start_host(None);
+    let record = Arc::new(Mutex::new(Record::default()));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_guard = ReleaseGuard(Some(release_tx));
+    let session = Session::start(
+        &HostInfo {
+            address: "127.0.0.1".into(),
+            app_version: "7.1.431.-1".into(),
+            rtsp_session_url: Some(format!("rtsp://127.0.0.1:{}", host.rtsp_port)),
+            server_codec_mode_support: SCM_H264,
+        },
+        SessionConfig {
+            stream: StreamConfig {
+                width: 1280,
+                height: 720,
+                fps: 60,
+                packet_size: PACKET_SIZE as i32,
+                remote_input_aes_key: KEY,
+                supported_video_formats: VIDEO_FORMAT_H264,
+                ..Default::default()
+            },
+            location: Location::Local,
+            ..Default::default()
+        },
+        Box::new(BlockingCleanupDecoder {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        }),
+        Box::new(Recorder {
+            record: record.clone(),
+            need_idr_at: None,
+        }),
+        Arc::new(Recorder {
+            record: record.clone(),
+            need_idr_at: None,
+        }),
+        &Interrupt::default(),
+    )
+    .unwrap();
+
+    let stopper = thread::spawn(move || session.stop());
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("decoder cleanup should start during session.stop()");
+    // While video decoder cleanup is still blocked, the host must already observe ENet disconnect.
+    until("host disconnect before decoder cleanup returns", || {
+        host.control_disconnected.load(Ordering::SeqCst)
+    });
+    drop(release_guard);
+    stopper.join().unwrap();
+}
+
 /// Vibepollo and Apollo hosts run their video thread for an input-only session too and end it
 /// when no video ping arrives within ten seconds.
 #[test]

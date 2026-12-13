@@ -306,3 +306,53 @@ fn screenshot_retention_keeps_the_newest_and_trims_oldest_first() {
     assert!(screenshots_to_trim(vec![shot(1, 1), shot(0, 1)]).is_empty());
     assert!(screenshots_to_trim(Vec::new()).is_empty());
 }
+
+#[test]
+fn exclusive_fullscreen_mode_selection_matches_physical_pixels_for_hidpi() {
+    let mode = |w, h, pixel_density, refresh_rate| FullscreenModeCandidate {
+        w,
+        h,
+        pixel_density,
+        refresh_rate,
+    };
+
+    // macOS BetterDisplay HiDPI 2240x1260@2x (4480x2520 backing) covers a 2560x1440 stream
+    // even though logical points 2240x1260 < 2560x1440 (nightjar#355).
+    let hidpi_only = [
+        mode(1920, 1080, 1.0, 240.0),
+        mode(2240, 1260, 2.0, 240.0),
+    ];
+    assert_eq!(
+        pick_exclusive_fullscreen_mode(&hidpi_only, 2560, 1440, 240.0, Some(2.0)),
+        Some(1)
+    );
+
+    // Exact backing-pixel match at Retina 2x (1280x720@2x = 2560x1440) beats oversized modes
+    // and preserves preferred desktop density when tied with 2560x1440@1x.
+    let mixed = [
+        mode(2560, 1440, 1.0, 120.0),
+        mode(2560, 1440, 1.0, 240.0),
+        mode(1280, 720, 2.0, 240.0),
+        mode(2240, 1260, 2.0, 240.0),
+    ];
+    assert_eq!(
+        pick_exclusive_fullscreen_mode(&mixed, 2560, 1440, 240.0, Some(2.0)),
+        Some(2)
+    );
+    assert_eq!(
+        pick_exclusive_fullscreen_mode(&mixed, 2560, 1440, 240.0, Some(1.0)),
+        Some(1)
+    );
+    // Refresh rate matching picks 120 Hz over 240 Hz when 120 Hz is requested.
+    assert_eq!(
+        pick_exclusive_fullscreen_mode(&mixed, 2560, 1440, 120.0, Some(1.0)),
+        Some(0)
+    );
+
+    // No mode covers the requested pixels: returns None so caller falls back to borderless.
+    let smaller = [mode(1920, 1080, 1.0, 120.0)];
+    assert_eq!(
+        pick_exclusive_fullscreen_mode(&smaller, 2560, 1440, 120.0, None),
+        None
+    );
+}

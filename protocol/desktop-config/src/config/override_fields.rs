@@ -129,6 +129,7 @@ settings_fields!(
     plain mic_input_device,
     plain network_grace_ms,
     plain usb_auto,
+    plain usb_ignored,
     plain second_screen_width,
     plain second_screen_height,
     plain host_display,

@@ -259,6 +259,247 @@ pub fn fullscreen_spaces_on() -> bool {
     FULLSCREEN_SPACES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Candidate display mode for density-aware exclusive fullscreen matching.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FullscreenModeCandidate {
+    pub w: i32,
+    pub h: i32,
+    pub pixel_density: f32,
+    pub refresh_rate: f32,
+}
+
+impl FullscreenModeCandidate {
+    /// Physical backing pixels (`w * pixel_density`, `h * pixel_density`).
+    pub fn backing_pixels(self) -> (i32, i32) {
+        let density = if self.pixel_density.is_finite() && self.pixel_density > 0.0 {
+            self.pixel_density
+        } else {
+            1.0
+        };
+        (
+            (self.w.max(0) as f32 * density).round() as i32,
+            (self.h.max(0) as f32 * density).round() as i32,
+        )
+    }
+}
+
+/// Selects the best exclusive fullscreen mode index for a stream of physical pixel size
+/// `(target_w_px, target_h_px)` at `target_refresh_hz`.
+///
+/// Unlike `SDL_GetClosestFullscreenDisplayMode` — which compares requested dimensions against
+/// logical point dimensions (`mode.w`, `mode.h`) and rejects HiDPI modes like macOS Retina or
+/// BetterDisplay `2240x1260@2x` for a `2560x1440` stream (nightjar#355) — this matches in
+/// physical backing pixels while preferring exact matches, meeting the target refresh rate,
+/// and preserving the current desktop density on ties.
+pub fn pick_exclusive_fullscreen_mode(
+    modes: &[FullscreenModeCandidate],
+    target_w_px: i32,
+    target_h_px: i32,
+    target_refresh_hz: f32,
+    preferred_density: Option<f32>,
+) -> Option<usize> {
+    if target_w_px <= 0 || target_h_px <= 0 {
+        return None;
+    }
+    let want_hz = if target_refresh_hz.is_finite() && target_refresh_hz > 0.0 {
+        target_refresh_hz
+    } else {
+        0.0
+    };
+    let pref_density = preferred_density.filter(|d| d.is_finite() && *d > 0.0);
+
+    modes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, mode)| {
+            let (px_w, px_h) = mode.backing_pixels();
+            if px_w < target_w_px || px_h < target_h_px {
+                return None;
+            }
+            let exact_px = u8::from(px_w != target_w_px || px_h != target_h_px);
+            let excess_px = (px_w - target_w_px) as i64 + (px_h - target_h_px) as i64;
+            let hz = if mode.refresh_rate.is_finite() && mode.refresh_rate > 0.0 {
+                mode.refresh_rate
+            } else {
+                0.0
+            };
+            let below_target_hz = u8::from(want_hz > 0.0 && hz + 0.5 < want_hz);
+            let hz_delta_chz = if want_hz > 0.0 {
+                ((hz - want_hz).abs() * 100.0).round() as i64
+            } else {
+                0
+            };
+            let density = if mode.pixel_density.is_finite() && mode.pixel_density > 0.0 {
+                mode.pixel_density
+            } else {
+                1.0
+            };
+            let density_delta = match pref_density {
+                Some(pref) => ((density - pref).abs() * 100.0).round() as i64,
+                None => ((density - 1.0).abs() * 100.0).round() as i64,
+            };
+            Some((
+                (exact_px, excess_px, below_target_hz, hz_delta_chz, density_delta, idx),
+                idx,
+            ))
+        })
+        .min_by_key(|(key, _)| *key)
+        .map(|(_, idx)| idx)
+}
+
+fn sdl_error_text() -> String {
+    // SAFETY: SDL_GetError returns a valid static/thread-local C string.
+    unsafe {
+        let ptr = SDL_GetError();
+        if ptr.is_null() {
+            "unknown SDL error".to_owned()
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// Applies exclusive fullscreen with density-aware mode selection, falling back to borderless
+/// fullscreen if no suitable mode exists or if `SDL_SetWindowFullscreenMode` fails.
+///
+/// # Safety
+/// Must be called on the main thread with a live `window`.
+pub unsafe fn enter_exclusive_fullscreen(
+    window: *mut SDL_Window,
+    target_w_px: i32,
+    target_h_px: i32,
+    target_refresh_hz: f32,
+) {
+    // SAFETY: caller guarantees `window` is live on the main thread.
+    unsafe {
+        let id = SDL_GetDisplayForWindow(window);
+        let preferred_density = SDL_GetCurrentDisplayMode(id)
+            .as_ref()
+            .map(|m| m.pixel_density);
+        let mut count = 0;
+        let list = SDL_GetFullscreenDisplayModes(id, &mut count);
+        let mut applied_exclusive = false;
+        if !list.is_null() && count > 0 {
+            let mut mode_ptrs: Vec<*const SDL_DisplayMode> = Vec::with_capacity(count as usize);
+            let mut candidates: Vec<FullscreenModeCandidate> = Vec::with_capacity(count as usize);
+            for i in 0..count as usize {
+                let ptr = *list.add(i);
+                if let Some(m) = ptr.as_ref() {
+                    mode_ptrs.push(ptr);
+                    candidates.push(FullscreenModeCandidate {
+                        w: m.w,
+                        h: m.h,
+                        pixel_density: m.pixel_density,
+                        refresh_rate: m.refresh_rate,
+                    });
+                }
+            }
+            if let Some(idx) = pick_exclusive_fullscreen_mode(
+                &candidates,
+                target_w_px,
+                target_h_px,
+                target_refresh_hz,
+                preferred_density,
+            ) {
+                let chosen_ptr = mode_ptrs[idx];
+                let chosen = &candidates[idx];
+                if SDL_SetWindowFullscreenMode(window, chosen_ptr) {
+                    applied_exclusive = true;
+                } else {
+                    eprintln!(
+                        "nightjar: SDL_SetWindowFullscreenMode({}x{}@{:.2}x {:.2}Hz) failed: {}; falling back to borderless",
+                        chosen.w,
+                        chosen.h,
+                        chosen.pixel_density,
+                        chosen.refresh_rate,
+                        sdl_error_text()
+                    );
+                }
+            }
+            SDL_free(list.cast());
+        } else if !list.is_null() {
+            SDL_free(list.cast());
+        }
+        if !applied_exclusive && !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
+            eprintln!(
+                "nightjar: SDL_SetWindowFullscreenMode(borderless) failed: {}",
+                sdl_error_text()
+            );
+        }
+        let entered = SDL_SetWindowFullscreen(window, true);
+        if !entered {
+            eprintln!(
+                "nightjar: SDL_SetWindowFullscreen(true) failed: {}",
+                sdl_error_text()
+            );
+        }
+        let synced = entered && SDL_SyncWindow(window);
+        if entered && !synced {
+            eprintln!(
+                "nightjar: SDL_SyncWindow after exclusive fullscreen failed: {}",
+                sdl_error_text()
+            );
+        }
+        let is_fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+        if applied_exclusive && (!entered || !synced || !is_fullscreen) {
+            eprintln!("nightjar: exclusive fullscreen did not stick; retrying borderless fullscreen");
+            if !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
+                eprintln!(
+                    "nightjar: SDL_SetWindowFullscreenMode(borderless) failed: {}",
+                    sdl_error_text()
+                );
+            }
+            if !SDL_SetWindowFullscreen(window, true) {
+                eprintln!(
+                    "nightjar: borderless fallback SDL_SetWindowFullscreen(true) failed: {}",
+                    sdl_error_text()
+                );
+            } else if !SDL_SyncWindow(window) {
+                eprintln!(
+                    "nightjar: borderless fallback SDL_SyncWindow failed: {}",
+                    sdl_error_text()
+                );
+            }
+        }
+    }
+}
+
+/// Applies borderless fullscreen (or exits fullscreen when `fullscreen` is false) and logs any
+/// SDL transition failure instead of ignoring return values.
+///
+/// # Safety
+/// Must be called on the main thread with a live `window`.
+pub unsafe fn set_window_fullscreen(window: *mut SDL_Window, fullscreen: bool) {
+    // SAFETY: caller guarantees `window` is live on the main thread.
+    unsafe {
+        if !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
+            eprintln!(
+                "nightjar: SDL_SetWindowFullscreenMode(null) failed: {}",
+                sdl_error_text()
+            );
+        }
+        if !SDL_SetWindowFullscreen(window, fullscreen) {
+            eprintln!(
+                "nightjar: SDL_SetWindowFullscreen({fullscreen}) failed: {}",
+                sdl_error_text()
+            );
+        }
+    }
+}
+
+/// Synchronizes pending window-state changes, logging if SDL reports failure.
+///
+/// # Safety
+/// Must be called on the main thread with a live `window`.
+pub unsafe fn sync_window(window: *mut SDL_Window) {
+    // SAFETY: caller guarantees `window` is live on the main thread.
+    unsafe {
+        if !SDL_SyncWindow(window) {
+            eprintln!("nightjar: SDL_SyncWindow failed: {}", sdl_error_text());
+        }
+    }
+}
+
 /// While streaming, Alt+F4 goes to the PC's game instead of closing Nightjar, as in Moonlight
 /// (and V+): the stream's own quit shortcut and the window's close button still end it.
 pub fn alt_f4_to_host(streaming: bool) {

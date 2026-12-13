@@ -431,11 +431,18 @@ impl Host {
         if !native.capabilities.features.iter().any(|f| f == action.feature()) {
             return None;
         }
-        Some(if native.files.restart_shutdown {
-            Ok(())
-        } else {
-            Err(PC_POWER_NOT_ALLOWED)
-        })
+        match action {
+            PcPower::Hibernate => Some(if native.files.sleep {
+                Ok(())
+            } else {
+                Err(SLEEP_NOT_ALLOWED)
+            }),
+            PcPower::Restart | PcPower::ShutDown => Some(if native.files.restart_shutdown {
+                Ok(())
+            } else {
+                Err(PC_POWER_NOT_ALLOWED)
+            }),
+        }
     }
 
     pub fn pair_another_option(&self) -> Option<Result<(), &'static str>> {

@@ -10,20 +10,24 @@ public final class NativePcPower {
     /** The native features that offer them. */
     public static final String FEATURE_RESTART = "power.restart";
     public static final String FEATURE_SHUTDOWN = "power.shutdown";
+    public static final String FEATURE_HIBERNATE = "power.hibernate";
     public static final String FEATURE_UPDATE = "update";
 
     private NativePcPower() {
     }
 
-    /** What the person asks the PC to do, with the JNI op that does it. */
+    /** What the person asks the PC to do, with the JNI op and code that do it. */
     public enum Action {
-        RESTART("pc_power.restart"),
-        SHUT_DOWN("pc_power.shutdown");
+        RESTART("pc_power.restart", 0),
+        SHUT_DOWN("pc_power.shutdown", 1),
+        HIBERNATE("pc_power.hibernate", 2);
 
         final String op;
+        public final int code;
 
-        Action(String op) {
+        Action(String op, int code) {
             this.op = op;
+            this.code = code;
         }
     }
 
@@ -33,6 +37,8 @@ public final class NativePcPower {
         public final String restartReason;
         public final boolean shutdownAvailable;
         public final String shutdownReason;
+        public final boolean hibernateAvailable;
+        public final String hibernateReason;
         /** Null when the host handed out none. */
         public final String token;
         /** A wired wake target is ready; without it a PC that is off may not wake again. */
@@ -48,10 +54,13 @@ public final class NativePcPower {
         Offer(Json.Obj json) {
             Json.Obj restart = json.optObject("restart");
             Json.Obj shutdown = json.optObject("shutdown");
+            Json.Obj hibernate = json.optObject("hibernate");
             restartAvailable = restart != null && restart.optBoolean("available");
             restartReason = text(restart, "reason");
             shutdownAvailable = shutdown != null && shutdown.optBoolean("available");
             shutdownReason = text(shutdown, "reason");
+            hibernateAvailable = hibernate != null && hibernate.optBoolean("available");
+            hibernateReason = text(hibernate, "reason");
             token = text(json, "token");
             wakeFromOff = json.optBoolean("wake_from_off");
             String refusal = text(json, "last_refusal");
@@ -61,12 +70,23 @@ public final class NativePcPower {
 
         /** The token to confirm {@code action} with; null when the host says it can't run now. */
         public String tokenFor(Action action) {
-            return (action == Action.RESTART ? restartAvailable : shutdownAvailable) ? token : null;
+            boolean available;
+            switch (action) {
+                case RESTART: available = restartAvailable; break;
+                case HIBERNATE: available = hibernateAvailable; break;
+                default: available = shutdownAvailable; break;
+            }
+            return available ? token : null;
         }
 
         /** The host's words for why {@code action} can't run, or "" when it gave none. */
         public String reason(Action action) {
-            String reason = action == Action.RESTART ? restartReason : shutdownReason;
+            String reason;
+            switch (action) {
+                case RESTART: reason = restartReason; break;
+                case HIBERNATE: reason = hibernateReason; break;
+                default: reason = shutdownReason; break;
+            }
             return reason == null ? "" : reason;
         }
     }

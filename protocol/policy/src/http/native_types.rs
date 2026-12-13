@@ -94,6 +94,9 @@ pub struct FilePermissions {
     /// The device may restart and shut down the PC (its own grant on the host).
     #[serde(default, deserialize_with = "bool_or_false")]
     pub restart_shutdown: bool,
+    /// The device may put the PC to sleep or hibernate it (`allow_sleep` on the host).
+    #[serde(default, deserialize_with = "bool_or_false")]
+    pub sleep: bool,
     /// The device may approve new devices, and nothing else (its own grant on the host).
     #[serde(default, deserialize_with = "bool_or_false")]
     pub pairing_approve: bool,
@@ -212,6 +215,7 @@ impl<'de> Deserialize<'de> for NativeCapabilities {
                 "shared_folders",
                 "coop_join",
                 "restart_shutdown",
+                "sleep",
                 "pairing_approve",
             ] {
                 if perms.get(key).is_some_and(|v| !v.is_boolean()) {

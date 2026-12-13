@@ -95,6 +95,9 @@ pub mod feature {
     pub const POWER_RESTART: &str = "power.restart";
     /// `GET /power` and `POST /power/shutdown` answer.
     pub const POWER_SHUTDOWN: &str = "power.shutdown";
+    /// `GET /power` and `POST /power/hibernate` answer, while full hibernation
+    /// (S4 with a full hibernation file) is enabled on this PC.
+    pub const POWER_HIBERNATE: &str = "power.hibernate";
     /// `GET /update` and `POST /update/install` answer: the host installs
     /// its own updates.
     pub const UPDATE: &str = "update";

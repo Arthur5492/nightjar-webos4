@@ -28,10 +28,13 @@ mod kernel;
 pub mod linux;
 
 use descriptors::{guessed_speed, interface_count};
-pub use descriptors::{bus_and_device, speed_of_megabits, Configuration, Descriptors, Interface};
+pub use descriptors::{
+    bus_and_device, parse_sysfs_configuration, speed_of_megabits, Configuration, Descriptors,
+    Interface,
+};
 pub use kernel::{
     frames_of, Errno, IsoFrame, Kernel, Ready, Urb, UrbBox, EAGAIN, EBUSY, EINTR, EINVAL, ENODEV,
-    URB_BULK, URB_CONTROL, URB_INTERRUPT, URB_ISO, URB_ISO_ASAP, URB_SHORT_NOT_OK,
+    EPIPE, URB_BULK, URB_CONTROL, URB_INTERRUPT, URB_ISO, URB_ISO_ASAP, URB_SHORT_NOT_OK,
     URB_ZERO_PACKET,
 };
 
@@ -283,9 +286,20 @@ impl<K: Kernel> UsbfsDevice<K> {
             .map_err(|e| format!("its descriptors did not read: {e}"))?;
         let descriptors =
             Descriptors::parse(&raw).map_err(|e| format!("its descriptors are broken: {e}"))?;
-        let configuration = kernel
-            .configuration()
-            .map_err(|e| format!("its configuration did not read: {e}"))?;
+        let configuration = match kernel.configuration() {
+            Ok(configuration) => configuration,
+            Err(EPIPE)
+                if descriptors.configurations.len() == 1
+                    && descriptors.configurations[0].value != 0 =>
+            {
+                let sole = descriptors.configurations[0].value;
+                super::warn(&format!(
+                    "USB: {path} stalled GET_CONFIGURATION ({EPIPE}); taking its sole configuration {sole} from its descriptors"
+                ));
+                sole
+            }
+            Err(e) => return Err(format!("its configuration did not read: {e}")),
+        };
         let speed = match kernel.speed() {
             Ok(speed) if speed != 0 => speed,
             unknown => {
@@ -414,11 +428,23 @@ impl<K: Kernel> UsbfsDevice<K> {
     }
 }
 
-/// Returns whether an EP0 control request is handled via a kernel ioctl (`SET_CONFIGURATION`,
-/// `SET_INTERFACE`, `CLEAR_FEATURE(ENDPOINT_HALT)`, or `SET_FEATURE(PORT_RESET)`).
+/// Returns whether an EP0 control request is handled locally: standard `GET_CONFIGURATION`
+/// (answered from authoritative tracked state so dongles whose firmware stalls EP0 never break
+/// host enumeration even when sysfs supplied the initial value), or a state-changing kernel ioctl
+/// (`SET_CONFIGURATION`, `SET_INTERFACE`, `CLEAR_FEATURE(ENDPOINT_HALT)`, or `SET_FEATURE(PORT_RESET)`).
 fn is_intercepted(transfer: &Transfer) -> bool {
     let setup = transfer.setup;
     let value = u16::from_le_bytes([setup[2], setup[3]]);
+    let index = u16::from_le_bytes([setup[4], setup[5]]);
+    if setup[0] == 0x80
+        && setup[1] == 8
+        && value == 0
+        && index == 0
+        && transfer.direction == Direction::In
+        && transfer.length >= 1
+    {
+        return true;
+    }
     matches!(
         (setup[0], setup[1], value),
         (0x00, 9, _) | (0x01, 11, _) | (0x02, 1, 0) | (0x23, 3, 4)
@@ -426,12 +452,25 @@ fn is_intercepted(transfer: &Transfer) -> bool {
 }
 
 impl<K: Kernel> Inner<K> {
-    /// A standard request that changes the kernel's state, run through its ioctl; None for
-    /// any other, which goes to the device.
+    /// A standard request handled locally (`GET_CONFIGURATION` from tracked state, or a
+    /// state-changing kernel ioctl); None for any other, which goes to the device.
     fn intercept(&self, transfer: &Transfer) -> Option<Reply> {
         let setup = transfer.setup;
         let value = u16::from_le_bytes([setup[2], setup[3]]);
         let index = u16::from_le_bytes([setup[4], setup[5]]);
+        if setup[0] == 0x80
+            && setup[1] == 8
+            && value == 0
+            && index == 0
+            && transfer.direction == Direction::In
+            && transfer.length >= 1
+        {
+            let configuration = self.state().device.configuration;
+            return Some(Reply {
+                data: vec![configuration],
+                ..Reply::default()
+            });
+        }
         let result = match (setup[0], setup[1]) {
             // SET_CONFIGURATION.
             (0x00, 9) => self.set_configuration(value as u8),

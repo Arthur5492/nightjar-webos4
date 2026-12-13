@@ -405,6 +405,10 @@ impl Evidence {
                 self.shutdown_offered,
                 (!self.restart_shutdown_permission).then_some(Reason::RestartShutdownPermission),
             ),
+            Feature::PcHibernate => self.native_feature(
+                self.hibernate_offered,
+                (!self.native_sleep_permission).then_some(Reason::SleepPermission),
+            ),
             Feature::HostUpdate => self.native_feature(self.update_offered, None),
             Feature::PairingApprove => self.native_feature(
                 self.pairing_offered,

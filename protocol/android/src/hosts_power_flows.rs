@@ -427,6 +427,7 @@ impl PcPowerHost for FlowBridge<'_, '_> {
         let op = match action {
             PcPower::Restart => "pc_power.restart",
             PcPower::ShutDown => "pc_power.shutdown",
+            PcPower::Hibernate => "pc_power.hibernate",
         };
         let _ = self.call_raw(op, token)?;
         Ok(())
@@ -536,24 +537,31 @@ fn pc_power_err_json(bridge: &FlowBridge<'_, '_>, err: PcPowerFailure) -> Value 
     }
 }
 
+fn pc_power_from_code(action_code: jint) -> Option<PcPower> {
+    match action_code {
+        0 => Some(PcPower::Restart),
+        1 => Some(PcPower::ShutDown),
+        2 => Some(PcPower::Hibernate),
+        _ => None,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostFlowPcPowerOffer(
     env: JNIEnv,
     _: JClass,
     transport: JObject,
-    is_restart: jboolean,
+    action_code: jint,
 ) -> jstring {
     let bridge = FlowBridge::new(env, &transport, None, None);
-    let action = if is_restart != 0 {
-        PcPower::Restart
-    } else {
-        PcPower::ShutDown
-    };
-    let out = match pc_power_token(&bridge, action) {
-        Ok((token, _, wake_from_off)) => {
-            json!({"outcome": "token", "token": token, "wake_from_off": wake_from_off})
-        }
-        Err(err) => pc_power_err_json(&bridge, err),
+    let out = match pc_power_from_code(action_code) {
+        Some(action) => match pc_power_token(&bridge, action) {
+            Ok((token, _, wake_from_off)) => {
+                json!({"outcome": "token", "token": token, "wake_from_off": wake_from_off})
+            }
+            Err(err) => pc_power_err_json(&bridge, err),
+        },
+        None => json!({"outcome": "refused", "message": "Unknown PC power action."}),
     };
     let env = bridge.env.borrow();
     new_jstring(&env, &out.to_string())
@@ -565,7 +573,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostFlow
     mut env: JNIEnv,
     _: JClass,
     transport: JObject,
-    is_restart: jboolean,
+    action_code: jint,
     token: JString,
     mono_start_ms: jlong,
     wall_start_ms: jlong,
@@ -576,10 +584,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostFlow
 ) {
     let tok = jstr(&mut env, &token).unwrap_or_default();
     let bridge = FlowBridge::new(env, &transport, Some(&sleeper), Some(&listener));
-    let action = if is_restart != 0 {
-        PcPower::Restart
-    } else {
-        PcPower::ShutDown
+    let Some(action) = pc_power_from_code(action_code) else {
+        bridge.emit_step(&json!({"outcome": "refused", "message": "Unknown PC power action."}));
+        return;
     };
     let stamp = TokenStamp {
         mono_ms: mono_start_ms.max(0) as u64,
