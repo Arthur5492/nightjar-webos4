@@ -2345,7 +2345,10 @@ impl<'a> App<'a> {
                 self.running = Some(*running);
                 self.sync_stream_input_mode();
                 nightjar_desktop_ui::theme::set_over_video(&self.egui, true);
-                let hint = stream_controls_hint(self.pads.count(), self.stream_capture_system_keys);
+                // The hint names Start + Back, so only where that is the chosen combo.
+                let start_back = self.pads.menu == nightjar_desktop_config::shortcuts::stream_controls_mask();
+                let pads = if start_back { self.pads.count() } else { 0 };
+                let hint = stream_controls_hint(pads, self.stream_capture_system_keys);
                 self.overlay.toast = Some((hint.to_owned(), Instant::now()));
                 self.dirty = true;
                 // Replay any control events that arrived before `StreamStarted` landed on the UI thread.
