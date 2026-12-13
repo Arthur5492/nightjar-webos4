@@ -210,6 +210,7 @@ impl Listener for EventListener {
     }
 
     fn connection_terminated(&self, error: i32) {
+        logf!("stream ended by the PC or the connection ({error}): {}", termination_text(error));
         send_event(
             &self.events,
             Event::StreamEnded {
