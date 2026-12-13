@@ -337,6 +337,50 @@ public class GameTvDisplayCompatibilityTest {
     }
 
     @Test
+    public void rememberedTargetRequiresADirectCallbackListenerAndMatchesTheStream() {
+        Game game = connecting();
+        MediaCodecDecoderRenderer renderer = game.decoderRenderer;
+        ReflectionHelpers.setField(renderer, "activeDecoderName", "c2.test.hevc");
+        assertNull(renderer.directCompositorTarget());
+        Object session = ReflectionHelpers.getField(renderer, "session");
+        ReflectionHelpers.setField(session, "frameRenderedListenerSet", true);
+        String hevc = renderer.directCompositorTarget();
+        assertNotNull(hevc);
+        ReflectionHelpers.setField(renderer, "initialWidth", 1920);
+        assertNotEquals(hevc, renderer.directCompositorTarget());
+        String fullHd = renderer.directCompositorTarget();
+        ReflectionHelpers.setField(renderer, "activeDecoderName", "c2.test.avc");
+        assertNotEquals(fullHd, renderer.directCompositorTarget());
+        ReflectionHelpers.setField(renderer, "streamFrameRateMilliHz", 120000);
+        ReflectionHelpers.setField(renderer, "vsyncIntervalNs", 16_666_667L);
+        assertNull("above display refresh", renderer.directCompositorTarget());
+    }
+
+    @Test
+    public void failedRememberedLayerClearsItsRecordAndLeavesTheNormalFirstAttemptAvailable() {
+        Game game = connecting();
+        game.streamView.initializeSurface(false);
+        game.surfaceCreated = true;
+        game.tombstonePrefs = game.getSharedPreferences("DecoderTombstone", 0);
+        start(game);
+        long now = System.currentTimeMillis();
+        TvCompositorHistory.recordRecovery(game.tombstonePrefs, "target", now - 2);
+        TvCompositorHistory.recordRecovery(game.tombstonePrefs, "target", now - 1);
+        assertTrue(TvCompositorHistory.proven(game.tombstonePrefs, "target", now));
+        // An unattached SurfaceView cannot sustain a transparent child layer.
+        game.videoOutput.setAutoCompositorKeepalive(true);
+        GameVideoRefresh refresh = game.videoOutput.refresh;
+        ReflectionHelpers.setField(refresh, "callbackProbeTarget", "target");
+        ReflectionHelpers.setField(refresh, "rememberedProbe", true);
+        ReflectionHelpers.callInstanceMethod(refresh, "checkCompositorWatch");
+        assertFalse(TvCompositorHistory.proven(game.tombstonePrefs, "target", now));
+        assertNull(game.videoOutput.compositorHeartbeat);
+        game.videoOutput.setAutoCompositorKeepalive(true);
+        assertFalse(game.videoOutput.autoCompositorViewFallback);
+        game.videoOutput.clearAutoCompositorKeepalive();
+    }
+
+    @Test
     @SuppressWarnings({"unchecked", "rawtypes"})
     public void stopThenSecondKeepOnEscalatesFromSurfaceControlTo100MsViewBlack() throws Exception {
         Game game = connecting();
