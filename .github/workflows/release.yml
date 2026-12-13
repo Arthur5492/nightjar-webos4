@@ -26,6 +26,10 @@ on:
         description: Build and verify only; publish nothing
         type: boolean
         default: true
+      refresh_repositories:
+        description: Only refresh the webOS, Flatpak and Homebrew feeds from the latest public stable release (main only)
+        type: boolean
+        default: false
       allow_incomplete:
         description: Allow publishing a stable release even if a continue-on-error platform (macOS universal, iOS) is missing
         type: boolean
@@ -44,6 +48,8 @@ defaults:
 
 jobs:
   preflight:
+    # A feed refresh skips all application builds, package signing and release publication.
+    if: ${{ !inputs.refresh_repositories }}
     # Seconds, not an hour: a tag that does not match versionName fails here, before the
     # desktop builds start. The release job checks it again next to the signing steps.
     # For stable tags (non-prerelease, never dry_run and never RCs), also checks whether a
@@ -2006,7 +2012,12 @@ jobs:
     # event, so call play.yml directly once a non-prerelease release is published here.
     # Draft releases stay drafts until published manually, which triggers play.yml itself.
     needs: [preflight, release]
-    if: ${{ github.ref_type == 'tag' && !inputs.dry_run && !contains(needs.preflight.outputs.version, '-') && needs.release.outputs.published == 'true' }}
+    # A promotion deliberately skips the original build jobs. The implicit success()
+    # includes those ancestors, so check the direct dependencies here and on pages-repos.
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success' && needs.release.result == 'success' &&
+        github.ref_type == 'tag' && !inputs.dry_run && !contains(needs.preflight.outputs.version, '-') &&
+        needs.release.outputs.published == 'true' }}
     uses: ./.github/workflows/play.yml
     with:
       tag: ${{ github.ref_name }}
@@ -2017,8 +2028,14 @@ jobs:
     # the GitHub Pages Flatpak OSTree repository (flatpak/repo/ + nightjar.flatpakref/.flatpakrepo)
     # for SteamOS Discover / `flatpak update` auto-updates, and the Homebrew Cask definition
     # (Casks/nightjar.rb) for a self-hosted tap. Runs on dry runs too so packaging scripts stay
-    # verified; only stable, published tag releases push to gh-pages.
+    # verified. Manual recovery on main uses the latest published stable release.
     needs: [preflight, release]
+    if: >-
+      ${{ !cancelled() && (
+        (needs.preflight.result == 'success' && needs.release.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+          inputs.refresh_repositories && needs.preflight.result == 'skipped' && needs.release.result == 'skipped')
+      ) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -2031,25 +2048,52 @@ jobs:
       EXPECTED_WINDOWS_SIGNED: ${{ vars.CERTUM_SIGNING == 'true' }}
       EXPECTED_CERT_SHA256: 312ed322c7c29d1aec4fae4a3979ebcb557af44d821d7f4746c0968548eb630b
       GITHUB_WORKFLOW_SHA: ${{ github.workflow_sha }}
-      PUBLISH_PAGES: ${{ github.ref_type == 'tag' && !inputs.dry_run && !contains(needs.preflight.outputs.version, '-') && needs.release.outputs.published == 'true' }}
+      PUBLISH_PAGES: >-
+        ${{ !inputs.dry_run && (inputs.refresh_repositories ||
+          (github.ref_type == 'tag' && !contains(needs.preflight.outputs.version, '-') && needs.release.outputs.published == 'true')) }}
       PAGES_BASE_URL: https://ramazankara.github.io/nightjar
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Fetch and verify the latest published packages for a feed refresh
+        if: inputs.refresh_repositories
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view --json tagName,isDraft,isPrerelease,assets > release.json
+          tag=$(jq -er 'select(.isDraft == false and .isPrerelease == false) | .tagName' release.json)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${tag#v}
+          mkdir webos linux macos
+          sums="SHA256SUMS-$version.txt"
+          gh release download "$tag" -p "$sums"
+          for target in "webos/com.butterpollo.nightjar_${version}_arm.ipk" \
+                        "linux/nightjar-desktop-$version-x86_64.flatpak" \
+                        "linux/nightjar-desktop-$version-aarch64.flatpak" \
+                        "macos/nightjar-desktop-$version-macos-universal.dmg"; do
+            name=${target##*/}
+            expected=$(jq -er --arg name "$name" '.assets[] | select(.name == $name and .state == "uploaded") | .digest' release.json)
+            gh release download "$tag" -p "$name" -D "${target%/*}"
+            actual=$(sha256sum "$target" | cut -d' ' -f1)
+            test "$expected" = "sha256:$actual"
+            grep -Fxq "$actual  $name" "$sums"
+            echo "Verified $name"
+          done
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Fetch the webOS package
-        if: needs.preflight.outputs.promote_run == ''
+        if: ${{ !inputs.refresh_repositories && needs.preflight.outputs.promote_run == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: webos-release
           path: webos
       - name: Fetch the Linux desktop packages
-        if: needs.preflight.outputs.promote_run == ''
+        if: ${{ !inputs.refresh_repositories && needs.preflight.outputs.promote_run == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: desktop-linux-*
           path: linux
           merge-multiple: true
       - name: Fetch the macOS desktop packages
-        if: needs.preflight.outputs.promote_run == ''
+        if: ${{ !inputs.refresh_repositories && needs.preflight.outputs.promote_run == '' }}
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2234,6 +2278,11 @@ jobs:
           name: homebrew-cask
           path: homebrew/Casks/nightjar.rb
           if-no-files-found: error
+      - name: Check that the release is still current before refreshing feeds
+        if: inputs.refresh_repositories && env.PUBLISH_PAGES == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh release view --json tagName --jq .tagName)" = "v$VERSION"
       - name: Publish Homebrew Cask to RamazanKara/homebrew-tap
         if: ${{ env.PUBLISH_PAGES == 'true' && steps.homebrew.outputs.generated == 'true' }}
         env:
