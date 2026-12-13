@@ -681,7 +681,7 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 mod platform {
     use super::*;
 
@@ -702,7 +702,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(windows, target_os = "ios")))]
+#[cfg(not(any(windows, target_os = "ios", target_os = "tvos")))]
 mod platform {
     use super::*;
     use sdl3_sys::everything::*;

@@ -311,15 +311,15 @@ impl Streaming {
                 .with_host_frame_times(false),
             texture: VideoTexture::new(connecting.settings.upscaling == config::Upscaling::Bilinear, hdr_stream),
             upscaler: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             metalfx: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             metalfx_blocked: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             macos_display_link: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             macos_display_link_probed: false,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             _macos_activity: macos_activity::LatencyActivity::begin(),
             #[cfg(windows)]
             enhancer: None,
@@ -579,12 +579,12 @@ impl Streaming {
         self.taken_frames.clear();
         clear_shared_pictures(&self.shared);
         self.upscaler = None;
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             self.metalfx = None;
             self._macos_activity = None;
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let ui_win = crate::ios_bridge::uikit_window(window);
             crate::ios_bridge::stop_haptics();
@@ -687,7 +687,7 @@ impl Streaming {
     /// Advances mobile touch momentum, Audio-to-Haptics DSP -> CoreHaptics, CoreMotion gyro
     /// fallback, Apple Pencil double-taps, and CoreAudio route-change detection.
     pub fn tick_mobile(&mut self, window: *mut SDL_Window, pads: &mut Gamepads) {
-        if !cfg!(target_os = "ios") {
+        if !cfg!(any(target_os = "ios", target_os = "tvos")) {
             return;
         }
         let now_ms = self.started.elapsed().as_millis() as u64;
@@ -773,7 +773,7 @@ impl Streaming {
     pub fn resume_from_foreground(&mut self, window: *mut SDL_Window) {
         self.shared.background_muted.store(false, Ordering::Relaxed);
         self.mobile.resumed_at = Some(Instant::now());
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let with_mic = self.settings.microphone
                 && !self.microphone_muted

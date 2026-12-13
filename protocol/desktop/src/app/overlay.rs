@@ -360,6 +360,16 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         s.kms_overlay_hidden();
         return false;
     }
+    if s.menu_visible {
+        // The Control Center's rows name their keys only with a keyboard in hand, as the launcher's.
+        nightjar_desktop_ui::menu_style::set_keys_named(&gui.ctx, overlay.input.names_keys());
+        // The tiles' buttons as the controllers in hand label them, none without one.
+        nightjar_desktop_ui::stream_menu::set_pad_style(
+            &gui.ctx,
+            (pads.connected_count() > 0)
+                .then(|| glyphs::Style::of_brands(pads.pads.iter().map(gamepad::Pad::brand))),
+        );
+    }
     // A stream started from the command line never drew the launcher, which loads these too.
     overlay.ensure_fonts(&gui.ctx, strings::current(), &s.facts.app_name, &s.facts.host_name);
     let zoom_key = (s.menu_visible, overlay.ui_zoom, overlay.control_center_scale);
@@ -376,7 +386,7 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
     } else if let Some(zoom) = overlay.cached_zoom_factor {
         s.mobile.ui_zoom_factor = zoom.max(0.1);
     }
-    let mobile_ctx = if cfg!(target_os = "ios") {
+    let mobile_ctx = if cfg!(any(target_os = "ios", target_os = "tvos")) {
         let zoom = overlay.cached_zoom_factor.unwrap_or_else(|| gui.ctx.zoom_factor());
         startup::mobile_context_with_info(window, zoom, overlay.cached_ios_info)
     } else {

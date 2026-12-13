@@ -100,11 +100,11 @@ fn sample_battery_percent() -> Option<u8> {
     {
         read_linux_battery_sysfs(std::path::Path::new("/sys/class/power_supply"))
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         crate::ios_bridge::battery_percent()
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "ios")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "ios", target_os = "tvos")))]
     {
         None
     }
@@ -208,8 +208,21 @@ pub fn statistics(stream: &str, m: &Measures) -> Vec<(String, String)> {
         ("Video".into(), format!("{} Mbps payload · {}% loss", value(m.video_mbps, 1), value(m.loss_percent, 2))),
     ];
     lines.extend(wire(m));
-    lines.push(("Network".into(), format!("{} ms RTT (±{} ms)", value(m.network_ms, 0), value(m.variance_ms, 0))));
-    lines.push(("Host processing".into(), format!("{} ms", value(m.host_ms, 1))));
+    lines.push((
+        "Network".into(),
+        format!(
+            "{} ms RTT (±{} ms)",
+            value(m.network_ms, 0),
+            value(m.variance_ms, 0)
+        ),
+    ));
+    // Only a PC that times its frames says it (Sunshine does; Wolf does not): no line of a dash.
+    if m.host_ms.is_some() {
+        lines.push((
+            "Host processing".into(),
+            format!("{} ms", value(m.host_ms, 1)),
+        ));
+    }
     if m.host_to_network_ms.is_some() {
         lines.push(("Host incl. send".into(), format!("{} ms", value(m.host_to_network_ms, 1))));
     }
@@ -424,7 +437,9 @@ mod tests {
         let empty = statistics("s", &Measures::default());
         assert_eq!(empty[0].1, "s", "no frame rate before one was received");
         assert_eq!(empty[3].1, "— ms RTT (±— ms)");
-        assert_eq!(empty.len(), 6);
+        // A PC that sends no frame timing (Wolf) gets no Host processing line of a dash.
+        assert!(empty.iter().all(|(label, _)| label != "Host processing"));
+        assert_eq!(empty.len(), 5);
     }
 
     #[test]

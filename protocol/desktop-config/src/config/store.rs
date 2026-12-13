@@ -162,11 +162,6 @@ fn back_up(path: &Path, suffix: &str) -> std::io::Result<()> {
     unreachable!("a free name")
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
-    write_private(path, text.as_bytes())
-}
-
 /// Writes `bytes` to `path` whole or not at all: a temporary file of its own name, synced to disk,
 /// then renamed over `path`, so neither a crash nor a second writer leaves half a file. On Unix only
 /// the user can read it (0600): the identity holds the client's private key, the PIN lock its hash.
@@ -204,19 +199,88 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
+/// Where a platform keeps copies of the config files its config directory can lose: tvOS keeps that
+/// directory in `Library/Caches`, which the system empties when storage runs low. Installed once at
+/// startup ([`set_backup`]); without one (every other platform) nothing is copied.
+#[derive(Clone, Copy)]
+pub struct Backup {
+    /// Keeps the bytes of the named file; false when they could not be kept.
+    pub save: fn(&str, &[u8]) -> bool,
+    /// The bytes last kept for the named file.
+    pub load: fn(&str) -> Option<Vec<u8>>,
+}
+
+static BACKUP: std::sync::OnceLock<Backup> = std::sync::OnceLock::new();
+
+/// Installs the platform's [`Backup`]. Call before [`Store::open`], which puts back missing files.
+pub fn set_backup(backup: Backup) {
+    let _ = BACKUP.set(backup);
+}
+
+/// The files worth keeping a copy of: the pairing identity, the PC list and what the player set up.
+/// Recents, window placement and the like are left to be rebuilt.
+pub const BACKED_UP_FILES: &[&str] = &[
+    "identity.json",
+    "hosts.json",
+    "settings.json",
+    "profiles.json",
+    "controllers.json",
+    "shortcuts.json",
+    HOTKEYS_FILE,
+];
+
+/// A copy larger than this is not kept: tvOS stops an app whose preferences pass 1 MB.
+const BACKUP_MAX_BYTES: usize = 64 * 1024;
+
+fn back_up_copy(path: &Path, bytes: &[u8]) {
+    let Some(backup) = BACKUP.get() else { return };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
+    if !BACKED_UP_FILES.contains(&name) {
+        return;
+    }
+    if bytes.len() > BACKUP_MAX_BYTES {
+        eprintln!("nightjar: not keeping a copy of {name}: {} bytes", bytes.len());
+    } else if !(backup.save)(name, bytes) {
+        eprintln!("nightjar: could not keep a copy of {name}");
+    }
+}
+
+/// Puts back each backed-up file missing from `dir` from its kept copy, and keeps a first copy of
+/// one that has none yet (written before there was a backup, by an older build).
+fn restore_backups(dir: &Path) {
+    let Some(backup) = BACKUP.get() else { return };
+    for name in BACKED_UP_FILES {
+        let path = dir.join(name);
+        if path.exists() {
+            if (backup.load)(name).is_none()
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                back_up_copy(&path, &bytes);
+            }
+            continue;
+        }
+        if let Some(bytes) = (backup.load)(name) {
+            match write_private(&path, &bytes) {
+                Ok(()) => eprintln!("nightjar: restored {name} from its kept copy"),
+                Err(e) => eprintln!("nightjar: could not restore {name}: {e}"),
+            }
+        }
+    }
+}
+
 /// The platform config directory, or `NIGHTJAR_CONFIG_DIR`. Not created here.
 pub fn config_dir() -> std::io::Result<PathBuf> {
     match std::env::var_os("NIGHTJAR_CONFIG_DIR") {
         Some(dir) => Ok(PathBuf::from(dir)),
         None => {
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
             {
                 // iOS app sandbox stores persistent app data under $HOME/Library/Application Support.
+                // tvOS refuses to create it (EPERM): an Apple TV app may only write to Caches, which
+                // the system can empty when storage runs low (pairings then have to be redone).
+                let library = if cfg!(target_os = "tvos") { "Caches" } else { "Application Support" };
                 if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-                    return Ok(PathBuf::from(home)
-                        .join("Library")
-                        .join("Application Support")
-                        .join("Nightjar"));
+                    return Ok(PathBuf::from(home).join("Library").join(library).join("Nightjar"));
                 }
             }
             directories::ProjectDirs::from("", "", "Nightjar")
@@ -235,6 +299,7 @@ impl Store {
 
     pub fn at(dir: PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
+        restore_backups(&dir);
         Ok(Self {
             dir,
             read_only: false,
@@ -261,7 +326,10 @@ impl Store {
                 path.display()
             )));
         }
-        write_json(path, value)
+        let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
+        write_private(path, text.as_bytes())?;
+        back_up_copy(path, text.as_bytes());
+        Ok(())
     }
 
     /// Records that `path` could not be read and must not be replaced.

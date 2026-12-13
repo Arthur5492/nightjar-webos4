@@ -550,18 +550,26 @@ fn the_color_probe_runs_once_per_decoder() {
 #[test]
 fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     shortcuts::isolate_thread_hotkeys_for_test();
-    let prefix = if cfg!(any(target_os = "macos", target_os = "ios")) {
+    let prefix = if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
         "Control+Option+Shift"
     } else {
         "Ctrl+Alt+Shift"
     };
-    let ctrl = if cfg!(any(target_os = "macos", target_os = "ios")) {
+    let ctrl = if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
         "Control"
     } else {
         "Ctrl"
     };
     assert_eq!(
-        start_toast(None, None, None),
+        start_toast(None, None, None, true),
         format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Z releases input")
     );
     // It names the key the layout has there: the key labelled Y on QWERTZ.
@@ -570,7 +578,7 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
         sdl3_sys::everything::SDLK_Y,
     )]);
     assert_eq!(
-        start_toast(None, None, None),
+        start_toast(None, None, None, true),
         format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Y releases input")
     );
     crate::shortcuts_runtime::use_layout(&[]);
@@ -578,23 +586,24 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     shortcuts::record_hotkey("quit", &["CTRL".into(), "F9".into()]).unwrap();
     shortcuts::turn_off_hotkey("capture").unwrap();
     assert_eq!(
-        start_toast(None, None, None),
+        start_toast(None, None, None, true),
         format!("{prefix}+Tab opens controls, {ctrl}+F9 disconnects")
     );
     assert_eq!(
-        start_toast(None, Some("Streaming in YUV 4:4:4."), None),
+        start_toast(None, Some("Streaming in YUV 4:4:4."), None, true),
         "Streaming in YUV 4:4:4."
     );
     assert_eq!(
         start_toast(
             Some("Wi-Fi name unavailable."),
             Some("Streaming in YUV 4:4:4."),
-            None
+            None,
+            true
         ),
         "Wi-Fi name unavailable.\nStreaming in YUV 4:4:4."
     );
     assert_eq!(
-        start_toast(Some("Wi-Fi name unavailable."), None, None),
+        start_toast(Some("Wi-Fi name unavailable."), None, None, true),
         "Wi-Fi name unavailable."
     );
 }
@@ -751,19 +760,34 @@ fn the_pointer_follows_real_controller_and_mouse_input_only() {
 fn under_gamescope_a_stream_starts_with_start_back_and_the_hdr_note() {
     use crate::config::{GamepadMenuCombo, GamepadQuitCombo};
     let name = |combo: GamepadQuitCombo| format!("{combo:?}");
-    let pad = |menu| pad_menu_hint(menu, GamepadQuitCombo::StartSelectLbRb, name);
+    let pad = |menu| pad_menu_hint(menu, GamepadQuitCombo::StartSelectLbRb, None, name);
     assert_eq!(
-        start_toast(None, None, pad(GamepadMenuCombo::StartSelect)),
+        start_toast(None, None, pad(GamepadMenuCombo::StartSelect), true),
         "Start+Back opens the Control Center"
     );
     assert_eq!(
-        start_toast(None, Some(HDR_OFF_NOTE), pad(GamepadMenuCombo::StartSelect)),
+        pad_menu_hint(
+            GamepadMenuCombo::StartSelect,
+            GamepadQuitCombo::StartSelectLbRb,
+            Some("Options+Share".into()),
+            name
+        ),
+        Some("Options+Share opens the Control Center".into()),
+        "a DualSense's own names, on an Apple TV"
+    );
+    assert_eq!(
+        start_toast(
+            None,
+            Some(HDR_OFF_NOTE),
+            pad(GamepadMenuCombo::StartSelect),
+            true
+        ),
         HDR_OFF_NOTE,
         "a note replaces the hint"
     );
     // The hint follows "Buttons to show/hide the Control Center"; Unset leaves it to the hotkeys.
     assert_eq!(
-        start_toast(None, None, pad(GamepadMenuCombo::LbRbAB)),
+        start_toast(None, None, pad(GamepadMenuCombo::LbRbAB), true),
         "LbRbAB opens the Control Center"
     );
     assert_eq!(pad(GamepadMenuCombo::Unset), None);

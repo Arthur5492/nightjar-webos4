@@ -474,7 +474,7 @@ pub(super) fn gpu_pyrowave(device: GpuDevice, setup: &VideoSetup, slots: usize) 
         super::super::pyrowave::GpuStream::new(setup.width as usize, setup.height as usize, chroma444, ten_bit, slots)
             .map(|stream| super::super::pyrowave::Pyrowave::Gpu(Box::new(stream)))
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let _ = (device, setup, slots);
         Err("PyroWave GPU SDK is not available on iOS; use CPU decode with Metal GPU wavelets.".into())
@@ -630,7 +630,7 @@ impl Decoder {
             return DecodeStatus::Ok;
         }
         // Direct Apple VideoToolbox hardware decode path (bypasses FFmpeg's synchronous wrapper).
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.vt_direct.is_some() {
             let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
             if ready_us != 0 && ready_us >= self.installed_us {
@@ -652,7 +652,7 @@ impl Decoder {
         }
         // Native Vulkan Video H.264 path (bypasses FFmpeg's synchronous wrapper; default off,
         // and the rung refuses at setup until the presenter can sample its pictures).
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         if self.vk_direct.is_some() {
             let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
             if ready_us != 0 && ready_us >= self.installed_us {

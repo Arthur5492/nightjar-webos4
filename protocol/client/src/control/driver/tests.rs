@@ -11,6 +11,7 @@ const UNREACHABLE: i32 = if cfg!(windows) {
 } else if cfg!(any(
     target_os = "macos",
     target_os = "ios",
+    target_os = "tvos",
     target_os = "freebsd"
 )) {
     51

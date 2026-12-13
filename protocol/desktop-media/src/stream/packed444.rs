@@ -112,7 +112,7 @@ fn decode(hardware: media::Hardware, codec: media::Codec, data: &[u8], ten_bit: 
         media::Received::None => return Err("decoder produced no fixture frame".into()),
         media::Received::Error => return Err("fixture decoding failed".into()),
     };
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     let frame = if frame.info().kind == media::FRAME_VIDEOTOOLBOX {
         frame.map_to_memory().ok_or("VideoToolbox could not map the packed picture")?
     } else { frame };
@@ -585,7 +585,7 @@ impl Reconstruction {
             // directly into an SDL_GPUTexture/SDL_GPUBuffer, so upload uses GPU transfer staging.
             // Avoid a redundant pre-upload SDL_FlushRenderer here (fill() flushes after drawing)
             // and lock CVPixelBuffer planes directly before falling back to frame.map_to_memory().
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             let (vt_lock, mapped_frame) = if frame.info().kind == media::FRAME_VIDEOTOOLBOX {
                 let pb = match frame.raw_ptr() {
                     Some(raw) => (*raw).data[3].cast::<std::ffi::c_void>(),
@@ -607,7 +607,7 @@ impl Reconstruction {
             } else {
                 (None, None)
             };
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             let (info, plane_ptrs, plane_strides) = if let Some(ref locked) = vt_lock {
                 (
                     frame.info(),
@@ -635,7 +635,7 @@ impl Reconstruction {
                     [f_info.linesize[0], f_info.linesize[1]],
                 )
             };
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
             let (info, plane_ptrs, plane_strides) = {
                 let f_info = frame.info();
                 if !matches!(f_info.kind, media::FRAME_NV12 | media::FRAME_P010) {

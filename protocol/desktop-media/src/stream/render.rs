@@ -133,7 +133,18 @@ impl Streaming {
     /// Draws the texture and the overlay and presents. `fresh` is a whole newly decoded picture
     /// (for MetalFX reuse); `probe` reads the beam around the present; `due_us` is when the
     /// picture was due, for the wait's budget against the next one.
-    fn render_flip(&mut self, renderer: *mut SDL_Renderer, draw_overlay: &mut impl FnMut(&mut Self, *mut SDL_Renderer), probe: bool, #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(unused_variables))] fresh: bool, due_us: Option<u64>) -> Flipped {
+    fn render_flip(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        draw_overlay: &mut impl FnMut(&mut Self, *mut SDL_Renderer),
+        probe: bool,
+        #[cfg_attr(
+            not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+            allow(unused_variables)
+        )]
+        fresh: bool,
+        due_us: Option<u64>,
+    ) -> Flipped {
         // SAFETY: drawing on a live renderer.
         unsafe {
             let (mut w, mut h) = (0, 0);
@@ -144,7 +155,7 @@ impl Streaming {
             } else {
                 SDL_GetWindowPixelDensity(window).clamp(1.0, 4.0)
             };
-            let safe_insets = if cfg!(target_os = "ios") {
+            let safe_insets = if cfg!(any(target_os = "ios", target_os = "tvos")) {
                 self.mobile.safe_insets_for(window)
             } else {
                 super::mobile_runtime::SafeInsets::default()
@@ -156,7 +167,7 @@ impl Streaming {
             // An OS cursor is made at the size the picture draws it, and made again when a
             // resize or scaling change moves that scale.
             self.cursor.set_picture(&dst, input, density);
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             if self.settings.upscaling != config::Upscaling::MetalFx { self.metalfx = None; }
             let use_upscaler = self.settings.upscaling.is_shader() && !self.upscale_failed
                 && !self.texture.is_hdr() && output.0 >= input.0 && output.1 >= input.1 && output != input
@@ -229,7 +240,7 @@ impl Streaming {
                     }
                 } else if self.settings.upscaling == config::Upscaling::MetalFx {
                     self.upscaler = None;
-                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
                     {
                         let source = self.texture.metalfx_source();
                         // Decided by the stream's settings and picture, not by this present's Frame
@@ -449,7 +460,11 @@ impl Streaming {
         let mode_tears = self.pacer.mode != PacingMode::Vsync;
         let holds = !mode_tears
             || self.vrr.distrusted
-            || (cfg!(any(target_os = "macos", target_os = "ios")) && self.pacer.mode == PacingMode::HostTimes)
+            || (cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos"
+            )) && self.pacer.mode == PacingMode::HostTimes)
             || self.vrr.sync == present::VrrSync::Present1
             || (probe && matches!(self.vrr.sync, present::VrrSync::Blank | present::VrrSync::Scan))
             || (probe && self.pacer.mode == PacingMode::HostTimes && self.keeper_on && self.keeper_repeats);

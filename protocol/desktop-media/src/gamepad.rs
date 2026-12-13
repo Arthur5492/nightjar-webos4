@@ -331,6 +331,25 @@ pub fn local_steam_running() -> bool {
     ok && code == STILL_ACTIVE.0 as u32
 }
 
+/// Whether `id` is no gamepad on an Apple TV: Moonlight iOS's rule (`ControllerSupport
+/// isSupportedGamepad`, "ignore micro gamepads and motion controllers") is a controller with the
+/// extended gamepad profile, and SDL gives a micro gamepad (the Siri Remote: a touch surface and
+/// three buttons) no shoulder buttons, which every extended one has. Not by name: SDL's own Siri
+/// Remote check goes by a category tvOS does not always report, and tvOS 14 and later give every
+/// controller SDL does not know Apple's 0x05ac/0x0004.
+fn is_micro_gamepad(id: SDL_JoystickID) -> bool {
+    // SAFETY: a read-only SDL query by instance id; the mapping string is SDL's to free.
+    unsafe {
+        let mapping = SDL_GetGamepadMappingForID(id);
+        if mapping.is_null() {
+            return false;
+        }
+        let shoulders = std::ffi::CStr::from_ptr(mapping).to_string_lossy().contains("leftshoulder:");
+        SDL_free(mapping.cast());
+        !shoulders
+    }
+}
+
 impl Gamepads {
     /// Registers an optional wakeup callback fired when the SC26 worker pushes events into an
     /// empty outbox (and immediately if events are already queued).
@@ -507,6 +526,10 @@ impl Gamepads {
         let mut used: Vec<u8> = self.pads.iter().map(|p| p.index).collect();
         used.extend(self.sc26.used_indices());
         if self.forwarded_here(id) {
+            return Ok(());
+        }
+        if cfg!(target_os = "tvos") && is_micro_gamepad(id) {
+            eprintln!("nightjar: controller {}: a micro gamepad (the Siri Remote), not a controller for the PC", id.0);
             return Ok(());
         }
         let Some(index) = (0..MAX_PADS as u8).find(|i| !used.contains(i)) else {

@@ -50,7 +50,7 @@ pub(crate) fn doctor_vrr_active(
 pub fn platform() -> Platform {
     if cfg!(target_os = "macos") {
         Platform::MacOs
-    } else if cfg!(target_os = "ios") {
+    } else if cfg!(any(target_os = "ios", target_os = "tvos")) {
         Platform::Ios
     } else if cfg!(target_os = "linux") {
         Platform::Linux
@@ -143,22 +143,27 @@ impl Streaming {
             screen_height: screen.1,
         };
         // MetalFX is offered where its probe passed and nothing but the stream's size held it back.
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let metalfx = metalfx_supported()
             && !self.upscale_failed
             && self
                 .metalfx_blocked
                 .is_none_or(|why| why == "no upscale needed");
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         let metalfx = false;
         let bytes = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let device = DeviceFacts {
             platform: platform(),
-            constrained: crate::handheld::gamescope() || cfg!(target_os = "ios"),
+            constrained: crate::handheld::gamescope()
+                || cfg!(any(target_os = "ios", target_os = "tvos")),
             metalfx,
             upscaler: active_upscaler(
                 self.settings.upscaling,
-                cfg!(any(target_os = "macos", target_os = "ios")),
+                cfg!(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos"
+                )),
             ),
             receive_buffer: self
                 .doctor

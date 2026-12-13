@@ -196,7 +196,9 @@ impl Streaming {
     }
 
     pub fn controller_audio_available(&self) -> bool {
-        !cfg!(target_os = "ios") && self.sends_controllers() && self.settings.controller_audio
+        !cfg!(any(target_os = "ios", target_os = "tvos"))
+            && self.sends_controllers()
+            && self.settings.controller_audio
     }
 
     /// Whether this session tells the host about controllers: not with Controllers off, and never
@@ -253,7 +255,7 @@ impl Streaming {
         {
             self.microphone = None;
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let want_mic = permitted
                 && !self.microphone_muted

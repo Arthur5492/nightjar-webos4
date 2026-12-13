@@ -76,6 +76,7 @@ fn surface(ctx: &egui::Context) -> Surface {
 
 /// The modules and cards the stream offers now, with `saved` shortcuts of the user's own.
 fn dock_now(s: &Streaming, overlay: &StreamOverlay, pads: &Gamepads, saved: usize) -> nightjar_policy::control_center::Dock {
+    // The touch screen's own tiles: iPhone and iPad, not an Apple TV.
     let is_ios = cfg!(target_os = "ios");
     let available = stream_menu::Available {
         keyboard: is_ios,
@@ -89,11 +90,14 @@ fn dock_now(s: &Streaming, overlay: &StreamOverlay, pads: &Gamepads, saved: usiz
         mouse: s.controller_mouse_offered(pads).then(|| pads.mouse_active()),
         overlay: s.overlay_visible,
         shortcuts: s.facts.role != nightjar_core::http::AppRole::RemoteMonitor,
-        microphone: s.microphone_available().then_some(!s.microphone_muted),
-        quality: s.facts.runtime_bitrate || s.rate_change.is_some() || s.menu_controls().size_editor
+        microphone: (nightjar_desktop_ui::device::HAS_MICROPHONE && s.microphone_available())
+            .then_some(!s.microphone_muted),
+        quality: s.facts.runtime_bitrate
+            || s.rate_change.is_some()
+            || s.menu_controls().size_editor
             || s.facts.role != nightjar_core::http::AppRole::InputOnly,
-        clipboard: s.facts.clipboard,
-        image_clipboard: s.facts.image_clipboard,
+        clipboard: nightjar_desktop_ui::device::HAS_CLIPBOARD && s.facts.clipboard,
+        image_clipboard: nightjar_desktop_ui::device::HAS_CLIPBOARD && s.facts.image_clipboard,
         // Only commands with a name are listed: none leaves the page with Back alone.
         commands: s.facts.server_commands.iter().any(|name| !name.is_empty()),
         session: s.session_page_available(),

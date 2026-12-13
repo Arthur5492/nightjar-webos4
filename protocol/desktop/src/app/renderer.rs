@@ -589,7 +589,7 @@ impl App {
             let _ = self.teardown_kms_hdr_calibration();
         }
         let swapchain_hdr = sdl::swapchain_takes_hdr(self.renderer);
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let (display_hdr, can_use_hdr_backend, target_gpu_for_hdr, vulkan_video) = (
             sdl::window_display_hdr(self.window),
             true,
@@ -657,7 +657,7 @@ impl App {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     pub(crate) fn switch_for_stream(&mut self, settings: &config::Settings) {
         if self.streaming.is_some() || self.attempts.is_busy() || self.probe.is_some() || !self.ending_probes.is_empty()
             || self.pending_replace.is_some()
@@ -861,7 +861,17 @@ impl App {
             return Err(Rebuild::Busy(tr("A start that has ended is still using the graphics card, so it cannot be switched yet. The change is kept and applied when that start stops; if it does not stop, restart Nightjar.").to_owned()));
         }
         let from = sdl::renderer_name(self.renderer);
-        let wanted = if gpu { "gpu" } else if cfg!(any(target_os = "macos", target_os = "ios")) { "metal" } else { "opengl" };
+        let wanted = if gpu {
+            "gpu"
+        } else if cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )) {
+            "metal"
+        } else {
+            "opengl"
+        };
         // Waits for a settings probe still on the old device, and forgets what it found.
         stream::pyrowave_mode::settings_probe_reset();
         // And for the latency benchmark's decoders, which may decode on the old device.
@@ -920,7 +930,7 @@ impl App {
         if made.is_null() {
             #[cfg(target_os = "linux")]
             let previous_vulkan = self.renderer_state.vulkan_video;
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             let previous_vulkan = false;
             made = sdl::create_renderer_with(self.window, from == "gpu", previous_vulkan);
         }

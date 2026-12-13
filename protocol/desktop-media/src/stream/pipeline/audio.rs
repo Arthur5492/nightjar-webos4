@@ -410,7 +410,11 @@ impl Audio {
         // On iOS, CoreAudio route changes and AVAudioSession interruption/background recovery
         // leave the default-playback SDL audio stream stopped or stale without detaching it,
         // so reopen/resume the stream whenever `audio_devices_changed` bumps.
-        if !cfg!(target_os = "ios") && !self.stream.is_null() && !named && !detached {
+        if !cfg!(any(target_os = "ios", target_os = "tvos"))
+            && !self.stream.is_null()
+            && !named
+            && !detached
+        {
             // SDL3 migrates `SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK` transparently on OS default
             // output or format changes (e.g. macOS speakers <-> Bluetooth), which can change
             // the device period without detaching the stream.
@@ -427,7 +431,11 @@ impl Audio {
         } else {
             SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK
         };
-        if !cfg!(target_os = "ios") && !self.stream.is_null() && !detached && wanted == self.opened_device_id {
+        if !cfg!(any(target_os = "ios", target_os = "tvos"))
+            && !self.stream.is_null()
+            && !detached
+            && wanted == self.opened_device_id
+        {
             if let Some(playout) = self.playout.as_ref() {
                 let _locked = StreamLock::new(self.stream);
                 // SAFETY: `self.stream` was checked non-null above.

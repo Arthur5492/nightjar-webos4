@@ -77,6 +77,11 @@ pub fn system_light() -> bool {
 
 /// Opens `url` in the default browser.
 pub fn open_url(url: &str) -> Result<(), String> {
+    // tvOS takes the call and does nothing: there is no browser to give a web page to. Failing here
+    // makes every link show its address instead, to open on another device.
+    if cfg!(target_os = "tvos") {
+        return Err(crate::strings::tr("This Apple TV has no web browser.").to_owned());
+    }
     let url = std::ffi::CString::new(url).map_err(|e| e.to_string())?;
     // SAFETY: a NUL-terminated string that outlives the call.
     if unsafe { SDL_OpenURL(url.as_ptr()) } {
@@ -90,7 +95,9 @@ pub fn open_url(url: &str) -> Result<(), String> {
 /// Drivers without a desktop session (`kmsdrm`, `offscreen`, `dummy`) keep text only in SDL's
 /// in-process fallback clipboard, where `SDL_SetClipboardText` still returns `true`.
 fn driver_has_system_clipboard(driver: Option<&str>) -> bool {
-    !matches!(driver, None | Some("" | "kmsdrm" | "offscreen" | "dummy"))
+    // tvOS has no pasteboard: its UIKit driver keeps text in SDL's own fallback too.
+    !cfg!(target_os = "tvos")
+        && !matches!(driver, None | Some("" | "kmsdrm" | "offscreen" | "dummy"))
 }
 
 /// Puts `text` on the system clipboard, and says whether it got there: a tty session (KMSDRM)

@@ -833,7 +833,7 @@ fn is_unreachable_send_error(error: &io::Error) -> bool {
         101, // ENETUNREACH
         113, // EHOSTUNREACH
     ];
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     const UNREACHABLE_OS_ERRORS: &[i32] = &[
         22, // EINVAL
         47, // EAFNOSUPPORT
@@ -847,7 +847,8 @@ fn is_unreachable_send_error(error: &io::Error) -> bool {
         target_os = "linux",
         target_os = "android",
         target_os = "macos",
-        target_os = "ios"
+        target_os = "ios",
+        target_os = "tvos"
     )))]
     const UNREACHABLE_OS_ERRORS: &[i32] = &[];
 
@@ -895,7 +896,7 @@ pub(crate) fn is_transient_recv_error(error: &io::Error) -> bool {
         112, // EHOSTDOWN
         113, // EHOSTUNREACH
     ];
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     const TRANSIENT_OS_ERRORS: &[i32] = &[
         40, // EMSGSIZE
         51, // ENETUNREACH
@@ -909,7 +910,8 @@ pub(crate) fn is_transient_recv_error(error: &io::Error) -> bool {
         target_os = "linux",
         target_os = "android",
         target_os = "macos",
-        target_os = "ios"
+        target_os = "ios",
+        target_os = "tvos"
     )))]
     const TRANSIENT_OS_ERRORS: &[i32] = &[];
 
@@ -1429,14 +1431,15 @@ mod tests {
         let transient_codes = [10040, 10051, 10052, 10055, 10065];
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let transient_codes = [90, 101, 102, 105, 113];
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let transient_codes = [40, 51, 52, 55, 65];
         #[cfg(not(any(
             windows,
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            target_os = "tvos"
         )))]
         let transient_codes: [i32; 0] = [];
 
@@ -1465,14 +1468,15 @@ mod tests {
         let (netdown_code, enobufs_code) = (10050, 10055);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let (netdown_code, enobufs_code) = (100, 105);
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let (netdown_code, enobufs_code) = (50, 55);
         #[cfg(not(any(
             windows,
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            target_os = "tvos"
         )))]
         let (netdown_code, enobufs_code) = (0, 0);
 
@@ -1572,7 +1576,7 @@ mod tests {
                 code
             )));
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         for code in [22, 47, 49, 50, 51, 65] {
             assert!(is_unreachable_send_error(&io::Error::from_raw_os_error(
                 code
@@ -2036,7 +2040,7 @@ mod tests {
         node.note_send_error(&io::Error::from(io::ErrorKind::WouldBlock));
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let enobufs = 105;
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let enobufs = 55;
         #[cfg(windows)]
         let enobufs = 10055;
@@ -2045,7 +2049,8 @@ mod tests {
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            target_os = "tvos"
         )))]
         let enobufs = 0;
         if enobufs != 0 {

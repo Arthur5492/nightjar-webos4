@@ -261,11 +261,11 @@ struct App {
     /// A save failed this run and the player was told: the one notice a run gives for it.
     save_failed_told: bool,
     /// Events queued by iOS's `SDL_AppEvent` callback for the next `SDL_AppIterate` pass.
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pending_ios_events: Vec<SDL_Event>,
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 mod ios_main {
     use super::*;
     use std::cell::RefCell;
@@ -339,6 +339,7 @@ mod ios_main {
                 // SAFETY: `appstate` is owned by SDL until `app_quit` reclaims it.
                 unsafe {
                     *appstate = Box::into_raw(state).cast();
+                    #[cfg(target_os = "ios")]
                     SDL_AddEventWatch(Some(ios_bridge::watch_finger), std::ptr::null_mut());
                 }
                 SDL_APP_CONTINUE
@@ -461,6 +462,7 @@ mod ios_main {
             app.pending_ios_events.append(&mut q);
         }
         app.step();
+        #[cfg(target_os = "ios")]
         if ios_bridge::known_foldable() {
             app.hold_full_rate();
         }
@@ -492,8 +494,11 @@ mod ios_main {
             // SAFETY: `appstate` was created with `Box::into_raw` in `app_init` and is freed once here.
             let state = unsafe { Box::from_raw(appstate as *mut IosState) };
             let mut app = state.app.into_inner();
+            #[cfg(target_os = "ios")]
             // SAFETY: unregister the same callback and userdata installed by app_init.
-            unsafe { SDL_RemoveEventWatch(Some(ios_bridge::watch_finger), std::ptr::null_mut()) };
+            unsafe {
+                SDL_RemoveEventWatch(Some(ios_bridge::watch_finger), std::ptr::null_mut())
+            };
             ios_bridge::hold_full_rate(false);
             eprintln!("nightjar: leaving");
             app.shutdown();
@@ -502,12 +507,12 @@ mod ios_main {
     }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn main() {
     ios_main::enter();
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn main() {
     // Before any thread starts and anything loads Vulkan: the loader sees the bundled driver only.
     #[cfg(target_os = "macos")]
@@ -677,7 +682,7 @@ fn main() {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn run(
     launch: Option<cli::Launch>,
     started: open_play::Started,
@@ -693,7 +698,7 @@ fn run(
     finish_app(*app)
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn init_app_or_restart(
     launch: Option<cli::Launch>,
     started: open_play::Started,
@@ -703,7 +708,7 @@ fn init_app_or_restart(
     init_app_inner(launch, started, link, cli_disable_ui_gamepad)
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn init_app(
     launch: Option<cli::Launch>,
     started: open_play::Started,
@@ -816,6 +821,8 @@ fn init_app_inner(
     shortcuts::set_hotkeys(store.hotkeys());
     let mut launcher = Launcher::new(settings.clone(), profiles, store.shortcuts(), display);
     launcher.ios = cfg!(target_os = "ios");
+    // The Apple TV app draws the webOS app's TV interface: a remote or a controller, no touch.
+    launcher.tv = cfg!(target_os = "tvos");
     launcher.hdr_display = sdl::display_hdr_capable(window, renderer);
     launcher.profiles.screen = screen_of(window);
     launcher.hdr_calibration_store = store.hdr_calibrations();
@@ -1144,7 +1151,7 @@ fn init_app_inner(
         window_changed: true,
         hdr_probed_for_settings: false,
         save_failed_told,
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         pending_ios_events: Vec::new(),
     };
     match identity {
@@ -1195,7 +1202,7 @@ impl App {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn finish_app(mut app: App) -> Result<(), String> {
     eprintln!("nightjar: leaving");
     app.shutdown();

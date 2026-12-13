@@ -1182,7 +1182,7 @@ pub const fn is_vt_session_invalidated(status: i32) -> bool {
 }
 
 /// Apple `VTDecompressionSession` FFI wrapper (`src/stream/macos_vt.m`).
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 pub mod native {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU64, Ordering};

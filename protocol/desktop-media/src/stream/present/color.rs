@@ -307,7 +307,14 @@ pub(in crate::stream) unsafe fn hdr_white_level(renderer: *mut SDL_Renderer) -> 
             1.0,
         )
     };
-    hdr_white_level_for(reported, cfg!(any(target_os = "macos", target_os = "ios")))
+    hdr_white_level_for(
+        reported,
+        cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )),
+    )
 }
 
 /// The white point and headroom a texture is created with. `white_level` is the renderer's SDR

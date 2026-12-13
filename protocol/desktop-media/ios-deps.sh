@@ -1,31 +1,39 @@
 #!/usr/bin/env bash
 # Build static native media libraries (SDL3, Opus, libde265, dav1d, decode-only FFmpeg) for iOS/iPadOS
-# (device `iphoneos` or simulator `iphonesimulator`). Prints `NIGHTJAR_IOS_PREFIX=<prefix>` on stdout.
+# (device `iphoneos` or simulator `iphonesimulator`) or tvOS (`appletvos` or `appletvsimulator`).
+# Prints `NIGHTJAR_IOS_PREFIX=<prefix>` on stdout.
 set -euo pipefail
-cache=${1:?usage: ios-deps.sh <absolute build cache> [iphoneos|iphonesimulator] [arm64|x86_64]}
+cache=${1:?usage: ios-deps.sh <absolute build cache> [iphoneos|iphonesimulator|appletvos|appletvsimulator] [arm64|x86_64]}
 sdk=${2:-iphoneos}
 arch=${3:-arm64}
-export IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-16.0}
 
 case "$sdk" in
-  iphoneos)
+  iphoneos | iphonesimulator)
+    export IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-16.0}
+    deploy=$IPHONEOS_DEPLOYMENT_TARGET
     cmake_sys=iOS
-    min_flag="-miphoneos-version-min=$IPHONEOS_DEPLOYMENT_TARGET"
     ;;
-  iphonesimulator)
-    cmake_sys=iOS
-    min_flag="-mios-simulator-version-min=$IPHONEOS_DEPLOYMENT_TARGET"
+  appletvos | appletvsimulator)
+    export TVOS_DEPLOYMENT_TARGET=${TVOS_DEPLOYMENT_TARGET:-17.0}
+    deploy=$TVOS_DEPLOYMENT_TARGET
+    cmake_sys=tvOS
     ;;
   *)
-    echo "Unsupported iOS SDK: $sdk (expected iphoneos or iphonesimulator)" >&2
+    echo "Unsupported Apple SDK: $sdk (expected iphoneos, iphonesimulator, appletvos or appletvsimulator)" >&2
     exit 1
     ;;
+esac
+case "$sdk" in
+  iphoneos) min_flag="-miphoneos-version-min=$deploy" ;;
+  iphonesimulator) min_flag="-mios-simulator-version-min=$deploy" ;;
+  appletvos) min_flag="-mtvos-version-min=$deploy" ;;
+  appletvsimulator) min_flag="-mtvos-simulator-version-min=$deploy" ;;
 esac
 
 case "$arch" in
   arm64) cpu=aarch64 ;;
   x86_64) cpu=x86_64 ;;
-  *) echo "Unsupported iOS architecture: $arch" >&2; exit 1 ;;
+  *) echo "Unsupported Apple architecture: $arch" >&2; exit 1 ;;
 esac
 
 sysroot=$(xcrun --sdk "$sdk" --show-sdk-path)
@@ -37,13 +45,15 @@ strip_bin=$(xcrun --sdk "$sdk" --find strip)
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ffmpeg_patches=("$here"/ffmpeg-patches/macos/*.patch)
-sdl_patches=(
-  "$here"/../vendor/sdl3-src/patches/metal-command-queue.patch
-  "$here"/../vendor/sdl3-src/patches/metal-highlight-shoulder.patch
-  "$here"/../vendor/sdl3-src/patches/metal-sharp-downscale.patch
-)
+sdl_patches=("$here"/../vendor/sdl3-src/patches/metal-command-queue.patch)
+if [[ "$cmake_sys" == iOS ]]; then
+  sdl_patches+=(
+    "$here"/../vendor/sdl3-src/patches/metal-highlight-shoulder.patch
+    "$here"/../vendor/sdl3-src/patches/metal-sharp-downscale.patch
+  )
+fi
 stamp=$(cat "$0" "${ffmpeg_patches[@]}" "${sdl_patches[@]}" | shasum -a 256 | cut -c1-12)
-work="$cache/$sdk-$arch-$IPHONEOS_DEPLOYMENT_TARGET-$stamp"
+work="$cache/$sdk-$arch-$deploy-$stamp"
 prefix="$work/prefix"
 if [[ -f "$prefix/.complete" ]]; then
   echo "NIGHTJAR_IOS_PREFIX=$prefix"
@@ -51,8 +61,12 @@ if [[ -f "$prefix/.complete" ]]; then
 fi
 
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
-for tool in cmake meson ninja pkg-config xcrun xxd; do
-  command -v "$tool" >/dev/null || { echo "$tool is required to build Nightjar for iOS" >&2; exit 1; }
+build_tools=(cmake meson ninja pkg-config xcrun)
+if [[ "$cmake_sys" == iOS ]]; then
+  build_tools+=(xxd)
+fi
+for tool in "${build_tools[@]}"; do
+  command -v "$tool" >/dev/null || { echo "$tool is required to build Nightjar for $sdk" >&2; exit 1; }
 done
 mkdir -p "$cache/downloads" "$work" "$prefix"
 
@@ -74,9 +88,11 @@ for change in "${sdl_patches[@]}"; do
   patch -d "$work/SDL" -p1 -f <"$change" >&2
   echo "ios-deps: SDL patch applied: ${change##*/}" >&2
 done
-# metal-highlight-shoulder.patch, metal-sharp-downscale.patch: the patched shaders as text, for the renderer to compile on iPhone Duo.
-(cd "$work/SDL/src/render/metal" && cp SDL_shaders_metal.metal sdl_shaders_source && xxd -i sdl_shaders_source |
-  sed 's/^unsigned /static const unsigned /' > SDL_shaders_metal_source.h && rm sdl_shaders_source)
+if [[ "$cmake_sys" == iOS ]]; then
+  # metal-highlight-shoulder.patch, metal-sharp-downscale.patch: the patched shaders as text, for the renderer to compile on iPhone Duo.
+  (cd "$work/SDL/src/render/metal" && cp SDL_shaders_metal.metal sdl_shaders_source && xxd -i sdl_shaders_source |
+    sed 's/^unsigned /static const unsigned /' > SDL_shaders_metal_source.h && rm sdl_shaders_source)
+fi
 fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
 for change in "${ffmpeg_patches[@]}"; do
   patch -d "$work/ffmpeg" -p1 -f <"$change" >&2
@@ -98,7 +114,7 @@ cmake_library() {
     -DCMAKE_SYSTEM_NAME="$cmake_sys" \
     -DCMAKE_OSX_SYSROOT="$sysroot" \
     -DCMAKE_OSX_ARCHITECTURES="$arch" \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET="$IPHONEOS_DEPLOYMENT_TARGET" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$deploy" \
     -DCMAKE_C_COMPILER="$clang_bin" \
     -DCMAKE_C_FLAGS="$common_cflags" \
     -DCMAKE_OBJC_FLAGS="$common_cflags" \

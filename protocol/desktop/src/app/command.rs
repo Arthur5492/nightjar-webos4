@@ -527,7 +527,7 @@ impl App {
                     Hardware::D3d11(_) => "Direct3D 11",
                     Hardware::Auto(..) => "automatic",
                     Hardware::Vaapi => "VA-API",
-                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
                     Hardware::VideoToolbox => "VideoToolbox",
                     Hardware::Vulkan(_) => "Vulkan video",
                     Hardware::Cuda => "NVDEC",
@@ -541,7 +541,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 match logfile::logs_dir().and_then(|dir| logfile::write_report(&dir, &header)) {
                     Ok(report_path) => {
                         self.launcher.toast(tr("Problem report saved."));
-                        #[cfg(target_os = "ios")]
+                        #[cfg(any(target_os = "ios", target_os = "tvos"))]
                         {
                             let ui_win = crate::ios_bridge::uikit_window(self.window);
                             if !crate::ios_bridge::share_file(ui_win, &report_path) {
@@ -551,7 +551,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                                 );
                             }
                         }
-                        #[cfg(not(target_os = "ios"))]
+                        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
                         {
                             let _ = report_path;
                             if let Err(e) = logfile::open_folder() {
@@ -611,7 +611,7 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
                 display_name,
                 kind,
             } => {
-                if !cfg!(target_os = "ios")
+                if !cfg!(any(target_os = "ios", target_os = "tvos"))
                     && self.color_lut_file.is_none()
                     && !display_id.trim().is_empty()
                 {
@@ -796,6 +796,14 @@ Redacted logs, oldest line first; addresses, PC names, user folders, PINs and cr
             Command::OpenWebUi(url) => {
                 if let Some((title, body)) = host_page::open_web_ui(&url, sdl::open_url) {
                     self.launcher.message(title, body);
+                }
+            }
+            // No browser to open a guide in (an Apple TV): Nightjar's own Help says the same.
+            Command::OpenGuide(_) if !nightjar_desktop_ui::device::HAS_BROWSER => {
+                let mut more = Vec::new();
+                self.launcher.open_help(&mut more);
+                for next in more {
+                    self.command(next);
                 }
             }
             Command::OpenGuide(page) => {

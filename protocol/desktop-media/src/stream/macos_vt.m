@@ -368,8 +368,15 @@ int32_t nj_vt_decode(void *session, const uint8_t *data, size_t len, uint64_t pt
         if (status != noErr || !sample) {
             return (int32_t)status;
         }
+        // 1x real-time playback lets the decoder pace itself to the frame rate to save power. On an
+        // Apple TV 4K with it, even a near-static 4K HEVC stream took 14.4 ms a frame to decode at
+        // 60 fps and dropped frames. A stream wants each frame as soon as it can be decoded.
+#if TARGET_OS_TV
+        VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression;
+#else
         VTDecodeFrameFlags flags = kVTDecodeFrame_EnableAsynchronousDecompression
             | kVTDecodeFrame_1xRealTimePlayback;
+#endif
         VTDecodeInfoFlags outFlags = 0;
         status = VTDecompressionSessionDecodeFrame(s->session, sample, flags, NULL, &outFlags);
         CFRelease(sample);

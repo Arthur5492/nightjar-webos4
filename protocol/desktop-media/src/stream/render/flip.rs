@@ -141,7 +141,7 @@ impl Streaming {
                 else if cfg!(windows) { "Bilinear (not a hardware-decoded picture)".into() }
                 else { "Bilinear (AI enhancement needs Direct3D 11)".into() };
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.settings.upscaling == config::Upscaling::MetalFx {
             return match (&self.metalfx, self.metalfx_blocked) {
                 (Some(pass), None) => format!("MetalFX ({:.2} ms GPU)", pass.gpu_ms),

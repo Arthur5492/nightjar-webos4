@@ -227,7 +227,7 @@ pub fn detect_for_os(
     match os {
         "windows" => windows_copy(exe, install_location),
         "macos" => mac_app::copy(exe, mac_app::replaceable),
-        "ios" => CopyKind::Managed,
+        "ios" | "tvos" => CopyKind::Managed,
         _ => appimage_copy(appimage, appdir, exe),
     }
 }

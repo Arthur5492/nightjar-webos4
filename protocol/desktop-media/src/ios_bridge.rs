@@ -46,14 +46,13 @@ pub enum ThermalState {
     Critical,
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 mod ffi {
     use super::{DisplayInfo, NetworkInfo};
     use std::ffi::{c_char, c_void};
 
+    #[cfg(target_os = "ios")]
     unsafe extern "C" {
-        pub fn nj_ios_display_info(ui_window: *mut c_void, out: *mut DisplayInfo) -> bool;
-        pub fn nj_ios_reduces_motion() -> bool;
         pub fn nj_ios_is_foldable(ui_window: *mut c_void) -> bool;
         pub fn nj_ios_known_foldable() -> bool;
         pub fn nj_ios_regain_key(ui_window: *mut c_void) -> bool;
@@ -61,10 +60,15 @@ mod ffi {
         pub fn nj_ios_touch_radius(touch: *mut c_void) -> f32;
         pub fn nj_ios_hold_full_rate(hold: bool);
         pub fn nj_ios_fold_division(ui_window: *mut c_void, out_rect: *mut f32) -> bool;
-        pub fn nj_ios_set_hdr_brightness(ui_window: *mut c_void, boost: bool);
-        pub fn nj_ios_request_orientation(ui_window: *mut c_void, mode: i32);
         pub fn nj_ios_orientations_changed(ui_window: *mut c_void, stay_sideways: bool);
         pub fn nj_ios_window_turned(ui_window: *mut c_void);
+    }
+
+    unsafe extern "C" {
+        pub fn nj_ios_display_info(ui_window: *mut c_void, out: *mut DisplayInfo) -> bool;
+        pub fn nj_ios_reduces_motion() -> bool;
+        pub fn nj_ios_set_hdr_brightness(ui_window: *mut c_void, boost: bool);
+        pub fn nj_ios_request_orientation(ui_window: *mut c_void, mode: i32);
         pub fn nj_ios_audio_configure(with_mic: bool, allow_bluetooth: bool) -> bool;
         pub fn nj_ios_audio_deactivate();
         pub fn nj_ios_audio_route_generation() -> u64;
@@ -89,6 +93,10 @@ mod ffi {
         pub fn nj_ios_pasteboard_has_image() -> bool;
         pub fn nj_ios_pasteboard_read_png(out_data: *mut *mut u8, out_len: *mut usize) -> bool;
         pub fn nj_ios_free_buffer(ptr: *mut u8);
+        pub fn nj_ios_defaults_write(key: *const c_char, data: *const u8, len: usize) -> bool;
+        pub fn nj_ios_defaults_read(key: *const c_char, out_data: *mut *mut u8, out_len: *mut usize) -> bool;
+        pub fn nj_ios_keychain_write(key: *const c_char, data: *const u8, len: usize) -> bool;
+        pub fn nj_ios_keychain_read(key: *const c_char, out_data: *mut *mut u8, out_len: *mut usize) -> bool;
         pub fn nj_ios_pasteboard_write_png(data: *const u8, len: usize) -> bool;
         pub fn nj_ios_pasteboard_write_text_and_png(
             text: *const c_char,
@@ -111,7 +119,7 @@ mod ffi {
 
 /// Extracts the native `UIWindow*` from an `SDL_Window*` via `SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER`.
 pub fn uikit_window(window: *mut sdl3_sys::video::SDL_Window) -> *mut c_void {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         if window.is_null() {
             return std::ptr::null_mut();
@@ -129,7 +137,7 @@ pub fn uikit_window(window: *mut sdl3_sys::video::SDL_Window) -> *mut c_void {
             )
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = window;
         std::ptr::null_mut()
@@ -138,7 +146,7 @@ pub fn uikit_window(window: *mut sdl3_sys::video::SDL_Window) -> *mut c_void {
 
 /// Queries the active `UIWindowScene`/`UIScreen` display metrics, EDR headroom, and safe area.
 pub fn display_info(ui_window: *mut c_void) -> Option<DisplayInfo> {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let mut out = DisplayInfo::default();
         // SAFETY: `out` is a valid stack struct; `ui_window` is null or a live `UIWindow*`.
@@ -148,7 +156,7 @@ pub fn display_info(ui_window: *mut c_void) -> Option<DisplayInfo> {
             None
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = ui_window;
         None
@@ -311,12 +319,12 @@ pub fn fold_division(ui_window: *mut c_void) -> Option<nightjar_policy::panel_fo
 
 /// Returns whether iOS Accessibility Reduce Motion is enabled.
 pub fn reduces_motion() -> bool {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: Thread-safe UIKit accessibility query.
         unsafe { ffi::nj_ios_reduces_motion() }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         false
     }
@@ -324,12 +332,12 @@ pub fn reduces_motion() -> bool {
 
 /// Temporarily boosts screen brightness to 100% during HDR streaming (restoring on `false`).
 pub fn set_hdr_brightness(ui_window: *mut c_void, boost: bool) {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: Main-thread UIKit screen brightness adjustment.
     unsafe {
         ffi::nj_ios_set_hdr_brightness(ui_window, boost);
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = (ui_window, boost);
     }
@@ -371,7 +379,7 @@ pub fn request_orientation(
     ui_window: *mut c_void,
     orientation: nightjar_policy::touch_modes::StreamOrientation,
 ) {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         use nightjar_policy::touch_modes::StreamOrientation as O;
         let code = match orientation {
@@ -385,7 +393,7 @@ pub fn request_orientation(
         // SAFETY: Main-thread UIWindowScene geometry update request.
         unsafe { ffi::nj_ios_request_orientation(ui_window, code) };
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = (ui_window, orientation);
     }
@@ -393,12 +401,12 @@ pub fn request_orientation(
 
 /// Configures and activates `AVAudioSession` for low-latency playback (and optional mic capture).
 pub fn configure_audio_session(with_mic: bool, allow_bluetooth: bool) -> bool {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: `AVAudioSession` singleton configuration.
         unsafe { ffi::nj_ios_audio_configure(with_mic, allow_bluetooth) }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = (with_mic, allow_bluetooth);
         true
@@ -407,7 +415,7 @@ pub fn configure_audio_session(with_mic: bool, allow_bluetooth: bool) -> bool {
 
 /// Deactivates `AVAudioSession` after a stream ends so background music can resume.
 pub fn deactivate_audio_session() {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: `AVAudioSession` singleton deactivation.
     unsafe {
         ffi::nj_ios_audio_deactivate();
@@ -416,12 +424,12 @@ pub fn deactivate_audio_session() {
 
 /// Monotonic counter incremented on audio route changes or interruption recovery.
 pub fn audio_route_generation() -> u64 {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: Lock-free atomic load.
         unsafe { ffi::nj_ios_audio_route_generation() }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         0
     }
@@ -429,12 +437,12 @@ pub fn audio_route_generation() -> u64 {
 
 /// Returns true while an OS audio interruption (call, Siri) is active.
 pub fn audio_is_interrupted() -> bool {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: Lock-free atomic load.
         unsafe { ffi::nj_ios_audio_is_interrupted() }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         false
     }
@@ -442,7 +450,7 @@ pub fn audio_is_interrupted() -> bool {
 
 /// Prompts for iOS microphone permission asynchronously if not yet granted.
 pub fn request_mic_permission() {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: Asynchronous AVAudioSession permission prompt.
     unsafe {
         ffi::nj_ios_request_mic_permission();
@@ -451,12 +459,12 @@ pub fn request_mic_permission() {
 
 /// Drives continuous Taptic Engine haptics (`0.0..=1.0` low/high rumble intensities).
 pub fn set_haptics_rumble(low_freq: f32, high_freq: f32) {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: Lock-guarded CoreHaptics engine drive.
     unsafe {
         ffi::nj_ios_haptics_set_rumble(low_freq, high_freq);
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = (low_freq, high_freq);
     }
@@ -464,7 +472,7 @@ pub fn set_haptics_rumble(low_freq: f32, high_freq: f32) {
 
 /// Stops continuous CoreHaptics playback (e.g. on backgrounding or stream exit).
 pub fn stop_haptics() {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: Lock-guarded CoreHaptics shutdown.
     unsafe {
         ffi::nj_ios_haptics_stop();
@@ -473,12 +481,12 @@ pub fn stop_haptics() {
 
 /// Fires a crisp tactile feedback click (`0` light, `1` medium, `2` rigid) for on-screen buttons.
 pub fn tap_haptic(style: i32) {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: Dispatches `UIImpactFeedbackGenerator` on main queue.
     unsafe {
         ffi::nj_ios_haptics_tap(style);
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = style;
     }
@@ -486,12 +494,12 @@ pub fn tap_haptic(style: i32) {
 
 /// Starts or stops CoreMotion device gyro/accelerometer sampling for telescopic controller fallback.
 pub fn set_device_motion_enabled(enabled: bool) {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: Manages `CMMotionManager` updates.
     unsafe {
         ffi::nj_ios_motion_set_enabled(enabled);
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = enabled;
     }
@@ -499,7 +507,7 @@ pub fn set_device_motion_enabled(enabled: bool) {
 
 /// Reads the latest device gyro `(rad/s)` and accelerometer `(m/s^2)` sample when active.
 pub fn read_device_motion() -> Option<([f32; 3], [f32; 3])> {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let (mut gx, mut gy, mut gz, mut ax, mut ay, mut az) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         // SAFETY: All out pointers are valid stack locals.
@@ -508,7 +516,7 @@ pub fn read_device_motion() -> Option<([f32; 3], [f32; 3])> {
         };
         ok.then_some(([gx, gy, gz], [ax, ay, az]))
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         None
     }
@@ -516,7 +524,7 @@ pub fn read_device_motion() -> Option<([f32; 3], [f32; 3])> {
 
 /// Starts the background `NWPathMonitor` watcher.
 pub fn start_network_monitor() {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: Idempotent `NWPathMonitor` startup.
     unsafe {
         ffi::nj_ios_network_start();
@@ -525,14 +533,14 @@ pub fn start_network_monitor() {
 
 /// Reads the latest `NWPathMonitor` status.
 pub fn read_network_info() -> Option<NetworkInfo> {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let mut info = NetworkInfo::default();
         // SAFETY: `info` is a valid stack struct.
         let ok = unsafe { ffi::nj_ios_network_read(&mut info) };
         ok.then_some(info)
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         None
     }
@@ -540,12 +548,12 @@ pub fn read_network_info() -> Option<NetworkInfo> {
 
 /// Returns `UIPasteboard.generalPasteboard.changeCount` (no iOS 16 paste banner).
 pub fn pasteboard_change_count() -> i64 {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: Non-reading UIPasteboard metadata query.
         unsafe { ffi::nj_ios_pasteboard_change_count() }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         0
     }
@@ -553,12 +561,12 @@ pub fn pasteboard_change_count() -> i64 {
 
 /// Returns `UIPasteboard.generalPasteboard.hasStrings` (no iOS 16 paste banner).
 pub fn pasteboard_has_strings() -> bool {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: Non-reading UIPasteboard metadata query.
         unsafe { ffi::nj_ios_pasteboard_has_strings() }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         false
     }
@@ -566,12 +574,12 @@ pub fn pasteboard_has_strings() -> bool {
 
 /// Returns `UIPasteboard.generalPasteboard.hasImages` (no iOS 16 paste banner).
 pub fn pasteboard_has_image() -> bool {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: Non-reading UIPasteboard metadata query.
         unsafe { ffi::nj_ios_pasteboard_has_image() }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         false
     }
@@ -579,7 +587,7 @@ pub fn pasteboard_has_image() -> bool {
 
 /// Reads a PNG-encoded image from `UIPasteboard`, if present.
 pub fn pasteboard_read_png() -> Option<Vec<u8>> {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let mut ptr: *mut u8 = std::ptr::null_mut();
         let mut len: usize = 0;
@@ -592,15 +600,73 @@ pub fn pasteboard_read_png() -> Option<Vec<u8>> {
         unsafe { ffi::nj_ios_free_buffer(ptr) };
         Some(bytes)
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
+        None
+    }
+}
+
+/// Where [`stored_write`] keeps a copy: the app's preferences, or the Keychain for secrets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stored {
+    Defaults,
+    Keychain,
+}
+
+/// Keeps `data` under `key` in NSUserDefaults or the Keychain, which survive tvOS emptying
+/// `Library/Caches`. False when it could not be kept.
+pub fn stored_write(place: Stored, key: &str, data: &[u8]) -> bool {
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    {
+        let Ok(key) = std::ffi::CString::new(key) else {
+            return false;
+        };
+        // SAFETY: `key` is NUL-terminated and `data` is valid for `data.len()` bytes; both are copied.
+        unsafe {
+            match place {
+                Stored::Defaults => ffi::nj_ios_defaults_write(key.as_ptr(), data.as_ptr(), data.len()),
+                Stored::Keychain => ffi::nj_ios_keychain_write(key.as_ptr(), data.as_ptr(), data.len()),
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+    {
+        let _ = (place, key, data);
+        false
+    }
+}
+
+/// What [`stored_write`] kept under `key`, if anything.
+pub fn stored_read(place: Stored, key: &str) -> Option<Vec<u8>> {
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    {
+        let key = std::ffi::CString::new(key).ok()?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len: usize = 0;
+        // SAFETY: On success `ptr` is a `malloc` buffer of `len` bytes freed by `nj_ios_free_buffer`.
+        let ok = unsafe {
+            match place {
+                Stored::Defaults => ffi::nj_ios_defaults_read(key.as_ptr(), &mut ptr, &mut len),
+                Stored::Keychain => ffi::nj_ios_keychain_read(key.as_ptr(), &mut ptr, &mut len),
+            }
+        };
+        if !ok || ptr.is_null() || len == 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        unsafe { ffi::nj_ios_free_buffer(ptr) };
+        Some(bytes)
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+    {
+        let _ = (place, key);
         None
     }
 }
 
 /// Writes a PNG image onto `UIPasteboard`.
 pub fn pasteboard_write_png(png: &[u8]) -> bool {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         if png.is_empty() {
             return false;
@@ -608,7 +674,7 @@ pub fn pasteboard_write_png(png: &[u8]) -> bool {
         // SAFETY: `png` pointer is valid for `png.len()` bytes during the call.
         unsafe { ffi::nj_ios_pasteboard_write_png(png.as_ptr(), png.len()) }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = png;
         false
@@ -617,7 +683,7 @@ pub fn pasteboard_write_png(png: &[u8]) -> bool {
 
 /// Atomically writes both UTF-8 `text` and `png` onto `UIPasteboard`.
 pub fn pasteboard_write_text_and_png(text: &str, png: &[u8]) -> bool {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         if png.is_empty() {
             return false;
@@ -630,7 +696,7 @@ pub fn pasteboard_write_text_and_png(text: &str, png: &[u8]) -> bool {
             ffi::nj_ios_pasteboard_write_text_and_png(c_text.as_ptr(), png.as_ptr(), png.len())
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = (text, png);
         false
@@ -639,13 +705,13 @@ pub fn pasteboard_write_text_and_png(text: &str, png: &[u8]) -> bool {
 
 /// Reads device battery percentage (`0..=100`), or `None` when unavailable (e.g. Simulator).
 pub fn battery_percent() -> Option<u8> {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: `UIDevice.batteryLevel` query.
         let pct = unsafe { ffi::nj_ios_battery_percent() };
         (0..=100).contains(&pct).then_some(pct as u8)
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         None
     }
@@ -653,7 +719,7 @@ pub fn battery_percent() -> Option<u8> {
 
 /// Reads device thermal state (`NSProcessInfo.thermalState`).
 pub fn thermal_state() -> ThermalState {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: Thread-safe NSProcessInfo query.
         match unsafe { ffi::nj_ios_thermal_state() } {
@@ -663,7 +729,7 @@ pub fn thermal_state() -> ThermalState {
             _ => ThermalState::Nominal,
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         ThermalState::Nominal
     }
@@ -671,12 +737,12 @@ pub fn thermal_state() -> ThermalState {
 
 /// Current on-screen keyboard occlusion height in logical points (`0.0` when hidden).
 pub fn keyboard_height() -> f32 {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: Atomic float load.
         unsafe { ffi::nj_ios_keyboard_height() }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         0.0
     }
@@ -684,7 +750,7 @@ pub fn keyboard_height() -> f32 {
 
 /// Presents the iOS share sheet (`UIActivityViewController`) for a local file path.
 pub fn share_file(ui_window: *mut c_void, path: &std::path::Path) -> bool {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let Ok(c_path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
             return false;
@@ -692,7 +758,7 @@ pub fn share_file(ui_window: *mut c_void, path: &std::path::Path) -> bool {
         // SAFETY: `c_path` is a valid NUL-terminated C string; `ui_window` is null or live `UIWindow*`.
         unsafe { ffi::nj_ios_share_file(ui_window, c_path.as_ptr()) }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = (ui_window, path);
         false
@@ -701,12 +767,12 @@ pub fn share_file(ui_window: *mut c_void, path: &std::path::Path) -> bool {
 
 /// Attaches a `UIPencilInteraction` observer to the root view and drains double-tap counts.
 pub fn install_pencil_interaction(ui_window: *mut c_void) {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: Main-thread UIKit interaction registration.
     unsafe {
         ffi::nj_ios_install_pencil_interaction(ui_window);
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = ui_window;
     }
@@ -714,12 +780,12 @@ pub fn install_pencil_interaction(ui_window: *mut c_void) {
 
 /// Returns and clears the number of Apple Pencil double-taps received since the last call.
 pub fn take_pencil_taps() -> u32 {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: Lock-free atomic exchange.
         unsafe { ffi::nj_ios_take_pencil_taps() }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         0
     }
@@ -727,12 +793,12 @@ pub fn take_pencil_taps() -> u32 {
 
 /// Presents the native camera QR scanner for pairing/invite URIs (`rubylight://`).
 pub fn start_qr_scanner(ui_window: *mut c_void) -> bool {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: Main-thread modal camera presentation.
         unsafe { ffi::nj_ios_qr_scan_start(ui_window) }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = ui_window;
         false
@@ -741,7 +807,7 @@ pub fn start_qr_scanner(ui_window: *mut c_void) -> bool {
 
 /// Takes a completed QR scan payload, if one arrived.
 pub fn take_qr_scan_result() -> Option<String> {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let mut buf = [0u8; 2048];
         // SAFETY: `buf` is valid writable memory of length `buf.len()`.
@@ -751,7 +817,7 @@ pub fn take_qr_scan_result() -> Option<String> {
         }
         String::from_utf8(buf[..len].to_vec()).ok()
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         None
     }
@@ -760,12 +826,12 @@ pub fn take_qr_scan_result() -> Option<String> {
 /// Starts Apple's `NWBrowser` for `_nvstream._tcp` LAN discovery (respects iOS Local Network
 /// permissions without requiring Apple's restricted multicast entitlement).
 pub fn start_bonjour_browser() -> bool {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         // SAFETY: Thread-safe dispatch onto private Network.framework serial queue.
         unsafe { ffi::nj_ios_bonjour_start() }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         false
     }
@@ -773,7 +839,7 @@ pub fn start_bonjour_browser() -> bool {
 
 /// Stops the active `NWBrowser` LAN discovery session and cancels in-flight resolves.
 pub fn stop_bonjour_browser() {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     // SAFETY: Thread-safe dispatch onto private Network.framework serial queue.
     unsafe {
         ffi::nj_ios_bonjour_stop();
@@ -782,7 +848,7 @@ pub fn stop_bonjour_browser() {
 
 /// Drains newly resolved `_nvstream._tcp` hosts as `(name, addresses, port)` tuples.
 pub fn poll_bonjour_hosts() -> Vec<(String, Vec<std::net::IpAddr>, u16)> {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let mut buf = [0u8; 16_384];
         // SAFETY: `buf` is valid writable memory of length `buf.len()`.
@@ -793,7 +859,7 @@ pub fn poll_bonjour_hosts() -> Vec<(String, Vec<std::net::IpAddr>, u16)> {
         let raw = String::from_utf8_lossy(&buf[..len]);
         parse_bonjour_poll_lines(&raw)
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         Vec::new()
     }

@@ -930,7 +930,7 @@ impl App {
         };
         // A Mac decodes on the processor where the GPU decoder cannot run, and says why.
         // iOS uses the CPU PyroWave decoder directly (no Vulkan/MoltenVK compute SDK on iOS).
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         if settings.codec.is_pyrowave() && settings.pyrowave_decoder == config::PyroWaveDecoder::Gpu
         {
             eprintln!("nightjar: PyroWave decodes on the processor on iOS");

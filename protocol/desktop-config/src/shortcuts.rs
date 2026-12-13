@@ -233,7 +233,11 @@ impl Key {
 
     /// The name on the key, in English (drawn through `tr`).
     pub fn cap(self) -> Cow<'static, str> {
-        self.cap_for(cfg!(any(target_os = "macos", target_os = "ios")))
+        self.cap_for(cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )))
     }
 }
 
@@ -260,7 +264,14 @@ pub fn vk_cap_for(code: u16, macos: bool) -> String {
 
 /// What a stream hotkey's key is called on this platform.
 pub fn vk_cap(code: u16) -> String {
-    vk_cap_for(code, cfg!(any(target_os = "macos", target_os = "ios")))
+    vk_cap_for(
+        code,
+        cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )),
+    )
 }
 
 /// What the key with this virtual-key code prints on QWERTY; only keys that print have one.
@@ -371,7 +382,11 @@ impl Chord {
 
     /// The names on the keys, left to right, in English (drawn through `tr`).
     pub fn caps(self) -> Vec<Cow<'static, str>> {
-        self.caps_for(cfg!(any(target_os = "macos", target_os = "ios")))
+        self.caps_for(cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )))
     }
 
     /// The chord as text in the language in use: "Ctrl+Alt+Shift+Q" ("Strg+Alt+Umschalt+Q").
@@ -536,7 +551,14 @@ pub fn hotkeys() -> Vec<Bound> {
 
 /// Why a recorded chord was refused, in the user's language.
 pub fn hotkey_error_text(error: &HotkeyError) -> String {
-    hotkey_error_text_for(error, cfg!(any(target_os = "macos", target_os = "ios")))
+    hotkey_error_text_for(
+        error,
+        cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )),
+    )
 }
 
 /// Like [`hotkey_error_text`], choosing macOS or Windows/Linux key names explicitly.

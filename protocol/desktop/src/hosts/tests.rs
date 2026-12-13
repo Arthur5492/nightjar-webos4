@@ -896,7 +896,7 @@ fn pin_move_external_ip_and_stun_keep_typed_endpoints_in_sync() {
     assert_eq!(hosts.list[0].record.remote_endpoint, EndpointSlot::new("9.9.9.9", 47989));
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 #[test]
 fn set_identity_launches_unicast_probe_once_per_generation_and_probe_batch_joins_all_workers() {
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -24,7 +24,7 @@ impl Shader {
     }
 
     pub fn info(self) -> SDL_GPUShaderCreateInfo {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let (code, entrypoint, format): (&[u8], _, _) = (
             match self {
                 Self::Upscale => include_bytes!("../metal/upscale.metal"),
@@ -36,7 +36,7 @@ impl Shader {
             c"nightjar_fragment",
             SDL_GPU_SHADERFORMAT_MSL,
         );
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         let (code, entrypoint, format): (&[u8], _, _) = match self {
             Self::Upscale => (
                 include_bytes!("../upscale.spv"),

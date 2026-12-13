@@ -127,7 +127,7 @@ impl OverlaySprite {
 /// pixels: macOS/iOS (`NSImage` points) and Linux Wayland (`Wayland_ShowCursor` sets
 /// `wp_viewport_set_destination` to the custom surface's dimensions in logical surface units when
 /// the window uses `SDL_WINDOW_HIGH_PIXEL_DENSITY`). Windows and X11 draw them in physical pixels.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 fn os_cursor_in_points() -> bool {
     true
 }
@@ -137,7 +137,12 @@ fn os_cursor_in_points() -> bool {
     crate::sdl::video_driver_is("wayland")
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "linux"
+)))]
 fn os_cursor_in_points() -> bool {
     false
 }

@@ -4,14 +4,14 @@
 
 use std::sync::atomic::Ordering;
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 use nightjar_core::sdp::{COLOR_RANGE_FULL, COLORSPACE_REC_601, COLORSPACE_REC_2020};
 use nightjar_core::session::{DecodeStatus, VideoSetup};
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 use nightjar_core::video::FrameType;
 
 use super::{Shared, lock};
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 use crate::native_decode::{
     Av1FrameType, Av1Parser, Av1PictureInfo, HevcPictureInfo, ParseError, PictureInfo, SeiMetadata,
 };
@@ -49,7 +49,12 @@ pub(super) fn check_stall(
 
 /// Clears `stall_since_us` only when a frame actually reached the decoded counter; dropped
 /// or failed frames leave `last_decoded_count` unchanged so the stall deadline stays armed.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos"
+))]
 pub(super) fn note_decoded_progress(
     last_decoded_count: &mut u64,
     stall_since_us: &mut Option<u64>,
@@ -63,7 +68,7 @@ pub(super) fn note_decoded_progress(
 
 /// Newly GPU-confirmed decodes since `applied` was last synced into the shared counter:
 /// saturating, so a restarted session's smaller count applies nothing rather than underflowing.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn confirmed_delta(applied: u64, confirmed: u64) -> u64 {
     confirmed.saturating_sub(applied)
 }
@@ -89,7 +94,7 @@ pub(super) fn frame_pts(number: u32, rtp_timestamp: u32) -> i64 {
 }
 
 /// Returns the visible crop rectangle when display dimensions are smaller than coded dimensions.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn visible_crop(
     width: i32,
     height: i32,
@@ -100,7 +105,7 @@ pub(super) fn visible_crop(
 }
 
 /// Maps `VideoSetup::color_space` to the FFmpeg/CICP matrix code stored in native picture metadata.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn meta_color_space(setup: &VideoSetup) -> i32 {
     match setup.color_space {
         COLORSPACE_REC_601 => 5,
@@ -110,7 +115,7 @@ pub(super) fn meta_color_space(setup: &VideoSetup) -> i32 {
 }
 
 /// Maps `VideoSetup::color_range` to the FFmpeg range code stored in native picture metadata.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn meta_color_range(setup: &VideoSetup) -> i32 {
     if setup.color_range == COLOR_RANGE_FULL {
         2
@@ -121,13 +126,19 @@ pub(super) fn meta_color_range(setup: &VideoSetup) -> i32 {
 
 /// The `color_trc` a native picture's metadata carries for its parsed VUI/sequence transfer:
 /// the signalled CICP value (18 for HLG, 16 for PQ, etc.) or 0 (unspecified) when absent.
-#[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(dead_code))]
+#[cfg_attr(
+    any(target_os = "macos", target_os = "ios", target_os = "tvos"),
+    allow(dead_code)
+)]
 pub(super) fn meta_color_trc(transfer: Option<u32>) -> i32 {
     transfer.map_or(0, |t| t as i32)
 }
 
 /// The stream's codec as the native parsers see it (the FFmpeg ladder's `codec_of`).
-#[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(dead_code))]
+#[cfg_attr(
+    any(target_os = "macos", target_os = "ios", target_os = "tvos"),
+    allow(dead_code)
+)]
 pub(super) fn native_codec_of(setup: &VideoSetup) -> Codec {
     match super::ffmpeg::codec_of(setup) {
         crate::media::Codec::H264 => Codec::H264,
@@ -137,7 +148,7 @@ pub(super) fn native_codec_of(setup: &VideoSetup) -> Codec {
 }
 
 /// Human-readable codec label for native-rung parse/decode diagnostics.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn codec_label(codec: Codec) -> &'static str {
     match codec {
         Codec::H264 => "H.264",
@@ -149,30 +160,36 @@ pub(super) fn codec_label(codec: Codec) -> &'static str {
 /// The Phase 1 H.264 parser behind a sole-owner move: its cros-codecs SPS/PPS cache is `Rc`,
 /// so the parser itself is not `Send`, but it is only ever touched through `&mut` by the one
 /// decoder thread that owns it — moving the whole value transfers that sole ownership.
-#[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(dead_code))]
+#[cfg_attr(
+    any(target_os = "macos", target_os = "ios", target_os = "tvos"),
+    allow(dead_code)
+)]
 struct SendParser(Parser);
 
 // SAFETY: see the type doc; no `Rc` clone is ever shared across threads.
 unsafe impl Send for SendParser {}
 
 /// The Phase 1 HEVC parser behind the same sole-owner move.
-#[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(dead_code))]
+#[cfg_attr(
+    any(target_os = "macos", target_os = "ios", target_os = "tvos"),
+    allow(dead_code)
+)]
 struct SendHevcParser(HevcParser);
 
 // SAFETY: see `SendParser`; no `Rc` clone is ever shared across threads.
 unsafe impl Send for SendHevcParser {}
 
 /// The Phase 1 AV1 parser behind the same sole-owner move.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 struct SendAv1Parser(Av1Parser);
 
 // SAFETY: see `SendParser`; no `Rc` clone is ever shared across threads.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 unsafe impl Send for SendAv1Parser {}
 
 /// One parsed access unit, codec-shaped as its parser produced it. Variants are boxed because
 /// the info types are multi-kilobyte and only one codec is live per stream.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 #[derive(Clone)]
 pub(super) enum Parsed {
     H264(Box<PictureInfo>),
@@ -182,14 +199,14 @@ pub(super) enum Parsed {
 
 /// Sole-owner bundle of the H.264, HEVC, and AV1 Phase 1 parsers for 3-codec native rungs
 /// (`vk_direct`, `d3d12_direct`).
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) struct AllCodecParsers {
     h264: SendParser,
     hevc: SendHevcParser,
     av1: SendAv1Parser,
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 impl AllCodecParsers {
     pub(super) fn new() -> Self {
         Self {
@@ -285,7 +302,7 @@ impl H264HevcParsers {
 
 /// The parsed picture's signalled transfer characteristics, when its colour description is
 /// present: H.264/HEVC from the SPS VUI, AV1 from the sequence colour config.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
     match parsed {
         Parsed::H264(info) => info
@@ -312,7 +329,7 @@ pub(super) fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
 /// decodable keyframe for its codec (H.264/HEVC `is_idr`, coded AV1 `KeyFrame` — never a
 /// `show_existing_frame` keyframe that depends on prior DPB state), or the host signalled
 /// `FrameType::Idr` on a non-show-existing picture.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn parsed_is_keyframe(parsed: &Parsed, frame_type: FrameType) -> bool {
     if let Parsed::Av1(info) = parsed
         && info.frame.show_existing_frame
@@ -328,7 +345,7 @@ pub(super) fn parsed_is_keyframe(parsed: &Parsed, frame_type: FrameType) -> bool
 }
 
 /// Dynamic HDR SEI/RPU metadata carried by a parsed access unit.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn parsed_sei(parsed: &Parsed) -> SeiMetadata {
     match parsed {
         Parsed::H264(info) => info.sei,
@@ -338,7 +355,7 @@ pub(super) fn parsed_sei(parsed: &Parsed) -> SeiMetadata {
 }
 
 /// Display (render/cropped) dimensions carried by a parsed picture.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn parsed_display_size(parsed: &Parsed) -> (u32, u32) {
     match parsed {
         Parsed::H264(info) => (info.params.display_width, info.params.display_height),
@@ -348,7 +365,7 @@ pub(super) fn parsed_display_size(parsed: &Parsed) -> (u32, u32) {
 }
 
 /// Coded dimensions carried by a parsed picture.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn parsed_coded_size(parsed: &Parsed) -> (u32, u32) {
     match parsed {
         Parsed::H264(info) => (info.params.coded_width, info.params.coded_height),
@@ -386,7 +403,7 @@ pub(super) fn is_eight_bit_420_h264_hevc(parsed: &Parsed) -> bool {
 
 /// Shared tail of an in-rung session rebuild: clears the stall clock and one-shot full-ring
 /// log flag, counts the rebuild, and advances the global decoder generation.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub(super) fn finish_rebuild(
     stall_since_us: &mut Option<u64>,
     said_full: &mut bool,

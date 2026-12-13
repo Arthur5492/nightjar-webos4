@@ -378,9 +378,9 @@ type GetIntegerv = unsafe extern "C" fn(c_uint, *mut c_int);
 type GetError = unsafe extern "C" fn() -> c_uint;
 
 /// macOS and iOS hold their VideoToolbox `SDL_Texture` cache in `VideoTexture::importer` so `destroy()` drops it.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 pub struct Importer { slot: Option<Box<dyn std::any::Any>> }
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 impl Importer {
     pub fn new() -> Result<Self, String> { Err("DMA-BUF EGL import is unavailable on Apple platforms".into()) }
     /// # Safety

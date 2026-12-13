@@ -216,7 +216,7 @@ mod sys {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: plain syscalls on descriptors made here.
         unsafe {
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             {
                 if libc::pipe(fds.as_mut_ptr()) != 0 { return Err(io::Error::last_os_error()); }
                 for fd in fds {
@@ -227,7 +227,7 @@ mod sys {
                     }
                 }
             }
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
             if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
                 return Err(io::Error::last_os_error());
             }

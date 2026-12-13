@@ -28,14 +28,15 @@ pub(crate) fn is_congestion_send_error(error: &io::Error) -> bool {
     const CONGESTION_OS_ERRORS: &[i32] = &[10055]; // WSAENOBUFS
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const CONGESTION_OS_ERRORS: &[i32] = &[105]; // ENOBUFS
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     const CONGESTION_OS_ERRORS: &[i32] = &[55]; // ENOBUFS
     #[cfg(not(any(
         windows,
         target_os = "linux",
         target_os = "android",
         target_os = "macos",
-        target_os = "ios"
+        target_os = "ios",
+        target_os = "tvos"
     )))]
     const CONGESTION_OS_ERRORS: &[i32] = &[];
     error
@@ -56,6 +57,7 @@ pub(crate) fn wait_readable(socket: &UdpSocket, timeout: Duration) -> io::Result
     target_os = "android",
     target_os = "macos",
     target_os = "ios",
+    target_os = "tvos",
     target_os = "freebsd",
     target_os = "openbsd",
     target_os = "netbsd"
@@ -79,6 +81,7 @@ mod wait {
         target_os = "android",
         target_os = "macos",
         target_os = "ios",
+        target_os = "tvos",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd"
@@ -145,6 +148,7 @@ mod wait {
     target_os = "android",
     target_os = "macos",
     target_os = "ios",
+    target_os = "tvos",
     target_os = "freebsd",
     target_os = "openbsd",
     target_os = "netbsd"
@@ -785,7 +789,7 @@ mod tests {
         )));
         #[cfg(any(target_os = "linux", target_os = "android"))]
         assert!(is_congestion_send_error(&io::Error::from_raw_os_error(105)));
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         assert!(is_congestion_send_error(&io::Error::from_raw_os_error(55)));
         #[cfg(windows)]
         assert!(is_congestion_send_error(&io::Error::from_raw_os_error(

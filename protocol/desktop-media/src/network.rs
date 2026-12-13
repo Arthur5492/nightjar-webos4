@@ -978,7 +978,7 @@ fn read() -> Result<Network, String> {
     Ok(Network { wifi: interface.medium == Medium::Wireless && !cellular, cellular, ..Default::default() })
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn ios_interface(name: &str) -> (Interface, bool) {
     let vpn = name.starts_with("utun") || name.starts_with("ipsec") || name.starts_with("ppp");
     let cellular = name.starts_with("pdp_ip");
@@ -1008,13 +1008,13 @@ fn ios_interface(name: &str) -> (Interface, bool) {
     (Interface { medium, link_mbps: 0, vpn }, cellular)
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn interface_toward(addr: SocketAddr) -> Option<Interface> {
     let name = interface_name_toward(addr).ok()?;
     Some(ios_interface(&name).0)
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn read() -> Result<Network, String> {
     if let Some(info) = crate::ios_bridge::read_network_info() {
         return Ok(Network {

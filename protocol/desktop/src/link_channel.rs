@@ -132,7 +132,7 @@ mod os {
         Some(std::env::temp_dir().join(format!("nightjar-link-{}", unsafe { libc::geteuid() })))
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub fn address() -> Option<PathBuf> {
         None
     }
@@ -143,7 +143,7 @@ mod os {
     }
 
     /// The user at the other end, as the kernel knows it.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     fn peer_user(conn: &UnixStream) -> Option<u32> {
         let (mut uid, mut gid) = (0, 0);
         // getpeereid returns the effective credentials of the connected local peer.

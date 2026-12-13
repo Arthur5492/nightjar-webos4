@@ -20,7 +20,7 @@ pub use nightjar_desktop_media::{
 pub use nightjar_desktop_media::gpu_adapters;
 #[cfg(any(target_os = "linux", test))]
 pub use nightjar_desktop_media::{linux_diagnosis, linux_video};
-#[cfg(any(target_os = "macos", target_os = "ios", test))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", test))]
 pub use nightjar_desktop_media::mac_display;
 #[cfg(target_os = "linux")]
 pub use nightjar_desktop_media::usb_linux;

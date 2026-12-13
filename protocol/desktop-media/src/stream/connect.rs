@@ -195,8 +195,7 @@ fn check_resume(
     core_launch::check_resume(join, paired, running, offered, read).map_err(map_connect_error)
 }
 
-const APP_GONE: &str =
-    "The original app is no longer running on the PC. Choose an app to start a new stream.";
+use nightjar_policy::continue_here::APP_GONE;
 
 fn resume_refused(join: bool, code: i32, message: &str) -> Option<String> {
     use nightjar_policy::continue_here::{ResumeRefusal, resume_refusal};

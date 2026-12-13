@@ -26,7 +26,7 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
@@ -49,7 +49,7 @@ pub fn logs_dir() -> io::Result<PathBuf> {
 pub fn open_folder() -> Result<(), String> {
     let dir = logs_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let report = dir.join(REPORT);
         let target = if report.is_file() { report } else { dir.join(CURRENT) };
@@ -58,7 +58,7 @@ pub fn open_folder() -> Result<(), String> {
         }
         return Err(format!("Could not present iOS share sheet for {}", target.display()));
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let opener = match std::env::consts::OS {
             "windows" => "explorer",

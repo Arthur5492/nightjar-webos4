@@ -461,7 +461,15 @@ pub struct FlipGuard {
 pub fn sync_interval(mode: PacingMode, sync: VrrSync) -> i32 {
     match (mode, sync) {
         (PacingMode::Vsync, _) => 1,
-        (PacingMode::HostTimes, _) if cfg!(any(target_os = "macos", target_os = "ios")) => 1,
+        (PacingMode::HostTimes, _)
+            if cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos"
+            )) =>
+        {
+            1
+        }
         (PacingMode::Immediate | PacingMode::HostTimes, VrrSync::Present1) => 1,
         _ => 0,
     }

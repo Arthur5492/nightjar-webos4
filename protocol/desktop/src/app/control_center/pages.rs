@@ -635,38 +635,61 @@ impl Host<'_> {
             }
             // The page is theirs alone: who waits to join and the guests show without a fold to open.
             "guests" => show_guests_section(ui, s),
+            // Copies need a clipboard and exports a place the player can open the file from: an
+            // Apple TV has neither (the file would sit in the app's own container), so it keeps
+            // only the diagnostics to read on screen.
             "export_statistics" => {
-                if menu_style::action(ui, Icon::ClipboardDown, tr("Copy stats"), None).clicked() {
+                use nightjar_desktop_ui::device::{HAS_CLIPBOARD, HAS_FILES};
+                if HAS_CLIPBOARD
+                    && menu_style::action(ui, Icon::ClipboardDown, tr("Copy stats"), None).clicked()
+                {
                     let report = s.overlay_copy_text();
                     if !report.is_empty() {
                         s.copy_report(&report);
                     }
                 }
                 let renderer_name = self.renderer_name;
-                menu_style::fold(ui, "stream-diagnostics", Icon::Pulse, tr("Stream & device diagnostics"), |ui| {
-                    let diag = s.diagnostics_text(VERSION, renderer_name);
-                    let mut view = diag.as_str();
-                    egui::ScrollArea::vertical()
-                        .id_salt("stream-diagnostics-scroll")
-                        .max_height(210.0)
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut view)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(true)
-                                    .lock_focus(false),
-                            );
-                        });
-                    ui.add_space(theme::space::XS);
-                    if menu_style::button(ui, tr("Copy diagnostics")).clicked() {
-                        s.copy_report(&s.diagnostics_text(VERSION, renderer_name));
-                    }
-                });
-                if menu_style::action(ui, Icon::Download, tr("Export statistics (last hour)"), None).clicked() {
+                menu_style::fold(
+                    ui,
+                    "stream-diagnostics",
+                    Icon::Pulse,
+                    tr("Stream & device diagnostics"),
+                    |ui| {
+                        let diag = s.diagnostics_text(VERSION, renderer_name);
+                        let mut view = diag.as_str();
+                        egui::ScrollArea::vertical()
+                            .id_salt("stream-diagnostics-scroll")
+                            .max_height(210.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut view)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .interactive(true)
+                                        .lock_focus(false),
+                                );
+                            });
+                        ui.add_space(theme::space::XS);
+                        if HAS_CLIPBOARD && menu_style::button(ui, tr("Copy diagnostics")).clicked()
+                        {
+                            s.copy_report(&s.diagnostics_text(VERSION, renderer_name));
+                        }
+                    },
+                );
+                if HAS_FILES
+                    && menu_style::action(
+                        ui,
+                        Icon::Download,
+                        tr("Export statistics (last hour)"),
+                        None,
+                    )
+                    .clicked()
+                {
                     s.export_statistics = true;
                 }
-                if menu_style::action(ui, Icon::File, tr("Report a problem"), None).clicked() {
+                if HAS_FILES
+                    && menu_style::action(ui, Icon::File, tr("Report a problem"), None).clicked()
+                {
                     s.export_problem_report = true;
                 }
             }

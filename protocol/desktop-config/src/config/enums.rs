@@ -193,9 +193,15 @@ pub enum DecoderPreference {
 /// (switch to `Cpu`); every other codec works.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PyroWaveDecoder {
-    #[cfg_attr(any(target_os = "macos", target_os = "ios"), default)]
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "ios", target_os = "tvos"),
+        default
+    )]
     Cpu,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), default)]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+        default
+    )]
     Gpu,
 }
 

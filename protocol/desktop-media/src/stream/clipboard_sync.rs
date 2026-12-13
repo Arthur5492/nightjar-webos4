@@ -220,22 +220,22 @@ impl Clipboard for Sdl {
         crate::clipboard_files::write_os_files(paths)
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     fn skip_startup_baseline(&self) -> bool {
         true
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     fn should_read_text(&self) -> bool {
         crate::ios_bridge::pasteboard_has_strings()
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     fn should_read_png(&self) -> bool {
         crate::ios_bridge::pasteboard_has_image()
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     fn change_count(&self) -> Option<i64> {
         Some(crate::ios_bridge::pasteboard_change_count())
     }

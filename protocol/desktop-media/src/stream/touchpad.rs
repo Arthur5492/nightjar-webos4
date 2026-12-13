@@ -123,7 +123,7 @@ pub fn pointer_from_touchpad(which: SDL_MouseID) -> bool {
 type Source = raw::RawTouchpad;
 #[cfg(target_os = "linux")]
 type Source = evdev::Evdev;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 type Source = trackpad::Trackpad;
 
 /// The stream's touchpad passthrough: off until the first pump with the setting on.
@@ -134,7 +134,13 @@ pub struct Touchpad {
     #[cfg(target_os = "linux")]
     pending_transport: Option<Transport>,
     started: bool,
-    #[cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "ios"))]
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    ))]
     source: Option<Source>,
 }
 
@@ -144,7 +150,13 @@ impl super::Streaming {
         if !self.settings.native_touchpad {
             return;
         }
-        #[cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "ios"))]
+        #[cfg(any(
+            windows,
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        ))]
         {
             if !self.touchpad.started {
                 self.touchpad.started = true;
@@ -222,7 +234,13 @@ impl super::Streaming {
                 let _ = self.session.input(|q| transport.send(outs, q));
             }
         }
-        #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )))]
         {
             let _ = window;
             if !self.touchpad.started {
@@ -242,7 +260,7 @@ impl super::Streaming {
         // SAFETY: union members read by event type.
         unsafe {
             let kind = SDL_EventType(event.r#type);
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             if let Some(source) = self.touchpad.source.as_mut() {
                 if source.finger(event) {
                     return true;
@@ -301,7 +319,7 @@ pub fn normalize(value: u32, min: i32, max: i32) -> f32 {
 
 #[cfg(target_os = "linux")]
 mod evdev;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 mod trackpad;
 
 #[cfg(windows)]

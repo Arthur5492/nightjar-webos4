@@ -202,7 +202,7 @@ pub struct VideoTexture {
     held: Option<media::Frame>,
     /// Retained `CVPixelBufferRef` and metadata from the direct Apple VideoToolbox decoder, kept
     /// alive while the Metal `SDL_Texture` samples its IOSurface.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     held_vt: Option<(
         super::macos_vt::native::RetainedPixelBuffer,
         super::macos_vt::VtFrameMeta,
@@ -356,7 +356,7 @@ impl Default for VideoTexture {
             // Linux (DMA-BUF VAAPI frame) and macOS/iOS (FFmpeg VideoToolbox frame).
             #[cfg(unix)]
             held: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             held_vt: None,
             #[cfg(target_os = "linux")]
             held_v4l2: None,
@@ -550,7 +550,7 @@ impl VideoTexture {
             media::Picture::Frame(frame) => frame.info().color_trc,
             #[cfg(windows)]
             media::Picture::D3d12Video { meta, .. } => meta.color_trc,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             media::Picture::VtPixelBuffer { meta, .. } => meta.color_trc,
             media::Picture::VkVideo { meta, .. } => meta.color_trc,
             #[cfg(target_os = "linux")]
@@ -584,7 +584,7 @@ impl VideoTexture {
             }
             #[cfg(windows)]
             media::Picture::D3d12Video { meta, .. } => meta.dolby_vision.is_some(),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             media::Picture::VtPixelBuffer { meta, .. } => meta.dolby_vision.is_some(),
             media::Picture::VkVideo { meta, .. } => meta.dolby_vision.is_some(),
             #[cfg(target_os = "linux")]
@@ -1080,7 +1080,7 @@ pub(super) mod macos_video_check;
 #[cfg(test)]
 pub(crate) mod tests;
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 impl VideoTexture {
     pub(super) fn metalfx_source(&self) -> Option<(*mut c_void, media::FrameInfo)> {
         if self.is_hdr() {

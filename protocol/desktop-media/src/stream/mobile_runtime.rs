@@ -38,7 +38,7 @@ impl SafeInsets {
         if window.is_null() {
             return Self::default();
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             // SAFETY: live window on main thread.
             let ui_win = unsafe {
@@ -295,7 +295,7 @@ impl MobileRuntime {
     /// # Safety
     /// `window` must be null or a live `SDL_Window` on the main thread.
     pub unsafe fn safe_insets_for(&self, window: *mut SDL_Window) -> SafeInsets {
-        if !cfg!(target_os = "ios") {
+        if !cfg!(any(target_os = "ios", target_os = "tvos")) {
             return SafeInsets::default();
         }
         if self.has_cached_safe_insets {
@@ -339,8 +339,12 @@ impl MobileRuntime {
         let base = above.unwrap_or_else(|| {
             super::viewport(picture, area, settings.video_scaling, settings.align_video_top)
         });
-        let fit = above.is_none() && (self.controls_pane.is_some()
-            || effective_safe_area_fit(cfg!(target_os = "ios") && settings.safe_area_fit, settings.video_scaling));
+        let fit = above.is_none()
+            && (self.controls_pane.is_some()
+                || effective_safe_area_fit(
+                    cfg!(any(target_os = "ios", target_os = "tvos")) && settings.safe_area_fit,
+                    settings.video_scaling,
+                ));
         adjust_video_rect(
             base, area, safe, density, fit, settings.picture_position_x, settings.picture_position_y,
             self.zoom_scale, self.pan_x, self.pan_y,

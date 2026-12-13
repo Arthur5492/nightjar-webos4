@@ -385,7 +385,7 @@ impl VideoTexture {
     ) -> bool {
         let semi = (cfg!(target_os = "linux")
             || cfg!(target_os = "macos")
-            || cfg!(target_os = "ios"))
+            || cfg!(any(target_os = "ios", target_os = "tvos")))
             && matches!(info.kind, media::FRAME_NV12 | media::FRAME_P010);
         let Some(parameters) = self.planar_target(renderer, info, layout, white_level, semi) else {
             return false;
