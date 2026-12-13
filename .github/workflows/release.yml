@@ -2220,20 +2220,6 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends flatpak ostree >/dev/null
           mkdir -p pages-out/flatpak/repo
           ostree init --mode=archive-z2 --repo=pages-out/flatpak/repo
-          imported=0
-          for arch in x86_64 aarch64; do
-            bundle="linux/nightjar-desktop-${VERSION}-${arch}.flatpak"
-            if [ -s "$bundle" ]; then
-              flatpak build-import-bundle pages-out/flatpak/repo "$bundle"
-              imported=$((imported + 1))
-            elif [ "$arch" = x86_64 ]; then
-              echo "::error::$bundle is missing"
-              exit 1
-            else
-              echo "::warning::$bundle is missing; Flatpak OSTree repo will omit $arch"
-            fi
-          done
-          test "$imported" -ge 1
           gpg_args=()
           meta_gpg_args=()
           if [ -n "$FLATPAK_GPG_KEY_B64" ] && [ -n "$FLATPAK_GPG_KEY_ID" ]; then
@@ -2249,8 +2235,29 @@ jobs:
               printf '### Warning: Unsigned Flatpak OSTree repository\n\n`FLATPAK_GPG_KEY_B64` and/or `FLATPAK_GPG_KEY_ID` are not configured, so the GitHub Pages Flatpak OSTree repo and `.flatpakref`/`.flatpakrepo` files are unsigned. SteamOS Discover rejects unsigned `.flatpakref` remotes until both secrets are set (see `packaging/flathub/README.md`).\n' >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
+          # build-update-repo signs the index. Flatpak also verifies the application commits.
+          refs=()
+          for arch in x86_64 aarch64; do
+            bundle="linux/nightjar-desktop-${VERSION}-${arch}.flatpak"
+            if [ -s "$bundle" ]; then
+              flatpak build-import-bundle "${gpg_args[@]}" pages-out/flatpak/repo "$bundle"
+              refs+=("app/io.github.ramazankara.nightjar/$arch/stable")
+            elif [ "$arch" = x86_64 ]; then
+              echo "::error::$bundle is missing"
+              exit 1
+            else
+              echo "::warning::$bundle is missing; Flatpak OSTree repo will omit $arch"
+            fi
+          done
           flatpak build-update-repo --title="Nightjar" --default-branch=stable "${gpg_args[@]}" pages-out/flatpak/repo
           ostree --repo=pages-out/flatpak/repo refs | grep -qx "app/io.github.ramazankara.nightjar/x86_64/stable"
+          if (( ${#gpg_args[@]} )); then
+            check="$RUNNER_TEMP/flatpak-verify"
+            ostree init --mode=bare-user-only --repo="$check"
+            ostree --repo="$check" remote add --gpg-import="$RUNNER_TEMP/flatpak-pub.gpg" \
+              --set=gpg-verify=true --set=gpg-verify-summary=true nightjar "file://$PWD/pages-out/flatpak/repo"
+            ostree --repo="$check" pull nightjar "${refs[@]}"
+          fi
           python3 scripts/gen_flatpak_repo_meta.py \
             --repo-url "${PAGES_BASE_URL}/flatpak/repo/" \
             --out-dir pages-out/flatpak \
