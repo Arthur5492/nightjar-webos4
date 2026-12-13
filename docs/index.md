@@ -130,6 +130,7 @@ Design notes, measurements and audits for contributors. They describe internals 
 | [HDR on the GPU renderer straight to the display](kms-gpu-hdr.md) | Linux without a desktop session: HDR on video planes, the GPU renderer's HDR through Mesa's `VK_KHR_display`, and the Mesa crash that keeps it off |
 | [Client roaming](protocol/client-roaming.md), [host cursor shapes](protocol/cursor-shape.md), [Frame Warp](protocol/frame-warp.md) | Protocol extensions proposed for Moonlight-compatible hosts |
 | [Android audit, October 2026](android-audit-2026-10.md) | Audit findings and their resolution |
+| [The webOS 4 media path](webos4.md) | Video and sound on 2018 and 2019 LG TVs, and their decoder delay |
 | [Rename history](RENAME.md) | The renames to Nightjar, and the identifiers that keep their old names |
 | [Demo mode](demo/README.md) | The offline demo fixtures used for screenshots and the promotional video |
 

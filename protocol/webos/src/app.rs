@@ -42,7 +42,7 @@ use crate::keyboard::Keyboard;
 use crate::pads::{Action as PadAction, Pads};
 use crate::logf;
 use crate::sdl::{self, Event as SdlEvent, Sdl};
-use crate::settings::StreamOptions;
+use crate::settings::{Codec, StreamOptions};
 use crate::stream::{self, LaunchIntent, Running};
 
 /// Maximum number of ready box-art GPU textures retained in VRAM on the TV before LRU eviction.
@@ -1635,7 +1635,12 @@ impl<'a> App<'a> {
         if let Some(overrides) = h.record.app_settings(&app.uuid, app.id) {
             settings = overrides.apply(&settings);
         }
-        let options = StreamOptions::from_settings(&settings, self.launcher.display, self.multichannel);
+        let mut options = StreamOptions::from_settings(&settings, self.launcher.display, self.multichannel);
+        // webOS 4 decodes H.264 and HEVC only; Automatic picks between those two.
+        let av1_missing = options.codec == Codec::Av1 && crate::ndl::ndl().is_ok_and(|n| !n.supports_av1());
+        if av1_missing {
+            options.codec = Codec::Auto;
+        }
         // Chosen on another device: the TV has no PyroWave decoder, and says so (below).
         let pyrowave = settings.codec.is_pyrowave();
         let (width, height, fps) = (options.width, options.height, options.fps);
@@ -1689,6 +1694,10 @@ impl<'a> App<'a> {
         if pyrowave {
             logf!("codec: PyroWave needs a GPU decoder this TV lacks; this stream uses Automatic");
             notices.push("PyroWave isn’t available on a TV: this stream uses Automatic.");
+        }
+        if av1_missing {
+            logf!("codec: this TV does not decode AV1; this stream uses Automatic");
+            notices.push("This TV doesn’t decode AV1: this stream uses Automatic.");
         }
         // Above 4K60 the TV's decoder may fall behind: said at every start, as Settings says it.
         if nightjar_desktop_ui::ui::tv_stream::stream_may_fall_behind(width, height, fps) {
@@ -2710,6 +2719,12 @@ impl<'a> App<'a> {
             ),
             ("Round trip".into(), rtt),
         ];
+        // webOS 4's pipeline says when a picture is decoded; its wait for the screen follows.
+        if let Some(d) = crate::starfish::take_delay() {
+            self.overlay
+                .stats
+                .push(("TV, to decoded picture".into(), format!("{:.0} ms (most {:.0})", d.average_ms(), d.max_ms)));
+        }
         // The stages of the delay Nightjar can see; the TV's decoding and picture processing it
         // cannot, so they are not in the sum.
         if let Some(t) = &summary {

@@ -5,6 +5,8 @@
 //! The declarations follow webosbrew's `NDL_directmedia_v2.h` and `NDL_directmedia_types.h`
 //! after their correction of August 2026 (the sample rate order, the HDR struct's size and
 //! `NDL_DirectMediaInit`'s single argument). The library is opened at run time.
+//!
+//! webOS 4 has NDL v1 only; there [`crate::starfish`] fills the same call table.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -48,10 +50,10 @@ impl AudioMode {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct VideoInfo {
-    width: c_int,
-    height: c_int,
-    kind: c_int,
+pub(crate) struct VideoInfo {
+    pub width: c_int,
+    pub height: c_int,
+    pub kind: c_int,
     unknown1: c_int,
 }
 
@@ -88,9 +90,27 @@ union AudioInfo {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DataInfo {
-    video: VideoInfo,
+pub(crate) struct DataInfo {
+    pub video: VideoInfo,
     audio: AudioInfo,
+}
+
+impl DataInfo {
+    /// The channels of a load with PCM audio; `None` for another audio kind.
+    pub fn pcm_channels(&self) -> Option<u8> {
+        // SAFETY: every variant starts with `kind`, which says whether `pcm` is the live one;
+        // `build_data_info` points its `channel_mode` at one of the static names.
+        unsafe {
+            if self.audio.kind != AUDIO_PCM || self.audio.pcm.channel_mode.is_null() {
+                return None;
+            }
+            match CStr::from_ptr(self.audio.pcm.channel_mode) {
+                mode if mode == MODE_MONO => Some(1),
+                mode if mode == MODE_6CH => Some(6),
+                _ => Some(2),
+            }
+        }
+    }
 }
 
 // The TV's ABI (32-bit ARM): 16 bytes of video, a 32-byte union aligned for its double.
@@ -121,22 +141,24 @@ pub struct HdrInfo {
 
 const _: () = assert!(std::mem::size_of::<HdrInfo>() == 60);
 
-type LoadCallback = extern "C" fn(c_int, i64, *const c_char);
+pub(crate) type LoadCallback = extern "C" fn(c_int, i64, *const c_char);
 
-struct Api {
-    _lib: Option<Library>,
-    init: unsafe extern "C" fn(*const c_char) -> c_int,
-    quit: Option<unsafe extern "C" fn() -> c_int>,
-    get_error: unsafe extern "C" fn() -> *const c_char,
-    load: unsafe extern "C" fn(*mut DataInfo, Option<LoadCallback>) -> c_int,
-    unload: unsafe extern "C" fn() -> c_int,
-    video_play: unsafe extern "C" fn(*mut c_void, u32, i64) -> c_int,
-    audio_play: unsafe extern "C" fn(*mut c_void, u32, i64) -> c_int,
-    set_hdr_info: Option<unsafe extern "C" fn(HdrInfo) -> c_int>,
+pub(crate) struct Api {
+    pub _lib: Option<Library>,
+    pub init: unsafe extern "C" fn(*const c_char) -> c_int,
+    pub quit: Option<unsafe extern "C" fn() -> c_int>,
+    pub get_error: unsafe extern "C" fn() -> *const c_char,
+    pub load: unsafe extern "C" fn(*mut DataInfo, Option<LoadCallback>) -> c_int,
+    pub unload: unsafe extern "C" fn() -> c_int,
+    pub video_play: unsafe extern "C" fn(*mut c_void, u32, i64) -> c_int,
+    pub audio_play: unsafe extern "C" fn(*mut c_void, u32, i64) -> c_int,
+    pub set_hdr_info: Option<unsafe extern "C" fn(HdrInfo) -> c_int>,
     /// How many decoded pictures wait in NDL's render buffer for their time (as ss4s reads it).
-    render_buffer_length: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
-    audio_support_multichannel: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
-    has_register_callback: bool,
+    pub render_buffer_length: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
+    pub audio_support_multichannel: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
+    pub has_register_callback: bool,
+    /// The webOS 4 path: no AV1, stereo only.
+    pub webos4: bool,
 }
 
 struct State {
@@ -195,6 +217,10 @@ impl Ndl {
                     continue;
                 }
             };
+            // SAFETY: only asks whether the symbol is there.
+            if unsafe { lib.get::<unsafe extern "C" fn()>(b"NDL_DirectMediaLoad\0") }.is_err() {
+                return crate::starfish::api(lib).map(Self::from_api);
+            }
             // SAFETY: the NDL DirectMedia v2 exports, with the signatures documented above.
             let api = unsafe {
                 macro_rules! need {
@@ -222,6 +248,7 @@ impl Ndl {
                     has_register_callback: lib
                         .get::<unsafe extern "C" fn()>(b"NDL_DirectAudioRegisterCallback\0")
                         .is_ok(),
+                    webos4: false,
                     _lib: Some(lib),
                 }
             };
@@ -323,6 +350,9 @@ impl Ndl {
     /// that query describes NDL's PCM path and frequently reports non-3 before load, causing 5.1
     /// to collapse silently to 2.0 stereo (nightjar#335). Log the probe result for diagnostics.
     pub fn multichannel(&self) -> bool {
+        if self.api.webos4 {
+            return false;
+        }
         if let Some(query) = self.api.audio_support_multichannel {
             let mut supported: c_int = -1;
             // SAFETY: a writable int.
@@ -333,6 +363,11 @@ impl Ndl {
             );
         }
         true
+    }
+
+    /// Whether this webOS's decoder API takes AV1 (webOS 5 and later).
+    pub fn supports_av1(&self) -> bool {
+        !self.api.webos4
     }
 
     /// Currently active audio transport loaded into NDL.
@@ -799,6 +834,7 @@ pub(crate) mod test_support {
             render_buffer_length: Some(fake_render_buffer),
             audio_support_multichannel: None,
             has_register_callback: false,
+            webos4: false,
         })
     }
 }

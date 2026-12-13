@@ -92,13 +92,13 @@ Native code beside the engines, in `app/src/main/jni/`: `pyrowave-renderer/`, `v
 
 ## The webOS app
 
-A native app for LG TVs on webOS 5 and later, built for the TV's 32-bit ARM userland (`armv7-unknown-linux-gnueabi`, linked with zig) by `protocol/build-webos.sh` and packaged as an `.ipk` by `scripts/package-webos.py`. It draws the desktop's interface (`nightjar-desktop-ui`) with the desktop's settings catalog (`nightjar-desktop-config`), and uses `nightjar-core`'s `HostManager`, pairing and launch flow as Android does.
+A native app for LG TVs on webOS 4 and later, built for the TV's 32-bit ARM userland (`armv7-unknown-linux-gnueabi`, linked with zig) by `protocol/build-webos.sh` and packaged as an `.ipk` by `scripts/package-webos.py`. It draws the desktop's interface (`nightjar-desktop-ui`) with the desktop's settings catalog (`nightjar-desktop-config`), and uses `nightjar-core`'s `HostManager`, pairing and launch flow as Android does.
 
 | Part | Where (`protocol/webos/src/`) |
 | --- | --- |
 | Entry, main loop | `main.rs` (SDL-webOS hints, NDL start), `app.rs` (the desktop interface `nightjar_desktop_ui::ui::Launcher` with `tv` set, which leaves out the desktop-only settings listed in [tv.rs](../protocol/desktop-ui/src/ui/settings/tv.rs), fed with the TV's PCs and covers, its `Command`s carried out, remote and controller input as egui keys, the Control Center over a stream) |
 | Window and drawing | `gfx.rs` (OpenGL ES 2 window, egui_glow; cleared transparent over a stream so the video plane shows), `keyboard.rs` (the TV's on-screen keyboard for text fields, through SDL-webOS's text input) |
-| TV libraries | `sdl.rs` (SDL2 opened at run time: the packaged SDL-webOS 2.30.12 in the package's lib/backports folder, else the TV's), `ndl.rs` (NDL DirectMedia v2), `opus.rs` (libopus) |
+| TV libraries | `sdl.rs` (SDL2 opened at run time: the packaged SDL-webOS 2.30.12 in the package's lib/backports folder, else the TV's), `ndl.rs` (NDL DirectMedia v2), `starfish.rs` (webOS 4 behind the same calls: Starfish video, NDL v1 audio; [notes](webos4.md)), `opus.rs` (libopus) |
 | PCs | `hosts.rs` (`HostManager`, mDNS, pairing, app lists, covers, Wake-on-LAN, the native API's reads), `power.rs` (sleep, restart, shut down, host update over `nightjar_core::hosts::power`) |
 | Stream | `stream.rs` (launch and `Session::start`), `media.rs` (the `VideoDecoder` and `AudioRenderer` on NDL), `input.rs` (keys, pointer), `pads.rs` (controllers through `gamepad_types::Mapping` and the Controller settings), `extras.rs` (Quick Suspend, Instant Replay, the PC's sound switches), `guests.rs` (the Guests page) |
 | Settings, files | `settings.rs` (a stream's options from the shared desktop settings catalog), `paths.rs` (the data folder: `/media/developer/temp/nightjar` or the first writable fallback), `log.rs` (runtime log file) |

@@ -2,11 +2,11 @@
 
 [Nightjar docs](index.md) › [Get started](index.md#get-started) · [Building](building.md) · [Code map](code-map.md)
 
-Nightjar runs as a native app on LG TVs with webOS 5 or later; it is tested on webOS 26 (an LG C5) and webOS 25 (an LG B2, 2022). It streams from PCs running Sunshine or another Moonlight host. You install it in the TV's Developer Mode as an `.ipk`.
+Nightjar runs as a native app on LG TVs with webOS 4 or later; it is tested on webOS 26 (an LG C5) and webOS 25 (an LG B2, 2022). webOS 4 (2018 and 2019 TVs) is experimental, tested on webOS 4.10 (an LG 50UM7360PSA, K5LP chip) with 4K60 HEVC and HDR10: it plays H.264 and HEVC with HDR10 and stereo sound, without AV1 or surround. On K3LP and K5LP chips webOS's sandbox for sideloaded apps can leave out `/dev/rtkmem`, which the decoder needs; Nightjar then refuses the stream and says so ([The webOS 4 media path](webos4.md)). It streams from PCs running Sunshine or another Moonlight host. You install it in the TV's Developer Mode as an `.ipk`.
 
 ## What it does
 
-The TV app shows Nightjar's own interface, the one the desktop app draws: Home with your games and their covers, the PCs, a page for every game, Settings and the same dialogs. It runs on the TV's engine, with the TV's hardware decoder (LG's NDL DirectMedia, the path moonlight-tv uses).
+The TV app shows Nightjar's own interface, the one the desktop app draws: Home with your games and their covers, the PCs, a page for every game, Settings and the same dialogs. It runs on the TV's engine, with the TV's hardware decoder (LG's NDL DirectMedia, or LG's Starfish media pipeline on webOS 4: the paths moonlight-tv uses).
 
 - **PCs:** found on your network, or added by address. Pairing shows a PIN to type into the host's web page; for Sunshine that is `https://<pc>:47990`, then **PIN**. Wake-on-LAN, rename, unpair and remove work as on the desktop. On a PC that offers Nightjar's native API (Rubylight), the PC's menu also puts it to sleep, restarts or shuts it down and installs its host update, and the TV lets in or turns away other devices waiting to pair.
 - **Games:** every paired PC that is online lists its games on Home, with covers; Home keeps them while the PC is off. Start, resume and quit them, with each PC's and each game's own settings. Favourite and hidden games, and settings profiles, work as on the desktop. A native-API PC adds its library (last played, play time, collections) and, where it offers it, a game page's Frame generation switch; its launch curtain covers the screen while a game starts.
@@ -60,7 +60,7 @@ protocol/build-webos.sh
 - **No LG SDK needed:** zig cross-compiles and links for the TV's 32-bit ARM userland. The app opens NDL DirectMedia and libopus from the TV at run time.
 - **SDL comes with the app:** the first build downloads webosbrew's [SDL-webOS](https://github.com/webosbrew/SDL-webOS) 2.30.12, the build moonlight-tv ships. The download is checked against a fixed SHA-256 and packaged in `lib/backports/`. LG's own SDL 2.0.14 does not deliver the remote's arrow keys to the app.
 - **`NIGHTJAR_WEBOS_SDL=/path/libSDL2-2.0.so.0`** ships another SDL build instead. **`NIGHTJAR_WEBOS_SDL=system`** ships none and uses the TV's SDL.
-- **`NIGHTJAR_WEBOS_OPUS=/path/libopus.so.0`** bundles your own libopus instead of using the TV's copy.
+- **`NIGHTJAR_WEBOS_OPUS=/path/libopus.so.0`** bundles your own libopus instead of using the TV's copy. webOS 4 may have none, and then needs it ([The webOS 4 media path](webos4.md#what-webos-4-lacks)).
 
 ## Troubleshooting
 
@@ -75,5 +75,5 @@ Nightjar writes `nightjar.log` (and `nightjar.log.1` from the run before) to its
 - **No PCs appear:** add the PC by its address. Discovery needs mDNS, which some networks block.
 - **"No video arrived from the PC":** the PC's firewall must let the stream's UDP ports 47998–48010 through.
 - **The picture stutters or blocks up:** turn on **Statistics**, then lower Bitrate or Resolution. A wired connection helps most at 4K and 120 fps.
-- **The picture lags behind the controls:** **Statistics** splits the delay Nightjar can see into its stages: **PC encode** (the host's capture to send), **Frame transfer** (a frame's first packet to its last), **Nightjar** (its queue and the hand-off to the TV's decoder), **TV buffer** (pictures waiting inside the TV's decoder) and their sum, **Measured delay**; the TV's own decoding and picture processing are not in it. A TV buffer of more than one or two frames, or one that keeps rising, means the TV can't keep up: lower Resolution or Frame rate. A long Frame transfer means the link is slow for the bitrate. The TV's TruMotion (OLED Motion) and noise reduction add delay of their own; the remote's settings key turns them off during a stream.
+- **The picture lags behind the controls:** **Statistics** splits the delay Nightjar can see into its stages: **PC encode** (the host's capture to send), **Frame transfer** (a frame's first packet to its last), **Nightjar** (its queue and the hand-off to the TV's decoder), **TV buffer** (pictures waiting inside the TV's decoder) and their sum, **Measured delay**; the TV's own decoding and picture processing are not in it. On webOS 4 **TV, to decoded picture** shows, beside the sum, how long the TV took from being given a frame to having its picture decoded: the TV's handling before its decoder, the decoder, and a few milliseconds until the TV says so. The picture's wait for the screen comes after it. A TV buffer of more than one or two frames, or one that keeps rising, means the TV can't keep up: lower Resolution or Frame rate. A long Frame transfer means the link is slow for the bitrate. The TV's TruMotion (OLED Motion) and noise reduction add delay of their own; the remote's settings key turns them off during a stream.
 - **Surround sound shows "Stereo only on this TV":** the TV's NDL output does not report multichannel PCM, so Nightjar asks the PC for stereo.

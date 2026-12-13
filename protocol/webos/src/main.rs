@@ -37,6 +37,8 @@ mod sdl;
 #[cfg(target_os = "linux")]
 mod settings;
 #[cfg(target_os = "linux")]
+mod starfish;
+#[cfg(target_os = "linux")]
 mod stream;
 
 /// The app id in `appinfo.json`; webOS also passes it to the process as `APPID`.
