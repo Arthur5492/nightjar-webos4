@@ -60,28 +60,28 @@ public class MediaCodecPhaseReportTest {
             renderer.vsyncIntervalNs = INTERVAL_NS;
             renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
             try {
-                for (int i = 0; i < 50; i++) {
+                for (int i = 0; i < 96; i++) {
                     long sync = VSYNC_NS + i * INTERVAL_NS;
                     long latch = sync + INTERVAL_NS - DEADLINE_NS;
                     renderer.onFrameTimeline(sync, sync + INTERVAL_NS, latch);
                     // The preceding frame just missed the latch, so its successor
                     // can replace it even though releases are nearly a frame apart.
-                    long ready = latch - (i < 10 ? (i % 2 == 0 ? 100_000 : 700_000) : 3_000_000);
+                    long ready = latch - (i < 60 ? (i % 2 == 0 ? 100_000 : 700_000) : 3_000_000);
                     long stamp = releaseOutput(renderer, i, ready);
-                    if (i < 3 || i >= 42) {
+                    if (i < 33 || i >= 86) {
                         assertEquals("direct before repeated conflicts and once clear", ready, stamp);
                         assertEquals(ready, renderer.frameLatencyStats.lastCaptureSubmitNs);
-                    } else if (i >= 4 && i < 10) {
+                    } else if (i >= 34 && i < 60) {
                         assertEquals("one turn per output", sync + 2 * INTERVAL_NS - INTERVAL_NS / 2, stamp);
                         long hold = i % 2 == 0 ? 0 : INTERVAL_NS;
                         assertEquals("count only the extra turn", ready + hold, renderer.frameLatencyStats.lastCaptureSubmitNs);
                     }
                 }
-                assertEquals(hostTakesReports ? 50 : 0, SlackBridge.slacks.size());
+                assertEquals(hostTakesReports ? 96 : 0, SlackBridge.slacks.size());
                 if (hostTakesReports) {
                     assertEquals("phase uses readiness, including during recovery", 100_000L,
-                            SlackBridge.slacks.get(6).longValue());
-                    assertEquals(700_000L, SlackBridge.slacks.get(7).longValue());
+                            SlackBridge.slacks.get(36).longValue());
+                    assertEquals(700_000L, SlackBridge.slacks.get(37).longValue());
                 }
             } finally {
                 renderer.videoDecoder.release();
@@ -96,23 +96,26 @@ public class MediaCodecPhaseReportTest {
             renderer.vsyncIntervalNs = INTERVAL_NS;
             renderer.refreshSlotsEnabled = true;
             renderer.hostPhaseLock = false;
-            for (int i = 0; i < 64; i++) {
+            // Each condition lasts long enough to trigger recovery on an eligible timeline.
+            for (int i = 0; i < 7 * 40; i++) {
+                int window = i / 40;
+                int frame = i % 40;
                 long sync = VSYNC_NS + i * INTERVAL_NS;
                 long latch = sync + INTERVAL_NS - DEADLINE_NS;
                 long ready = latch - (i % 2 == 0 ? 100_000 : 700_000);
-                renderer.outputHasArrSupport = i < 16;
-                renderer.prefs.vrr = i >= 16 && i < 24;
-                renderer.refreshSlotsEnabled = i < 24 || i >= 32;
-                if (i >= 32 && i < 40) renderer.vsyncPacer.doFrame(sync);
+                renderer.outputHasArrSupport = window == 0;
+                renderer.prefs.vrr = window == 1;
+                renderer.refreshSlotsEnabled = window != 2;
+                if (window == 3) renderer.vsyncPacer.doFrame(sync);
                 else renderer.onFrameTimeline(sync, sync + INTERVAL_NS, latch);
-                if (i == 48) renderer.vsyncPacer.resetPacingOnRecovery();
-                if (i == 56) renderer.setStreamFrameRateMilliHz(50_000);
-                boolean recovery = (i >= 43 && i < 48) || (i >= 51 && i < 56);
+                if (window == 5 && frame == 0) renderer.vsyncPacer.resetPacingOnRecovery();
+                if (window == 6 && frame == 0) renderer.setStreamFrameRateMilliHz(50_000);
+                boolean recovery = (window == 4 || window == 5) && frame >= 33;
                 long stamp = renderer.vsyncPacer.latencyDisplayNs(ready);
                 // The first slot takes the earliest turn. A timestamp half a period
                 // before it may be in the past on displays with a short latch lead.
                 long firstSlot = sync + INTERVAL_NS / 2;
-                long expected = i == 43 || i == 51 ? firstSlot : firstSlot + INTERVAL_NS;
+                long expected = frame == 33 ? firstSlot : firstSlot + INTERVAL_NS;
                 assertEquals("frame " + i, recovery ? expected : ready, stamp);
                 if (!recovery) assertEquals(ready, renderer.vsyncPacer.refreshSlotHandoffNs(ready, stamp));
             }

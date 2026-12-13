@@ -55,12 +55,20 @@ final class VsyncTimeline {
      * or keep the recovery active on its own. Guarded by the renderer's vsyncMonitor.
      */
     static final class LatchConflicts {
+        // One bit per unpaced output, newest at the low end. A short burst can
+        // straddle the deadline on every other frame, even on a healthy stream.
+        // Require conflicts across both halves of the last 64 outputs and at
+        // least one in eight overall before trading latency for separate turns.
+        private static final int START_CONFLICTS = Long.SIZE / 8;
+        private static final int KEEP_CONFLICTS = START_CONFLICTS / 2;
+        private long conflictHistory;
         private long previousTurnNs;
         private long previousReleaseNs;
         private long lastConflictNs;
         private boolean recovering;
 
         void reset() {
+            conflictHistory = 0;
             previousTurnNs = previousReleaseNs = lastConflictNs = 0;
             recovering = false;
         }
@@ -81,14 +89,25 @@ final class VsyncTimeline {
             long turnNs = releaseNs + dueNs +
                     MediaCodecVsyncPacer.latchSlackNs(releaseNs, anchorNs, intervalNs, dueNs);
             long sinceNs = releaseNs - lastConflictNs;
-            if (sinceNs >= Math.min(30 * intervalNs, 250_000_000L)) recovering = false;
+            if (sinceNs >= Math.min(30 * intervalNs, 250_000_000L)) {
+                conflictHistory = 0;
+                recovering = false;
+            }
+            conflictHistory <<= 1;
             // Ignore a decoder draining several outputs at once. Only near-frame-spaced
             // releases that straddle the latch indicate recurring phase jitter.
             if (previousTurnNs != 0 && spacingNs >= 2 * intervalNs / 3 &&
                     Math.abs(turnNs - previousTurnNs) < intervalNs / 2) {
-                // A single hiccup, such as a late keyframe, never starts the hold.
-                if (lastConflictNs != 0 && sinceNs <= 16 * intervalNs) recovering = true;
+                conflictHistory |= 1L;
+                // Still require a recent pair. One late frame after a burst cannot start a hold.
+                if (sinceNs <= 16 * intervalNs && (conflictHistory >>> (Long.SIZE / 2)) != 0 &&
+                        Long.bitCount(conflictHistory) >= START_CONFLICTS) {
+                    recovering = true;
+                }
                 lastConflictNs = releaseNs;
+            } else if (recovering && Long.bitCount(conflictHistory) < KEEP_CONFLICTS) {
+                // Hysteresis prevents switching on and off as individual conflicts age out.
+                recovering = false;
             }
             previousReleaseNs = releaseNs;
             previousTurnNs = turnNs;
