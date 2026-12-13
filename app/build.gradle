@@ -528,7 +528,7 @@ abstract class CargoAndroidBuild extends DefaultTask {
         spec.setEnvironment(env)
     }
 
-    private void buildSingleAbi(
+    void buildSingleAbi(
             String abi,
             String cargo,
             String clang,

@@ -213,6 +213,10 @@ class GradleScriptContractTests(unittest.TestCase):
         self.assertIn('new File(targetRoot, "abi-group-${groupIdx}")', cargo_section)
         self.assertIn("'--target-dir'", cargo_section)
         self.assertIn("partitionAbis(", cargo_section)
+        # Gradle instantiates abstract task classes via generated subclasses (_Decorated),
+        # so Groovy closure dispatch inside @TaskAction cannot resolve private superclass methods.
+        self.assertIn("    void buildSingleAbi(", cargo_section)
+        self.assertNotRegex(cargo_section, r"(?m)^\s*private\s+")
 
     def test_abi_partitioning_behavior(self):
         all_abis = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
