@@ -247,6 +247,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     /** Auto or On while {@link #disableHevcLowLatency} is false; use {@link #hevcLowLatency()}. */
     public int hevcLowLatencyMode;
     public boolean phonePerformanceHints;
+    public String decoderCpuWarmup = "off";
     public boolean fractionalVsync;
     public boolean clientRoaming, roamingMetered;
     /** Jumbo video packets (Rubylight's MaxVideoPacket and x-rl-max-packet-size). Off by default. */

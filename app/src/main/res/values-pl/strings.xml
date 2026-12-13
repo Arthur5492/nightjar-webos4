@@ -737,4 +737,10 @@
     <string name="stream_battery_hint_title">Optymalizacja baterii jest włączona</string>
     <string name="webui_load_failed_body">Sprawdź, czy komputer jest włączony, sprawnie działa jego aplikacja do strumieniowania i czy to urządzenie jest w tej samej sieci. Następnie spróbuj ponownie.</string>
     <string name="webui_load_failed_title">Nie udało się załadować interfejsu WWW komputera</string>
+    <string name="title_decoder_cpu_warmup">Rozgrzewanie procesora do dekodowania</string>
+    <string name="summary_decoder_cpu_warmup">Wypróbuj ustawienie „Lekkie”, jeśli dekodowanie zwalnia, gdy procesor jest bezczynny. Wyższe poziomy zwiększają zużycie baterii i emisję ciepła, więc rozgrzewanie jest wstrzymywane przy wysokiej temperaturze lub w trybie oszczędzania baterii.</string>
+    <string name="decoder_cpu_warmup_off">Wył.</string>
+    <string name="decoder_cpu_warmup_light">Lekkie</string>
+    <string name="decoder_cpu_warmup_balanced">Zrównoważone</string>
+    <string name="decoder_cpu_warmup_strong">Mocne</string>
 </resources>

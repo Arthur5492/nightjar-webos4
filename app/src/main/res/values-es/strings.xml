@@ -737,4 +737,10 @@
     <string name="stream_battery_hint_title">La optimización de batería está activada</string>
     <string name="webui_load_failed_body">Comprueba que el PC está encendido, que su aplicación de streaming está en ejecución y que este dispositivo está en la misma red. Vuelve a intentarlo.</string>
     <string name="webui_load_failed_title">No se pudo cargar la interfaz web del PC</string>
+    <string name="title_decoder_cpu_warmup">Precalentamiento de la CPU para decodificar</string>
+    <string name="summary_decoder_cpu_warmup">Prueba «Suave» si la decodificación se ralentiza cuando la CPU está en reposo. Los niveles altos gastan más batería y generan más calor, por lo que el precalentamiento se pausa si el dispositivo se calienta mucho o se activa el ahorro de batería.</string>
+    <string name="decoder_cpu_warmup_off">Desactivado</string>
+    <string name="decoder_cpu_warmup_light">Suave</string>
+    <string name="decoder_cpu_warmup_balanced">Equilibrado</string>
+    <string name="decoder_cpu_warmup_strong">Fuerte</string>
 </resources>

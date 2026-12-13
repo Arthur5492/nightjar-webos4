@@ -737,4 +737,10 @@
     <string name="stream_battery_hint_title">L’ottimizzazione della batteria è attiva</string>
     <string name="webui_load_failed_body">Controlla che il PC sia acceso, che la sua app di streaming sia in esecuzione e che questo dispositivo sia sulla stessa rete. Poi riprova.</string>
     <string name="webui_load_failed_title">Impossibile caricare l’interfaccia web del PC</string>
+    <string name="title_decoder_cpu_warmup">Preriscaldamento della CPU per la decodifica</string>
+    <string name="summary_decoder_cpu_warmup">Prova «Leggero» se la decodifica rallenta quando la CPU è inattiva. I livelli più alti consumano più batteria e generano più calore, quindi il preriscaldamento va in pausa se il dispositivo è caldo o il risparmio energetico è attivo.</string>
+    <string name="decoder_cpu_warmup_off">Disattivato</string>
+    <string name="decoder_cpu_warmup_light">Leggero</string>
+    <string name="decoder_cpu_warmup_balanced">Bilanciato</string>
+    <string name="decoder_cpu_warmup_strong">Forte</string>
 </resources>

@@ -116,6 +116,30 @@ public class AdvancedOptionsTest {
     }
 
     @Test
+    @Config(sdk = 34)
+    public void decoderWarmupStartsOffAndIsIndependentOfPerformanceHints() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            ListPreference warmup = (ListPreference) open(screen, "advanced").findPreference("list_decoder_cpu_warmup");
+            assertNotNull(warmup);
+            assertArrayEquals(new String[]{"off", "light", "balanced", "strong"}, warmup.getEntryValues());
+            assertEquals("off", PreferenceConfiguration.readPreferences(screen).decoderCpuWarmup);
+            prefs().edit().putBoolean("checkbox_phone_performance_hints", false).commit();
+            warmup.setValue("light");
+            PreferenceConfiguration config = PreferenceConfiguration.readPreferences(screen);
+            assertEquals("light", config.decoderCpuWarmup);
+            assertFalse(config.phonePerformanceHints);
+        }
+    }
+
+    @Test
+    public void warmupIsHiddenWithoutThermalStatusSupport() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            assertNull(open(controller.get(), "advanced").findPreference("list_decoder_cpu_warmup"));
+        }
+    }
+
+    @Test
     public void anOldSectionLinkOpensAdvancedAndSurvivesRecreation() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();

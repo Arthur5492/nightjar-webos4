@@ -737,4 +737,10 @@
     <string name="stream_battery_hint_title">Оптимизация батареи включена</string>
     <string name="webui_load_failed_body">Проверьте, что ПК включён, его стриминговое приложение запущено и это устройство находится в той же сети. Затем повторите попытку.</string>
     <string name="webui_load_failed_title">Не удалось загрузить веб-интерфейс ПК</string>
+    <string name="title_decoder_cpu_warmup">Прогрев процессора для декодирования</string>
+    <string name="summary_decoder_cpu_warmup">Если при простое процессора декодирование замедляется, попробуйте режим «Лёгкий». На высоких уровнях устройство сильнее греется и быстрее разряжается, поэтому прогрев приостанавливается при высокой температуре или в режиме энергосбережения.</string>
+    <string name="decoder_cpu_warmup_off">Выкл.</string>
+    <string name="decoder_cpu_warmup_light">Лёгкий</string>
+    <string name="decoder_cpu_warmup_balanced">Сбалансированный</string>
+    <string name="decoder_cpu_warmup_strong">Сильный</string>
 </resources>

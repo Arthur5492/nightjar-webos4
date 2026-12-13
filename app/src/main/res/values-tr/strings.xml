@@ -737,4 +737,10 @@
     <string name="stream_battery_hint_title">Pil optimizasyonu açık</string>
     <string name="webui_load_failed_body">Bilgisayarın açık olduğunu, yayın uygulamasının çalıştığını ve bu cihazın aynı ağda olduğunu kontrol edin. Sonra tekrar deneyin.</string>
     <string name="webui_load_failed_title">Bilgisayarın web arayüzü yüklenemedi</string>
+    <string name="title_decoder_cpu_warmup">Kod çözme için CPU ön ısıtması</string>
+    <string name="summary_decoder_cpu_warmup">CPU boştayken kod çözme yavaşlıyorsa “Hafif” ayarını deneyin. Yüksek seviyeler daha fazla pil tüketip daha çok ısı ürettiği için cihaz fazla ısındığında veya pil tasarrufu açıkken ön ısıtma duraklatılır.</string>
+    <string name="decoder_cpu_warmup_off">Kapalı</string>
+    <string name="decoder_cpu_warmup_light">Hafif</string>
+    <string name="decoder_cpu_warmup_balanced">Dengeli</string>
+    <string name="decoder_cpu_warmup_strong">Güçlü</string>
 </resources>

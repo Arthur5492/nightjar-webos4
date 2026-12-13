@@ -259,6 +259,11 @@ final class GameConnection {
         hostLossWatch = new HostLossWatch(connectivity, host, game.conn.hostHttpsPort());
     }
 
+    private void endPlayback() {
+        game.videoOutput.stopDecoderWarmup();
+        launchCurtain.end();
+    }
+
     void stopConnection() {
         if (game.conn != null) {
             ComputerDetails details = game.conn.getHostDetails();
@@ -267,7 +272,7 @@ final class GameConnection {
             }
         }
         destroyMoveWatch();
-        launchCurtain.end();
+        endPlayback();
         if (hostLossWatch != null) hostLossWatch.stop();
         if (openPlaySettled != null) game.bitrateHandler.removeCallbacks(openPlaySettled);
         game.adaptation.stopFoundationAbr();
@@ -422,8 +427,8 @@ final class GameConnection {
     }
 
     void connectionTerminated(final int reportedErrorCode) {
-        // A curtain still down ends with the stream, even when a failure dialog skips stopConnection.
-        game.runOnUiThread(launchCurtain::end);
+        // Stop immediately, even when recovery checks delay stopConnection or a dialog skips it.
+        game.runOnUiThread(this::endPlayback);
         GameTerminationFlow.connectionTerminated(game, this, reportedErrorCode);
     }
 
@@ -500,7 +505,8 @@ final class GameConnection {
                 launchCurtain.hold(game.spinner);
             }
             game.connected = true;
-            game.videoOutput.updateCompositorHeartbeat();
+            game.videoOutput.startDecoderWarmup();
+            game.videoOutput.updatePlaybackState();
             startHostLossWatch();
             game.conn.refreshNativeHostControl(() -> game.runOnUiThread(() -> {
                 game.menuActions.startUsbAutoForwarding();
@@ -690,7 +696,7 @@ final class GameConnection {
         game.appSurfaceFrameRateVote = null;
         game.surfaceCreated = true;
         if (game.streamRecovery.resumeStoppedStreamIfNeeded()) return;
-        game.videoOutput.updateCompositorHeartbeat();
+        game.videoOutput.updatePlaybackState();
         LimeLog.info("Video surface: SurfaceView, pacing: " + game.prefConfig.framePacing);
         game.videoOutput.voteSurfaceFrameRate(surface);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) surface.setProducerThrottlingEnabled(false);
@@ -701,7 +707,7 @@ final class GameConnection {
         game.surfaceCreated = false;
         game.videoSurface = null;
         game.appSurfaceFrameRateVote = null;
-        game.videoOutput.updateCompositorHeartbeat();
+        game.videoOutput.updatePlaybackState();
         if (game.attemptedConnection && game.decoderRenderer != null) game.decoderRenderer.prepareForStop();
         if (game.exiting) {
             return;

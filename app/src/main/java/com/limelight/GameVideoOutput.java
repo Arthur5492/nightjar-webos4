@@ -1,6 +1,7 @@
 package com.limelight;
 
 import com.limelight.binding.input.touch.TouchMode;
+import com.limelight.binding.video.DecoderCpuWarmup;
 import com.limelight.binding.video.DisplayCapsReporter;
 import com.limelight.binding.video.DisplayFrameRatePolicy;
 import com.limelight.binding.video.HdrPolicy;
@@ -48,6 +49,7 @@ final class GameVideoOutput {
     private final Game game;
     final GameVideoReconfigure reconfigure;
     final GameVideoRefresh refresh;
+    private DecoderCpuWarmup decoderWarmup;
 
     GameVideoOutput(Game game) {
         this.game = game;
@@ -382,6 +384,38 @@ final class GameVideoOutput {
                 game.prefConfig.enablePip && game.externalPresentation == null &&
                 game.app != null && game.app.getRole() != NvApp.Role.INPUT_ONLY &&
                 game.getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
+    }
+
+    void startDecoderWarmup() {
+        stopDecoderWarmup();
+        if (game.prefConfig != null && !"off".equals(game.prefConfig.decoderCpuWarmup)
+                && game.app != null && game.app.getRole() != NvApp.Role.INPUT_ONLY) {
+            decoderWarmup = new DecoderCpuWarmup(game, game.prefConfig.decoderCpuWarmup);
+        }
+    }
+
+    void stopDecoderWarmup() {
+        if (decoderWarmup != null) {
+            decoderWarmup.close();
+            decoderWarmup = null;
+        }
+    }
+
+    void pauseDecoderWarmup() {
+        if (decoderWarmup != null) decoderWarmup.setActive(false);
+    }
+
+    void updatePlaybackState() {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            game.runOnUiThread(this::updatePlaybackState);
+            return;
+        }
+        if (decoderWarmup != null) {
+            decoderWarmup.setActive(game.connected && game.foreground && game.surfaceCreated
+                    && !game.isInPictureInPictureMode() && !game.isFinishing() && !game.isDestroyed()
+                    && game.isScreenInteractive() && !game.isKeyguardLocked());
+        }
+        updateCompositorHeartbeat();
     }
 
     /**

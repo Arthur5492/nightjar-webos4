@@ -737,4 +737,10 @@
     <string name="stream_battery_hint_title">バッテリー最適化がオンです</string>
     <string name="webui_load_failed_body">PC の電源が入っていてストリーミングアプリが起動しており、このデバイスが同じネットワーク上にあるか確認してください。その後、もう一度お試しください。</string>
     <string name="webui_load_failed_title">ホストのウェブ UI を読み込めませんでした</string>
+    <string name="title_decoder_cpu_warmup">デコード用の CPU ウォームアップ</string>
+    <string name="summary_decoder_cpu_warmup">CPU がアイドル状態になるとデコードが遅くなる場合は「弱」をお試しください。強くするほどバッテリー消費と発熱が増えるため、端末が高温のときやバッテリーセーバーがオンのときはウォームアップを一時停止します。</string>
+    <string name="decoder_cpu_warmup_off">オフ</string>
+    <string name="decoder_cpu_warmup_light">弱</string>
+    <string name="decoder_cpu_warmup_balanced">バランス</string>
+    <string name="decoder_cpu_warmup_strong">強</string>
 </resources>

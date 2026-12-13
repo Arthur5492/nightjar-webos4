@@ -1521,6 +1521,12 @@ type = "String"
 value = "checkbox_phone_performance_hints"
 
 [[android_const]]
+name = "DECODER_CPU_WARMUP_PREF_STRING"
+vis = "package"
+type = "String"
+value = "list_decoder_cpu_warmup"
+
+[[android_const]]
 name = "FRACTIONAL_VSYNC_PREF_STRING"
 vis = "package"
 type = "String"
@@ -3901,6 +3907,15 @@ kind = "bool"
 xml_default = "true"
 scope = "global"
 advice = "On by default, independent of Low-latency decoding. On Android 12 and later, reports the decoder thread's work time against the frame time, so Android can raise CPU performance when decoding falls behind. Turn it off only to compare decode times with and without it."
+
+[[android_setting]]
+key = "list_decoder_cpu_warmup"
+category = "category_advanced_settings"
+tier = "main"
+kind = "list"
+xml_default = "off"
+scope = "global"
+advice = "Off by default on Android 10 and later. Try Light on the next stream if decode time rises when the CPU idles. Balanced and Strong add more background CPU work and can increase heat and battery use. Warm-up pauses in Battery Saver, when the device gets hot or when the stream leaves the foreground. Android chooses which cores to use."
 
 [[android_setting]]
 key = "gpu_driver"

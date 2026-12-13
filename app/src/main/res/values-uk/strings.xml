@@ -737,4 +737,10 @@
     <string name="stream_battery_hint_title">Оптимізацію батареї увімкнено</string>
     <string name="webui_load_failed_body">Перевірте, що ПК увімкнено, його застосунок для трансляції запущено і цей пристрій перебуває в тій самій мережі. Потім спробуйте ще раз.</string>
     <string name="webui_load_failed_title">Не вдалося завантажити вебінтерфейс ПК</string>
+    <string name="title_decoder_cpu_warmup">Прогрів процесора для декодування</string>
+    <string name="summary_decoder_cpu_warmup">Якщо під час простою процесора декодування сповільнюється, спробуйте режим «Легкий». На вищих рівнях пристрій сильніше нагрівається й швидше розряджається, тому за високої температури або в режимі енергозбереження прогрів призупиняється.</string>
+    <string name="decoder_cpu_warmup_off">Вимк.</string>
+    <string name="decoder_cpu_warmup_light">Легкий</string>
+    <string name="decoder_cpu_warmup_balanced">Збалансований</string>
+    <string name="decoder_cpu_warmup_strong">Сильний</string>
 </resources>

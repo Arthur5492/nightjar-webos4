@@ -113,6 +113,41 @@ public class GameTvDisplayCompatibilityTest {
     }
 
     @Test
+    public void cpuWarmupFollowsVisiblePlaybackIndependentlyOfCompositorPulses() {
+        org.junit.Assume.assumeTrue(Runtime.getRuntime().availableProcessors() >= 2);
+        Game game = connecting();
+        // On Android 10 ContextCompat uses the signature permission in the merged manifest.
+        shadowOf(game.getApplication()).grantPermissions(
+                game.getPackageName() + ".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION");
+        game.prefConfig.decoderCpuWarmup = "light";
+        try {
+            start(game);
+            Object warmup = ReflectionHelpers.getField(game.videoOutput, "decoderWarmup");
+            Object session = ReflectionHelpers.getField(warmup, "session");
+            assertFalse("waiting for video", ReflectionHelpers.getField(session, "active"));
+            game.surfaceCreated = true;
+            game.videoOutput.updatePlaybackState();
+            assertTrue("visible stream", ReflectionHelpers.getField(session, "active"));
+            game.lifecycle.onScreenOff();
+            game.videoOutput.pulseCompositorKeepalive(100);
+            assertFalse("screen off", ReflectionHelpers.getField(session, "active"));
+            game.lifecycle.onUserPresent();
+            assertTrue("unlocked", ReflectionHelpers.getField(session, "active"));
+            game.onPause();
+            assertFalse("paused", ReflectionHelpers.getField(session, "active"));
+            game.onResume();
+            assertTrue("resumed", ReflectionHelpers.getField(session, "active"));
+            game.enterPictureInPictureMode(new android.app.PictureInPictureParams.Builder().build());
+            game.videoOutput.updatePlaybackState();
+            assertFalse("picture in picture", ReflectionHelpers.getField(session, "active"));
+            game.streamConnection.stopConnection();
+            assertNull(ReflectionHelpers.getField(game.videoOutput, "decoderWarmup"));
+        } finally {
+            game.videoOutput.stopDecoderWarmup();
+        }
+    }
+
+    @Test
     public void onTheDotShowsOverTheVideoAndAlternatesEvery100Ms() {
         Game game = streaming(true);
         View dot = dot(game);

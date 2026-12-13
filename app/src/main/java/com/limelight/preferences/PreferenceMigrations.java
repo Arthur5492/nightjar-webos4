@@ -60,6 +60,7 @@ final class PreferenceMigrations {
                 .remove(HEVC_LOW_LATENCY_MODE_PREF_STRING)
                 .remove(DISABLE_HEVC_LOW_LATENCY_PREF_STRING)
                 .putBoolean(PHONE_PERFORMANCE_HINTS_PREF_STRING, false)
+                .remove(DECODER_CPU_WARMUP_PREF_STRING)
                 .apply();
         retireUnusedPrefs(prefs);
     }

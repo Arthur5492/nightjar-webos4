@@ -318,6 +318,7 @@ Tier: Main rows show when a section opens; More rows fold behind the section's l
 | Setting / preference key | Tier | Default | Choices and units | When to change or use |
 | --- | --- | --- | --- | --- |
 | Phone performance hints<br>`checkbox_phone_performance_hints` | Main | On | On; Off | On by default, independent of Low-latency decoding. On Android 12 and later, reports the decoder thread's work time against the frame time, so Android can raise CPU performance when decoding falls behind. Turn it off only to compare decode times with and without it. |
+| Decoder CPU warm-up<br>`list_decoder_cpu_warmup` | Main | Off | Off; Light; Balanced; Strong | Off by default on Android 10 and later. Try Light on the next stream if decode time rises when the CPU idles. Balanced and Strong add more background CPU work and can increase heat and battery use. Warm-up pauses in Battery Saver, when the device gets hot or when the stream leaves the foreground. Android chooses which cores to use. |
 | Custom GPU driver<br>`gpu_driver` | Main | No stored default | Action | Import and select a compatible Adreno or Mali (MediaTek) Vulkan driver for PyroWave and Vulkan video rendering. Shown on arm64 Adreno and Mali devices only. The system driver remains the default; changes apply to the next stream. |
 | More settings<br>`more_advanced` | Main | Closed | Action | Shows or hides the Advanced rows that are not main: compatibility and More options. Settings search and links find them while it is closed. |
 

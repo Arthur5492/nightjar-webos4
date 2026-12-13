@@ -737,4 +737,10 @@
     <string name="stream_battery_hint_title">Die Akkuoptimierung ist aktiviert</string>
     <string name="webui_load_failed_body">Prüfe, ob der PC eingeschaltet ist, ob seine Streaming-App läuft und ob dieses Gerät im selben Netzwerk ist. Versuche es dann erneut.</string>
     <string name="webui_load_failed_title">Die Web-UI des PCs konnte nicht geladen werden</string>
+    <string name="title_decoder_cpu_warmup">CPU für die Decodierung vorwärmen</string>
+    <string name="summary_decoder_cpu_warmup">Probiere „Leicht“, wenn die Decodierung im CPU-Leerlauf langsamer wird. Höhere Stufen verbrauchen mehr Strom und erzeugen mehr Wärme, daher pausiert das Vorwärmen bei heißem Gerät oder im Energiesparmodus.</string>
+    <string name="decoder_cpu_warmup_off">Aus</string>
+    <string name="decoder_cpu_warmup_light">Leicht</string>
+    <string name="decoder_cpu_warmup_balanced">Ausgewogen</string>
+    <string name="decoder_cpu_warmup_strong">Stark</string>
 </resources>

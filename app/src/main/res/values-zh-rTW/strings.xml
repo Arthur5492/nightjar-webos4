@@ -737,4 +737,10 @@
     <string name="stream_battery_hint_title">電池最佳化已開啟</string>
     <string name="webui_load_failed_body">請檢查電腦是否已開機、其串流應用是否正在執行，以及此裝置是否在同一網路上。然後再試一次。</string>
     <string name="webui_load_failed_title">無法載入電腦的網頁介面</string>
+    <string name="title_decoder_cpu_warmup">解碼時預熱 CPU</string>
+    <string name="summary_decoder_cpu_warmup">如果 CPU 閒置時解碼變慢，請試試「輕度」。等級越高，耗電量和發熱量就越大，因此當裝置溫度過高或已開啟省電模式時，預熱會暫停。</string>
+    <string name="decoder_cpu_warmup_off">關閉</string>
+    <string name="decoder_cpu_warmup_light">輕度</string>
+    <string name="decoder_cpu_warmup_balanced">平衡</string>
+    <string name="decoder_cpu_warmup_strong">強力</string>
 </resources>

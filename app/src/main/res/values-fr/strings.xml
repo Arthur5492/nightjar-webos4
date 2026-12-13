@@ -737,4 +737,10 @@
     <string name="stream_battery_hint_title">L’optimisation de la batterie est activée</string>
     <string name="webui_load_failed_body">Vérifiez que le PC est allumé, que son application de streaming fonctionne et que cet appareil est sur le même réseau. Réessayez ensuite.</string>
     <string name="webui_load_failed_title">Impossible de charger l’interface Web du PC</string>
+    <string name="title_decoder_cpu_warmup">Préchauffage du CPU pour le décodage</string>
+    <string name="summary_decoder_cpu_warmup">Essayez « Léger » si le décodage ralentit quand le CPU est au repos. Comme les niveaux élevés consomment plus de batterie et dégagent plus de chaleur, le préchauffage est suspendu si l’appareil chauffe trop ou si l’économiseur de batterie est activé.</string>
+    <string name="decoder_cpu_warmup_off">Désactivé</string>
+    <string name="decoder_cpu_warmup_light">Léger</string>
+    <string name="decoder_cpu_warmup_balanced">Équilibré</string>
+    <string name="decoder_cpu_warmup_strong">Fort</string>
 </resources>

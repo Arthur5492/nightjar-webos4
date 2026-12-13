@@ -737,4 +737,10 @@
     <string name="stream_battery_hint_title">Tối ưu hóa pin đang bật</string>
     <string name="webui_load_failed_body">Hãy kiểm tra PC đang bật, ứng dụng phát trực tuyến của nó đang chạy và thiết bị này ở cùng mạng. Sau đó thử lại.</string>
     <string name="webui_load_failed_title">Không thể tải giao diện web của PC</string>
+    <string name="title_decoder_cpu_warmup">Làm nóng CPU để giải mã</string>
+    <string name="summary_decoder_cpu_warmup">Thử chọn “Nhẹ” nếu quá trình giải mã chậm lại khi CPU nhàn rỗi. Mức càng cao càng tốn pin và sinh nhiều nhiệt, nên tính năng này sẽ tạm dừng khi thiết bị nóng hoặc chế độ tiết kiệm pin đang bật.</string>
+    <string name="decoder_cpu_warmup_off">Tắt</string>
+    <string name="decoder_cpu_warmup_light">Nhẹ</string>
+    <string name="decoder_cpu_warmup_balanced">Cân bằng</string>
+    <string name="decoder_cpu_warmup_strong">Mạnh</string>
 </resources>

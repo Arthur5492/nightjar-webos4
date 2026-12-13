@@ -266,6 +266,18 @@
         <item>usbip_switch2</item>
         <item>vigem_ds4</item>
     </string-array>
+    <string-array name="decoder_cpu_warmup_names">
+        <item>@string/decoder_cpu_warmup_off</item>
+        <item>@string/decoder_cpu_warmup_light</item>
+        <item>@string/decoder_cpu_warmup_balanced</item>
+        <item>@string/decoder_cpu_warmup_strong</item>
+    </string-array>
+    <string-array name="decoder_cpu_warmup_values" translatable="false">
+        <item>off</item>
+        <item>light</item>
+        <item>balanced</item>
+        <item>strong</item>
+    </string-array>
     <string-array name="hevc_low_latency_mode_names">
         <item>@string/hevc_low_latency_auto</item>
         <item>@string/hevc_low_latency_on</item>
