@@ -19,7 +19,7 @@ New to Nightjar? Read the [quick start](quick-start.md): install a host, add the
 
 | I want to | Read |
 | --- | --- |
-| Install Nightjar | [Download](../README.md#download) · [Nightjar for macOS, Windows and Linux](../protocol/desktop/README.md) · [iOS and iPadOS](ios.md) · [Steam Deck and Linux handhelds](steam-deck.md) · [LG webOS TVs](webos.md) |
+| Install Nightjar | [Download](../README.md#download) · [Nightjar for macOS, Windows and Linux](../protocol/desktop/README.md) · [iOS and iPadOS](ios.md) · [Apple TV](tvos.md) · [Steam Deck and Linux handhelds](steam-deck.md) · [LG webOS TVs](webos.md) |
 | Stream for the first time | [Quick start](quick-start.md) |
 | Pair with a PIN, a one-time PIN or a QR code | [Pairing and permissions](pairing.md) |
 | Know what Nightjar can do with my host | [Features](features.md) · [Host feature support](PARITY-MATRIX.md) |
