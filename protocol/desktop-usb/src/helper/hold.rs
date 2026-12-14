@@ -305,9 +305,12 @@ impl Drop for HotplugWatcher {
     }
 }
 
+/// The opened USB device and a predicate reporting whether it is still plugged in.
+type OpenedLibusbDevice = (Arc<dyn UsbDevice>, Box<dyn Fn() -> bool + Send>);
+
 /// The device at `request`'s busid through libusb, which as root takes it from macOS's driver,
 /// and whether it is still plugged in, backed by libusb hotplug callbacks when available.
-fn open_through_libusb(request: &Request) -> rusb::Result<(Arc<dyn UsbDevice>, Box<dyn Fn() -> bool + Send>)> {
+fn open_through_libusb(request: &Request) -> rusb::Result<OpenedLibusbDevice> {
     let (busid, (vid, pid)) = (request.busid.clone(), request.ids);
     let context = rusb::Context::new()?;
     let device = crate::plugged_in(&context.devices()?, &busid, vid, pid).ok_or(rusb::Error::NoDevice)?;
