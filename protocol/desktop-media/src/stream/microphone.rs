@@ -218,12 +218,13 @@ fn recording_devices() -> Vec<(SDL_AudioDeviceID, String)> {
 }
 
 /// The System Settings pane for the microphone TCC grant, opened from the denial toast path.
-#[cfg(target_os = "macos")]
-pub(crate) const MACOS_MICROPHONE_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MACOS_MICROPHONE_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
 
-/// The actionable denial text shared by the pre-open gate and an SDL open failure under a
-/// denied TCC status.
-#[cfg(target_os = "macos")]
+/// The actionable denial text shared by the pre-open gate, async TCC poll failure, and an SDL
+/// open failure under a denied TCC status.
+#[cfg(any(target_os = "macos", test))]
 fn macos_microphone_denied(reason: &str) -> String {
     crate::strings::trf(
         "Microphone blocked by macOS: allow Nightjar in System Settings › Privacy & Security › Microphone, then turn the microphone on again. ({reason})",
@@ -231,24 +232,185 @@ fn macos_microphone_denied(reason: &str) -> String {
     )
 }
 
-/// macOS: asks for microphone access before SDL opens anything. `Ok(())` when authorized (or
-/// the prompt just granted it); the denial text when TCC blocks recording. Best-effort opens
-/// the Microphone pane so the toast's path is one click away in the browser-less notices path
-/// (there is no action-button notice; the URL is also named in [`macos_microphone_denied`]'s
-/// path text the user can follow by hand).
-#[cfg(target_os = "macos")]
-fn macos_microphone_gate() -> Result<(), String> {
-    use super::macos_activity::{microphone_access, request_microphone_access, MicrophoneAccess};
-    let access = match microphone_access() {
-        MicrophoneAccess::NotDetermined => request_microphone_access(),
-        access => access,
-    };
-    if access.is_blocked() {
-        eprintln!("nightjar: microphone blocked by macOS TCC ({access:?})");
-        let _ = crate::sdl::open_url(MACOS_MICROPHONE_SETTINGS_URL);
-        return Err(macos_microphone_denied("macOS denied microphone access"));
+/// Token-guarded main-loop wake slot shared between an asynchronous macOS TCC prompt and the
+/// active [`Microphone`]. Holds only a `Waker` (never `Microphone` or `Shared` pointers):
+/// cancelling a token on drop clears only its own registration so a late TCC completion callback
+/// after mute or stream teardown cannot wake or touch a closed microphone.
+#[cfg(any(target_os = "macos", test))]
+pub(super) struct PendingWakeSlot {
+    next_token: std::sync::atomic::AtomicU64,
+    slot: std::sync::Mutex<Option<(u64, crate::hosts::Waker)>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PendingWakeSlot {
+    pub(super) const fn new() -> Self {
+        Self {
+            next_token: std::sync::atomic::AtomicU64::new(1),
+            slot: std::sync::Mutex::new(None),
+        }
     }
-    Ok(())
+
+    pub(super) fn register(&self, waker: crate::hosts::Waker) -> u64 {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some((token, waker));
+        token
+    }
+
+    pub(super) fn cancel(&self, token: u64) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(active, _)| *active == token) {
+            *slot = None;
+        }
+    }
+
+    pub(super) fn fire(&self) {
+        let waker = self
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map(|(_, waker)| waker);
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+}
+
+/// Cross-platform mirror of macOS `AVAuthorizationStatus` for microphone capture so the
+/// non-blocking TCC opening/polling state machine compiles and is unit-tested on every OS.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacosPermissionStatus {
+    NotDetermined,
+    Restricted,
+    Denied,
+    Authorized,
+}
+
+#[cfg(target_os = "macos")]
+impl From<super::macos_activity::MicrophoneAccess> for MacosPermissionStatus {
+    fn from(access: super::macos_activity::MicrophoneAccess) -> Self {
+        match access {
+            super::macos_activity::MicrophoneAccess::NotDetermined => Self::NotDetermined,
+            super::macos_activity::MicrophoneAccess::Restricted => Self::Restricted,
+            super::macos_activity::MicrophoneAccess::Denied => Self::Denied,
+            super::macos_activity::MicrophoneAccess::Authorized => Self::Authorized,
+        }
+    }
+}
+
+/// Action produced by [`MacosPermission::begin`] or [`MacosPermission::poll`].
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermissionStep {
+    /// Async TCC prompt is still awaiting the user's answer; do not open SDL audio yet.
+    Pending,
+    /// Permission is granted; open SDL audio capture now.
+    OpenNow,
+    /// Already open or already terminal-blocked; nothing more to do on poll.
+    Idle,
+    /// Permission is denied or restricted; open Settings and surface the denial error.
+    Blocked(&'static str),
+}
+
+/// Non-blocking macOS microphone TCC state machine, matching Windows' `Voice::Opening` pattern
+/// so `Microphone::open` never blocks the AppKit/SDL main thread and never treats
+/// `NotDetermined` as granted.
+#[cfg(any(target_os = "macos", test))]
+enum MacosPermission<W> {
+    Ready,
+    Pending(W),
+    Blocked,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<W> MacosPermission<W> {
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending(_))
+    }
+
+    fn begin(
+        check: impl FnOnce() -> MacosPermissionStatus,
+        request: impl FnOnce() -> (MacosPermissionStatus, Option<W>),
+    ) -> (Self, PermissionStep) {
+        match check() {
+            MacosPermissionStatus::Authorized => (Self::Ready, PermissionStep::OpenNow),
+            MacosPermissionStatus::Denied => (
+                Self::Blocked,
+                PermissionStep::Blocked("macOS denied microphone access"),
+            ),
+            MacosPermissionStatus::Restricted => (
+                Self::Blocked,
+                PermissionStep::Blocked("macOS restricted microphone access"),
+            ),
+            MacosPermissionStatus::NotDetermined => {
+                let (after, wait) = request();
+                match after {
+                    MacosPermissionStatus::Authorized => (Self::Ready, PermissionStep::OpenNow),
+                    MacosPermissionStatus::Denied => (
+                        Self::Blocked,
+                        PermissionStep::Blocked("macOS denied microphone access"),
+                    ),
+                    MacosPermissionStatus::Restricted => (
+                        Self::Blocked,
+                        PermissionStep::Blocked("macOS restricted microphone access"),
+                    ),
+                    MacosPermissionStatus::NotDetermined => match wait {
+                        Some(wait) => (Self::Pending(wait), PermissionStep::Pending),
+                        None => (
+                            Self::Blocked,
+                            PermissionStep::Blocked(
+                                "macOS microphone permission could not be requested",
+                            ),
+                        ),
+                    },
+                }
+            }
+        }
+    }
+
+    fn poll(&mut self, check: impl FnOnce() -> MacosPermissionStatus) -> PermissionStep {
+        if !matches!(self, Self::Pending(_)) {
+            return PermissionStep::Idle;
+        }
+        match check() {
+            MacosPermissionStatus::NotDetermined => PermissionStep::Pending,
+            MacosPermissionStatus::Authorized => {
+                *self = Self::Ready;
+                PermissionStep::OpenNow
+            }
+            MacosPermissionStatus::Denied => {
+                *self = Self::Blocked;
+                PermissionStep::Blocked("macOS denied microphone access")
+            }
+            MacosPermissionStatus::Restricted => {
+                *self = Self::Blocked;
+                PermissionStep::Blocked("macOS restricted microphone access")
+            }
+        }
+    }
+}
+
+/// Applies one step of [`MacosPermission`]: opens SDL capture only on `OpenNow`, stays quiet
+/// while `Pending`/`Idle`, and on `Blocked` best-effort opens the Microphone pane in System
+/// Settings and returns the actionable denial message.
+#[cfg(any(target_os = "macos", test))]
+fn apply_permission_step(
+    step: PermissionStep,
+    open_stream: impl FnOnce() -> Result<(), String>,
+    open_settings: impl FnOnce(&str),
+) -> Result<(), String> {
+    match step {
+        PermissionStep::Pending | PermissionStep::Idle => Ok(()),
+        PermissionStep::OpenNow => open_stream(),
+        PermissionStep::Blocked(reason) => {
+            eprintln!("nightjar: microphone blocked by macOS TCC ({reason})");
+            open_settings(MACOS_MICROPHONE_SETTINGS_URL);
+            Err(macos_microphone_denied(reason))
+        }
+    }
 }
 
 /// Unique non-empty recording device names in SDL's order for the settings picker.
@@ -332,6 +494,8 @@ pub struct Microphone {
     voice: Voice,
     #[cfg(windows)]
     _default_watch: Option<super::voice_capture::DefaultAudioWatch>,
+    #[cfg(target_os = "macos")]
+    permission: MacosPermission<super::macos_activity::MicrophoneAccessWait>,
     shared: Arc<Shared>,
     sender: SyncSender<Vec<u8>>,
     pub packets: Receiver<Vec<u8>>,
@@ -357,6 +521,8 @@ impl Microphone {
             voice: Voice::None,
             #[cfg(windows)]
             _default_watch: None,
+            #[cfg(target_os = "macos")]
+            permission: MacosPermission::Ready,
             shared,
             sender,
             packets,
@@ -371,6 +537,10 @@ impl Microphone {
     /// Marks the microphone for reopen after an SDL audio hotplug event when it uses a named
     /// device, `MicEcho::Auto`/AEC, or its active SDL stream became detached.
     pub fn note_audio_devices_changed(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.permission.is_pending() {
+            return;
+        }
         let detached = self.stream.is_some_and(|s| {
             // SAFETY: `s` is a live SDL audio stream owned by `self`.
             unsafe { SDL_GetAudioStreamDevice(s.as_ptr()).0 == 0 }
@@ -386,66 +556,126 @@ impl Microphone {
     }
 
     /// Opens the microphone with echo cancellation as `echo` asks, where this system has it. On
-    /// Windows the echo canceller opens on a thread of its own, so the caller (the render thread,
-    /// when the microphone is turned on mid-stream) never waits for it: [`Self::poll`] takes its
-    /// answer. `gain` is "Microphone gain" in percent; `cleanup` is Noise suppression and
-    /// Automatic gain.
+    /// Windows the echo canceller opens on a thread of its own, and on macOS a `NotDetermined`
+    /// TCC permission prompt runs asynchronously, so the caller (the main/render thread) never
+    /// blocks waiting on it: [`Self::poll`] takes the answer. `gain` is "Microphone gain" in
+    /// percent; `cleanup` is Noise suppression and Automatic gain.
     pub fn open(shared: Arc<Shared>, echo: MicEcho, gain: u32, cleanup: Choice, input_device: &str) -> Result<Self, String> {
-        // macOS TCC choke point: every microphone open (default, chosen device, settings toggle
-        // reopening through here) asks AVFoundation first, so a denial says where to allow
-        // Nightjar instead of SDL's bare "could not open".
-        #[cfg(target_os = "macos")]
-        macos_microphone_gate()?;
         let chosen = input_device.trim();
-        if !chosen.is_empty() {
-            let devices = recording_devices();
-            if let Some(id) = resolve_recording_device(chosen, &devices) {
-                eprintln!("nightjar: the microphone records from chosen device {chosen:?}");
-                let mut microphone = Self::new(shared, gain, cleanup, echo, chosen);
-                microphone.start_sdl(id)?;
-                if named_device_loses_echo(chosen, echo) {
-                    eprintln!("nightjar: the microphone records from chosen device {chosen:?} as-is: no echo cancellation on a named device");
-                    without_echo_cancellation(&microphone.shared, tr("No echo cancellation: a chosen microphone device is recorded as-is. Choose the system default microphone to have echo cancellation where this system offers it.").to_owned());
-                }
+        #[cfg(target_os = "macos")]
+        {
+            // macOS TCC choke point: every microphone open checks AVFoundation without blocking
+            // the AppKit/SDL main thread. While a TCC prompt is pending, keep `Microphone` in
+            // `MacosPermission::Pending` and open SDL capture from `Microphone::poll` once granted.
+            let mut microphone = Self::new(shared, gain, cleanup, echo, chosen);
+            let waker = microphone.shared.waker();
+            let (permission, step) = MacosPermission::begin(
+                || super::macos_activity::microphone_access().into(),
+                || {
+                    let (status, wait) =
+                        super::macos_activity::request_microphone_access_async(waker);
+                    (status.into(), wait)
+                },
+            );
+            microphone.permission = permission;
+            apply_permission_step(
+                step,
+                || microphone.open_sdl_capture(),
+                |url| {
+                    let _ = crate::sdl::open_url(url);
+                },
+            )?;
+            Ok(microphone)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut microphone = Self::new(shared, gain, cleanup, echo, chosen);
+            if microphone.try_open_named_device()? {
                 return Ok(microphone);
             }
-            eprintln!("nightjar: microphone {chosen:?} not found; falling back to system default");
+            #[cfg(windows)]
+            if echo != MicEcho::Off {
+                return Self::open_voice(microphone.shared.clone(), echo, gain, cleanup, chosen);
+            }
+            microphone.open_default_sdl_capture()?;
+            Ok(microphone)
         }
-        #[cfg(windows)]
-        if echo != MicEcho::Off {
-            return Self::open_voice(shared, echo, gain, cleanup, chosen);
+    }
+
+    /// Opens `self.input_device` when configured and present; returns `Ok(false)` to fall back
+    /// to the system default microphone.
+    fn try_open_named_device(&mut self) -> Result<bool, String> {
+        if self.input_device.is_empty() {
+            return Ok(false);
         }
-        let wanted = cfg!(target_os = "linux") && echo.wanted(false);
+        let devices = recording_devices();
+        if let Some(id) = resolve_recording_device(&self.input_device, &devices) {
+            eprintln!("nightjar: the microphone records from chosen device {:?}", self.input_device);
+            self.start_sdl(id)?;
+            if named_device_loses_echo(&self.input_device, self.echo) {
+                eprintln!("nightjar: the microphone records from chosen device {:?} as-is: no echo cancellation on a named device", self.input_device);
+                without_echo_cancellation(&self.shared, tr("No echo cancellation: a chosen microphone device is recorded as-is. Choose the system default microphone to have echo cancellation where this system offers it.").to_owned());
+            }
+            return Ok(true);
+        }
+        eprintln!("nightjar: microphone {:?} not found; falling back to system default", self.input_device);
+        Ok(false)
+    }
+
+    /// Opens the chosen recording device or system default through SDL (used on macOS once TCC
+    /// authorization is granted, either immediately in `open` or asynchronously in `poll`).
+    #[cfg(target_os = "macos")]
+    fn open_sdl_capture(&mut self) -> Result<(), String> {
+        if self.try_open_named_device()? {
+            return Ok(());
+        }
+        self.open_default_sdl_capture()
+    }
+
+    fn open_default_sdl_capture(&mut self) -> Result<(), String> {
+        let wanted = cfg!(target_os = "linux") && self.echo.wanted(false);
         let devices = if wanted { recording_devices() } else { Vec::new() };
         let names: Vec<String> = devices.iter().map(|(_, name)| name.clone()).collect();
-        let mut microphone = Self::new(shared, gain, cleanup, echo, chosen);
         match plan(wanted, false, &names) {
             Source::EchoCanceller(index) => {
                 let (id, name) = &devices[index];
                 eprintln!("nightjar: the microphone records from {name:?}, the echo-cancel source");
-                microphone.start_sdl(*id)?;
-                return Ok(microphone);
+                self.start_sdl(*id)?;
+                return Ok(());
             }
             Source::Default if wanted => {
                 eprintln!("nightjar: the microphone is sent without echo cancellation: no echo-cancel source (PipeWire's libpipewire-module-echo-cancel or PulseAudio's module-echo-cancel)");
-                without_echo_cancellation(&microphone.shared, tr("No echo cancellation: this system has no echo-cancel source. Load PipeWire’s or PulseAudio’s echo-cancel module to have one.").to_owned());
+                without_echo_cancellation(&self.shared, tr("No echo cancellation: this system has no echo-cancel source. Load PipeWire’s or PulseAudio’s echo-cancel module to have one.").to_owned());
             }
-            Source::Default if echo.wanted(false) => {
+            Source::Default if self.echo.wanted(false) => {
                 // No system echo canceller on this platform (macOS): the default microphone is
                 // recorded as-is, and that is said, never silent (Android's AEC3 has no desktop
                 // equivalent here yet: it needs the playout as its reference).
                 eprintln!("nightjar: the microphone is sent without echo cancellation: this platform has no system echo canceller for the default microphone");
-                without_echo_cancellation(&microphone.shared, tr("No echo cancellation: the default microphone is recorded as-is on this system.").to_owned());
+                without_echo_cancellation(&self.shared, tr("No echo cancellation: the default microphone is recorded as-is on this system.").to_owned());
             }
             Source::Default | Source::VoiceCapture => {}
         }
-        microphone.start_sdl(SDL_AUDIO_DEVICE_DEFAULT_RECORDING)?;
-        Ok(microphone)
+        self.start_sdl(SDL_AUDIO_DEVICE_DEFAULT_RECORDING)
     }
 
-    /// Takes the answer of the echo canceller's opening (Windows): it runs from now on, or the
-    /// plain microphone starts. Call before reading `packets`; an error ends the microphone.
+    /// Takes the answer of an asynchronous open (Windows' echo canceller or macOS's microphone
+    /// TCC prompt): capture runs from now on, or an error ends the microphone. Call before
+    /// reading `packets`.
     pub fn poll(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let step = self
+                .permission
+                .poll(|| super::macos_activity::microphone_access().into());
+            apply_permission_step(
+                step,
+                || self.open_sdl_capture(),
+                |url| {
+                    let _ = crate::sdl::open_url(url);
+                },
+            )?;
+        }
         #[cfg(windows)]
         if let Voice::Opening(answer) = &self.voice {
             match answer.try_recv() {
@@ -814,5 +1044,421 @@ mod tests {
         assert_eq!(MicEcho::default(), MicEcho::Auto, "on by default with the microphone, as on Android");
         assert!(MicEcho::Auto.wanted(false) && !MicEcho::Auto.wanted(true));
         assert!(MicEcho::On.wanted(true) && !MicEcho::Off.wanted(false));
+    }
+
+    struct TestWakeGuard {
+        slot: Arc<PendingWakeSlot>,
+        token: u64,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for TestWakeGuard {
+        fn drop(&mut self) {
+            self.slot.cancel(self.token);
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn macos_permission_not_determined_stays_pending_then_opens_once_when_granted() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let slot = Arc::new(PendingWakeSlot::new());
+        let woke = Arc::new(AtomicUsize::new(0));
+        let waker: crate::hosts::Waker = {
+            let woke = woke.clone();
+            Arc::new(move || {
+                woke.fetch_add(1, Ordering::AcqRel);
+            })
+        };
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let mut status = MacosPermissionStatus::NotDetermined;
+        let mut requests = 0usize;
+        let mut opened = 0usize;
+        let mut settings_opened = Vec::<String>::new();
+
+        let (mut permission, step) = MacosPermission::begin(
+            || status,
+            || {
+                requests += 1;
+                let token = slot.register(waker.clone());
+                (
+                    MacosPermissionStatus::NotDetermined,
+                    Some(TestWakeGuard {
+                        slot: slot.clone(),
+                        token,
+                        dropped: guard_dropped.clone(),
+                    }),
+                )
+            },
+        );
+        assert_eq!(requests, 1);
+        assert_eq!(step, PermissionStep::Pending);
+        assert!(permission.is_pending());
+        assert!(
+            apply_permission_step(
+                step,
+                || {
+                    opened += 1;
+                    Ok(())
+                },
+                |url| settings_opened.push(url.to_owned()),
+            )
+            .is_ok()
+        );
+        assert_eq!(opened, 0, "Pending must never open SDL audio early");
+        assert!(settings_opened.is_empty());
+        assert!(!guard_dropped.load(Ordering::Acquire));
+
+        // Repeated polls while TCC is still unresolved must not open the stream.
+        for _ in 0..3 {
+            let step = permission.poll(|| status);
+            assert_eq!(step, PermissionStep::Pending);
+            assert!(permission.is_pending());
+            assert!(
+                apply_permission_step(
+                    step,
+                    || {
+                        opened += 1;
+                        Ok(())
+                    },
+                    |url| settings_opened.push(url.to_owned()),
+                )
+                .is_ok()
+            );
+            assert_eq!(opened, 0);
+        }
+
+        // Simulate the async TCC completion handler granting permission and waking the loop.
+        status = MacosPermissionStatus::Authorized;
+        slot.fire();
+        assert_eq!(woke.load(Ordering::Acquire), 1);
+
+        let step = permission.poll(|| status);
+        assert_eq!(step, PermissionStep::OpenNow);
+        assert!(!permission.is_pending());
+        assert!(guard_dropped.load(Ordering::Acquire));
+        assert!(
+            apply_permission_step(
+                step,
+                || {
+                    opened += 1;
+                    Ok(())
+                },
+                |url| settings_opened.push(url.to_owned()),
+            )
+            .is_ok()
+        );
+        assert_eq!(opened, 1, "Authorized opens the capture stream once");
+        assert!(settings_opened.is_empty());
+
+        // Subsequent polls are idle and do not re-query TCC or re-open SDL.
+        let mut queried = false;
+        let step = permission.poll(|| {
+            queried = true;
+            status
+        });
+        assert_eq!(step, PermissionStep::Idle);
+        assert!(!queried);
+        assert!(
+            apply_permission_step(
+                step,
+                || {
+                    opened += 1;
+                    Ok(())
+                },
+                |url| settings_opened.push(url.to_owned()),
+            )
+            .is_ok()
+        );
+        assert_eq!(opened, 1);
+    }
+
+    #[test]
+    fn macos_permission_not_determined_to_denied_or_restricted_emits_notice_and_never_opens() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        for (terminal, expected_reason) in [
+            (
+                MacosPermissionStatus::Denied,
+                "macOS denied microphone access",
+            ),
+            (
+                MacosPermissionStatus::Restricted,
+                "macOS restricted microphone access",
+            ),
+        ] {
+            let slot = Arc::new(PendingWakeSlot::new());
+            let woke = Arc::new(AtomicUsize::new(0));
+            let shared = Shared::new(
+                {
+                    let woke = woke.clone();
+                    Arc::new(move || {
+                        woke.fetch_add(1, Ordering::AcqRel);
+                    })
+                },
+                2,
+            );
+            let guard_dropped = Arc::new(AtomicBool::new(false));
+            let mut status = MacosPermissionStatus::NotDetermined;
+            let mut opened = 0usize;
+            let mut settings_opened = Vec::<String>::new();
+
+            let (mut permission, step) = MacosPermission::begin(
+                || status,
+                || {
+                    let token = slot.register(shared.waker());
+                    (
+                        MacosPermissionStatus::NotDetermined,
+                        Some(TestWakeGuard {
+                            slot: slot.clone(),
+                            token,
+                            dropped: guard_dropped.clone(),
+                        }),
+                    )
+                },
+            );
+            assert_eq!(step, PermissionStep::Pending);
+            assert!(
+                apply_permission_step(
+                    step,
+                    || {
+                        opened += 1;
+                        Ok(())
+                    },
+                    |url| settings_opened.push(url.to_owned()),
+                )
+                .is_ok()
+            );
+            assert_eq!(opened, 0);
+
+            // Simulate async TCC completion reporting Denied or Restricted.
+            status = terminal;
+            slot.fire();
+            let step = permission.poll(|| status);
+            assert_eq!(step, PermissionStep::Blocked(expected_reason));
+            assert!(!permission.is_pending());
+            assert!(guard_dropped.load(Ordering::Acquire));
+
+            let err = apply_permission_step(
+                step,
+                || {
+                    opened += 1;
+                    Ok(())
+                },
+                |url| settings_opened.push(url.to_owned()),
+            )
+            .expect_err("denied/restricted TCC must surface an actionable error");
+            assert!(err.contains("Microphone blocked by macOS"), "{err}");
+            assert!(err.contains(expected_reason), "{err}");
+            assert_eq!(opened, 0, "blocked TCC must never open SDL audio");
+            assert_eq!(settings_opened, vec![MACOS_MICROPHONE_SETTINGS_URL]);
+
+            // Mirror `Streaming::pump`: returning `Err` from `Microphone::poll` notifies the UI.
+            shared.notify(Notice::MicrophoneFailed(err.clone()));
+            let notices = std::mem::take(&mut *shared.notices.lock().unwrap());
+            assert!(
+                matches!(&notices[..], [Notice::MicrophoneFailed(text)] if text == &err),
+                "user-facing MicrophoneFailed notice must be queued"
+            );
+            assert!(woke.load(Ordering::Acquire) >= 2);
+
+            // A second poll before `drain_notices` drops the microphone must be a no-op.
+            let step = permission.poll(|| status);
+            assert_eq!(step, PermissionStep::Idle);
+            assert!(
+                apply_permission_step(
+                    step,
+                    || {
+                        opened += 1;
+                        Ok(())
+                    },
+                    |url| settings_opened.push(url.to_owned()),
+                )
+                .is_ok()
+            );
+            assert_eq!(opened, 0);
+            assert_eq!(settings_opened.len(), 1, "Settings URL must only open once");
+        }
+    }
+
+    #[test]
+    fn macos_permission_begin_never_treats_not_determined_as_granted() {
+        fn assert_sync<T: Sync>() {}
+        assert_sync::<PendingWakeSlot>();
+
+        // Already authorized: opens immediately without spawning a TCC request.
+        let mut requests = 0usize;
+        let (perm, step) = MacosPermission::<()>::begin(
+            || MacosPermissionStatus::Authorized,
+            || {
+                requests += 1;
+                (MacosPermissionStatus::Authorized, None)
+            },
+        );
+        assert_eq!(requests, 0);
+        assert!(!perm.is_pending());
+        assert_eq!(step, PermissionStep::OpenNow);
+
+        // Already denied or restricted: blocks immediately without requesting or opening.
+        for (status, reason) in [
+            (
+                MacosPermissionStatus::Denied,
+                "macOS denied microphone access",
+            ),
+            (
+                MacosPermissionStatus::Restricted,
+                "macOS restricted microphone access",
+            ),
+        ] {
+            let mut requests = 0usize;
+            let (perm, step) = MacosPermission::<()>::begin(
+                || status,
+                || {
+                    requests += 1;
+                    (status, None)
+                },
+            );
+            assert_eq!(requests, 0);
+            assert!(!perm.is_pending());
+            assert_eq!(step, PermissionStep::Blocked(reason));
+        }
+
+        // Synchronous grant inside request resolves to OpenNow immediately.
+        let (perm, step) = MacosPermission::<()>::begin(
+            || MacosPermissionStatus::NotDetermined,
+            || (MacosPermissionStatus::Authorized, None),
+        );
+        assert!(!perm.is_pending());
+        assert_eq!(step, PermissionStep::OpenNow);
+
+        // Defensive: NotDetermined with no wait guard must NEVER be treated as granted.
+        let mut opened = 0usize;
+        let (perm, step) = MacosPermission::<()>::begin(
+            || MacosPermissionStatus::NotDetermined,
+            || (MacosPermissionStatus::NotDetermined, None),
+        );
+        assert!(!perm.is_pending());
+        assert!(matches!(step, PermissionStep::Blocked(_)));
+        assert!(
+            apply_permission_step(
+                step,
+                || {
+                    opened += 1;
+                    Ok(())
+                },
+                |_| {},
+            )
+            .is_err()
+        );
+        assert_eq!(opened, 0);
+    }
+
+    #[test]
+    fn macos_permission_drop_while_pending_cancels_wake_safely_against_late_callback() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let slot = Arc::new(PendingWakeSlot::new());
+        let first_wakes = Arc::new(AtomicUsize::new(0));
+        let first_dropped = Arc::new(AtomicBool::new(false));
+
+        let (permission, step) = MacosPermission::begin(
+            || MacosPermissionStatus::NotDetermined,
+            || {
+                let first_wakes = first_wakes.clone();
+                let token = slot.register(Arc::new(move || {
+                    first_wakes.fetch_add(1, Ordering::AcqRel);
+                }));
+                (
+                    MacosPermissionStatus::NotDetermined,
+                    Some(TestWakeGuard {
+                        slot: slot.clone(),
+                        token,
+                        dropped: first_dropped.clone(),
+                    }),
+                )
+            },
+        );
+        assert_eq!(step, PermissionStep::Pending);
+        assert!(permission.is_pending());
+
+        // Close/drop the microphone while the TCC prompt is still on screen.
+        drop(permission);
+        assert!(first_dropped.load(Ordering::Acquire));
+
+        // Simulate a late async TCC callback firing on a background thread after drop.
+        let late_slot = slot.clone();
+        std::thread::spawn(move || {
+            late_slot.fire();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            first_wakes.load(Ordering::Acquire),
+            0,
+            "late TCC callback after drop must not wake a closed microphone"
+        );
+
+        // Overlapping tokens: a newer pending microphone's registration must survive an older
+        // guard being dropped after it.
+        let second_wakes = Arc::new(AtomicUsize::new(0));
+        let old_dropped = Arc::new(AtomicBool::new(false));
+        let new_dropped = Arc::new(AtomicBool::new(false));
+        let (old_perm, _) = MacosPermission::begin(
+            || MacosPermissionStatus::NotDetermined,
+            || {
+                let first_wakes = first_wakes.clone();
+                let token = slot.register(Arc::new(move || {
+                    first_wakes.fetch_add(1, Ordering::AcqRel);
+                }));
+                (
+                    MacosPermissionStatus::NotDetermined,
+                    Some(TestWakeGuard {
+                        slot: slot.clone(),
+                        token,
+                        dropped: old_dropped.clone(),
+                    }),
+                )
+            },
+        );
+        let (mut new_perm, _) = MacosPermission::begin(
+            || MacosPermissionStatus::NotDetermined,
+            || {
+                let second_wakes = second_wakes.clone();
+                let token = slot.register(Arc::new(move || {
+                    second_wakes.fetch_add(1, Ordering::AcqRel);
+                }));
+                (
+                    MacosPermissionStatus::NotDetermined,
+                    Some(TestWakeGuard {
+                        slot: slot.clone(),
+                        token,
+                        dropped: new_dropped.clone(),
+                    }),
+                )
+            },
+        );
+
+        drop(old_perm);
+        assert!(old_dropped.load(Ordering::Acquire));
+        assert!(!new_dropped.load(Ordering::Acquire));
+
+        let callback_slot = slot.clone();
+        std::thread::spawn(move || {
+            callback_slot.fire();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(first_wakes.load(Ordering::Acquire), 0);
+        assert_eq!(
+            second_wakes.load(Ordering::Acquire),
+            1,
+            "dropping an earlier pending handle must not clear the active microphone's wake"
+        );
+        assert_eq!(
+            new_perm.poll(|| MacosPermissionStatus::Authorized),
+            PermissionStep::OpenNow
+        );
+        assert!(new_dropped.load(Ordering::Acquire));
     }
 }
