@@ -610,6 +610,7 @@ fn winusb_port_reset_restores_alt_zero_endpoints_and_resets_streams() {
     struct FakePortReset {
         log: Mutex<Vec<String>>,
         fail_alt: bool,
+        current_alt_zero: bool,
     }
     impl WinUsbPortReset for FakePortReset {
         fn reset_pipe(&self, interface: u8, endpoint: u8) -> Result<(), i32> {
@@ -619,6 +620,9 @@ fn winusb_port_reset_restores_alt_zero_endpoints_and_resets_streams() {
         fn set_alt(&self, interface: u8, setting: u8) -> Result<(), i32> {
             self.log.lock().unwrap().push(format!("set_alt({interface},{setting})"));
             if self.fail_alt { Err(wire::EPIPE) } else { Ok(()) }
+        }
+        fn current_alt(&self, _interface: u8) -> Option<u8> {
+            self.current_alt_zero.then_some(0)
         }
     }
 
@@ -630,14 +634,14 @@ fn winusb_port_reset_restores_alt_zero_endpoints_and_resets_streams() {
             (0x81, EndpointInfo { interface: 1, max_packet: 512, max_bytes_per_interval: 1024 }),
             (0x02, EndpointInfo { interface: 1, max_packet: 512, max_bytes_per_interval: 512 }),
         ]),
-        alt_endpoints: HashMap::from([((0, 0), alt0.clone()), ((1, 0), vec![]), ((1, 1), alt1)]),
+        alt_endpoints: HashMap::from([((0, 0), alt0.clone()), ((1, 0), vec![]), ((1, 1), alt1.clone())]),
     }));
     let stream = Arc::new(Mutex::new(IsoEndpointState::default()));
     let streams = Mutex::new(HashMap::from([(0x81u8, stream.clone())]));
     let _ = super::winusb::iso_coord::submit_pipelined(&stream, |_| Ok(())).unwrap();
     assert!(stream.lock().unwrap().is_streaming());
 
-    let fake = FakePortReset { log: Mutex::new(Vec::new()), fail_alt: false };
+    let fake = FakePortReset { log: Mutex::new(Vec::new()), fail_alt: false, current_alt_zero: false };
     let reply = winusb_reset_port(&fake, &resettable, &streams);
     assert_eq!(reply.status, 0);
     assert!(!stream.lock().unwrap().is_streaming(), "iso stream cleared on port reset");
@@ -648,9 +652,42 @@ fn winusb_port_reset_restores_alt_zero_endpoints_and_resets_streams() {
         assert!(!endpoints.contains_key(&0x02), "alt > 0 endpoint removed after port reset");
     }
     let log = fake.log.lock().unwrap();
-    assert!(log.contains(&"set_alt(0,0)".to_owned()) && log.contains(&"set_alt(1,0)".to_owned()));
+    assert!(!log.contains(&"set_alt(0,0)".to_owned()), "alt-0-only interface skips set_alt");
+    assert!(log.contains(&"set_alt(1,0)".to_owned()));
 
-    let fail = FakePortReset { log: Mutex::new(Vec::new()), fail_alt: true };
+    // Already at alt 0 via `current_alt` also skips `set_alt`.
+    let already0 = FakePortReset { log: Mutex::new(Vec::new()), fail_alt: false, current_alt_zero: true };
+    assert_eq!(winusb_reset_port(&already0, &resettable, &streams).status, 0);
+    assert!(already0.log.lock().unwrap().iter().all(|entry| !entry.starts_with("set_alt(")));
+
+    // Partial failure: interface 1 fails `set_alt`, interface 0 (already alt 0) still stays valid,
+    // and interface 2's successful switch updates its endpoints before returning `EPIPE`.
+    struct PartialFailReset;
+    impl WinUsbPortReset for PartialFailReset {
+        fn reset_pipe(&self, _interface: u8, _endpoint: u8) -> Result<(), i32> { Ok(()) }
+        fn set_alt(&self, interface: u8, _setting: u8) -> Result<(), i32> {
+            if interface == 1 { Err(wire::EPIPE) } else { Ok(()) }
+        }
+    }
+    let partial_state = Arc::new(Mutex::new(ResettableState {
+        interfaces: vec![1, 2],
+        endpoints: HashMap::from([
+            (0x81, EndpointInfo { interface: 1, max_packet: 512, max_bytes_per_interval: 1024 }),
+            (0x02, EndpointInfo { interface: 2, max_packet: 512, max_bytes_per_interval: 512 }),
+        ]),
+        alt_endpoints: HashMap::from([
+            ((1, 0), vec![]),
+            ((1, 1), vec![(0x81, 512, 1024)]),
+            ((2, 0), vec![(0x02, 64, 64)]),
+            ((2, 1), vec![(0x02, 512, 512)]),
+        ]),
+    }));
+    assert_eq!(winusb_reset_port(&PartialFailReset, &partial_state, &streams).status, wire::EPIPE);
+    let p_guard = partial_state.lock().unwrap();
+    assert_eq!(p_guard.endpoints.get(&0x81).map(|e| e.interface), Some(1));
+    assert_eq!(p_guard.endpoints.get(&0x02).map(|e| e.max_packet), Some(64));
+
+    let fail = FakePortReset { log: Mutex::new(Vec::new()), fail_alt: true, current_alt_zero: false };
     assert_eq!(winusb_reset_port(&fail, &resettable, &streams).status, wire::EPIPE);
 }
 
@@ -974,4 +1011,27 @@ fn ignored_devices_are_skipped_by_auto_attach_and_usbipd_probe() {
         auto_due(std::slice::from_ref(&puck), &auto, &[], &[], |_| false, &mut tried, t0),
         vec![(puck, Route::Direct)]
     );
+}
+
+#[test]
+fn auto_handle_parks_and_wakes_without_spinning() {
+    use super::auto::AutoHandle;
+    let (handle, state) = AutoHandle::pair();
+    let saw_wake = Arc::new(AtomicBool::new(false));
+    let flag = saw_wake.clone();
+    let worker = std::thread::spawn(move || {
+        let woken = AutoHandle::park_until_woken_or_stopped(&state);
+        flag.store(woken, Ordering::Release);
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!saw_wake.load(Ordering::Acquire), "must stay parked while wanted is empty");
+    handle.wake();
+    worker.join().unwrap();
+    assert!(saw_wake.load(Ordering::Acquire));
+
+    let (handle2, state2) = AutoHandle::pair();
+    let worker2 = std::thread::spawn(move || AutoHandle::park_until_woken_or_stopped(&state2));
+    std::thread::sleep(Duration::from_millis(20));
+    drop(handle2);
+    assert!(!worker2.join().unwrap(), "dropping AutoHandle must wake and report stop");
 }

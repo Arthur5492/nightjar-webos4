@@ -748,19 +748,21 @@ impl Card {
     /// of this card, closed with the framebuffer. Imported on the private descriptor when one is
     /// open (see [`Card::prime_fd`]), so closing our handles can never delete a handle Mesa or
     /// VA-API owns on SDL's descriptor (nightjar#260); a driver that refuses framebuffer creation
-    /// off the master descriptor falls back to importing on `fd` itself.
+    /// across the non-master descriptor falls back to importing on `fd` itself. Per-frame
+    /// parameter errors (`EINVAL`, etc.) propagate instead of disabling `prime_fd`.
     pub fn add_dmabuf_fb(&self, layout: &plan::FbLayout, fds: &[i32]) -> std::io::Result<Framebuffer> {
         if !self.prime_disabled.get()
             && let Some(prime) = self.prime_fd.as_ref()
         {
             match self.add_fb_on(prime.as_raw_fd(), layout, fds, true) {
                 Ok(fb) => return Ok(fb),
-                Err(error) => {
+                Err(error) if should_disable_prime_fd(&error) => {
                     // Importing on SDL's descriptor reopens the #260 handle-aliasing
                     // hazard, so say so once instead of failing silently forever.
                     eprintln!("nightjar: kms: importing pictures on the private descriptor failed ({error}); falling back to SDL's descriptor for this session");
                     self.prime_disabled.set(true);
                 }
+                Err(error) => return Err(error),
             }
         }
         self.add_fb_on(self.fd, layout, fds, false)
@@ -967,6 +969,14 @@ impl Card {
     }
 }
 
+fn should_disable_prime_fd(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EACCES | libc::EPERM | libc::ENODEV)
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,5 +1003,28 @@ mod tests {
             ATOMIC_ALLOW_MODESET
         );
         assert_eq!(effective_atomic_flags(0), 0);
+    }
+
+    #[test]
+    fn prime_fd_fallback_only_disables_for_permission_or_device_errors() {
+        for errno in [libc::EACCES, libc::EPERM, libc::ENODEV] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert!(
+                should_disable_prime_fd(&err),
+                "errno {errno} should fall back off prime_fd"
+            );
+        }
+        let perm = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(should_disable_prime_fd(&perm));
+
+        for errno in [libc::EINVAL, libc::ENOMEM, libc::ENOENT, libc::EBADF] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert!(
+                !should_disable_prime_fd(&err),
+                "transient/format error {errno} must not permanently disable prime_fd"
+            );
+        }
+        let other = std::io::Error::other("bad object");
+        assert!(!should_disable_prime_fd(&other));
     }
 }

@@ -15,7 +15,7 @@ use rusb::constants::{
 };
 use rusb::{TransferType, UsbContext};
 
-use super::iso::{iso_plan, libusb_transfer_status, pack_iso_reply, CompletedPacket};
+use super::iso::{iso_plan, libusb_transfer_status, pack_iso_reply, CompletedPacket, IsoTransferPool};
 
 /// How long a control transfer may take (`CONTROL_TIMEOUT_MS` for async libusb control URBs).
 const CONTROL_TIMEOUT_MS: c_uint = 5_000;
@@ -98,6 +98,7 @@ pub fn open_device(
     };
     let opened = Libusb {
         inner: Arc::new(Inner {
+            iso_pools: Mutex::new(IsoTransferPool::default()),
             handle,
             described,
             class,
@@ -641,6 +642,8 @@ struct ActivePayload {
 
 struct ActiveTransfer {
     raw: *mut rusb::ffi::libusb_transfer,
+    iso_cap: usize,
+    recycle_raw: AtomicBool,
     gate: Mutex<ActiveGate>,
     inner: Arc<Inner>,
     seqnum: u32,
@@ -650,20 +653,29 @@ struct ActiveTransfer {
 
 // SAFETY: `raw` is exclusively owned by `ActiveTransfer` (written before submission under `gate`,
 // cancelled under `gate`, read inside `on_transfer_complete` before releasing `ActiveTransfer`, and
-// freed once in `Drop` when all `Arc`s drop).
+// freed or returned to `Inner`'s pool once in `Drop` when all `Arc`s drop).
 unsafe impl Send for ActiveTransfer {}
 unsafe impl Sync for ActiveTransfer {}
 
 impl Drop for ActiveTransfer {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            // SAFETY: every `Arc<ActiveTransfer>` reference (submitter, unlink, callback) has dropped.
-            unsafe { rusb::ffi::libusb_free_transfer(self.raw) };
+            if self.iso_cap > 0
+                && self.recycle_raw.load(Ordering::Acquire)
+                && !self.inner.closed.load(Ordering::Acquire)
+            {
+                self.inner.iso_pools().put_raw(self.raw, self.iso_cap);
+            } else {
+                // SAFETY: every `Arc<ActiveTransfer>` reference (submitter, unlink, callback) has dropped.
+                unsafe { rusb::ffi::libusb_free_transfer(self.raw) };
+            }
         }
     }
 }
 
 struct Inner {
+    // Declared before `handle` so pooled `libusb_transfer` structures are freed before `libusb_close`.
+    iso_pools: Mutex<IsoTransferPool>,
     handle: rusb::DeviceHandle<rusb::Context>,
     described: wire::Device,
     class: u8,
@@ -713,6 +725,18 @@ struct RetireOutcome {
 impl Inner {
     fn state(&self) -> MutexGuard<'_, DeviceState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn iso_pools(&self) -> MutexGuard<'_, IsoTransferPool> {
+        self.iso_pools.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take_iso_buffer(&self, direction: Direction, total: usize, out_data: &[u8]) -> Vec<u8> {
+        self.iso_pools().take_buffer(direction, total, out_data)
+    }
+
+    fn put_iso_buffer(&self, buffer: Vec<u8>) {
+        self.iso_pools().put_buffer(buffer);
     }
 
     fn sched(&self) -> MutexGuard<'_, Sched> {
@@ -774,6 +798,8 @@ impl Inner {
         };
         let active = Arc::new(ActiveTransfer {
             raw,
+            iso_cap: 0,
+            recycle_raw: AtomicBool::new(false),
             gate: Mutex::new(ActiveGate {
                 submitted: false,
                 cancelled: false,
@@ -817,14 +843,14 @@ impl Inner {
         mut spec: IsoBuild,
     ) -> Result<Arc<ActiveTransfer>, (i32, Completion)> {
         let Ok(length) = c_int::try_from(spec.buffer.len()) else {
+            self.put_iso_buffer(spec.buffer);
             return Err((wire::EINVAL, spec.done));
         };
         let count = spec.asked.len();
-        // SAFETY: `iso_plan` validated `1..=MAX_ISO_PACKETS`.
-        let raw = unsafe { rusb::ffi::libusb_alloc_transfer(count as c_int) };
-        if raw.is_null() {
+        let Some((raw, cap_packets)) = self.iso_pools().take_raw(count) else {
+            self.put_iso_buffer(spec.buffer);
             return Err((wire::EPROTO, spec.done));
-        }
+        };
         let buf_ptr = if spec.buffer.is_empty() {
             std::ptr::null_mut()
         } else {
@@ -832,6 +858,8 @@ impl Inner {
         };
         let active = Arc::new(ActiveTransfer {
             raw,
+            iso_cap: cap_packets,
+            recycle_raw: AtomicBool::new(true),
             gate: Mutex::new(ActiveGate {
                 submitted: false,
                 cancelled: false,
@@ -850,7 +878,7 @@ impl Inner {
             })),
         });
         let user_data = Arc::into_raw(active.clone()) as *mut c_void;
-        // SAFETY: `raw` was allocated with `count` iso descriptors and `buffer` remains pinned in
+        // SAFETY: `raw` has at least `count` iso descriptors and `buffer` remains pinned in
         // `active.payload` until `on_transfer_complete` runs.
         unsafe {
             (*raw).dev_handle = self.handle.as_raw();
@@ -858,6 +886,8 @@ impl Inner {
             (*raw).endpoint = spec.address;
             (*raw).transfer_type = LIBUSB_TRANSFER_TYPE_ISOCHRONOUS;
             (*raw).timeout = ISO_TIMEOUT_MS;
+            (*raw).status = 0;
+            (*raw).actual_length = 0;
             (*raw).length = length;
             (*raw).buffer = buf_ptr;
             (*raw).num_iso_packets = count as c_int;
@@ -910,6 +940,8 @@ impl Inner {
         let buf_ptr = buffer.as_mut_ptr();
         let active = Arc::new(ActiveTransfer {
             raw,
+            iso_cap: 0,
+            recycle_raw: AtomicBool::new(false),
             gate: Mutex::new(ActiveGate {
                 submitted: false,
                 cancelled: false,
@@ -1052,6 +1084,8 @@ impl Inner {
             };
             drop(gate);
             if let Some(status) = fail_status {
+                // Free synchronously failed transfers rather than pooling potentially dirty backend state.
+                active.recycle_raw.store(false, Ordering::Release);
                 // Callback will not run for a transfer that failed before/at submission, so
                 // reclaim the callback `Arc` refcount now.
                 // SAFETY: `(*active.raw).user_data` was created with `Arc::into_raw` and never taken.
@@ -1070,8 +1104,14 @@ impl Inner {
                 let mut done_completion = None;
                 if let Some(payload) = payload {
                     done_completion = Some(payload.done);
-                    if let ActivePayloadKind::Control { ctrl_done, .. } = payload.kind {
-                        ctrl_done_signal = Some(ctrl_done);
+                    match payload.kind {
+                        ActivePayloadKind::Control { ctrl_done, .. } => {
+                            ctrl_done_signal = Some(ctrl_done);
+                        }
+                        ActivePayloadKind::Iso { .. } => {
+                            self.put_iso_buffer(payload.buffer);
+                        }
+                        ActivePayloadKind::BulkOrInterrupt { .. } => {}
                     }
                 }
                 let retired = self.retire_transfer(active.seqnum);
@@ -1406,24 +1446,26 @@ extern "system" fn on_transfer_complete(raw: *mut rusb::ffi::libusb_transfer) {
             } else if status != LIBUSB_TRANSFER_COMPLETED {
                 Reply::failed(libusb_transfer_status(status))
             } else {
+                let mut completed = active.inner.iso_pools().take_completed(asked.len());
                 // SAFETY: `raw` is an iso transfer with `asked.len()` descriptors and libusb finished.
-                let completed = unsafe {
+                unsafe {
                     let descs = (*raw).iso_packet_desc.as_ptr();
-                    let mut out = Vec::with_capacity(asked.len());
                     let mut offset = 0usize;
                     for (i, packet) in asked.iter().enumerate() {
                         let desc = &*descs.add(i);
-                        out.push(CompletedPacket {
+                        completed.push(CompletedPacket {
                             offset,
                             actual_length: desc.actual_length,
                             status: libusb_transfer_status(desc.status),
                         });
                         offset += packet.length as usize;
                     }
-                    out
-                };
-                pack_iso_reply(direction, max_total, &asked, &completed, &payload.buffer)
+                }
+                let packed = pack_iso_reply(direction, max_total, &asked, &completed, &payload.buffer);
+                active.inner.iso_pools().put_completed(completed);
+                packed
             };
+            active.inner.put_iso_buffer(payload.buffer);
             let retired = active.inner.retire_transfer(active.seqnum);
             payload.done.complete(reply);
             for (d, e) in retired.next_failures {
@@ -1618,10 +1660,9 @@ impl UsbDevice for Libusb {
                 Ok(total) => total,
                 Err(status) => return done.complete(Reply::failed(status)),
             };
-            let buffer = match transfer.direction {
-                Direction::In => vec![0u8; total],
-                Direction::Out => transfer.data[..total].to_vec(),
-            };
+            let buffer = self
+                .inner
+                .take_iso_buffer(transfer.direction, total, &transfer.data);
             PendingAsync {
                 seqnum: transfer.seqnum,
                 lane: lane_key,

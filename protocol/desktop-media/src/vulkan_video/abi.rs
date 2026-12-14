@@ -151,6 +151,30 @@ impl StructLayout {
             }
         }
     }
+
+    /// Reads only `frame`'s immutable `internal` pointer (`pthread_mutex_t` header) without
+    /// racing concurrent `sem_value`/`layout`/`access` writes.
+    ///
+    /// # Safety
+    /// `frame` is a live AVVkFrame of this layout.
+    pub(super) unsafe fn internal(self, frame: *const VkFrame) -> *mut c_void {
+        // SAFETY: Caller guarantees `frame` is a live AVVkFrame of this layout.
+        unsafe {
+            match self {
+                Self::V60 => (*frame.cast::<VkFrame60>()).internal,
+                Self::V61 => (*frame.cast::<VkFrame61>()).internal,
+            }
+        }
+    }
+}
+
+/// The linked libavutil's immutable `internal` lock pointer of `frame`.
+///
+/// # Safety
+/// `frame` is a live AVVkFrame of the linked libavutil.
+pub(super) unsafe fn frame_internal(frame: *const VkFrame) -> *mut c_void {
+    // SAFETY: Caller guarantees `frame` is a live AVVkFrame of the linked libavutil.
+    unsafe { StructLayout::linked().internal(frame) }
 }
 
 /// The linked libavutil's fields of `frame` (`StructLayout::fields`).

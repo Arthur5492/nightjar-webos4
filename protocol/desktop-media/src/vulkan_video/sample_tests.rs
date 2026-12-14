@@ -716,3 +716,41 @@ fn vulkan_video_sampling_needs_a_shared_or_renderer_owned_image() {
     assert!(!vk_video_family_sampleable(7, 3));
     assert!(!vk_video_family_sampleable(vk::QUEUE_FAMILY_EXTERNAL, 3));
 }
+
+#[test]
+fn native_swap_barriers_combine_acquire_and_release() {
+    use super::sample_state::{native_swap_barriers, native_vk_barrier_families};
+    use ash::vk::Handle as _;
+
+    let acq = native_vk_barrier_families(vk::SharingMode::EXCLUSIVE, 2, 5);
+    let rel = native_vk_barrier_families(vk::SharingMode::CONCURRENT, 2, 5);
+    let barriers = native_swap_barriers(
+        vk::Image::from_raw(0x10),
+        acq,
+        vk::Image::from_raw(0x20),
+        rel,
+    );
+    assert_eq!(barriers[0].image, vk::Image::from_raw(0x10));
+    assert_eq!(
+        barriers[0].old_layout.as_raw(),
+        vk::ImageLayout::VIDEO_DECODE_DST_KHR.as_raw()
+    );
+    assert_eq!(
+        barriers[0].new_layout.as_raw(),
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw()
+    );
+    assert_eq!(barriers[0].src_queue_family_index, 2);
+    assert_eq!(barriers[0].dst_queue_family_index, 5);
+
+    assert_eq!(barriers[1].image, vk::Image::from_raw(0x20));
+    assert_eq!(
+        barriers[1].old_layout.as_raw(),
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw()
+    );
+    assert_eq!(
+        barriers[1].new_layout.as_raw(),
+        vk::ImageLayout::VIDEO_DECODE_DST_KHR.as_raw()
+    );
+    assert_eq!(barriers[1].src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+    assert_eq!(barriers[1].dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+}

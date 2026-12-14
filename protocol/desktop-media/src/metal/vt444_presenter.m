@@ -2,13 +2,12 @@
 // 4:4:4 biplanar CVPixelBuffer (`444v`/`444f` 8-bit, `x444`/`xf44` 10-bit) through
 // CVMetalTextureCache into BGRA IOSurface ring slots that SDL's Metal renderer then
 // textures, like MetalFX's conversion (`src/stream/metalfx.m`) without its scaler.
-// Both planes are sampled at the same normalized position, so plane 1 at full
-// resolution (4:4:4) needs no kernel change over half-resolution chroma: the plane
-// extent comes from `CVPixelBufferGetWidthOfPlane`. SDR only — the caller refuses
-// HDR pictures before this runs. One context per Metal device, kept for the process
-// (the conversion pipeline is the same for every size), presenting on SDL's shared
-// command queue when it is offered (async, same-queue FIFO before SDL's draw) and on
-// a private waited queue otherwise.
+// Both planes are read at integer pixel coordinates `xy` (full 4:4:4 resolution is
+// verified at draw time): no sampler filtering or redundant normalized conversion. SDR only —
+// the caller refuses HDR pictures before this runs. One context per Metal device, kept for the
+// process (evicted if the GPU reports an error so a later session gets a fresh presenter),
+// presenting on SDL's shared command queue when it is offered (async, same-queue FIFO before
+// SDL's draw) and on a private waited queue otherwise.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -43,9 +42,16 @@
             [inFlight[i] waitUntilCompleted];
             inFlight[i] = nil;
         }
-        if (ring[i]) CFRelease(ring[i]);
+        targets[i] = nil;
+        if (ring[i]) {
+            CFRelease(ring[i]);
+            ring[i] = NULL;
+        }
     }
-    if (_cache) CFRelease(_cache);
+    if (_cache) {
+        CFRelease(_cache);
+        _cache = NULL;
+    }
 }
 @end
 
@@ -54,11 +60,9 @@
 // ten bits of the 16-bit plane textures, as P010's do.
 static id<MTLComputePipelineState> nj_vt444_pipeline(id<MTLDevice> device) {
     NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
-    "kernel void vt444_yuv(texture2d<float, access::sample> y [[texture(0)]], texture2d<float, access::sample> cbcr [[texture(1)]], texture2d<float, access::write> rgb [[texture(2)]], constant float4 *p [[buffer(0)]], uint2 xy [[thread_position_in_grid]]) {"
+    "kernel void vt444_yuv(texture2d<float, access::read> y [[texture(0)]], texture2d<float, access::read> cbcr [[texture(1)]], texture2d<float, access::write> rgb [[texture(2)]], constant float4 *p [[buffer(0)]], uint2 xy [[thread_position_in_grid]]) {"
     "if (xy.x >= rgb.get_width() || xy.y >= rgb.get_height()) return;"
-    "constexpr sampler sm(coord::normalized, address::clamp_to_edge, filter::linear);"
-    "float2 pos=(float2(xy)+0.5)/float2(y.get_width(),y.get_height());"
-    "float l=(y.sample(sm,pos).r-p[0].x)*p[0].y; float2 c=(cbcr.sample(sm,pos).rg-p[0].z)*p[0].w;"
+    "float l=(y.read(xy).r-p[0].x)*p[0].y; float2 c=(cbcr.read(xy).rg-p[0].z)*p[0].w;"
     "rgb.write(float4(clamp(float3(l+p[1].x*c.y,l+p[1].y*c.x+p[1].z*c.y,l+p[1].w*c.x),0.0,1.0),1),xy);}";
     NSError *error = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
@@ -68,21 +72,42 @@ static id<MTLComputePipelineState> nj_vt444_pipeline(id<MTLDevice> device) {
     return pipeline;
 }
 
-// The context of `device`, made on first use (and its queue replaced, behind its
-// in-flight commands, when SDL offers its shared queue later). Nil when the device
-// has no conversion pipeline or texture cache.
-static NJVt444Presenter *nj_vt444_context_for(id<MTLDevice> device, id<MTLCommandQueue> sharedQueue) {
+static NSLock *nj_vt444_lock = nil;
+
+static NSMutableDictionary<NSNumber *, NJVt444Presenter *> *nj_vt444_contexts(void) {
     static NSMutableDictionary<NSNumber *, NJVt444Presenter *> *contexts;
-    static NSLock *lock;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         contexts = [NSMutableDictionary new];
-        lock = [NSLock new];
+        nj_vt444_lock = [NSLock new];
     });
+    return contexts;
+}
+
+static void nj_vt444_evict(NJVt444Presenter *failed) {
+    if (!failed || !failed.device) return;
+    NSMutableDictionary<NSNumber *, NJVt444Presenter *> *contexts = nj_vt444_contexts();
+    NSNumber *key = @(failed.device.registryID);
+    [nj_vt444_lock lock];
+    if (contexts[key] == failed) {
+        [contexts removeObjectForKey:key];
+    }
+    [nj_vt444_lock unlock];
+}
+
+// The context of `device`, made on first use (evicting any previously faulted entry and
+// replacing its queue, behind its in-flight commands, when SDL offers its shared queue later).
+// Nil when the device has no conversion pipeline or texture cache.
+static NJVt444Presenter *nj_vt444_context_for(id<MTLDevice> device, id<MTLCommandQueue> sharedQueue) {
     if (!device) return nil;
+    NSMutableDictionary<NSNumber *, NJVt444Presenter *> *contexts = nj_vt444_contexts();
     NSNumber *key = @(device.registryID);
-    [lock lock];
+    [nj_vt444_lock lock];
     NJVt444Presenter *ctx = contexts[key];
+    if (ctx && atomic_load(&ctx->gpuError)) {
+        [contexts removeObjectForKey:key];
+        ctx = nil;
+    }
     if (!ctx) {
         ctx = [NJVt444Presenter new];
         ctx.device = device;
@@ -106,8 +131,9 @@ static NJVt444Presenter *nj_vt444_context_for(id<MTLDevice> device, id<MTLComman
         }
         ctx.queue = sharedQueue;
         ctx->sharedQueue = YES;
+        atomic_store(&ctx->gpuError, false);
     }
-    [lock unlock];
+    [nj_vt444_lock unlock];
     return ctx;
 }
 
@@ -152,10 +178,17 @@ int nj_vt444_draw(void *metal_layer, void *shared_queue, void *pixel_buffer, con
         id<MTLCommandQueue> queue = shared_queue ? (__bridge id<MTLCommandQueue>)shared_queue : nil;
         NJVt444Presenter *s = nj_vt444_context_for(device, queue);
         if (!s || !s.cache || !s.convert || !s.queue) return -1;
-        if (atomic_load(&s->gpuError)) return -1;
+        if (atomic_load(&s->gpuError)) {
+            nj_vt444_evict(s);
+            return -1;
+        }
         int width = (int)CVPixelBufferGetWidthOfPlane(buffer, 0);
         int height = (int)CVPixelBufferGetHeightOfPlane(buffer, 0);
         if (width <= 0 || height <= 0) return -1;
+        if ((int)CVPixelBufferGetWidthOfPlane(buffer, 1) != width
+            || (int)CVPixelBufferGetHeightOfPlane(buffer, 1) != height) {
+            return -1;
+        }
         // A new size retires the ring behind its queued conversions.
         if ((s->outWidth != 0 || s->outHeight != 0) && (s->outWidth != width || s->outHeight != height)) {
             for (int i = 0; i < NJ_RING; i++) {
@@ -241,6 +274,7 @@ int nj_vt444_draw(void *metal_layer, void *shared_queue, void *pixel_buffer, con
                 if (command.status == MTLCommandBufferStatusError) {
                     NSLog(@"Nightjar VT444 presenter: %@", command.error);
                     atomic_store(&s->gpuError, true);
+                    nj_vt444_evict(s);
                 } else {
                     s->next = (slot + 1) % NJ_RING;
                     result = 0;

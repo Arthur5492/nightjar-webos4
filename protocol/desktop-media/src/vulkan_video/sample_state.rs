@@ -693,6 +693,20 @@ pub(super) fn native_output_count(dpb_slots: usize) -> usize {
     dpb_slots + 2
 }
 
+/// Builds the combined acquire (`incoming_image`) and release (`old_image`) barrier pair for
+/// `NativeQueue::swap`, keeping each barrier scoped to its picture's queue-family transition.
+pub(super) fn native_swap_barriers(
+    incoming_image: vk::Image,
+    incoming_families: [u32; 4],
+    old_image: vk::Image,
+    old_families: [u32; 4],
+) -> [vk::ImageMemoryBarrier2<'static>; 2] {
+    [
+        native_sampled_acquire_barrier(incoming_image, [incoming_families[0], incoming_families[1]]),
+        native_sampled_release_barrier(old_image, [old_families[2], old_families[3]]),
+    ]
+}
+
 #[cfg(test)]
 mod acquire_tests {
     use ash::vk::Handle as _;

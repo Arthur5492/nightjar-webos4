@@ -45,7 +45,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -75,6 +75,11 @@ const COMING_BACK: Duration = Duration::from_secs(5);
 const SAY_AGAIN: Duration = Duration::from_secs(3);
 /// Monotonic counter so concurrent [`Staged::new`] calls in the same nanosecond never collide.
 static STAGED_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Staged directories whose `osascript` was killed early while an administrator root child may
+/// still be running against the binary; reaped after [`ABANDONED_GRACE`].
+static ABANDONED_STAGED: Mutex<Vec<(PathBuf, Instant)>> = Mutex::new(Vec::new());
+const ABANDONED_GRACE: Duration = Duration::from_secs(30);
+const ORPHAN_STAGED_AGE: Duration = Duration::from_secs(60);
 /// What macOS says of a background item the user switched off in System Settings' Login Items,
 /// as `SMAppService.Status` numbers it (`requiresApproval`).
 const REQUIRES_APPROVAL: isize = 2;
@@ -83,22 +88,95 @@ const REQUIRES_APPROVAL: isize = 2;
 /// and the second prompt's answer is not needed for what the first one's installed.
 static AUTHORIZING: Mutex<()> = Mutex::new(());
 
+/// Parses a `nightjar-usb-<pid>-<nanos>-<seq>` staged directory name created by [`Staged::new`],
+/// ignoring unrelated temp entries such as `nightjar-usb-test-*`.
+fn parse_staged_dir_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("nightjar-usb-")?;
+    let mut parts = rest.splitn(3, '-');
+    let pid: u32 = parts.next()?.parse().ok()?;
+    let _nanos: u64 = parts.next()?.parse().ok()?;
+    let _seq: u64 = parts.next()?.parse().ok()?;
+    Some(pid)
+}
+
+fn is_dead_pid(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: Signal 0 checks process existence without delivering a signal.
+    unsafe {
+        libc::kill(pid_t, 0) == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+}
+
+fn reap_abandoned(grace: Duration) {
+    let now = Instant::now();
+    let mut due = Vec::new();
+    {
+        let mut queue = ABANDONED_STAGED.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut idx = 0;
+        while idx < queue.len() {
+            if now.saturating_duration_since(queue[idx].1) >= grace {
+                due.push(queue.swap_remove(idx).0);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    for dir in due {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn reap_orphan_staged_dirs(temp_root: &Path, min_age: Duration) {
+    let owner = me();
+    let Ok(entries) = std::fs::read_dir(temp_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(pid) = parse_staged_dir_pid(name) else { continue };
+        if !is_dead_pid(pid) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_dir() || meta.uid() != owner {
+            continue;
+        }
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| mtime.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if old_enough {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Nightjar's own helper, copied to a new directory only this user may enter, for the prompt
-/// to run as root; removed with its directory when dropped. A copy, because macOS keeps a root
-/// program out of the user's Downloads, Documents and Desktop folders, where Nightjar may be;
-/// and its bytes written anew, so that nothing of a downloaded bundle's quarantine comes with
-/// it, which would keep it from running.
-struct Staged(PathBuf);
+/// to run as root; removed with its directory when dropped (or deferred when cancelled early). A
+/// copy, because macOS keeps a root program out of the user's Downloads, Documents and Desktop
+/// folders, where Nightjar may be; and its bytes written anew, so that nothing of a downloaded
+/// bundle's quarantine comes with it, which would keep it from running.
+struct Staged(PathBuf, bool);
 
 impl Staged {
     fn new(bundled: &Path) -> std::io::Result<Self> {
+        reap_abandoned(ABANDONED_GRACE);
+        reap_orphan_staged_dirs(&std::env::temp_dir(), ORPHAN_STAGED_AGE);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         let seq = STAGED_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("nightjar-usb-{}-{nanos}-{seq}", std::process::id()));
         let helper = std::fs::read(bundled)?;
         // Fails when something is there already, so nothing another user made is used.
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let staged = Self(dir);
+        let staged = Self(dir, false);
         std::fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(staged.program())?.write_all(&helper)?;
         Ok(staged)
     }
@@ -106,11 +184,27 @@ impl Staged {
     fn program(&self) -> PathBuf {
         self.0.join(helper::NAME)
     }
+
+    fn defer_cleanup(&mut self) {
+        self.1 = true;
+    }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if self.0.as_os_str().is_empty() {
+            return;
+        }
+        if self.1 {
+            // Leave the binary intact briefly so an already-launched root child isn't unlinked
+            // underneath macOS's `osascript` authorization shell if `osascript` was killed early.
+            ABANDONED_STAGED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((std::mem::take(&mut self.0), Instant::now()));
+        } else {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -172,13 +266,22 @@ fn prompt_failure(code: Option<i32>, stderr: &str) -> String {
 fn prompted(line: &str, text: &str, wanted: &dyn Fn() -> bool) -> Result<(), String> {
     // Another device's prompt may have outlived this stream.
     if !wanted() { return Err(tr("The stream ended.").to_owned()); }
-    answered(ask(line, text), wanted)
+    answered_inner(ask(line, text), wanted, None)
+}
+
+fn prompted_staged(staged: &mut Staged, line: &str, text: &str, wanted: &dyn Fn() -> bool) -> Result<(), String> {
+    if !wanted() { return Err(tr("The stream ended.").to_owned()); }
+    answered_inner(ask(line, text), wanted, Some(staged))
 }
 
 /// Waits for the prompt `asking` to end, for as long as its device is `wanted`: a prompt still
 /// up when the stream ends goes away, instead of asking for a device nothing forwards any more.
 /// What failed, for the user.
 fn answered(asking: std::io::Result<Child>, wanted: &dyn Fn() -> bool) -> Result<(), String> {
+    answered_inner(asking, wanted, None)
+}
+
+fn answered_inner(asking: std::io::Result<Child>, wanted: &dyn Fn() -> bool, mut staged: Option<&mut Staged>) -> Result<(), String> {
     let failed = |e: std::io::Error| trf("The USB helper could not be started: {}", &[&e]);
     let mut asking = asking.map_err(failed)?;
     let status = loop {
@@ -186,6 +289,9 @@ fn answered(asking: std::io::Result<Child>, wanted: &dyn Fn() -> bool) -> Result
             Ok(Some(status)) => break status,
             Ok(None) if wanted() => std::thread::sleep(PROMPT_POLL),
             ended => {
+                if let Some(s) = staged.as_deref_mut() {
+                    s.defer_cleanup();
+                }
                 let _ = asking.kill();
                 let _ = asking.wait();
                 return Err(ended.map_or_else(failed, |_| tr("The stream ended.").to_owned()));
@@ -595,8 +701,9 @@ fn authorize(needs: Needs, ids: (u16, u16), text: &str, wanted: &dyn Fn() -> boo
             prompted(&command_line(Path::new(helper::INSTALLED), &format!("approve {approval}")).map_err(failed)?, text, wanted)
         }
         Needs::Helper | Needs::Approval => {
-            let staged = Staged::new(&bundled()?).map_err(failed)?;
-            prompted(&command_line(&staged.program(), &format!("install {approval}")).map_err(failed)?, text, wanted)
+            let mut staged = Staged::new(&bundled()?).map_err(failed)?;
+            let line = command_line(&staged.program(), &format!("install {approval}")).map_err(failed)?;
+            prompted_staged(&mut staged, &line, text, wanted)
         }
     }
 }
@@ -683,8 +790,9 @@ pub(crate) fn remove(wanted: &dyn Fn() -> bool) -> Result<(), String> {
     let removed = if helper::Layout::system().trusted_helper() {
         prompted(&command_line(installed, "remove").map_err(failed)?, &text, wanted)
     } else {
-        let staged = Staged::new(&bundled()?).map_err(failed)?;
-        prompted(&command_line(&staged.program(), "remove").map_err(failed)?, &text, wanted)
+        let mut staged = Staged::new(&bundled()?).map_err(failed)?;
+        let line = command_line(&staged.program(), "remove").map_err(failed)?;
+        prompted_staged(&mut staged, &line, &text, wanted)
     };
     // A prompt the user cancelled leaves the helper where it is, and nothing to say.
     removed.or_else(|why| if why == cancelled() { Ok(()) } else { Err(why) })

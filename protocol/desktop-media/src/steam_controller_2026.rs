@@ -1285,13 +1285,23 @@ struct WorkerOutbox {
     input_count: usize,
 }
 
+type Sc26Waker = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct WorkerShared {
     inbox: Mutex<WorkerInbox>,
     inbox_wake: Condvar,
     outbox: Mutex<WorkerOutbox>,
+    waker: Mutex<Option<Sc26Waker>>,
     has_events: AtomicBool,
     arbitration_acked: AtomicU64,
+}
+
+fn invoke_waker(shared: &WorkerShared) {
+    let waker = shared.waker.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(wake) = waker {
+        wake();
+    }
 }
 
 struct WorkerDevice {
@@ -1310,15 +1320,6 @@ impl WorkerDevice {
 
     fn is_puck(&self) -> bool {
         sc26_hid::is_sc26_puck(self.info.vid, self.info.pid)
-    }
-
-    fn pad_identity(&self) -> PadIdentity {
-        PadIdentity {
-            vid: self.info.vid,
-            pid: self.info.pid,
-            busid: self.info.busid.clone(),
-            seen: self.seen_generation,
-        }
     }
 
     fn sync_imu(&mut self, want: bool) {
@@ -1358,8 +1359,10 @@ impl Sc26Worker {
         epoch: u64,
         rescan_interval: Duration,
         ble_keepalive_interval: Duration,
+        waker: Option<Sc26Waker>,
     ) -> Option<Self> {
         let shared = Arc::new(WorkerShared::default());
+        *shared.waker.lock().unwrap_or_else(|p| p.into_inner()) = waker;
         let worker_shared = Arc::clone(&shared);
         match std::thread::Builder::new()
             .name("nightjar-sc26".into())
@@ -1440,24 +1443,31 @@ impl Drop for Sc26Worker {
 }
 
 fn push_worker_event(shared: &WorkerShared, ev: WorkerEvent) {
-    let mut outbox = shared.outbox.lock().unwrap_or_else(|p| p.into_inner());
-    if matches!(ev, WorkerEvent::Input { .. }) {
-        while outbox.input_count >= MAX_QUEUED_INPUT_EVENTS {
-            if let Some(pos) = outbox
-                .events
-                .iter()
-                .position(|e| matches!(e, WorkerEvent::Input { .. }))
-            {
-                outbox.events.remove(pos);
-                outbox.input_count = outbox.input_count.saturating_sub(1);
-            } else {
-                break;
+    let notify = {
+        let mut outbox = shared.outbox.lock().unwrap_or_else(|p| p.into_inner());
+        let was_empty = outbox.events.is_empty();
+        if matches!(ev, WorkerEvent::Input { .. }) {
+            while outbox.input_count >= MAX_QUEUED_INPUT_EVENTS {
+                if let Some(pos) = outbox
+                    .events
+                    .iter()
+                    .position(|e| matches!(e, WorkerEvent::Input { .. }))
+                {
+                    outbox.events.remove(pos);
+                    outbox.input_count = outbox.input_count.saturating_sub(1);
+                } else {
+                    break;
+                }
             }
+            outbox.input_count += 1;
         }
-        outbox.input_count += 1;
+        outbox.events.push_back(ev);
+        shared.has_events.store(true, Ordering::Release);
+        was_empty
+    };
+    if notify {
+        invoke_waker(shared);
     }
-    outbox.events.push_back(ev);
-    shared.has_events.store(true, Ordering::Release);
 }
 
 struct InitialWorkerReports {
@@ -1517,6 +1527,335 @@ fn drain_initial_worker_reports(
     })
 }
 
+enum ActorCmd {
+    WriteOutput {
+        data: [u8; FEATURE_REPORT_SIZE],
+        len: usize,
+    },
+    SendSettings {
+        report: [u8; FEATURE_REPORT_SIZE],
+        reapply_ble_link: bool,
+    },
+    SetImu(bool),
+    Reset {
+        reset_epoch: u64,
+    },
+    Stop,
+}
+
+#[derive(Default)]
+struct ActorMailbox {
+    cmds: VecDeque<ActorCmd>,
+    haptic_count: usize,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct ActorShared {
+    mailbox: Mutex<ActorMailbox>,
+    wake: Condvar,
+    exited: AtomicBool,
+    self_disconnected: AtomicBool,
+}
+
+/// Per-device `nightjar-sc26` reader/writer thread so each controller blocks independently on its
+/// own `read_timeout` without falling back to non-blocking `timeout_ms = 0` polling when multiple
+/// controllers are open.
+struct DeviceActor {
+    info: HidDeviceInfo,
+    seen_generation: u64,
+    actor: Arc<ActorShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DeviceActor {
+    fn spawn(
+        dev: WorkerDevice,
+        shared: Arc<WorkerShared>,
+        epoch: u64,
+        ble_keepalive_interval: Duration,
+    ) -> Option<Self> {
+        let info = dev.info.clone();
+        let seen_generation = dev.seen_generation;
+        let actor = Arc::new(ActorShared::default());
+        let thread_actor = Arc::clone(&actor);
+        let path = info.path.clone();
+        match std::thread::Builder::new()
+            .name("nightjar-sc26".into())
+            .spawn(move || {
+                run_device_actor(dev, shared, thread_actor, epoch, ble_keepalive_interval);
+            }) {
+            Ok(thread) => Some(Self {
+                info,
+                seen_generation,
+                actor,
+                thread: Some(thread),
+            }),
+            Err(error) => {
+                eprintln!(
+                    "nightjar: SC26 device actor thread failed for {path}: {error}",
+                );
+                None
+            }
+        }
+    }
+
+    fn pad_identity(&self) -> PadIdentity {
+        PadIdentity {
+            vid: self.info.vid,
+            pid: self.info.pid,
+            busid: self.info.busid.clone(),
+            seen: self.seen_generation,
+        }
+    }
+
+    fn has_exited(&self) -> bool {
+        self.actor.exited.load(Ordering::Acquire)
+    }
+
+    fn send(&self, cmd: ActorCmd) {
+        let mut mb = self.actor.mailbox.lock().unwrap_or_else(|p| p.into_inner());
+        if mb.stopped {
+            return;
+        }
+        if matches!(cmd, ActorCmd::Stop) {
+            mb.stopped = true;
+            self.actor.wake.notify_one();
+            return;
+        }
+        if matches!(cmd, ActorCmd::WriteOutput { .. }) {
+            while mb.haptic_count >= MAX_QUEUED_HAPTIC_CMDS {
+                if let Some(pos) = mb
+                    .cmds
+                    .iter()
+                    .position(|c| matches!(c, ActorCmd::WriteOutput { .. }))
+                {
+                    mb.cmds.remove(pos);
+                    mb.haptic_count = mb.haptic_count.saturating_sub(1);
+                } else {
+                    break;
+                }
+            }
+            mb.haptic_count += 1;
+        }
+        mb.cmds.push_back(cmd);
+        self.actor.wake.notify_one();
+    }
+
+    fn stop_and_join(&mut self) -> bool {
+        self.send(ActorCmd::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.actor.self_disconnected.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for DeviceActor {
+    fn drop(&mut self) {
+        let _ = self.stop_and_join();
+    }
+}
+
+fn run_device_actor(
+    mut dev: WorkerDevice,
+    shared: Arc<WorkerShared>,
+    actor: Arc<ActorShared>,
+    epoch: u64,
+    ble_keepalive_interval: Duration,
+) {
+    let mut buf = [0u8; FEATURE_REPORT_SIZE];
+    let read_slice = (ble_keepalive_interval / 4).clamp(Duration::from_millis(2), Duration::from_millis(8));
+    let blocking_ms = i32::try_from(read_slice.as_millis()).unwrap_or(8);
+
+    loop {
+        let (stopped, cmds) = {
+            let mut mb = actor.mailbox.lock().unwrap_or_else(|p| p.into_inner());
+            mb.haptic_count = 0;
+            (mb.stopped, std::mem::take(&mut mb.cmds))
+        };
+        if stopped {
+            break;
+        }
+        for cmd in cmds {
+            match cmd {
+                ActorCmd::WriteOutput { data, len } => {
+                    let _ = dev.device.write_output(&data[..len]);
+                }
+                ActorCmd::SendSettings {
+                    report,
+                    reapply_ble_link,
+                } => {
+                    if dev.device.send_feature_report(&report).is_ok() && reapply_ble_link {
+                        let _ =
+                            dev.device
+                                .send_feature_report(&sc26_hid::build_link_settings_request(
+                                    true,
+                                    dev.imu_enabled,
+                                ));
+                    }
+                }
+                ActorCmd::SetImu(enabled) => dev.sync_imu(enabled),
+                ActorCmd::Reset { reset_epoch } => {
+                    if reset_epoch == epoch && dev.linked {
+                        dev.sync_imu(false);
+                        let attributes = init_and_probe(dev.device.as_mut(), dev.info.pid);
+                        push_worker_event(
+                            &shared,
+                            WorkerEvent::Probed {
+                                epoch,
+                                path: dev.info.path.clone(),
+                                attributes,
+                            },
+                        );
+                    }
+                }
+                ActorCmd::Stop => {}
+            }
+        }
+
+        let now = Instant::now();
+        if dev.linked
+            && now.saturating_duration_since(dev.last_keepalive_at) >= ble_keepalive_interval
+        {
+            dev.last_keepalive_at = now;
+            if dev.is_ble() {
+                let imu_enabled = dev.imu_enabled;
+                let _ = dev
+                    .device
+                    .send_feature_report(&sc26_hid::build_clear_digital_mappings_request());
+                let _ = dev
+                    .device
+                    .send_feature_report(&sc26_hid::build_link_settings_request(
+                        true,
+                        imu_enabled,
+                    ));
+            } else {
+                // USB and Wireless Puck also keep SETTING_STEAM_WATCHDOG_ENABLE armed so a
+                // crash recovers lizard mode; pet the watchdog without altering host-set IMU.
+                let _ = dev
+                    .device
+                    .send_feature_report(&sc26_hid::build_disable_lizard_mode_request());
+            }
+        }
+
+        let read_started = Instant::now();
+        let mut timed_out_fast = false;
+        let mut disconnected = false;
+        for iter in 0..MAX_REPORTS_PER_TICK {
+            let timeout_ms = if iter == 0 { blocking_ms } else { 0 };
+            let len = match dev.device.read_timeout(&mut buf, timeout_ms) {
+                Ok(0) => {
+                    if iter == 0 && read_started.elapsed() < Duration::from_millis(1) {
+                        timed_out_fast = true;
+                    }
+                    break;
+                }
+                Ok(n) => n,
+                Err(_) => {
+                    disconnected = true;
+                    break;
+                }
+            };
+            let report = &buf[..len];
+            match sc26_hid::decode_wireless_event(report) {
+                Some(WirelessEvent::Disconnected) => {
+                    if dev.is_puck() {
+                        if dev.linked {
+                            dev.linked = false;
+                            dev.imu_enabled = false;
+                            push_worker_event(
+                                &shared,
+                                WorkerEvent::Unlinked {
+                                    epoch,
+                                    path: dev.info.path.clone(),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    disconnected = true;
+                    break;
+                }
+                Some(WirelessEvent::Connected) => {
+                    if dev.is_puck() && !dev.linked {
+                        dev.linked = true;
+                        let pid = dev.info.pid;
+                        let attributes = init_and_probe(dev.device.as_mut(), pid);
+                        push_worker_event(
+                            &shared,
+                            WorkerEvent::Linked {
+                                epoch,
+                                path: dev.info.path.clone(),
+                                attributes,
+                            },
+                        );
+                    }
+                    continue;
+                }
+                None => {}
+            }
+            if let Some(decoded) = sc26_hid::decode_input_report(report) {
+                if dev.is_puck() && !dev.linked {
+                    dev.linked = true;
+                    let pid = dev.info.pid;
+                    let attributes = init_and_probe(dev.device.as_mut(), pid);
+                    push_worker_event(
+                        &shared,
+                        WorkerEvent::Linked {
+                            epoch,
+                            path: dev.info.path.clone(),
+                            attributes,
+                        },
+                    );
+                }
+                push_worker_event(
+                    &shared,
+                    WorkerEvent::Input {
+                        epoch,
+                        path: dev.info.path.clone(),
+                        decoded,
+                        at: Instant::now(),
+                    },
+                );
+            } else if dev.linked
+                && len >= BATTERY_REPORT_SIZE
+                && report[0] == BATTERY_REPORT_ID
+                && let Some(battery) = sc26_hid::decode_battery_report(report)
+            {
+                push_worker_event(
+                    &shared,
+                    WorkerEvent::Battery {
+                        epoch,
+                        path: dev.info.path.clone(),
+                        battery,
+                    },
+                );
+            }
+        }
+
+        if disconnected {
+            let path = dev.info.path.clone();
+            actor.self_disconnected.store(true, Ordering::Release);
+            drop(dev);
+            push_worker_event(&shared, WorkerEvent::Disconnected { epoch, path });
+            actor.exited.store(true, Ordering::Release);
+            shared.inbox_wake.notify_one();
+            return;
+        }
+
+        if timed_out_fast {
+            let mb = actor.mailbox.lock().unwrap_or_else(|p| p.into_inner());
+            if !mb.stopped && mb.cmds.is_empty() {
+                drop(actor.wake.wait_timeout(mb, read_slice));
+            }
+        }
+    }
+
+    drop(dev);
+    actor.exited.store(true, Ordering::Release);
+}
+
 fn run_sc26_worker(
     backend: Arc<dyn HidBackend>,
     mut arbitration: Registry,
@@ -1525,7 +1864,7 @@ fn run_sc26_worker(
     ble_keepalive_interval: Duration,
     shared: Arc<WorkerShared>,
 ) {
-    let mut devices: Vec<WorkerDevice> = Vec::new();
+    let mut actors: Vec<DeviceActor> = Vec::new();
     let mut paused: Vec<(String, PadIdentity)> = Vec::new();
     let mut open_failures = OpenFailureTracker::default();
     let mut scanning = true;
@@ -1533,6 +1872,16 @@ fn run_sc26_worker(
     let mut last_scan: Option<Instant> = None;
 
     loop {
+        let mut ai = 0;
+        while ai < actors.len() {
+            if actors[ai].has_exited() {
+                let mut dead = actors.remove(ai);
+                let _ = dead.stop_and_join();
+            } else {
+                ai += 1;
+            }
+        }
+
         let pending_cmds = {
             let mut inbox = shared.inbox.lock().unwrap_or_else(|p| p.into_inner());
             inbox.haptic_count = 0;
@@ -1541,12 +1890,12 @@ fn run_sc26_worker(
         for cmd in pending_cmds {
             match cmd {
                 WorkerCmd::Shutdown => {
-                    devices.clear();
+                    actors.clear();
                     return;
                 }
                 WorkerCmd::CloseAll { epoch: new_epoch } => {
                     epoch = new_epoch;
-                    devices.clear();
+                    actors.clear();
                     paused.clear();
                     open_failures.clear();
                     scanning = false;
@@ -1569,11 +1918,11 @@ fn run_sc26_worker(
                 } => {
                     arbitration = reg;
                     let forwarded = arbitration.forwarded();
-                    if !devices.is_empty() || !paused.is_empty() {
-                        let open: Vec<(usize, PadIdentity)> = devices
+                    if !actors.is_empty() || !paused.is_empty() {
+                        let open: Vec<(usize, PadIdentity)> = actors
                             .iter()
                             .enumerate()
-                            .map(|(i, d)| (i, d.pad_identity()))
+                            .map(|(i, a)| (i, a.pad_identity()))
                             .collect();
                         let pause_base = open.len();
                         let paused_ids: Vec<(usize, PadIdentity)> = paused
@@ -1585,13 +1934,13 @@ fn run_sc26_worker(
                         let to_pause: Vec<String> = plan
                             .pause
                             .into_iter()
-                            .filter_map(|i| devices.get(i).map(|d| d.info.path.clone()))
+                            .filter_map(|i| actors.get(i).map(|a| a.info.path.clone()))
                             .collect();
                         for path in to_pause {
-                            if let Some(pos) = devices.iter().position(|d| d.info.path == path) {
-                                let gone = devices.remove(pos);
+                            if let Some(pos) = actors.iter().position(|a| a.info.path == path) {
+                                let mut gone = actors.remove(pos);
                                 let identity = gone.pad_identity();
-                                drop(gone);
+                                let _ = gone.stop_and_join();
                                 if !paused.iter().any(|(p, _)| *p == path) {
                                     paused.push((path.clone(), identity.clone()));
                                 }
@@ -1626,14 +1975,15 @@ fn run_sc26_worker(
                     }
                     if seq != 0 {
                         shared.arbitration_acked.fetch_max(seq, Ordering::Release);
+                        invoke_waker(&shared);
                     }
                 }
                 WorkerCmd::PausePaths(paths) => {
                     for path in paths {
-                        if let Some(pos) = devices.iter().position(|d| d.info.path == path) {
-                            let gone = devices.remove(pos);
+                        if let Some(pos) = actors.iter().position(|a| a.info.path == path) {
+                            let mut gone = actors.remove(pos);
                             let identity = gone.pad_identity();
-                            drop(gone);
+                            let _ = gone.stop_and_join();
                             if !paused.iter().any(|(p, _)| *p == path) {
                                 paused.push((path, identity));
                             }
@@ -1653,11 +2003,19 @@ fn run_sc26_worker(
                     }
                 }
                 WorkerCmd::ClosePath(path) => {
-                    devices.retain(|d| d.info.path != path);
+                    let mut idx = 0;
+                    while idx < actors.len() {
+                        if actors[idx].info.path == path {
+                            let mut gone = actors.remove(idx);
+                            let _ = gone.stop_and_join();
+                        } else {
+                            idx += 1;
+                        }
+                    }
                 }
                 WorkerCmd::WriteOutput { path, data, len } => {
-                    if let Some(dev) = devices.iter_mut().find(|d| d.info.path == path) {
-                        let _ = dev.device.write_output(&data[..len]);
+                    if let Some(actor) = actors.iter().find(|a| a.info.path == path) {
+                        actor.send(ActorCmd::WriteOutput { data, len });
                     }
                 }
                 WorkerCmd::SendSettings {
@@ -1665,39 +2023,22 @@ fn run_sc26_worker(
                     report,
                     reapply_ble_link,
                 } => {
-                    if let Some(dev) = devices.iter_mut().find(|d| d.info.path == path)
-                        && dev.device.send_feature_report(&report).is_ok()
-                        && reapply_ble_link
-                    {
-                        let _ =
-                            dev.device
-                                .send_feature_report(&sc26_hid::build_link_settings_request(
-                                    true,
-                                    dev.imu_enabled,
-                                ));
+                    if let Some(actor) = actors.iter().find(|a| a.info.path == path) {
+                        actor.send(ActorCmd::SendSettings {
+                            report,
+                            reapply_ble_link,
+                        });
                     }
                 }
                 WorkerCmd::SetImu { path, enabled } => {
-                    if let Some(dev) = devices.iter_mut().find(|d| d.info.path == path) {
-                        dev.sync_imu(enabled);
+                    if let Some(actor) = actors.iter().find(|a| a.info.path == path) {
+                        actor.send(ActorCmd::SetImu(enabled));
                     }
                 }
                 WorkerCmd::Reset { epoch: reset_epoch } => {
                     if reset_epoch == epoch {
-                        for dev in &mut devices {
-                            if !dev.linked {
-                                continue;
-                            }
-                            dev.sync_imu(false);
-                            let attributes = init_and_probe(dev.device.as_mut(), dev.info.pid);
-                            push_worker_event(
-                                &shared,
-                                WorkerEvent::Probed {
-                                    epoch,
-                                    path: dev.info.path.clone(),
-                                    attributes,
-                                },
-                            );
+                        for actor in &actors {
+                            actor.send(ActorCmd::Reset { reset_epoch });
                         }
                     }
                 }
@@ -1726,12 +2067,13 @@ fn run_sc26_worker(
                 }
             }
             let mut di = 0;
-            while di < devices.len() {
-                if !present_paths.contains(&devices[di].info.path.as_str()) {
-                    let gone = devices.remove(di);
+            while di < actors.len() {
+                if !present_paths.contains(&actors[di].info.path.as_str()) {
+                    let mut gone = actors.remove(di);
                     let path = gone.info.path.clone();
-                    drop(gone);
-                    push_worker_event(&shared, WorkerEvent::Vanished { epoch, path });
+                    if !gone.stop_and_join() {
+                        push_worker_event(&shared, WorkerEvent::Vanished { epoch, path });
+                    }
                 } else {
                     di += 1;
                 }
@@ -1740,9 +2082,9 @@ fn run_sc26_worker(
             let forwarded = arbitration.forwarded();
             let generation = arbitration.generation();
             for info in enumerated {
-                if devices.iter().any(|d| d.info.path == info.path)
+                if actors.iter().any(|a| a.info.path == info.path)
                     || paused.iter().any(|(p, _)| *p == info.path)
-                    || devices.len() >= MAX_PADS
+                    || actors.len() >= MAX_PADS
                 {
                     continue;
                 }
@@ -1753,10 +2095,10 @@ fn run_sc26_worker(
                     seen: generation,
                 };
                 if !forwarded.is_empty() {
-                    let mut open: Vec<(usize, PadIdentity)> = devices
+                    let mut open: Vec<(usize, PadIdentity)> = actors
                         .iter()
                         .enumerate()
-                        .map(|(i, d)| (i, d.pad_identity()))
+                        .map(|(i, a)| (i, a.pad_identity()))
                         .collect();
                     let candidate_key = open.len();
                     open.push((candidate_key, identity.clone()));
@@ -1820,14 +2162,23 @@ fn run_sc26_worker(
                     (attributes, initial)
                 };
                 let opened_info = info.clone();
-                devices.push(WorkerDevice {
+                let worker_dev = WorkerDevice {
                     info,
                     device,
                     seen_generation: generation,
                     linked: initial.linked,
                     last_keepalive_at: Instant::now(),
                     imu_enabled: false,
-                });
+                };
+                let Some(actor) = DeviceActor::spawn(
+                    worker_dev,
+                    Arc::clone(&shared),
+                    epoch,
+                    ble_keepalive_interval,
+                ) else {
+                    continue;
+                };
+                actors.push(actor);
                 push_worker_event(
                     &shared,
                     WorkerEvent::Opened {
@@ -1843,142 +2194,13 @@ fn run_sc26_worker(
             }
         }
 
-        let poll_started = Instant::now();
-        let mut received_any = false;
-        let single_device = devices.len() == 1;
-        let mut buf = [0u8; FEATURE_REPORT_SIZE];
-        let mut i = 0;
-        while i < devices.len() {
-            let now = Instant::now();
-            if devices[i].linked
-                && now.saturating_duration_since(devices[i].last_keepalive_at)
-                    >= ble_keepalive_interval
-            {
-                devices[i].last_keepalive_at = now;
-                if devices[i].is_ble() {
-                    let imu_enabled = devices[i].imu_enabled;
-                    let _ = devices[i]
-                        .device
-                        .send_feature_report(&sc26_hid::build_clear_digital_mappings_request());
-                    let _ = devices[i]
-                        .device
-                        .send_feature_report(&sc26_hid::build_link_settings_request(
-                            true,
-                            imu_enabled,
-                        ));
-                } else {
-                    // USB and Wireless Puck also keep SETTING_STEAM_WATCHDOG_ENABLE armed so a
-                    // crash recovers lizard mode; pet the watchdog without altering host-set IMU.
-                    let _ = devices[i]
-                        .device
-                        .send_feature_report(&sc26_hid::build_disable_lizard_mode_request());
-                }
-            }
-            let mut alive = true;
-            for iter in 0..MAX_REPORTS_PER_TICK {
-                let timeout_ms = if single_device && iter == 0 { 4 } else { 0 };
-                let len = match devices[i].device.read_timeout(&mut buf, timeout_ms) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(_) => {
-                        alive = false;
-                        break;
-                    }
-                };
-                received_any = true;
-                let report = &buf[..len];
-                match sc26_hid::decode_wireless_event(report) {
-                    Some(WirelessEvent::Disconnected) => {
-                        if devices[i].is_puck() {
-                            if devices[i].linked {
-                                devices[i].linked = false;
-                                devices[i].imu_enabled = false;
-                                push_worker_event(
-                                    &shared,
-                                    WorkerEvent::Unlinked {
-                                        epoch,
-                                        path: devices[i].info.path.clone(),
-                                    },
-                                );
-                            }
-                            continue;
-                        }
-                        alive = false;
-                        break;
-                    }
-                    Some(WirelessEvent::Connected) => {
-                        if devices[i].is_puck() && !devices[i].linked {
-                            devices[i].linked = true;
-                            let pid = devices[i].info.pid;
-                            let attributes = init_and_probe(devices[i].device.as_mut(), pid);
-                            push_worker_event(
-                                &shared,
-                                WorkerEvent::Linked {
-                                    epoch,
-                                    path: devices[i].info.path.clone(),
-                                    attributes,
-                                },
-                            );
-                        }
-                        continue;
-                    }
-                    None => {}
-                }
-                if let Some(decoded) = sc26_hid::decode_input_report(report) {
-                    if devices[i].is_puck() && !devices[i].linked {
-                        devices[i].linked = true;
-                        let pid = devices[i].info.pid;
-                        let attributes = init_and_probe(devices[i].device.as_mut(), pid);
-                        push_worker_event(
-                            &shared,
-                            WorkerEvent::Linked {
-                                epoch,
-                                path: devices[i].info.path.clone(),
-                                attributes,
-                            },
-                        );
-                    }
-                    push_worker_event(
-                        &shared,
-                        WorkerEvent::Input {
-                            epoch,
-                            path: devices[i].info.path.clone(),
-                            decoded,
-                            at: Instant::now(),
-                        },
-                    );
-                } else if devices[i].linked
-                    && len >= BATTERY_REPORT_SIZE
-                    && report[0] == BATTERY_REPORT_ID
-                    && let Some(battery) = sc26_hid::decode_battery_report(report)
-                {
-                    push_worker_event(
-                        &shared,
-                        WorkerEvent::Battery {
-                            epoch,
-                            path: devices[i].info.path.clone(),
-                            battery,
-                        },
-                    );
-                }
-            }
-            if !alive {
-                let gone = devices.remove(i);
-                let path = gone.info.path.clone();
-                drop(gone);
-                push_worker_event(&shared, WorkerEvent::Disconnected { epoch, path });
-            } else {
-                i += 1;
-            }
-        }
-
         let inbox = shared.inbox.lock().unwrap_or_else(|p| p.into_inner());
-        if !inbox.cmds.is_empty() {
+        if !inbox.cmds.is_empty() || actors.iter().any(|a| a.has_exited()) {
             continue;
         }
-        if !scanning && devices.is_empty() {
+        if !scanning {
             drop(shared.inbox_wake.wait(inbox));
-        } else if devices.is_empty() {
+        } else {
             let wait = if windows_usb_opening {
                 rescan_interval
             } else {
@@ -1989,14 +2211,6 @@ fn run_sc26_worker(
             if !wait.is_zero() {
                 drop(shared.inbox_wake.wait_timeout(inbox, wait));
             }
-        } else if !received_any
-            && (!single_device || poll_started.elapsed() < Duration::from_millis(1))
-        {
-            drop(
-                shared
-                    .inbox_wake
-                    .wait_timeout(inbox, Duration::from_millis(2)),
-            );
         }
     }
 }
@@ -2006,6 +2220,7 @@ enum Sc26Driver {
     Async {
         backend: Arc<dyn HidBackend>,
         worker: Option<Sc26Worker>,
+        waker: Option<Sc26Waker>,
         scanning: bool,
         epoch: u64,
         rescan_interval: Duration,
@@ -2084,6 +2299,7 @@ impl Sc26Manager {
             driver: Sc26Driver::Async {
                 backend,
                 worker: None,
+                waker: None,
                 scanning: false,
                 epoch: 0,
                 rescan_interval,
@@ -2109,6 +2325,31 @@ impl Sc26Manager {
     /// due to missing Input Monitoring permission (`nightjar#336`).
     pub fn take_permission_notice(&mut self) -> Option<String> {
         self.permission_notice.take()
+    }
+
+    /// Installs or clears the wake callback invoked when the background worker publishes events
+    /// into an empty outbox, calling it immediately if unread events are already queued.
+    pub fn set_waker(&mut self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Sc26Driver::Async {
+            waker: slot,
+            worker,
+            staged_events,
+            pending_reports,
+            ..
+        } = &mut self.driver
+        {
+            *slot = waker.clone();
+            let mut pending = !staged_events.is_empty() || !pending_reports.is_empty();
+            if let Some(w) = worker.as_ref() {
+                *w.shared.waker.lock().unwrap_or_else(|p| p.into_inner()) = waker.clone();
+                if w.has_events() {
+                    pending = true;
+                }
+            }
+            if pending && let Some(wake) = waker {
+                wake();
+            }
+        }
     }
 
     /// Sets the active stream's forced controller type override (`LI_CTYPE_*` or `0` for default
@@ -2602,6 +2843,7 @@ impl Sc26Manager {
             let Sc26Driver::Async {
                 backend,
                 worker,
+                waker,
                 scanning,
                 epoch,
                 rescan_interval,
@@ -2619,6 +2861,7 @@ impl Sc26Manager {
                     *epoch,
                     *rescan_interval,
                     *ble_keepalive_interval,
+                    waker.clone(),
                 );
                 *scanning = worker.is_some();
             } else if let Some(w) = worker.as_ref()
@@ -5001,6 +5244,87 @@ mod tests {
         }
         assert_eq!(mgr.count(), 1);
         assert_eq!(mgr.paused_count(), 0);
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn worker_set_waker_notifies_on_empty_to_non_empty_and_multi_device_blocking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let state = Arc::new(Mutex::new(MockState {
+            devices: vec![
+                HidDeviceInfo {
+                    path: "/dev/hidraw-sc26-waker-1".into(),
+                    ..sc26_info(SC26_USB_PRODUCT_ID, "1-10")
+                },
+                HidDeviceInfo {
+                    path: "/dev/hidraw-sc26-waker-2".into(),
+                    ..sc26_info(SC26_USB_PRODUCT_ID, "1-11")
+                },
+            ],
+            fw_build_time: 0x6A4D_85E3,
+            unit_serial: "FXA777",
+            ..Default::default()
+        }));
+        let registry = Registry::new();
+        let mut mgr = Sc26Manager::with_worker_backend_intervals(
+            Arc::new(MockBackend(Arc::clone(&state))),
+            Duration::from_millis(200),
+            Duration::from_millis(60),
+        );
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        mgr.set_waker(Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        // Start async scan: worker opens both devices concurrently and wakes when outbox becomes non-empty.
+        let _ = mgr.scan(&registry, &[], false, 16, false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wakes.load(Ordering::SeqCst) == 0 || mgr.count() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "waker or multi-device open did not complete in time (wakes={}, count={})",
+                wakes.load(Ordering::SeqCst),
+                mgr.count()
+            );
+            let _ = mgr.scan(&registry, &[], false, 16, false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(mgr.count(), 2);
+        let mut q = sunshine_queue();
+        mgr.announce_all(mgr.active_mask(), true, &mut q);
+        let _ = drain(&mut q);
+
+        // Clearing and re-installing waker while events arrive fires cleanly once on empty->non-empty,
+        // and installing a waker when events are already pending wakes immediately.
+        let wakes2 = Arc::new(AtomicUsize::new(0));
+        let wakes2_cb = Arc::clone(&wakes2);
+        mgr.set_waker(Some(Arc::new(move || {
+            wakes2_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+        let _ = mgr.drain_reports(true);
+        let before = wakes2.load(Ordering::SeqCst);
+        let mut pkt = vec![0u8; INPUT_REPORT_SIZE];
+        pkt[0] = INPUT_REPORT_ID;
+        pkt[2..6].copy_from_slice(&sc26_btn::B.to_le_bytes());
+        state.lock().unwrap().in_reports.push_back(pkt);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wakes2.load(Ordering::SeqCst) == before {
+            assert!(Instant::now() < deadline, "waker did not fire on input report");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Re-setting waker while an unread event sits in the outbox invokes it synchronously.
+        let immediate = Arc::new(AtomicUsize::new(0));
+        let immediate_cb = Arc::clone(&immediate);
+        mgr.set_waker(Some(Arc::new(move || {
+            immediate_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert!(immediate.load(Ordering::SeqCst) >= 1);
+
+        let drained = mgr.drain_reports(true);
+        assert!(!drained.events.is_empty());
         mgr.shutdown();
     }
 

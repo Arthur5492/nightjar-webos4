@@ -135,17 +135,41 @@ Texture2D<float4> planeCb : register(t1, space2);
 Texture2D<float> planeCr : register(t2, space2);
 // Frame Warp's HUD mask, flag 512 only: byte x / 8 of row y holds cell x in bit x % 8.
 Texture2D<float> hudMask : register(t3, space2);
-#define CB(cb) ((cb).x)
-#define CR(cb, cr) (((flags & 256) != 0) ? (cb).y : (cr))
 #define HIGH_BITS if ((flags & 272) == 272) samples *= 65535.0 / 65472.0;
-#define INTERLEAVED(t) (((flags & 16) != 0) ? (t).grb : (t).bgr)
+float3 interleavedRgb(float4 t) {
+    return ((flags & 16) != 0) ? t.grb : t.bgr;
+}
+void sampleChroma(float2 uv, out float cbOut, out float crOut) {
+    float4 cb = planeCb.SampleLevel(sampleLinear, uv, 0);
+    cbOut = cb.x;
+    if ((flags & 256) != 0) {
+        crOut = cb.y;
+    } else {
+        crOut = planeCr.SampleLevel(sampleLinear, uv, 0);
+    }
+}
+void loadChroma(int3 p, out float cbOut, out float crOut) {
+    float4 cb = planeCb.Load(p);
+    cbOut = cb.x;
+    if ((flags & 256) != 0) {
+        crOut = cb.y;
+    } else {
+        crOut = planeCr.Load(p);
+    }
+}
 #else
 Texture2D<float> planeY : register(t1);
 Texture2D<float> planeCb : register(t2);
 Texture2D<float> planeCr : register(t3);
-#define CB(cb) cb
-#define CR(cb, cr) cr
 #define HIGH_BITS
+void sampleChroma(float2 uv, out float cbOut, out float crOut) {
+    cbOut = planeCb.SampleLevel(sampleLinear, uv, 0);
+    crOut = planeCr.SampleLevel(sampleLinear, uv, 0);
+}
+void loadChroma(int3 p, out float cbOut, out float crOut) {
+    cbOut = planeCb.Load(p);
+    crOut = planeCr.Load(p);
+}
 #endif
 #ifdef VULKAN
 static const float3x3 bt709to2020 = { 0.627404, 0.329283, 0.043313, 0.069097, 0.919541, 0.011362, 0.016391, 0.088013, 0.895595 };
@@ -205,15 +229,14 @@ float4 planesDirect(float2 position) {
     uint2 size;
     planeCb.GetDimensions(size.x, size.y);
     if ((flags & 2048) != 0) {
-        samples = INTERLEAVED(planeCb.SampleLevel(sampleLinear, at / float2(size), 0));
+        samples = interleavedRgb(planeCb.SampleLevel(sampleLinear, at / float2(size), 0));
     } else {
         uint2 lumaSize;
         planeY.GetDimensions(lumaSize.x, lumaSize.y);
         samples.x = planeY.SampleLevel(sampleLinear, at / float2(lumaSize), 0);
         float2 chromaAt = at + float2((flags & 16384) != 0 ? 0.0 : 0.5, 0.0);
         float2 uv = (flags & 32) != 0 ? at / float2(size) : clamp(chromaAt * 0.5, 0.5, visible * 0.5 - 0.5) / float2(size);
-        samples.y = CB(planeCb.SampleLevel(sampleLinear, uv, 0));
-        samples.z = CR(planeCb.SampleLevel(sampleLinear, uv, 0), planeCr.SampleLevel(sampleLinear, uv, 0));
+        sampleChroma(uv, samples.y, samples.z);
     }
     if ((flags & 64) != 0) samples *= 65535.0 / 1023.0;
     HIGH_BITS
@@ -239,22 +262,20 @@ float4 planes(float4 position : SV_Position) : SV_Target {
     float3 samples;
 #ifdef VULKAN
     if ((flags & 2048) != 0) {
-        samples = INTERLEAVED(planeCb.Load(p));
+        samples = interleavedRgb(planeCb.Load(p));
     } else
 #endif
     {
         samples.x = planeY.Load(p);
         if ((flags & 32) != 0) {
-            samples.y = CB(planeCb.Load(p));
-            samples.z = CR(planeCb.Load(p), planeCr.Load(p));
+            loadChroma(p, samples.y, samples.z);
         } else {
             // Chroma is half size: sample it where the CPU path does.
             uint2 size;
             planeCb.GetDimensions(size.x, size.y);
             float2 chromaAt = position.xy + float2((flags & 16384) != 0 ? 0.0 : 0.5, 0.0);
             float2 uv = clamp(chromaAt * 0.5, 0.5, float2(width, height) * 0.5 - 0.5) / float2(size);
-            samples.y = CB(planeCb.SampleLevel(sampleLinear, uv, 0));
-            samples.z = CR(planeCb.SampleLevel(sampleLinear, uv, 0), planeCr.SampleLevel(sampleLinear, uv, 0));
+            sampleChroma(uv, samples.y, samples.z);
         }
     }
     if ((flags & 64) != 0) samples *= 65535.0 / 1023.0;

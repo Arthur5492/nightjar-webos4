@@ -278,7 +278,10 @@ pub struct Audio {
     dirty: bool,
     waveform: bool,
     effect: [u8; 47],
+    last_hid_poll: Option<Instant>,
 }
+
+const HID_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 impl Audio {
     pub fn open(device: SDL_AudioDeviceID, pad: *mut SDL_Gamepad) -> Result<Self, String> {
@@ -293,7 +296,7 @@ impl Audio {
         let mut audio = Self { stream, playback, device, input: None, headphone_override: None,
             detected_headphones: None, hid, microphone: None, microphone_sequence: 0,
             negotiated: false, microphone_accepted: false, host_muted: false, muted: true,
-            dirty: true, waveform: false, effect: [0; 47] };
+            dirty: true, waveform: false, effect: [0; 47], last_hid_poll: None };
         audio.effect[4..8].copy_from_slice(&[80, 61, 64, 0x30]);
         if !unsafe { SDL_ResumeAudioStreamDevice(stream) } { return Err(crate::sdl::error()); }
         Ok(audio)
@@ -348,7 +351,13 @@ impl Audio {
     }
 
     pub fn update(&mut self, pad: *mut SDL_Gamepad) {
-        if !self.hid.is_null() {
+        let now = Instant::now();
+        if !self.hid.is_null()
+            && self
+                .last_hid_poll
+                .is_none_or(|last| now.saturating_duration_since(last) >= HID_POLL_INTERVAL)
+        {
+            self.last_hid_poll = Some(now);
             let mut report = [0u8; 64];
             for _ in 0..64 {
                 let bytes = unsafe { SDL_hid_read_timeout(self.hid, report.as_mut_ptr(), report.len(), 0) };
@@ -363,15 +372,15 @@ impl Audio {
             }
         }
         let route = self.negotiated && self.headphones();
-        {
+        let active = {
             let mut playback = lock(&self.playback);
             if playback.routed != route {
                 playback.routed = route;
                 playback.headphones = Queue::default();
                 self.dirty = true;
             }
-        }
-        let active = self.active();
+            playback.haptics.active(now)
+        };
         if active != self.waveform {
             if active { unsafe { SDL_RumbleGamepad(pad, 0, 0, 0) }; }
             self.waveform = active;

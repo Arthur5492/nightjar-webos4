@@ -748,7 +748,7 @@ pub struct Panel {
     /// Set when the user changed `ignored`, until the settings are saved.
     ignored_changed: bool,
     /// Dropped with the panel, which ends the thread that attaches `auto`'s devices.
-    auto_thread: Option<std::sync::mpsc::Sender<()>>,
+    auto_thread: Option<auto::AutoHandle>,
     /// The devices (by [`auto_key`]) whose password prompt was cancelled: the automatic attach
     /// leaves them alone until the user attaches one by hand or ticks Automatic again.
     quiet: Arc<Mutex<Vec<String>>>,
@@ -1121,6 +1121,14 @@ fn attach_now(forwarder: &Forwarder, owner: u64, route: Route, by_hand: bool, lo
     } else {
         None
     };
+    #[cfg(windows)]
+    if forwarder.is_ended() {
+        // The stream can close while the user is answering the UAC bind prompt.
+        if let Some(shared) = pre_shared {
+            shared.undo_now();
+        }
+        return Err(attach_error(&AttachError::Ended));
+    }
     #[cfg(windows)]
     let suspend_pads = {
         let info = device_class_info(local);

@@ -416,18 +416,11 @@ impl Importer {
         }
     }
 
-    /// Binds two EGL images to `texture`'s plane GL textures. `cached` images skip the
-    /// GL error drain, as `import` always did; `replace_previous` destroys the images
-    /// bound before (`self.images`) once the new ones are in.
-    ///
-    /// # Safety
-    /// On the renderer's thread, with its context current; `texture` is live and
-    /// `images` were made on `self.display`.
-    unsafe fn bind_images(&mut self, texture: *mut SDL_Texture, images: [*mut c_void; 2], cached: bool, replace_previous: bool) -> Result<(), String> {
-        // SAFETY: Caller guarantees current EGL context and a live `texture`.
+    unsafe fn resolve_gl_texture_names(&mut self, texture: *mut SDL_Texture) -> Result<[c_uint; 2], String> {
+        // SAFETY: Caller guarantees `texture` is live on the renderer's thread.
         unsafe {
-            let names = match self.gl_names {
-                Some((cached_texture, names)) if cached_texture == texture as usize => names,
+            match self.gl_names {
+                Some((cached_texture, names)) if cached_texture == texture as usize => Ok(names),
                 _ => {
                     let properties = SDL_GetTextureProperties(texture);
                     let mut names = [
@@ -448,9 +441,43 @@ impl Importer {
                     if names.contains(&0) { return Err("the video texture has no GL textures for its planes".into()); }
                     let names = [names[0] as c_uint, names[1] as c_uint];
                     self.gl_names = Some((texture as usize, names));
-                    names
+                    Ok(names)
                 }
-            };
+            }
+        }
+    }
+
+    unsafe fn resolve_gl_names_or_cleanup(
+        &mut self,
+        replace_previous: bool,
+        images: [*mut c_void; 2],
+        resolve: impl FnOnce(&mut Self) -> Result<[c_uint; 2], String>,
+    ) -> Result<[c_uint; 2], String> {
+        match resolve(self) {
+            Ok(names) => Ok(names),
+            Err(err) => {
+                // Uncached imports belong only to this call until `self.images` adopts them,
+                // so an early name-lookup failure must destroy them instead of leaking.
+                // SAFETY: Caller guarantees `images` were created on `self.display`.
+                if replace_previous { unsafe { self.destroy_images(images); } }
+                Err(err)
+            }
+        }
+    }
+
+    /// Binds two EGL images to `texture`'s plane GL textures. `cached` images skip the
+    /// GL error drain, as `import` always did; `replace_previous` destroys the images
+    /// bound before (`self.images`) once the new ones are in.
+    ///
+    /// # Safety
+    /// On the renderer's thread, with its context current; `texture` is live and
+    /// `images` were made on `self.display`.
+    unsafe fn bind_images(&mut self, texture: *mut SDL_Texture, images: [*mut c_void; 2], cached: bool, replace_previous: bool) -> Result<(), String> {
+        // SAFETY: Caller guarantees current EGL context and a live `texture`.
+        unsafe {
+            let names = self.resolve_gl_names_or_cleanup(replace_previous, images, |this| {
+                this.resolve_gl_texture_names(texture)
+            })?;
             let mut bound = 0;
             (self.get_integer)(GL_TEXTURE_BINDING_2D, &mut bound);
             if !cached { while (self.get_error)() != 0 {} }
@@ -524,5 +551,69 @@ impl Drop for Importer {
             for images in cached { self.destroy_images(images); }
             for image in self.images.drain(..) { (self.destroy)(self.display, image); }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DESTROYED_IMAGES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "C" fn stub_create(
+        _display: *mut c_void,
+        _ctx: *mut c_void,
+        _target: c_uint,
+        _buf: *mut c_void,
+        _attrs: *const i32,
+    ) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn record_destroy(_display: *mut c_void, image: *mut c_void) -> c_uint {
+        DESTROYED_IMAGES.with(|log| log.borrow_mut().push(image as usize));
+        1
+    }
+    unsafe extern "C" fn stub_target(_target: c_uint, _image: *mut c_void) {}
+    unsafe extern "C" fn stub_bind(_target: c_uint, _name: c_uint) {}
+    unsafe extern "C" fn stub_get_int(_pname: c_uint, _params: *mut c_int) {}
+    unsafe extern "C" fn stub_get_err() -> c_uint { 0 }
+
+    #[test]
+    fn failed_name_lookup_destroys_uncached_images_only_when_replacing() {
+        let mut importer = Importer {
+            display: std::ptr::null_mut(),
+            create: stub_create,
+            destroy: record_destroy,
+            target: stub_target,
+            bind: stub_bind,
+            get_integer: stub_get_int,
+            get_error: stub_get_err,
+            modifiers: false,
+            images: Vec::new(),
+            caching: false,
+            cache: SurfaceCache::new(CACHE_LIMIT),
+            frames: FramesRef::none(),
+            gl_names: None,
+            imports: (0, 0),
+        };
+        let fake_images = [0x101usize as *mut c_void, 0x202usize as *mut c_void];
+
+        DESTROYED_IMAGES.with(|log| log.borrow_mut().clear());
+        // Cached images (`replace_previous == false`) stay owned by the cache on lookup error.
+        let cached_err = unsafe {
+            importer.resolve_gl_names_or_cleanup(false, fake_images, |_| Err("bad target".into()))
+        };
+        assert!(cached_err.is_err());
+        DESTROYED_IMAGES.with(|log| assert!(log.borrow().is_empty()));
+
+        // Uncached images (`replace_previous == true`) must be destroyed on early error.
+        let uncached_err = unsafe {
+            importer.resolve_gl_names_or_cleanup(true, fake_images, |_| Err("no textures".into()))
+        };
+        assert!(uncached_err.is_err());
+        DESTROYED_IMAGES.with(|log| assert_eq!(*log.borrow(), vec![0x101, 0x202]));
     }
 }

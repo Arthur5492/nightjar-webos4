@@ -263,6 +263,12 @@ pub fn local_steam_running() -> bool {
 }
 
 impl Gamepads {
+    /// Registers an optional wakeup callback fired when the SC26 worker pushes events into an
+    /// empty outbox (and immediately if events are already queued).
+    pub fn set_sc26_waker(&mut self, waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        self.sc26.set_waker(waker);
+    }
+
     /// Snapshot for `nightjar-desktop-ui` without exposing `sdl3-sys`.
     pub fn view(&self) -> PadsView {
         let mut pads: Vec<PadEntry> = self

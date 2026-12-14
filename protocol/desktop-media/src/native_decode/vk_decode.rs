@@ -4002,13 +4002,6 @@ impl Session {
                 cleanup(&self.device, staging, Some(memory));
                 return Err(VkDecodeError::Vulkan(e));
             }
-            let plane0 = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::PLANE_0,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
             let barrier = |img: vk::Image,
                            range: vk::ImageSubresourceRange,
                            src_stage: vk::PipelineStageFlags2,
@@ -4106,7 +4099,7 @@ impl Session {
             // with `QUEUE_FAMILY_IGNORED` and queue-valid stage/access masks (never
             // submitting `VIDEO_DECODE_KHR` on a non-decode copy queue).
             let pre_barriers = [
-                readback_pre_copy_barrier(image, plane0, same_family),
+                readback_pre_copy_barrier(image, color_range(), same_family),
                 staging_barrier(
                     vk::ImageLayout::UNDEFINED,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -4119,7 +4112,11 @@ impl Session {
                 Some(copy),
             ) {
                 Ok(()) => {
-                    let post_barriers = [readback_post_copy_barrier(image, plane0, same_family)];
+                    let post_barriers = [readback_post_copy_barrier(
+                        image,
+                        color_range(),
+                        same_family,
+                    )];
                     run(self.copy_commands, self.copy_queue, &post_barriers, None)
                 }
                 Err(e) => Err(e),
@@ -5816,16 +5813,14 @@ mod tests {
     fn readback_barriers_keep_ignored_families_and_valid_queue_stages() {
         use ash::vk::Handle as _;
         let image = vk::Image::from_raw(0x99);
-        let range = vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::PLANE_0,
-            base_mip_level: 0,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
+        let range = color_range();
 
         // Cross-family (CONCURRENT output image): never put VIDEO_DECODE_KHR on copy_queue.
         let pre_cross = readback_pre_copy_barrier(image, range, false);
+        assert_eq!(
+            pre_cross.subresource_range.aspect_mask.as_raw(),
+            vk::ImageAspectFlags::COLOR.as_raw()
+        );
         assert_eq!(pre_cross.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
         assert_eq!(pre_cross.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
         assert_eq!(
@@ -5864,6 +5859,10 @@ mod tests {
         );
 
         let post_cross = readback_post_copy_barrier(image, range, false);
+        assert_eq!(
+            post_cross.subresource_range.aspect_mask.as_raw(),
+            vk::ImageAspectFlags::COLOR.as_raw()
+        );
         assert_eq!(post_cross.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
         assert_eq!(post_cross.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
         assert_eq!(

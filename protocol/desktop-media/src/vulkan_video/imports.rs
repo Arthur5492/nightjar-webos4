@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use super::*;
+use abi::frame_internal;
 use crate::dmabuf::{self, Descriptor, FramesRef, SurfaceCache, CACHE_LIMIT};
 
 /// Monotonic pool generation assigned to each VA-API surface pool in `SurfaceImports`.
@@ -28,6 +29,16 @@ unsafe extern "C" {
     ) -> *mut AVBufferRef;
 }
 
+struct TransitionSync {
+    pool: vk::CommandPool,
+    commands: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+
+// SAFETY: `TransitionSync` sits inside `ImportDevice`'s `Mutex` and its Vulkan handles
+// are only used with `ImportDevice`'s `device`.
+unsafe impl Send for TransitionSync {}
+
 /// The renderer's device as the imports use it: its own functions, as `Planes` loads them.
 struct ImportDevice {
     instance: ash::Instance,
@@ -42,6 +53,9 @@ struct ImportDevice {
     queue: vk::Queue,
     family: u32,
     lock: *mut SDL_Mutex,
+    /// Reusable command pool, primary buffer, and fence for `transition_imported` so
+    /// uncached imports do not create and destroy a pool + fence per picture.
+    transition: std::sync::Mutex<Option<TransitionSync>>,
 }
 
 // SAFETY: `ImportDevice` is built once by `of` and only ever used through `&self` — no
@@ -83,6 +97,7 @@ impl ImportDevice {
                 queue: sdl.queue,
                 family: sdl.family,
                 lock: sdl.lock,
+                transition: std::sync::Mutex::new(None),
             })
         }
     }
@@ -203,61 +218,123 @@ impl ImportDevice {
     unsafe fn transition_imported(&self, image: vk::Image) -> Result<(), String> {
         // SAFETY: Caller guarantees `image` is a fresh import of this device.
         unsafe {
-            let pool = self
-                .device
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default().queue_family_index(self.family),
-                    None,
-                )
-                .map_err(|e| format!("a command pool for the import's map-time transition cannot be created ({e})"))?;
-            let run = |device: &ash::Device| -> Result<(), String> {
-                let commands = device
-                    .allocate_command_buffers(
-                        &vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1),
-                    )
-                    .map_err(|e| format!("a command buffer for the import's map-time transition cannot be allocated ({e})"))?[0];
-                let fence = device
-                    .create_fence(&vk::FenceCreateInfo::default(), None)
-                    .map_err(|e| format!("a fence for the import's map-time transition cannot be created ({e})"))?;
-                let barrier = super::sample_state::import_map_transition(image, self.family);
-                let recorded = (|| -> Result<(), String> {
-                    device
-                        .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
-                        .map_err(|e| format!("the import's map-time transition cannot be recorded ({e})"))?;
-                    device.cmd_pipeline_barrier2(commands, &vk::DependencyInfo::default().image_memory_barriers(&[barrier]));
-                    device
-                        .end_command_buffer(commands)
-                        .map_err(|e| format!("the import's map-time transition cannot be recorded ({e})"))?;
-                    let buffers = [commands];
-                    let submit = vk::SubmitInfo::default().command_buffers(&buffers);
-                    SDL_LockMutex(self.lock);
-                    let submitted = device.queue_submit(self.queue, &[submit], fence);
-                    SDL_UnlockMutex(self.lock);
-                    submitted.map_err(|e| format!("the import's map-time transition cannot be submitted ({e})"))?;
-                    device
-                        .wait_for_fences(&[fence], true, COPY_WAIT.as_nanos() as u64)
-                        .map_err(|e| format!("the import's map-time transition did not finish ({e})"))
-                })();
-                // A failed wait may leave the submit still pending: its fence (and below,
-                // the pool holding its command buffer) then stays allocated.
-                if recorded.is_ok() {
-                    device.destroy_fence(fence, None);
-                } else {
-                    // Destroying it while the submit may still be pending would be
-                    // undefined; wrap it so the fence stays allocated instead.
-                    let _stays_allocated = std::mem::ManuallyDrop::new(fence);
+            let mut guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+            let sync = match guard.take() {
+                Some(sync) => sync,
+                None => {
+                    let pool = self
+                        .device
+                        .create_command_pool(
+                            &vk::CommandPoolCreateInfo::default()
+                                .queue_family_index(self.family)
+                                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                            None,
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "a command pool for the import's map-time transition cannot be created ({e})"
+                            )
+                        })?;
+                    let commands = match self.device.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    ) {
+                        Ok(buffers) => buffers[0],
+                        Err(e) => {
+                            self.device.destroy_command_pool(pool, None);
+                            return Err(format!(
+                                "a command buffer for the import's map-time transition cannot be allocated ({e})"
+                            ));
+                        }
+                    };
+                    let fence = match self.device.create_fence(&vk::FenceCreateInfo::default(), None) {
+                        Ok(fence) => fence,
+                        Err(e) => {
+                            self.device.destroy_command_pool(pool, None);
+                            return Err(format!(
+                                "a fence for the import's map-time transition cannot be created ({e})"
+                            ));
+                        }
+                    };
+                    TransitionSync {
+                        pool,
+                        commands,
+                        fence,
+                    }
                 }
-                recorded
             };
-            let result = run(&self.device);
-            if result.is_ok() {
-                self.device.destroy_command_pool(pool, None);
-            } else {
-                // As the fence above: the pool holding the pending command buffer
-                // stays allocated rather than being destroyed.
-                let _stays_allocated = std::mem::ManuallyDrop::new(pool);
+            let barrier = super::sample_state::import_map_transition(image, self.family);
+            let run = || -> Result<(), String> {
+                self.device
+                    .begin_command_buffer(
+                        sync.commands,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .map_err(|e| {
+                        format!("the import's map-time transition cannot be recorded ({e})")
+                    })?;
+                self.device.cmd_pipeline_barrier2(
+                    sync.commands,
+                    &vk::DependencyInfo::default().image_memory_barriers(&[barrier]),
+                );
+                self.device.end_command_buffer(sync.commands).map_err(|e| {
+                    format!("the import's map-time transition cannot be recorded ({e})")
+                })?;
+                let buffers = [sync.commands];
+                let submit = vk::SubmitInfo::default().command_buffers(&buffers);
+                SDL_LockMutex(self.lock);
+                let submitted = self.device.queue_submit(self.queue, &[submit], sync.fence);
+                SDL_UnlockMutex(self.lock);
+                submitted.map_err(|e| {
+                    format!("the import's map-time transition cannot be submitted ({e})")
+                })?;
+                self.device
+                    .wait_for_fences(&[sync.fence], true, COPY_WAIT.as_nanos() as u64)
+                    .map_err(|e| {
+                        format!("the import's map-time transition did not finish ({e})")
+                    })
+            };
+            match run() {
+                Ok(()) => {
+                    // Only re-park the sync objects once the fence has completed and resets
+                    // cleanly; otherwise drop or leak them rather than resetting in-flight state.
+                    let reset_ok = self.device.reset_fences(&[sync.fence]).and_then(|()| {
+                        self.device
+                            .reset_command_buffer(sync.commands, vk::CommandBufferResetFlags::empty())
+                    });
+                    if let Err(e) = reset_ok {
+                        self.device.destroy_fence(sync.fence, None);
+                        self.device.destroy_command_pool(sync.pool, None);
+                        return Err(format!(
+                            "the import's map-time transition state cannot be reset ({e})"
+                        ));
+                    }
+                    *guard = Some(sync);
+                    Ok(())
+                }
+                Err(e) => {
+                    // A failed submit/wait may leave the submit pending: keep the fence and
+                    // command pool allocated rather than destroying or reusing them.
+                    let _stays_allocated = std::mem::ManuallyDrop::new(sync);
+                    Err(e)
+                }
             }
-            result
+        }
+    }
+}
+
+impl Drop for ImportDevice {
+    fn drop(&mut self) {
+        if let Some(sync) = self.transition.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            // SAFETY: The stored `TransitionSync` is only parked after its fence finished;
+            // `self.device` outlives `ImportDevice`.
+            unsafe {
+                self.device.destroy_fence(sync.fence, None);
+                self.device.destroy_command_pool(sync.pool, None);
+            }
         }
     }
 }
@@ -886,18 +963,37 @@ struct Lent {
     import: Arc<CachedImport>,
 }
 
+/// Snapshots `frame`'s `AVVkFrame` synchronization fields under its `internal` mutex so
+/// concurrent render-thread `Queue` / `Planes` updates cannot race a drop-time wait.
+unsafe fn frame_now_locked(frame: *const VkFrame) -> FrameNow {
+    // SAFETY: Caller guarantees `frame` is a live `VkFrame` allocated by `av_vk_frame_alloc`.
+    unsafe {
+        let internal = frame_internal(frame);
+        if internal.is_null() {
+            return frame_now(frame);
+        }
+        libc::pthread_mutex_lock(internal.cast());
+        let now = frame_now(frame);
+        libc::pthread_mutex_unlock(internal.cast());
+        now
+    }
+}
+
 impl Drop for Lent {
     fn drop(&mut self) {
         // SAFETY: The import's frame and our own reference to the picture.
         unsafe {
             // `Planes` keeps a picture until its copy is done, so this does not wait; a picture
             // freed earlier (its reference could not be kept) waits for the copy, as FFmpeg's
-            // own unmap does, before VA-API may decode into the surface again.
-            if !self.import.vulkan.wait(&frame_now(self.import.frame)) {
+            // own unmap does, before VA-API may decode into the surface again. Locking `internal`
+            // avoids racing concurrent `sem_value` writes when the same `CachedImport` is also
+            // active in another lent frame (e.g. AV1 `show_existing_frame`).
+            let snapshot = frame_now_locked(self.import.frame);
+            if !self.import.vulkan.wait(&snapshot) {
                 note("a mapped VAAPI picture's copy did not finish; its surface goes back to the decoder anyway");
             }
-            // Release after `frame_now` and semaphore wait finish so `SurfaceImports::map` never
-            // mutates `import.frame` concurrently with this drop.
+            // Release after `frame_now_locked` and semaphore wait finish so `SurfaceImports::map`
+            // never runs `ready_for_reuse` concurrently with this drop.
             self.import.lent.fetch_sub(1, Ordering::Release);
             av_frame_free(&mut self.source);
         }
@@ -985,25 +1081,17 @@ impl SurfaceImports {
                 self._pool = FramesRef::of(export.frames());
                 self.pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
             }
-            let (import, cached) = match self.cache.get(export.surface()) {
+            let (import, reuse_ready, hit) = match self.cache.get(export.surface()) {
                 Some(import) if can_reuse_cached_import(import.lent.load(Ordering::Acquire)) => {
-                    (import.clone(), true)
+                    (import.clone(), true, true)
                 }
-                Some(_) => {
+                Some(import) => {
                     // Duplicate live reference to the same VA-API surface (e.g. AV1
-                    // `show_existing_frame`): allocate an uncached copy-only import instead of
-                    // mutating the still-lent `AVVkFrame` across threads.
-                    let import = Arc::new(CachedImport::new(
-                        &self.vulkan,
-                        export.descriptor()?,
-                        generation.width,
-                        generation.height,
-                        ten_bit,
-                        interleaved,
-                        false,
-                        self.pool_id,
-                    )?);
-                    (import, false)
+                    // `show_existing_frame`): reuse the cached `CachedImport` (and its wrapped
+                    // SDL textures) instead of allocating an uncached import + blocking fence
+                    // wait, while keeping its tracked layout/semaphore state untouched until all
+                    // lent holders finish.
+                    (import.clone(), false, true)
                 }
                 None => {
                     let import = Arc::new(CachedImport::new(
@@ -1018,19 +1106,26 @@ impl SurfaceImports {
                     )?);
                     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(import.frame as usize, Arc::downgrade(&import));
                     drop(self.cache.insert(export.surface(), import.clone()));
-                    (import, false)
+                    (import, false, false)
                 }
             };
             // The exported descriptors close here; the imports hold their own.
             drop(export);
             // A cache hit (verified `lent == 0` with Acquire ordering) is readied for reuse;
-            // a newly created import keeps its creation layout (UNDEFINED, empty access),
-            // so its first acquire claims the layout the image is actually in, as they all do.
-            if cached {
+            // a newly created import keeps its creation layout (GENERAL, SHADER_READ) and an
+            // already-lent cached import preserves the active holder's synchronization state.
+            if reuse_ready {
+                let internal = frame_internal(import.frame);
+                if !internal.is_null() {
+                    libc::pthread_mutex_lock(internal.cast());
+                }
                 ready_for_reuse(&mut frame_fields(import.frame));
+                if !internal.is_null() {
+                    libc::pthread_mutex_unlock(internal.cast());
+                }
             }
             lend(target, source, frames, import)?;
-            Ok(cached)
+            Ok(hit)
         }
     }
 }

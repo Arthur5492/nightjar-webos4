@@ -37,11 +37,13 @@
 //!    model; the mirrored `decoder_model_info` shape stays `None` until cros fixes this.
 //! 3. Oversized frames: cros's tile-info parser writes per-superblock tile starts into
 //!    fixed `[MAX_TILE_COLS + 1]` / `[MAX_TILE_ROWS + 1]` arrays with no bound check in the
-//!    non-uniform-spacing loops (lines 2357ff). The pre-scan rejects sequence headers whose
-//!    `frame_width_bits_minus_1`/`frame_height_bits_minus_1` allow more than 64 superblock
-//!    columns/rows of tiles (width/height above 4096 with 64x64 superblocks, 8192 with
-//!    128x128): the bits fields bound every signalled frame size, so the arrays cannot
-//!    overflow. Wider streams are outside the proven envelope, stated plainly.
+//!    non-uniform-spacing loops (lines 2357ff). The pre-scan checks the decoded
+//!    `max_frame_width_minus_1 + 1` / `max_frame_height_minus_1 + 1` against the 64-superblock
+//!    bounds (4096 with 64x64 superblocks, 8192 with 128x128) rather than rejecting wide
+//!    bit-width syntax elements such as `frame_width_bits_minus_1 == 15` that real encoders
+//!    emit for 1080p/4K streams. (Frame headers with `frame_size_override_flag` in valid
+//!    bitstreams are bounded by those sequence maximums.) Wider streams are outside the
+//!    proven envelope, stated plainly.
 //! 4. Tile-group headers: `tg_start`/`tg_end` are read with `tile_cols_log2 +
 //!    tile_rows_log2` bits and index `mi_row_starts[tile_row + 1]` unchecked (line 3830),
 //!    tile rows divide by `tile_cols` (0 before any frame header, line 3812), and the
@@ -720,19 +722,21 @@ impl<'a> BitScan<'a> {
     }
 }
 
-/// The sequence-header pre-scan: rejects decoder-model sequences (guard 2) and frame-size
-/// bit widths that would overflow cros's fixed tile arrays (guard 3). Reads only the
+/// The sequence-header pre-scan: rejects decoder-model sequences (guard 2) and maximum
+/// frame dimensions that would overflow cros's fixed tile arrays (guard 3). Reads only the
 /// syntax up to `use_128x128_superblock`, which is all the guards need.
 fn scan_sequence_header(payload: &[u8]) -> Result<(), ParseError> {
     let mut r = BitScan::new(payload);
     r.read(3)?; // seq_profile
     r.read(1)?; // still_picture
     let reduced_still_picture_header = r.read(1)? == 1;
-    let (width_bits_minus_1, height_bits_minus_1);
+    let (max_frame_width_minus_1, max_frame_height_minus_1);
     if reduced_still_picture_header {
         r.read(5)?; // operating_points[0].seq_level_idx
-        width_bits_minus_1 = r.read(4)?;
-        height_bits_minus_1 = r.read(4)?;
+        let width_bits_minus_1 = r.read(4)?;
+        let height_bits_minus_1 = r.read(4)?;
+        max_frame_width_minus_1 = r.read(usize::try_from(width_bits_minus_1).unwrap_or(0) + 1)?;
+        max_frame_height_minus_1 = r.read(usize::try_from(height_bits_minus_1).unwrap_or(0) + 1)?;
     } else {
         if r.read(1)? == 1 {
             // timing_info_present_flag
@@ -762,30 +766,21 @@ fn scan_sequence_header(payload: &[u8]) -> Result<(), ParseError> {
                 r.skip(4)?; // initial_display_delay_minus_1
             }
         }
-        width_bits_minus_1 = r.read(4)?;
-        height_bits_minus_1 = r.read(4)?;
-        r.skip(usize::try_from(width_bits_minus_1).unwrap_or(0) + 1)?;
-        r.skip(usize::try_from(height_bits_minus_1).unwrap_or(0) + 1)?;
+        let width_bits_minus_1 = r.read(4)?;
+        let height_bits_minus_1 = r.read(4)?;
+        max_frame_width_minus_1 = r.read(usize::try_from(width_bits_minus_1).unwrap_or(0) + 1)?;
+        max_frame_height_minus_1 = r.read(usize::try_from(height_bits_minus_1).unwrap_or(0) + 1)?;
         if r.read(1)? == 1 {
             // frame_id_numbers_present_flag
             r.skip(4)?;
             r.skip(3)?;
         }
-        let _ = (width_bits_minus_1, height_bits_minus_1);
     }
-    // use_128x128_superblock sits after the frame-id block in both branches.
-    let use_128x128_superblock = if reduced_still_picture_header {
-        // reduced path: max frame sizes come right after the bit widths.
-        r.skip(usize::try_from(width_bits_minus_1).unwrap_or(0) + 1)?;
-        r.skip(usize::try_from(height_bits_minus_1).unwrap_or(0) + 1)?;
-        r.read(1)? == 1
-    } else {
-        r.read(1)? == 1
-    };
-    let limit = if use_128x128_superblock { 12 } else { 11 };
-    if width_bits_minus_1 > limit || height_bits_minus_1 > limit {
+    let use_128x128_superblock = r.read(1)? == 1;
+    let max_dim = if use_128x128_superblock { 8192 } else { 4096 };
+    if max_frame_width_minus_1 >= max_dim || max_frame_height_minus_1 >= max_dim {
         return Err(ParseError::Malformed(
-            "AV1 frame size bits exceed the tile-array panic guard".into(),
+            "AV1 max frame dimensions exceed the tile-array panic guard".into(),
         ));
     }
     Ok(())
@@ -1621,27 +1616,96 @@ mod tests {
         );
     }
 
-    #[test]
-    fn oversized_frame_bits_are_rejected_by_the_panic_guard() {
-        // seq_profile 0, still 0, reduced 0, no timing, no initial display delay,
-        // one operating point (idc 0, level 0), frame_width_bits_minus_1 = 15:
-        // cros's tile arrays cannot hold the tiles such a frame could signal.
+    fn seq_header_payload_up_to_sb(
+        width_bits_minus_1: u32,
+        height_bits_minus_1: u32,
+        max_width_minus_1: u32,
+        max_height_minus_1: u32,
+        use_128x128_superblock: bool,
+    ) -> Vec<u8> {
         let mut w = BitWriter::default();
-        w.write_bits(0, 3);
-        w.write_bits(0, 1);
-        w.write_bits(0, 1);
+        w.write_bits(0, 3); // seq_profile
+        w.write_bits(0, 1); // still_picture
+        w.write_bits(0, 1); // reduced_still_picture_header
         w.write_bits(0, 1); // timing_info_present_flag
         w.write_bits(0, 1); // initial_display_delay_present_flag
         w.write_bits(0, 5); // operating_points_cnt_minus_1
         w.write_bits(0, 12); // operating_point_idc
         w.write_bits(0, 5); // seq_level_idx (<= 7: no tier bit)
-        w.write_bits(15, 4); // frame_width_bits_minus_1
-        w.write_bits(0, 4); // frame_height_bits_minus_1
-        let au = seq_header_au(&w.finish());
+        w.write_bits(width_bits_minus_1, 4);
+        w.write_bits(height_bits_minus_1, 4);
+        w.write_bits(max_width_minus_1, width_bits_minus_1 + 1);
+        w.write_bits(max_height_minus_1, height_bits_minus_1 + 1);
+        w.write_bits(0, 1); // frame_id_numbers_present_flag
+        w.write_bits(u32::from(use_128x128_superblock), 1);
+        w.finish()
+    }
+
+    #[test]
+    fn oversized_frame_dimensions_are_rejected_by_the_panic_guard() {
+        // 4097px wide with 64x64 superblocks overflows cros's 64-superblock tile arrays.
+        let payload = seq_header_payload_up_to_sb(15, 15, 4096, 1079, false);
+        let au = seq_header_au(&payload);
         let mut parser = Av1Parser::new();
         assert!(
             matches!(parser.parse_access_unit(&au), Err(ParseError::Malformed(_))),
-            "oversized frame bits must be refused before cros writes its tile arrays"
+            "oversized frame dimensions must be refused before cros writes its tile arrays"
+        );
+
+        // 8193px wide even with 128x128 superblocks overflows cros's 64-superblock tile arrays.
+        let payload_128 = seq_header_payload_up_to_sb(15, 15, 8192, 4319, true);
+        let err = scan_sequence_header(&payload_128).unwrap_err();
+        assert!(matches!(err, ParseError::Malformed(_)));
+    }
+
+    #[test]
+    fn wide_frame_bit_fields_for_1080p_and_4k_are_accepted() {
+        // Real hardware encoders commonly signal `frame_*_bits_minus_1 = 15` (16-bit fields)
+        // for 1080p/4K streams; the guard must inspect the decoded max dimensions instead.
+        assert!(
+            scan_sequence_header(&seq_header_payload_up_to_sb(15, 15, 3839, 2159, false)).is_ok()
+        );
+        assert!(
+            scan_sequence_header(&seq_header_payload_up_to_sb(15, 15, 8191, 4319, true)).is_ok()
+        );
+
+        // Full reduced-still-picture sequence header with 16-bit size fields at 3840x2160.
+        let mut w = BitWriter::default();
+        w.write_bits(0, 3); // seq_profile
+        w.write_bits(1, 1); // still_picture
+        w.write_bits(1, 1); // reduced_still_picture_header
+        w.write_bits(8, 5); // seq_level_idx
+        w.write_bits(15, 4); // frame_width_bits_minus_1
+        w.write_bits(15, 4); // frame_height_bits_minus_1
+        w.write_bits(3839, 16); // max_frame_width_minus_1 (3840)
+        w.write_bits(2159, 16); // max_frame_height_minus_1 (2160)
+        w.write_bits(0, 1); // use_128x128_superblock
+        w.write_bits(0, 1); // enable_filter_intra
+        w.write_bits(0, 1); // enable_intra_edge_filter
+        w.write_bits(0, 1); // enable_superres
+        w.write_bits(0, 1); // enable_cdef
+        w.write_bits(0, 1); // enable_restoration
+        w.write_bits(0, 1); // high_bitdepth
+        w.write_bits(0, 1); // mono_chrome
+        w.write_bits(0, 1); // color_description_present_flag
+        w.write_bits(0, 1); // color_range
+        w.write_bits(0, 2); // chroma_sample_position
+        w.write_bits(0, 1); // separate_uv_delta_q
+        w.write_bits(0, 1); // film_grain_params_present
+        w.write_bits(1, 1); // trailing_one_bit
+        let au = seq_header_au(&w.finish());
+        let mut parser = Av1Parser::new();
+        assert!(
+            matches!(parser.parse_access_unit(&au), Err(ParseError::NoVclNal)),
+            "16-bit size fields for 4K sequence header must pass sequence parse (NoVclNal without a picture)"
+        );
+        let parsed_params = parser.params.as_ref().expect("sequence params retained");
+        assert_eq!(
+            (
+                parsed_params.max_frame_width,
+                parsed_params.max_frame_height
+            ),
+            (3840, 2160)
         );
     }
 

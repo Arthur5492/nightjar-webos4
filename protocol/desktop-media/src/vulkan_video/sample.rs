@@ -744,6 +744,87 @@ impl SampleGpu for VkQueue<'_> {
             result
         }
     }
+
+    fn swap(&mut self, acquire_slot: usize, release_slot: usize) -> Result<(), String> {
+        let old_frame = self.slots[release_slot].frame;
+        if old_frame.is_null() {
+            return Err("the picture to release was never acquired".into());
+        }
+        if old_frame == self.incoming {
+            return swap_same_frame(self, acquire_slot, release_slot);
+        }
+        // SAFETY: Both `incoming` and `old_frame` are live frames held by the presenter;
+        // lock in pointer order to avoid any AB-BA inversion.
+        unsafe {
+            let (first, second) = if (old_frame as usize) < (self.incoming as usize) {
+                (old_frame, self.incoming)
+            } else {
+                (self.incoming, old_frame)
+            };
+            (self.lock_frame)(self.frames, first);
+            (self.lock_frame)(self.frames, second);
+            let incoming = frame_now(self.incoming);
+            let mut old = frame_fields(old_frame);
+            let old_snapshot = frame_now(old_frame);
+            let incoming_sources = vk_video_sources(incoming.img[1] != vk::Image::null());
+            let old_sources = vk_video_sources(old_snapshot.img[1] != vk::Image::null());
+            let barriers = vk_swap_barriers(&incoming, self.family, &old_snapshot);
+            let waits: Vec<_> = (0..incoming_sources)
+                .map(|index| {
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(incoming.sem[index])
+                        .value(incoming.sem_value[index])
+                        .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                })
+                .collect();
+            let signals: Vec<_> = (0..old_sources)
+                .map(|index| {
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(old_snapshot.sem[index])
+                        .value(old_snapshot.sem_value[index] + 1)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                })
+                .collect();
+            let result = submit_barriers(
+                self.device,
+                self.queue,
+                self.lock,
+                self.slots[release_slot].release,
+                &barriers,
+                BarrierSubmit {
+                    waits: &waits,
+                    signals: &signals,
+                    fence: self.slots[release_slot].fence,
+                },
+            );
+            if result.is_ok() {
+                for index in 0..old_sources {
+                    old.sem_value[index] += 1;
+                    old.layout[index] = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                    old.access.set(index, vk::AccessFlags::empty());
+                }
+                self.slots[acquire_slot].frame = self.incoming;
+            }
+            (self.unlock_frame)(self.frames, second);
+            (self.unlock_frame)(self.frames, first);
+            self.slots[release_slot].frame = ptr::null_mut();
+            result
+        }
+    }
+}
+
+/// Builds the combined acquire (`incoming`) + release (`old`) barrier slice for `VkQueue::swap`.
+fn vk_swap_barriers(
+    incoming: &FrameNow,
+    family: u32,
+    old: &FrameNow,
+) -> Vec<vk::ImageMemoryBarrier2<'static>> {
+    let incoming_sources = vk_video_sources(incoming.img[1] != vk::Image::null());
+    let old_sources = vk_video_sources(old.img[1] != vk::Image::null());
+    (0..incoming_sources)
+        .map(|index| vk_sampled_acquire(incoming, index, family))
+        .chain((0..old_sources).map(|index| vk_sampled_release(old.img[index])))
+        .collect()
 }
 
 /// The barrier that hands a native Vulkan picture's output image to the renderer for
@@ -879,6 +960,48 @@ impl SampleGpu for NativeQueue<'_> {
                 },
             )
         }
+    }
+
+    fn swap(&mut self, acquire_slot: usize, release_slot: usize) -> Result<(), String> {
+        let Some(incoming) = self.incoming else {
+            return Err("the native picture to acquire was not given".into());
+        };
+        let Some(old) = self.slots[release_slot].native_picture else {
+            return Err("the picture to release was never acquired".into());
+        };
+        if old.image == incoming.image {
+            return swap_same_frame(self, acquire_slot, release_slot);
+        }
+        let acq_families =
+            native_vk_barrier_families(incoming.sharing_mode, incoming.queue_family, self.family);
+        let rel_families =
+            native_vk_barrier_families(old.sharing_mode, old.queue_family, self.family);
+        let barriers =
+            sample_state::native_swap_barriers(incoming.image, acq_families, old.image, rel_families);
+        let waits = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(incoming.semaphore)
+            .value(incoming.value)
+            .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)];
+        // SAFETY: Both `incoming` and `old` are live leased pictures whose `OutputLease`s stay
+        // alive inside `Sampled<Arc<OutputLease>>` until `wait(release_slot)` finishes.
+        let result = unsafe {
+            submit_barriers(
+                self.device,
+                self.queue,
+                self.lock,
+                self.slots[release_slot].release,
+                &barriers,
+                BarrierSubmit {
+                    waits: &waits,
+                    signals: &[],
+                    fence: self.slots[release_slot].fence,
+                },
+            )
+        };
+        if result.is_ok() {
+            self.slots[acquire_slot].native_picture = Some(incoming);
+        }
+        result
     }
 }
 
@@ -2096,5 +2219,52 @@ impl Planes {
         // released by `release_wrapped`, so dropping the entries now drops their
         // leases strictly after the SDL textures wrapping their images.
         drop(native_wrapped);
+    }
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::*;
+
+    fn zero_frame_now(image: vk::Image) -> FrameNow {
+        let mut img = [vk::Image::null(); 8];
+        img[0] = image;
+        FrameNow {
+            img,
+            mem: [vk::DeviceMemory::null(); 8],
+            access: [vk::AccessFlags2::empty(); 8],
+            layout: [vk::ImageLayout::UNDEFINED; 8],
+            sem: [vk::Semaphore::null(); 8],
+            sem_value: [0; 8],
+            queue_family: [0; 8],
+            internal: ptr::null_mut(),
+        }
+    }
+
+    #[test]
+    fn vk_swap_barriers_combine_acquire_and_release() {
+        let mut incoming = zero_frame_now(vk::Image::from_raw(0x111));
+        incoming.layout[0] = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        incoming.queue_family[0] = vk::QUEUE_FAMILY_IGNORED;
+        incoming.access[0] = vk::AccessFlags2::TRANSFER_READ;
+
+        let old = zero_frame_now(vk::Image::from_raw(0x222));
+
+        let barriers = vk_swap_barriers(&incoming, 0, &old);
+        assert_eq!(barriers.len(), 2);
+        assert_eq!(barriers[0].image, vk::Image::from_raw(0x111));
+        assert_eq!(
+            barriers[0].new_layout.as_raw(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw()
+        );
+        assert_eq!(barriers[1].image, vk::Image::from_raw(0x222));
+        assert_eq!(
+            barriers[1].old_layout.as_raw(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw()
+        );
+        assert_eq!(
+            barriers[1].new_layout.as_raw(),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw()
+        );
     }
 }

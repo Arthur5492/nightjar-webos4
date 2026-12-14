@@ -105,14 +105,15 @@ use super::types::{
 use super::vk_decode::{
     BitstreamSink, DECODE_RING_DEPTH, DecodeRingSlot, DecodedPicture, DeviceGuard, DeviceOwnership,
     FreeList, MappedSlice, OpenSource, OutputLease, OutputMode, PictureSlot, Probe, RingTracker,
-    SemaphoreGuard, SharedDevice, SlotPool, ValidationDiagnostic, VkDecodeError, WAIT,
-    align_up_usize, annex_b_slices_len, color_range, copy_queue_family, describe_component_mapping,
-    destroy_instance_with_validation, dpb_format_features_ok, find_memory_type,
-    format_optimal_features, layered_dpb_required, make_bitstream_buffer, make_decode_ring,
-    next_session_generation, output_format_features_ok, output_usage_with_storage,
-    padded_bitstream_size, plane0_bytes_per_sample, plane0_staging_format, probe_device_general,
-    probe_formats_for_profile, query_output_sharing_families, readback_post_copy_barrier,
-    readback_pre_copy_barrier, vk_validation_extension_listed,
+    SemaphoreGuard, SessionOpenGuard, SessionOpenParts, SharedDevice, SlotPool,
+    ValidationDiagnostic, VkDecodeError, WAIT, align_up_usize, annex_b_slices_len, color_range,
+    copy_queue_family, describe_component_mapping, destroy_instance_with_validation,
+    dpb_format_features_ok, find_memory_type, format_optimal_features, layered_dpb_required,
+    make_bitstream_buffer, make_decode_ring, next_session_generation, output_format_features_ok,
+    output_usage_with_storage, padded_bitstream_size, plane0_bytes_per_sample,
+    plane0_staging_format, probe_device_general, probe_formats_for_profile,
+    query_output_sharing_families, readback_post_copy_barrier, readback_pre_copy_barrier,
+    vk_validation_extension_listed,
 };
 
 /// Device extensions an owned HEVC session is created with.
@@ -3045,9 +3046,6 @@ impl Session {
                 session_memory.push(memory);
             }
             if let Some(result) = bind_failed {
-                for memory in session_memory {
-                    device.free_memory(memory, None);
-                }
                 (video_queue.destroy_video_session_parameters_khr)(
                     device.handle(),
                     session_parameters,
@@ -3058,214 +3056,110 @@ impl Session {
                     video_session,
                     ptr::null(),
                 );
+                for memory in session_memory {
+                    device.free_memory(memory, None);
+                }
                 drop(device_guard);
                 return Err(VkHevcDecodeError::Vulkan(result));
             }
-            // Timeline semaphore, command pools, fence. Every failure below
-            // destroys what exists so far in reverse creation order and drops
-            // the device guard last, so nothing leaks on a `?`-style return.
+            // Timeline semaphore, command pools, fence, bitstream buffer.
+            // `open_guard` is declared after `device_guard` with `owned = false`, so
+            // any early error destroys session handles in reverse creation order first
+            // and drops `device_guard` last.
+            let mut open_guard = SessionOpenGuard::new(
+                &device,
+                &video_queue,
+                &instance,
+                None,
+                false,
+                video_session,
+                session_parameters,
+                session_memory,
+            );
             let mut type_info =
                 vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-            let semaphore = match device.create_semaphore(
-                &vk::SemaphoreCreateInfo::default().push_next(&mut type_info),
-                None,
-            ) {
-                Ok(semaphore) => semaphore,
-                Err(e) => {
-                    for memory in session_memory {
-                        device.free_memory(memory, None);
-                    }
-                    (video_queue.destroy_video_session_parameters_khr)(
-                        device.handle(),
-                        session_parameters,
-                        ptr::null(),
-                    );
-                    (video_queue.destroy_video_session_khr)(
-                        device.handle(),
-                        video_session,
-                        ptr::null(),
-                    );
-                    drop(device_guard);
-                    return Err(VkHevcDecodeError::Vulkan(e));
-                }
-            };
-            let pool = match device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(queue_family)
-                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                None,
-            ) {
-                Ok(pool) => pool,
-                Err(e) => {
-                    device.destroy_semaphore(semaphore, None);
-                    for memory in session_memory {
-                        device.free_memory(memory, None);
-                    }
-                    (video_queue.destroy_video_session_parameters_khr)(
-                        device.handle(),
-                        session_parameters,
-                        ptr::null(),
-                    );
-                    (video_queue.destroy_video_session_khr)(
-                        device.handle(),
-                        video_session,
-                        ptr::null(),
-                    );
-                    drop(device_guard);
-                    return Err(VkHevcDecodeError::Vulkan(e));
-                }
-            };
-            let commands = match device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            ) {
-                Ok(buffers) => buffers[0],
-                Err(e) => {
-                    device.destroy_command_pool(pool, None);
-                    device.destroy_semaphore(semaphore, None);
-                    for memory in session_memory {
-                        device.free_memory(memory, None);
-                    }
-                    (video_queue.destroy_video_session_parameters_khr)(
-                        device.handle(),
-                        session_parameters,
-                        ptr::null(),
-                    );
-                    (video_queue.destroy_video_session_khr)(
-                        device.handle(),
-                        video_session,
-                        ptr::null(),
-                    );
-                    drop(device_guard);
-                    return Err(VkHevcDecodeError::Vulkan(e));
-                }
-            };
+            let semaphore = device
+                .create_semaphore(
+                    &vk::SemaphoreCreateInfo::default().push_next(&mut type_info),
+                    None,
+                )
+                .map_err(VkHevcDecodeError::Vulkan)?;
+            open_guard.record_semaphore(semaphore);
+            let pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(queue_family)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )
+                .map_err(VkHevcDecodeError::Vulkan)?;
+            open_guard.record_pool(pool);
+            let commands = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(VkHevcDecodeError::Vulkan)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    VkHevcDecodeError::Unsupported(
+                        "the driver allocated no command buffer for the decode pool".into(),
+                    )
+                })?;
+            open_guard.record_commands(commands);
             let copy_pool = if copy_family == queue_family {
                 pool
             } else {
-                match device.create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(copy_family)
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                    None,
-                ) {
-                    Ok(copy_pool) => copy_pool,
-                    Err(e) => {
-                        device.free_command_buffers(pool, &[commands]);
-                        device.destroy_command_pool(pool, None);
-                        device.destroy_semaphore(semaphore, None);
-                        for memory in session_memory {
-                            device.free_memory(memory, None);
-                        }
-                        (video_queue.destroy_video_session_parameters_khr)(
-                            device.handle(),
-                            session_parameters,
-                            ptr::null(),
-                        );
-                        (video_queue.destroy_video_session_khr)(
-                            device.handle(),
-                            video_session,
-                            ptr::null(),
-                        );
-                        drop(device_guard);
-                        return Err(VkHevcDecodeError::Vulkan(e));
-                    }
-                }
+                device
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(copy_family)
+                            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                        None,
+                    )
+                    .map_err(VkHevcDecodeError::Vulkan)?
             };
-            let copy_commands = match device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(copy_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            ) {
-                Ok(buffers) => buffers[0],
-                Err(e) => {
-                    device.free_command_buffers(pool, &[commands]);
-                    if copy_pool != pool {
-                        device.destroy_command_pool(copy_pool, None);
-                    }
-                    device.destroy_command_pool(pool, None);
-                    device.destroy_semaphore(semaphore, None);
-                    for memory in session_memory {
-                        device.free_memory(memory, None);
-                    }
-                    (video_queue.destroy_video_session_parameters_khr)(
-                        device.handle(),
-                        session_parameters,
-                        ptr::null(),
-                    );
-                    (video_queue.destroy_video_session_khr)(
-                        device.handle(),
-                        video_session,
-                        ptr::null(),
-                    );
-                    drop(device_guard);
-                    return Err(VkHevcDecodeError::Vulkan(e));
-                }
-            };
-            let fence = match device.create_fence(&vk::FenceCreateInfo::default(), None) {
-                Ok(fence) => fence,
-                Err(e) => {
-                    if copy_pool != pool {
-                        device.free_command_buffers(copy_pool, &[copy_commands]);
-                        device.destroy_command_pool(copy_pool, None);
-                    } else {
-                        device.free_command_buffers(pool, &[copy_commands]);
-                    }
-                    device.free_command_buffers(pool, &[commands]);
-                    device.destroy_command_pool(pool, None);
-                    device.destroy_semaphore(semaphore, None);
-                    for memory in session_memory {
-                        device.free_memory(memory, None);
-                    }
-                    (video_queue.destroy_video_session_parameters_khr)(
-                        device.handle(),
-                        session_parameters,
-                        ptr::null(),
-                    );
-                    (video_queue.destroy_video_session_khr)(
-                        device.handle(),
-                        video_session,
-                        ptr::null(),
-                    );
-                    drop(device_guard);
-                    return Err(VkHevcDecodeError::Vulkan(e));
-                }
-            };
+            open_guard.record_copy_pool(copy_pool);
+            let copy_commands = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(copy_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(VkHevcDecodeError::Vulkan)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    VkHevcDecodeError::Unsupported(
+                        "the driver allocated no command buffer for the copy pool".into(),
+                    )
+                })?;
+            open_guard.record_copy_commands(copy_commands);
+            let fence = device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(VkHevcDecodeError::Vulkan)?;
+            open_guard.record_fence(fence);
             // Bitstream staging buffer (host-visible; packed AU slices land here).
             let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
-                match make_bitstream_buffer(&device, &mem_props, bitstream_capacity) {
-                    Ok(buffer) => buffer,
-                    Err(e) => {
-                        device.destroy_fence(fence, None);
-                        if copy_pool != pool {
-                            device.free_command_buffers(copy_pool, &[copy_commands]);
-                            device.destroy_command_pool(copy_pool, None);
-                        } else {
-                            device.free_command_buffers(pool, &[copy_commands]);
-                        }
-                        device.free_command_buffers(pool, &[commands]);
-                        device.destroy_command_pool(pool, None);
-                        device.destroy_semaphore(semaphore, None);
-                        for memory in session_memory {
-                            device.free_memory(memory, None);
-                        }
-                        (video_queue.destroy_video_session_parameters_khr)(
-                            device.handle(),
-                            session_parameters,
-                            ptr::null(),
-                        );
-                        (video_queue.destroy_video_session_khr)(
-                            device.handle(),
-                            video_session,
-                            ptr::null(),
-                        );
-                        drop(device_guard);
-                        return Err(e.into());
-                    }
-                };
+                make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
+            open_guard.record_bitstream(bitstream_buffer, bitstream_memory, bitstream_mapped);
+            let SessionOpenParts {
+                session_memory,
+                semaphore,
+                pool,
+                commands,
+                copy_pool,
+                copy_commands,
+                fence,
+                bitstream_buffer,
+                bitstream_memory,
+                bitstream_mapped,
+                ..
+            } = open_guard.disarm();
             // Ownership transfer happened at device creation (see the guard
             // above); the session takes that same guard Arc, and output slots
             // share the semaphore guard built from it.
@@ -3641,8 +3535,8 @@ impl Session {
                 }
             };
             if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
-                self.device.free_memory(memory, None);
                 self.device.destroy_image(image, None);
+                self.device.free_memory(memory, None);
                 return Err(VkHevcDecodeError::Vulkan(e));
             }
             // The view states the usage it is bound for: a reference slot's view must
@@ -3664,7 +3558,7 @@ impl Session {
             } else {
                 color_range()
             };
-            let view = self.device.create_image_view(
+            let view = match self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(if layered_view {
@@ -3677,7 +3571,14 @@ impl Session {
                     .subresource_range(view_range)
                     .push_next(&mut view_usage_info),
                 None,
-            )?;
+            ) {
+                Ok(view) => view,
+                Err(e) => {
+                    self.device.destroy_image(image, None);
+                    self.device.free_memory(memory, None);
+                    return Err(VkHevcDecodeError::Vulkan(e));
+                }
+            };
             Ok(PictureSlot {
                 image,
                 memory,
@@ -4395,13 +4296,6 @@ impl Session {
                 cleanup(&self.device, staging, Some(memory));
                 return Err(VkHevcDecodeError::Vulkan(e));
             }
-            let plane0 = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::PLANE_0,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
             let barrier = |img: vk::Image,
                            range: vk::ImageSubresourceRange,
                            src_stage: vk::PipelineStageFlags2,
@@ -4499,7 +4393,7 @@ impl Session {
             // with `QUEUE_FAMILY_IGNORED` and queue-valid stage/access masks (never
             // submitting `VIDEO_DECODE_KHR` on a non-decode copy queue).
             let pre_barriers = [
-                readback_pre_copy_barrier(image, plane0, same_family),
+                readback_pre_copy_barrier(image, color_range(), same_family),
                 staging_barrier(
                     vk::ImageLayout::UNDEFINED,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -4512,7 +4406,11 @@ impl Session {
                 Some(copy),
             ) {
                 Ok(()) => {
-                    let post_barriers = [readback_post_copy_barrier(image, plane0, same_family)];
+                    let post_barriers = [readback_post_copy_barrier(
+                        image,
+                        color_range(),
+                        same_family,
+                    )];
                     run(self.copy_commands, self.copy_queue, &post_barriers, None)
                 }
                 Err(e) => Err(e),

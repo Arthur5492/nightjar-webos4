@@ -17,8 +17,55 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct AutoWakeState {
+    stop: bool,
+    wake: bool,
+}
+
+/// Drops with [`Panel`] to signal `usb-auto` to exit, and wakes a parked thread when the user
+/// adds an automatic entry after the list had emptied.
+pub(super) struct AutoHandle {
+    state: Arc<(Mutex<AutoWakeState>, Condvar)>,
+}
+
+impl AutoHandle {
+    pub(super) fn pair() -> (Self, Arc<(Mutex<AutoWakeState>, Condvar)>) {
+        let state = Arc::new((Mutex::new(AutoWakeState::default()), Condvar::new()));
+        (Self { state: Arc::clone(&state) }, state)
+    }
+
+    pub(super) fn wake(&self) {
+        let (lock, cv) = &*self.state;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).wake = true;
+        cv.notify_one();
+    }
+
+    /// Parks indefinitely until either woken by [`wake`] (`true`) or dropped (`false`).
+    pub(super) fn park_until_woken_or_stopped(state: &(Mutex<AutoWakeState>, Condvar)) -> bool {
+        let (lock, cv) = state;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = cv
+            .wait_while(guard, |st| !st.stop && !st.wake)
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.stop {
+            return false;
+        }
+        guard.wake = false;
+        true
+    }
+}
+
+impl Drop for AutoHandle {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).stop = true;
+        cv.notify_one();
+    }
+}
 
 use super::{attach_tracked, list_with, Local, Panel, Route};
 use crate::strings::trf;
@@ -224,7 +271,13 @@ impl Panel {
             if on { auto.push(key); } else { auto.retain(|k| *k != key); }
         }
         self.auto_changed = true;
-        if on { self.start_auto(); }
+        if on {
+            if let Some(handle) = &self.auto_thread {
+                handle.wake();
+            } else {
+                self.start_auto();
+            }
+        }
     }
 
     /// Adds `local` to the ignore list ("Never offer") or restores it. Ignoring removes it from
@@ -270,7 +323,7 @@ impl Panel {
     /// Starts the thread that attaches the automatic list's devices, while the list has any.
     pub(super) fn start_auto(&mut self) {
         if self.auto_thread.is_some() || self.auto().is_empty() { return; }
-        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let (stop, wake_state) = AutoHandle::pair();
         let (forwarder, opening, auto, ignored, quiet, owner) = (
             self.forwarder.clone(),
             self.opening.clone(),
@@ -282,8 +335,18 @@ impl Panel {
         let spawned = std::thread::Builder::new().name("usb-auto".into()).spawn(move || {
             let mut tried = HashMap::new();
             let mut context: Option<rusb::Context> = None;
+            let is_stopped = || wake_state.0.lock().unwrap_or_else(PoisonError::into_inner).stop;
             loop {
+                if is_stopped() || forwarder.is_ended() {
+                    return;
+                }
                 let wanted = auto.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                if wanted.is_empty() {
+                    if !AutoHandle::park_until_woken_or_stopped(&wake_state) {
+                        return;
+                    }
+                    continue;
+                }
                 let hidden = ignored.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 let hushed = quiet.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 if context.is_none() {
@@ -300,10 +363,7 @@ impl Panel {
                             let busy = |busid: &str| {
                                 opening.lock().unwrap_or_else(PoisonError::into_inner).busids.iter().any(|b| b == busid) || attached(busid)
                             };
-                            let stream_ended = || {
-                                !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
-                                    || forwarder.is_ended()
-                            };
+                            let stream_ended = || is_stopped() || forwarder.is_ended();
                             if stream_ended() {
                                 return;
                             }
@@ -356,8 +416,18 @@ impl Panel {
                         }
                     }
                 }
-                // The channel closes with the panel: the stream ended.
-                if !matches!(stopped.recv_timeout(AUTO_POLL), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) { return; }
+                let (lock, cv) = &*wake_state;
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if !guard.stop && !guard.wake {
+                    let (g, _) = cv
+                        .wait_timeout(guard, AUTO_POLL)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard = g;
+                }
+                if guard.stop {
+                    return;
+                }
+                guard.wake = false;
             }
         });
         match spawned {
