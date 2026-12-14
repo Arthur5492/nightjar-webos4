@@ -149,7 +149,7 @@ pub(super) enum RebuildKind {
 /// reconfigures at every IDR (resolution/format switching at each keyframe)
 /// is served by rebuilds that succeed — capping successes would re-break
 /// exactly that stream. The rebuild count is kept for the log line instead.
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+#[allow(dead_code)]
 pub(super) fn rebuild_decision(kind: RebuildKind, is_keyframe: bool) -> bool {
     kind == RebuildKind::ParameterChange && is_keyframe
 }
@@ -1893,10 +1893,8 @@ mod cleanup_tests {
 
 #[cfg(test)]
 mod rung_frame_failed_tests {
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     use super::*;
 
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     fn rung_setup() -> VideoSetup {
         VideoSetup {
             format: nightjar_core::sdp::VIDEO_FORMAT_H264,
