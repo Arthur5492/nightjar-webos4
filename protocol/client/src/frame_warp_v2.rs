@@ -63,13 +63,35 @@ const GYRO: u8 = 2;
 /// meta names by its tag ([`V2::find`]).
 const MATCH_REACH: u32 = 256;
 
+/// Active upward smoothstep release state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rise {
+    from: f32,
+    to: f32,
+    elapsed_us: f64,
+}
+
+fn smoothstep(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn inv_smoothstep(s: f64) -> f64 {
+    if s <= 0.0 {
+        0.0
+    } else if s >= 1.0 {
+        1.0
+    } else {
+        0.5 - ((1.0 - 2.0 * s).clamp(-1.0, 1.0).asin() / 3.0).sin()
+    }
+}
+
 /// The confidence envelope (see the module documentation).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Envelope {
     value: f32,
     at_us: Option<u64>,
-    /// While rising: where the rise started, toward what and when.
-    rise: Option<(f32, f32, u64)>,
+    /// While rising: where the rise started, toward what, and how far along it is.
+    rise: Option<Rise>,
 }
 
 impl Default for Envelope {
@@ -104,17 +126,43 @@ impl Envelope {
                 self.value = target;
             }
         } else if target > self.value {
-            let (from, to, start) = match self.rise {
-                Some(rise) if rise.1 == target => rise,
-                _ => (self.value, target, now_us),
+            let Some(mut rise) = self.rise else {
+                self.rise = Some(Rise {
+                    from: self.value,
+                    to: target,
+                    elapsed_us: 0.0,
+                });
+                return self.value;
             };
-            self.rise = Some((from, to, start));
-            let t = (now_us.saturating_sub(start) as f32 / CONFIDENCE_RELEASE_US as f32).min(1.0);
-            self.value = from + (to - from) * t * t * (3.0 - 2.0 * t);
-            if t >= 1.0 {
-                self.value = to;
-                self.rise = None;
+            if rise.to != target {
+                if target > rise.from {
+                    let s = (f64::from(self.value) - f64::from(rise.from))
+                        / (f64::from(target) - f64::from(rise.from));
+                    rise.elapsed_us =
+                        inv_smoothstep(s.clamp(0.0, 1.0)) * CONFIDENCE_RELEASE_US as f64;
+                    rise.to = target;
+                } else {
+                    rise = Rise {
+                        from: self.value,
+                        to: target,
+                        elapsed_us: 0.0,
+                    };
+                }
             }
+            rise.elapsed_us =
+                (rise.elapsed_us + elapsed as f64).min(CONFIDENCE_RELEASE_US as f64);
+            let t = (rise.elapsed_us / CONFIDENCE_RELEASE_US as f64).min(1.0);
+            let span = f64::from(rise.to) - f64::from(rise.from);
+            let next = (f64::from(rise.from) + span * smoothstep(t)) as f32;
+            self.value = next.clamp(self.value, rise.to);
+            if t >= 1.0 {
+                self.value = rise.to;
+                self.rise = None;
+            } else {
+                self.rise = Some(rise);
+            }
+        } else {
+            self.rise = None;
         }
         self.value
     }

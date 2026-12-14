@@ -130,6 +130,17 @@ impl AudioReceiver {
         self.queue.set_timestamp_step(step);
     }
 
+    /// Sets the true packet duration in microseconds (for Hi-Res PCM streams where packet
+    /// durations are sub-millisecond or non-integer ms) so FEC recovery wait budgets and the
+    /// initial backlog drop window match the stream's true cadence.
+    pub fn set_packet_duration_us(&mut self, duration_us: u32) {
+        let duration_us = duration_us.max(1);
+        self.queue.set_packet_duration_us(duration_us);
+        if !self.received_data {
+            self.packets_to_drop = (INITIAL_DROP_MS * 1000) / duration_us;
+        }
+    }
+
     /// An AC3 or E-AC3 stream: `receive` hands on whole frames, put together from their
     /// chunks, and [`AudioOutput::Lost`] once per frame lost.
     pub fn assemble_frames(&mut self) {

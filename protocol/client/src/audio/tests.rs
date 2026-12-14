@@ -442,3 +442,65 @@ fn startup_join_at_0xfffc_delivers_block_zero_without_dropping_it() {
         assert_eq!(out.as_deref(), Some(&[i as u8 + 1; 40][..]));
     }
 }
+
+#[test]
+fn hires_pcm_packet_duration_us_scales_fec_wait_and_initial_drop() {
+    // 176.4 kHz 24-bit stereo: 200 samples = 1134 us/packet (wait_us = 4 * 1134 + 10_000 = 14_536 us).
+    // With legacy 5 ms it used to stall 30_000 us before giving up on a missing shard.
+    let mut rx_fast = AudioReceiver::new(AudioConfig {
+        packet_duration_ms: 1,
+        encryption: None,
+    });
+    rx_fast.set_packet_duration_us(1134);
+    assert_eq!(rx_fast.packets_to_drop, 500_000 / 1134);
+    rx_fast.packets_to_drop = 0;
+    // Sync on block 1 (seq 4..=7), deliver late OOS seq 1, then block 2 missing seq 10 + block 3.
+    let fast_failures = fec_failures_at(
+        &mut rx_fast,
+        &[
+            (0, 0),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (1, 1),
+            (8, 10),
+            (9, 10),
+            (11, 10),
+            (12, 20),
+            (13, 24),
+            (14, 25),
+        ],
+    );
+    // At 24 ms (14 ms after block 2 started at 10 ms), still within 14_536 us; at 25 ms (15 ms), fails.
+    assert_eq!(fast_failures[9..], [0, 0, 1]);
+
+    // 44.1 kHz 16-bit stereo: 300 samples = 6803 us/packet (wait_us = 4 * 6803 + 10_000 = 37_212 us).
+    // With legacy 5 ms (30_000 us) it gave up prematurely at 31 ms while block 2 was still arriving.
+    let mut rx_slow = AudioReceiver::new(AudioConfig {
+        packet_duration_ms: 7,
+        encryption: None,
+    });
+    rx_slow.set_packet_duration_us(6803);
+    assert_eq!(rx_slow.packets_to_drop, 500_000 / 6803);
+    rx_slow.packets_to_drop = 0;
+    let slow_failures = fec_failures_at(
+        &mut rx_slow,
+        &[
+            (0, 0),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (1, 1),
+            (8, 10),
+            (9, 10),
+            (11, 10),
+            (12, 41),
+            (13, 47),
+            (14, 48),
+        ],
+    );
+    // At 47 ms (37 ms after 10 ms), still waits (< 37_212 us); at 48 ms (38 ms > 37_212 us), gives up.
+    assert_eq!(slow_failures[9..], [0, 0, 1]);
+}

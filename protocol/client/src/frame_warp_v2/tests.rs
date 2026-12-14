@@ -660,3 +660,63 @@ fn tilted_gyro_yaw_produces_zero_in_plane_roll_in_predictor() {
         diag_tilted.v2
     );
 }
+
+#[test]
+fn the_envelope_advances_smoothly_across_ramping_targets() {
+    let mut e = Envelope::default();
+    e.update(0.0, 0);
+    e.update(0.0, 1_000 * MS);
+    assert_eq!(e.value(), 0.0);
+
+    // Host camera_confidence ramps upward frame-by-frame over 180 ms (as WarmPrior / ColdAcquiring does):
+    // the envelope must advance smoothly rather than resetting t=0 on every target step.
+    let start = 1_000 * MS;
+    let mut prev = 0.0;
+    for step in 0..=18 {
+        let now = start + step * 16 * MS;
+        let target = (step as f32 / 11.0).min(1.0);
+        let next = e.update(target, now);
+        assert!(
+            next >= prev,
+            "envelope regressed at step {step}: {next} < {prev}"
+        );
+        assert!(
+            next <= target + 1e-5,
+            "envelope overshot target {target} at step {step}: {next}"
+        );
+        prev = next;
+    }
+    assert!(
+        prev > 0.6,
+        "envelope stayed pinned near floor during ramp: {prev}"
+    );
+    let settled = e.update(1.0, start + 500 * MS);
+    assert_eq!(settled, 1.0);
+
+    // Mid-rise target jump (0.2 -> 1.0) must not snap instantaneously when almost at 0.2.
+    let mut jump = Envelope::default();
+    jump.update(0.0, 0);
+    jump.update(0.0, 1_000 * MS);
+    jump.update(0.2, 1_000 * MS);
+    let before = jump.update(0.2, 1_170 * MS);
+    assert!(before > 0.19 && before <= 0.2, "{before}");
+    let at_jump = jump.update(1.0, 1_175 * MS);
+    assert!(
+        at_jump >= before && at_jump < 0.35,
+        "target jump must continue smoothly instead of snapping to 1.0: before={before} after={at_jump}"
+    );
+    assert_eq!(jump.update(1.0, 1_500 * MS), 1.0);
+
+    // Target dropping slightly while still above current value must continue rising monotonically.
+    let mut trim = Envelope::default();
+    trim.update(0.0, 0);
+    trim.update(0.0, 1_000 * MS);
+    trim.update(0.8, 1_000 * MS);
+    let mid = trim.update(0.8, 1_090 * MS);
+    let trimmed = trim.update(0.5, 1_106 * MS);
+    assert!(
+        trimmed >= mid && trimmed <= 0.5,
+        "trimmed rise dipped or overshot: mid={mid} trimmed={trimmed}"
+    );
+    assert_eq!(trim.update(0.5, 1_500 * MS), 0.5);
+}
