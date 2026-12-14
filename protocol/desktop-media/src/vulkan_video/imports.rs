@@ -219,7 +219,7 @@ impl ImportDevice {
                 let fence = device
                     .create_fence(&vk::FenceCreateInfo::default(), None)
                     .map_err(|e| format!("a fence for the import's map-time transition cannot be created ({e})"))?;
-                let barrier = super::sample_state::import_map_transition(image);
+                let barrier = super::sample_state::import_map_transition(image, self.family);
                 let recorded = (|| -> Result<(), String> {
                     device
                         .begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))

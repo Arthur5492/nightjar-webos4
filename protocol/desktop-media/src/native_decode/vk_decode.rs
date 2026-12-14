@@ -922,6 +922,26 @@ impl OutputLease {
         self.queue_family
     }
 
+    /// The Vulkan sharing mode the leased output image was created with
+    /// (`CONCURRENT` when decode and consumer queue families differ, `EXCLUSIVE`
+    /// when every consumer shares the decode family).
+    pub fn sharing_mode(&self) -> vk::SharingMode {
+        self.slot
+            .as_ref()
+            .map_or(vk::SharingMode::EXCLUSIVE, |slot| slot.sharing_mode)
+    }
+
+    /// Whether `queue_family` may access the leased output image without a
+    /// queue-family ownership transfer: either it is the producing decode family,
+    /// or the image was created `CONCURRENT` listing `queue_family`.
+    pub fn shared_with(&self, queue_family: u32) -> bool {
+        self.queue_family == queue_family
+            || self.slot.as_ref().is_some_and(|slot| {
+                slot.sharing_mode == vk::SharingMode::CONCURRENT
+                    && slot.shared_families.contains(&queue_family)
+            })
+    }
+
     /// The whole-picture format of the leased image.
     pub fn format(&self) -> vk::Format {
         self.format
@@ -1422,6 +1442,8 @@ pub struct PictureSlot {
     pub(super) view: vk::ImageView,
     pub(super) semaphore_guard: Option<Arc<SemaphoreGuard>>,
     pub(super) device_guard: Arc<DeviceGuard>,
+    pub(super) sharing_mode: vk::SharingMode,
+    pub(super) shared_families: Arc<[u32]>,
 }
 
 impl Drop for PictureSlot {
@@ -2825,6 +2847,7 @@ impl Session {
             vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
         // SAFETY: handles made by this session; the transition is fenced and waited here.
         unsafe {
+            let empty_families: Arc<[u32]> = Arc::from([]);
             let mut dpb_images = Vec::new();
             if self.layered_dpb && self.mode == OutputMode::Distinct {
                 // Layered DPB (FFmpeg `libavcodec/vulkan_decode.c:1410-1411,1415-1464`
@@ -2839,6 +2862,8 @@ impl Session {
                     dpb_view_usage,
                     self.dpb_component_mapping,
                     self.layered_array_layers,
+                    vk::SharingMode::EXCLUSIVE,
+                    &empty_families,
                     mem_props,
                     profile,
                     None,
@@ -2852,6 +2877,8 @@ impl Session {
                         dpb_view_usage,
                         self.dpb_component_mapping,
                         1,
+                        vk::SharingMode::EXCLUSIVE,
+                        &empty_families,
                         mem_props,
                         profile,
                         None,
@@ -2861,6 +2888,20 @@ impl Session {
             self.dpb_images = dpb_images;
             let mut output_handles: Vec<vk::Image> = Vec::new();
             if self.mode == OutputMode::Distinct {
+                // Distinct output images are consumed on the presenter/copy queue
+                // family (which typically differs from the dedicated decode family
+                // on RADV, ANV and NVIDIA). Create them CONCURRENT over the unique
+                // decode + copy + graphics families when > 1 family exists (as
+                // FFmpeg's `hwcontext_vulkan.c` does), avoiding invalid one-sided
+                // QFOT barriers and keeping AV1 `show_existing_frame` and dropped
+                // frames spec-valid.
+                let (output_sharing_mode, output_families_vec) = query_output_sharing_families(
+                    &self.instance,
+                    self.physical_device,
+                    self.queue_family,
+                    self.copy_family,
+                );
+                let output_families: Arc<[u32]> = Arc::from(output_families_vec);
                 // Slots + 2: the presenter holds the shown frame while the next decodes, so
                 // the output ring must outnumber the DPB (which stays session-owned).
                 // Output slots enter the shared pool owning their image and the session
@@ -2875,6 +2916,8 @@ impl Session {
                         vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
                         self.output_component_mapping,
                         1,
+                        output_sharing_mode,
+                        &output_families,
                         mem_props,
                         profile,
                         Some(Arc::clone(&self.semaphore_guard)),
@@ -2988,6 +3031,8 @@ impl Session {
         view_usage: vk::ImageUsageFlags,
         component_mapping: vk::ComponentMapping,
         array_layers: u32,
+        sharing_mode: vk::SharingMode,
+        shared_families: &Arc<[u32]>,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         profile: &vk::VideoProfileInfoKHR<'_>,
         semaphore_guard: Option<Arc<SemaphoreGuard>>,
@@ -2996,6 +3041,10 @@ impl Session {
             usage.contains(view_usage),
             "a picture view's usage is a subset of its image's"
         );
+        debug_assert!(
+            sharing_mode != vk::SharingMode::CONCURRENT || shared_families.len() > 1,
+            "CONCURRENT images require > 1 unique queue family (VUID-VkImageCreateInfo-sharingMode-00942)"
+        );
         // SAFETY: plain Vulkan calls on this session's device.
         unsafe {
             // Every image used as a video picture must carry the profile it belongs
@@ -3003,7 +3052,7 @@ impl Session {
             // pick their decode paths, and an unprofiled image is undefined there.
             let mut profile_list =
                 vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
-            let info = vk::ImageCreateInfo::default()
+            let mut info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(format)
                 .extent(vk::Extent3D {
@@ -3016,10 +3065,13 @@ impl Session {
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(usage)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .sharing_mode(sharing_mode)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
                 .flags(create_flags)
                 .push_next(&mut profile_list);
+            if sharing_mode == vk::SharingMode::CONCURRENT {
+                info = info.queue_family_indices(shared_families);
+            }
             let image = self.device.create_image(&info, None)?;
             // Requirements recomputed from the image actually created (a
             // layered image's size is whatever the driver returns for its
@@ -3109,6 +3161,8 @@ impl Session {
                 view,
                 semaphore_guard,
                 device_guard: Arc::clone(&self.device_guard),
+                sharing_mode,
+                shared_families: Arc::clone(shared_families),
             })
         }
     }
@@ -3903,100 +3957,30 @@ impl Session {
                     ignored,
                 )
             };
-            let result = if same_family {
-                let barriers = [
-                    barrier(
-                        image,
-                        plane0,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        ignored,
-                        ignored,
-                    ),
-                    staging_barrier(
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    ),
-                ];
-                run(self.copy_commands, self.copy_queue, &barriers, Some(copy))?;
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    ignored,
-                    ignored,
-                )];
-                run(self.copy_commands, self.copy_queue, &barriers, None)
-            } else {
-                // Release on the decode queue, acquire + copy + release on the copy queue,
-                // acquire back on the decode queue; each submit fenced in between.
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.queue_family,
-                    self.copy_family,
-                )];
-                run(self.commands, self.queue, &barriers, None)?;
-                let barriers = [
-                    barrier(
-                        image,
-                        plane0,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        self.queue_family,
-                        self.copy_family,
-                    ),
-                    staging_barrier(
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    ),
-                ];
-                run(self.copy_commands, self.copy_queue, &barriers, Some(copy))?;
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    self.copy_family,
-                    self.queue_family,
-                )];
-                run(self.copy_commands, self.copy_queue, &barriers, None)?;
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    self.copy_family,
-                    self.queue_family,
-                )];
-                run(self.commands, self.queue, &barriers, None)
+            // Output images are CONCURRENT over `[queue_family, copy_family, ...]`
+            // whenever `copy_family != queue_family` (and EXCLUSIVE when they match),
+            // and `drain_ring()` above already fence-waited every decode submit on
+            // the host: both cases transition and copy directly on `self.copy_queue`
+            // with `QUEUE_FAMILY_IGNORED` and queue-valid stage/access masks (never
+            // submitting `VIDEO_DECODE_KHR` on a non-decode copy queue).
+            let pre_barriers = [
+                readback_pre_copy_barrier(image, plane0, same_family),
+                staging_barrier(
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                ),
+            ];
+            let result = match run(
+                self.copy_commands,
+                self.copy_queue,
+                &pre_barriers,
+                Some(copy),
+            ) {
+                Ok(()) => {
+                    let post_barriers = [readback_post_copy_barrier(image, plane0, same_family)];
+                    run(self.copy_commands, self.copy_queue, &post_barriers, None)
+                }
+                Err(e) => Err(e),
             };
             if let Err(e) = result {
                 cleanup(&self.device, staging, Some(memory));
@@ -4038,6 +4022,121 @@ pub(super) fn color_range() -> vk::ImageSubresourceRange {
         base_array_layer: 0,
         layer_count: 1,
     }
+}
+
+/// Computes the Vulkan sharing mode and unique queue-family index list for a distinct
+/// Vulkan Video output image shared between `decode_family` and consumer queue families
+/// (`copy_family` and every physical-device `GRAPHICS` family).
+///
+/// Returns `(SharingMode::CONCURRENT, families)` whenever at least two unique queue
+/// families are present (`VUID-VkImageCreateInfo-sharingMode-00942` / `01420`), or
+/// `(SharingMode::EXCLUSIVE, Vec::new())` when every consumer shares `decode_family`.
+pub(super) fn output_sharing_families(
+    decode_family: u32,
+    copy_family: u32,
+    graphics_families: impl IntoIterator<Item = u32>,
+) -> (vk::SharingMode, Vec<u32>) {
+    let mut families = vec![decode_family];
+    if !families.contains(&copy_family) {
+        families.push(copy_family);
+    }
+    for family in graphics_families {
+        if !families.contains(&family) {
+            families.push(family);
+        }
+    }
+    if families.len() > 1 {
+        (vk::SharingMode::CONCURRENT, families)
+    } else {
+        (vk::SharingMode::EXCLUSIVE, Vec::new())
+    }
+}
+
+/// Queries the physical device's `GRAPHICS` queue families and returns
+/// [`output_sharing_families`] for distinct output images of a session decoding on
+/// `decode_family` with readback/copy family `copy_family`.
+///
+/// # Safety
+/// `physical` must belong to `instance`.
+pub(super) unsafe fn query_output_sharing_families(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    decode_family: u32,
+    copy_family: u32,
+) -> (vk::SharingMode, Vec<u32>) {
+    // SAFETY: Caller guarantees `physical` belongs to `instance`.
+    let qfs = unsafe { queue_families(instance, physical) };
+    let graphics = qfs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &(flags, _, count))| {
+            (count > 0 && flags.contains(vk::QueueFlags::GRAPHICS)).then_some(index as u32)
+        });
+    output_sharing_families(decode_family, copy_family, graphics)
+}
+
+/// Pre-copy barrier recorded on `copy_queue` in `copy_plane0_to_host` (after `drain_ring`
+/// has fence-waited every decode submit on the host). Uses `VK_QUEUE_FAMILY_IGNORED` for
+/// both same-family (`EXCLUSIVE`) and cross-family (`CONCURRENT`) output images, and never
+/// puts `VIDEO_DECODE_KHR` stage/access masks on a non-decode copy queue
+/// (`VUID-vkCmdPipelineBarrier2-srcStageMask-03849` / `03851`).
+pub(super) fn readback_pre_copy_barrier(
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+    same_family: bool,
+) -> vk::ImageMemoryBarrier2<'static> {
+    let (src_stage, src_access) = if same_family {
+        (
+            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+        )
+    } else {
+        (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::NONE,
+        )
+    };
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+        .old_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range)
+}
+
+/// Post-copy restore barrier recorded on `copy_queue` (and fence-waited before returning)
+/// in `copy_plane0_to_host`. Restores `TRANSFER_SRC_OPTIMAL` -> `VIDEO_DECODE_DST_KHR`
+/// with `VK_QUEUE_FAMILY_IGNORED` and never puts `VIDEO_DECODE_KHR` stage/access masks on
+/// a non-decode copy queue (`VUID-vkCmdPipelineBarrier2-dstStageMask-03850`).
+pub(super) fn readback_post_copy_barrier(
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+    same_family: bool,
+) -> vk::ImageMemoryBarrier2<'static> {
+    let (dst_stage, dst_access) = if same_family {
+        (
+            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+        )
+    } else {
+        (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
+    };
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+        .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range)
 }
 
 /// The layout a pooled image enters at session open: DPB images are bound as
@@ -5469,6 +5568,8 @@ mod tests {
                 device_guard: Arc::clone(guard),
             })),
             device_guard: Arc::clone(guard),
+            sharing_mode: vk::SharingMode::EXCLUSIVE,
+            shared_families: Arc::from([]),
         })
     }
 
@@ -5494,6 +5595,170 @@ mod tests {
         );
         let back = pool.take().expect("the returned slot");
         assert!(Arc::ptr_eq(&back, &slot), "the same slot came back");
+    }
+
+    #[test]
+    fn output_sharing_families_uses_concurrent_only_for_distinct_families() {
+        // Single-family device: EXCLUSIVE with no family list (VUID 00942).
+        let (mode, fams) = output_sharing_families(0, 0, [0]);
+        assert_eq!(mode.as_raw(), vk::SharingMode::EXCLUSIVE.as_raw());
+        assert!(fams.is_empty());
+
+        // Typical discrete GPU (decode = 3, copy/graphics = 0): CONCURRENT over [3, 0].
+        let (mode, fams) = output_sharing_families(3, 0, [0]);
+        assert_eq!(mode.as_raw(), vk::SharingMode::CONCURRENT.as_raw());
+        assert_eq!(fams, vec![3, 0]);
+
+        // Transfer-first GPU (decode = 2, copy = 0, graphics = [1, 1, 2]): unique list [2, 0, 1].
+        let (mode, fams) = output_sharing_families(2, 0, [1, 1, 2, 0]);
+        assert_eq!(mode.as_raw(), vk::SharingMode::CONCURRENT.as_raw());
+        assert_eq!(fams, vec![2, 0, 1]);
+    }
+
+    #[test]
+    fn lease_reports_sharing_mode_and_shared_queue_families() {
+        let guard = inert_device_guard(0x5678);
+        let concurrent_slot = Arc::new(PictureSlot {
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+            semaphore_guard: Some(Arc::new(SemaphoreGuard {
+                semaphore: vk::Semaphore::null(),
+                device_guard: Arc::clone(&guard),
+            })),
+            device_guard: Arc::clone(&guard),
+            sharing_mode: vk::SharingMode::CONCURRENT,
+            shared_families: Arc::from([3u32, 0u32]),
+        });
+        let pool = Arc::new(FreeList::new(Vec::new()));
+        let lease = OutputLease::new(
+            concurrent_slot,
+            1,
+            3,
+            PREFERRED_FORMAT,
+            1,
+            Arc::clone(&pool),
+        );
+        assert_eq!(
+            lease.sharing_mode().as_raw(),
+            vk::SharingMode::CONCURRENT.as_raw()
+        );
+        assert!(lease.shared_with(3));
+        assert!(lease.shared_with(0));
+        assert!(!lease.shared_with(1));
+
+        let exclusive_slot = dummy_output_slot(&guard);
+        let exclusive_lease = OutputLease::new(exclusive_slot, 1, 3, PREFERRED_FORMAT, 1, pool);
+        assert_eq!(
+            exclusive_lease.sharing_mode().as_raw(),
+            vk::SharingMode::EXCLUSIVE.as_raw()
+        );
+        assert!(exclusive_lease.shared_with(3));
+        assert!(!exclusive_lease.shared_with(0));
+    }
+
+    #[test]
+    fn readback_barriers_keep_ignored_families_and_valid_queue_stages() {
+        use ash::vk::Handle as _;
+        let image = vk::Image::from_raw(0x99);
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::PLANE_0,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+
+        // Cross-family (CONCURRENT output image): never put VIDEO_DECODE_KHR on copy_queue.
+        let pre_cross = readback_pre_copy_barrier(image, range, false);
+        assert_eq!(pre_cross.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(pre_cross.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            pre_cross.src_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()
+        );
+        assert_eq!(
+            pre_cross.src_access_mask.as_raw(),
+            vk::AccessFlags2::NONE.as_raw()
+        );
+        assert!(
+            !pre_cross
+                .src_stage_mask
+                .contains(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+        );
+        assert!(
+            !pre_cross
+                .src_access_mask
+                .contains(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
+        );
+        assert_eq!(
+            pre_cross.dst_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::COPY.as_raw()
+        );
+        assert_eq!(
+            pre_cross.dst_access_mask.as_raw(),
+            vk::AccessFlags2::TRANSFER_READ.as_raw()
+        );
+        assert_eq!(
+            pre_cross.old_layout.as_raw(),
+            vk::ImageLayout::VIDEO_DECODE_DST_KHR.as_raw()
+        );
+        assert_eq!(
+            pre_cross.new_layout.as_raw(),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw()
+        );
+
+        let post_cross = readback_post_copy_barrier(image, range, false);
+        assert_eq!(post_cross.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(post_cross.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            post_cross.src_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::COPY.as_raw()
+        );
+        assert_eq!(
+            post_cross.src_access_mask.as_raw(),
+            vk::AccessFlags2::TRANSFER_READ.as_raw()
+        );
+        assert_eq!(
+            post_cross.dst_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::NONE.as_raw()
+        );
+        assert_eq!(
+            post_cross.dst_access_mask.as_raw(),
+            vk::AccessFlags2::NONE.as_raw()
+        );
+        assert_eq!(
+            post_cross.old_layout.as_raw(),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw()
+        );
+        assert_eq!(
+            post_cross.new_layout.as_raw(),
+            vk::ImageLayout::VIDEO_DECODE_DST_KHR.as_raw()
+        );
+
+        // Same-family (EXCLUSIVE output image): decode stage valid on the shared queue.
+        let pre_same = readback_pre_copy_barrier(image, range, true);
+        assert_eq!(pre_same.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(pre_same.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            pre_same.src_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::VIDEO_DECODE_KHR.as_raw()
+        );
+        assert_eq!(
+            pre_same.src_access_mask.as_raw(),
+            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR.as_raw()
+        );
+        let post_same = readback_post_copy_barrier(image, range, true);
+        assert_eq!(post_same.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(post_same.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            post_same.dst_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::VIDEO_DECODE_KHR.as_raw()
+        );
+        assert_eq!(
+            post_same.dst_access_mask.as_raw(),
+            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR.as_raw()
+        );
     }
 
     #[test]

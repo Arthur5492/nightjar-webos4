@@ -436,17 +436,203 @@ fn native_vulkan_sampling_needs_the_two_plane_image_of_the_planes_depth_and_chro
 }
 
 #[test]
-fn native_vulkan_barriers_transfer_ownership_only_between_different_families() {
-    use super::sample_state::native_vk_barrier_families;
-    // One family (decode on the presenter's queue): no ownership moves.
+fn native_vulkan_barriers_respect_sharing_mode_and_queue_families() {
+    use super::sample_state::{
+        import_map_transition, native_sampled_acquire_barrier, native_sampled_release_barrier,
+        native_vk_barrier_families, native_vk_family_sampleable,
+    };
+    use ash::vk::Handle as _;
+
+    // Same family (EXCLUSIVE): no ownership transfer (`IGNORED`).
     assert_eq!(
-        native_vk_barrier_families(3, 3),
+        native_vk_barrier_families(vk::SharingMode::EXCLUSIVE, 3, 3),
         [vk::QUEUE_FAMILY_IGNORED; 4]
     );
-    // Decode family 7, presenter family 3: acquire 7 -> 3, release 3 -> 7.
-    assert_eq!(native_vk_barrier_families(7, 3), [7, 3, 3, 7]);
-    // And the reverse pairing transfers the other way.
-    assert_eq!(native_vk_barrier_families(3, 7), [3, 7, 7, 3]);
+    // Cross-family CONCURRENT (the production native output mode): Vulkan forbids
+    // internal QFOT on CONCURRENT images (`VUID-VkImageMemoryBarrier2-image-04071`),
+    // so both acquire and release stay `IGNORED`.
+    assert_eq!(
+        native_vk_barrier_families(vk::SharingMode::CONCURRENT, 7, 3),
+        [vk::QUEUE_FAMILY_IGNORED; 4]
+    );
+    assert_eq!(
+        native_vk_barrier_families(vk::SharingMode::CONCURRENT, 3, 7),
+        [vk::QUEUE_FAMILY_IGNORED; 4]
+    );
+    // Cross-family EXCLUSIVE: explicit QFOT indices only when EXCLUSIVE.
+    assert_eq!(
+        native_vk_barrier_families(vk::SharingMode::EXCLUSIVE, 7, 3),
+        [7, 3, 3, 7]
+    );
+    assert_eq!(
+        native_vk_barrier_families(vk::SharingMode::EXCLUSIVE, 3, 7),
+        [3, 7, 7, 3]
+    );
+
+    // Presenter eligibility refuses foreign-family EXCLUSIVE images (no one-sided QFOT).
+    assert!(native_vk_family_sampleable(
+        3,
+        3,
+        vk::SharingMode::EXCLUSIVE,
+        false
+    ));
+    assert!(native_vk_family_sampleable(
+        7,
+        3,
+        vk::SharingMode::CONCURRENT,
+        true
+    ));
+    assert!(!native_vk_family_sampleable(
+        7,
+        3,
+        vk::SharingMode::CONCURRENT,
+        false
+    ));
+    assert!(!native_vk_family_sampleable(
+        7,
+        3,
+        vk::SharingMode::EXCLUSIVE,
+        false
+    ));
+
+    let image = vk::Image::from_raw(0x42);
+
+    // Same-family and cross-family CONCURRENT barriers: graphics-queue-valid stages
+    // only (never VIDEO_DECODE_KHR / VIDEO_DECODE_WRITE_KHR on the graphics queue) and
+    // `QUEUE_FAMILY_IGNORED` indices.
+    for (mode, decode_qf, presenter_qf) in [
+        (vk::SharingMode::EXCLUSIVE, 3, 3),
+        (vk::SharingMode::CONCURRENT, 7, 3),
+    ] {
+        let fams = native_vk_barrier_families(mode, decode_qf, presenter_qf);
+        let acq = native_sampled_acquire_barrier(image, [fams[0], fams[1]]);
+        assert_eq!(acq.image, image);
+        assert_eq!(acq.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(acq.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            acq.src_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw(),
+            "chains with FRAGMENT_SHADER timeline-semaphore wait; never VIDEO_DECODE_KHR"
+        );
+        assert_eq!(
+            acq.src_access_mask.as_raw(),
+            vk::AccessFlags2::NONE.as_raw(),
+            "semaphore signal/wait handles decode write visibility; never VIDEO_DECODE_WRITE_KHR"
+        );
+        assert!(
+            !acq.src_stage_mask
+                .contains(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+        );
+        assert!(
+            !acq.src_access_mask
+                .contains(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
+        );
+        assert_eq!(
+            acq.dst_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+        );
+        assert_eq!(
+            acq.dst_access_mask.as_raw(),
+            vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()
+        );
+        assert_eq!(
+            acq.old_layout.as_raw(),
+            vk::ImageLayout::VIDEO_DECODE_DST_KHR.as_raw()
+        );
+        assert_eq!(
+            acq.new_layout.as_raw(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw()
+        );
+
+        let rel = native_sampled_release_barrier(image, [fams[2], fams[3]]);
+        assert_eq!(rel.image, image);
+        assert_eq!(rel.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(rel.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            rel.src_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+        );
+        assert_eq!(
+            rel.src_access_mask.as_raw(),
+            vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()
+        );
+        assert_eq!(
+            rel.dst_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::NONE.as_raw()
+        );
+        assert_eq!(
+            rel.dst_access_mask.as_raw(),
+            vk::AccessFlags2::NONE.as_raw()
+        );
+        assert_eq!(
+            rel.old_layout.as_raw(),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw()
+        );
+        assert_eq!(
+            rel.new_layout.as_raw(),
+            vk::ImageLayout::VIDEO_DECODE_DST_KHR.as_raw()
+        );
+    }
+
+    // Cross-family EXCLUSIVE QFOT shape: acquire uses `NONE/NONE` source masks
+    // (`VUID-VkImageMemoryBarrier2-srcQueueFamilyIndex-03937`), release uses `NONE/NONE`
+    // destination masks, and neither ever places `VIDEO_DECODE_KHR` on the graphics queue.
+    let qfot_fams = native_vk_barrier_families(vk::SharingMode::EXCLUSIVE, 7, 3);
+    let qfot_acq = native_sampled_acquire_barrier(image, [qfot_fams[0], qfot_fams[1]]);
+    assert_eq!(qfot_acq.src_queue_family_index, 7);
+    assert_eq!(qfot_acq.dst_queue_family_index, 3);
+    assert_eq!(
+        qfot_acq.src_stage_mask.as_raw(),
+        vk::PipelineStageFlags2::NONE.as_raw()
+    );
+    assert_eq!(
+        qfot_acq.src_access_mask.as_raw(),
+        vk::AccessFlags2::NONE.as_raw()
+    );
+    assert_eq!(
+        qfot_acq.dst_stage_mask.as_raw(),
+        vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+    );
+    assert_eq!(
+        qfot_acq.dst_access_mask.as_raw(),
+        vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()
+    );
+    let qfot_rel = native_sampled_release_barrier(image, [qfot_fams[2], qfot_fams[3]]);
+    assert_eq!(qfot_rel.src_queue_family_index, 3);
+    assert_eq!(qfot_rel.dst_queue_family_index, 7);
+    assert_eq!(
+        qfot_rel.dst_stage_mask.as_raw(),
+        vk::PipelineStageFlags2::NONE.as_raw()
+    );
+    assert_eq!(
+        qfot_rel.dst_access_mask.as_raw(),
+        vk::AccessFlags2::NONE.as_raw()
+    );
+
+    // External DMA-BUF import map transition: `VK_QUEUE_FAMILY_EXTERNAL` pairs with
+    // `presenter_family`, never `VK_QUEUE_FAMILY_IGNORED` (`VUID 04087`).
+    for presenter_qf in [0u32, 3, 7] {
+        let ext = import_map_transition(image, presenter_qf);
+        assert_eq!(ext.src_queue_family_index, vk::QUEUE_FAMILY_EXTERNAL);
+        assert_eq!(ext.dst_queue_family_index, presenter_qf);
+        assert_ne!(ext.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            ext.src_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::NONE.as_raw()
+        );
+        assert_eq!(
+            ext.src_access_mask.as_raw(),
+            vk::AccessFlags2::NONE.as_raw()
+        );
+        assert_eq!(
+            ext.dst_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()
+        );
+        assert_eq!(
+            ext.dst_access_mask.as_raw(),
+            vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()
+        );
+    }
 }
 
 #[test]
