@@ -709,14 +709,20 @@ impl Relay {
         let key = (*device, request.target);
         let mut destinations = lan_destinations(&enrollment.broadcasts, interfaces);
         // The PC's own registered address as a unicast, in addition to the broadcasts: the
-        // address is the PC's, never the requester's, and only on a subnet this relay is on.
+        // address is the PC's, never the requester's, and only on a LAN subnet this relay is on.
         if let Some(IpAddr::V4(addr)) = enrollment.address
             && is_lan(addr)
-            && interfaces.iter().any(|interface| interface.contains(addr))
+            && interfaces
+                .iter()
+                .any(|interface| is_lan(interface.ip) && interface.contains(addr))
         {
             let unicast = SocketAddrV4::new(addr, WOL_PORT);
             if !destinations.contains(&unicast) {
                 destinations.push(unicast);
+            }
+            let limited = SocketAddrV4::new(Ipv4Addr::BROADCAST, WOL_PORT);
+            if !destinations.contains(&limited) {
+                destinations.push(limited);
             }
         }
         let destinations_v6 = lan_destinations_v6(

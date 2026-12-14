@@ -507,3 +507,129 @@ fn stop_drops_node_and_receive_cache_without_arc_cycle() {
         "Node::shared leaked after HostService::stop() (Arc cycle through ReceiveCache)"
     );
 }
+
+#[test]
+fn stale_invalid_or_punch_ack_datagrams_are_rejected_without_active_tunnel() {
+    let host = HostService::start(config()).unwrap();
+    let device = Device {
+        id: "stale-dev".into(),
+        name: "Phone".into(),
+        secret: [0x33; 32],
+    };
+    host.set_devices(vec![device.clone()]);
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = probe.local_addr().unwrap();
+    let host_addr = host.local_addr().unwrap();
+    let now = unix_now();
+
+    let seal = |session: [u8; 16], kind: wire::Kind, payload: &[u8]| {
+        let path = Keys::new(device.secret).path(&host.session(), &session);
+        wire::Sealer::new(&path.client_to_host, path.tag, session).seal(kind, 0, payload)
+    };
+
+    // Stale past, stale future, malformed non-empty payload, and PunchAck must all be ignored
+    // even when `replacing` is `None` (both on `receive` and via real UDP `receive_cached`).
+    let stale_past = now - record::CLIENT_FRESH_SECONDS - 10;
+    let stale_future = now + record::CLIENT_FRESH_SECONDS + 10;
+    let mut rejected = [
+        seal([1; 16], wire::Kind::Punch, &wire::punch_stamp(stale_past)),
+        seal([2; 16], wire::Kind::Punch, &wire::punch_stamp(stale_future)),
+        seal([3; 16], wire::Kind::Punch, &[1, 2, 3]),
+        seal([4; 16], wire::Kind::PunchAck, &wire::punch_stamp(now)),
+    ];
+    for pkt in &rejected {
+        probe.send_to(pkt, host_addr).unwrap();
+    }
+    for pkt in &mut rejected {
+        host.receive(pkt, from);
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        host.shared.tunnels.read().unwrap().is_empty(),
+        "stale/malformed/PunchAck packets must not spawn tunnels when replacing is None"
+    );
+
+    // A fresh stamped punch still opens normally over `receive_cached`.
+    let fresh = seal([5; 16], wire::Kind::Punch, &wire::punch_stamp(now));
+    probe.send_to(&fresh, host_addr).unwrap();
+    assert_eq!(paths(&host, 1).len(), 1);
+    host.stop();
+}
+
+#[test]
+fn active_punching_tunnel_is_protected_against_stale_older_and_unstamped_punches() {
+    let host = HostService::start(config()).unwrap();
+    let device = Device {
+        id: "punching-dev".into(),
+        name: "Phone".into(),
+        secret: [0x77; 32],
+    };
+    host.set_devices(vec![device.clone()]);
+    let keys = Keys::new(device.secret);
+    let tag = keys.device_tag(&host.session());
+    let peer = Peer {
+        tag,
+        keys: keys.clone(),
+        device: device.clone(),
+    };
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = probe.local_addr().unwrap();
+    let host_addr = host.local_addr().unwrap();
+    let now = unix_now();
+
+    // Open a tunnel directly (as `poll_device` does): it starts in `State::Punching` before any
+    // punch arrives, with `epoch = now - 10`.
+    let session1 = [0x11; 16];
+    let tunnel1 = host
+        .open(&peer, session1, now - 10, vec![from])
+        .expect("initial punching tunnel");
+    assert!(matches!(tunnel1.state(), State::Punching));
+
+    let punch = |session: [u8; 16], payload: &[u8]| {
+        let path = keys.path(&host.session(), &session);
+        wire::Sealer::new(&path.client_to_host, path.tag, session).seal(
+            wire::Kind::Punch,
+            0,
+            payload,
+        )
+    };
+    let active_session = || {
+        host.shared
+            .tunnels
+            .read()
+            .unwrap()
+            .get(&tag)
+            .map(|(s, _)| *s)
+    };
+
+    // Unstamped, stale, older, and same-epoch punches must NOT clobber `State::Punching` on
+    // either `receive_cached` or `receive`.
+    let mut blocked = [
+        punch([0x12; 16], &[]),
+        punch([0x13; 16], &wire::punch_stamp(now - 600)),
+        punch([0x14; 16], &wire::punch_stamp(now - 20)),
+        punch([0x15; 16], &wire::punch_stamp(now - 10)),
+    ];
+    for pkt in &blocked {
+        probe.send_to(pkt, host_addr).unwrap();
+    }
+    for pkt in &mut blocked {
+        host.receive(pkt, from);
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(active_session(), Some(session1));
+    assert!(!tunnel1.is_closed());
+
+    // A fresh punch with a strictly newer timestamp replaces the punching tunnel immediately.
+    let session2 = [0x16; 16];
+    probe
+        .send_to(&punch(session2, &wire::punch_stamp(now)), host_addr)
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while active_session() != Some(session2) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(active_session(), Some(session2));
+    assert!(host.is_ended(tag, session1));
+    host.stop();
+}

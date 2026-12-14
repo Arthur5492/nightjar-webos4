@@ -668,3 +668,72 @@ fn boot_wait_sends_waiting_for_boot_and_keepalives_until_host_wakes() {
         "expected periodic WaitingForBoot keepalive during boot wait: {seen:?}"
     );
 }
+
+#[test]
+fn sources_resolves_lan_unicast_and_limited_broadcast_without_subnet_broadcast() {
+    let to = |ip: [u8; 4]| SocketAddrV4::new(ip.into(), crate::wake_relay::WOL_PORT);
+    let interfaces = [
+        Interface {
+            ip: Ipv4Addr::new(192, 168, 1, 10),
+            prefix: 24,
+        },
+        Interface {
+            ip: Ipv4Addr::new(192, 168, 1, 11),
+            prefix: 24,
+        },
+        Interface {
+            ip: Ipv4Addr::new(203, 0, 113, 10),
+            prefix: 24,
+        },
+    ];
+
+    // Normal burst with directed broadcast, limited broadcast, and PC unicast on the same subnet.
+    let burst = crate::wake_relay::burst(
+        &[MAC],
+        &[
+            to([192, 168, 1, 255]),
+            to([255, 255, 255, 255]),
+            to([192, 168, 1, 30]),
+            to([172, 16, 0, 30]),
+            to([203, 0, 113, 5]),
+        ],
+    );
+    let from = sources(&burst, &interfaces);
+    assert_eq!(from.len(), burst.packets.len());
+    for ((destination, _), source) in burst.packets.iter().zip(&from) {
+        let expected = match destination.ip().octets() {
+            [192, 168, 1, 255] | [255, 255, 255, 255] | [192, 168, 1, 30] => {
+                Some(Ipv4Addr::new(192, 168, 1, 10))
+            }
+            _ => None,
+        };
+        assert_eq!(*source, expected, "{destination}");
+    }
+
+    // Even without a matching directed broadcast, unicast + limited broadcast both resolve to the
+    // matching LAN interface instead of dropping every packet.
+    let unicast_only =
+        crate::wake_relay::burst(&[MAC], &[to([192, 168, 1, 30]), to([255, 255, 255, 255])]);
+    assert_eq!(
+        sources(&unicast_only, &interfaces),
+        vec![Some(Ipv4Addr::new(192, 168, 1, 10)); unicast_only.packets.len()]
+    );
+
+    // Overlapping private subnets prefer the exact broadcast / most-specific LAN interface.
+    let overlapping = [
+        Interface {
+            ip: Ipv4Addr::new(10, 0, 0, 1),
+            prefix: 8,
+        },
+        Interface {
+            ip: Ipv4Addr::new(10, 1, 0, 1),
+            prefix: 24,
+        },
+    ];
+    let overlap_burst =
+        crate::wake_relay::burst(&[MAC], &[to([10, 1, 0, 255]), to([10, 1, 0, 30])]);
+    assert_eq!(
+        sources(&overlap_burst, &overlapping),
+        vec![Some(Ipv4Addr::new(10, 1, 0, 1)); overlap_burst.packets.len()]
+    );
+}

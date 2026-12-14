@@ -618,3 +618,50 @@ fn a_relay_with_only_a_v6_pc_address_wakes_by_unicast_and_scoped_multicast() {
     assert_eq!(status(&decision), Some(Status::TargetNotOnLan));
     assert_eq!(bursts(&decision), 0);
 }
+
+#[test]
+fn unicast_on_shared_lan_wakes_with_limited_broadcast_even_without_matching_subnet_broadcast() {
+    let mut enrolled = enrollment();
+    enrolled.broadcasts.clear();
+    let split_mask = [Interface {
+        ip: Ipv4Addr::new(192, 168, 1, 10),
+        prefix: 25,
+    }];
+    let mut relay = Relay::new();
+    let (_, bytes) = request(3, NOW);
+    let decision = relay.handle(&enrolled, &device(), from(), &bytes, NOW, &split_mask);
+    let Decision::Wake { reply, burst } = &decision else {
+        panic!("{decision:?}");
+    };
+    assert_eq!(reply.status, Status::PacketSent);
+    assert_eq!(burst.packets.len(), BURST_REPEATS * 2);
+    assert!(
+        burst
+            .packets
+            .iter()
+            .any(|(d, _)| *d == SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 30), WOL_PORT))
+    );
+    assert!(
+        burst
+            .packets
+            .iter()
+            .any(|(d, _)| *d == SocketAddrV4::new(Ipv4Addr::BROADCAST, WOL_PORT))
+    );
+
+    // A public interface must never match a private PC address even with a wide mask.
+    let public_iface = [Interface {
+        ip: Ipv4Addr::new(203, 0, 113, 20),
+        prefix: 1,
+    }];
+    let (_, bytes) = request(3, NOW + BURST_GAP_SECONDS);
+    let decision = relay.handle(
+        &enrolled,
+        &device(),
+        from(),
+        &bytes,
+        NOW + BURST_GAP_SECONDS,
+        &public_iface,
+    );
+    assert_eq!(status(&decision), Some(Status::TargetNotOnLan));
+    assert_eq!(bursts(&decision), 0);
+}

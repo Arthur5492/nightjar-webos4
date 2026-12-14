@@ -14,7 +14,7 @@ use crate::{
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, ToSocketAddrs, UdpSocket},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -32,6 +32,9 @@ pub type Handler = Box<dyn Fn(&mut [u8], SocketAddr) + Send + Sync>;
 pub const LOOKUP_DEADLINE: Millis = 20_000;
 /// How long STUN servers get to answer.
 pub const STUN_WAIT: Millis = 3_000;
+/// Once every query in one address family has answered, wait at most this long for the other
+/// family in case it is silently blackholed rather than failing immediately with unreachable.
+const STUN_FAMILY_GRACE: Duration = Duration::from_millis(400);
 /// How long a put waits for the nodes' confirmations after its lookup.
 pub const PUT_WAIT: Millis = 3_000;
 /// The responsive DHT nodes kept to start later lookups from.
@@ -214,6 +217,10 @@ impl NodeProbe {
 
 struct Shared {
     socket: UdpSocket,
+    /// True when `socket` is an unspecified IPv6 socket with `IPV6_V6ONLY=false`; Windows and
+    /// BSD/macOS require IPv4 destinations to be passed as IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
+    /// on dual-stack sockets.
+    dual_stack: bool,
     clock: Instant,
     stop: AtomicBool,
     id: Id,
@@ -262,8 +269,15 @@ impl Node {
             }
         };
         socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+        let dual_stack = socket
+            .local_addr()
+            .is_ok_and(|local| local.is_ipv6() && local.ip().is_unspecified())
+            && socket2::SockRef::from(&socket)
+                .only_v6()
+                .is_ok_and(|only| !only);
         let shared = Arc::new(Shared {
             socket,
+            dual_stack,
             clock: Instant::now(),
             stop: AtomicBool::new(false),
             id: crate::crypto::random(),
@@ -292,7 +306,23 @@ impl Node {
 
     pub fn send(&self, to: SocketAddr, datagram: &[u8]) {
         // A lost datagram is like one lost on the way; the protocols above resend.
-        let _ = self.shared.socket.send_to(datagram, to);
+        let _ = self.try_send(to, datagram);
+    }
+
+    pub(crate) fn try_send(&self, to: SocketAddr, datagram: &[u8]) -> io::Result<usize> {
+        let to = if self.shared.dual_stack
+            && let SocketAddr::V4(v4) = to
+        {
+            SocketAddr::V6(SocketAddrV6::new(
+                v4.ip().to_ipv6_mapped(),
+                v4.port(),
+                0,
+                0,
+            ))
+        } else {
+            to
+        };
+        self.shared.socket.send_to(datagram, to)
     }
 
     pub fn set_handler(&self, handler: Handler) {
@@ -332,12 +362,10 @@ impl Node {
     }
 
     fn resolve(&self, entry: &str) -> Vec<SocketAddr> {
-        // A dual-stack socket is bound at the unspecified IPv6 address: it resolves both
-        // families (two per family, so one dead address never hides the other). Any other
-        // socket resolves only its own family, as before.
-        let dual = self
-            .local_addr()
-            .is_ok_and(|local| local.is_ipv6() && local.ip().is_unspecified());
+        // A dual-stack socket is bound at the unspecified IPv6 address with `IPV6_V6ONLY=0`:
+        // it resolves both families (two per family, so one dead address never hides the other).
+        // Any other socket resolves only its own family, as before.
+        let dual = self.shared.dual_stack;
         let v4 = self.local_addr().map_or(true, |local| local.is_ipv4());
         entry
             .to_socket_addrs()
@@ -361,8 +389,17 @@ impl Node {
     /// The public address each STUN server reports for this socket, in the servers' order;
     /// servers that don't answer are left out.
     pub fn stun(&self, servers: &[String]) -> Vec<SocketAddr> {
+        self.stun_with(servers, |to, datagram| self.try_send(to, datagram))
+    }
+
+    fn stun_with(
+        &self,
+        servers: &[String],
+        mut send: impl FnMut(SocketAddr, &[u8]) -> io::Result<usize>,
+    ) -> Vec<SocketAddr> {
         let (sender, answers) = mpsc::channel();
         let mut asked = Vec::new();
+        let mut all_transactions = Vec::new();
         for server in servers {
             let addresses = self.resolve(server);
             // One transaction per family: on a dual-stack socket a server with both an A
@@ -384,36 +421,70 @@ impl Node {
                     .unwrap()
                     .stun
                     .insert(transaction, sender.clone());
-                asked.push((transaction, group));
+                all_transactions.push(transaction);
+                asked.push((transaction, family_is_v6, group));
             }
         }
         drop(sender);
-        let deadline = Instant::now() + Duration::from_millis(STUN_WAIT);
+        let mut deadline = Instant::now() + Duration::from_millis(STUN_WAIT);
+        let mut grace_applied = false;
         let mut found: HashMap<[u8; 12], SocketAddr> = HashMap::new();
         let mut next_send = Instant::now();
         while Instant::now() < deadline && found.len() < asked.len() && !self.is_stopped() {
             if Instant::now() >= next_send {
-                for (transaction, addresses) in &asked {
+                for (transaction, _, addresses) in &mut asked {
                     if !found.contains_key(transaction) {
-                        for &address in addresses {
-                            self.send(address, &stun::binding_request(transaction));
-                        }
+                        let request = stun::binding_request(transaction);
+                        addresses.retain(|&address| {
+                            !matches!(
+                                send(address, &request),
+                                Err(error) if is_unreachable_send_error(&error)
+                            )
+                        });
                     }
+                }
+                asked.retain(|(transaction, _, addresses)| {
+                    found.contains_key(transaction) || !addresses.is_empty()
+                });
+                if found.len() >= asked.len() {
+                    break;
                 }
                 next_send = Instant::now() + Duration::from_millis(500);
             }
-            if let Ok((transaction, address)) = answers.recv_timeout(Duration::from_millis(100)) {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100));
+            if let Ok((transaction, address)) = answers.recv_timeout(wait) {
                 found.insert(transaction, address);
+                if !grace_applied && found.len() < asked.len() {
+                    let family_complete = |is_v6: bool| {
+                        let mut total = 0usize;
+                        let mut answered = 0usize;
+                        for (tx, tx_v6, _) in &asked {
+                            if *tx_v6 == is_v6 {
+                                total += 1;
+                                if found.contains_key(tx) {
+                                    answered += 1;
+                                }
+                            }
+                        }
+                        total > 0 && answered == total
+                    };
+                    if family_complete(false) || family_complete(true) {
+                        deadline = deadline.min(Instant::now() + STUN_FAMILY_GRACE);
+                        grace_applied = true;
+                    }
+                }
             }
         }
         let mut state = self.shared.state.lock().unwrap();
-        for (transaction, _) in &asked {
+        for transaction in &all_transactions {
             state.stun.remove(transaction);
         }
         drop(state);
         asked
             .iter()
-            .filter_map(|(transaction, _)| found.get(transaction).copied())
+            .filter_map(|(transaction, _, _)| found.get(transaction).copied())
             .collect()
     }
 
@@ -594,6 +665,58 @@ impl Node {
     }
 }
 
+/// Whether a `send_to` error means the target address family or route is unusable right now
+/// (`ENETUNREACH`, `EHOSTUNREACH`, `EAFNOSUPPORT`, `EADDRNOTAVAIL`, `ENETDOWN`, `EINVAL`).
+fn is_unreachable_send_error(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    const UNREACHABLE_OS_ERRORS: &[i32] = &[
+        10022, // WSAEINVAL
+        10047, // WSAEAFNOSUPPORT
+        10049, // WSAEADDRNOTAVAIL
+        10050, // WSAENETDOWN
+        10051, // WSAENETUNREACH
+        10065, // WSAEHOSTUNREACH
+    ];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const UNREACHABLE_OS_ERRORS: &[i32] = &[
+        22,  // EINVAL
+        97,  // EAFNOSUPPORT
+        99,  // EADDRNOTAVAIL
+        100, // ENETDOWN
+        101, // ENETUNREACH
+        113, // EHOSTUNREACH
+    ];
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const UNREACHABLE_OS_ERRORS: &[i32] = &[
+        22, // EINVAL
+        47, // EAFNOSUPPORT
+        49, // EADDRNOTAVAIL
+        50, // ENETDOWN
+        51, // ENETUNREACH
+        65, // EHOSTUNREACH
+    ];
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    const UNREACHABLE_OS_ERRORS: &[i32] = &[];
+
+    matches!(
+        error.kind(),
+        io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::Unsupported
+            | io::ErrorKind::InvalidInput
+    ) || error
+        .raw_os_error()
+        .is_some_and(|code| UNREACHABLE_OS_ERRORS.contains(&code))
+}
+
 /// Maximum consecutive non-timeout transient receive errors allowed without backing off.
 /// Keeps brief per-datagram ICMP/oversize bursts zero-latency while guaranteeing that a
 /// persistent interface-down or kernel buffer error can never spin a CPU core at 100%.
@@ -682,6 +805,16 @@ pub(crate) fn recv_error_backoff(
     Some(PERSISTENT_ERROR_BACKOFF)
 }
 
+fn unmap_ipv4(address: SocketAddr) -> SocketAddr {
+    match address {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => SocketAddr::V6(v6),
+        },
+        SocketAddr::V4(_) => address,
+    }
+}
+
 fn receive(shared: Arc<Shared>) {
     #[cfg(windows)]
     raise_thread_priority();
@@ -702,9 +835,9 @@ fn receive(shared: Arc<Shared>) {
         let received = shared.socket.recv_from(&mut buffer);
         refresh(&mut handler);
         let (length, from) = match received {
-            Ok(received) => {
+            Ok((length, from)) => {
                 consecutive_errors = 0;
-                received
+                (length, unmap_ipv4(from))
             }
             Err(e) => {
                 if let Some(delay) = recv_error_backoff(&e, &mut consecutive_errors) {
@@ -1233,5 +1366,275 @@ mod tests {
             !probe.is_alive(),
             "Node::stop() must clear handler so Node::shared drops without an Arc cycle"
         );
+    }
+
+    #[test]
+    fn unreachable_send_errors_classify_route_and_family_failures() {
+        for kind in [
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::AddrNotAvailable,
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::InvalidInput,
+        ] {
+            assert!(
+                is_unreachable_send_error(&io::Error::from(kind)),
+                "{kind:?} must prune unreachable STUN target"
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        for code in [22, 97, 99, 100, 101, 113] {
+            assert!(is_unreachable_send_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        for code in [22, 47, 49, 50, 51, 65] {
+            assert!(is_unreachable_send_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        #[cfg(windows)]
+        for code in [10022, 10047, 10049, 10050, 10051, 10065] {
+            assert!(is_unreachable_send_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(
+                !is_unreachable_send_error(&io::Error::from(kind)),
+                "{kind:?} must not be pruned as permanent family unreachability"
+            );
+        }
+    }
+
+    fn spawn_v4_stun_server() -> SocketAddr {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 512];
+            for _ in 0..8 {
+                let Ok((length, from)) = server.recv_from(&mut buffer) else {
+                    return;
+                };
+                if length < 20 {
+                    continue;
+                }
+                let transaction: [u8; 12] = buffer[8..20].try_into().unwrap();
+                let mut reply = vec![0x01, 0x01, 0, 12];
+                reply.extend_from_slice(&stun::COOKIE.to_be_bytes());
+                reply.extend_from_slice(&transaction);
+                reply.extend_from_slice(&[0, 0x20, 0, 8, 0, 1]);
+                let ip4 = match from {
+                    SocketAddr::V4(v4) => v4,
+                    SocketAddr::V6(v6) => {
+                        let Some(mapped) = v6.ip().to_ipv4_mapped() else {
+                            return;
+                        };
+                        std::net::SocketAddrV4::new(mapped, v6.port())
+                    }
+                };
+                reply.extend_from_slice(&(ip4.port() ^ 0x2112).to_be_bytes());
+                let cookie = stun::COOKIE.to_be_bytes();
+                reply.extend(ip4.ip().octets().iter().zip(cookie).map(|(a, b)| a ^ b));
+                let _ = server.send_to(&reply, from);
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn stun_prunes_unreachable_family_and_caps_blackholed_family_wait() {
+        let v4_server = spawn_v4_stun_server();
+        let node = Node::bind(any_dual_stack(), Vec::new()).unwrap();
+        let local = node.local_addr().unwrap();
+
+        // All unreachable: exits immediately without waiting STUN_WAIT.
+        let started = Instant::now();
+        let none = node.stun_with(&[v4_server.to_string()], |_, _| {
+            Err(io::Error::from(io::ErrorKind::NetworkUnreachable))
+        });
+        assert!(none.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "all-unreachable stun took {:?}",
+            started.elapsed()
+        );
+
+        if local.is_ipv6() {
+            // Dual-stack socket on IPv4-only network where IPv6 fails with ENETUNREACH:
+            // prunes IPv6 immediately and returns as soon as IPv4 answers.
+            let v6_dead: SocketAddr = "[::1]:9".parse().unwrap();
+            let started = Instant::now();
+            let answers = node.stun_with(
+                &[v4_server.to_string(), v6_dead.to_string()],
+                |to, bytes| {
+                    if to.is_ipv6() {
+                        Err(io::Error::from(io::ErrorKind::NetworkUnreachable))
+                    } else {
+                        node.try_send(to, bytes)
+                    }
+                },
+            );
+            let elapsed = started.elapsed();
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].port(), local.port());
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "ENETUNREACH IPv6 prune waited {elapsed:?}"
+            );
+
+            // Dual-stack socket where IPv6 is silently blackholed (no ENETUNREACH):
+            // once IPv4 completes, wait is capped to STUN_FAMILY_GRACE instead of 3,000 ms.
+            let started = Instant::now();
+            let answers = node.stun_with(
+                &[v4_server.to_string(), v6_dead.to_string()],
+                |to, bytes| {
+                    if to.is_ipv6() {
+                        Ok(bytes.len())
+                    } else {
+                        node.try_send(to, bytes)
+                    }
+                },
+            );
+            let elapsed = started.elapsed();
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].port(), local.port());
+            assert!(
+                elapsed < Duration::from_millis(1_200),
+                "blackholed IPv6 waited {elapsed:?} instead of STUN_FAMILY_GRACE"
+            );
+
+            // Dual-stack socket where IPv6 answers slightly after IPv4 (within grace):
+            // both families' answers are preserved in server order.
+            if let Ok(v6_server) = UdpSocket::bind("[::1]:0") {
+                let v6_addr = v6_server.local_addr().unwrap();
+                thread::spawn(move || {
+                    let mut buffer = [0u8; 512];
+                    if let Ok((length, from)) = v6_server.recv_from(&mut buffer)
+                        && length >= 20
+                    {
+                        thread::sleep(Duration::from_millis(80));
+                        let transaction: [u8; 12] = buffer[8..20].try_into().unwrap();
+                        let mut reply = vec![0x01, 0x01, 0, 24];
+                        reply.extend_from_slice(&stun::COOKIE.to_be_bytes());
+                        reply.extend_from_slice(&transaction);
+                        reply.extend_from_slice(&[0, 0x20, 0, 20, 0, 2]);
+                        let SocketAddr::V6(from6) = from else { return };
+                        reply.extend_from_slice(&(from6.port() ^ 0x2112).to_be_bytes());
+                        let mut mask = stun::COOKIE.to_be_bytes().to_vec();
+                        mask.extend_from_slice(&transaction);
+                        reply.extend(from6.ip().octets().iter().zip(&mask).map(|(a, b)| a ^ b));
+                        let _ = v6_server.send_to(&reply, from);
+                    }
+                });
+                let answers = node.stun(&[v4_server.to_string(), v6_addr.to_string()]);
+                assert_eq!(
+                    answers.len(),
+                    2,
+                    "expected both IPv4 and IPv6 answers: {answers:?}"
+                );
+                assert!(answers[0].is_ipv4());
+                assert!(answers[1].is_ipv6());
+            }
+        }
+        node.stop();
+    }
+
+    #[test]
+    fn dual_stack_node_sends_ipv4_and_unmaps_received_peer_addresses() {
+        assert_eq!(
+            unmap_ipv4("[::ffff:192.0.2.1]:47989".parse().unwrap()),
+            "192.0.2.1:47989".parse().unwrap()
+        );
+        assert_eq!(
+            unmap_ipv4("[::1]:47989".parse().unwrap()),
+            "[::1]:47989".parse().unwrap()
+        );
+        assert_eq!(
+            unmap_ipv4("[2001:db8::1]:47989".parse().unwrap()),
+            "[2001:db8::1]:47989".parse().unwrap()
+        );
+        assert_eq!(
+            unmap_ipv4("192.0.2.1:47989".parse().unwrap()),
+            "192.0.2.1:47989".parse().unwrap()
+        );
+
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+
+        let node = Node::bind(any_dual_stack(), vec![peer_addr.to_string()]).unwrap();
+        let (tx, rx) = mpsc::channel();
+        node.set_handler(Box::new(move |datagram, from| {
+            let _ = tx.send((datagram.to_vec(), from));
+        }));
+
+        // Outbound IPv4 wire packet + inbound reply must work via dual-stack socket and report
+        // a canonical `SocketAddr::V4` source.
+        let mut wire_ping = vec![0u8; crate::wire::OVERHEAD];
+        wire_ping[..3].copy_from_slice(&crate::wire::MAGIC);
+        wire_ping[3] = crate::wire::VERSION;
+        node.try_send(peer_addr, &wire_ping).unwrap();
+
+        let mut buf = [0u8; 512];
+        let (len, seen_from) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..len], &wire_ping[..]);
+        assert!(seen_from.is_ipv4(), "expected IPv4 source, got {seen_from}");
+        peer.send_to(&wire_ping, seen_from).unwrap();
+
+        let (got_bytes, got_from) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(got_bytes, wire_ping);
+        assert_eq!(got_from, peer_addr);
+
+        // IPv4 DHT `get` over a dual-stack socket must also match `candidate.address == from`.
+        let dht_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dht_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let dht_addr = dht_peer.local_addr().unwrap();
+        let dht_node = Node::bind(any_dual_stack(), vec![dht_addr.to_string()]).unwrap();
+        let item = Item::sign(&[9; 32], b"salt".to_vec(), 7, b"dual-stack-dht".to_vec());
+        let expected_item = item.clone();
+        let responder = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let (len, from) = dht_peer.recv_from(&mut buf).unwrap();
+            let msg = crate::bencode::decode(&buf[..len]).unwrap();
+            let tid = msg
+                .get(b"t")
+                .and_then(crate::bencode::Value::as_bytes)
+                .unwrap();
+            let reply = crate::bencode::Value::dict([
+                ("t", crate::bencode::Value::bytes(tid)),
+                ("y", crate::bencode::Value::bytes(*b"r")),
+                (
+                    "r",
+                    crate::bencode::Value::dict([
+                        ("id", crate::bencode::Value::bytes([3u8; 20])),
+                        ("token", crate::bencode::Value::bytes(*b"tok")),
+                        ("v", crate::bencode::Value::bytes(expected_item.value)),
+                        ("k", crate::bencode::Value::bytes(expected_item.key)),
+                        ("seq", crate::bencode::Value::Int(expected_item.seq)),
+                        ("sig", crate::bencode::Value::bytes(expected_item.signature)),
+                    ]),
+                ),
+            ])
+            .encode();
+            dht_peer.send_to(&reply, from).unwrap();
+        });
+        let (found_item, writable) = dht_node.get(&item.key, &item.salt);
+        responder.join().unwrap();
+        assert_eq!(found_item.as_ref().map(|i| &i.value), Some(&item.value));
+        assert_eq!(writable, vec![(dht_addr, b"tok".to_vec())]);
+
+        dht_node.stop();
+        node.stop();
     }
 }
