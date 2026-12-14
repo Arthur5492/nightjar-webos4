@@ -1,0 +1,50 @@
+name: Upstream release
+
+# Brings each stable release of the official Nightjar to the `test` branch, never to `main`.
+on:
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-release
+
+jobs:
+  merge:
+    if: github.repository == 'Arthur5492/nightjar-webos4'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # A deploy key, because the workflow token may not push upstream's changes to workflow files
+      # and its pushes start no checks.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: test
+          fetch-depth: 0
+          ssh-key: ${{ secrets.TEST_BRANCH_DEPLOY_KEY }}
+      - name: Merge the latest stable release into test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh api repos/RamazanKara/nightjar/releases/latest --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected release tag"; exit 1; }
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/RamazanKara/nightjar.git "refs/tags/$tag"
+          release="$(git rev-parse 'FETCH_HEAD^{commit}')"
+          merge() {
+            git merge --no-edit "$@" && return
+            git diff --name-only --diff-filter=U
+            echo "::error::$tag needs a merge by hand: conflicts in the files above"
+            exit 1
+          }
+          merge origin/main
+          git merge-base --is-ancestor "$release" HEAD || merge --no-ff -m "Merge Nightjar ${tag#v}" "$release"
+          if [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/test)" ]; then
+            echo "test already has $tag"
+          else
+            git push origin HEAD:test
+          fi
