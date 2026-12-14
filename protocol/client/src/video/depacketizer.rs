@@ -7,6 +7,7 @@ mod pyrowave;
 
 use std::ops::Range;
 
+use super::queue::RtpTimestampUnwrapper;
 use super::{
     is_before24, is_before32, le32, BufferType, Codec, Frame, FrameBuffer, FrameType, Io, Packet,
     VideoConfig, VideoSignal, VideoSink, COLORSPACE_REC_2020, FLAG_CONTAINS_PIC_DATA, FLAG_EOF,
@@ -65,6 +66,7 @@ pub(super) struct Depacketizer {
     first_packet_receive_time_us: u64,
     first_packet_presentation_time: u64,
     first_packet_rtp_timestamp: u32,
+    gf16_rtp_unwrap: RtpTimestampUnwrapper,
     frame_capture_start_host_us: u64,
     drop_state_pending: bool,
     idr_frame_processed: bool,
@@ -158,6 +160,7 @@ impl Depacketizer {
             first_packet_receive_time_us: 0,
             first_packet_presentation_time: 0,
             first_packet_rtp_timestamp: 0,
+            gf16_rtp_unwrap: RtpTimestampUnwrapper::default(),
             frame_capture_start_host_us: 0,
             drop_state_pending: false,
             idr_frame_processed: false,
@@ -613,7 +616,7 @@ impl Depacketizer {
         if self.synthetic_pts_base_us == 0 {
             self.synthetic_pts_base_us = receive_time_us;
         }
-        let presentation_time_us = u64::from(rtp_timestamp) * 1000 / 90;
+        let presentation_time_us = self.gf16_rtp_unwrap.unwrap_us(rtp_timestamp);
         self.first_packet_presentation_time = if presentation_time_us == 0 && frame_index > 0 {
             receive_time_us.wrapping_sub(self.synthetic_pts_base_us)
         } else {
@@ -899,5 +902,125 @@ impl Depacketizer {
         self.first_packet_presentation_time = r.first_packet_presentation_time;
         self.first_packet_rtp_timestamp = r.first_packet_rtp_timestamp;
         self.frame_capture_start_host_us = r.frame_capture_start_host_us;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fec_gf16::Gf16Frame;
+    use crate::video::{COLORSPACE_REC_709, Pools, VIDEO_FORMAT_MASK_AV1, VideoEvent, VideoStats};
+
+    fn av1_config() -> VideoConfig {
+        VideoConfig {
+            format: VIDEO_FORMAT_MASK_AV1,
+            packet_size: 1392,
+            app_version: [7, 1, 431, -1],
+            rfi: false,
+            pyrowave_records: false,
+            colorspace: COLORSPACE_REC_709,
+            encryption_key: None,
+            early_chunks: false,
+            capture_timing: false,
+        }
+    }
+
+    fn emitted_frames(events: &[VideoEvent]) -> Vec<&Frame> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                VideoEvent::Frame(f) => Some(f),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gf16_frames_unwrap_rtp_timestamps_across_32bit_boundary() {
+        let cfg = av1_config();
+        let mut depacketizer = Depacketizer::new(&cfg);
+        let mut pools = Pools {
+            packet_size: cfg.packet_size,
+            packets: Vec::new(),
+            frames: Vec::new(),
+        };
+        let mut stats = VideoStats::default();
+        let mut events = Vec::new();
+
+        for (idx, (frame_index, frame_type, rtp, recv_us)) in [
+            (1u32, 2u8, 0xFFFF_F000u32, 100_000u64),
+            (2, 1, 0xFFFF_FC00, 116_666),
+            (3, 1, 0, 133_333),
+            (4, 1, 1_500, 150_000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut gf = Gf16Frame {
+                frame_index,
+                frame_type,
+                host_latency: 0,
+                capture_start_host_us: 0,
+                data: vec![0xAA; 16],
+                recovered: 0,
+            };
+            let mut io = Io {
+                sink: &mut events,
+                pools: &mut pools,
+                stats: &mut stats,
+                now_us: recv_us,
+            };
+            depacketizer.process_gf16_frame(&mut gf, 0, recv_us, rtp, &mut io);
+            let frames = emitted_frames(&events);
+            assert_eq!(frames.len(), idx + 1);
+        }
+
+        let frames = emitted_frames(&events);
+        assert!(frames[1].presentation_time_us > frames[0].presentation_time_us);
+        assert_eq!(
+            frames[2].presentation_time_us,
+            ((u128::from(1u64 << 32) * 1000) / 90) as u64
+        );
+        assert!(
+            frames[2].presentation_time_us > frames[1].presentation_time_us,
+            "wrapping onto rtp=0 at 13.25h must advance past pre-wrap PTS instead of rewinding"
+        );
+        assert!(frames[3].presentation_time_us > frames[2].presentation_time_us);
+    }
+
+    #[test]
+    fn gf16_zero_rtp_without_clock_preserves_synthetic_pts_fallback() {
+        let cfg = av1_config();
+        let mut depacketizer = Depacketizer::new(&cfg);
+        let mut pools = Pools {
+            packet_size: cfg.packet_size,
+            packets: Vec::new(),
+            frames: Vec::new(),
+        };
+        let mut stats = VideoStats::default();
+        let mut events = Vec::new();
+
+        for (frame_index, frame_type, recv_us) in [(1u32, 2u8, 1_000_000u64), (2, 1, 1_016_666)] {
+            let mut gf = Gf16Frame {
+                frame_index,
+                frame_type,
+                host_latency: 0,
+                capture_start_host_us: 0,
+                data: vec![0xBB; 16],
+                recovered: 0,
+            };
+            let mut io = Io {
+                sink: &mut events,
+                pools: &mut pools,
+                stats: &mut stats,
+                now_us: recv_us,
+            };
+            depacketizer.process_gf16_frame(&mut gf, 0, recv_us, 0, &mut io);
+        }
+
+        let frames = emitted_frames(&events);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].presentation_time_us, 0);
+        assert_eq!(frames[1].presentation_time_us, 16_666);
     }
 }

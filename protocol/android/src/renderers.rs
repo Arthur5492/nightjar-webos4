@@ -480,8 +480,10 @@ impl VideoDecoder for Video {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AudioMode {
     Opus,
-    /// s16le samples, handed on as Java shorts like decoded Opus.
-    Pcm,
+    /// PCM samples (`bits` = 16 for s16le or 24 for packed 3-byte s24le), handed on as Java shorts.
+    Pcm {
+        bits: u8,
+    },
     /// Whole AC3 or E-AC3 frames, handed on as bytes to a passthrough AudioTrack.
     Encoded,
 }
@@ -605,6 +607,25 @@ pub fn pcm_s16le(packet: Option<&[u8]>, pcm: &mut [i16]) -> usize {
     }
 }
 
+/// A 24-bit signed little-endian PCM packet (`s24le`, packed 3 bytes/sample, interleaved) unpacked
+/// to `i16` into `pcm`, or silence for a lost one. Returns the samples written: the packet's,
+/// capped to `pcm`, or all of `pcm` for a lost packet.
+pub fn pcm_s24le(packet: Option<&[u8]>, pcm: &mut [i16]) -> usize {
+    match packet {
+        Some(bytes) => {
+            let samples = (bytes.len() / 3).min(pcm.len());
+            for (out, triple) in pcm.iter_mut().zip(bytes.as_chunks::<3>().0) {
+                *out = i16::from_le_bytes([triple[1], triple[2]]);
+            }
+            samples
+        }
+        None => {
+            pcm.fill(0);
+            pcm.len()
+        }
+    }
+}
+
 impl AudioRenderer for Audio {
     fn init(&mut self, setup: &AudioSetup) -> Result<(), i32> {
         use rubylight_protocol::audio_ext::{CODEC_AC3, CODEC_EAC3, CODEC_OPUS, CODEC_PCM};
@@ -616,7 +637,9 @@ impl AudioRenderer for Audio {
         let configuration = bridge::int(audio_configuration_to_int(setup.configuration));
         self.mode = match setup.codec {
             CODEC_OPUS => AudioMode::Opus,
-            CODEC_PCM => AudioMode::Pcm,
+            CODEC_PCM => AudioMode::Pcm {
+                bits: setup.pcm_format.map_or(16, |f| f.bits),
+            },
             CODEC_AC3 | CODEC_EAC3 => AudioMode::Encoded,
             other => {
                 platform::error(&format!(
@@ -658,9 +681,16 @@ impl AudioRenderer for Audio {
             return Ok(());
         }
         let opus_config = setup.opus;
+        let sample_rate = if matches!(self.mode, AudioMode::Pcm { .. }) {
+            setup
+                .pcm_format
+                .map_or(opus_config.sample_rate, |f| f.rate_hz)
+        } else {
+            opus_config.sample_rate
+        };
         let args = [
             configuration,
-            bridge::int(opus_config.sample_rate as i32),
+            bridge::int(sample_rate as i32),
             bridge::int(setup.samples_per_frame as i32),
         ];
         let result = b.with_env(|env| Ok(b.int(env, b.m.ar_init, &args).unwrap_or(-1)));
@@ -668,10 +698,7 @@ impl AudioRenderer for Audio {
             return Err(result);
         }
         self.channels = usize::from(setup.configuration.channel_count);
-        self.sample_rate = setup
-            .pcm_format
-            .map_or(opus_config.sample_rate, |f| f.rate_hz)
-            .max(8_000);
+        self.sample_rate = sample_rate.max(8_000);
         if self.mode == AudioMode::Opus {
             let decoder = match opus::Decoder::new(
                 opus_config.sample_rate,
@@ -741,7 +768,8 @@ impl AudioRenderer for Audio {
                 });
                 return;
             }
-            AudioMode::Pcm => pcm_s16le(packet, &mut self.pcm),
+            AudioMode::Pcm { bits: 24 } => pcm_s24le(packet, &mut self.pcm),
+            AudioMode::Pcm { .. } => pcm_s16le(packet, &mut self.pcm),
             AudioMode::Opus => {
                 let decoded = match shared_decoder().as_mut() {
                     Some((decoder, _)) => {
@@ -843,3 +871,38 @@ fn direct_audio_outcome(status: Option<i32>) -> DirectAudioOutcome {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pcm_tests {
+    use super::*;
+
+    #[test]
+    fn pcm_s24le_unpacks_packed_24bit_signed_samples_and_handles_loss() {
+        // +max (0x7FFFFF -> +32767), -1.0 (0x800000 -> -32768), +0.5 (0x400000 -> +16384), -1 (0xFFFFFF -> -1)
+        let packet = [
+            0xFF, 0xFF, 0x7F, // +0x7FFFFF
+            0x00, 0x00, 0x80, // -0x800000
+            0x00, 0x00, 0x40, // +0x400000
+            0xFF, 0xFF, 0xFF, // -1
+        ];
+        let mut out = [0i16; 6];
+        assert_eq!(pcm_s24le(Some(&packet), &mut out), 4);
+        assert_eq!(out[..4], [32767, -32768, 16384, -1]);
+
+        // Packet larger than output buffer caps cleanly to `pcm.len()` without overread.
+        let mut small = [0i16; 2];
+        assert_eq!(pcm_s24le(Some(&packet), &mut small), 2);
+        assert_eq!(small, [32767, -32768]);
+
+        // Trailing partial bytes (< 3) are ignored cleanly.
+        let truncated = [0x00, 0x00, 0x40, 0xAA, 0xBB];
+        let mut single = [0i16; 4];
+        assert_eq!(pcm_s24le(Some(&truncated), &mut single), 1);
+        assert_eq!(single[0], 16384);
+
+        // Lost packet fills all of `pcm` with silence.
+        out.fill(42);
+        assert_eq!(pcm_s24le(None, &mut out), 6);
+        assert!(out.iter().all(|&s| s == 0));
+    }
+}

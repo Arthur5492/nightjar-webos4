@@ -71,11 +71,15 @@ pub struct PacketQueue {
 
 impl PacketQueue {
     /// Scales the queue bound so sub-5 ms Hi-Res PCM streams retain ~150 ms of headroom before
-    /// flushing, matching 30 x 5 ms Opus packets.
+    /// flushing, matching 30 x 5 ms Opus packets. Zero duration keeps the default bound.
     pub fn set_packet_duration_us(&self, packet_us: u32) {
-        let scaled = AUDIO_QUEUE_TARGET_US
-            .div_ceil(packet_us.max(1) as usize)
-            .clamp(AUDIO_QUEUE_BOUND, MAX_AUDIO_QUEUE_BOUND);
+        let scaled = if packet_us == 0 {
+            AUDIO_QUEUE_BOUND
+        } else {
+            AUDIO_QUEUE_TARGET_US
+                .div_ceil(packet_us as usize)
+                .clamp(AUDIO_QUEUE_BOUND, MAX_AUDIO_QUEUE_BOUND)
+        };
         lock(&self.state).bound = scaled;
     }
 
@@ -190,7 +194,12 @@ impl AudioShared {
         let (rate_hz, frames) = hires.unwrap_or((0, 0));
         self.hires_rate_hz.store(rate_hz, Ordering::Relaxed);
         self.hires_frames.store(frames, Ordering::Relaxed);
-        self.queue.set_packet_duration_us(packet_us);
+        let effective_us = if packet_us > 0 {
+            packet_us
+        } else {
+            packet_ms.saturating_mul(1000)
+        };
+        self.queue.set_packet_duration_us(effective_us);
     }
 
     /// `LiGetPendingAudioDuration`: the milliseconds of audio waiting for the renderer.
@@ -820,5 +829,24 @@ mod tests {
                 "steady {rate} Hz Hi-Res PCM must emit zero false jitter warnings: {lines:?}"
             );
         }
+
+        // Zero-microsecond fallback paths keep AUDIO_QUEUE_BOUND (or scale from packet_ms) instead
+        // of inflating the packet queue bound to MAX_AUDIO_QUEUE_BOUND via packet_us.max(1).
+        let zero_us = AudioShared::default();
+        zero_us.queue.set_packet_duration_us(0);
+        for i in 0..=AUDIO_QUEUE_BOUND {
+            zero_us.queue.offer(Some(vec![i as u8]));
+        }
+        assert_eq!(zero_us.queue.overflows.load(Ordering::Relaxed), 1);
+
+        let ms_fallback = AudioShared::default();
+        ms_fallback.set_timing(2, 0, None);
+        for i in 0..75u8 {
+            assert!(ms_fallback.queue.offer(Some(vec![i])));
+        }
+        assert_eq!(ms_fallback.queue.overflows.load(Ordering::Relaxed), 0);
+        assert_eq!(ms_fallback.pending_ms(), 150);
+        assert!(ms_fallback.queue.offer(Some(vec![75])));
+        assert_eq!(ms_fallback.queue.overflows.load(Ordering::Relaxed), 1);
     }
 }
