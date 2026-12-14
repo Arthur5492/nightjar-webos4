@@ -88,11 +88,29 @@ public class VulkanRendererBridge {
 
     static volatile NativeOps nativeOps = DEFAULT_NATIVE_OPS;
 
-    private static Boolean supported;
-    private static boolean hdrColorSpaces;
-    private static String unsupportedReason;
-    private static boolean probedWithoutAppContext;
+    private static final class ProbeResult {
+        final boolean supported;
+        final boolean hdrColorSpaces;
+        final String unsupportedReason;
+        final boolean probedWithoutAppContext;
+
+        ProbeResult(boolean supported, boolean hdrColorSpaces, String unsupportedReason,
+                    boolean probedWithoutAppContext) {
+            this.supported = supported;
+            this.hdrColorSpaces = hdrColorSpaces;
+            this.unsupportedReason = unsupportedReason;
+            this.probedWithoutAppContext = probedWithoutAppContext;
+        }
+    }
+
+    // Lock order: PROBE_LOCK -> GpuDriverStore.class -> STATE_LOCK.
+    // STATE_LOCK is a pure leaf lock protecting appContext/probeResult/probeGeneration so
+    // setAppContext() and onCustomDriverChanged() never contend with in-flight GpuDriverStore probes.
+    private static final Object PROBE_LOCK = new Object();
+    private static final Object STATE_LOCK = new Object();
     private static volatile Context appContext;
+    private static volatile ProbeResult probeResult;
+    private static long probeGeneration;
 
     // handle and decoderSurface are used under the gate's lock once the renderer is running
     private final RendererGate gate = new RendererGate();
@@ -111,47 +129,67 @@ public class VulkanRendererBridge {
      * Supplies the application context so the Vulkan video renderer can use the user's selected
      * custom Vulkan driver from {@link GpuDriverStore} when one is configured.
      */
-    public static synchronized void setAppContext(Context context) {
+    public static void setAppContext(Context context) {
         if (context == null) return;
         Context app = context.getApplicationContext();
-        appContext = app != null ? app : context;
-        if (supported != null && probedWithoutAppContext) {
-            supported = null;
-            hdrColorSpaces = false;
-            unsupportedReason = null;
-            probedWithoutAppContext = false;
+        Context resolved = app != null ? app : context;
+        synchronized (STATE_LOCK) {
+            boolean wasNull = appContext == null;
+            appContext = resolved;
+            if (wasNull || (probeResult != null && probeResult.probedWithoutAppContext)) {
+                probeResult = null;
+                probeGeneration++;
+            }
         }
     }
 
-    static synchronized void setAppContextForTest(Context context) {
-        appContext = context;
-        if (context != null && supported != null && probedWithoutAppContext) {
-            supported = null;
-            hdrColorSpaces = false;
-            unsupportedReason = null;
-            probedWithoutAppContext = false;
+    static void setAppContextForTest(Context context) {
+        synchronized (STATE_LOCK) {
+            boolean wasNull = appContext == null;
+            appContext = context;
+            if (context != null && (wasNull || (probeResult != null && probeResult.probedWithoutAppContext))) {
+                probeResult = null;
+                probeGeneration++;
+            }
         }
     }
 
-    static synchronized void onCustomDriverChanged() {
-        supported = null;
-        hdrColorSpaces = false;
-        unsupportedReason = null;
-        probedWithoutAppContext = false;
+    static void onCustomDriverChanged() {
+        synchronized (STATE_LOCK) {
+            probeResult = null;
+            probeGeneration++;
+        }
     }
 
     /**
      * Whether this device can run the renderer. Needs Android 10 for the NDK APIs it uses,
      * plus Vulkan 1.1 with AHardwareBuffer import and YCbCr sampling.
      */
-    public static synchronized boolean isSupported() {
-        if (supported == null) {
+    public static boolean isSupported() {
+        return probe().supported;
+    }
+
+    private static ProbeResult probe() {
+        ProbeResult cached = probeResult;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (PROBE_LOCK) {
+            cached = probeResult;
+            if (cached != null) {
+                return cached;
+            }
             long startNs = System.nanoTime();
             boolean result = false;
             boolean hdr = false;
             String reason = null;
-            Context ctx = appContext;
-            probedWithoutAppContext = ctx == null;
+            Context ctx;
+            long startGeneration;
+            synchronized (STATE_LOCK) {
+                ctx = appContext;
+                startGeneration = probeGeneration;
+            }
+            boolean withoutAppContext = ctx == null;
             try {
                 nativeOps.loadLibrary();
                 GpuDriverStore.Driver custom = (ctx != null && GpuDriverStore.isSupported())
@@ -188,33 +226,40 @@ public class VulkanRendererBridge {
             } catch (UnsatisfiedLinkError e) {
                 reason = "native library unavailable: " + e.getMessage();
             }
-            hdrColorSpaces = hdr;
-            unsupportedReason = result ? null : reason;
+            String finalReason = result ? null : reason;
             LimeLog.info("Vulkan renderer supported: " + result + " (probe took " +
                     (System.nanoTime() - startNs) / 1000000 + " ms)" +
-                    (result ? ", HDR colour spaces: " + hdrColorSpaces : "") +
-                    (result || unsupportedReason == null ? "" : ", " + unsupportedReason));
-            supported = result;
+                    (result ? ", HDR colour spaces: " + hdr : "") +
+                    (result || finalReason == null ? "" : ", " + finalReason));
+            ProbeResult fresh = new ProbeResult(result, hdr, finalReason, withoutAppContext);
+            synchronized (STATE_LOCK) {
+                if (probeGeneration == startGeneration) {
+                    probeResult = fresh;
+                }
+            }
+            return fresh;
         }
-        return supported;
     }
 
     /**
      * Whether the renderer runs here and its instance has VK_EXT_swapchain_colorspace: it then shows
      * HLG as well as HDR10, through the HDR colour spaces (Android 15+) or the window dataspace.
      */
-    public static synchronized boolean drawsHlg() {
-        return isSupported() && hdrColorSpaces;
+    public static boolean drawsHlg() {
+        ProbeResult result = probe();
+        return result.supported && result.hdrColorSpaces;
     }
 
     /** Why {@link #isSupported()} is false, or null if it is true or not yet known. */
-    public static synchronized String getUnsupportedReason() {
-        return unsupportedReason;
+    public static String getUnsupportedReason() {
+        ProbeResult cached = probeResult;
+        return cached != null ? cached.unsupportedReason : null;
     }
 
     /** The native layer's last error text, or null; for the reason a start failed. */
-    public static synchronized String getLastError() {
-        return supported == null || !supported ? null : nativeOps.lastError();
+    public static String getLastError() {
+        ProbeResult cached = probeResult;
+        return cached == null || !cached.supported ? null : nativeOps.lastError();
     }
 
     /**

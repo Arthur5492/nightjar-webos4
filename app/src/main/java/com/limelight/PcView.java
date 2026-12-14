@@ -601,7 +601,8 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
         }
         if (details.state == ComputerDetails.State.ONLINE) {
             existingEntry.wakeSentAt = 0;
-            com.limelight.update.HostUpdateChecker.check(this, details.caps, pcGridAdapter::notifyDataSetChanged);
+            com.limelight.update.HostUpdateChecker.check(this, details.caps,
+                    view -> { if (view.pcGridAdapter != null) view.pcGridAdapter.notifyDataSetChanged(); });
         }
         viewActions.findRunningGame(existingEntry);
         // The first saved app list of a PC without the native API makes Home available.

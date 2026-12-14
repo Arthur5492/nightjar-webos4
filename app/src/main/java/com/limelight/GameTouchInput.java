@@ -69,8 +69,8 @@ final class GameTouchInput {
 
     /** Called when a physical mouse/touchpad event arrives; engages Automatic mouse mode or Local mouse cursor lazily if needed. */
     void notePhysicalMouseUsed() {
-        hasExternalMouse();
         if (physicalMouseSeen) return;
+        hasExternalMouse();
         physicalMouseSeen = true;
         fingerTouch.syncMouseLocalCursor();
         if ((game.prefConfig.mouseMode == MouseModeChoice.AUTOMATIC && game.automaticMouse == null)
