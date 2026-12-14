@@ -317,3 +317,91 @@ fn push_into_reuses_buffer_and_rejects_finished_or_older_frames() {
     assert!(block0.data.len() > block0.data_len);
     assert!(block0.parity_data.len() > block0.parity_len);
 }
+
+#[test]
+fn push_into_does_not_latch_finished_on_header_or_dimension_error() {
+    // 1) If `finish_frame` rejects a corrupted GF(2^16) frame header after `block.finish()`,
+    // `finished` must remain false so advancing to the next frame counts it as dropped.
+    let mut assembler = Gf16FrameAssembler::default();
+    let mut frame1 = frame_packets(1, &picture(900), 600, 100, 20);
+    // Data shards = 2 (bytes 0..8 = header + payload; corrupt `last_payload_len` > slice).
+    frame1[0][PAYLOAD_OFFSET + 4..PAYLOAD_OFFSET + 6].copy_from_slice(&(605u16).to_le_bytes());
+    assert!(matches!(assembler.push(&frame1[0]), Ok(None)));
+    assert!(assembler.push(&frame1[1]).is_err());
+    assert_eq!(assembler.current_frame(), Some(1));
+    assert_eq!(assembler.frames_dropped, 0);
+
+    let frame2_payload = picture(900);
+    let frame2 = frame_packets(2, &frame2_payload, 600, 100, 20);
+    let mut out = None;
+    for pkt in &frame2[..2] {
+        if let Some(f) = assembler.push(pkt).expect("frame 2 clean") {
+            out = Some(f);
+        }
+    }
+    let assembled2 = out.expect("frame 2 must assemble cleanly");
+    assert_eq!(assembled2.data, frame2_payload);
+    assert_eq!(
+        assembler.frames_dropped, 1,
+        "failed frame 1 must increment frames_dropped on frame transition"
+    );
+
+    // 2) Mismatched shard dimensions/payload sizes must return Err without mutating the active frame.
+    let frame3_payload = picture(900);
+    let frame3 = frame_packets(3, &frame3_payload, 600, 100, 20);
+    assert!(matches!(assembler.push(&frame3[0]), Ok(None)));
+    assert_eq!(assembler.current_frame(), Some(3));
+    assert_eq!(assembler.shard_counts(), (2, 1, 1, 0));
+
+    let mut wrong_len = frame3[1].clone();
+    wrong_len.truncate(wrong_len.len() - 8);
+    assert!(assembler.push(&wrong_len).is_err());
+    assert_eq!(assembler.current_frame(), Some(3));
+    assert_eq!(assembler.shard_counts(), (2, 1, 1, 0));
+
+    let mut wrong_count = frame3[1].clone();
+    let bad_hdr = BlockHeader {
+        shard_index: 1,
+        data_shards: 3,
+        parity_shards: 1,
+        block_index: 0,
+        block_count: 1,
+    };
+    wrong_count[HEADER_OFFSET..PAYLOAD_OFFSET].copy_from_slice(&bad_hdr.encode());
+    assert!(assembler.push(&wrong_count).is_err());
+    assert_eq!(assembler.current_frame(), Some(3));
+    assert_eq!(assembler.shard_counts(), (2, 1, 1, 0));
+
+    // Real shard 1 still completes frame 3 cleanly.
+    let assembled3 = assembler
+        .push(&frame3[1])
+        .expect("real shard 1 succeeds")
+        .expect("frame 3 completes");
+    assert_eq!(assembled3.data, frame3_payload);
+
+    // 3) An undersized single-shard frame must fail before switching current_frame.
+    let frame4_payload = picture(900);
+    let frame4 = frame_packets(4, &frame4_payload, 600, 100, 20);
+    assert!(matches!(assembler.push(&frame4[0]), Ok(None)));
+    let mut bad_single = vec![0u8; PAYLOAD_OFFSET + 4];
+    bad_single[0] = 0x90;
+    bad_single[20..24].copy_from_slice(&5u32.to_le_bytes());
+    bad_single[MULTI_FEC_FLAGS_OFFSET] = 0x10 | MULTI_FEC_FLAG_GF16;
+    bad_single[HEADER_OFFSET..PAYLOAD_OFFSET].copy_from_slice(
+        &BlockHeader {
+            shard_index: 0,
+            data_shards: 1,
+            parity_shards: 0,
+            block_index: 0,
+            block_count: 1,
+        }
+        .encode(),
+    );
+    assert!(assembler.push(&bad_single).is_err());
+    assert_eq!(assembler.current_frame(), Some(4));
+    let assembled4 = assembler
+        .push(&frame4[1])
+        .expect("frame 4 unaffected")
+        .expect("frame 4 completes");
+    assert_eq!(assembled4.data, frame4_payload);
+}

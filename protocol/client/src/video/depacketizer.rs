@@ -294,6 +294,7 @@ impl Depacketizer {
             number: frame_number,
             frame_type,
             after_invalidation: self.frame_after_invalidation,
+            ltr: frame_is_ltr,
             host_processing_latency: self.frame_host_processing_latency,
             receive_time_us: self.first_packet_receive_time_us,
             enqueue_time_us: io.now_us,

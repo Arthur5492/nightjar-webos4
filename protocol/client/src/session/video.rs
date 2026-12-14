@@ -604,16 +604,18 @@ fn receive_batch_stamped<'b>(
                     staged: Some(&mut *staged),
                     signals: &mut *signals,
                     recovery_anchor: None,
+                    frame_completed: false,
                 };
                 receiver.receive_in_batch(datagram, now, next == count, &mut sink);
                 recovery_anchor = sink.recovery_anchor;
+                let frame_completed = sink.frame_completed;
                 let drops_after = receiver.stats().frame_drops;
                 if drops_after != drops_before
                     && shared.reanchor_poll(drops_after, reanchor_disabled, recovery_anchor)
                 {
                     signals.push(VideoSignal::RequestIdr);
                 }
-                section_ended = signals[before..].iter().any(ends_section);
+                section_ended = frame_completed || signals[before..].iter().any(ends_section);
                 if let Some(d) = direct.as_deref_mut() {
                     if !d.rfi_cleared && !d.decoder.recovers_with_rfi() {
                         receiver.recover_with_idr_only();
@@ -641,12 +643,16 @@ fn receive_batch_stamped<'b>(
         }
         // Outside the lock.
         if let Some(d) = direct.as_deref_mut().filter(|d| !d.ready.is_empty()) {
-            // Flush urgent signals (LTR acks, TransportFeedback, RequestIdr) before decoder
-            // submission can block waiting for an input buffer.
+            // Flush urgent signals (TransportFeedback, RequestIdr, InvalidateFrames) before
+            // decoder submission can block waiting for an input buffer, then flush any decoder-
+            // confirmed LTR acks emitted by `d.submit`.
             if !signals.is_empty() {
                 route_signals(signals);
             }
-            d.submit(shared);
+            d.submit(shared, signals);
+            if !signals.is_empty() {
+                route_signals(signals);
+            }
             if next >= count && !d.needs_settle() {
                 d.hand_back_done(shared);
                 break;
@@ -708,6 +714,7 @@ fn decode_loop(
                         staged: None,
                         signals: &mut signals,
                         recovery_anchor: None,
+                        frame_completed: false,
                     };
                     lock(&shared.receiver).request_decoder_refresh(&mut sink);
                     route_signals(&mut signals);
@@ -747,6 +754,12 @@ fn decode_loop(
         let need_idr = status == DecodeStatus::NeedIdr;
         let decoded_idr = status == DecodeStatus::Ok
             && (std::mem::take(&mut skipped_idr) || frame.frame_type == FrameType::Idr);
+        if status == DecodeStatus::Ok && frame.ltr {
+            signals.push(VideoSignal::FrameReceived {
+                frame: frame.number,
+                ltr: true,
+            });
+        }
         if need_idr {
             skipped_idr = false;
             shared.counters.need_idr.fetch_add(1, Ordering::Relaxed);
@@ -767,6 +780,7 @@ fn decode_loop(
                     staged: None,
                     signals: &mut signals,
                     recovery_anchor: None,
+                    frame_completed: false,
                 };
                 receiver.request_decoder_refresh(&mut sink);
             }

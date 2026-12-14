@@ -314,6 +314,27 @@ impl Gf16FrameAssembler {
         }
     }
 
+    /// Returns the frame index currently held by the assembler, if any.
+    pub(crate) fn current_frame(&self) -> Option<u32> {
+        self.frame
+    }
+
+    /// Returns `(data_shards, parity_shards, data_received, parity_received)` summed over the
+    /// blocks currently allocated for [`Self::current_frame`].
+    pub(crate) fn shard_counts(&self) -> (u32, u32, u32, u32) {
+        self.blocks.iter().flatten().fold(
+            (0u32, 0u32, 0u32, 0u32),
+            |(data, parity, recv_d, recv_p), block| {
+                (
+                    data.saturating_add(u32::try_from(block.data_shards).unwrap_or(u32::MAX)),
+                    parity.saturating_add(u32::try_from(block.parity_shards).unwrap_or(u32::MAX)),
+                    recv_d.saturating_add(u32::try_from(block.data_received).unwrap_or(u32::MAX)),
+                    recv_p.saturating_add(u32::try_from(block.parity_received).unwrap_or(u32::MAX)),
+                )
+            },
+        )
+    }
+
     /// Returns whether `frame_index` is already finished or older than the frame currently being
     /// assembled, so callers can pre-drop trailing parity before AEAD decryption when arrival
     /// feedback is not active.
@@ -343,10 +364,27 @@ impl Gf16FrameAssembler {
     ) -> Result<Option<Gf16Frame>, FecError> {
         let (header, payload) = fec_gf16::parse_packet(packet).ok_or(FecError::BadShards)?;
         let index = u32::from_le_bytes(packet[20..24].try_into().map_err(|_| FecError::BadShards)?);
+        let header_len = if self.capture_timing {
+            8 + rubylight_protocol::capture_latency::CAPTURE_TIMING_BYTES
+        } else {
+            8
+        };
+        if header.block_count == 1 && header.data_shards == 1 && payload.len() < header_len {
+            return Err(FecError::BadShards);
+        }
         match self.frame {
             Some(current) if index == current => {
                 if self.finished {
                     return Ok(None);
+                }
+                if self.blocks.len() != usize::from(header.block_count)
+                    || self
+                        .blocks
+                        .iter()
+                        .flatten()
+                        .any(|block| block.shard_bytes != payload.len())
+                {
+                    return Err(FecError::BadShards);
                 }
             }
             Some(current) if is_before(index, current) => return Ok(None),
@@ -360,15 +398,6 @@ impl Gf16FrameAssembler {
                 self.blocks
                     .resize_with(usize::from(header.block_count), || None);
             }
-        }
-        if self.blocks.len() != usize::from(header.block_count)
-            || self
-                .blocks
-                .iter()
-                .flatten()
-                .any(|block| block.shard_bytes != payload.len())
-        {
-            return Err(FecError::BadShards);
         }
         let recycled = &mut self.recycled;
         let slot = &mut self.blocks[usize::from(header.block_index)];
@@ -387,7 +416,6 @@ impl Gf16FrameAssembler {
         {
             return Ok(None);
         }
-        self.finished = true;
         let mut recovered = 0;
         let mut total_raw = 0usize;
         for block in self.blocks.iter_mut().flatten() {
@@ -395,11 +423,6 @@ impl Gf16FrameAssembler {
             total_raw += block.data_len;
         }
         let slice = payload.len();
-        let header_len = if self.capture_timing {
-            8 + rubylight_protocol::capture_latency::CAPTURE_TIMING_BYTES
-        } else {
-            8
-        };
         if total_raw < header_len {
             return Err(FecError::BadShards);
         }
@@ -456,6 +479,7 @@ impl Gf16FrameAssembler {
             data.extend_from_slice(&avail[..take]);
             remaining -= take;
         }
+        self.finished = true;
         Ok(Some(Gf16Frame {
             frame_index: index,
             frame_type,

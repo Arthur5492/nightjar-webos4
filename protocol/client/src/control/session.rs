@@ -106,7 +106,7 @@ pub struct ControlSession {
     fec_summaries: FecSummaries,
     next_ping: Option<Instant>,
 
-    last_good_frame: u32,
+    last_good_frame: Option<u32>,
     last_seen_frame: u32,
     first_frame_at: Option<Instant>,
     interval_start: Option<Instant>,
@@ -156,7 +156,7 @@ impl ControlSession {
             fec_reports: FecReports::default(),
             fec_summaries: FecSummaries::default(),
             next_ping: None,
-            last_good_frame: 0,
+            last_good_frame: None,
             last_seen_frame: 0,
             first_frame_at: None,
             interval_start: None,
@@ -398,7 +398,7 @@ impl ControlSession {
     }
 
     pub fn last_good_frame(&self) -> u32 {
-        self.last_good_frame
+        self.last_good_frame.unwrap_or(0)
     }
 
     pub fn hdr_enabled(&self) -> bool {

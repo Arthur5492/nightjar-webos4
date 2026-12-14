@@ -1087,6 +1087,214 @@ fn encrypted_gf16_trailing_parity_pre_drops_without_feedback_and_tallies_with_fe
     assert_eq!(frames(&plain_events)[0].data(), payload.as_slice());
 }
 
+fn gf16_test_frame(
+    seq: &mut u16,
+    frame_no: u32,
+    payload: &[u8],
+    kind: u8,
+    slice: usize,
+    per_block: usize,
+    percent: usize,
+) -> Vec<Vec<u8>> {
+    use rubylight_protocol::fec_gf16::{
+        BlockHeader, HEADER_OFFSET, MULTI_FEC_FLAG_GF16, MULTI_FEC_FLAGS_OFFSET, PAYLOAD_OFFSET,
+    };
+
+    let total = payload.len() + 8;
+    let mut bytes = vec![1, 7, 0, kind];
+    let last = total % slice;
+    bytes.extend_from_slice(&((if last == 0 { slice } else { last }) as u16).to_le_bytes());
+    bytes.extend_from_slice(&[0, 0]);
+    bytes.extend_from_slice(payload);
+    bytes.resize(total.div_ceil(slice) * slice, 0);
+    let shards: Vec<&[u8]> = bytes.chunks(slice).collect();
+    let blocks: Vec<&[&[u8]]> = shards.chunks(per_block).collect();
+    let mut packets = Vec::new();
+    for (block_index, data) in blocks.iter().enumerate() {
+        let parity_count = if percent == 0 {
+            0
+        } else {
+            (data.len() * percent).div_ceil(100)
+        };
+        let parity: Vec<Vec<u8>> = if parity_count == 0 {
+            Vec::new()
+        } else {
+            let mut enc =
+                reed_solomon_simd::ReedSolomonEncoder::new(data.len(), parity_count, slice)
+                    .unwrap();
+            for shard in data.iter() {
+                enc.add_original_shard(shard).unwrap();
+            }
+            enc.encode()
+                .unwrap()
+                .recovery_iter()
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        for (i, body) in data
+            .iter()
+            .copied()
+            .chain(parity.iter().map(Vec::as_slice))
+            .enumerate()
+        {
+            let mut pkt = vec![0u8; PAYLOAD_OFFSET + slice];
+            pkt[0] = 0x90;
+            pkt[2..4].copy_from_slice(&seq.to_be_bytes());
+            *seq = seq.wrapping_add(1);
+            pkt[20..24].copy_from_slice(&frame_no.to_le_bytes());
+            pkt[28..32].copy_from_slice(&((percent as u32) << 4).to_le_bytes());
+            pkt[MULTI_FEC_FLAGS_OFFSET] = 0x10 | MULTI_FEC_FLAG_GF16;
+            let hdr = BlockHeader {
+                shard_index: i as u16,
+                data_shards: data.len() as u16,
+                parity_shards: parity_count as u16,
+                block_index: block_index as u8,
+                block_count: blocks.len() as u8,
+            };
+            pkt[HEADER_OFFSET..PAYLOAD_OFFSET].copy_from_slice(&hdr.encode());
+            pkt[PAYLOAD_OFFSET..].copy_from_slice(body);
+            packets.push(pkt);
+        }
+    }
+    packets
+}
+
+#[test]
+fn gf16_clean_gap_invalidates_immediately_and_emits_fec_status() {
+    let mut cfg = config(0x1);
+    cfg.rfi = true;
+    let mut rx = VideoReceiver::new(cfg);
+    rx.enable_gf16();
+    let mut seq = 100u16;
+
+    // Frame 1: clean IDR -> must emit no FecStatus.
+    let f1 = gf16_test_frame(&mut seq, 1, &h264_idr(), 2, 1024, 100, 20);
+    let mut events = Vec::new();
+    for pkt in &f1 {
+        rx.receive(pkt, 1_000_000, &mut events);
+    }
+    assert_eq!(frames(&events).len(), 1);
+    rx.frame_decoded(FrameType::Idr);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, VideoEvent::Signal(VideoSignal::FecStatus(_)))),
+        "clean GF(2^16) frame without loss must skip FecStatus: {events:?}"
+    );
+
+    // PEN-02: Clean gap frame 1 -> frame 3 must emit InvalidateFrames(2, 2) immediately on packet 0 of frame 3.
+    events.clear();
+    let f3 = gf16_test_frame(&mut seq, 3, &h264_p(2500), 5, 1024, 100, 25);
+    rx.receive(&f3[0], 1_016_000, &mut events);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
+        )),
+        "clean GF(2^16) gap 1 -> 3 must emit InvalidateFrames immediately: {events:?}"
+    );
+
+    // Complete frame 3 via recovery with duplicate shard 0 (drop data shard 1, replay data shard 0, send parity).
+    events.clear();
+    rx.receive(&f3[0], 1_016_100, &mut events); // duplicate shard 0 must not inflate counts
+    for pkt in &f3[2..] {
+        rx.receive(pkt, 1_016_200, &mut events);
+    }
+    assert_eq!(frames(&events).len(), 1);
+    let fec_status_pos = events
+        .iter()
+        .position(|e| matches!(e, VideoEvent::Signal(VideoSignal::FecStatus(_))))
+        .expect("recovered GF(2^16) frame must emit FecStatus");
+    let fec_block_pos = events
+        .iter()
+        .position(|e| matches!(e, VideoEvent::Signal(VideoSignal::FecBlock(_))))
+        .expect("recovered GF(2^16) frame must emit FecBlock");
+    assert!(
+        fec_status_pos < fec_block_pos,
+        "FecStatus must precede FecBlock on the wire"
+    );
+    let VideoEvent::Signal(VideoSignal::FecStatus(status)) = &events[fec_status_pos] else {
+        unreachable!()
+    };
+    assert_eq!(status.frame_index, 3);
+    assert_eq!(status.block_index, 0);
+    assert_eq!(status.block_count, 1);
+    assert!(status.received_data_packets < status.total_data_packets);
+    assert!(
+        u32::from(status.received_data_packets) + u32::from(status.received_parity_packets)
+            >= u32::from(status.total_data_packets)
+    );
+    assert_eq!(status.fec_percentage, 25);
+
+    // E2E-1 + PEN-01: Multi-block frame 4 loses unseen block 1, then receives a frame 5 packet that
+    // advances `current_frame` to 5 before failing `finish_frame` (`last_payload_len > slice`) ->
+    // must still emit unrecoverable FecStatus + FecBlock + InvalidateFrames for frame 4.
+    events.clear();
+    let f4 = gf16_test_frame(&mut seq, 4, &h264_p(2500), 1, 1024, 2, 20);
+    // Send only 1 shard of block 0 (leave block 0 incomplete and block 1 unseen).
+    rx.receive(&f4[0], 1_032_000, &mut events);
+    let mut bad_f5 = f3[0].clone();
+    bad_f5[20..24].copy_from_slice(&5u32.to_le_bytes());
+    bad_f5
+        [rubylight_protocol::fec_gf16::HEADER_OFFSET..rubylight_protocol::fec_gf16::PAYLOAD_OFFSET]
+        .copy_from_slice(
+            &rubylight_protocol::fec_gf16::BlockHeader {
+                shard_index: 0,
+                data_shards: 1,
+                parity_shards: 0,
+                block_index: 0,
+                block_count: 1,
+            }
+            .encode(),
+        );
+    bad_f5[rubylight_protocol::fec_gf16::PAYLOAD_OFFSET + 4
+        ..rubylight_protocol::fec_gf16::PAYLOAD_OFFSET + 6]
+        .copy_from_slice(&(2048u16).to_le_bytes());
+    rx.receive(&bad_f5, 1_048_000, &mut events);
+    let f4_status_pos = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                VideoEvent::Signal(VideoSignal::FecStatus(s)) if s.frame_index == 4
+            )
+        })
+        .expect("unrecovered multi-block GF(2^16) frame must emit FecStatus");
+    let f4_block_pos = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                VideoEvent::Signal(VideoSignal::FecBlock(b)) if b.frame == 4 && b.unrecovered
+            )
+        })
+        .expect("unrecovered GF(2^16) frame must emit unrecovered FecBlock");
+    assert!(f4_status_pos < f4_block_pos);
+    let VideoEvent::Signal(VideoSignal::FecStatus(f4_status)) = &events[f4_status_pos] else {
+        unreachable!()
+    };
+    assert!(
+        u32::from(f4_status.received_data_packets) + u32::from(f4_status.received_parity_packets)
+            < u32::from(f4_status.total_data_packets),
+        "unrecovered frame must keep received < total_data even with unseen blocks: {f4_status:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 4, last: 4 })
+    )));
+
+    // Oversized shard counts (> u16::MAX) clamp safely to u16::MAX.
+    let clamped = VideoReceiver::build_gf16_fec_status(
+        99, 80_000, 16_000, 79_500, 500, 0xffff, 16, 500, 1000, 500, 20, 500, false,
+    );
+    assert_eq!(clamped.total_data_packets, u16::MAX);
+    assert!(clamped.received_data_packets < clamped.total_data_packets);
+    assert!(
+        u32::from(clamped.received_data_packets) + u32::from(clamped.received_parity_packets)
+            >= u32::from(clamped.total_data_packets)
+    );
+}
+
 mod capture_timing;
 mod dolby_vision;
 pub(crate) mod early_chunks;

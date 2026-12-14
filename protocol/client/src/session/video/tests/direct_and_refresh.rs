@@ -714,3 +714,239 @@ fn direct_submit_routes_signals_before_submit_and_skips_redundant_relock() {
     );
     assert_eq!(shared.counters.submitted.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn ltr_ack_is_emitted_only_after_reanchor_and_decode_ok_on_direct_and_queue_paths() {
+    use crate::video::tests::{Host, config};
+
+    struct StatusPerFrameDecoder {
+        next_statuses: Mutex<VecDeque<DecodeStatus>>,
+    }
+
+    impl VideoDecoder for StatusPerFrameDecoder {
+        fn setup(&mut self, _: &crate::session::VideoSetup) -> Result<(), i32> {
+            Ok(())
+        }
+
+        fn submit(&mut self, _: &Frame) -> DecodeStatus {
+            lock(&self.next_statuses)
+                .pop_front()
+                .unwrap_or(DecodeStatus::Ok)
+        }
+    }
+
+    // 1) Direct path: type-5 LTR frame reassembly strips `ltr: true` in Sink::signal, suppresses
+    // FrameReceived { ltr: true } on DecodeStatus::NeedIdr and when held by ReanchorGate, and emits it
+    // only once ReanchorGate admits AND decoder.submit returns DecodeStatus::Ok.
+    let cfg = crate::video::VideoConfig {
+        rfi: true,
+        ..config(0x1)
+    };
+    let shared = Arc::new(VideoShared::new(VideoReceiver::new(cfg.clone())));
+    let mut direct = Direct::new(
+        Box::new(StatusPerFrameDecoder {
+            next_statuses: Mutex::new(VecDeque::from([
+                DecodeStatus::Ok,      // frame 1 (IDR)
+                DecodeStatus::NeedIdr, // frame 2 (LTR rejected by decoder -> must not ack)
+                DecodeStatus::Ok,      // frame 3 (IDR refresh)
+                DecodeStatus::Ok,      // frame 4 (LTR accepted -> must ack)
+            ])),
+        }),
+        KeyFrameRequests::new(60),
+    );
+    let mut host = Host::new();
+    let mut pkt_frames = host.frame(&crate::video::tests::h264_idr(), 2);
+    let mut ltr2 = host.frame(&crate::video::tests::h264_p(200), 1);
+    ltr2[0][25] = 0x1; // NV_VIDEO_PACKET_EXTRA_FLAG_LTR_FRAME
+    let idr3 = host.frame(&crate::video::tests::h264_idr(), 2);
+    let mut ltr4 = host.frame(&crate::video::tests::h264_p(200), 5);
+    ltr4[0][25] = 0x1; // NV_VIDEO_PACKET_EXTRA_FLAG_LTR_FRAME
+    pkt_frames.extend(ltr2);
+    pkt_frames.extend(idr3);
+    pkt_frames.extend(ltr4);
+    let mut collected = Vec::new();
+    let mut signals = Vec::new();
+    receive_batch(
+        &shared,
+        Some(&mut direct),
+        &mut signals,
+        pkt_frames.len(),
+        |i| pkt_frames[i].as_slice(),
+        &mut None,
+        &mut StagedChunks::default(),
+        |signals| collected.append(signals),
+    );
+    let ltr_acks: Vec<u32> = collected
+        .iter()
+        .filter_map(|s| match s {
+            VideoSignal::FrameReceived { frame, ltr: true } => Some(*frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ltr_acks,
+        vec![4],
+        "Direct path must emit LTR ack only after DecodeStatus::Ok (frame 2 failed): {collected:?}"
+    );
+    assert_eq!(
+        collected
+            .iter()
+            .filter(|s| matches!(s, VideoSignal::FrameReceived { frame: 2, .. }))
+            .count(),
+        0,
+        "NeedIdr-rejected LTR frame must emit zero FrameReceived signals: {collected:?}"
+    );
+    assert_eq!(
+        collected
+            .iter()
+            .filter(|s| matches!(s, VideoSignal::FrameReceived { frame: 4, .. }))
+            .count(),
+        1,
+        "Direct path must emit FrameReceived exactly once for accepted LTR frame 4: {collected:?}"
+    );
+
+    // Also verify ReanchorGate blocks LTR ack when concealed P frames precede a dropped non-anchor P frame.
+    let shared_gate = Arc::new(VideoShared::new(VideoReceiver::new(cfg.clone())));
+    assert!(!shared_gate.reanchor_poll(1, false, None));
+    assert!(shared_gate.reanchor_active.load(Ordering::Acquire));
+    let mut concealed_ltr = numbered(2, FrameType::P);
+    concealed_ltr.ltr = true;
+    assert!(!shared_gate.reanchor_admit(&concealed_ltr));
+
+    // 2) decode_loop (FrameQueue) path: queued LTR frames hold back FrameReceived { ltr: true }
+    // while buffered or rejected (NeedIdr), and emit only on ReanchorGate admit + DecodeStatus::Ok.
+    let queue_shared = Arc::new(VideoShared::new(VideoReceiver::new(cfg)));
+    let routed_signals: Arc<Mutex<Vec<VideoSignal>>> = Arc::default();
+    let (done_tx, done_rx) = mpsc::channel();
+    let decoder = StatusPerFrameDecoder {
+        next_statuses: Mutex::new(VecDeque::from([
+            DecodeStatus::NeedIdr, // frame 1 (LTR) rejected
+            DecodeStatus::Ok,      // frame 2 (LTR) accepted
+        ])),
+    };
+    let (for_thread, for_route) = (queue_shared.clone(), routed_signals.clone());
+    let thread = std::thread::spawn(move || {
+        decode_loop(
+            Box::new(decoder),
+            &for_thread,
+            KeyFrameRequests::new(1),
+            move |signals| {
+                let had_received_or_idr = signals.iter().any(|s| {
+                    matches!(
+                        s,
+                        VideoSignal::FrameReceived { ltr: true, .. } | VideoSignal::RequestIdr
+                    )
+                });
+                lock(&for_route).append(signals);
+                if had_received_or_idr {
+                    let _ = done_tx.send(());
+                }
+            },
+        )
+    });
+
+    let mut f1 = numbered(1, FrameType::P);
+    f1.ltr = true;
+    f1.after_invalidation = true;
+    // Before offer succeeds, no LTR ack exists; while rejected by NeedIdr, still no LTR ack.
+    assert!(queue_shared.queue.offer(f1).is_ok());
+    done_rx.recv_timeout(HANG_GUARD).expect("frame 1 NeedIdr");
+    assert!(
+        !lock(&routed_signals)
+            .iter()
+            .any(|s| matches!(s, VideoSignal::FrameReceived { ltr: true, .. })),
+        "NeedIdr must never emit LTR ack"
+    );
+
+    let mut f2 = numbered(2, FrameType::P);
+    f2.ltr = true;
+    f2.after_invalidation = true;
+    assert!(queue_shared.queue.offer(f2).is_ok());
+    done_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("frame 2 DecodeStatus::Ok");
+
+    queue_shared.queue.shutdown();
+    thread.join().unwrap();
+
+    let queue_acks: Vec<u32> = lock(&routed_signals)
+        .iter()
+        .filter_map(|s| match s {
+            VideoSignal::FrameReceived { frame, ltr: true } => Some(*frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(queue_acks, vec![2]);
+
+    // 3) Full receive_batch -> Sink::signal -> FrameQueue -> decode_loop path:
+    // verify Sink::signal suppresses duplicate FrameReceived on reassembly so an LTR frame emits
+    // exactly 1 FrameReceived signal total across receive and decode threads.
+    let e2e_shared = Arc::new(VideoShared::new(VideoReceiver::new(crate::video::VideoConfig {
+        rfi: true,
+        ..config(0x1)
+    })));
+    let e2e_signals: Arc<Mutex<Vec<VideoSignal>>> = Arc::default();
+    let (e2e_tx, e2e_rx) = mpsc::channel();
+    let e2e_decoder = StatusPerFrameDecoder {
+        next_statuses: Mutex::new(VecDeque::from([DecodeStatus::Ok, DecodeStatus::Ok])),
+    };
+    let (for_e2e_thread, for_e2e_route) = (e2e_shared.clone(), e2e_signals.clone());
+    let e2e_thread = std::thread::spawn(move || {
+        decode_loop(
+            Box::new(e2e_decoder),
+            &for_e2e_thread,
+            KeyFrameRequests::new(1),
+            move |signals| {
+                let ack = signals
+                    .iter()
+                    .any(|s| matches!(s, VideoSignal::FrameReceived { frame: 2, ltr: true }));
+                lock(&for_e2e_route).append(signals);
+                if ack {
+                    let _ = e2e_tx.send(());
+                }
+            },
+        )
+    });
+    let mut e2e_host = Host::new();
+    let mut e2e_packets = e2e_host.frame(&crate::video::tests::h264_idr(), 2);
+    let mut e2e_ltr = e2e_host.frame(&crate::video::tests::h264_p(200), 5);
+    e2e_ltr[0][25] = 0x1; // NV_VIDEO_PACKET_EXTRA_FLAG_LTR_FRAME
+    e2e_packets.extend(e2e_ltr);
+    let mut rx_signals = Vec::new();
+    let for_rx_route = e2e_signals.clone();
+    receive_batch(
+        &e2e_shared,
+        None,
+        &mut rx_signals,
+        e2e_packets.len(),
+        |i| e2e_packets[i].as_slice(),
+        &mut None,
+        &mut StagedChunks::default(),
+        |signals| lock(&for_rx_route).append(signals),
+    );
+    e2e_rx.recv_timeout(HANG_GUARD).expect("e2e LTR frame 2 acked");
+    e2e_shared.queue.shutdown();
+    e2e_thread.join().unwrap();
+
+    let e2e_all = lock(&e2e_signals);
+    let f1_received: Vec<bool> = e2e_all
+        .iter()
+        .filter_map(|s| match s {
+            VideoSignal::FrameReceived { frame: 1, ltr } => Some(*ltr),
+            _ => None,
+        })
+        .collect();
+    let f2_received: Vec<bool> = e2e_all
+        .iter()
+        .filter_map(|s| match s {
+            VideoSignal::FrameReceived { frame: 2, ltr } => Some(*ltr),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(f1_received, vec![false], "{e2e_all:?}");
+    assert_eq!(
+        f2_received,
+        vec![true],
+        "receive_batch + decode_loop must emit FrameReceived exactly once per LTR frame: {e2e_all:?}"
+    );
+}
