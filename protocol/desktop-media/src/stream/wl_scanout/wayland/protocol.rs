@@ -168,11 +168,11 @@ struct RegistryListener {
 }
 #[repr(C)]
 pub(super) struct CmListener {
-    intent: OneU,
-    feature: OneU,
-    tf: OneU,
-    primaries: OneU,
-    done: Nothing,
+    pub(super) intent: OneU,
+    pub(super) feature: OneU,
+    pub(super) tf: OneU,
+    pub(super) primaries: OneU,
+    pub(super) done: Nothing,
 }
 #[repr(C)]
 struct ChangedListener {
@@ -180,12 +180,12 @@ struct ChangedListener {
 }
 #[repr(C)]
 pub(super) struct ImageListener {
-    failed: unsafe extern "C" fn(Data, *mut Proxy, u32, *const c_char),
-    ready: OneU,
+    pub(super) failed: unsafe extern "C" fn(Data, *mut Proxy, u32, *const c_char),
+    pub(super) ready: OneU,
 }
 #[repr(C)]
 pub(super) struct InfoListener {
-    done: Nothing,
+    pub(super) done: Nothing,
     icc_file: Fd,
     primaries: EightI,
     primaries_named: OneU,
@@ -204,7 +204,7 @@ pub(super) struct DmabufListener {
 }
 #[repr(C)]
 pub(super) struct DmabufFeedbackListener {
-    done: Nothing,
+    pub(super) done: Nothing,
     format_table: Fd,
     main_device: Array,
     tranche_done: Nothing,
@@ -244,13 +244,15 @@ pub(super) struct DmabufData {
     pub(super) dirty: bool,
 }
 
-// SAFETY (all listeners): `data` is the box the listener was added with, which outlives its
-// proxy; libwayland calls them from the dispatch of our private queue, on the thread
-// dispatching it, never at the same time as anything else touching the box.
+// SAFETY (all listeners): `data` is the `Box::into_raw` pointer the listener was added with,
+// which stays allocated until after its proxy is destroyed; libwayland calls them from the
+// dispatch of our private queue, on the thread dispatching it, never at the same time as
+// anything else touching the allocation.
 unsafe extern "C" fn registry_global(data: Data, _: *mut Proxy, name: u32, interface: *const c_char, version: u32) {
-    let data = unsafe { &mut *data.cast::<RegistryData>() };
+    // SAFETY: `interface` is a NUL-terminated string from libwayland.
     let interface = unsafe { CStr::from_ptr(interface) }.to_string_lossy().into_owned();
-    data.globals.push((name, interface, version));
+    // SAFETY: `data` points to `Conn::registry_data`, mutated sequentially on our private queue.
+    unsafe { (*data.cast::<RegistryData>()).globals.push((name, interface, version)) };
 }
 unsafe extern "C" fn ignore_u(_: Data, _: *mut Proxy, _: u32) {}
 unsafe extern "C" fn ignore_uuu(_: Data, _: *mut Proxy, _: u32, _: u32, _: u32) {}
@@ -404,7 +406,7 @@ pub(super) struct Conn {
     pub(super) surface: *mut Proxy,
     queue: *mut Queue,
     registry: *mut Proxy,
-    registry_data: Box<RegistryData>,
+    registry_data: *mut RegistryData,
     registry_sync: Option<SyncFence>,
 }
 
@@ -423,20 +425,26 @@ impl Conn {
         if display.is_null() || surface.is_null() {
             return Err("the window is not a Wayland one".into());
         }
-        let api = Box::new(Api::load()?);
-        // SAFETY: SDL's live display; every object made here belongs to the private queue.
+        Self::begin_with_api(Api::load()?, display, surface)
+    }
+
+    pub(super) fn begin_with_api(api: Api, display: *mut c_void, surface: *mut Proxy) -> Result<Self, String> {
+        let api = Box::new(api);
+        // SAFETY: live display; every object made here belongs to the private queue, and any
+        // early return after constructing `Conn` tears down via `Conn::drop`.
         unsafe {
             let queue = (api.create_queue)(display);
             if queue.is_null() {
                 return Err("no Wayland event queue".into());
             }
+            let registry_data = Box::into_raw(Box::new(RegistryData { globals: Vec::new() }));
             let mut conn = Conn {
                 api,
                 display,
                 surface,
                 queue,
                 registry: null_mut(),
-                registry_data: Box::new(RegistryData { globals: Vec::new() }),
+                registry_data,
                 registry_sync: None,
             };
             let wrapper = (conn.api.create_wrapper)(display);
@@ -450,8 +458,7 @@ impl Conn {
             if conn.registry.is_null() {
                 return Err("no Wayland registry".into());
             }
-            let data: *mut RegistryData = &mut *conn.registry_data;
-            conn.listen(conn.registry, &REGISTRY_LISTENER, data.cast());
+            conn.listen(conn.registry, &REGISTRY_LISTENER, conn.registry_data.cast());
             conn.registry_sync = SyncFence::issue(&conn.api, display, queue);
             if conn.registry_sync.is_none() {
                 return Err("no Wayland sync callback".into());
@@ -486,7 +493,9 @@ impl Conn {
     }
 
     pub(super) fn globals(&self) -> &[(u32, String, u32)] {
-        &self.registry_data.globals
+        // SAFETY: `self.registry_data` stays heap-pinned until `Conn::drop` after `registry`
+        // and `queue` teardown; no dispatch runs concurrently with `globals()`.
+        unsafe { &(*self.registry_data).globals }
     }
 
     /// Binds the global `interface` names at its version, at most `max_version`.
@@ -553,7 +562,8 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        // SAFETY: our own objects, destroyed once, after those made from them.
+        // SAFETY: our own objects, destroyed once, after those made from them;
+        // `registry_data` is reclaimed strictly after `registry` and `queue` teardown.
         unsafe {
             if let Some(sync) = self.registry_sync.take() {
                 sync.destroy(&self.api);
@@ -563,31 +573,41 @@ impl Drop for Conn {
             }
             (self.api.flush)(self.display);
             (self.api.queue_destroy)(self.queue);
+            drop(Box::from_raw(self.registry_data));
         }
     }
 }
 
-/// A proxy with its listener's box.
+/// A proxy with its listener's heap-pinned state.
 pub(super) struct Object<T> {
     pub(super) proxy: *mut Proxy,
-    pub(super) data: Box<T>,
+    data: *mut T,
 }
 
 impl<T: Default> Object<T> {
     /// # Safety
-    /// `proxy` must be null or live on `conn` and match `listener`'s interface.
+    /// `proxy` must be null or live on `conn` and match `listener`'s interface; the owner must
+    /// destroy `proxy` before dropping `Object`.
     pub(super) unsafe fn new<L>(conn: &Conn, proxy: *mut Proxy, listener: &'static L) -> Option<Self> {
         if proxy.is_null() {
             return None;
         }
-        let mut data = Box::<T>::default();
-        // SAFETY: the box outlives the proxy (destroyed through `Conn::destroy` first).
-        unsafe { conn.listen(proxy, listener, (&mut *data as *mut T).cast()) };
+        let data = Box::into_raw(Box::<T>::default());
+        // SAFETY: `data` stays heap-pinned until `Object::drop` after `proxy` is destroyed.
+        unsafe { conn.listen(proxy, listener, data.cast()) };
         Some(Self { proxy, data })
     }
 
-    pub(super) fn data(&mut self) -> *mut T {
-        &mut *self.data
+    pub(super) fn data(&self) -> *mut T {
+        self.data
+    }
+}
+
+impl<T> Drop for Object<T> {
+    fn drop(&mut self) {
+        // SAFETY: `self.data` was allocated with `Box::into_raw` in `Object::new` and every
+        // owner destroys `self.proxy` before dropping `Object`.
+        unsafe { drop(Box::from_raw(self.data)) };
     }
 }
 
@@ -597,9 +617,9 @@ impl<T: Default> Object<T> {
 /// `conn` must hold a live Wayland display and registry.
 pub(super) unsafe fn manager(conn: &Conn) -> Result<Object<CmData>, String> {
     let proxy = unsafe { conn.bind(&CM_IF.0, 1) }.ok_or("the compositor offers no wp_color_manager_v1")?;
-    let mut manager = unsafe { Object::<CmData>::new(conn, proxy, &CM_LISTENER) }.ok_or("wp_color_manager_v1 could not be bound")?;
+    let manager = unsafe { Object::<CmData>::new(conn, proxy, &CM_LISTENER) }.ok_or("wp_color_manager_v1 could not be bound")?;
     let data = manager.data();
-    // SAFETY: the box, read between dispatches.
+    // SAFETY: `data` stays heap-pinned until `manager` drops after proxy destruction, read between dispatches.
     if !conn.roundtrip() || !unsafe { (*data).done } {
         conn.destroy(manager.proxy, CM_DESTROY);
         return Err("wp_color_manager_v1 told nothing it supports".into());
@@ -636,5 +656,232 @@ pub(super) unsafe fn create_pq(conn: &Conn, manager: &Object<CmData>, params: Pq
         // create is the creator's destructor.
         let proxy = (conn.api.marshal_flags)(creator, PARAMS_CREATE, &IMAGE_IF.0, version, MARSHAL_FLAG_DESTROY, null_mut::<c_void>());
         Object::new(conn, proxy, &IMAGE_LISTENER).ok_or_else(|| "no image description".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::wl_presentation::wayland::{Feedback, MarshalFlags};
+
+    #[test]
+    fn conn_and_object_listeners_survive_moves_across_dispatches_and_early_drop() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy)]
+        struct ListenerPtrs(*const c_void, *mut c_void);
+        // SAFETY: `StubWorld` is guarded by a mutex and used only by this single-thread test.
+        unsafe impl Send for ListenerPtrs {}
+
+        #[derive(Default)]
+        struct StubWorld {
+            next_id: usize,
+            fail_at: Option<&'static str>,
+            listeners: HashMap<usize, ListenerPtrs>,
+            destroyed_proxies: Vec<usize>,
+            queue_destroys: usize,
+            destroyed_before_queue: usize,
+        }
+
+        static WORLD: Mutex<Option<StubWorld>> = Mutex::new(None);
+        static REGISTRY_IF: Shared<Interface> = Shared(interface(c"wl_registry", 1, &[], &[]));
+        static DUMMY_DISPLAY: AtomicUsize = AtomicUsize::new(0xD150);
+        static DUMMY_SURFACE: AtomicUsize = AtomicUsize::new(0x50F0);
+
+        fn with_world<R>(f: impl FnOnce(&mut StubWorld) -> R) -> R {
+            let mut guard = WORLD.lock().unwrap_or_else(|e| e.into_inner());
+            f(guard.get_or_insert_with(StubWorld::default))
+        }
+
+        unsafe extern "C" fn stub_create_queue(_: *mut c_void) -> *mut Queue {
+            with_world(|w| {
+                if w.fail_at == Some("queue") {
+                    return null_mut();
+                }
+                std::ptr::without_provenance_mut(0x2100)
+            })
+        }
+        unsafe extern "C" fn stub_queue_destroy(queue: *mut Queue) {
+            assert_eq!(queue as usize, 0x2100);
+            with_world(|w| {
+                w.queue_destroys += 1;
+                w.destroyed_before_queue = w.destroyed_proxies.len();
+            });
+        }
+        unsafe extern "C" fn stub_create_wrapper(_: *mut c_void) -> *mut c_void {
+            with_world(|w| {
+                if w.fail_at == Some("wrapper") {
+                    return null_mut();
+                }
+                std::ptr::without_provenance_mut(0x3100)
+            })
+        }
+        unsafe extern "C" fn stub_get_version(_: *mut Proxy) -> u32 {
+            1
+        }
+        unsafe extern "C" fn stub_marshal(
+            proxy: *mut Proxy,
+            _opcode: u32,
+            interface: *const Interface,
+            _version: u32,
+            flags: u32,
+        ) -> *mut Proxy {
+            if flags & MARSHAL_FLAG_DESTROY != 0 {
+                with_world(|w| w.destroyed_proxies.push(proxy as usize));
+                return null_mut();
+            }
+            let iface = if interface.is_null() {
+                ""
+            } else {
+                unsafe { CStr::from_ptr((*interface).name) }.to_str().unwrap_or("")
+            };
+            with_world(|w| {
+                if (iface == "wl_registry" && w.fail_at == Some("registry"))
+                    || (iface == "wl_callback" && w.fail_at == Some("sync"))
+                {
+                    return null_mut();
+                }
+                w.next_id += 1;
+                std::ptr::without_provenance_mut(w.next_id)
+            })
+        }
+        unsafe extern "C" fn stub_add_listener(
+            proxy: *mut Proxy,
+            listener: *const c_void,
+            data: *mut c_void,
+        ) -> c_int {
+            with_world(|w| {
+                w.listeners.insert(proxy as usize, ListenerPtrs(listener, data));
+            });
+            0
+        }
+        unsafe extern "C" fn stub_destroy(proxy: *mut Proxy) {
+            with_world(|w| w.destroyed_proxies.push(proxy as usize));
+        }
+
+        let make_api = || {
+            let mut api = Feedback::test_stub_api();
+            api.create_queue = stub_create_queue;
+            api.queue_destroy = stub_queue_destroy;
+            api.create_wrapper = stub_create_wrapper;
+            api.get_version = stub_get_version;
+            api.marshal_flags = unsafe {
+                std::mem::transmute::<
+                    unsafe extern "C" fn(*mut Proxy, u32, *const Interface, u32, u32) -> *mut Proxy,
+                    MarshalFlags,
+                >(stub_marshal)
+            };
+            api.add_listener = stub_add_listener;
+            api.destroy = stub_destroy;
+            api.registry_interface = &raw const REGISTRY_IF.0;
+            api
+        };
+
+        let display = (&raw const DUMMY_DISPLAY).cast_mut().cast();
+        let surface = (&raw const DUMMY_SURFACE).cast_mut().cast();
+
+        // 1. Early-return Drop safety across all fallible steps in `Conn::begin_with_api`.
+        for (stage, expect_queue_destroy) in
+            [("queue", 0), ("wrapper", 1), ("registry", 1), ("sync", 1)]
+        {
+            *WORLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(StubWorld {
+                fail_at: Some(stage),
+                ..Default::default()
+            });
+            assert!(Conn::begin_with_api(make_api(), display, surface).is_err());
+            assert_eq!(with_world(|w| w.queue_destroys), expect_queue_destroy, "stage {stage}");
+        }
+
+        // 2. Move `Conn` & `Object<T>` by value before and between dispatches.
+        *WORLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(StubWorld::default());
+        let conn = Conn::begin_with_api(make_api(), display, surface).expect("Conn::begin_with_api");
+        let conn = Vec::from([conn]).pop().expect("moved Conn");
+
+        // `registry` is proxy #1, `sync` is proxy #2.
+        let reg_ptrs = with_world(|w| w.listeners[&1]);
+        let global_fn = unsafe { (*reg_ptrs.0.cast::<RegistryListener>()).global };
+        unsafe {
+            global_fn(
+                reg_ptrs.1,
+                std::ptr::without_provenance_mut(1),
+                10,
+                c"wp_color_manager_v1".as_ptr(),
+                1,
+            );
+        }
+        assert_eq!(conn.globals().len(), 1);
+        assert_eq!(conn.globals()[0].1, "wp_color_manager_v1");
+
+        // Subsequent dispatch after `conn.globals()` must still hold a valid `*mut RegistryData`.
+        unsafe {
+            global_fn(
+                reg_ptrs.1,
+                std::ptr::without_provenance_mut(1),
+                11,
+                c"zwp_linux_dmabuf_v1".as_ptr(),
+                4,
+            );
+        }
+        assert_eq!(conn.globals().len(), 2);
+
+        // Bind `Object<CmData>` (#3) and `Object<DmabufData>` (#4), moving both across containers.
+        let cm_proxy = unsafe { conn.bind(&CM_IF.0, 1) }.expect("bind cm");
+        let cm = unsafe { Object::<CmData>::new(&conn, cm_proxy, &CM_LISTENER) }.expect("cm obj");
+        let mut cm_slot = Some(cm);
+        let cm = cm_slot.take().expect("moved Object<CmData>");
+
+        let cm_ptrs = with_world(|w| w.listeners[&3]);
+        let cm_table = unsafe { &*cm_ptrs.0.cast::<CmListener>() };
+        unsafe {
+            (cm_table.tf)(cm_ptrs.1, cm_proxy, TF_ST2084_PQ);
+            (cm_table.done)(cm_ptrs.1, cm_proxy);
+        }
+        assert!(unsafe { (*cm.data()).done });
+
+        let dmabuf_proxy: *mut Proxy = std::ptr::without_provenance_mut(4);
+        let dmabuf = unsafe { Object::<DmabufData>::new(&conn, dmabuf_proxy, &DMABUF_FEEDBACK_LISTENER) }
+            .expect("dmabuf obj");
+        let dmabuf = Vec::from([dmabuf]).pop().expect("moved Object<DmabufData>");
+        let dmabuf_ptrs = with_world(|w| w.listeners[&(dmabuf.proxy as usize)]);
+        let dmabuf_table = unsafe { &*dmabuf_ptrs.0.cast::<DmabufFeedbackListener>() };
+        unsafe {
+            (dmabuf_table.tranche_flags)(
+                dmabuf_ptrs.1,
+                dmabuf.proxy,
+                TRANCHE_SCANOUT,
+            );
+            (dmabuf_table.done)(dmabuf_ptrs.1, dmabuf.proxy);
+        }
+
+        // Emulate `Probe::sync` reading/clearing fields between dispatches, then dispatch again.
+        unsafe {
+            assert!((*dmabuf.data()).dirty);
+            (*dmabuf.data()).dirty = false;
+            assert_eq!((*dmabuf.data()).log.feedbacks, 1);
+            (dmabuf_table.done)(dmabuf_ptrs.1, dmabuf.proxy);
+            assert!((*dmabuf.data()).dirty);
+            assert_eq!((*dmabuf.data()).log.feedbacks, 2);
+        }
+
+        // Null proxy produces `None` without leaking.
+        assert!(unsafe { Object::<ChangedData>::new(&conn, null_mut(), &CHANGED_LISTENER) }.is_none());
+
+        // Destroy proxies before dropping `Object`s and `Conn`.
+        conn.destroy(cm.proxy, CM_DESTROY);
+        drop(cm);
+        conn.destroy(dmabuf.proxy, DMABUF_FEEDBACK_DESTROY);
+        drop(dmabuf);
+        drop(conn);
+
+        let _ = DUMMY_SURFACE.load(Ordering::Relaxed);
+        with_world(|w| {
+            assert_eq!(w.queue_destroys, 1);
+            assert_eq!(w.destroyed_before_queue, w.destroyed_proxies.len());
+            for id in [1usize, 2, 3, 4] {
+                assert!(w.destroyed_proxies.contains(&id), "proxy {id} was not destroyed");
+            }
+        });
     }
 }

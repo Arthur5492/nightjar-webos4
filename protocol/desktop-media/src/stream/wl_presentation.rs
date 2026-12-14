@@ -435,7 +435,7 @@ pub(crate) mod wayland {
     }
 
     /// One request in flight; its address is the listener's data, so it lives in `Feedback::slots`
-    /// (a boxed slice that never moves), one slot per request that can be in flight.
+    /// (a heap-pinned slice allocation that never moves or retags), one slot per request that can be in flight.
     #[derive(Clone, Copy)]
     struct Pending {
         proxy: *mut Proxy,
@@ -524,12 +524,12 @@ pub(crate) mod wayland {
 
     /// The feedback of one window's presents.
     pub struct Feedback {
-        api: Box<Api>,
+        api: *mut Api,
         display: *mut c_void,
         surface: *mut Proxy,
         queue: *mut Queue,
         registry: *mut Proxy,
-        globals: Box<Globals>,
+        globals: *mut Globals,
         setup: SetupState,
         setup_transition: Option<Result<bool, String>>,
         clock: libc::clockid_t,
@@ -537,7 +537,7 @@ pub(crate) mod wayland {
         /// The requests in flight (slot numbers), oldest first, and the slots not in use.
         pending: VecDeque<usize>,
         free: Vec<usize>,
-        slots: Box<[Pending]>,
+        slots: *mut [Pending],
         /// The answers since the last `poll`, and the ones it handed out: both keep their
         /// storage, so a poll allocates nothing.
         done: Vec<Shown>,
@@ -549,17 +549,17 @@ pub(crate) mod wayland {
     unsafe impl Send for Feedback {}
 
     unsafe extern "C" fn global(data: *mut c_void, registry: *mut Proxy, name: u32, interface: *const c_char, version: u32) {
-        // SAFETY: `data` is the Globals box the registry was given, alive while it is.
-        let globals = unsafe { &mut *data.cast::<Globals>() };
-        // SAFETY: the api outlives the registry; `interface` is a string from libwayland.
+        let globals = data.cast::<Globals>();
+        // SAFETY: `data` is `Feedback::globals`, alive while the registry is, and `api` outlives it;
+        // `interface` is a string from libwayland.
         unsafe {
-            let api = &*globals.api;
-            if !globals.presentation.is_null() || CStr::from_ptr(interface) != c"wp_presentation" { return; }
+            let api = (*globals).api;
+            if !(*globals).presentation.is_null() || CStr::from_ptr(interface) != c"wp_presentation" { return; }
             // Version 1 is all this needs (Nonary binds the same).
-            let bound = (api.marshal_flags)(registry, REGISTRY_BIND, &PRESENTATION_INTERFACE.0, 1, 0, name, PRESENTATION_INTERFACE.0.name, version.min(1), null_mut::<c_void>());
+            let bound = ((*api).marshal_flags)(registry, REGISTRY_BIND, &PRESENTATION_INTERFACE.0, 1, 0, name, PRESENTATION_INTERFACE.0.name, version.min(1), null_mut::<c_void>());
             if bound.is_null() { return; }
-            globals.presentation = bound;
-            (api.add_listener)(bound, PRESENTATION_LISTENER.0.as_ptr().cast(), data);
+            (*globals).presentation = bound;
+            ((*api).add_listener)(bound, PRESENTATION_LISTENER.0.as_ptr().cast(), data);
         }
     }
 
@@ -622,6 +622,18 @@ pub(crate) mod wayland {
     }
 
     impl Feedback {
+        fn api(&self) -> &Api {
+            // SAFETY: `self.api` stays heap-pinned until `Feedback::drop` destroys all proxies
+            // and `queue`, and no `&mut Api` is created while `self` lives.
+            unsafe { &*self.api }
+        }
+
+        fn slot_ptr(&self, slot: usize) -> *mut Pending {
+            assert!(slot < self.slots.len());
+            // SAFETY: `slot < self.slots.len()` stays within the `MAX_PENDING` slice owned by `self`.
+            unsafe { self.slots.cast::<Pending>().add(slot) }
+        }
+
         /// Starts non-blocking presentation feedback discovery on `window` without synchronous
         /// compositor round trips; finishes asynchronously across `request`/`poll`.
         pub fn begin(window: *mut SDL_Window) -> Result<Self, String> {
@@ -636,45 +648,70 @@ pub(crate) mod wayland {
             if display.is_null() || surface.is_null() {
                 return Err("the window is not a Wayland one".into());
             }
-            let api = Box::new(Api::load()?);
-            // SAFETY: SDL's live display; every object made here belongs to the private queue.
+            Self::begin_with_api(Api::load()?, display, surface)
+        }
+
+        pub(super) fn begin_with_api(api: Api, display: *mut c_void, surface: *mut Proxy) -> Result<Self, String> {
+            let api = Box::into_raw(Box::new(api));
+            // SAFETY: live display; every object made here belongs to the private queue, and any
+            // early return after constructing `Feedback` tears down via `Feedback::drop`.
             unsafe {
-                let queue = (api.create_queue)(display);
-                if queue.is_null() { return Err("no Wayland event queue".into()); }
+                let queue = ((*api).create_queue)(display);
+                if queue.is_null() {
+                    drop(Box::from_raw(api));
+                    return Err("no Wayland event queue".into());
+                }
+                let globals = Box::into_raw(Box::new(Globals {
+                    presentation: null_mut(),
+                    clock: None,
+                    api: api.cast_const(),
+                }));
+                let slots = Box::into_raw(
+                    vec![
+                        Pending {
+                            proxy: null_mut(),
+                            frame: 0,
+                            ready_us: 0,
+                            requested_us: 0,
+                            requested_ns: 0,
+                            answer: None,
+                        };
+                        MAX_PENDING
+                    ]
+                    .into_boxed_slice(),
+                );
                 let mut feedback = Feedback {
                     api,
                     display,
                     surface,
                     queue,
                     registry: null_mut(),
-                    globals: Box::new(Globals { presentation: null_mut(), clock: None, api: null() }),
+                    globals,
                     setup: SetupState::Failed,
                     setup_transition: None,
                     clock: libc::CLOCK_MONOTONIC,
                     monotonic: false,
                     pending: VecDeque::with_capacity(MAX_PENDING),
                     free: (0..MAX_PENDING).rev().collect(),
-                    slots: vec![Pending { proxy: null_mut(), frame: 0, ready_us: 0, requested_us: 0, requested_ns: 0, answer: None }; MAX_PENDING].into_boxed_slice(),
+                    slots,
                     done: Vec::with_capacity(MAX_PENDING),
                     out: Vec::with_capacity(MAX_PENDING),
                 };
-                feedback.globals.api = &*feedback.api;
                 // Through a wrapper the registry is on the private queue from its creation, before
                 // SDL's thread could read an event for it.
-                let wrapper = (feedback.api.create_wrapper)(display);
+                let wrapper = (feedback.api().create_wrapper)(display);
                 if wrapper.is_null() { return Err("no Wayland display wrapper".into()); }
-                (feedback.api.set_queue)(wrapper, queue);
-                let version = (feedback.api.get_version)(wrapper);
-                feedback.registry = (feedback.api.marshal_flags)(wrapper, DISPLAY_GET_REGISTRY, feedback.api.registry_interface, version, 0, null_mut::<c_void>());
-                (feedback.api.wrapper_destroy)(wrapper);
+                (feedback.api().set_queue)(wrapper, queue);
+                let version = (feedback.api().get_version)(wrapper);
+                feedback.registry = (feedback.api().marshal_flags)(wrapper, DISPLAY_GET_REGISTRY, feedback.api().registry_interface, version, 0, null_mut::<c_void>());
+                (feedback.api().wrapper_destroy)(wrapper);
                 if feedback.registry.is_null() { return Err("no Wayland registry".into()); }
-                let globals: *mut Globals = &mut *feedback.globals;
-                (feedback.api.add_listener)(feedback.registry, (&REGISTRY_LISTENER as *const RegistryListener).cast(), globals.cast());
-                let Some(sync) = SyncFence::issue(&feedback.api, display, queue) else {
+                (feedback.api().add_listener)(feedback.registry, (&raw const REGISTRY_LISTENER).cast(), feedback.globals.cast());
+                let Some(sync) = SyncFence::issue(feedback.api(), display, queue) else {
                     return Err("no Wayland sync callback".into());
                 };
                 feedback.setup = SetupState::Registry(sync);
-                (feedback.api.flush)(display);
+                (feedback.api().flush)(display);
                 Ok(feedback)
             }
         }
@@ -685,7 +722,7 @@ pub(crate) mod wayland {
             let mut feedback = Self::begin(window)?;
             while matches!(feedback.setup, SetupState::Registry(_) | SetupState::Clock(_)) {
                 // SAFETY: live display and private queue owned by `feedback`.
-                if unsafe { (feedback.api.roundtrip_queue)(feedback.display, feedback.queue) } < 0 {
+                if unsafe { (feedback.api().roundtrip_queue)(feedback.display, feedback.queue) } < 0 {
                     return Err("the Wayland presentation round trip failed".into());
                 }
                 feedback.advance_setup();
@@ -697,26 +734,29 @@ pub(crate) mod wayland {
         }
 
         fn advance_setup(&mut self) {
+            // SAFETY: `self.globals` stays live until `Feedback::drop` after queue teardown,
+            // and no queue dispatch runs concurrently with `advance_setup`.
+            let (presentation, clock) = unsafe { ((*self.globals).presentation, (*self.globals).clock) };
             let prev = std::mem::replace(&mut self.setup, SetupState::Ready);
             self.setup = match prev {
                 SetupState::Registry(sync) => {
-                    if !sync.is_done() && self.globals.presentation.is_null() {
+                    if !sync.is_done() && presentation.is_null() {
                         SetupState::Registry(sync)
-                    } else if let Some(clock) = self.globals.clock {
+                    } else if let Some(clock) = clock {
                         // SAFETY: `sync` belongs to `self.api`.
-                        unsafe { sync.destroy(&self.api) };
+                        unsafe { sync.destroy(self.api()) };
                         self.clock = clock as libc::clockid_t;
                         self.monotonic = self.clock == libc::CLOCK_MONOTONIC
                             || self.clock == libc::CLOCK_MONOTONIC_RAW;
                         self.setup_transition = Some(Ok(self.monotonic));
                         SetupState::Ready
-                    } else if !self.globals.presentation.is_null() {
+                    } else if !presentation.is_null() {
                         // SAFETY: `sync` and `display`/`queue` are live on `self`.
                         unsafe {
-                            sync.destroy(&self.api);
-                            match SyncFence::issue(&self.api, self.display, self.queue) {
+                            sync.destroy(self.api());
+                            match SyncFence::issue(self.api(), self.display, self.queue) {
                                 Some(clock_sync) => {
-                                    (self.api.flush)(self.display);
+                                    (self.api().flush)(self.display);
                                     SetupState::Clock(clock_sync)
                                 }
                                 None => {
@@ -728,15 +768,15 @@ pub(crate) mod wayland {
                     } else {
                         // `sync.is_done()` fired without `wp_presentation` in the registry.
                         // SAFETY: `sync` belongs to `self.api`.
-                        unsafe { sync.destroy(&self.api) };
+                        unsafe { sync.destroy(self.api()) };
                         self.setup_transition = Some(Err("the compositor does not offer wp_presentation".into()));
                         SetupState::Failed
                     }
                 }
                 SetupState::Clock(sync) => {
-                    if let Some(clock) = self.globals.clock {
+                    if let Some(clock) = clock {
                         // SAFETY: `sync` belongs to `self.api`.
-                        unsafe { sync.destroy(&self.api) };
+                        unsafe { sync.destroy(self.api()) };
                         self.clock = clock as libc::clockid_t;
                         self.monotonic = self.clock == libc::CLOCK_MONOTONIC
                             || self.clock == libc::CLOCK_MONOTONIC_RAW;
@@ -744,7 +784,7 @@ pub(crate) mod wayland {
                         SetupState::Ready
                     } else if sync.is_done() {
                         // SAFETY: `sync` belongs to `self.api`.
-                        unsafe { sync.destroy(&self.api) };
+                        unsafe { sync.destroy(self.api()) };
                         self.setup_transition = Some(Err("the compositor sent no presentation clock".into()));
                         SetupState::Failed
                     } else {
@@ -794,14 +834,15 @@ pub(crate) mod wayland {
             let Some(slot) = self.free.pop() else { return };
             // SAFETY: live objects on the private queue; the slot outlives the proxy (`finish`).
             unsafe {
-                let presentation = self.globals.presentation;
-                let proxy = (self.api.marshal_flags)(presentation, PRESENTATION_FEEDBACK, &FEEDBACK_INTERFACE.0, (self.api.get_version)(presentation), 0, self.surface, null_mut::<c_void>());
+                let presentation = (*self.globals).presentation;
+                let proxy = (self.api().marshal_flags)(presentation, PRESENTATION_FEEDBACK, &FEEDBACK_INTERFACE.0, (self.api().get_version)(presentation), 0, self.surface, null_mut::<c_void>());
                 if proxy.is_null() {
                     self.free.push(slot);
                     return;
                 }
-                self.slots[slot] = Pending { proxy, frame, ready_us, requested_us: now_us, requested_ns, answer: None };
-                (self.api.add_listener)(proxy, (&FEEDBACK_LISTENER as *const FeedbackListener).cast(), (&mut self.slots[slot] as *mut Pending).cast());
+                let slot_ptr = self.slot_ptr(slot);
+                slot_ptr.write(Pending { proxy, frame, ready_us, requested_us: now_us, requested_ns, answer: None });
+                (self.api().add_listener)(proxy, (&raw const FEEDBACK_LISTENER).cast(), slot_ptr.cast());
             }
             // No commit here: the present's own swap commits the surface and carries the request.
             // The match is by order, not by identity: the feedback belongs to the surface's next
@@ -829,16 +870,17 @@ pub(crate) mod wayland {
         pub(super) fn pump(&mut self, now_us: u64) {
             // SAFETY: SDL's live display and our queue; the read protocol shared with SDL's thread.
             unsafe {
-                if (self.api.prepare_read_queue)(self.display, self.queue) == 0 {
-                    (self.api.flush)(self.display);
-                    let mut fd = libc::pollfd { fd: (self.api.get_fd)(self.display), events: libc::POLLIN, revents: 0 };
+                let api = self.api();
+                if (api.prepare_read_queue)(self.display, self.queue) == 0 {
+                    (api.flush)(self.display);
+                    let mut fd = libc::pollfd { fd: (api.get_fd)(self.display), events: libc::POLLIN, revents: 0 };
                     if libc::poll(&mut fd, 1, 0) > 0 && fd.revents & libc::POLLIN != 0 {
-                        (self.api.read_events)(self.display);
+                        (api.read_events)(self.display);
                     } else {
-                        (self.api.cancel_read)(self.display);
+                        (api.cancel_read)(self.display);
                     }
                 }
-                (self.api.dispatch_queue_pending)(self.display, self.queue);
+                (api.dispatch_queue_pending)(self.display, self.queue);
             }
             if !matches!(self.setup, SetupState::Ready | SetupState::Failed) {
                 self.advance_setup();
@@ -847,7 +889,8 @@ pub(crate) mod wayland {
             // waiting ones go back to the back, in order, without a queue of its own.
             for _ in 0..self.pending.len() {
                 let Some(slot) = self.pending.pop_front() else { break };
-                let pending = &self.slots[slot];
+                // SAFETY: `slot` is an in-flight index (`< MAX_PENDING`) read between dispatches.
+                let pending = unsafe { *self.slot_ptr(slot) };
                 let expired = now_us.saturating_sub(pending.requested_us) * 1000 > TIMEOUT_NS;
                 match (pending.answer, expired) {
                     (Some(_), _) => self.finish(slot, None),
@@ -859,9 +902,10 @@ pub(crate) mod wayland {
 
         /// Destroys the request's proxy, keeps its answer and frees its slot.
         fn finish(&mut self, slot: usize, outcome: Option<Outcome>) {
-            let pending = self.slots[slot];
+            // SAFETY: `slot` is an in-flight index (`< MAX_PENDING`) read between dispatches.
+            let pending = unsafe { *self.slot_ptr(slot) };
             // SAFETY: the feedback proxy, destroyed once; later events for it are dropped.
-            unsafe { (self.api.destroy)(pending.proxy) };
+            unsafe { (self.api().destroy)(pending.proxy) };
             let (refresh_ns, default_outcome) = match pending.answer {
                 Some(Answer::Presented { ns, refresh_ns, flags }) => (refresh_ns, Outcome::Presented { to_glass_ns: ns.and_then(|ns| to_glass_ns(self.monotonic, pending.requested_ns, ns)), flags }),
                 Some(Answer::Discarded) => (0, Outcome::Discarded),
@@ -873,7 +917,7 @@ pub(crate) mod wayland {
         }
 
         #[cfg(test)]
-        pub(super) fn test_stub_api() -> Api {
+        pub(crate) fn test_stub_api() -> Api {
             unsafe extern "C" fn noop_marshal(_: *mut Proxy, _: u32, _: *const Interface, _: u32, _: u32) -> *mut Proxy { null_mut() }
             unsafe extern "C" fn noop_add_listener(_: *mut Proxy, _: *const c_void, _: *mut c_void) -> c_int { 0 }
             unsafe extern "C" fn noop_destroy(_: *mut Proxy) {}
@@ -929,22 +973,32 @@ pub(crate) mod wayland {
             refresh_ns: u32,
             flags: u32,
         ) -> Self {
-            let api = Box::new(Self::test_stub_api());
+            let api = Box::into_raw(Box::new(Self::test_stub_api()));
+            let globals = Box::into_raw(Box::new(Globals {
+                presentation: null_mut(),
+                clock: None,
+                api: api.cast_const(),
+            }));
             let slot = 0;
             let free: Vec<usize> = (1..MAX_PENDING).rev().collect();
-            let mut slots = vec![
-                Pending { proxy: null_mut(), frame: 0, ready_us: 0, requested_us: 0, requested_ns: 0, answer: None };
-                MAX_PENDING
-            ]
-            .into_boxed_slice();
-            slots[slot] = Pending {
-                proxy: null_mut(),
-                frame,
-                ready_us,
-                requested_us,
-                requested_ns,
-                answer: Some(Answer::Presented { ns: presented_ns, refresh_ns, flags }),
-            };
+            let slots = Box::into_raw(
+                vec![
+                    Pending { proxy: null_mut(), frame: 0, ready_us: 0, requested_us: 0, requested_ns: 0, answer: None };
+                    MAX_PENDING
+                ]
+                .into_boxed_slice(),
+            );
+            // SAFETY: `slot < MAX_PENDING` within the newly allocated `slots` slice.
+            unsafe {
+                slots.cast::<Pending>().add(slot).write(Pending {
+                    proxy: null_mut(),
+                    frame,
+                    ready_us,
+                    requested_us,
+                    requested_ns,
+                    answer: Some(Answer::Presented { ns: presented_ns, refresh_ns, flags }),
+                });
+            }
             let mut pending = VecDeque::with_capacity(MAX_PENDING);
             pending.push_back(slot);
             let _ = free.capacity();
@@ -954,7 +1008,7 @@ pub(crate) mod wayland {
                 surface: null_mut(),
                 queue: null_mut(),
                 registry: null_mut(),
-                globals: Box::new(Globals { presentation: null_mut(), clock: None, api: null() }),
+                globals,
                 setup: SetupState::Ready,
                 setup_transition: None,
                 clock: libc::CLOCK_MONOTONIC,
@@ -970,20 +1024,35 @@ pub(crate) mod wayland {
 
     impl Drop for Feedback {
         fn drop(&mut self) {
-            // SAFETY: our own objects, destroyed once, children first.
+            // SAFETY: our own objects, destroyed once, children first; heap-pinned allocations
+            // (`globals`, `slots`, `api`) are reclaimed strictly after proxy and queue teardown.
             unsafe {
                 let setup = std::mem::replace(&mut self.setup, SetupState::Failed);
                 match setup {
-                    SetupState::Registry(sync) | SetupState::Clock(sync) => sync.destroy(&self.api),
+                    SetupState::Registry(sync) | SetupState::Clock(sync) => sync.destroy(self.api()),
                     SetupState::Ready | SetupState::Failed => {}
                 }
-                while let Some(slot) = self.pending.pop_front() { (self.api.destroy)(self.slots[slot].proxy); }
-                if !self.globals.presentation.is_null() {
-                    (self.api.marshal_flags)(self.globals.presentation, PRESENTATION_DESTROY, null(), (self.api.get_version)(self.globals.presentation), MARSHAL_FLAG_DESTROY);
+                while let Some(slot) = self.pending.pop_front() {
+                    (self.api().destroy)((*self.slot_ptr(slot)).proxy);
                 }
-                if !self.registry.is_null() { (self.api.destroy)(self.registry); }
-                (self.api.flush)(self.display);
-                (self.api.queue_destroy)(self.queue);
+                let presentation = (*self.globals).presentation;
+                if !presentation.is_null() {
+                    (self.api().marshal_flags)(
+                        presentation,
+                        PRESENTATION_DESTROY,
+                        null(),
+                        (self.api().get_version)(presentation),
+                        MARSHAL_FLAG_DESTROY,
+                    );
+                }
+                if !self.registry.is_null() {
+                    (self.api().destroy)(self.registry);
+                }
+                (self.api().flush)(self.display);
+                (self.api().queue_destroy)(self.queue);
+                drop(Box::from_raw(self.globals));
+                drop(Box::from_raw(self.slots));
+                drop(Box::from_raw(self.api));
             }
         }
     }
@@ -1196,5 +1265,282 @@ mod tests {
         assert!(moved.is_done());
         unsafe { moved.destroy(&api) };
         assert_eq!(DESTROY_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn feedback_async_setup_and_concurrent_slots_survive_moves_and_early_drop() {
+        use std::collections::HashMap;
+        use std::ffi::{CStr, c_char, c_int, c_void};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy)]
+        struct ListenerPtrs(*const c_void, *mut c_void);
+        // SAFETY: `StubWorld` is guarded by a mutex and used only by this single-thread test.
+        unsafe impl Send for ListenerPtrs {}
+
+        #[derive(Default)]
+        struct StubWorld {
+            next_id: usize,
+            fail_at: Option<&'static str>,
+            listeners: HashMap<usize, ListenerPtrs>,
+            destroyed_proxies: Vec<usize>,
+            queue_destroys: usize,
+            destroyed_before_queue: usize,
+        }
+
+        static WORLD: Mutex<Option<StubWorld>> = Mutex::new(None);
+        static REGISTRY_IF: wayland::Shared<wayland::Interface> = wayland::Shared(wayland::Interface {
+            name: c"wl_registry".as_ptr(),
+            version: 1,
+            method_count: 0,
+            methods: std::ptr::null(),
+            event_count: 0,
+            events: std::ptr::null(),
+        });
+        static DUMMY_DISPLAY: AtomicUsize = AtomicUsize::new(0xD150);
+        static DUMMY_SURFACE: AtomicUsize = AtomicUsize::new(0x50F0);
+        static WRAPPER_ALIVE: AtomicBool = AtomicBool::new(false);
+
+        fn with_world<R>(f: impl FnOnce(&mut StubWorld) -> R) -> R {
+            let mut guard = WORLD.lock().unwrap_or_else(|e| e.into_inner());
+            f(guard.get_or_insert_with(StubWorld::default))
+        }
+
+        unsafe extern "C" fn stub_create_queue(_: *mut c_void) -> *mut wayland::Queue {
+            with_world(|w| {
+                if w.fail_at == Some("queue") {
+                    return std::ptr::null_mut();
+                }
+                std::ptr::without_provenance_mut(0x2000)
+            })
+        }
+        unsafe extern "C" fn stub_queue_destroy(queue: *mut wayland::Queue) {
+            assert_eq!(queue as usize, 0x2000);
+            with_world(|w| {
+                w.queue_destroys += 1;
+                w.destroyed_before_queue = w.destroyed_proxies.len();
+            });
+        }
+        unsafe extern "C" fn stub_create_wrapper(_: *mut c_void) -> *mut c_void {
+            with_world(|w| {
+                if w.fail_at == Some("wrapper") {
+                    return std::ptr::null_mut();
+                }
+                WRAPPER_ALIVE.store(true, Ordering::SeqCst);
+                std::ptr::without_provenance_mut(0x3000)
+            })
+        }
+        unsafe extern "C" fn stub_wrapper_destroy(_: *mut c_void) {
+            WRAPPER_ALIVE.store(false, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn stub_get_version(_: *mut wayland::Proxy) -> u32 {
+            1
+        }
+        unsafe extern "C" fn stub_marshal(
+            proxy: *mut wayland::Proxy,
+            _opcode: u32,
+            interface: *const wayland::Interface,
+            _version: u32,
+            flags: u32,
+        ) -> *mut wayland::Proxy {
+            if flags & wayland::MARSHAL_FLAG_DESTROY != 0 {
+                with_world(|w| w.destroyed_proxies.push(proxy as usize));
+                return std::ptr::null_mut();
+            }
+            let iface = if interface.is_null() {
+                ""
+            } else {
+                unsafe { CStr::from_ptr((*interface).name) }.to_str().unwrap_or("")
+            };
+            with_world(|w| {
+                if (iface == "wl_registry" && w.fail_at == Some("registry"))
+                    || (iface == "wl_callback" && w.fail_at == Some("sync"))
+                {
+                    return std::ptr::null_mut();
+                }
+                w.next_id += 1;
+                std::ptr::without_provenance_mut(w.next_id)
+            })
+        }
+        unsafe extern "C" fn stub_add_listener(
+            proxy: *mut wayland::Proxy,
+            listener: *const c_void,
+            data: *mut c_void,
+        ) -> c_int {
+            with_world(|w| {
+                w.listeners.insert(proxy as usize, ListenerPtrs(listener, data));
+            });
+            0
+        }
+        unsafe extern "C" fn stub_destroy(proxy: *mut wayland::Proxy) {
+            with_world(|w| w.destroyed_proxies.push(proxy as usize));
+        }
+
+        let make_api = || {
+            let mut api = wayland::Feedback::test_stub_api();
+            api.create_queue = stub_create_queue;
+            api.queue_destroy = stub_queue_destroy;
+            api.create_wrapper = stub_create_wrapper;
+            api.wrapper_destroy = stub_wrapper_destroy;
+            api.get_version = stub_get_version;
+            api.marshal_flags = unsafe {
+                std::mem::transmute::<
+                    unsafe extern "C" fn(
+                        *mut wayland::Proxy,
+                        u32,
+                        *const wayland::Interface,
+                        u32,
+                        u32,
+                    ) -> *mut wayland::Proxy,
+                    wayland::MarshalFlags,
+                >(stub_marshal)
+            };
+            api.add_listener = stub_add_listener;
+            api.destroy = stub_destroy;
+            api.registry_interface = &raw const REGISTRY_IF.0;
+            api
+        };
+
+        let display = (&raw const DUMMY_DISPLAY).cast_mut().cast();
+        let surface = (&raw const DUMMY_SURFACE).cast_mut().cast();
+
+        // 1. Early-return Drop safety across all fallible steps in `begin_with_api`.
+        for (stage, expect_queue_destroy) in
+            [("queue", 0), ("wrapper", 1), ("registry", 1), ("sync", 1)]
+        {
+            *WORLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(StubWorld {
+                fail_at: Some(stage),
+                ..Default::default()
+            });
+            assert!(wayland::Feedback::begin_with_api(make_api(), display, surface).is_err());
+            assert_eq!(with_world(|w| w.queue_destroys), expect_queue_destroy, "stage {stage}");
+        }
+
+        // 2. Async setup + moves + concurrent active slots + teardown order.
+        *WORLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(StubWorld::default());
+        let begun = wayland::Feedback::begin_with_api(make_api(), display, surface)
+            .expect("begin_with_api");
+        // Move `Feedback` across heap containers before any Wayland callback runs.
+        let mut slot = Vec::from([begun]);
+        let mut moved = slot.pop().expect("moved Feedback");
+
+        #[repr(C)]
+        struct RegFns {
+            global: unsafe extern "C" fn(*mut c_void, *mut wayland::Proxy, u32, *const c_char, u32),
+            _remove: usize,
+        }
+        #[repr(C)]
+        struct FbFns {
+            _sync: usize,
+            presented: unsafe extern "C" fn(
+                *mut c_void,
+                *mut wayland::Proxy,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+            ),
+            discarded: unsafe extern "C" fn(*mut c_void, *mut wayland::Proxy),
+        }
+
+        // Dispatch `wl_registry.global` using the pointer registered before the move.
+        let reg_ptrs = with_world(|w| w.listeners[&1]);
+        let global_fn = unsafe { (*reg_ptrs.0.cast::<RegFns>()).global };
+        unsafe {
+            global_fn(
+                reg_ptrs.1,
+                std::ptr::without_provenance_mut(1),
+                7,
+                c"wp_presentation".as_ptr(),
+                1,
+            );
+        }
+
+        // Move `Feedback` again through an `Option` (as `Glass` stores it) before clock/sync callbacks.
+        let mut holder = Some(moved);
+        moved = holder.take().expect("moved again");
+
+        // Fire `wl_callback.done` for sync fence (#2) and `wp_presentation.clock_id` (#3).
+        let sync_ptrs = with_world(|w| w.listeners[&2]);
+        let sync_fn =
+            unsafe { *sync_ptrs.0.cast::<unsafe extern "C" fn(*mut c_void, *mut wayland::Proxy, u32)>() };
+        unsafe {
+            sync_fn(
+                sync_ptrs.1,
+                std::ptr::without_provenance_mut(2),
+                1,
+            );
+        }
+
+        let pres_ptrs = with_world(|w| w.listeners[&3]);
+        let clock_fn =
+            unsafe { *pres_ptrs.0.cast::<unsafe extern "C" fn(*mut c_void, *mut wayland::Proxy, u32)>() };
+        unsafe {
+            clock_fn(
+                pres_ptrs.1,
+                std::ptr::without_provenance_mut(3),
+                libc::CLOCK_MONOTONIC as u32,
+            );
+        }
+
+        moved.pump(1_000);
+        assert_eq!(moved.timed_known(), Some(true));
+        assert!(moved.timed());
+
+        // Request two frames concurrently (`slot A` and `slot B`), then move `Feedback` again.
+        moved.request(10, 900, 1_000);
+        moved.request(11, 1_900, 2_000);
+        let mut moved = Vec::from([moved]).pop().expect("moved with in-flight slots");
+
+        // Dispatch `presented` on slot A (#4) and `discarded` on slot B (#5) AFTER both were registered.
+        let fb_a_ptrs = with_world(|w| w.listeners[&4]);
+        let presented_fn = unsafe { (*fb_a_ptrs.0.cast::<FbFns>()).presented };
+        unsafe {
+            presented_fn(
+                fb_a_ptrs.1,
+                std::ptr::without_provenance_mut(4),
+                0,
+                10,
+                500,
+                16_666_667,
+                0,
+                0,
+                VSYNC | ZERO_COPY,
+            );
+        }
+
+        let fb_b_ptrs = with_world(|w| w.listeners[&5]);
+        let discarded_fn = unsafe { (*fb_b_ptrs.0.cast::<FbFns>()).discarded };
+        unsafe {
+            discarded_fn(
+                fb_b_ptrs.1,
+                std::ptr::without_provenance_mut(5),
+            );
+        }
+
+        let shown = moved.poll(3_000);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].frame, 10);
+        assert!(matches!(shown[0].outcome, Outcome::Presented { flags, .. } if flags == (VSYNC | ZERO_COPY)));
+        assert_eq!(shown[1].frame, 11);
+        assert_eq!(shown[1].outcome, Outcome::Discarded);
+
+        // Leave one frame (#6) in flight on drop to verify `Drop` destroys pending proxies before queue teardown.
+        moved.request(12, 2_900, 3_000);
+        drop(moved);
+
+        with_world(|w| {
+            assert_eq!(w.queue_destroys, 1);
+            assert_eq!(w.destroyed_before_queue, w.destroyed_proxies.len());
+            // #2 (sync), #4 (slot A), #5 (slot B), #6 (pending slot C), #3 (presentation), #1 (registry)
+            for id in [1usize, 2, 3, 4, 5, 6] {
+                assert!(w.destroyed_proxies.contains(&id), "proxy {id} was not destroyed");
+            }
+        });
     }
 }

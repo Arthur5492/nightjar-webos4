@@ -57,12 +57,45 @@ fn cover_etag_states() -> &'static Mutex<HashMap<CoverCacheKey, CoverEtagState>>
     STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-struct ActiveCoverGuard(usize);
+struct ActiveCoverGuard {
+    key: usize,
+    armed: bool,
+}
+
+impl ActiveCoverGuard {
+    fn new(key: usize) -> Self {
+        Self { key, armed: true }
+    }
+}
 
 impl Drop for ActiveCoverGuard {
     fn drop(&mut self) {
-        let mut map = active_cover_hosts().lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&self.0);
+        if self.armed {
+            let mut map = active_cover_hosts().lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn enqueue_cover_job(key: usize, job: CoverJob) -> Option<CoverJob> {
+    let mut active = active_cover_hosts().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pending_slot) = active.get_mut(&key) {
+        *pending_slot = Some(job);
+        return None;
+    }
+    active.insert(key, None);
+    Some(job)
+}
+
+fn next_cover_job(key: usize, guard: &mut ActiveCoverGuard) -> Option<CoverJob> {
+    let mut active = active_cover_hosts().lock().unwrap_or_else(|e| e.into_inner());
+    match active.get_mut(&key) {
+        Some(slot) if slot.is_some() => slot.take(),
+        _ => {
+            active.remove(&key);
+            guard.armed = false;
+            None
+        }
     }
 }
 
@@ -280,33 +313,17 @@ impl Hosts {
             missing,
             local_etags: host.hub_cover_etags.clone(),
         };
-        {
-            let mut active = active_cover_hosts().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pending_slot) = active.get_mut(&key) {
-                *pending_slot = Some(job);
-                return;
-            }
-            active.insert(key, None);
-        }
+        let Some(job) = enqueue_cover_job(key, job) else {
+            return;
+        };
         let sender = self.sender.clone();
         let waker = self.waker.clone();
         self.art_pool.run(move || {
-            let _guard = ActiveCoverGuard(key);
             let mut current = job;
+            let mut guard = ActiveCoverGuard::new(key);
             loop {
                 run_cover_sync_job(id, &current, &sender, &waker);
-                let next = {
-                    let mut active =
-                        active_cover_hosts().lock().unwrap_or_else(|e| e.into_inner());
-                    match active.get_mut(&key) {
-                        Some(slot) if slot.is_some() => slot.take(),
-                        _ => {
-                            active.remove(&key);
-                            None
-                        }
-                    }
-                };
-                match next {
+                match next_cover_job(key, &mut guard) {
                     Some(next_job) => current = next_job,
                     None => break,
                 }
@@ -956,5 +973,81 @@ mod cover_handoff_tests {
         assert!(!disk_after.contains_key(&30));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dummy_cover_job(
+        identity: &Arc<ClientIdentity>,
+        persist_epoch: &Arc<AtomicU64>,
+        missing: Vec<u32>,
+    ) -> CoverJob {
+        CoverJob {
+            identity: Arc::clone(identity),
+            record: HostRecord {
+                unique_id: "host-cover-race".into(),
+                name: "PC".into(),
+                address: "127.0.0.1".into(),
+                ..Default::default()
+            },
+            addr: "127.0.0.1".into(),
+            unique_id: "host-cover-race".into(),
+            store_dir: None,
+            epoch: 1,
+            persist_epoch: Arc::clone(persist_epoch),
+            expected_epoch: 1,
+            cover_versions: HashMap::new(),
+            missing,
+            local_etags: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn disarmed_cover_guard_drop_does_not_evict_newer_worker_or_queued_job() {
+        let identity = Arc::new(ClientIdentity::generate().expect("test identity"));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let key = Arc::as_ptr(&epoch) as usize;
+
+        // Worker 1 claims the host slot and finishes its first job with no queued follow-up.
+        assert!(enqueue_cover_job(key, dummy_cover_job(&identity, &epoch, vec![1])).is_some());
+        let mut guard1 = ActiveCoverGuard::new(key);
+        assert!(next_cover_job(key, &mut guard1).is_none());
+        assert!(!guard1.armed);
+
+        // Before `guard1` drops, main thread registers Worker 2 and queues `job3` onto it.
+        assert!(enqueue_cover_job(key, dummy_cover_job(&identity, &epoch, vec![2])).is_some());
+        let mut guard2 = ActiveCoverGuard::new(key);
+        assert!(enqueue_cover_job(key, dummy_cover_job(&identity, &epoch, vec![3])).is_none());
+
+        // Worker 1's disarmed guard dropping must NOT remove Worker 2's registration or `job3`.
+        drop(guard1);
+        {
+            let active = active_cover_hosts().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(active.get(&key).is_some_and(|slot| slot.is_some()));
+        }
+
+        // Worker 2 pops `job3`, finishes, and cleans up cleanly.
+        let job3 = next_cover_job(key, &mut guard2).expect("queued job3 must survive guard1 drop");
+        assert_eq!(job3.missing, vec![3]);
+        assert!(guard2.armed);
+        assert!(next_cover_job(key, &mut guard2).is_none());
+        assert!(!guard2.armed);
+        drop(guard2);
+        assert!(
+            !active_cover_hosts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key)
+        );
+
+        // An armed guard (e.g. early exit / unwind before `next_cover_job` disarms) still removes `key`.
+        assert!(enqueue_cover_job(key, dummy_cover_job(&identity, &epoch, vec![4])).is_some());
+        let guard3 = ActiveCoverGuard::new(key);
+        assert!(guard3.armed);
+        drop(guard3);
+        assert!(
+            !active_cover_hosts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key)
+        );
     }
 }
