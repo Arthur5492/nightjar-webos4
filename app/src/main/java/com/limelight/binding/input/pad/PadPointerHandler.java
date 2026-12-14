@@ -26,6 +26,7 @@ final class PadPointerHandler {
     private final float[] pointerLastX = new float[2], pointerLastY = new float[2];
     private final long[] pointerDownAt = new long[2];
     private boolean pointerScrolled, pointerSecondDown, pointerTap;
+    private float pendingScrollDx, pendingScrollDy;
     private Runnable pendingTapUp;
     private final Runnable cameraTick = new Runnable() {
         @Override
@@ -68,6 +69,7 @@ final class PadPointerHandler {
             pointerDownAt[0] = time;
             pointerTravel = 0;
             pointerScrolled = pointerSecondDown = pointerTap = false;
+            pendingScrollDx = pendingScrollDy = 0f;
             pointerLastX[0] = x;
             pointerLastY[0] = y;
             if (view.pointerMotion != null) view.pointerMotion.reset();
@@ -79,6 +81,7 @@ final class PadPointerHandler {
             // A second finger turns the gesture into scroll or right-click; the pointer stops where it was.
             pointerIds[1] = pointer;
             pointerSecondDown = true;
+            pendingScrollDx = pendingScrollDy = 0f;
             pointerDownAt[1] = time;
             pointerLastX[1] = x;
             pointerLastY[1] = y;
@@ -92,6 +95,10 @@ final class PadPointerHandler {
     }
 
     void move(int pointer, float x, float y, long eventTimeNs) {
+        move(pointer, x, y, eventTimeNs, false);
+    }
+
+    void move(int pointer, float x, float y, long eventTimeNs, boolean historical) {
         int pointerSlot = pointer == pointerIds[0] ? 0 : pointerIds[1] >= 0 && pointer == pointerIds[1] ? 1 : -1;
         if (pointerSlot < 0) return;
         // The centroid travels with the fingers: each contributes its share, so two fingers moving
@@ -109,24 +116,35 @@ final class PadPointerHandler {
                 pointerScrolled = true;
                 pointerTap = false;
             }
-            if (pointerScrolled) scrollBy(dx, dy);
-            view.redraw();
+            if (pointerScrolled) {
+                if (historical) {
+                    pendingScrollDx += dx;
+                    pendingScrollDy += dy;
+                } else {
+                    scrollBy(pendingScrollDx + dx, pendingScrollDy + dy);
+                    pendingScrollDx = 0f;
+                    pendingScrollDy = 0f;
+                }
+            }
+            if (!historical) view.redraw();
         } else if (pointerSlot == 0) {
             view.touchAt(x, y, false);
             PadPointerMotion motion = view.pointerMotion;
             if (motion != null) {
                 motion.move(dx, dy, eventTimeNs, view.density(), pointerDelta);
                 if (pointerCamera) {
-                    pointerTickNs = System.nanoTime();
-                    view.gamepad().setStick(view.slot(), TouchLayout.RIGHT, motion.cameraX(), motion.cameraY());
-                    view.notifyGamepadChanged();
-                    view.removeCallbacks(cameraTick);
-                    view.postDelayed(cameraTick, CAMERA_TICK_MS);
+                    if (!historical) {
+                        pointerTickNs = System.nanoTime();
+                        view.gamepad().setStick(view.slot(), TouchLayout.RIGHT, motion.cameraX(), motion.cameraY());
+                        view.notifyGamepadChanged();
+                        view.removeCallbacks(cameraTick);
+                        view.postDelayed(cameraTick, CAMERA_TICK_MS);
+                    }
                 } else if (pointerDelta[0] != 0 || pointerDelta[1] != 0) {
                     if (pointerSink != null) pointerSink.move(pointerDelta[0], pointerDelta[1]);
                 }
             }
-            view.redraw();
+            if (!historical) view.redraw();
         }
     }
 

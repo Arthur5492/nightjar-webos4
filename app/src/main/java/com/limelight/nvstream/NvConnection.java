@@ -732,7 +732,7 @@ public class NvConnection {
     public String hostFailureReason() { return NvConnectionActions.hostFailureReason(this); }
     public int startFoundationAbr(int maxKbps) throws IOException { return NvConnectionActions.startFoundationAbr(this, maxKbps); }
     public void stopFoundationAbr() throws IOException { NvConnectionActions.stopFoundationAbr(this); }
-    public JSONObject sendFoundationAbrFeedback(JSONObject feedback) throws IOException { return http.sendFoundationAbrFeedback(feedback); }
+    public JSONObject sendFoundationAbrFeedback(JSONObject feedback) throws IOException { return NvConnectionActions.sendFoundationAbrFeedback(this, feedback); }
     public String getClipboard() throws IOException, XmlPullParserException { return NvConnectionActions.getClipboard(this); }
     public boolean getClipboardImage(OutputStream out) throws IOException, XmlPullParserException { return NvConnectionActions.getClipboardImage(this, out); }
     public void quitApp() throws IOException, XmlPullParserException { NvConnectionActions.quitApp(this); }

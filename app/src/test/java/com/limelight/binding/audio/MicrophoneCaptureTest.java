@@ -228,4 +228,29 @@ public class MicrophoneCaptureTest {
         assertEquals(1, sentFrames.get());
         assertEquals(java.util.Arrays.asList(2, 5, 10, 10, 2), observedBackoffs);
     }
+
+    @Test
+    public void stopInterruptsBlockedCaptureWaitImmediately() throws Exception {
+        MicrophoneCapture capture = new MicrophoneCapture((pcm, samples) -> 0, false);
+        org.robolectric.util.ReflectionHelpers.setField(capture, "running", true);
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean wasInterrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread captureWorker = new Thread(() -> {
+            entered.countDown();
+            try {
+                Thread.sleep(5000);
+            } catch (InterruptedException e) {
+                wasInterrupted.set(true);
+            }
+        });
+        org.robolectric.util.ReflectionHelpers.setField(capture, "thread", captureWorker);
+        captureWorker.start();
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        long startNs = System.nanoTime();
+        capture.stop();
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+        assertTrue("stop() must interrupt blocked capture thread", wasInterrupted.get());
+        assertTrue("stop() must wake and join quickly instead of waiting 500ms+: " + elapsedMs,
+                elapsedMs < 350L);
+    }
 }

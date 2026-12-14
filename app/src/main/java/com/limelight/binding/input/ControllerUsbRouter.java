@@ -687,7 +687,9 @@ final class ControllerUsbRouter {
                             (byte) 1, 1, 0, 0, 0);
                 }
             }
-            handler.slots.releaseControllerNumber(context);
+            // Remove from usbDeviceContexts first so releaseControllerNumber does not treat this
+            // disconnecting device's own pending arrival as still active on the slot.
+            handler.usbDeviceContexts.remove(controller.getControllerId(), context);
             handler.waveformControllers.remove((short) context.controllerNumber, context.device);
             handler.waveformControllers.values().removeIf(c -> c == context.device);
             handler.refreshWaveformControllerSnapshot();
@@ -701,7 +703,7 @@ final class ControllerUsbRouter {
                 handler.setHardwareWaveformActive(context.controllerNumber, false);
                 waveformFallback.resetSlot(context.controllerNumber);
             }
-            handler.usbDeviceContexts.remove(controller.getControllerId(), context);
+            handler.slots.releaseControllerNumber(context);
             handler.lifecycle.clearUsbContextCache(context);
             context.destroy();
             if (context.assignedControllerNumber) handler.slots.announceBuiltInControls(context.controllerNumber);

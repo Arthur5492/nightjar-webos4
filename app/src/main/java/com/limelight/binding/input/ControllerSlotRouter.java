@@ -203,11 +203,14 @@ final class ControllerSlotRouter {
             handler.currentControllers &= ~(1 << context.controllerNumber);
         }
 
+        boolean pendingArrival = (context instanceof ControllerHandler.UsbDeviceContext
+                && ((ControllerHandler.UsbDeviceContext) context).arrivalPending)
+                || handler.gamepad.hasPendingControllerArrival(context.controllerNumber);
         int released = NightjarInputJni.releaseReservedSlot(
                 handler.slotStateHandle, context.controllerNumber, context.reservedControllerNumber,
                 context.assignedControllerNumber, handler.prefConfig.sendControllers, handler.prefConfig.multiController,
                 handler.prefConfig.onscreenController, handler.layoutGamepadUsed, hasBuiltInPlayerOne(),
-                handler.gamepad.hasPendingControllerArrival(context.controllerNumber));
+                pendingArrival);
         invalidateActiveMask();
         short activeControllerMask = (short) (released & 0xFFFF);
         if ((released & (1 << 16)) != 0) {

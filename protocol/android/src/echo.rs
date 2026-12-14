@@ -206,10 +206,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoReference
     let Some(canceller) = CANCELLERS.get(handle) else {
         return;
     };
-    if pcm.is_null()
-        || length <= 0
+    if length <= 0
         || channels <= 0
-        || env.get_array_length(&pcm).unwrap_or(0) < length
+        || !crate::bridge::array_len(&env, &pcm).is_some_and(|n| n >= length as usize)
     {
         return;
     }
@@ -218,10 +217,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoReference
             return;
         };
         samples.resize(length as usize, 0);
-        if env
-            .get_short_array_region(&pcm, 0, samples.as_mut_slice())
-            .is_ok()
-        {
+        if crate::bridge::read_shorts(&env, &pcm, samples.as_mut_slice()) {
             canceller.reference(samples.as_slice(), channels as usize, output_ms);
         }
     });
@@ -238,7 +234,8 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoProcess(
     let Some(canceller) = CANCELLERS.get(handle) else {
         return JNI_FALSE;
     };
-    if pcm.is_null() || samples <= 0 || env.get_array_length(&pcm).unwrap_or(0) < samples {
+    if samples <= 0 || !crate::bridge::array_len(&env, &pcm).is_some_and(|n| n >= samples as usize)
+    {
         return JNI_FALSE;
     }
     SCRATCH.with(|cell| {
@@ -246,13 +243,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoProcess(
             return JNI_FALSE;
         };
         frame.resize(samples as usize, 0);
-        let done = env
-            .get_short_array_region(&pcm, 0, frame.as_mut_slice())
-            .is_ok()
+        let done = crate::bridge::read_shorts(&env, &pcm, frame.as_mut_slice())
             && canceller.process(frame.as_mut_slice())
-            && env
-                .set_short_array_region(&pcm, 0, frame.as_slice())
-                .is_ok();
+            && crate::bridge::write_shorts(&env, &pcm, frame.as_slice());
         if done { JNI_TRUE } else { JNI_FALSE }
     })
 }
@@ -286,13 +279,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoStats(
         delay.unwrap_or(-1),
         jint::from(heard),
     ];
-    match env.new_int_array(values.len() as jint) {
-        Ok(array) => {
-            let _ = env.set_int_array_region(&array, 0, &values);
-            array.into_raw()
-        }
-        Err(_) => std::ptr::null_mut(),
-    }
+    crate::bridge::new_int_array(&env, &values)
 }
 
 #[unsafe(no_mangle)]

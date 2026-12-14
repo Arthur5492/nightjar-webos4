@@ -1011,10 +1011,14 @@ final class MediaCodecVsyncPacer {
 
         /** The caller has checked that the held frame may be dropped (the previous one was shown). */
         @Override public boolean replaceHeld(String reason, long basisNs) {
-            int newer = r.asyncMode.isActive() ? r.asyncMode.pollPendingOutput(info) :
+            boolean async = r.asyncMode.isActive();
+            int newer = async ? r.asyncMode.pollPendingOutput(info) :
                     r.videoDecoder.dequeueOutputBuffer(info, 0);
             if (newer == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                r.framePresenter.onOutputFormatChanged();
+                // Async pollPendingOutput leaves the format sentinel queued for drainLoop to apply once.
+                if (!async) {
+                    r.framePresenter.onOutputFormatChanged();
+                }
                 return false;
             }
             if (newer < 0) return false;

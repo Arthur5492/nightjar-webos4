@@ -122,16 +122,18 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_recover
     _: JClass,
     delays_ms: JLongArray,
 ) -> jlong {
-    let backoff = if delays_ms.is_null() {
-        DecoderRecoveryBackoff::new()
-    } else {
-        let len = env.get_array_length(&delays_ms).unwrap_or(0).max(0) as usize;
+    let backoff = if let Some(len) = crate::bridge::array_len(&env, &delays_ms) {
         let mut buf = vec![0i64; len];
-        if len > 0 && env.get_long_array_region(&delays_ms, 0, &mut buf).is_err() {
+        if len > 0
+            && crate::bridge::clear_err(&env, env.get_long_array_region(&delays_ms, 0, &mut buf))
+                .is_none()
+        {
             DecoderRecoveryBackoff::new()
         } else {
             DecoderRecoveryBackoff::with_delays(buf)
         }
+    } else {
+        DecoderRecoveryBackoff::new()
     };
     RECOVERY_BACKOFF_SLAB.insert(backoff)
 }

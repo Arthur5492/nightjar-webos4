@@ -376,4 +376,37 @@ public class UsbControllerArrivalTest {
         @Override public void rumble(short low, short high) { }
         @Override public void rumbleTriggers(short left, short right) { }
     }
+
+    @Test
+    public void deviceRemovedClearsUsbContextBeforeSlotReleaseChecksPendingArrival() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            Connection connection = new Connection();
+            connection.ready = true;
+            PreferenceConfiguration preferences = new PreferenceConfiguration();
+            preferences.multiController = true;
+            ControllerHandler handler = new ControllerHandler(activity.get(), connection, null, preferences);
+            Pad pad = new Pad();
+            try {
+                handler.deviceAdded(pad);
+                handler.reportControllerState(42, ControllerPacket.A_FLAG, 1, 0, 0, 0, 0, 0);
+                // Slot 0 now has an un-announced pending arrival for this controller? Force arrivalPending on context
+                // while removing the USB device: it must still release the controller number cleanly.
+                java.util.Map<Integer, ControllerHandler.UsbDeviceContext> usb =
+                        org.robolectric.util.ReflectionHelpers.getField(handler, "usbDeviceContexts");
+                ControllerHandler.UsbDeviceContext ctx = usb.get(42);
+                assertNotNull(ctx);
+                int inputsBeforeRemoval = connection.inputs;
+                final boolean[] hadUsbOnNotify = new boolean[] {true};
+                handler.addSlotTopologyListener(() -> hadUsbOnNotify[0] = handler.hasUsbControllers());
+                handler.deviceRemoved(pad);
+                assertNull(usb.get(42));
+                assertFalse("USB context must be cleared before releaseControllerNumber notifies topology",
+                        hadUsbOnNotify[0]);
+                assertEquals("Disconnecting an announced active USB slot must send neutral release",
+                        inputsBeforeRemoval + 1, connection.inputs);
+            } finally {
+                handler.destroy();
+            }
+        }
+    }
 }

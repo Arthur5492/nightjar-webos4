@@ -9,7 +9,11 @@ use nightjar_core::control::clipboard_sync::{ClipboardItem, Received, Refused};
 use nightjar_core::control::{ConnectionStatus, ControlEvent, haptics};
 use nightjar_core::roaming::RoamEvent;
 use nightjar_core::session::{Listener, Stage};
-use rubylight_protocol::control::{HostTiming, HostTimingExtra, LinkNotice, LinkState};
+use rubylight_protocol::control::{
+    HOST_TIMING_EXTENDED_MAX_RECORDS, HOST_TIMING_EXTRA_BYTES, HOST_TIMING_HEADER_BYTES,
+    HOST_TIMING_MAX_RECORDS, HOST_TIMING_RECORD_BYTES, HostTiming, HostTimingExtra, LinkNotice,
+    LinkState,
+};
 use rubylight_protocol::rate_change::RateChangeResult;
 use rubylight_protocol::steam_controller::SteamSettings;
 use rubylight_protocol::text_input::{InputType, NoticeKind, TextInputNotice};
@@ -98,6 +102,36 @@ impl ScratchByteArray {
     }
 }
 
+#[derive(Default)]
+struct HostTimingScratch {
+    payload: Vec<u8>,
+    array: ScratchByteArray,
+}
+
+const MAX_SCRATCH_LEAD: usize = 3;
+
+fn call_with_lead(
+    bridge: &Bridge,
+    env: &mut jni::JNIEnv,
+    method: jni::objects::JStaticMethodID,
+    lead: &[jni::sys::jvalue],
+    tail: jni::sys::jvalue,
+) {
+    if lead.len() <= MAX_SCRATCH_LEAD {
+        let mut stack = [jni::sys::jvalue {
+            l: std::ptr::null_mut(),
+        }; MAX_SCRATCH_LEAD + 1];
+        stack[..lead.len()].copy_from_slice(lead);
+        stack[lead.len()] = tail;
+        bridge.void(env, method, &stack[..=lead.len()]);
+    } else {
+        let mut args = Vec::with_capacity(lead.len() + 1);
+        args.extend_from_slice(lead);
+        args.push(tail);
+        bridge.void(env, method, &args);
+    }
+}
+
 pub struct Events {
     bridge: Arc<Bridge>,
     session_id: u64,
@@ -111,7 +145,8 @@ pub struct Events {
     /// Java receivers copy or parse synchronously before returning.
     haptics_scratch: Mutex<ScratchByteArray>,
     speaker_scratch: Mutex<ScratchByteArray>,
-    host_timing_scratch: Mutex<ScratchByteArray>,
+    steam_haptic_scratch: Mutex<ScratchByteArray>,
+    host_timing_scratch: Mutex<HostTimingScratch>,
 }
 
 impl Events {
@@ -123,7 +158,8 @@ impl Events {
             termination: Mutex::new(TerminationGate::new()),
             haptics_scratch: Mutex::new(ScratchByteArray::default()),
             speaker_scratch: Mutex::new(ScratchByteArray::default()),
-            host_timing_scratch: Mutex::new(ScratchByteArray::default()),
+            steam_haptic_scratch: Mutex::new(ScratchByteArray::default()),
+            host_timing_scratch: Mutex::new(HostTimingScratch::default()),
         }
     }
 
@@ -152,10 +188,11 @@ impl Events {
         let b = &self.bridge;
         b.with_env(|env| {
             let array = env.byte_array_from_slice(bytes)?;
-            let mut args = Vec::with_capacity(2);
-            args.extend(lead);
-            args.push(bridge::object(&array));
-            b.void(env, method, &args);
+            let tail = bridge::object(&array);
+            match lead {
+                Some(first) => b.void(env, method, &[first, tail]),
+                None => b.void(env, method, &[tail]),
+            }
             Ok(())
         });
     }
@@ -172,10 +209,22 @@ impl Events {
         let mut guard = scratch.lock().unwrap_or_else(|e| e.into_inner());
         b.with_env(|env| {
             let array = guard.fill(env, bytes, exact)?;
-            let mut args = Vec::with_capacity(lead.len() + 1);
-            args.extend_from_slice(lead);
-            args.push(bridge::object(array.as_obj()));
-            b.void(env, method, &args);
+            call_with_lead(b, env, method, lead, bridge::object(array.as_obj()));
+            Ok(())
+        });
+    }
+
+    fn host_timing_callback(&self, records: &[(HostTiming, Option<HostTimingExtra>)]) {
+        let b = &self.bridge;
+        let mut guard = self
+            .host_timing_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let HostTimingScratch { payload, array } = &mut *guard;
+        encode_host_timing_payload_into(records, payload);
+        b.with_env(|env| {
+            let arr = array.fill(env, payload, false)?;
+            b.void(env, b.m.host_timing, &[bridge::object(arr.as_obj())]);
             Ok(())
         });
     }
@@ -266,20 +315,59 @@ const UNUSABLE_EXTRA: HostTimingExtra = HostTimingExtra {
     convert_us: u32::MAX,
 };
 
-/// The 0x5536 payload `bridgeClHostTiming` hands to Java, which reads it per record exactly as
-/// `decode_report_with` does. Records keep their own extension; one without sends an unusable
-/// one in its place. Without any extension the base records go out alone, as a v1 report.
-fn host_timing_payload(records: &[(HostTiming, Option<HostTimingExtra>)]) -> Vec<u8> {
+const HOST_TIMING_WIRE_VERSION: u8 = 1;
+
+/// The 0x5536 payload `bridgeClHostTiming` hands to Java, encoded in place into `out` without
+/// intermediate heap allocations in steady state.
+fn encode_host_timing_payload_into(
+    records: &[(HostTiming, Option<HostTimingExtra>)],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
     if records.iter().any(|(_, extra)| extra.is_some()) {
-        let extended: Vec<(HostTiming, HostTimingExtra)> = records
-            .iter()
-            .map(|(timing, extra)| (*timing, extra.unwrap_or(UNUSABLE_EXTRA)))
-            .collect();
-        HostTiming::encode_report_with(&extended)
+        let slice = &records[..records.len().min(HOST_TIMING_EXTENDED_MAX_RECORDS)];
+        let needed = HOST_TIMING_HEADER_BYTES
+            + slice.len() * (HOST_TIMING_RECORD_BYTES + HOST_TIMING_EXTRA_BYTES);
+        if out.capacity() < needed {
+            out.reserve(needed - out.len());
+        }
+        out.extend_from_slice(&[
+            HOST_TIMING_WIRE_VERSION,
+            slice.len() as u8,
+            HOST_TIMING_EXTRA_BYTES as u8,
+            0,
+        ]);
+        for (r, _) in slice {
+            for word in [r.frame, r.host_us, r.queue_us, r.encode_us, r.send_us] {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        for (_, extra) in slice {
+            let x = extra.unwrap_or(UNUSABLE_EXTRA);
+            out.extend_from_slice(&x.presented_at_us.to_le_bytes());
+            out.extend_from_slice(&x.capture_us.to_le_bytes());
+            out.extend_from_slice(&x.convert_us.to_le_bytes());
+        }
     } else {
-        let base: Vec<HostTiming> = records.iter().map(|(timing, _)| *timing).collect();
-        HostTiming::encode_report(&base)
+        let slice = &records[..records.len().min(HOST_TIMING_MAX_RECORDS)];
+        let needed = HOST_TIMING_HEADER_BYTES + slice.len() * HOST_TIMING_RECORD_BYTES;
+        if out.capacity() < needed {
+            out.reserve(needed - out.len());
+        }
+        out.extend_from_slice(&[HOST_TIMING_WIRE_VERSION, slice.len() as u8, 0, 0]);
+        for (r, _) in slice {
+            for word in [r.frame, r.host_us, r.queue_us, r.encode_us, r.send_us] {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
     }
+}
+
+#[cfg(test)]
+fn host_timing_payload(records: &[(HostTiming, Option<HostTimingExtra>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_host_timing_payload_into(records, &mut out);
+    out
 }
 
 impl Listener for Events {
@@ -466,14 +554,7 @@ impl Listener for Events {
                 self.bytes_callback(m.controller_audio, Some(bridge::int(0x5535)), &payload);
             }
             ControlEvent::HostTiming(records) => {
-                let payload = host_timing_payload(&records);
-                self.scratch_bytes_callback(
-                    &self.host_timing_scratch,
-                    false,
-                    m.host_timing,
-                    &[],
-                    &payload,
-                );
+                self.host_timing_callback(&records);
             }
             ControlEvent::LinkNotice(notice) => {
                 let (state, ceiling_kbps, current_kbps) = link_notice_args(&notice);
@@ -540,9 +621,11 @@ impl Listener for Events {
                 platform::info(&crate::frame_warp::model_line(&model));
             }
             ControlEvent::SteamHaptic(haptic) => {
-                self.bytes_callback(
+                self.scratch_bytes_callback(
+                    &self.steam_haptic_scratch,
+                    true,
                     m.steam_haptic,
-                    Some(bridge::short(haptic.controller)),
+                    &[bridge::short(haptic.controller)],
                     haptic.report(),
                 );
             }
@@ -939,5 +1022,27 @@ mod tests {
         assert_eq!(scratch_alloc_size(40, 40, true, false), None);
         assert_eq!(scratch_alloc_size(44, 40, true, false), Some(60));
         assert_eq!(scratch_alloc_size(200, 60, true, false), Some(200));
+    }
+
+    #[test]
+    fn host_timing_payload_into_reuses_capacity_and_matches_protocol_encoders() {
+        let base_only = vec![(timing(1), None), (timing(2), None)];
+        let extended = vec![(timing(1), Some(EXTRA)), (timing(2), Some(EXTRA))];
+        let mut buf = Vec::with_capacity(1024);
+        let ptr_before = buf.as_ptr();
+        let cap_before = buf.capacity();
+
+        encode_host_timing_payload_into(&base_only, &mut buf);
+        assert_eq!(buf, HostTiming::encode_report(&[timing(1), timing(2)]));
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(buf.capacity(), cap_before);
+
+        encode_host_timing_payload_into(&extended, &mut buf);
+        assert_eq!(
+            buf,
+            HostTiming::encode_report_with(&[(timing(1), EXTRA), (timing(2), EXTRA)])
+        );
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(buf.capacity(), cap_before);
     }
 }

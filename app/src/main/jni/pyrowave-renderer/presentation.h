@@ -70,7 +70,7 @@ inline PyroWaveViewport pyroRotateViewport(const PyroWaveViewport &view, PyroWav
 // Layouts shared with shaders/planar_csc.frag and shaders/sgsr.frag. Rotation is
 // clockwise quarter turns; each fragment maps its output UV back to source UV.
 struct PyroWaveColorParams {
-    int32_t tenBit, hdr, fullRange, rotationQuarterTurns;
+    int32_t tenBit, hdr, fullRange, rotationQuarterTurns, hlg;
 };
 
 struct PyroWaveSgsrParams {
@@ -79,7 +79,8 @@ struct PyroWaveSgsrParams {
     int32_t fullRange, rotationQuarterTurns;
 };
 
-static_assert(sizeof(PyroWaveColorParams) == 16 && offsetof(PyroWaveColorParams, rotationQuarterTurns) == 12);
+static_assert(sizeof(PyroWaveColorParams) == 20 && offsetof(PyroWaveColorParams, rotationQuarterTurns) == 12 &&
+              offsetof(PyroWaveColorParams, hlg) == 16);
 static_assert(sizeof(PyroWaveSgsrParams) == 28 && offsetof(PyroWaveSgsrParams, edgeSharpness) == 16 &&
               offsetof(PyroWaveSgsrParams, fullRange) == 20 && offsetof(PyroWaveSgsrParams, rotationQuarterTurns) == 24);
 

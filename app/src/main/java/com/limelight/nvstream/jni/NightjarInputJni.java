@@ -265,19 +265,6 @@ public final class NightjarInputJni {
 
     // --- 6. Rumble, Sensors, Gyro & Battery ---
 
-    public static native int rumbleFeelFromKey(String key);
-
-    public static native short rumbleShapeMotor(short motor, int feelOrdinal);
-
-    public static native int rumbleShapeAmplitude(int amplitude, int feelOrdinal);
-
-    public static native short rumbleScaleMotor(short motor, int strengthPercent);
-
-    public static native int rumbleSingleMotorAmplitude(
-            short lowFreqMotor, short highFreqMotor, int feelOrdinal, int strengthPercent);
-
-    public static native void rumblePwmTimings(int amplitude, int feelOrdinal, long[] out);
-
     public static native long rumbleStateCreate(
             boolean allowed, int feelOrdinal, short deviceFallbackSlot);
 

@@ -479,14 +479,12 @@ pub(crate) fn string(env: &mut JNIEnv, value: &JString) -> Option<String> {
     if value.is_null() {
         return None;
     }
-    env.get_string(value).ok().map(Into::into)
+    let res = env.get_string(value);
+    crate::bridge::clear_err(env, res).map(Into::into)
 }
 
 pub(crate) fn bytes(env: &mut JNIEnv, value: &JByteArray) -> Option<Vec<u8>> {
-    if value.is_null() {
-        return None;
-    }
-    env.convert_byte_array(value).ok()
+    crate::bridge::byte_array_vec(env, value)
 }
 
 /// The endpoint from the arguments every bridge call carries; `None` when one is missing.

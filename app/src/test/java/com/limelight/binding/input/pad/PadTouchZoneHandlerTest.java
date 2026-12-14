@@ -206,4 +206,35 @@ public class PadTouchZoneHandlerTest {
         move.down(0, 100f, 300f, 100f, 300f, 800f, 720f, travel, 200L);
         move.release();
     }
+
+    @Test
+    public void historicalSamplesSkipMoveAndAccumulateAimBeforeFinalEmit() {
+        RecordingSink sink = new RecordingSink();
+        PadTouchZoneHandler.AimForwarder aim = new PadTouchZoneHandler.AimForwarder();
+        aim.setSinks(sink, sink);
+        PadTouchZone lookZone = new PadTouchZone("look", PadTouchZone.Kind.LOOK_MOUSE, 0.5f, 0f, 1f, 1f);
+        PadTouchZoneHandler look = new PadTouchZoneHandler(lookZone, new PadHeldInputs(sink), aim, 1);
+        look.setSinks(sink, sink);
+        float travel = PadTouchZoneHandler.defaultTravelRadius(800f, 720f, 2f);
+
+        look.down(0, 1000f, 360f, 1000f, 360f, 800f, 720f, travel, 100L);
+        sink.moves.clear();
+        // Two historical samples followed by the final sample must coalesce into one mouse move emit.
+        look.move(0, 1020f, 360f, 1020f, 360f, 108_000_000L, 2f, true);
+        look.move(0, 1040f, 360f, 1040f, 360f, 116_000_000L, 2f, true);
+        assertEquals("Historical look samples must not emit intermediate moves", 0, sink.moves.size());
+        look.move(0, 1060f, 360f, 1060f, 360f, 124_000_000L, 2f, false);
+        assertEquals("Final sample emits coalesced mouse move", 1, sink.moves.size());
+        assertTrue(sink.moves.get(0)[0] > 0);
+        look.up(0, 130L);
+
+        PadTouchZone moveZone = new PadTouchZone("mv", PadTouchZone.Kind.MOVE_STICK, 0f, 0f, 0.5f, 1f);
+        PadTouchZoneHandler move = new PadTouchZoneHandler(moveZone, new PadHeldInputs(sink), aim, 2);
+        move.setSinks(null, sink);
+        move.down(1, 200f, 360f, 200f, 360f, 800f, 720f, travel, 200L);
+        float beforeX = move.stickX();
+        move.move(1, 300f, 360f, 300f, 360f, 210_000_000L, 2f, true);
+        assertEquals("Historical sample on MOVE_STICK must be ignored", beforeX, move.stickX(), 0f);
+        move.release();
+    }
 }

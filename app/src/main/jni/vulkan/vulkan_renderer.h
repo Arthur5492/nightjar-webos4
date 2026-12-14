@@ -428,7 +428,8 @@ private:
     // Host frame timing with display timing: present frames as they arrive, asking for the
     // vsync they're due at. Rendering then happens while the frame would otherwise wait for its
     // vsync, so it's done well before the compositor needs it, and a shorter present delay holds.
-    bool presentAhead_ = false;
+    // Under renderMutex_; read atomically from enqueueFrame() so swapchain fallback can update it.
+    std::atomic<bool> presentAhead_{false};
     FixedOrderedRing<uint64_t, PendingPresent, 512> pendingPresents_;  // Ordered: reports come in present order
     std::vector<VkPastPresentationTimingGOOGLE> pastTimings_;  // collectPresentTimings()' reused buffer
 

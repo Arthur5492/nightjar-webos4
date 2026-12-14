@@ -17,6 +17,8 @@ abstract class AbstractSteamController2026Driver extends AbstractController {
     protected volatile boolean imuActive;
     protected volatile boolean steamHapticActive;
 
+    private final Object touchLock = new Object();
+    private boolean touchesSuppressed;
     private final boolean[] padActive = new boolean[2];
     private final float[] lastPadX = new float[2];
     private final float[] lastPadY = new float[2];
@@ -146,45 +148,76 @@ abstract class AbstractSteamController2026Driver extends AbstractController {
 
     protected final void stepTrackpad(byte pad, boolean touched, short rawX, short rawY, int rawPressure) {
         int idx = pad & 1;
-        if (touched) {
-            float x = SteamController2026Driver.clampUnit((rawX + 32768) / 65535.0f);
-            float y = SteamController2026Driver.clampUnit((32768 - rawY) / 65535.0f);
-            float p = SteamController2026Driver.clampUnit(Math.min(65535, rawPressure << 1) / 65535.0f);
-            byte event;
-            if (!padActive[idx]) {
-                padActive[idx] = true;
-                event = MoonBridge.LI_TOUCH_EVENT_DOWN;
-            } else if (lastPadX[idx] != x || lastPadY[idx] != y || lastPadP[idx] != p) {
-                event = MoonBridge.LI_TOUCH_EVENT_MOVE;
+        final byte event;
+        final float x;
+        final float y;
+        final float p;
+        synchronized (touchLock) {
+            if (touchesSuppressed) {
+                return;
+            }
+            if (touched) {
+                x = SteamController2026Driver.clampUnit((rawX + 32768) / 65535.0f);
+                y = SteamController2026Driver.clampUnit((32768 - rawY) / 65535.0f);
+                p = SteamController2026Driver.clampUnit(Math.min(65535, rawPressure << 1) / 65535.0f);
+                if (!padActive[idx]) {
+                    padActive[idx] = true;
+                    event = MoonBridge.LI_TOUCH_EVENT_DOWN;
+                } else if (lastPadX[idx] != x || lastPadY[idx] != y || lastPadP[idx] != p) {
+                    event = MoonBridge.LI_TOUCH_EVENT_MOVE;
+                } else {
+                    return;
+                }
+                lastPadX[idx] = x;
+                lastPadY[idx] = y;
+                lastPadP[idx] = p;
+            } else if (padActive[idx]) {
+                padActive[idx] = false;
+                lastPadP[idx] = 0.0f;
+                event = MoonBridge.LI_TOUCH_EVENT_UP;
+                x = lastPadX[idx];
+                y = lastPadY[idx];
+                p = 0.0f;
             } else {
                 return;
             }
-            lastPadX[idx] = x;
-            lastPadY[idx] = y;
-            lastPadP[idx] = p;
-            listener.reportControllerTouch(getControllerId(), event, pad, idx, x, y, p);
-        } else if (padActive[idx]) {
-            padActive[idx] = false;
-            lastPadP[idx] = 0.0f;
-            listener.reportControllerTouch(
-                    getControllerId(), MoonBridge.LI_TOUCH_EVENT_UP, pad, idx, lastPadX[idx], lastPadY[idx], 0.0f);
         }
+        listener.reportControllerTouch(getControllerId(), event, pad, idx, x, y, p);
     }
 
     protected final void releaseTouches() {
         for (int idx = 0; idx < 2; idx++) {
-            if (padActive[idx]) {
-                padActive[idx] = false;
-                lastPadP[idx] = 0.0f;
+            final boolean wasActive;
+            final float x;
+            final float y;
+            synchronized (touchLock) {
+                if (idx == 0) {
+                    touchesSuppressed = true;
+                }
+                wasActive = padActive[idx];
+                if (wasActive) {
+                    padActive[idx] = false;
+                    lastPadP[idx] = 0.0f;
+                    x = lastPadX[idx];
+                    y = lastPadY[idx];
+                } else {
+                    x = 0.0f;
+                    y = 0.0f;
+                }
+            }
+            if (wasActive) {
                 listener.reportControllerTouch(
-                        getControllerId(), MoonBridge.LI_TOUCH_EVENT_UP, (byte) idx, idx, lastPadX[idx], lastPadY[idx], 0.0f);
+                        getControllerId(), MoonBridge.LI_TOUCH_EVENT_UP, (byte) idx, idx, x, y, 0.0f);
             }
         }
     }
 
     protected final void forgetTouches() {
-        padActive[0] = false;
-        padActive[1] = false;
+        synchronized (touchLock) {
+            touchesSuppressed = false;
+            padActive[0] = false;
+            padActive[1] = false;
+        }
     }
 
     protected final void resetBatteryState() {

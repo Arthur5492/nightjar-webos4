@@ -154,12 +154,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_touchpadFrame
     let mut y = [0f32; 16];
     let mut pressure = [0f32; 16];
     if count > 0
-        && (env.get_int_array_region(&ids, 0, &mut id[..count]).is_err()
-            || env.get_float_array_region(&xs, 0, &mut x[..count]).is_err()
-            || env.get_float_array_region(&ys, 0, &mut y[..count]).is_err()
-            || env
-                .get_float_array_region(&pressures, 0, &mut pressure[..count])
-                .is_err())
+        && (!crate::bridge::read_ints(&env, &ids, &mut id[..count])
+            || !crate::bridge::read_floats(&env, &xs, &mut x[..count])
+            || !crate::bridge::read_floats(&env, &ys, &mut y[..count])
+            || !crate::bridge::read_floats(&env, &pressures, &mut pressure[..count]))
     {
         return -3;
     }
@@ -244,11 +242,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendSteamAttr
     controller: jbyte,
     packet: JByteArray,
 ) -> jint {
-    let Ok(bytes) = env.convert_byte_array(&packet) else {
+    let Some(bytes) = crate::bridge::byte_array_vec(&env, &packet) else {
         return -3;
     };
-    let Ok(mut attributes) =
-        rubylight_protocol::steam_controller::SteamAttributes::decode(&bytes)
+    let Ok(mut attributes) = rubylight_protocol::steam_controller::SteamAttributes::decode(&bytes)
     else {
         return -3;
     };
@@ -390,7 +387,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendUtf8Text(
     _: JClass,
     text: JByteArray,
 ) {
-    let Ok(bytes) = env.convert_byte_array(&text) else {
+    let Some(bytes) = crate::bridge::byte_array_vec(&env, &text) else {
         return;
     };
     let text = String::from_utf8_lossy(&bytes);

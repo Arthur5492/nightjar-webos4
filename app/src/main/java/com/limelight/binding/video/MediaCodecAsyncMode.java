@@ -346,6 +346,11 @@ final class MediaCodecAsyncMode {
     /**
      * Polls the next already-decoded output coalesced on {@code drainThread} without invoking
      * synchronous {@code dequeueOutputBuffer}. Called only on {@code drainThread}.
+     *
+     * <p>When a format-change sentinel is at the head of {@code pendingOutputs}, this returns
+     * {@link MediaCodec#INFO_OUTPUT_FORMAT_CHANGED} without consuming it so {@code drainLoop()}
+     * applies {@code item.format} once in FIFO order; callers must not invoke
+     * {@code onOutputFormatChanged()} manually on async polls.
      */
     int pollPendingOutput(BufferInfo outInfo) {
         synchronized (pendingOutputs) {

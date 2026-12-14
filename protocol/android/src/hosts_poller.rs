@@ -8,8 +8,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jint, jlong, jstring};
-use nightjar_core::hosts::client_pool::HostClientPool;
 use nightjar_core::hosts::applist::{ApplistPollerHandle, ApplistUpdate};
+use nightjar_core::hosts::client_pool::HostClientPool;
 use nightjar_core::http::ClientIdentity;
 
 use crate::http::new_jstring;
@@ -56,11 +56,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_applistP
     let Some(address) = jstr(&mut env, &address) else {
         return 0;
     };
-    let cert_bytes = if cert_der.is_null() {
-        return 0;
-    } else if let Ok(bytes) = env.convert_byte_array(&cert_der) {
-        bytes
-    } else {
+    let Some(cert_bytes) = crate::bridge::byte_array_vec(&env, &cert_der) else {
         return 0;
     };
     let pool: Arc<HostClientPool> = match HOST_MANAGERS.get(host_manager_handle) {

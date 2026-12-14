@@ -529,7 +529,7 @@ bool Renderer::recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *wa
     const auto output = pyroViewport(width, height, displayExtent.width, displayExtent.height, stretch);
     const auto rotatedOutput = pyroRotateViewport(output,
             {swapchainExtent.width, swapchainExtent.height}, rotationQuarterTurns);
-    const PyroWaveColorParams color = {tenBit, hdr, fullRange, rotationQuarterTurns};
+    const PyroWaveColorParams color = {tenBit, hdr, fullRange, rotationQuarterTurns, hlg};
     const bool sgsrReady = (warp == nullptr ? upscalePipeline : warpUpscalePipeline) != VK_NULL_HANDLE;
     const auto reason = pyroUpscalingReason(upscaleMode, tenBit || hdr, width, height, output, sgsrReady);
     upscalingReason = reason;

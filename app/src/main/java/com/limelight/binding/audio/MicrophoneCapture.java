@@ -136,6 +136,7 @@ public class MicrophoneCapture {
             running = false;
             lock.notifyAll();
         }
+        capture.interrupt();
         try {
             // A blocking read returns within one frame.
             capture.join(1000);
@@ -197,6 +198,8 @@ public class MicrophoneCapture {
         // Recheck under the lock: an unmute that came while stopping is not waited on.
         synchronized (lock) {
             while (running && muted) {
+                // Clear any stale interrupt left by a timed-out stop() that start() later revived.
+                Thread.interrupted();
                 lock.wait();
             }
             return running;
@@ -206,8 +209,15 @@ public class MicrophoneCapture {
     void awaitZeroReadBackoff(int backoffMs) throws InterruptedException {
         synchronized (lock) {
             if (running && !muted) {
+                Thread.interrupted();
                 lock.wait(backoffMs);
             }
+        }
+    }
+
+    private boolean isRunning() {
+        synchronized (lock) {
+            return running;
         }
     }
 
@@ -383,6 +393,9 @@ public class MicrophoneCapture {
             if (initialRoute != null && initialRoute.needsBluetoothSco && !isMuted()) {
                 AudioDeviceInfo scoDev = route.findInputDevice(initialRoute.deviceId);
                 scoActive[0] = route.activateBluetoothSco(scoDev);
+                if (!isRunning()) {
+                    return null;
+                }
                 if (!scoActive[0]) {
                     scoFailed = true;
                     failedScoDeviceId = initialRoute.deviceId;
@@ -447,6 +460,9 @@ public class MicrophoneCapture {
                 }
                 if (activeNeedsSco && !scoActive[0] && route != null) {
                     scoActive[0] = route.activateBluetoothSco(route.findInputDevice(activePreferredDeviceId));
+                    if (!isRunning()) {
+                        return null;
+                    }
                     if (!scoActive[0]) {
                         scoFailed = true;
                         failedScoDeviceId = activePreferredDeviceId;

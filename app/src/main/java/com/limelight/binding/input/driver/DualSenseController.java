@@ -507,7 +507,7 @@ public class DualSenseController extends AbstractController {
         if (stopped || audioConnection == null || !audioConnection.canSendControllerInput() || DualSenseAudioPacket.id(payload) != audioNumber) return;
         DualSenseHaptics playback = haptics;
         if (kind == DualSenseAudioPacket.SPEAKER && DualSenseAudioPacket.validPcm(payload) && playback != null) {
-            playback.speaker(DualSenseAudioPacket.sequence(payload), java.util.Arrays.copyOfRange(payload, 12, payload.length));
+            playback.speaker(DualSenseAudioPacket.sequence(payload), payload, 12, payload.length - 12);
         } else if (kind == DualSenseAudioPacket.CONTROL && DualSenseAudioPacket.validControl(payload)) {
             if (payload[1] == 3) {
                 audioNegotiated = (payload[4] & 1) != 0;

@@ -188,5 +188,13 @@ int main() {
         assert(scheduler.delayVsyncs() > 1);
         assert(scheduler.missedTotal() >= PresentScheduler::kSettlingPresents + 10);
     }
+    // ANB-13: presenting ahead must be disabled when neither display timing nor an active
+    // shared presentable swapchain backs it, so FIFO/Mailbox fallback uses 3 images instead of 6.
+    assert(PresentScheduler::shouldPresentAhead(true, false, false, true));
+    assert(PresentScheduler::shouldPresentAhead(false, true, true, true));
+    assert(!PresentScheduler::shouldPresentAhead(false, true, false, true));
+    assert(!PresentScheduler::shouldPresentAhead(true, true, true, false));
+    assert(PresentScheduler::maxDelayFor(3, 3, 2, 34, false) == 2);
+
     return 0;
 }

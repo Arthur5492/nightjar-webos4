@@ -201,7 +201,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_menuComb
 ) -> jint {
     use nightjar_policy::controller::menu_combo::{Gate, Step};
     let mut raw = [0i32; 4];
-    if env.get_int_array_region(&state, 0, &mut raw).is_err() {
+    if !crate::bridge::read_ints(&env, &state, &mut raw) {
         return 0;
     }
     let mut gate = Gate::unpack(raw.map(|v| v as u32));
@@ -293,30 +293,16 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_pickMenu
     active: JBooleanArray,
     count: jint,
 ) -> jint {
-    if count <= 0 || eligible.is_null() || numbers.is_null() || active.is_null() {
-        return -2;
-    }
-    let (Ok(e_len), Ok(n_len), Ok(a_len)) = (
-        env.get_array_length(&eligible),
-        env.get_array_length(&numbers),
-        env.get_array_length(&active),
-    ) else {
-        return -2;
-    };
-    if count > e_len || count > n_len || count > a_len {
+    if count <= 0 {
         return -2;
     }
     let n = count as usize;
     let mut e_buf = vec![0u8; n];
     let mut n_buf = vec![0i16; n];
     let mut a_buf = vec![0u8; n];
-    if env
-        .get_boolean_array_region(&eligible, 0, &mut e_buf)
-        .is_err()
-        || env.get_short_array_region(&numbers, 0, &mut n_buf).is_err()
-        || env
-            .get_boolean_array_region(&active, 0, &mut a_buf)
-            .is_err()
+    if !crate::bridge::read_booleans(&env, &eligible, &mut e_buf)
+        || !crate::bridge::read_shorts(&env, &numbers, &mut n_buf)
+        || !crate::bridge::read_booleans(&env, &active, &mut a_buf)
     {
         return -2;
     }

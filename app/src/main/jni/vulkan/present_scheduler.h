@@ -66,6 +66,14 @@ public:
         return static_cast<int>(std::clamp<int64_t>(delay, kMinDelay, kMaxDelay));
     }
 
+    // Presenting ahead requires either VK_GOOGLE_display_timing or an active aligned shared
+    // (front-buffer) swapchain; a plain FIFO/Mailbox fallback without display timing must drop
+    // to normal pacing so it allocates 3 swapchain images instead of 6.
+    static bool shouldPresentAhead(bool hasDisplayTimingExt, bool frontBufferAligned,
+                                   bool sharedPresentActive, bool hostTimed) {
+        return (hasDisplayTimingExt || (frontBufferAligned && sharedPresentActive)) && hostTimed;
+    }
+
     // Holds the delay (in vsyncs) or the guard (in ns) at a value rather than learning it, for
     // trying a setting on a device. Either can be left out (0, or below 0 for the guard).
     void fix(int delayVsyncs, int64_t guardNs);
