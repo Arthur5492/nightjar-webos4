@@ -13,9 +13,10 @@
 //! Nothing here waits for the GPU: the layout changes, copies and draws are ordered by the
 //! renderer's own queue.
 
+use std::collections::VecDeque;
 use std::ptr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sdl3_sys::everything::*;
 
@@ -88,6 +89,51 @@ pub struct PlanesPass {
     mask_made: Option<Arc<super::frame_warp::Hud>>,
     /// A mask could not be made or uploaded (said once): the HUD moves with the picture.
     mask_failed: bool,
+    /// Non-blocking lagging-semaphore liveness tracker for PyroWave decode timelines.
+    decode_watchdog: DecodeWatchdog,
+}
+
+#[derive(Default)]
+struct DecodeWatchdog {
+    pending: VecDeque<(u64, Instant)>,
+}
+
+impl DecodeWatchdog {
+    fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    fn check_and_track(
+        &mut self,
+        completed: u64,
+        value: u64,
+        deadline: Duration,
+        now: Instant,
+    ) -> Option<(u64, Duration)> {
+        while self
+            .pending
+            .front()
+            .is_some_and(|&(pending_value, _)| pending_value <= completed)
+        {
+            self.pending.pop_front();
+        }
+        if let Some(&(oldest_value, oldest_at)) = self.pending.front() {
+            let elapsed = now.saturating_duration_since(oldest_at);
+            if elapsed > deadline {
+                return Some((oldest_value, elapsed));
+            }
+        }
+        if value > completed
+            && self.pending.len() < 1024
+            && self
+                .pending
+                .back()
+                .is_none_or(|&(last_value, _)| value > last_value)
+        {
+            self.pending.push_back((value, now));
+        }
+        None
+    }
 }
 
 /// The decoder's plane images as SDL textures of the pass's device.
@@ -324,7 +370,7 @@ impl PlanesPass {
             renderer, device, shader: ptr::null_mut(), sampler: ptr::null_mut(), textures: [ptr::null_mut(); 3],
             transfer: ptr::null_mut(), state: ptr::null_mut(), bound: [ptr::null_mut(); 3], sizes, sample_bytes, semi_planar: false,
             wrapped: None, handover: Handover::default(), sampled_states: Default::default(), sampled_active: ptr::null_mut(),
-            mask: ptr::null_mut(), mask_made: None, mask_failed: false,
+            mask: ptr::null_mut(), mask_made: None, mask_failed: false, decode_watchdog: DecodeWatchdog::default(),
         };
         // SAFETY: `device` is the live GPU device of `renderer` on the calling thread.
         unsafe {
@@ -463,13 +509,26 @@ impl PlanesPass {
         let step = Instant::now();
         // SAFETY: Caller guarantees `renderer` and `target` are live on the calling thread.
         unsafe {
-            if decode_value > 0 {
-                images.wait_decode(decode_value, std::time::Duration::from_secs(2))?;
-            }
             if !SDL_FlushRenderer(renderer) {
                 return Err(format!("the renderer cannot flush: {}", crate::sdl::error()));
             }
             let sources = self.wrap(lease.planes(), images)?.sets[lease.set()];
+            if decode_value > 0 {
+                let completed = images.decode_completed()?;
+                if let Some((stalled, elapsed)) = self.decode_watchdog.check_and_track(
+                    completed,
+                    decode_value,
+                    Duration::from_secs(2),
+                    Instant::now(),
+                ) {
+                    return Err(format!(
+                        "the PyroWave decode (semaphore value {stalled}) did not finish within {elapsed:?}: the Vulkan device may be hung or lost"
+                    ));
+                }
+                if completed < decode_value {
+                    images.wait_decode_gpu(decode_value)?;
+                }
+            }
             let commands = SDL_AcquireGPUCommandBuffer(self.device);
             if commands.is_null() {
                 return Err(format!("no GPU command buffer for the plane copy: {}", crate::sdl::error()));
@@ -501,6 +560,19 @@ impl PlanesPass {
         // SAFETY: Caller guarantees `renderer` and `target` are live on the calling thread.
         unsafe {
             self.wrap(lease.planes(), images)?;
+            if decode_value > 0 {
+                let completed = images.decode_completed()?;
+                if let Some((stalled, elapsed)) = self.decode_watchdog.check_and_track(
+                    completed,
+                    decode_value,
+                    Duration::from_secs(2),
+                    Instant::now(),
+                ) {
+                    return Err(format!(
+                        "the PyroWave decode (semaphore value {stalled}) did not finish within {elapsed:?}: the Vulkan device may be hung or lost"
+                    ));
+                }
+            }
             let next = lease.hand_over().ok_or("the picture's plane set was given back already")?;
             self.handover.show(&mut Sets { renderer, images: images.as_ref(), decode_value }, next)?;
             stages.add(super::pyrowave_gpu::UPLOAD, step);
@@ -574,6 +646,7 @@ impl PlanesPass {
         // SAFETY: `self.renderer` and `self.device` outlive the wrapped resources on this thread.
         unsafe {
             self.give_back_held();
+            self.decode_watchdog.clear();
             let Some(Wrapped { planes, sets, states }) = self.wrapped.take() else { return };
             for texture in sets.into_iter().flatten().filter(|texture| !texture.is_null()) {
                 SDL_ReleaseGPUTexture(self.device, texture);
@@ -717,3 +790,43 @@ impl Drop for PlanesPass {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::DecodeWatchdog;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn decode_watchdog_allows_pipelining_and_trips_only_on_lagging_value() {
+        let mut wd = DecodeWatchdog::default();
+        let t0 = Instant::now();
+        let deadline = Duration::from_secs(2);
+
+        // Frames 1..=3 queued while GPU still at 0: no stall within deadline.
+        assert_eq!(wd.check_and_track(0, 1, deadline, t0), None);
+        assert_eq!(
+            wd.check_and_track(0, 2, deadline, t0 + Duration::from_millis(16)),
+            None
+        );
+        assert_eq!(
+            wd.check_and_track(1, 3, deadline, t0 + Duration::from_millis(32)),
+            None
+        );
+
+        // Value 1 retired when completed == 1; value 2 started at t0 + 16ms.
+        // At t0 + 2015ms, value 2 elapsed 1999ms <= 2000ms -> still healthy.
+        assert_eq!(
+            wd.check_and_track(1, 4, deadline, t0 + Duration::from_millis(2015)),
+            None
+        );
+        // At t0 + 2017ms, value 2 elapsed 2001ms > 2000ms -> trips on value 2!
+        let tripped = wd.check_and_track(1, 5, deadline, t0 + Duration::from_millis(2017));
+        assert!(matches!(tripped, Some((2, _))));
+
+        // Once completed catches up past value 5, pending queue drains cleanly.
+        assert_eq!(
+            wd.check_and_track(5, 5, deadline, t0 + Duration::from_millis(2050)),
+            None
+        );
+    }
+}

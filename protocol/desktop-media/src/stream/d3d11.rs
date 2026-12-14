@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use crate::media;
 use super::gpu_planes::{Lease, Planes};
-use super::pyrowave_sdk::fence_ready_within;
+use super::pyrowave_sdk::FenceWatchdog;
 
 mod filter;
 mod packed;
@@ -53,6 +53,13 @@ unsafe fn write_cb<T>(context: &ID3D11DeviceContext, buffer: &ID3D11Buffer, valu
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceSource {
+    None,
+    Bridge(u64),
+    D3d12Session(u64),
+}
+
 /// Converts the GPU PyroWave decoder's planes to linear RGB in the renderer's target texture.
 pub struct PlanesPass {
     context: ID3D11DeviceContext,
@@ -83,9 +90,11 @@ pub struct PlanesPass {
     bound: Option<BoundSurface>,
     /// Ring caches for decoder texture descriptions and slice SRVs.
     surface_cache: SurfaceCache,
-    /// Last decoder generation and `DecodeBridge` id seen by `surface_cache`.
+    /// Last decoder generation and source id seen by `surface_cache`.
     surface_generation: u64,
-    surface_bridge_id: Option<u64>,
+    surface_source: SurfaceSource,
+    /// Non-blocking liveness watchdog for the PyroWave decode fence.
+    decode_watchdog: FenceWatchdog,
     /// How often `check_surface` asked a texture (a test counts it).
     #[cfg(test)]
     surface_queries: u32,
@@ -140,7 +149,8 @@ impl PlanesPass {
                 size: (desc.Width, desc.Height), views: Default::default(), owner: None, frame: None,
                 surface: None, surface_fragment: None, direct: None, back_buffer: BackBuffer::default(), bound: None,
                 surface_cache: SurfaceCache::default(), surface_generation: super::pipeline::decoder_generation(),
-                surface_bridge_id: None, #[cfg(test)] surface_queries: 0,
+                surface_source: SurfaceSource::None, decode_watchdog: FenceWatchdog::default(),
+                #[cfg(test)] surface_queries: 0,
                 mask: Default::default(), mask_view: None })
         }
     }
@@ -199,14 +209,14 @@ impl PlanesPass {
         self.bound = None;
         self.surface_cache.clear();
         self.surface_generation = super::pipeline::decoder_generation();
-        self.surface_bridge_id = None;
+        self.surface_source = SurfaceSource::None;
     }
 
-    fn sync_surface_generation(&mut self, bridge_id: Option<u64>) {
+    fn sync_surface_source(&mut self, source: SurfaceSource) {
         let gen_now = super::pipeline::decoder_generation();
-        if self.surface_generation != gen_now || self.surface_bridge_id != bridge_id {
+        if self.surface_generation != gen_now || self.surface_source != source {
             self.surface_generation = gen_now;
-            self.surface_bridge_id = bridge_id;
+            self.surface_source = source;
             self.surface_cache.clear();
         }
     }
@@ -230,7 +240,8 @@ impl PlanesPass {
     /// target, converted as a planar picture is: its slice is copied under FFmpeg's device lock
     /// into a texture of the pass, which the surface entry reads.
     pub fn draw_surface(&mut self, frame: &media::Frame, info: &media::FrameInfo, parameters: &[u32; 8]) -> Result<(), String> {
-        self.sync_surface_generation(frame.d3d11_bridge_id());
+        let source_id = frame.d3d11_bridge_id().map_or(SurfaceSource::None, SurfaceSource::Bridge);
+        self.sync_surface_source(source_id);
         frame.wait_d3d11_ready()?;
         let surface = frame.d3d11_surface().ok_or("the picture is not a Direct3D 11 decoder surface")?;
         let raw = surface.texture;
@@ -243,10 +254,10 @@ impl PlanesPass {
     /// `draw_surface` for an already-opened texture (the native D3D12VA rung's leased
     /// AYUV/Y410 resource, opened on this pass's device by the presenter): the same
     /// copy-and-surface-entry draw, with the caller's lock (a no-op submit for a lease
-    /// ordered by its own fence handshake). No FFmpeg bridge generation applies.
-    pub(crate) fn draw_opened_surface(&mut self, source: &ID3D11Texture2D, slice: u32, size: (u32, u32), parameters: &[u32; 8],
+    /// ordered by its own fence handshake). Clears `surface_cache` on session change.
+    pub(crate) fn draw_opened_surface(&mut self, session_id: u64, source: &ID3D11Texture2D, slice: u32, size: (u32, u32), parameters: &[u32; 8],
         lock: &mut dyn FnMut(&mut dyn FnMut())) -> Result<(), String> {
-        self.sync_surface_generation(None);
+        self.sync_surface_source(SurfaceSource::D3d12Session(session_id));
         self.draw_texture(source, slice, size, parameters, lock)
     }
 
@@ -317,7 +328,8 @@ impl PlanesPass {
     /// frame and draws under its lock): true. Otherwise, or when no view of it can be made, its
     /// slice is copied now into the pass's texture (under the decoder's lock): false.
     pub fn bind_surface(&mut self, frame: &media::Frame, info: &media::FrameInfo, parameters: &[u32; 8], in_place: bool) -> Result<bool, String> {
-        self.sync_surface_generation(frame.d3d11_bridge_id());
+        let source_id = frame.d3d11_bridge_id().map_or(SurfaceSource::None, SurfaceSource::Bridge);
+        self.sync_surface_source(source_id);
         frame.wait_d3d11_ready()?;
         let surface = frame.d3d11_surface().ok_or("the picture is not a Direct3D 11 decoder surface")?;
         let raw = surface.texture;
@@ -381,6 +393,7 @@ impl PlanesPass {
     pub fn retarget(&mut self, planes: &std::sync::Arc<Planes>) {
         if !self.owner.as_ref().is_some_and(|owner| std::sync::Arc::ptr_eq(owner, planes)) {
             self.views.clear();
+            self.decode_watchdog.clear();
             self.owner = Some(planes.clone());
         }
     }
@@ -421,10 +434,11 @@ impl PlanesPass {
 
     fn record(&mut self, planes: &std::sync::Arc<Planes>, set: usize, fence_value: u64, parameters: &[u32; 8], deadline: std::time::Duration) -> Result<(), String> {
         self.retarget(planes);
-        fence_ready_within(planes.decode_fence(), fence_value, deadline)?;
+        self.decode_watchdog
+            .check_fence(planes.decode_fence(), fence_value, deadline, "the PyroWave decode")?;
         let views = self.views(planes, set).map_err(|e| format!("cannot read the PyroWave planes: {e}"))?;
-        // SAFETY: The immediate context belongs to this (the presenting) thread; `fence_ready_within`
-        // bounded the wait above so an un-signalled fence fails loudly instead of causing a D3D11 TDR.
+        // SAFETY: The immediate context belongs to this (the presenting) thread; `decode_watchdog`
+        // checked liveness without CPU-stalling, and the GPU queue waits on `decode_fence`.
         unsafe {
             self.queue.Wait(planes.decode_fence(), fence_value).map_err(|e| format!("cannot order the picture after the PyroWave decode: {e}"))?;
         }
@@ -515,10 +529,11 @@ impl PlanesPass {
             DirectSource::Lease { lease, fence_value, deadline } => {
                 let planes = lease.planes().clone();
                 self.retarget(&planes);
-                fence_ready_within(planes.decode_fence(), *fence_value, *deadline)?;
+                self.decode_watchdog
+                    .check_fence(planes.decode_fence(), *fence_value, *deadline, "the PyroWave decode")?;
                 let views = self.views(&planes, lease.set()).map_err(|e| format!("cannot read the PyroWave planes: {e}"))?;
-                // SAFETY: The immediate context belongs to this (the presenting) thread; `fence_ready_within`
-                // bounded the wait above so an un-signalled fence fails loudly instead of causing a D3D11 TDR.
+                // SAFETY: The immediate context belongs to this (the presenting) thread; `decode_watchdog`
+                // checked liveness without CPU-stalling, and the GPU queue waits on `decode_fence`.
                 unsafe { self.queue.Wait(planes.decode_fence(), *fence_value) }.map_err(|e| format!("cannot order the picture after the PyroWave decode: {e}"))?;
                 (planes_entry, 1, views, 3, *parameters)
             }

@@ -582,6 +582,10 @@ impl VideoTexture {
         // Planes copied for the last picture are not this one's, unless this one fails without
         // invalidating them: then the last picture stays on screen from its planes while the pass
         // and texture that hold them survive.
+        #[cfg(windows)]
+        if self.d3d12_cache.is_session_dead() {
+            self.d3d12_cache.clear();
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
         let last_planes = {
             self.planes_invalidated = false;
@@ -935,8 +939,8 @@ impl VideoTexture {
     /// The Linux native Vulkan picture: sampled in place by the presenter's planes
     /// (`Planes::sample_vk_image`, which refuses a picture on another device or of
     /// another shape) and drawn by the plane pass over the RGBA64F texture, with the
-    /// colour constants the picture's metadata gives (8/10-bit 4:2:0 — the ten-bit
-    /// flag bit 4 as for FFmpeg Vulkan-video pictures, no packed-chroma flag; the
+    /// colour constants the picture's metadata gives (8/10-bit 4:2:0 or 4:4:4 — the
+    /// ten-bit flag bit 4 and chroma444 bit 5 as for FFmpeg Vulkan-video pictures; the
     /// vulkan flag 256 as for Vulkan-video pictures). An HLG picture (transfer
     /// 18 — `native_picture_route`'s `HlgPlanes`) takes the same sampled draw
     /// with the plane shader's HLG flag and display in place of level/white.
@@ -1015,12 +1019,15 @@ impl VideoTexture {
             };
             crate::stream::hlg::hlg_display(headroom, 80.0 * white_level)
         });
-        let flags = u32::from(meta.color_range == 2)
-            | (u32::from(hdr) << 1)
-            | (matrix << 2)
-            | (u32::from(meta.ten_bit) << 4)
-            | (u32::from(hlg_display.is_some()) << 7)
-            | 256;
+        let chroma444 = vk_format_is_444(meta.format);
+        let flags = vk_linux_flags(
+            meta.color_range == 2,
+            hdr,
+            matrix,
+            meta.ten_bit,
+            chroma444,
+            hlg_display.is_some(),
+        );
         let parameters = match hlg_display {
             Some(display) => [
                 coded_width,
@@ -1066,6 +1073,7 @@ impl VideoTexture {
         if planes_mode_mismatch(self.planes_mode, PlanesMode::Vulkan) {
             self.planes = None;
             self.planes_mode = None;
+            self.vulkan = None;
             self.planes_invalidated = true;
         }
         if self.vulkan.is_none() {
@@ -1078,7 +1086,7 @@ impl VideoTexture {
                     coded_width,
                     coded_height,
                     meta.ten_bit,
-                    false,
+                    chroma444,
                 )
             } {
                 Ok(planes) => self.vulkan = Some(planes),
@@ -1105,6 +1113,7 @@ impl VideoTexture {
                     self.pyrowave_format = Some(parameters);
                 }
                 Err(error) => {
+                    self.vulkan = None;
                     self.fail(
                         format!("the plane shader pass cannot be made: {error}"),
                         format!("the plane shader pass cannot be made: {error}"),
@@ -1159,23 +1168,13 @@ impl VideoTexture {
         }
     }
 
-    /// Shows a native D3D12VA picture: waits the lease's decode fence (bounded), opens the
-    /// leased resource's shared handle as an `ID3D11Texture2D` on the presenter device
-    /// (the same adapter the session decoded on) and copies slice 0 into the video
-    /// texture — exactly the copy the shared D3D11VA branch makes (`copy_to_d3d11` from
-    /// `SharedFrame::copy_to_renderer_texture`), so everything after the copy is the same
-    /// downstream: `d3d11_picture` with `copied` set feeds `picture()` (direct pass over
-    /// the copied texture, or SDL drawing it), `sdl_texture`/`copy_held` (no-ops once
-    /// copied) and the texture-based enhancement source. A packed 4:4:4 lease (AYUV/
-    /// Y410) instead takes the existing 4:4:4 surface draw into the RGBA64F texture
-    /// (`upload_d3d12_444`), as an FFmpeg D3D11VA 4:4:4 picture does. The held
-    /// zero-copy branch is the part that cannot be shared here: it requires a
-    /// `media::Frame` in `held` (`d3d11_surface`/`wait_d3d11_ready`/`with_decoder_lock`,
-    /// all `SharedFrame`-shaped), so a D3D12VA picture always takes the copy downstream
-    /// instead. Any failure — fence
-    /// timeout, a refused shared open, a shape mismatch — fails visibly here, which the
-    /// decoder takes as `present_refused` and falls back from stickily; pixels are never
-    /// read back through the CPU as a substitute.
+    /// Shows a native D3D12VA picture: opens (or reuses cached) shared handles on the
+    /// presenter device (the same adapter the session decoded on) and GPU-waits the decode
+    /// fence before copying slice 0 into the video texture — matching the shared D3D11VA copy
+    /// downstream, without a blocking CPU fence wait or per-frame NT handle churn. A packed
+    /// 4:4:4 lease (AYUV/Y410) instead takes the existing 4:4:4 surface draw into the RGBA64F
+    /// texture (`upload_d3d12_444`). Any failure — liveness watchdog stall, device removal,
+    /// refused shared open, or shape mismatch — fails visibly here.
     // `pub(crate)` (not `pub(super)`, which stops at `present`): the pipeline rung
     // tests pin this entry by name through `VideoTexture` so deleting it fails to
     // compile there. The `upload` module itself stays private to `present`.
@@ -1305,20 +1304,7 @@ impl VideoTexture {
             );
             return false;
         }
-        // The decode fence, bounded at the session's wait (5 s), before the shared handle
-        // is opened on the presenter device: a timeout refuses visibly, never by copying
-        // a texture the decoder may still be writing.
-        if let Err(error) = lease.wait() {
-            let detail = format!(
-                "waiting for the native D3D12VA decode of the {}x{} picture ran out (fence {}): {error}",
-                meta.coded_width,
-                meta.coded_height,
-                lease.fence_value(),
-            );
-            self.fail(detail.clone(), detail);
-            return false;
-        }
-        match copy_d3d12_lease(renderer, lease, &meta, self.d3d11) {
+        match copy_d3d12_lease(renderer, lease, &meta, self.d3d11, &mut self.d3d12_cache) {
             Ok(()) => {
                 self.copied = true;
                 true
@@ -1393,20 +1379,9 @@ impl VideoTexture {
         }
         self.finish_direct();
         self.say_planes_path(false, "4:4:4");
-        // The decode fence, bounded at the session's wait (5 s), before the shared
-        // handle is opened on the presenter device (as in the 4:2:0 branch above).
-        if let Err(error) = lease.wait() {
-            let detail = format!(
-                "waiting for the native D3D12VA decode of the {}x{} picture ran out (fence {}): {error}",
-                meta.coded_width,
-                meta.coded_height,
-                lease.fence_value(),
-            );
-            self.fail(detail.clone(), detail);
-            return false;
-        }
         let pass = self.planes.as_mut().expect("made above");
-        match draw_d3d12_lease_444(renderer, lease, meta, pass, &parameters) {
+        let cache = &mut self.d3d12_cache;
+        match draw_d3d12_lease_444(renderer, lease, meta, pass, &parameters, cache) {
             Ok(()) => {
                 self.copied = true;
                 true
@@ -2345,60 +2320,212 @@ struct OpenedD3d12Lease {
     presenter_fence11: windows::Win32::Graphics::Direct3D11::ID3D11Fence,
 }
 
-/// Opens `lease`'s shared resource and both fences on the presenter device (see
-/// `OpenedD3d12Lease`), shape-checking the opened texture against `meta`. Every
-/// fallible setup step runs here with nothing queued, so a failure leaves the
-/// lease's reuse state unambiguous (no copy, no mark).
 #[cfg(windows)]
-fn open_d3d12_lease(
-    renderer: *mut SDL_Renderer,
-    lease: &crate::native_decode::d3d12_decode::OutputLease,
-    meta: &media::D3d12Meta,
-) -> Result<OpenedD3d12Lease, String> {
-    use windows::Win32::Graphics::Direct3D11::*;
-    use windows::core::Interface;
+const MAX_D3D12_CACHE_SLOTS: usize = 24;
 
-    let raw_device = crate::render_device::live_renderer_pointer(
-        renderer,
-        SDL_PROP_RENDERER_D3D11_DEVICE_POINTER,
-    );
-    if raw_device.is_null() {
-        return Err(
-            "the renderer has no Direct3D 11 device to open the native D3D12VA picture on".into(),
-        );
+#[cfg(windows)]
+const D3D12_FENCE_WATCHDOG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(windows)]
+struct CachedD3d12Slot {
+    resource_raw: usize,
+    opened: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    desc: windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC,
+    presenter_fence11: windows::Win32::Graphics::Direct3D11::ID3D11Fence,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(super) struct D3d12LeaseCache {
+    device_raw: usize,
+    session_id: u64,
+    session_alive: std::sync::Weak<()>,
+    context: Option<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext>,
+    context4: Option<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext4>,
+    session_fence11: Option<windows::Win32::Graphics::Direct3D11::ID3D11Fence>,
+    watchdog: crate::stream::pyrowave_sdk::FenceWatchdog,
+    slots: Vec<CachedD3d12Slot>,
+}
+
+#[cfg(windows)]
+impl D3d12LeaseCache {
+    pub(super) fn clear(&mut self) {
+        self.device_raw = 0;
+        self.session_id = 0;
+        self.session_alive = std::sync::Weak::new();
+        self.context = None;
+        self.context4 = None;
+        self.session_fence11 = None;
+        self.watchdog.clear();
+        self.slots.clear();
     }
-    // SAFETY: `raw_device` is the live renderer's device, read on the presenting thread.
-    let device = unsafe { ID3D11Device::from_raw_borrowed(&raw_device) }
-        .ok_or("the renderer has no Direct3D 11 device to open the native D3D12VA picture on")?;
-    let handle = OwnedSharedHandle(
-        lease
-            .shared_handle()
-            .map_err(|e| format!("exporting the native D3D12VA picture's shared handle: {e}"))?,
-    );
-    let opened: Result<ID3D11Texture2D, String> = match device.cast::<ID3D11Device1>() {
-        Ok(device1) => {
-            // SAFETY: `handle` is the NT handle just exported from the lease's resource.
-            unsafe { device1.OpenSharedResource1(handle.0) }.map_err(|e| {
-                format!("opening the native D3D12VA picture on the presenter device: {e}")
-            })
+
+    pub(super) fn is_session_dead(&self) -> bool {
+        self.session_id != 0 && self.session_alive.strong_count() == 0
+    }
+
+    fn open(
+        &mut self,
+        raw_device: *mut c_void,
+        lease: &crate::native_decode::d3d12_decode::OutputLease,
+        meta: &media::D3d12Meta,
+    ) -> Result<OpenedD3d12Lease, String> {
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::core::Interface;
+
+        let device_raw = raw_device as usize;
+        // SAFETY: `raw_device` is the live renderer's device, read on the presenting thread.
+        let device = unsafe { ID3D11Device::from_raw_borrowed(&raw_device) }.ok_or(
+            "the renderer has no Direct3D 11 device to open the native D3D12VA picture on",
+        )?;
+        if self.device_raw != device_raw
+            || self.session_id != lease.session_id()
+            || self.context.is_none()
+            || self.context4.is_none()
+            || self.session_fence11.is_none()
+        {
+            self.clear();
+            // SAFETY: `device` is the live presenter device on the presenting thread.
+            let context = unsafe { device.GetImmediateContext() }
+                .map_err(|e| format!("the presenter device's immediate context: {e}"))?;
+            let device5 = device.cast::<ID3D11Device5>().map_err(|e| {
+                format!(
+                    "the presenter device has no ID3D11Device5 to open the native D3D12VA fences with: {e}"
+                )
+            })?;
+            let context4 = context.cast::<ID3D11DeviceContext4>().map_err(|e| {
+                format!(
+                    "the presenter context has no ID3D11DeviceContext4 to order the native D3D12VA copy with: {e}"
+                )
+            })?;
+            let session_fence_handle = OwnedSharedHandle(
+                lease
+                    .shared_fence_handle()
+                    .map_err(|e| format!("exporting the native D3D12VA session fence: {e}"))?,
+            );
+            let mut session_fence11: Option<ID3D11Fence> = None;
+            // SAFETY: `session_fence_handle` is the NT handle just exported from the shared fence.
+            unsafe { device5.OpenSharedFence(session_fence_handle.0, &mut session_fence11) }
+                .map_err(|e| {
+                    format!("opening the native D3D12VA session fence on the presenter device: {e}")
+                })?;
+            let session_fence11 = session_fence11
+                .ok_or("opening the native D3D12VA session fence returned no fence")?;
+            self.device_raw = device_raw;
+            self.session_id = lease.session_id();
+            self.session_alive = lease.session_weak().clone();
+            self.context = Some(context);
+            self.context4 = Some(context4);
+            self.session_fence11 = Some(session_fence11);
         }
-        Err(_) => {
-            let mut opened: Option<ID3D11Texture2D> = None;
-            // SAFETY: `handle` as above; `opened` receives the texture or stays None.
-            match unsafe { device.OpenSharedResource(handle.0, &mut opened) } {
-                Ok(()) => opened.ok_or_else(|| {
-                    "opening the native D3D12VA picture returned no texture".to_owned()
-                }),
-                Err(e) => Err(format!(
-                    "opening the native D3D12VA picture on the presenter device: {e}"
-                )),
+
+        let session_fence11 = self.session_fence11.as_ref().expect("opened above").clone();
+        if let Err(error) = self.watchdog.check_fence(
+            &session_fence11,
+            lease.fence_value(),
+            D3D12_FENCE_WATCHDOG_DEADLINE,
+            "the native D3D12VA decode",
+        ) {
+            self.clear();
+            return Err(error);
+        }
+
+        let context = self.context.as_ref().expect("opened above").clone();
+        let context4 = self.context4.as_ref().expect("opened above").clone();
+        let resource_raw = lease.resource().as_raw() as usize;
+        if let Some(pos) = self
+            .slots
+            .iter()
+            .position(|slot| slot.resource_raw == resource_raw)
+        {
+            if pos + 1 < self.slots.len() {
+                let slot = self.slots.remove(pos);
+                self.slots.push(slot);
             }
+            let slot = self.slots.last().expect("slot present");
+            check_d3d12_opened_shape(meta, &slot.desc)?;
+            return Ok(OpenedD3d12Lease {
+                context,
+                context4,
+                opened: slot.opened.clone(),
+                desc: slot.desc,
+                session_fence11,
+                presenter_fence11: slot.presenter_fence11.clone(),
+            });
         }
-    };
-    let opened = opened?;
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    // SAFETY: `opened` is a live texture on the presenter device.
-    unsafe { opened.GetDesc(&mut desc) };
+
+        let device5 = device.cast::<ID3D11Device5>().map_err(|e| {
+            format!(
+                "the presenter device has no ID3D11Device5 to open the native D3D12VA fences with: {e}"
+            )
+        })?;
+        let handle =
+            OwnedSharedHandle(lease.shared_handle().map_err(|e| {
+                format!("exporting the native D3D12VA picture's shared handle: {e}")
+            })?);
+        let opened: Result<ID3D11Texture2D, String> = match device.cast::<ID3D11Device1>() {
+            Ok(device1) => {
+                // SAFETY: `handle` is the NT handle just exported from the lease's resource.
+                unsafe { device1.OpenSharedResource1(handle.0) }.map_err(|e| {
+                    format!("opening the native D3D12VA picture on the presenter device: {e}")
+                })
+            }
+            Err(_) => {
+                let mut opened: Option<ID3D11Texture2D> = None;
+                // SAFETY: `handle` as above; `opened` receives the texture or stays None.
+                match unsafe { device.OpenSharedResource(handle.0, &mut opened) } {
+                    Ok(()) => opened.ok_or_else(|| {
+                        "opening the native D3D12VA picture returned no texture".to_owned()
+                    }),
+                    Err(e) => Err(format!(
+                        "opening the native D3D12VA picture on the presenter device: {e}"
+                    )),
+                }
+            }
+        };
+        let opened = opened?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `opened` is a live texture on the presenter device.
+        unsafe { opened.GetDesc(&mut desc) };
+        check_d3d12_opened_shape(meta, &desc)?;
+        let presenter_fence_handle = OwnedSharedHandle(
+            lease
+                .presenter_fence_shared_handle()
+                .map_err(|e| format!("exporting the native D3D12VA presenter fence: {e}"))?,
+        );
+        let mut presenter_fence11: Option<ID3D11Fence> = None;
+        // SAFETY: `presenter_fence_handle` is the NT handle just exported from the shared fence.
+        unsafe { device5.OpenSharedFence(presenter_fence_handle.0, &mut presenter_fence11) }
+            .map_err(|e| {
+                format!("opening the native D3D12VA presenter fence on the presenter device: {e}")
+            })?;
+        let presenter_fence11 = presenter_fence11
+            .ok_or("opening the native D3D12VA presenter fence returned no fence")?;
+        if self.slots.len() >= MAX_D3D12_CACHE_SLOTS {
+            self.slots.remove(0);
+        }
+        self.slots.push(CachedD3d12Slot {
+            resource_raw,
+            opened: opened.clone(),
+            desc,
+            presenter_fence11: presenter_fence11.clone(),
+        });
+        Ok(OpenedD3d12Lease {
+            context,
+            context4,
+            opened,
+            desc,
+            session_fence11,
+            presenter_fence11,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn check_d3d12_opened_shape(
+    meta: &media::D3d12Meta,
+    desc: &windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC,
+) -> Result<(), String> {
     if !d3d12_texture_shape_ok(
         meta.coded_width,
         meta.coded_height,
@@ -2419,93 +2546,53 @@ fn open_d3d12_lease(
             meta.format_name,
         ));
     }
-    // SAFETY: `device` is the live presenter device on the presenting thread.
-    let context = unsafe { device.GetImmediateContext() }
-        .map_err(|e| format!("the presenter device's immediate context: {e}"))?;
-    let device5 = device.cast::<ID3D11Device5>().map_err(|e| {
-        format!(
-            "the presenter device has no ID3D11Device5 to open the native D3D12VA fences with: {e}"
-        )
-    })?;
-    let context4 = context.cast::<ID3D11DeviceContext4>().map_err(|e| {
-        format!(
-            "the presenter context has no ID3D11DeviceContext4 to order the native D3D12VA copy with: {e}"
-        )
-    })?;
-    let session_fence_handle = OwnedSharedHandle(
-        lease
-            .shared_fence_handle()
-            .map_err(|e| format!("exporting the native D3D12VA session fence: {e}"))?,
-    );
-    let mut session_fence11: Option<ID3D11Fence> = None;
-    // SAFETY: `session_fence_handle` is the NT handle just exported from the shared fence.
-    unsafe { device5.OpenSharedFence(session_fence_handle.0, &mut session_fence11) }.map_err(
-        |e| format!("opening the native D3D12VA session fence on the presenter device: {e}"),
-    )?;
-    let session_fence11 =
-        session_fence11.ok_or("opening the native D3D12VA session fence returned no fence")?;
-    let presenter_fence_handle = OwnedSharedHandle(
-        lease
-            .presenter_fence_shared_handle()
-            .map_err(|e| format!("exporting the native D3D12VA presenter fence: {e}"))?,
-    );
-    let mut presenter_fence11: Option<ID3D11Fence> = None;
-    // SAFETY: `presenter_fence_handle` is the NT handle just exported from the shared fence.
-    unsafe { device5.OpenSharedFence(presenter_fence_handle.0, &mut presenter_fence11) }.map_err(
-        |e| format!("opening the native D3D12VA presenter fence on the presenter device: {e}"),
-    )?;
-    let presenter_fence11 =
-        presenter_fence11.ok_or("opening the native D3D12VA presenter fence returned no fence")?;
-    Ok(OpenedD3d12Lease {
-        context,
-        context4,
-        opened,
-        desc,
-        session_fence11,
-        presenter_fence11,
-    })
+    Ok(())
 }
 
-/// Opens `lease`'s shared resource as an `ID3D11Texture2D` on the presenter device and
-/// copies slice 0 into the video texture at `target_raw`, the same copy
-/// `SharedFrame::copy_to_renderer_texture` makes for a bridged D3D11VA picture (region
-/// clamped to whole texels). The caller has already waited the lease's fence. Errors are
-/// the visible refusal `upload_d3d12` records; nothing here reads pixels back.
+/// Opens (or reuses cached) shared resource and fences for `lease` on the
+/// presenter device (see [`OpenedD3d12Lease`]), performing non-blocking fence
+/// liveness checks and shape validation with nothing queued yet.
+#[cfg(windows)]
+fn open_d3d12_lease(
+    renderer: *mut SDL_Renderer,
+    lease: &crate::native_decode::d3d12_decode::OutputLease,
+    meta: &media::D3d12Meta,
+    cache: &mut D3d12LeaseCache,
+) -> Result<OpenedD3d12Lease, String> {
+    let raw_device = crate::render_device::live_renderer_pointer(
+        renderer,
+        SDL_PROP_RENDERER_D3D11_DEVICE_POINTER,
+    );
+    if raw_device.is_null() {
+        return Err(
+            "the renderer has no Direct3D 11 device to open the native D3D12VA picture on".into(),
+        );
+    }
+    cache.open(raw_device, lease, meta)
+}
+
+/// Reuses or opens `lease`'s shared resource as an `ID3D11Texture2D` on the presenter
+/// device and copies slice 0 into the video texture at `target_raw`, ordered on the GPU
+/// via `ID3D11DeviceContext4::Wait` (with non-blocking fence liveness checks, zero CPU wait).
 ///
-/// Fence handshake with the decoder session: the session fence and this lease's
-/// per-transient fence are opened here as `ID3D11Fence`s
-/// (`ID3D11Device5::OpenSharedFence` on their shared handles). The copy is queued
-/// behind a context wait on the decode fence (`ID3D11DeviceContext4::Wait`), and a
-/// signal on the per-transient fence (`Context4::Signal`, then `Flush`) is queued
-/// behind the copy — the decoder waits that signal before reusing the transient,
-/// so its D3D12 copy-in can never overwrite this texture while the D3D11 copy
-/// still reads it. The lease is only released (by the caller dropping the picture)
-/// after this returns, with the signal already queued.
-///
-/// Ordering invariant: every fallible setup step (casts, both fence exports and
-/// opens) runs before anything is queued, so a setup failure leaves nothing
-/// queued and the lease's reuse state unambiguous (no copy, no mark). Once the
-/// copy is queued the lease is always marked (`d3d12_presenter_must_mark`): if
-/// the `Signal` itself then fails, the session's bounded reuse wait on the
-/// presenter fence times out and its decode fails visibly instead of
-/// overwriting the transient under the queued copy.
-///
-/// The open is `ID3D11Device1::OpenSharedResource1` — the NT-handle open the windows
-/// crate (0.62) exposes for a `CreateSharedHandle` handle (the SDK's older
-/// `ID3D11Device::OpenSharedHandle` name has no counterpart there) — with
-/// `ID3D11Device::OpenSharedResource` as the fallback when the presenter device has no
-/// `ID3D11Device1`.
+/// Fence handshake with the decoder session: the shared session fence and per-transient
+/// presenter fence are cached per `(device, session_id, resource)` (`open_d3d12_lease`).
+/// The copy is queued behind `ID3D11DeviceContext4::Wait`, and `Context4::Signal` is
+/// queued behind the copy and immediately flushed (non-blocking) so WDDM dispatches the
+/// cross-device signal to D3D12 `copy_queue.Wait` even if `Present()` does not run next.
+/// Once the copy is queued the lease is always marked (`d3d12_presenter_must_mark`).
 #[cfg(windows)]
 fn copy_d3d12_lease(
     renderer: *mut SDL_Renderer,
     lease: &crate::native_decode::d3d12_decode::OutputLease,
     meta: &media::D3d12Meta,
     target_raw: *mut c_void,
+    cache: &mut D3d12LeaseCache,
 ) -> Result<(), String> {
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::core::Interface;
 
-    let opened_lease = open_d3d12_lease(renderer, lease, meta)?;
+    let opened_lease = open_d3d12_lease(renderer, lease, meta, cache)?;
     let desc = &opened_lease.desc;
     // SAFETY: `target_raw` is the live video texture's `ID3D11Texture2D` (`self.d3d11`).
     let Some(target) = (unsafe { ID3D11Texture2D::from_raw_borrowed(&target_raw) }) else {
@@ -2519,23 +2606,19 @@ fn copy_d3d12_lease(
         bottom: (meta.coded_height as u32 & !1).min(desc.Height),
         back: 1,
     };
-    // Shared-fence handshake (see the doc above): the setup phase in
-    // `open_d3d12_lease` queued nothing, so a failure there cannot leave a copy
-    // queued behind no signal. Now queue Wait, copy, Signal. A failed Wait queued
-    // nothing (the copy is not queued yet); once the copy is queued the lease is
-    // marked below whatever the Signal does, so the session can never reuse the
-    // transient under the copy (see the doc above).
     // SAFETY: both fences are live on the presenter device for this call.
-    unsafe {
+    if let Err(e) = unsafe {
         opened_lease
             .context4
             .Wait(&opened_lease.session_fence11, lease.fence_value())
+    } {
+        cache.clear();
+        return Err(format!(
+            "waiting the native D3D12VA decode fence on the presenter context: {e}"
+        ));
     }
-    .map_err(|e| {
-        format!("waiting the native D3D12VA decode fence on the presenter context: {e}")
-    })?;
-    // SAFETY: Both textures live on the presenter device, the source is its slice 0, the
-    // region fits both (shape-checked above), and the caller waited the decode fence.
+    // SAFETY: Both textures live on the presenter device, the source is its slice 0, and
+    // the region fits both (shape-checked above).
     unsafe {
         opened_lease.context.CopySubresourceRegion(
             target,
@@ -2556,25 +2639,29 @@ fn copy_d3d12_lease(
             lease.presenter_fence_value(),
         )
     };
-    // SAFETY: `context` is the live presenter immediate context on this thread.
-    unsafe { opened_lease.context.Flush() };
     if d3d12_presenter_must_mark(true, signalled.is_ok()) {
         lease.mark_presenter_copy_signalled();
     }
-    signalled.map_err(|e| format!("signalling the native D3D12VA presenter fence: {e}"))?;
+    if let Err(e) = signalled {
+        cache.clear();
+        return Err(format!(
+            "signalling the native D3D12VA presenter fence: {e}"
+        ));
+    }
+    // Flush without blocking so WDDM submits the cross-device fence signal immediately
+    // for D3D12 `copy_queue.Wait` even if `Present()` does not run right away.
+    // SAFETY: `opened_lease.context` is live on the presenter device for this call.
+    unsafe {
+        opened_lease.context.Flush();
+    }
     Ok(())
 }
 
 /// Draws a packed 4:4:4 lease's slice 0 through `pass` (the 4:4:4 surface entry):
-/// opens the lease as in `copy_d3d12_lease`, queues the decode-fence Wait, draws
-/// with `PlanesPass::draw_opened_surface` (which copies the slice into the pass's
-/// own texture and converts it into the RGBA64F target), then queues the
-/// presenter-fence Signal behind the draw and marks the lease — the same fence
-/// handshake as the 4:2:0 copy, whose ordering invariant the setup phase in
-/// `open_d3d12_lease` preserves (nothing queued before the Wait; once the copy
-/// inside the draw may be queued the lease is always marked). The caller has
-/// already waited the lease's fence; there is no decoder lock to run the copy
-/// under (the lease's only other user is the session, ordered by the fences here).
+/// reuses or opens the cached shared texture and fences, queues the GPU-side
+/// decode-fence `Wait`, draws with `PlanesPass::draw_opened_surface` (reusing cached
+/// texture descriptions per persistent shared wrapper), then queues `Context4::Signal`
+/// and flushes (non-blocking) so D3D12 observes the cross-device fence signal.
 #[cfg(windows)]
 fn draw_d3d12_lease_444(
     renderer: *mut SDL_Renderer,
@@ -2582,18 +2669,22 @@ fn draw_d3d12_lease_444(
     meta: &media::D3d12Meta,
     pass: &mut super::super::d3d11::PlanesPass,
     parameters: &[u32; 8],
+    cache: &mut D3d12LeaseCache,
 ) -> Result<(), String> {
-    let opened_lease = open_d3d12_lease(renderer, lease, meta)?;
+    let opened_lease = open_d3d12_lease(renderer, lease, meta, cache)?;
     // SAFETY: both fences are live on the presenter device for this call.
-    unsafe {
+    if let Err(e) = unsafe {
         opened_lease
             .context4
             .Wait(&opened_lease.session_fence11, lease.fence_value())
+    } {
+        cache.clear();
+        return Err(format!(
+            "waiting the native D3D12VA decode fence on the presenter context: {e}"
+        ));
     }
-    .map_err(|e| {
-        format!("waiting the native D3D12VA decode fence on the presenter context: {e}")
-    })?;
     let drawn = pass.draw_opened_surface(
+        lease.session_id(),
         &opened_lease.opened,
         0,
         (
@@ -2611,14 +2702,52 @@ fn draw_d3d12_lease_444(
             lease.presenter_fence_value(),
         )
     };
-    // SAFETY: `context` is the live presenter immediate context on this thread.
-    unsafe { opened_lease.context.Flush() };
     if d3d12_presenter_must_mark(true, signalled.is_ok()) {
         lease.mark_presenter_copy_signalled();
+    }
+    if signalled.is_ok() {
+        // Flush without blocking so WDDM submits the cross-device fence signal immediately
+        // for D3D12 `copy_queue.Wait` even if `Present()` does not run right away.
+        // SAFETY: `opened_lease.context` is live on the presenter device for this call.
+        unsafe {
+            opened_lease.context.Flush();
+        }
+    }
+    if drawn.is_err() || signalled.is_err() {
+        cache.clear();
     }
     drawn.map_err(|e| format!("drawing the native D3D12VA 4:4:4 picture failed: {e}"))?;
     signalled.map_err(|e| format!("signalling the native D3D12VA presenter fence: {e}"))?;
     Ok(())
+}
+
+/// Whether a Linux native Vulkan video image format carries 4:4:4 chroma planes.
+#[cfg(target_os = "linux")]
+pub(crate) fn vk_format_is_444(format: ash::vk::Format) -> bool {
+    matches!(
+        format,
+        ash::vk::Format::G8_B8R8_2PLANE_444_UNORM
+            | ash::vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16
+    )
+}
+
+/// Shader uniform flags word for Linux native Vulkan video plane conversion.
+#[cfg(target_os = "linux")]
+pub(crate) fn vk_linux_flags(
+    full_range: bool,
+    hdr: bool,
+    matrix: u32,
+    ten_bit: bool,
+    chroma444: bool,
+    hlg: bool,
+) -> u32 {
+    u32::from(full_range)
+        | (u32::from(hdr) << 1)
+        | (matrix << 2)
+        | (u32::from(ten_bit) << 4)
+        | (u32::from(chroma444) << 5)
+        | (u32::from(hlg) << 7)
+        | 256
 }
 
 #[cfg(all(test, windows))]
@@ -2750,5 +2879,41 @@ mod d3d12_tests {
         // failure), never an overwrite of the transient under the queued copy.
         assert!(d3d12_presenter_must_mark(true, true));
         assert!(d3d12_presenter_must_mark(true, false));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod vk_linux_tests {
+    use ash::vk;
+
+    use super::{vk_format_is_444, vk_linux_flags};
+
+    #[test]
+    fn vk_format_is_444_matches_only_444_two_plane_formats() {
+        assert!(vk_format_is_444(vk::Format::G8_B8R8_2PLANE_444_UNORM));
+        assert!(vk_format_is_444(
+            vk::Format::G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16
+        ));
+        assert!(!vk_format_is_444(vk::Format::G8_B8R8_2PLANE_420_UNORM));
+        assert!(!vk_format_is_444(
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        ));
+        assert!(!vk_format_is_444(vk::Format::UNDEFINED));
+    }
+
+    #[test]
+    fn vk_linux_flags_sets_bit_5_when_chroma444() {
+        let base = vk_linux_flags(false, false, 1, false, false, false);
+        assert_eq!(base & (1 << 5), 0);
+        assert_eq!(base & 256, 256);
+
+        let f444 = vk_linux_flags(true, true, 2, true, true, true);
+        assert_ne!(f444 & (1 << 5), 0, "chroma444 sets bit 5");
+        assert_ne!(f444 & (1 << 4), 0, "ten_bit sets bit 4");
+        assert_ne!(f444 & (1 << 7), 0, "hlg sets bit 7");
+        assert_ne!(f444 & 1, 0, "full_range sets bit 0");
+        assert_ne!(f444 & 2, 0, "hdr sets bit 1");
+        assert_eq!((f444 >> 2) & 0b11, 2, "matrix occupies bits 2..3");
+        assert_eq!(f444 & 256, 256, "vulkan normalize bit stays set");
     }
 }

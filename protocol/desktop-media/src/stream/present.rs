@@ -257,6 +257,8 @@ pub struct VideoTexture {
     converted_view: Option<windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView>,
     #[cfg(windows)]
     converted_current: bool,
+    #[cfg(windows)]
+    d3d12_cache: upload::D3d12LeaseCache,
     /// Frame Warp's shift for the next draw of the picture into the window (identity without it);
     /// the presenter sets it before each present.
     pub warp: super::frame_warp::WarpDraw,
@@ -366,6 +368,8 @@ impl Default for VideoTexture {
             converted_view: None,
             #[cfg(windows)]
             converted_current: false,
+            #[cfg(windows)]
+            d3d12_cache: Default::default(),
             warp: super::frame_warp::WarpDraw::default(),
             warp_mesh: super::frame_warp::Mesh::default(),
         }

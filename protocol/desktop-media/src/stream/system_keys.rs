@@ -651,9 +651,14 @@ impl ShellKeyHook {
                     return;
                 }
             };
+            // Force Windows to allocate this thread's message queue before
+            // sending `thread_id` back so an immediate `PostThreadMessageW`
+            // (`REHOOK`/`UNHOOK`/`WM_QUIT`) never hits `ERROR_INVALID_THREAD_ID`.
+            let mut message = MSG::default();
+            // SAFETY: initializes the current thread's message queue without removing messages.
+            let _ = unsafe { PeekMessageW(&mut message, None, WM_USER, WM_USER, PM_NOREMOVE) };
             // SAFETY: no arguments.
             let _ = tx.send(Ok(unsafe { GetCurrentThreadId() }));
-            let mut message = MSG::default();
             // SAFETY: this thread's queue; WM_QUIT (Drop) ends it.
             while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
                 if !matches!(message.message, REHOOK | UNHOOK) {
@@ -686,11 +691,17 @@ impl ShellKeyHook {
         }).map_err(|error| error.to_string())?;
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(Ok(thread_id)) => Ok(Self { thread_id, ever_grabbed: false, thread: Some(thread) }),
-            Ok(Err(error)) => Err(error),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 Err("the keyboard hook thread (nightjar-system-keys) did not start within 10 s".into())
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the hook thread ended".into()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+                Err("the hook thread ended".into())
+            }
         }
     }
 
@@ -724,11 +735,15 @@ impl ShellKeyHook {
         WINDOW.store(hwnd, Ordering::Release);
     }
 
-    fn post(&self, message: u32) {
+    fn try_post(&self, message: u32) -> windows::core::Result<()> {
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
         // SAFETY: the hook thread's id.
-        if let Err(error) = unsafe { PostThreadMessageW(self.thread_id, message, WPARAM(0), LPARAM(0)) } {
+        unsafe { PostThreadMessageW(self.thread_id, message, WPARAM(0), LPARAM(0)) }
+    }
+
+    fn post(&self, message: u32) {
+        if let Err(error) = self.try_post(message) {
             eprintln!("nightjar: the keyboard hook stays as it was: {error}");
         }
     }
@@ -737,17 +752,71 @@ impl ShellKeyHook {
 #[cfg(windows)]
 impl Drop for ShellKeyHook {
     fn drop(&mut self) {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        use windows::Win32::UI::WindowsAndMessaging::WM_QUIT;
         GRAB.store(false, Ordering::Release);
         GUARD.store(false, Ordering::Release);
-        // SAFETY: the hook thread's id; it ends at WM_QUIT.
-        if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok()
-            && let Some(thread) = self.thread.take() {
-                let _ = thread.join();
+        // SAFETY: the hook thread's id; its message queue was created before `start` returned.
+        match self.try_post(WM_QUIT) {
+            Ok(()) => {
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
             }
+            Err(error) => {
+                eprintln!("nightjar: keyboard hook thread did not accept WM_QUIT: {error}");
+                if let Some(thread) = self.thread.take()
+                    && thread.is_finished()
+                {
+                    let _ = thread.join();
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn thread_queue_created_before_tid_accepts_immediate_post_and_quit() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+
+        for _ in 0..50 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let mut msg = MSG::default();
+                let _ = unsafe { PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE) };
+                let _ = tx.send(unsafe { GetCurrentThreadId() });
+                let mut saw_rehook = false;
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                    if msg.message == REHOOK {
+                        saw_rehook = true;
+                    }
+                }
+                assert!(saw_rehook, "REHOOK posted right after tid arrival must arrive");
+            });
+            let tid = rx.recv().unwrap();
+            unsafe {
+                PostThreadMessageW(tid, REHOOK, WPARAM(0), LPARAM(0)).unwrap();
+                PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)).unwrap();
+            }
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "installs WH_KEYBOARD_LL; run in an interactive desktop session"]
+    fn shell_key_hook_start_post_drop_rapid_cycle_never_drops_quit() {
+        for _ in 0..20 {
+            let hook = ShellKeyHook::start().expect("hook thread starts with ready queue");
+            hook.try_post(REHOOK).expect("immediate post finds queue");
+            drop(hook);
+        }
+    }
+}

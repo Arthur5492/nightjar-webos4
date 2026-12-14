@@ -290,13 +290,86 @@ fn meta_color_trc(transfer: Option<u32>) -> i32 {
 /// submit tail (counted drop on a full ring, sticky fallback otherwise) is one path.
 #[derive(Debug)]
 enum DecodeFail {
-    /// Every output image is shown already: drop this AU (counted), next one retries.
+    /// Every output image stayed leased: drop this AU (counted), request an IDR,
+    /// and skip non-keyframes until one arrives.
     Full,
     /// The session refused because the parameter identity changed under it
     /// (see the `*_rebuild_kind` classifiers): on a keyframe the submit retries
     /// this AU once on a rebuilt session, otherwise it is the sticky fallback.
     ParameterChange(String),
+    /// A reference/DPB refusal (`MissingReference`, `DpbExhausted`,
+    /// `ReferenceEvicted`): fatal normally, but triggers one session rebuild
+    /// when recovering from `awaiting_idr` on a keyframe.
+    StaleDpb(String),
     Fatal(String),
+}
+
+fn hevc_shape_supported(params: &crate::native_decode::HevcParams) -> bool {
+    matches!(params.chroma_format_idc, 1 | 3)
+        && !params.separate_colour_plane_flag
+        && matches!(
+            (params.bit_depth_luma_minus8, params.bit_depth_chroma_minus8),
+            (0, 0) | (2, 2)
+        )
+}
+
+fn retry_while_full<T, FEvict, FRetry>(
+    initial: Result<T, DecodeFail>,
+    mut evict: FEvict,
+    mut retry: FRetry,
+) -> Result<T, DecodeFail>
+where
+    FEvict: FnMut() -> bool,
+    FRetry: FnMut() -> Result<T, DecodeFail>,
+{
+    let mut result = initial;
+    while matches!(result, Err(DecodeFail::Full)) && evict() {
+        result = retry();
+    }
+    result
+}
+
+fn decode_vk_picture(
+    session: &mut NativeSession,
+    au: &[u8],
+    parsed: &Parsed,
+) -> Result<Option<DecodedPicture>, DecodeFail> {
+    match (session, parsed) {
+        (NativeSession::H264(session), Parsed::H264(info)) => session
+            .decode_picture(au, info)
+            .map_err(|error| match error {
+                VkDecodeError::PipelineFull => DecodeFail::Full,
+                error if h264_rebuild_kind(&error) == super::RebuildKind::ParameterChange => {
+                    DecodeFail::ParameterChange(format!(
+                        "native Vulkan video decode failed: {error}"
+                    ))
+                }
+                error @ VkDecodeError::ReferenceEvicted => {
+                    DecodeFail::StaleDpb(format!("native Vulkan video decode failed: {error}"))
+                }
+                other => DecodeFail::Fatal(format!("native Vulkan video decode failed: {other}")),
+            })
+            .map(Some),
+        (NativeSession::Hevc(session), Parsed::Hevc(info)) => {
+            hevc_attempt(session.decode_picture(au, info))
+        }
+        (NativeSession::Av1(session), Parsed::Av1(info)) => session
+            .decode_picture(au, info)
+            .map_err(|error| match error {
+                VkAv1DecodeError::PipelineFull => DecodeFail::Full,
+                error if av1_rebuild_kind(&error) == super::RebuildKind::ParameterChange => {
+                    DecodeFail::ParameterChange(format!("native Vulkan AV1 decode failed: {error}"))
+                }
+                error @ (VkAv1DecodeError::MissingReference | VkAv1DecodeError::DpbExhausted) => {
+                    DecodeFail::StaleDpb(format!("native Vulkan AV1 decode failed: {error}"))
+                }
+                other => DecodeFail::Fatal(format!("native Vulkan video decode failed: {other}")),
+            })
+            .map(Some),
+        _ => Err(DecodeFail::Fatal(
+            "native Vulkan parsed codec mismatch".to_owned(),
+        )),
+    }
 }
 
 /// Whether an H.264 session refusal is the parameter-set identity check in
@@ -372,6 +445,11 @@ fn hevc_attempt<T>(result: Result<Option<T>, VkHevcDecodeError>) -> Result<Optio
         Err(error) if hevc_rebuild_kind(&error) == super::RebuildKind::ParameterChange => Err(
             DecodeFail::ParameterChange(format!("native Vulkan HEVC decode failed: {error}")),
         ),
+        Err(error @ (VkHevcDecodeError::MissingReference(_) | VkHevcDecodeError::DpbExhausted)) => {
+            Err(DecodeFail::StaleDpb(format!(
+                "native Vulkan video decode failed: {error}"
+            )))
+        }
         Err(other) => Err(DecodeFail::Fatal(format!(
             "native Vulkan video decode failed: {other}"
         ))),
@@ -399,6 +477,10 @@ pub(super) struct VkDirect {
     applied_confirmed: u64,
     stall_since_us: Option<u64>,
     said_full: bool,
+    /// An unrecoverable `PipelineFull` dropped a frame, leaving the DPB behind
+    /// the stream: non-keyframes are skipped requesting an IDR until a keyframe
+    /// recovers cleanly without latching sticky FFmpeg fallback.
+    awaiting_idr: bool,
     /// In-rung session rebuilds this stream (parameter change on a keyframe):
     /// counted for the log line, deliberately uncapped — see
     /// `pipeline::rebuild_decision`.
@@ -420,6 +502,7 @@ impl VkDirect {
             applied_confirmed: 0,
             stall_since_us: None,
             said_full: false,
+            awaiting_idr: false,
             rebuilds: 0,
         }
     }
@@ -441,6 +524,7 @@ impl VkDirect {
         self.applied_confirmed = 0;
         self.stall_since_us = None;
         self.said_full = false;
+        self.awaiting_idr = false;
         self.rebuilds = self.rebuilds.saturating_add(1);
         super::bump_decoder_generation();
     }
@@ -521,11 +605,14 @@ impl VkDirect {
             let pictures = match parsed_result {
                 Ok(pictures) => pictures,
                 Err(error) => {
-                    if self.session.is_none() && !rebuilt && frame.frame_type != FrameType::Idr {
-                        // No session yet and this is not the key frame that would open one.
-                        // (`!rebuilt`: a fresh parser that cannot re-parse the retry AU
-                        // has spent the one rebuild — that is the sticky fallback below,
-                        // not another pictureless wait for a keyframe.)
+                    if (self.session.is_none() || self.awaiting_idr)
+                        && !rebuilt
+                        && frame.frame_type != FrameType::Idr
+                    {
+                        // Waiting for a keyframe (no session yet, or recovering from a
+                        // PipelineFull drop) and this is not an IDR. (`!rebuilt`: a
+                        // fresh parser that cannot re-parse the retry AU has spent the
+                        // one rebuild — that is the sticky fallback below.)
                         arm_stall_since(&mut self.stall_since_us, started);
                         return Ok(DecodeStatus::NeedIdr);
                     }
@@ -539,6 +626,13 @@ impl VkDirect {
                     ));
                 }
             };
+            let au_is_keyframe = pictures
+                .iter()
+                .any(|parsed| parsed_is_keyframe(parsed, frame.frame_type));
+            if self.awaiting_idr && !au_is_keyframe {
+                arm_stall_since(&mut self.stall_since_us, started);
+                return Ok(DecodeStatus::NeedIdr);
+            }
             // 8- or 10-bit 4:2:0 (all codecs) or 4:4:4 (HEVC `chroma_format_idc`
             // 3, AV1 profile 1 with no subsampling) at one depth: the presenter
             // samples the two-plane image of the picture's depth and chroma
@@ -571,14 +665,7 @@ impl VkDirect {
                         info.params.display_height,
                         info.params.coded_width,
                         info.params.coded_height,
-                        matches!(info.params.chroma_format_idc, 1 | 3)
-                            && matches!(
-                                (
-                                    info.params.bit_depth_luma_minus8,
-                                    info.params.bit_depth_chroma_minus8
-                                ),
-                                (0, 0) | (2, 2)
-                            ),
+                        hevc_shape_supported(&info.params),
                         info.params.bit_depth_luma_minus8 == 2,
                     ),
                     Parsed::Av1(info) => (
@@ -695,49 +782,14 @@ impl VkDirect {
 
                 // `Ok(None)` is HEVC-only: decoded as a reference, marked
                 // not-for-output by the bitstream (see the `Ok(None)` arm below).
-                let attempted: Result<Option<DecodedPicture>, DecodeFail> =
-                    match (self.session.as_mut().expect("opened above"), parsed) {
-                        (NativeSession::H264(session), Parsed::H264(info)) => session
-                            .decode_picture(frame.data(), info)
-                            .map_err(|error| match error {
-                                VkDecodeError::PipelineFull => DecodeFail::Full,
-                                error
-                                    if h264_rebuild_kind(&error)
-                                        == super::RebuildKind::ParameterChange =>
-                                {
-                                    DecodeFail::ParameterChange(format!(
-                                        "native Vulkan video decode failed: {error}"
-                                    ))
-                                }
-                                other => DecodeFail::Fatal(format!(
-                                    "native Vulkan video decode failed: {other}"
-                                )),
-                            })
-                            .map(Some),
-                        (NativeSession::Hevc(session), Parsed::Hevc(info)) => {
-                            hevc_attempt(session.decode_picture(frame.data(), info))
-                        }
-                        (NativeSession::Av1(session), Parsed::Av1(info)) => session
-                            .decode_picture(frame.data(), info)
-                            .map_err(|error| match error {
-                                VkAv1DecodeError::PipelineFull => DecodeFail::Full,
-                                error
-                                    if av1_rebuild_kind(&error)
-                                        == super::RebuildKind::ParameterChange =>
-                                {
-                                    DecodeFail::ParameterChange(format!(
-                                        "native Vulkan AV1 decode failed: {error}"
-                                    ))
-                                }
-                                other => DecodeFail::Fatal(format!(
-                                    "native Vulkan video decode failed: {other}"
-                                )),
-                            })
-                            .map(Some),
-                        _ => Err(DecodeFail::Fatal(
-                            "native Vulkan parsed codec mismatch".to_owned(),
-                        )),
-                    };
+                let shared = &self.shared;
+                let session = self.session.as_mut().expect("opened above");
+                let initial = decode_vk_picture(session, frame.data(), parsed);
+                let attempted = retry_while_full(
+                    initial,
+                    || shared.evict_oldest(),
+                    || decode_vk_picture(session, frame.data(), parsed),
+                );
                 match attempted {
                     Ok(Some(decoded)) => {
                         submitted_any = true;
@@ -835,23 +887,24 @@ impl VkDirect {
                         submitted_any = true;
                     }
                     Err(DecodeFail::Full) => {
-                        // Every output image is shown already: drop this AU (counted), next one
-                        // retries. The DPB was not touched (the reservation precedes marking).
-                        // This submit produced no picture, so it arms/continues the stall
-                        // clock like every other pictureless submit: a presenter that never
-                        // releases a picture trips the 1.5 s bound and falls back visibly.
+                        // Every output image stayed leased even after draining queued
+                        // backlog: drop this AU, request an IDR, and skip predicted frames
+                        // until one arrives instead of corrupting references into a fatal
+                        // FFmpeg fallback. A genuinely wedged presenter still hits the
+                        // 1.5 s `SILENT_STALL_US` bound above.
                         arm_stall_since(&mut self.stall_since_us, started);
                         self.shared
                             .counters
                             .replaced
                             .fetch_add(1, Ordering::Relaxed);
+                        self.awaiting_idr = true;
                         if !self.said_full {
                             self.said_full = true;
                             eprintln!(
-                                "nightjar: native Vulkan video: every output picture is still being shown, dropping this frame (counted, not repeated)"
+                                "nightjar: native Vulkan video: output ring full after eviction, dropping frame and requesting IDR"
                             );
                         }
-                        return Ok(DecodeStatus::Ok);
+                        return Ok(DecodeStatus::NeedIdr);
                     }
                     Err(DecodeFail::ParameterChange(message)) => {
                         // In-rung rebuild, once: a parameter-identity change on a
@@ -884,6 +937,25 @@ impl VkDirect {
                             .fetch_add(1, Ordering::Relaxed);
                         return Err(message);
                     }
+                    Err(DecodeFail::StaleDpb(message)) => {
+                        if self.awaiting_idr
+                            && !rebuilt
+                            && !submitted_any
+                            && parsed_is_keyframe(parsed, frame.frame_type)
+                        {
+                            eprintln!(
+                                "nightjar: native Vulkan video stale DPB on recovery keyframe ({message}); rebuilding session once"
+                            );
+                            self.reset_for_rebuild();
+                            rebuilt = true;
+                            continue 'attempt;
+                        }
+                        self.shared
+                            .counters
+                            .decode_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(message);
+                    }
                     Err(DecodeFail::Fatal(message)) => {
                         self.shared
                             .counters
@@ -893,6 +965,7 @@ impl VkDirect {
                     }
                 }
             } // for (parsed, shape) in pictures
+            self.awaiting_idr = false;
             // Every picture of the AU decoded (or was not for output); the
             // AU's decode time counts once, however many pictures it carried.
             let ready = session::now_us();
@@ -1361,5 +1434,80 @@ mod tests {
             !presenter_wired(),
             "no sampling entry off Linux: the rung stays refused"
         );
+    }
+
+    #[test]
+    fn hevc_shape_accepts_444_and_rejects_separate_colour_plane() {
+        let samples = crate::mp4::read(crate::latency_bench::HEVC_CLIP)
+            .expect("bundled HEVC clip")
+            .samples;
+        let mut parser = HevcParser::new();
+        let mut params = parser
+            .parse_access_unit(&samples[0])
+            .expect("first HEVC AU parses")
+            .params;
+        params.chroma_format_idc = 3;
+        params.bit_depth_luma_minus8 = 0;
+        params.bit_depth_chroma_minus8 = 0;
+        params.separate_colour_plane_flag = false;
+        assert!(hevc_shape_supported(&params));
+
+        params.bit_depth_luma_minus8 = 2;
+        params.bit_depth_chroma_minus8 = 2;
+        assert!(hevc_shape_supported(&params));
+
+        params.separate_colour_plane_flag = true;
+        assert!(
+            !hevc_shape_supported(&params),
+            "separate_colour_plane_flag (4:4:4 planar 3-plane) is not 2-plane"
+        );
+    }
+
+    #[test]
+    fn retry_while_full_evicts_until_slot_frees_or_queue_empties() {
+        let mut evicts = 0usize;
+        let mut attempts = 0usize;
+        let recovered = retry_while_full(
+            Err(DecodeFail::Full),
+            || {
+                evicts += 1;
+                evicts <= 3
+            },
+            || {
+                attempts += 1;
+                if attempts < 2 {
+                    Err(DecodeFail::Full)
+                } else {
+                    Ok(42usize)
+                }
+            },
+        );
+        assert!(matches!(recovered, Ok(42)));
+        assert_eq!(evicts, 2, "evicts only until retry succeeds");
+        assert_eq!(attempts, 2);
+
+        let mut evicts_empty = 0usize;
+        let exhausted: Result<(), DecodeFail> = retry_while_full(
+            Err(DecodeFail::Full),
+            || {
+                evicts_empty += 1;
+                false
+            },
+            || unreachable!("should not retry when eviction returns false"),
+        );
+        assert!(matches!(exhausted, Err(DecodeFail::Full)));
+        assert_eq!(evicts_empty, 1);
+
+        let mut stale_evicts = 0usize;
+        let stale: Result<(), DecodeFail> = retry_while_full(
+            Err(DecodeFail::Full),
+            || {
+                stale_evicts += 1;
+                true
+            },
+            || Err(DecodeFail::StaleDpb("missing ref".into())),
+        );
+        assert!(matches!(stale, Err(DecodeFail::StaleDpb(_))));
+        assert_eq!(stale_evicts, 1, "stops evicting on non-Full error");
     }
 }
