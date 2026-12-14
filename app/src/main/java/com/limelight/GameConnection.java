@@ -197,6 +197,7 @@ final class GameConnection {
     void readCoverInto(ConnectingScreen screen) { GameStreamUiSetup.readCoverInto(game, this, screen); }
     Bitmap connectingCover() { Bitmap full = connectingCover; return full != null ? full : menuCover; }
     void dropConnectingCover() { connectingCover = null; }
+    void dropAllCovers() { connectingCover = null; menuCover = null; }
 
     void stageStarting(final String stage) {
         game.runOnUiThread(() -> {
@@ -276,7 +277,8 @@ final class GameConnection {
         if (hostLossWatch != null) hostLossWatch.stop();
         if (openPlaySettled != null) game.bitrateHandler.removeCallbacks(openPlaySettled);
         game.adaptation.stopFoundationAbr();
-        game.stylusButtons.releaseAll();
+        if (game.keyboardInput != null) game.keyboardInput.releaseKeyboardInput();
+        else game.stylusButtons.releaseAll();
         game.touchInput.releaseDesktopInput();
         if (game.trackpadPointer != null) game.trackpadPointer.stopMomentum();
         game.streamRecovery.rememberMicrophoneMute();
@@ -499,12 +501,12 @@ final class GameConnection {
                 openPlaySettled = OpenPlay.settleAfter(game, game.bitrateHandler);
             }
             dropConnectingCover();
+            game.connected = true;
             // Stays over the stream while the game starts on the PC, when the launch has a curtain.
             if (game.spinner != null) {
                 game.spinner.setOnMenuListener(game::showStreamMenuFromController);
                 launchCurtain.hold(game.spinner);
             }
-            game.connected = true;
             game.videoOutput.startDecoderWarmup();
             game.videoOutput.updatePlaybackState();
             startHostLossWatch();
@@ -562,6 +564,7 @@ final class GameConnection {
             game.keyboardInput.requestTextInput();
             startClipboardSync();
             game.touchInput.updateHostCursorShapes();
+            game.touchInput.updateMicButton();
             if (!game.conn.canSendInput()) {
                 if (game.gameTouchControls != null) game.gameTouchControls.hideForPip(true);
                 if (game.modernController != null) game.modernController.hide();

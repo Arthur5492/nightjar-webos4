@@ -788,8 +788,10 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     @Override
     public void setHdrMode(boolean enabled, byte[] hdrMetadata) {
         LimeLog.info("Display HDR mode: " + (enabled ? "enabled" : "disabled"));
+        if (decoderRenderer == null) return;
         decoderRenderer.setHdrMode(enabled, hdrMetadata);
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
             if (videoOutput != null) {
                 videoOutput.updateHdrMaxBrightness();
             }
@@ -803,6 +805,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     public void linkNotice(int state, int ceilingKbps, int currentKbps) {
         LinkNoticeStatus status = LinkNoticeStatus.parse(state, ceilingKbps, currentKbps);
         runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
             linkNotice = status;
             // A cut before the PC's answer to the bitrate query: that answer may hold it.
             if (status != null) adaptation.pcLowered();

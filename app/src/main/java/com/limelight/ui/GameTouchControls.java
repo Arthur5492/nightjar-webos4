@@ -57,6 +57,7 @@ public final class GameTouchControls extends FrameLayout {
     // Not the view's own queue: a detached view holds posts until it is attached again.
     private final android.os.Handler resends = new android.os.Handler(android.os.Looper.getMainLooper());
     private boolean resending;
+    private boolean detached;
     private final java.util.function.BooleanSupplier canInput;
     private TouchLayout layout;
     private boolean editing, enabled, hiddenForPip;
@@ -82,7 +83,7 @@ public final class GameTouchControls extends FrameLayout {
             @Override public void gamepad(int buttons, short leftX, short leftY, short rightX, short rightY,
                                           byte leftTrigger, byte rightTrigger) {
                 sink.gamepad(buttons, leftX, leftY, rightX, rightY, leftTrigger, rightTrigger);
-                if (resending) return;
+                if (resending || detached) return;
                 // As the fixed gamepad does: some hosts drop a report that follows another closely,
                 // and a lost centering report would leave a stick pushed.
                 resends.removeCallbacks(resend);
@@ -92,6 +93,7 @@ public final class GameTouchControls extends FrameLayout {
             }
         });
         resend = () -> {
+            if (detached) return;
             resending = true;
             try { gamepad.resend(); } finally { resending = false; }
         };
@@ -759,5 +761,15 @@ public final class GameTouchControls extends FrameLayout {
         }
     }
 
-    @Override protected void onDetachedFromWindow() { releaseInput(); super.onDetachedFromWindow(); }
+    @Override protected void onAttachedToWindow() {
+        detached = false;
+        super.onAttachedToWindow();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        detached = true;
+        releaseInput();
+        resends.removeCallbacksAndMessages(null);
+        super.onDetachedFromWindow();
+    }
 }

@@ -62,6 +62,7 @@ final class GameVideoOutput {
     String launchPanel;
 
     boolean orientationNoticeShown;
+    private Boolean television;
     // Keep TV video smooth (manual setting or automatic CompositorWatch probe/lock-on); null otherwise.
     com.limelight.ui.CompositorHeartbeat compositorHeartbeat;
     boolean autoCompositorKeepalive;
@@ -800,8 +801,12 @@ final class GameVideoOutput {
     }
 
     boolean isTelevision() {
-        return game.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
-                game.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+        if (television == null) {
+            PackageManager pm = game.getPackageManager();
+            television = pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+                    || pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+        }
+        return television;
     }
 
     void hideSystemUi(int delay) {
@@ -854,6 +859,7 @@ final class GameVideoOutput {
     void startRefreshSwitchPolling() { refresh.startRefreshSwitchPolling(); }
     void stopRefreshSwitchPolling() { refresh.stopRefreshSwitchPolling(); }
     void armHdrRecomposition() { refresh.armHdrRecomposition(); }
+    void invalidateHdrCapabilitiesCache(int displayId) { refresh.invalidateHdrCapabilitiesCache(displayId); }
     private void checkHdrStatus() { refresh.checkHdrStatus(); }
     private void voteContentRate() { refresh.voteContentRate(); }
 

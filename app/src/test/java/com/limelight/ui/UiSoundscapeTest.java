@@ -121,4 +121,53 @@ public class UiSoundscapeTest {
         assertFalse(UiSoundscape.isStreamSuspended());
         assertTrue(UiSoundscape.shouldPlay(app));
     }
+
+    /** AAU-23: rapid chimes reuse a single synchronized TrackHandle and suspend releases cleanly without leaking owner refs. */
+    @Test
+    public void rapidChimesReuseSingleTrackAndWeakStreamOwnersDoNotLeak() throws Exception {
+        Context app = RuntimeEnvironment.getApplication();
+        java.util.concurrent.atomic.AtomicInteger created = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger releases = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.CountDownLatch firstWrite = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch thirdWrite = new java.util.concurrent.CountDownLatch(3);
+        UiSoundscape.setTrackFactoryForTest(bufferBytes -> {
+            created.incrementAndGet();
+            return new UiSoundscape.TrackHandle() {
+                @Override public boolean isInitialized() { return true; }
+                @Override public void play() { }
+                @Override public int write(short[] pcm, int offset, int length) {
+                    writes.incrementAndGet();
+                    firstWrite.countDown();
+                    thirdWrite.countDown();
+                    return length;
+                }
+                @Override public void pause() { }
+                @Override public void flush() { }
+                @Override public void stop() { }
+                @Override public void release() { releases.incrementAndGet(); }
+            };
+        });
+
+        UiSoundscape.play(app, Haptics.Event.FOCUS_TICK);
+        assertTrue(firstWrite.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        UiSoundscape.play(app, Haptics.Event.TOGGLE);
+        Thread.sleep(35);
+        UiSoundscape.play(app, Haptics.Event.CONFIRM);
+        assertTrue(thirdWrite.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals("reuses one TrackHandle across chimes", 1, created.get());
+        assertEquals("does not release TrackHandle between menu chimes", 0, releases.get());
+
+        Object owner = new Object();
+        java.lang.ref.WeakReference<Object> ownerRef = new java.lang.ref.WeakReference<>(owner);
+        UiSoundscape.suspendForStream(owner);
+        assertEquals("suspend releases active TrackHandle", 1, releases.get());
+
+        owner = null;
+        for (int i = 0; i < 8 && ownerRef.get() != null; i++) {
+            System.gc();
+            Thread.sleep(10);
+        }
+        assertNull("ACTIVE_STREAMS retains stream owners weakly", ownerRef.get());
+    }
 }

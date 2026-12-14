@@ -11,9 +11,9 @@ import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.Collections;
 import java.util.EnumMap;
-import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -22,20 +22,41 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Subtle synthesized UI soundscape paired with {@link Haptics#feedback(android.view.View, Haptics.Event)}.
  * Generates warm short PCM chimes in memory (zero bundled audio assets) and plays them non-blocking via a
- * single-slot latest-wins worker on a low-priority daemon thread. Strictly silent whenever a stream is active
- * ({@link #suspendForStream()} or {@link Haptics#streamOnScreen}), respects
- * {@link PreferenceConfiguration#UI_SOUNDS_PREF_STRING} (default on), and safely no-ops in unit tests.
+ * single-slot latest-wins worker on a low-priority daemon thread, reusing a single synchronized
+ * {@link AudioTrack}. Strictly silent whenever a stream is active ({@link #suspendForStream()} or
+ * {@link Haptics#streamOnScreen}), respects {@link PreferenceConfiguration#UI_SOUNDS_PREF_STRING}
+ * (default on), and safely no-ops in unit tests.
  */
 public final class UiSoundscape {
     static final int SAMPLE_RATE = 44_100;
+    private static final int MIN_STREAM_BUFFER_BYTES = (SAMPLE_RATE / 4) * 2;
+
+    interface TrackHandle {
+        boolean isInitialized();
+        void play();
+        int write(short[] pcm, int offset, int length);
+        void pause();
+        void flush();
+        void stop();
+        void release();
+    }
+
+    interface TrackFactory {
+        TrackHandle create(int bufferBytes);
+    }
 
     private static final Map<Haptics.Event, short[]> CACHE = new EnumMap<>(Haptics.Event.class);
     private static final AtomicReference<Haptics.Event> PENDING = new AtomicReference<>();
     private static final AtomicBoolean DRAINING = new AtomicBoolean(false);
     private static final Object DEFAULT_STREAM_OWNER = new Object();
     private static final Set<Object> ACTIVE_STREAMS =
-            Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
-    private static volatile AudioTrack activeTrack;
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+    private static final Object TRACK_LOCK = new Object();
+    private static final Object PLAY_WAIT = new Object();
+    private static TrackHandle activeTrack;
+    private static int activeTrackCapacityBytes;
+    private static boolean activeTrackPlaying;
+    private static volatile TrackFactory trackFactoryForTest;
     private static final ExecutorService PLAYER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "nightjar-ui-sound");
         t.setDaemon(true);
@@ -57,13 +78,10 @@ public final class UiSoundscape {
     public static void suspendForStream(Object owner) {
         ACTIVE_STREAMS.add(owner != null ? owner : DEFAULT_STREAM_OWNER);
         PENDING.set(null);
-        AudioTrack running = activeTrack;
-        if (running != null) {
-            try {
-                running.pause();
-                running.flush();
-            } catch (IllegalStateException ignored) { }
+        synchronized (PLAY_WAIT) {
+            PLAY_WAIT.notifyAll();
         }
+        releaseActiveTrack();
     }
 
     /** Re-enables UI sounds after the stream ends or finishes. */
@@ -90,12 +108,25 @@ public final class UiSoundscape {
     static void resetForTest() {
         PENDING.set(null);
         ACTIVE_STREAMS.clear();
+        trackFactoryForTest = null;
+        synchronized (PLAY_WAIT) {
+            PLAY_WAIT.notifyAll();
+        }
+        releaseActiveTrack();
+    }
+
+    static void setTrackFactoryForTest(TrackFactory factory) {
+        releaseActiveTrack();
+        trackFactoryForTest = factory;
     }
 
     /** Enqueues {@code event} into the single-slot latest-wins buffer (dropping stale rapid events). */
     static boolean enqueueLatest(Haptics.Event event) {
         if (event == null || isStreamSuspended()) return false;
         PENDING.set(event);
+        synchronized (PLAY_WAIT) {
+            PLAY_WAIT.notifyAll();
+        }
         if (isStreamSuspended()) {
             PENDING.set(null);
             return false;
@@ -107,7 +138,7 @@ public final class UiSoundscape {
     public static void play(Context context, Haptics.Event event) {
         if (context == null || event == null) return;
         if (!shouldPlay(context)) return;
-        if (isTestEnvironment()) return;
+        if (trackFactoryForTest == null && isTestEnvironment()) return;
         if (!enqueueLatest(event)) return;
         scheduleDrain();
     }
@@ -122,11 +153,18 @@ public final class UiSoundscape {
             while (true) {
                 if (isStreamSuspended()) {
                     PENDING.set(null);
+                    releaseActiveTrack();
                     return;
                 }
                 Haptics.Event next = PENDING.getAndSet(null);
-                if (next == null) return;
-                if (isStreamSuspended()) return;
+                if (next == null) {
+                    pauseIdleTrack();
+                    return;
+                }
+                if (isStreamSuspended()) {
+                    releaseActiveTrack();
+                    return;
+                }
                 playPcm(pcmFor(next));
             }
         } finally {
@@ -268,44 +306,146 @@ public final class UiSoundscape {
         return (short) Math.round(clamped * Short.MAX_VALUE);
     }
 
+    private static TrackHandle createTrack(int neededBytes) {
+        TrackFactory factory = trackFactoryForTest;
+        if (factory != null) {
+            return factory.create(neededBytes);
+        }
+        int minBytes = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        int bufferBytes = Math.max(neededBytes, Math.max(MIN_STREAM_BUFFER_BYTES, minBytes > 0 ? minBytes : 0));
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build();
+        AudioFormat format = new AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build();
+        AudioTrack track = new AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build();
+        return new TrackHandle() {
+            @Override public boolean isInitialized() { return track.getState() == AudioTrack.STATE_INITIALIZED; }
+            @Override public void play() { track.play(); }
+            @Override public int write(short[] pcm, int offset, int length) {
+                return Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                        ? track.write(pcm, offset, length, AudioTrack.WRITE_NON_BLOCKING)
+                        : track.write(pcm, offset, length);
+            }
+            @Override public void pause() { track.pause(); }
+            @Override public void flush() { track.flush(); }
+            @Override public void stop() { track.stop(); }
+            @Override public void release() { track.release(); }
+        };
+    }
+
+    private static void safeDispose(TrackHandle track) {
+        if (track == null) return;
+        try {
+            track.pause();
+            track.flush();
+            track.stop();
+        } catch (IllegalStateException ignored) { }
+        try {
+            track.release();
+        } catch (RuntimeException ignored) { }
+    }
+
+    private static void releaseActiveTrack() {
+        TrackHandle toRelease;
+        synchronized (TRACK_LOCK) {
+            toRelease = activeTrack;
+            activeTrack = null;
+            activeTrackCapacityBytes = 0;
+            activeTrackPlaying = false;
+        }
+        safeDispose(toRelease);
+    }
+
+    private static void pauseIdleTrack() {
+        synchronized (TRACK_LOCK) {
+            if (activeTrack != null && activeTrackPlaying) {
+                try {
+                    activeTrack.pause();
+                    activeTrack.flush();
+                } catch (IllegalStateException ignored) { }
+                activeTrackPlaying = false;
+            }
+        }
+    }
+
+    private static TrackHandle ensureTrack(int neededBytes) {
+        synchronized (TRACK_LOCK) {
+            if (activeTrack != null && activeTrackCapacityBytes >= neededBytes && activeTrack.isInitialized()) {
+                return activeTrack;
+            }
+        }
+        int capacity = Math.max(neededBytes, MIN_STREAM_BUFFER_BYTES);
+        TrackHandle created = createTrack(capacity);
+        if (created == null || !created.isInitialized() || isStreamSuspended()) {
+            safeDispose(created);
+            return null;
+        }
+        TrackHandle previous = null;
+        synchronized (TRACK_LOCK) {
+            if (isStreamSuspended()) {
+                previous = created;
+                created = null;
+            } else if (activeTrack != null && activeTrackCapacityBytes >= neededBytes && activeTrack.isInitialized()) {
+                previous = created;
+                created = activeTrack;
+            } else {
+                previous = activeTrack;
+                activeTrack = created;
+                activeTrackCapacityBytes = capacity;
+                activeTrackPlaying = false;
+            }
+        }
+        safeDispose(previous);
+        return created;
+    }
+
     private static void playPcm(short[] pcm) {
         if (pcm == null || pcm.length == 0 || isStreamSuspended()) return;
-        AudioTrack track = null;
         try {
             int bytes = pcm.length * 2;
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build();
-            AudioFormat format = new AudioFormat.Builder()
-                    .setSampleRate(SAMPLE_RATE)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build();
-            if (isStreamSuspended()) return;
-            track = new AudioTrack.Builder()
-                    .setAudioAttributes(attrs)
-                    .setAudioFormat(format)
-                    .setBufferSizeInBytes(bytes)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .build();
-            if (track.getState() != AudioTrack.STATE_INITIALIZED || isStreamSuspended()) return;
-            activeTrack = track;
-            track.write(pcm, 0, pcm.length);
-            if (isStreamSuspended()) return;
-            track.play();
+            TrackHandle track = ensureTrack(bytes);
+            if (track == null || isStreamSuspended()) return;
+            synchronized (TRACK_LOCK) {
+                if (track != activeTrack || isStreamSuspended() || !track.isInitialized()) return;
+                if (activeTrackPlaying) {
+                    track.pause();
+                    track.flush();
+                    activeTrackPlaying = false;
+                }
+                track.play();
+                int written = track.write(pcm, 0, pcm.length);
+                if (written < 0) {
+                    activeTrack = null;
+                    activeTrackCapacityBytes = 0;
+                    activeTrackPlaying = false;
+                    safeDispose(track);
+                    return;
+                }
+                activeTrackPlaying = true;
+            }
             long waitMs = Math.max(10L, (pcm.length * 1000L) / SAMPLE_RATE + 15L);
-            Thread.sleep(waitMs);
+            long deadline = System.nanoTime() + waitMs * 1_000_000L;
+            synchronized (PLAY_WAIT) {
+                while (!isStreamSuspended() && PENDING.get() == null) {
+                    long remainingMs = (deadline - System.nanoTime()) / 1_000_000L;
+                    if (remainingMs <= 0L) break;
+                    PLAY_WAIT.wait(remainingMs);
+                }
+            }
         } catch (Throwable ignored) {
             // Audio device unavailable or interrupted; UI feedback must never crash.
-        } finally {
-            activeTrack = null;
-            if (track != null) {
-                try {
-                    track.stop();
-                } catch (IllegalStateException ignored) { }
-                track.release();
-            }
+            releaseActiveTrack();
         }
     }
 }

@@ -796,6 +796,7 @@ final class GameRecovery {
                         game.finish();
                     }
                 });
+        if (screen == null) return;
         // After the stream ran only the menu's small copy is held: the panel reads the cover at its own size again.
         game.streamConnection.readCoverInto(screen);
         game.menuActions.showTerminalDialog(screen.dialog());

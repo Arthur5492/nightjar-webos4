@@ -992,6 +992,11 @@ final class GameKeyboardInput {
         return true;
     }
 
+    void cancelShortcutReleases() {
+        pendingShortcutRelease = null;
+        shortcutRelease.removeCallbacksAndMessages(null);
+    }
+
     private void releaseShortcutNow() {
         Runnable release = pendingShortcutRelease;
         if (release == null) return;
@@ -1002,6 +1007,10 @@ final class GameKeyboardInput {
     // Lets go of a shortcut's keys in reverse, each with the modifiers still held then: the chord's own pressed before
     // it, and the physical ones.
     private void releaseShortcut(int[] keys) {
+        if (!game.connected || game.conn == null || !game.conn.canSendInput()
+                || game.keyboardTranslator == null || game.isFinishing() || game.isDestroyed()) {
+            return;
+        }
         for (int i = keys.length - 1; i >= 0; i--) {
             byte modifiers = getModifierState();
             for (int j = 0; j < i; j++) {
@@ -1028,7 +1037,8 @@ final class GameKeyboardInput {
             } else {
                 pressedKeys.remove(key);
             }
-            if (!customPressedKeys.containsKey(key) && !stickPressedKeys.contains(key)) {
+            if (!customPressedKeys.containsKey(key) && !stickPressedKeys.contains(key)
+                    && game.conn != null && game.conn.canSendInput()) {
                 game.conn.sendKeyboardInput(key, direction, (byte)(modifiers | customModifierState() | onScreenModifierState()), flags);
             }
         }

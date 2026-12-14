@@ -403,6 +403,10 @@ final class GameLifecycle {
 
     /** Releases the call watch: focus abandoned, mode listener/poll stopped, call mutes undone. */
     void stopCallAudioWatch() {
+        stopCallAudioWatch(false);
+    }
+
+    private void stopCallAudioWatch(boolean tearingDown) {
         mainHandler.removeCallbacks(callPoll);
         if (audioManager != null && modeListener != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audioManager.removeOnModeChangedListener(modeListener);
@@ -410,7 +414,11 @@ final class GameLifecycle {
         modeListener = null;
         abandonTransientAudioFocus();
         audioManager = null;
-        restoreMicAfterCall();
+        if (tearingDown) {
+            mutedMicForCall = false;
+        } else {
+            restoreMicAfterCall();
+        }
         if (callMuted || audioFocusMuted) {
             callMuted = false;
             audioFocusMuted = false;
@@ -571,9 +579,7 @@ final class GameLifecycle {
     }
 
     void onDestroy() {
-        stopCallAudioWatch();
         com.limelight.binding.video.DecoderBenchmark.setStreamActive(false);
-        applyAudioFrontState(true);
         DualScreen.end(game);
         game.safeArea.detach();
         if (game.nativeMenuThread != null) game.nativeMenuThread.shutdownNow();
@@ -582,6 +588,10 @@ final class GameLifecycle {
         // A message still waiting for its turn would show over the screen after the stream.
         game.messages.dropWaiting();
         game.streamConnection.stopConnection();
+        stopCallAudioWatch(true);
+        applyAudioFrontState(true);
+        if (game.keyboardInput != null) game.keyboardInput.cancelShortcutReleases();
+        game.streamConnection.dropAllCovers();
         com.limelight.binding.video.CrashAccounting.clearStreamActive(game.tombstonePrefs);
         // Nothing of TV display compatibility outlives the screen, the stream ended or not.
         if (game.videoOutput.compositorHeartbeat != null) {
