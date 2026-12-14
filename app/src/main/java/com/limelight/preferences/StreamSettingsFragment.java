@@ -23,6 +23,7 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.video.DisplayFrameRatePolicy;
 import com.limelight.ui.NavigationDialogBuilder;
+import com.limelight.utils.UiHelper;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -384,11 +385,13 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
     }
 
     private void showMicPermissionDenied() {
-        new NavigationDialogBuilder(getActivity())
+        android.app.Activity activity = getActivity();
+        if (activity == null) return;
+        UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
                 .setTitle(R.string.title_checkbox_enable_mic)
                 .setMessage(R.string.mic_permission_denied)
                 .setPositiveButton(android.R.string.ok, null)
-                .show();
+                .create());
     }
 
     @Override

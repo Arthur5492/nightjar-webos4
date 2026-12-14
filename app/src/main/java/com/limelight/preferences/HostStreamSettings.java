@@ -219,6 +219,8 @@ public class HostStreamSettings extends NightjarActivity {
             restoredEditorKey = state.getString("editor_key");
             restoredEditor = state.getBundle("editor_state");
             frontendExporter.restoreState(state);
+        } else {
+            frontendExporter.bind();
         }
         setContentView(R.layout.activity_host_stream_settings);
         com.limelight.ui.NightSkyView.behind(this);
@@ -235,11 +237,11 @@ public class HostStreamSettings extends NightjarActivity {
             }
         });
         toolbar.setOnMenuItemClickListener(item -> {
-            new NavigationDialogBuilder(this).setTitle(mode == Mode.PROFILE ? R.string.profiles_title :
+            UiHelper.showDialog(this, new NavigationDialogBuilder(this).setTitle(mode == Mode.PROFILE ? R.string.profiles_title :
                             mode == Mode.GAME ? R.string.game_settings_title : R.string.pc_settings_title)
                     .setMessage(mode == Mode.PROFILE ? R.string.profile_settings_explanation :
                             mode == Mode.GAME ? R.string.game_settings_explanation : R.string.host_profile_explanation)
-                    .setPositiveButton(android.R.string.ok, null).show();
+                    .setPositiveButton(android.R.string.ok, null).create());
             return true;
         });
         findViewById(R.id.host_profile_save).setOnClickListener(v -> {
@@ -363,6 +365,7 @@ public class HostStreamSettings extends NightjarActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        frontendExporter.destroy();
         hostActions.destroy();
         stopPolling();
         if (managerBound) {

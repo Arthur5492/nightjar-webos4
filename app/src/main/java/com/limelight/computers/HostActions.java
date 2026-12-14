@@ -110,7 +110,10 @@ public final class HostActions {
         updateFlow = null;
         dismissUpdateDialog();
         closeCoop();
-        if (errorDialog != null) { errorDialog.dismiss(); errorDialog = null; }
+        if (errorDialog != null) {
+            if (errorDialog.isShowing()) errorDialog.dismiss();
+            errorDialog = null;
+        }
         for (AlertDialog dialog : new java.util.ArrayList<>(trackedDialogs)) {
             if (dialog.isShowing()) {
                 dialog.dismiss();
@@ -481,10 +484,12 @@ public final class HostActions {
     private void showSleepProgress() {
         dismissSleepProgress();
         if (gone()) return;
-        sleepProgress = new NavigationDialogBuilder(activity).setTitle(R.string.host_menu_sleep)
+        AlertDialog dialog = new NavigationDialogBuilder(activity).setTitle(R.string.host_menu_sleep)
                 .setMessage(R.string.host_sleep_asking)
-                .setNegativeButton(android.R.string.cancel, (dialog, which) -> endSleep())
-                .setOnCancelListener(dialog -> endSleep()).show();
+                .setNegativeButton(android.R.string.cancel, (d, which) -> endSleep())
+                .setOnCancelListener(d -> endSleep()).create();
+        sleepProgress = dialog;
+        UiHelper.showDialog(activity, dialog);
     }
 
     void dismissSleepProgress() {
@@ -493,15 +498,17 @@ public final class HostActions {
 
     void showSleepConfirm(final ComputerDetails computer, final Runnable sleep) {
         if (gone()) return;
-        trackDialog(new NavigationDialogBuilder(activity).startOnCancel()
+        AlertDialog dialog = new NavigationDialogBuilder(activity).startOnCancel()
                 .setTitle(activity.getString(R.string.host_sleep_title, computer.displayName()))
                 .setMessage(R.string.host_sleep_message)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.host_menu_sleep, (dialog, which) -> {
+                .setPositiveButton(R.string.host_menu_sleep, (d, which) -> {
                     showSleepProgress();
                     sleep.run();
                 })
-                .show());
+                .create();
+        UiHelper.showDialog(activity, dialog);
+        trackDialog(dialog);
     }
 
     @VisibleForTesting
@@ -541,9 +548,11 @@ public final class HostActions {
         dismissPowerProgress();
         if (gone()) return;
         MaterialAlertDialogBuilder b = new NavigationDialogBuilder(activity).setTitle(title).setMessage(R.string.host_sleep_asking);
-        powerProgress = (spent ? b.setPositiveButton(android.R.string.ok, null)
+        AlertDialog dialog = (spent ? b.setPositiveButton(android.R.string.ok, null)
                 : b.setNegativeButton(android.R.string.cancel, (d, w) -> endPcPower()).setOnCancelListener(d -> endPcPower()))
-                .show();
+                .create();
+        powerProgress = dialog;
+        UiHelper.showDialog(activity, dialog);
     }
 
     void dismissPowerProgress() {
@@ -559,7 +568,7 @@ public final class HostActions {
                 .setPositiveButton(confirm, (shown, which) -> go.run())
                 .create();
         dialog.setOnShowListener(shown -> dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus());
-        dialog.show();
+        UiHelper.showDialog(activity, dialog);
         trackDialog(dialog);
     }
 
@@ -606,8 +615,10 @@ public final class HostActions {
     void showUpdateDialog(String title, String message) {
         dismissUpdateDialog();
         if (gone()) return;
-        updateDialog = new NavigationDialogBuilder(activity).setTitle(title).setMessage(message)
-                .setPositiveButton(android.R.string.ok, null).show();
+        AlertDialog dialog = new NavigationDialogBuilder(activity).setTitle(title).setMessage(message)
+                .setPositiveButton(android.R.string.ok, null).create();
+        updateDialog = dialog;
+        UiHelper.showDialog(activity, dialog);
     }
 
     void dismissUpdateDialog() {
@@ -663,12 +674,14 @@ public final class HostActions {
 
     public void confirmUnpair(final ComputerDetails computer) {
         if (gone()) return;
-        trackDialog(new NavigationDialogBuilder(activity).startOnCancel()
+        AlertDialog dialog = new NavigationDialogBuilder(activity).startOnCancel()
                 .setTitle(activity.getString(R.string.host_unpair_title, computer.displayName()))
                 .setMessage(R.string.host_unpair_message)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.pcview_menu_unpair_pc, (dialog, which) -> unpair(computer))
-                .show());
+                .setPositiveButton(R.string.pcview_menu_unpair_pc, (d, which) -> unpair(computer))
+                .create();
+        UiHelper.showDialog(activity, dialog);
+        trackDialog(dialog);
     }
 
     @VisibleForTesting
@@ -734,19 +747,26 @@ public final class HostActions {
             builder.setNegativeButton(android.R.string.cancel, null)
                     .setPositiveButton(R.string.pair_try_again, (dialog, which) -> retry.run());
         }
-        keepError(builder.show());
+        AlertDialog shown = builder.create();
+        keepError(shown, false);
+        UiHelper.showDialog(activity, shown, ignored -> { if (errorDialog == shown) errorDialog = null; });
     }
 
     /** A pairing that failed says so where its PIN stood, on the pairing panel. */
     private void showPairingFailure(CharSequence message, Runnable retry) {
         if (gone()) return;
         keepError(com.limelight.ui.PairingCinemaSheet.showFailure(
-                activity, activity.getString(R.string.pair_pairing_title), message, retry));
+                activity, activity.getString(R.string.pair_pairing_title), message, retry), true);
     }
 
-    private void keepError(AlertDialog shown) {
+    private void keepError(AlertDialog shown, boolean attachDismissListener) {
+        if (errorDialog != null && errorDialog != shown && errorDialog.isShowing()) {
+            errorDialog.dismiss();
+        }
         errorDialog = shown;
-        shown.setOnDismissListener(ignored -> { if (errorDialog == shown) errorDialog = null; });
+        if (attachDismissListener && shown != null) {
+            shown.setOnDismissListener(ignored -> { if (errorDialog == shown) errorDialog = null; });
+        }
     }
 
     public boolean isShowingError() { return errorDialog != null && errorDialog.isShowing(); }

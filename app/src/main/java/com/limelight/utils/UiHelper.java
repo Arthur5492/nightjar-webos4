@@ -36,20 +36,38 @@ public class UiHelper {
 
     public static void showDialog(Context context, android.app.Dialog dialog,
                                   DialogInterface.OnDismissListener onDismiss) {
-        // Native preferences no longer own the lifecycle of their Material dialogs.
-        androidx.lifecycle.Lifecycle lifecycle = ((androidx.lifecycle.LifecycleOwner) context).getLifecycle();
-        androidx.lifecycle.LifecycleEventObserver observer = (owner, event) -> {
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) dialog.dismiss();
-        };
-        dialog.setOnDismissListener(d -> {
-            lifecycle.removeObserver(observer);
-            if (onDismiss != null) onDismiss.onDismiss(d);
-        });
-        lifecycle.addObserver(observer);
+        if (context instanceof Activity) {
+            Activity activity = (Activity) context;
+            if (activity.isFinishing() || activity.isDestroyed()) {
+                return;
+            }
+        }
+        if (context instanceof androidx.lifecycle.LifecycleOwner) {
+            // Native preferences no longer own the lifecycle of their Material dialogs.
+            androidx.lifecycle.Lifecycle lifecycle = ((androidx.lifecycle.LifecycleOwner) context).getLifecycle();
+            androidx.lifecycle.LifecycleEventObserver observer = (owner, event) -> {
+                if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY && dialog.isShowing()) {
+                    try {
+                        dialog.dismiss();
+                    } catch (IllegalArgumentException ignored) {
+                        // Window already detached concurrently.
+                    }
+                }
+            };
+            dialog.setOnDismissListener(d -> {
+                lifecycle.removeObserver(observer);
+                if (onDismiss != null) onDismiss.onDismiss(d);
+            });
+            lifecycle.addObserver(observer);
+        } else if (onDismiss != null) {
+            dialog.setOnDismissListener(onDismiss);
+        }
         // Pad the content before the window first lays out. Padding it after show() resized the
         // dialog mid-animation (the 24dp TV margin), so it looked like it opened twice.
         dialog.create();
-        AdaptiveLayout.attach((Activity) context, dialog.findViewById(android.R.id.content));
+        if (context instanceof Activity) {
+            AdaptiveLayout.attach((Activity) context, dialog.findViewById(android.R.id.content));
+        }
         dialog.show();
     }
 
@@ -243,8 +261,11 @@ public class UiHelper {
                 .setPositiveButton(parent.getResources().getString(R.string.applist_menu_quit), dialogClickListener)
                 .setNegativeButton(parent.getResources().getString(android.R.string.cancel), dialogClickListener)
                 .setOnCancelListener(ignored -> { if (onNo != null) onNo.run(); })
-                .show();
-        markDestructive(dialog);
+                .create();
+        showDialog(parent, dialog);
+        if (dialog.isShowing()) {
+            markDestructive(dialog);
+        }
     }
 
     public static void displayDeletePcConfirmationDialog(Activity parent, ComputerDetails computer, final Runnable onYes, final Runnable onNo) {
@@ -273,8 +294,11 @@ public class UiHelper {
                 .setPositiveButton(parent.getResources().getString(R.string.pcview_menu_delete_pc), dialogClickListener)
                 .setNegativeButton(android.R.string.cancel, dialogClickListener)
                 .setOnCancelListener(ignored -> { if (onNo != null) onNo.run(); })
-                .show();
-        markDestructive(dialog);
+                .create();
+        showDialog(parent, dialog);
+        if (dialog.isShowing()) {
+            markDestructive(dialog);
+        }
     }
 
     /**

@@ -67,6 +67,10 @@ final class GameDetailView {
     private TextView hdr;
     private TextView store;
     private ComputerDetails shownComputer;
+    private ActionSheet profileSheet;
+    private Boolean lastPadActive;
+    private int lastPadVendor;
+    private com.limelight.ui.InputSource lastInputSource;
 
     GameDetailView(GameDetailActivity activity) {
         this.activity = activity;
@@ -283,9 +287,15 @@ final class GameDetailView {
     /** Shows "Back · B" (or vendor back glyph) only when a gamepad is active; clean circular < on touch-only phones. */
     void updateBackBadge(boolean padActive, int padVendor) {
         if (backButton == null) return;
+        int effectiveVendor = padActive ? padVendor : 0;
+        if (lastPadActive != null && lastPadActive == padActive && lastPadVendor == effectiveVendor) {
+            return;
+        }
+        lastPadActive = padActive;
+        lastPadVendor = effectiveVendor;
         float density = activity.getResources().getDisplayMetrics().density;
         if (padActive) {
-            String glyph = com.limelight.ui.InputSource.PAD.backKey(activity, padVendor);
+            String glyph = com.limelight.ui.InputSource.PAD.backKey(activity, effectiveVendor);
             if (glyph == null || glyph.isEmpty()) glyph = "B";
             backButton.setText(activity.getString(R.string.sheet_back) + " · " + glyph);
             int padH = Math.round(14f * density);
@@ -302,8 +312,11 @@ final class GameDetailView {
     /** Updates the back pill when input switches between touch and gamepad. */
     void onInput(com.limelight.ui.InputSource source, int vendor) {
         if (source == null) return;
+        int effectiveVendor = source == com.limelight.ui.InputSource.PAD ? vendor : 0;
         com.limelight.ui.InputSource.remember(source);
-        updateBackBadge(source == com.limelight.ui.InputSource.PAD, vendor);
+        if (lastInputSource == source && lastPadVendor == effectiveVendor) return;
+        lastInputSource = source;
+        updateBackBadge(source == com.limelight.ui.InputSource.PAD, effectiveVendor);
     }
 
     private void openStreamOptions() {
@@ -443,9 +456,22 @@ final class GameDetailView {
 
     /** Opens the profile chooser; a choice is the active profile, and the values above follow it. */
     private void chooseProfile() {
+        if (profileSheet != null && profileSheet.isShowing()) return;
         ActionSheet picker = StreamProfilePicker.chooser(activity, activity::rerender);
         if (picker != null) {
+            profileSheet = picker;
+            picker.setOnDismissListener(d -> {
+                if (profileSheet == picker) profileSheet = null;
+            });
             picker.show();
+        }
+    }
+
+    /** Dismisses any open action sheet when the owning activity is torn down. */
+    void dismissDialogs() {
+        if (profileSheet != null) {
+            if (profileSheet.isShowing()) profileSheet.dismiss();
+            profileSheet = null;
         }
     }
 

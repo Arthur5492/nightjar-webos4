@@ -182,8 +182,8 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
 
     private void rebuildLoader() {
         if (loader != null) {
-            // Cancel operations on the old loader
-            cancelQueuedOperations();
+            // Shut down the replaced loader's thread pools without wiping shared memory cache.
+            loader.shutdown();
         }
 
         this.loader = new CachedAppAssetLoader(computer, scalingDivisor,
@@ -213,9 +213,17 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     }
 
     public void cancelQueuedOperations() {
+        if (loader == null) return;
         loader.cancelForegroundLoads();
         loader.cancelBackgroundLoads();
-        loader.freeCacheMemory();
+    }
+
+    /** Tears down worker pools owned by this adapter when its Activity is destroyed. */
+    public void destroy() {
+        artListener = null;
+        if (loader != null) {
+            loader.shutdown();
+        }
     }
 
     /** The sort chosen for Home ({@link HomeView}); the list is put in it at once. */

@@ -402,6 +402,14 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
     public void onDestroy() {
         super.onDestroy();
 
+        if (pcMenu != null) {
+            if (pcMenu.isShowing()) pcMenu.dismiss();
+            pcMenu = null;
+        }
+        if (addPcSheet != null) {
+            if (addPcSheet.isShowing()) addPcSheet.dismiss();
+            addPcSheet = null;
+        }
         viewChrome.onDestroy();
         hostActions.destroy();
         shortcutPublisher.shutdownNow();

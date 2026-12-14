@@ -15,7 +15,8 @@ public class NetworkAssetLoader {
     private final String uniqueId;
 
     public NetworkAssetLoader(Context context, String uniqueId) {
-        this.context = context;
+        Context appContext = context != null ? context.getApplicationContext() : null;
+        this.context = appContext != null ? appContext : context;
         this.uniqueId = uniqueId;
     }
 

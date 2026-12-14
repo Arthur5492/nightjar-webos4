@@ -94,6 +94,7 @@ public final class HostSheet extends FrameLayout {
     private Runnable onClosed;
     private OnBackPressedCallback back;
     private SpringAnimation slide;
+    private Runnable pendingSlideIn;
     private boolean open;
     private float downY;
     private boolean dragging;
@@ -232,7 +233,15 @@ public final class HostSheet extends FrameLayout {
             panel.setScaleY(1f);
             // Below the window on its first frame, whatever height it comes to.
             panel.setTranslationY(((View) getParent()).getHeight());
-            panel.post(() -> slideTo(0f, null));
+            if (pendingSlideIn != null) {
+                panel.removeCallbacks(pendingSlideIn);
+            }
+            pendingSlideIn = () -> {
+                pendingSlideIn = null;
+                if (!open) return;
+                slideTo(0f, null);
+            };
+            panel.post(pendingSlideIn);
             return;
         }
         panel.setTranslationY(0f);
@@ -267,6 +276,10 @@ public final class HostSheet extends FrameLayout {
     void close() {
         if (!open) return;
         open = false;
+        if (pendingSlideIn != null) {
+            panel.removeCallbacks(pendingSlideIn);
+            pendingSlideIn = null;
+        }
         back.setEnabled(false);
         hideBehind(false);
         // Under a finger the rows held the keys while it was open: closed, they give them back to the page.
@@ -277,13 +290,19 @@ public final class HostSheet extends FrameLayout {
         if (onClosed != null) onClosed.run();
         scrim.animate().cancel();
         panel.animate().cancel();
+        if (slide != null) slide.cancel();
         if (Motion.reduced(getContext())) {
             gone();
             return;
         }
         scrim.animate().alpha(0f).setDuration(SCRIM_MS).start();
         if (form == GlassForm.PHONE) {
-            slideTo(getHeight() - panel.getTop(), this::gone);
+            int offscreen = getHeight() - panel.getTop();
+            if (offscreen <= 0) {
+                gone();
+            } else {
+                slideTo(offscreen, this::gone);
+            }
         } else {
             panel.animate().alpha(0f).scaleX(WIDE_SCALE_FROM).scaleY(WIDE_SCALE_FROM).setDuration(SCRIM_MS).withEndAction(this::gone).start();
         }

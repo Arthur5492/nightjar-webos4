@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 
 /**
@@ -55,6 +56,17 @@ public final class ClipboardSync {
         String downloadBlob(String id, File dest) throws Exception;
     }
 
+    /** Single-read snapshot combining text and clip handle to avoid double Binder IPCs. */
+    public static final class ClipSnapshot {
+        public final String text;
+        public final ClipData clip;
+
+        public ClipSnapshot(String text, ClipData clip) {
+            this.text = text;
+            this.clip = clip;
+        }
+    }
+
     /** This device's clipboard; ClipboardManager outside tests. */
     public interface Clipboard {
         /**
@@ -64,6 +76,12 @@ public final class ClipboardSync {
         String read();
         /** Current primary clip for image URI inspection; null when unavailable. */
         default ClipData readClip() { return null; }
+        /** Reads text and optionally primary clip together (one IPC on AndroidClipboard). */
+        default ClipSnapshot readSnapshot(boolean needClip) {
+            String text = read();
+            ClipData clip = needClip ? readClip() : null;
+            return new ClipSnapshot(text, clip);
+        }
         /** false when the write failed. */
         boolean write(String text);
         /** Places an incoming PNG file on the clipboard via FileProvider; invokes {@code beforeSet} with the shared URI right before {@code setPrimaryClip} so synchronous listeners see it, returning the URI or null on failure. */
@@ -180,12 +198,10 @@ public final class ClipboardSync {
         waiting = false;
         String current = null;
         try {
-            current = clipboard.read();
-            if (imagesEnabled) {
-                ClipData initialClip = clipboard.readClip();
-                if (initialClip != null && initialClip.getItemCount() > 0) {
-                    lastSeenImageUri = initialClip.getItemAt(0).getUri();
-                }
+            ClipSnapshot snap = clipboard.readSnapshot(imagesEnabled);
+            current = snap.text;
+            if (imagesEnabled && snap.clip != null && snap.clip.getItemCount() > 0) {
+                lastSeenImageUri = snap.clip.getItemAt(0).getUri();
             }
         } catch (SecurityException e) {
             LimeLog.warning("Clipboard sync: Android refused the read at the start: " + e.getMessage());
@@ -235,12 +251,11 @@ public final class ClipboardSync {
     /** Reads the clipboard and sends text and/or image unless the rules know it. */
     private boolean send(boolean noticed) {
         String text;
-        ClipData clip = null;
+        ClipData clip;
         try {
-            text = clipboard.read();
-            if (imagesEnabled) {
-                clip = clipboard.readClip();
-            }
+            ClipSnapshot snap = clipboard.readSnapshot(imagesEnabled);
+            text = snap.text;
+            clip = snap.clip;
         } catch (SecurityException e) {
             LimeLog.warning("Clipboard sync: Android refused the read: " + e.getMessage());
             tell(TOLD_READ, context.getString(R.string.clipboard_sync_read_refused));
@@ -386,7 +401,11 @@ public final class ClipboardSync {
         if (uri != null) {
             lastWrittenImageUri = uri;
             lastSeenImageUri = uri;
-            ClipboardImages.keepOnly(context, file);
+            try {
+                worker.execute(() -> ClipboardImages.keepOnly(context, file));
+            } catch (RejectedExecutionException ignored) {
+                // Sync stopped concurrently; next receive cleans stale cache files.
+            }
         } else {
             lastWrittenImageUri = previousWritten;
             lastSeenImageUri = previousSeen;
@@ -471,15 +490,21 @@ public final class ClipboardSync {
 
         @Override
         public String read() {
-            ClipData clip = manager.getPrimaryClip();
-            if (clip == null) return null;
-            if (clip.getItemCount() == 0 || clip.getItemAt(0).getText() == null) return "";
-            return clip.getItemAt(0).getText().toString();
+            return readSnapshot(false).text;
         }
 
         @Override
         public ClipData readClip() {
             return manager.getPrimaryClip();
+        }
+
+        @Override
+        public ClipSnapshot readSnapshot(boolean needClip) {
+            ClipData clip = manager.getPrimaryClip();
+            if (clip == null) return new ClipSnapshot(null, null);
+            String text = (clip.getItemCount() == 0 || clip.getItemAt(0).getText() == null)
+                    ? "" : clip.getItemAt(0).getText().toString();
+            return new ClipSnapshot(text, needClip ? clip : null);
         }
 
         @Override

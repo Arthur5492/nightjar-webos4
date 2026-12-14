@@ -54,7 +54,7 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
     String uuidString;
     ShortcutHelper shortcutHelper;
 
-    ComputerDetails computer;
+    volatile ComputerDetails computer;
     ComputerManagerService.ApplistPoller poller;
     private final Object pollerLock = new Object();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -75,11 +75,11 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
     boolean loadingApps = true;
     int libraryStatus;
     private boolean runningPolling;
-    String lastRawApplist;
+    volatile String lastRawApplist;
     boolean lastAppListEmpty;
     // The host reports a running game, possibly by its UUID alone (Apollo's input-only mode).
-    boolean hostRunningGame;
-    boolean suspendGridUpdates;
+    volatile boolean hostRunningGame;
+    volatile boolean suspendGridUpdates;
     volatile boolean inForeground;
     boolean showHiddenApps;
     HashSet<Integer> hiddenAppIds = new HashSet<>();
@@ -114,11 +114,12 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
                     }
 
                     // Get the computer object
-                    computer = localBinder.getComputer(uuidString);
-                    if (computer == null) {
+                    ComputerDetails found = localBinder.getComputer(uuidString);
+                    if (found == null) {
                         finish();
                         return;
                     }
+                    computer = new ComputerDetails(found);
 
                     // Add a launcher shortcut for this PC (forced, since this is user interaction)
                     if (localBinder.isPersistent()) {
@@ -140,7 +141,7 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
 
                     runOnUiThread(() -> {
                         if (!managerServiceBound || isFinishing() || isDestroyed()) {
-                            adapter.cancelQueuedOperations();
+                            adapter.destroy();
                             return;
                         }
                         appGridAdapter = adapter;
@@ -242,7 +243,7 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
 
             @Override
             public void notifyComputerUpdated(final ComputerDetails details) {
-                // Do nothing if updates are suspended
+                // Fast-path skip on polling thread; re-checked authoritatively on the UI thread.
                 if (suspendGridUpdates || !inForeground || isFinishing() || isDestroyed()) {
                     return;
                 }
@@ -252,53 +253,60 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
                     return;
                 }
 
-                // Refresh our live computer snapshot (address, ports, state, caps, running game) before
-                // handling state transitions so launches, cover art, and applist polling never stay stale.
-                ComputerDetails previous = computer;
-                boolean endpointChanged = com.limelight.nativeapi.HostEndpoint.endpointChanged(previous, details);
-                boolean becameOnline = previous != null && previous.state != ComputerDetails.State.ONLINE
-                        && details.state == ComputerDetails.State.ONLINE;
-                ComputerDetails updated = new ComputerDetails(details);
-                if (updated.rawAppList == null && previous != null) {
-                    updated.rawAppList = previous.rawAppList;
+                final String rawAppList = details.rawAppList;
+                final String knownRaw = lastRawApplist;
+                List<NvApp> parsedApps = null;
+                Exception parseError = null;
+                if (rawAppList != null && !rawAppList.equals(knownRaw)) {
+                    try {
+                        parsedApps = NvHTTP.getAppListByReader(new StringReader(rawAppList), details.caps);
+                    } catch (XmlPullParserException | IOException e) {
+                        parseError = e;
+                    }
                 }
-                computer = updated;
-                AppGridAdapter adapter = appGridAdapter;
-                if (adapter != null) {
-                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                final List<NvApp> readyApps = parsedApps;
+                final Exception readyParseError = parseError;
+
+                runOnUiThread(() -> {
+                    if (suspendGridUpdates || !inForeground || isFinishing() || isDestroyed()) {
+                        return;
+                    }
+
+                    // Refresh our live computer snapshot (address, ports, state, caps, running game) before
+                    // handling state transitions so launches, cover art, and applist polling never stay stale.
+                    ComputerDetails previous = computer;
+                    boolean endpointChanged = com.limelight.nativeapi.HostEndpoint.endpointChanged(previous, details);
+                    boolean becameOnline = previous != null && previous.state != ComputerDetails.State.ONLINE
+                            && details.state == ComputerDetails.State.ONLINE;
+                    ComputerDetails updated = new ComputerDetails(details);
+                    if (updated.rawAppList == null && previous != null) {
+                        updated.rawAppList = previous.rawAppList;
+                    }
+                    computer = updated;
+                    AppGridAdapter adapter = appGridAdapter;
+                    if (adapter != null) {
                         adapter.updateComputer(updated);
-                    } else {
-                        mainHandler.post(() -> {
-                            if (inForeground && !isFinishing() && !isDestroyed() && appGridAdapter == adapter) {
-                                adapter.updateComputer(updated);
+                    }
+                    ComputerManagerService.ComputerManagerBinder binder = managerBinder;
+                    if (runningPolling && binder != null && details.state == ComputerDetails.State.ONLINE) {
+                        ComputerManagerService.ApplistPoller oldPoller = null;
+                        synchronized (pollerLock) {
+                            if (runningPolling && (poller == null || endpointChanged || becameOnline || poller.needsRestart())) {
+                                oldPoller = poller;
+                                poller = binder.createAppListPoller(updated);
+                                poller.start();
                             }
-                        });
-                    }
-                }
-                ComputerManagerService.ComputerManagerBinder binder = managerBinder;
-                if (runningPolling && binder != null && details.state == ComputerDetails.State.ONLINE) {
-                    ComputerManagerService.ApplistPoller oldPoller = null;
-                    synchronized (pollerLock) {
-                        if (runningPolling && (poller == null || endpointChanged || becameOnline || poller.needsRestart())) {
-                            oldPoller = poller;
-                            poller = binder.createAppListPoller(updated);
-                            poller.start();
                         }
+                        if (oldPoller != null) oldPoller.stop();
                     }
-                    if (oldPoller != null) oldPoller.stop();
-                }
 
-                if (details.state == ComputerDetails.State.OFFLINE) {
-                    showAppListStatus(R.string.library_offline);
-                    return;
-                }
+                    if (details.state == ComputerDetails.State.OFFLINE) {
+                        showAppListStatus(R.string.library_offline);
+                        return;
+                    }
 
-                // Close immediately if the PC is no longer paired
-                if (details.state == ComputerDetails.State.ONLINE && details.pairState != PairingManager.PairState.PAIRED) {
-                    AppView.this.runOnUiThread(() -> {
-                        if (!inForeground || isFinishing() || isDestroyed()) {
-                            return;
-                        }
+                    // Close immediately if the PC is no longer paired
+                    if (details.state == ComputerDetails.State.ONLINE && details.pairState != PairingManager.PairState.PAIRED) {
                         // Disable shortcuts referencing this PC for now
                         shortcutHelper.disableComputerShortcut(details,
                                 getResources().getString(R.string.scut_not_paired));
@@ -306,47 +314,49 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
                         // Display a toast to the user and quit the activity
                         Toast.makeText(AppView.this, getResources().getText(R.string.scut_not_paired), Toast.LENGTH_SHORT).show();
                         finish();
-                    });
-
-                    return;
-                }
-
-                String rawAppList = details.rawAppList;
-
-                if (!details.hasPermission(ComputerDetails.PERMISSION_LIST)) {
-                    showAppListStatus(R.string.applist_permission_required);
-                }
-                else if (details.state == ComputerDetails.State.ONLINE) {
-                    // The PC answered: an offline notice must not wait for the next app list poll.
-                    clearOfflineStatus();
-                }
-
-                // App list is the same or empty
-                if (rawAppList == null || rawAppList.equals(lastRawApplist)) {
-
-                    // UUID changes and hidden/search-filtered apps also need their running state updated.
-                    hostRunningGame = details.hasRunningGame();
-                    updateUiWithServerinfo(details);
-                    if (loadingApps && rawAppList != null) {
-                        showAppListStatus(!details.hasPermission(ComputerDetails.PERMISSION_LIST)
-                                ? R.string.applist_permission_required
-                                : lastAppListEmpty ? R.string.library_no_apps : 0);
+                        return;
                     }
 
-                    return;
-                }
+                    if (!details.hasPermission(ComputerDetails.PERMISSION_LIST)) {
+                        showAppListStatus(R.string.applist_permission_required);
+                    } else if (details.state == ComputerDetails.State.ONLINE) {
+                        // The PC answered: an offline notice must not wait for the next app list poll.
+                        clearOfflineStatus();
+                    }
 
-                hostRunningGame = details.hasRunningGame();
-                lastRawApplist = rawAppList;
+                    // App list is the same or empty
+                    if (rawAppList == null || rawAppList.equals(lastRawApplist)) {
+                        // UUID changes and hidden/search-filtered apps also need their running state updated.
+                        hostRunningGame = details.hasRunningGame();
+                        updateUiWithServerinfo(details);
+                        if (loadingApps && rawAppList != null) {
+                            showAppListStatus(!details.hasPermission(ComputerDetails.PERMISSION_LIST)
+                                    ? R.string.applist_permission_required
+                                    : lastAppListEmpty ? R.string.library_no_apps : 0);
+                        }
+                        return;
+                    }
 
-                try {
-                    updateUiWithAppList(NvHTTP.getAppListByReader(new StringReader(rawAppList), details.caps));
+                    hostRunningGame = details.hasRunningGame();
+                    if (readyParseError != null) {
+                        readyParseError.printStackTrace();
+                        showAppListStatus(R.string.applist_load_failed);
+                        return;
+                    }
+                    List<NvApp> apps = readyApps;
+                    if (apps == null) {
+                        try {
+                            apps = NvHTTP.getAppListByReader(new StringReader(rawAppList), details.caps);
+                        } catch (XmlPullParserException | IOException e) {
+                            e.printStackTrace();
+                            showAppListStatus(R.string.applist_load_failed);
+                            return;
+                        }
+                    }
+                    lastRawApplist = rawAppList;
+                    updateUiWithAppList(apps);
                     updateUiWithServerinfo(details);
-
-                } catch (XmlPullParserException | IOException e) {
-                    e.printStackTrace();
-                    showAppListStatus(R.string.applist_load_failed);
-                }
+                });
             }
         });
 
@@ -575,7 +585,11 @@ public class AppView extends NightjarActivity implements AdapterFragmentCallback
         mainHandler.removeCallbacks(refreshTimeout);
         stopAndClearPoller();
         Dialog.closeDialogs(AppView.this);
+        viewMenu.dismiss();
         viewChrome.onDestroy();
+        if (appGridAdapter != null) {
+            appGridAdapter.destroy();
+        }
 
         if (serviceWaitThread != null) {
             serviceWaitThread.interrupt();

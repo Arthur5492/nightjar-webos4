@@ -43,6 +43,7 @@ final class CoverLoaders {
     private final Context context;
     private final String uniqueId;
     private final int coverWidthDp;
+    private final int densityDpi;
     private final HeroArtLoader heroArtLoader;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Map<String, CachedAppAssetLoader> loaders = new HashMap<>();
@@ -51,10 +52,20 @@ final class CoverLoaders {
     private volatile boolean released;
 
     CoverLoaders(Context context, String uniqueId, int coverWidthDp) {
-        this.context = context;
+        Context appContext = context != null ? context.getApplicationContext() : null;
+        this.context = appContext != null ? appContext : context;
         this.uniqueId = uniqueId;
         this.coverWidthDp = coverWidthDp;
-        this.heroArtLoader = new HeroArtLoader(context, uniqueId);
+        this.densityDpi = context.getResources().getDisplayMetrics().densityDpi;
+        this.heroArtLoader = new HeroArtLoader(this.context, uniqueId);
+    }
+
+    static void clearMemoryCache() {
+        INFO_COVER_CACHE.evictAll();
+    }
+
+    static void trimMemoryCache(int maxBytes) {
+        INFO_COVER_CACHE.trimToSize(Math.max(1, maxBytes));
     }
 
     /** Wide hero artwork loader paired with this cover loader set. */
@@ -187,11 +198,9 @@ final class CoverLoaders {
         CachedAppAssetLoader loader = loaders.get(host.uuid);
         if (loader == null || !address.equals(addresses.get(host.uuid))) {
             if (loader != null) {
-                loader.cancelForegroundLoads();
-                loader.cancelBackgroundLoads();
+                loader.shutdown();
             }
-            int dpi = context.getResources().getDisplayMetrics().densityDpi;
-            double divisor = Math.max(1.0, ART_WIDTH_PX / (coverWidthDp * (dpi / 160.0)));
+            double divisor = Math.max(1.0, ART_WIDTH_PX / (coverWidthDp * (densityDpi / 160.0)));
             loader = new CachedAppAssetLoader(host, divisor,
                     new NetworkAssetLoader(context, uniqueId), new MemoryAssetLoader(), new DiskAssetLoader(context),
                     // Without artwork the card shows the title on the cover's own surface.
@@ -213,8 +222,7 @@ final class CoverLoaders {
         mainHandler.removeCallbacksAndMessages(null);
         heroArtLoader.release();
         for (CachedAppAssetLoader loader : loaders.values()) {
-            loader.cancelForegroundLoads();
-            loader.cancelBackgroundLoads();
+            loader.shutdown();
         }
         loaders.clear();
         addresses.clear();

@@ -105,8 +105,21 @@ final class HostCapsule {
         ActionSheet options = HostMenu.build(activity, details, PcGridAdapter.rowState(details, false), game,
                 action -> onAction(details, action), sheet -> addHostFilter(sheet, card.uuid));
         menu = options;
-        options.setOnDismissListener(dialog -> menu = null);
+        options.setOnDismissListener(dialog -> {
+            if (menu == options) menu = null;
+        });
         options.show();
+    }
+
+    /** Dismisses any open host sheet or options menu when the owning activity is torn down. */
+    void dismiss() {
+        if (menu != null) {
+            if (menu.isShowing()) menu.dismiss();
+            menu = null;
+        }
+        if (sheet != null) {
+            sheet.close();
+        }
     }
 
     /**

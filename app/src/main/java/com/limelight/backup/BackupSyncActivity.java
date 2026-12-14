@@ -38,6 +38,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * Provides encrypted backup export, password-protected restore with a pre-apply diff preview,
@@ -51,6 +52,8 @@ public class BackupSyncActivity extends NightjarActivity {
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private ClientBackupManager manager;
+    private ClientBackupManager.PreparedRestore pendingRestore;
+    private boolean applyingPendingRestore;
     private TextView folderStatusText;
     private MaterialSwitch autoSyncSwitch;
     private MaterialButton syncNowButton;
@@ -162,8 +165,24 @@ public class BackupSyncActivity extends NightjarActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (pendingRestore != null && !applyingPendingRestore) {
+            pendingRestore.clear();
+            pendingRestore = null;
+        }
         // Allow in-flight encrypted backup/restore writes to finish cleanly without mid-write truncation.
         ioExecutor.shutdown();
+    }
+
+    private void runIo(Runnable task, Runnable onRejected) {
+        if (isFinishing() || isDestroyed() || ioExecutor.isShutdown()) {
+            if (onRejected != null) onRejected.run();
+            return;
+        }
+        try {
+            ioExecutor.execute(task);
+        } catch (RejectedExecutionException ignored) {
+            if (onRejected != null) onRejected.run();
+        }
     }
 
     private static LinearLayout.LayoutParams matchWrap(int bottomMargin) {
@@ -249,7 +268,7 @@ public class BackupSyncActivity extends NightjarActivity {
 
     private void promptExportPassword(Uri targetUri) {
         promptSavePasswordDialog(R.string.backup_export_dialog_title, true, (password, includeKeys) ->
-                ioExecutor.execute(() -> {
+                runIo(() -> {
                     try {
                         manager.writeEncryptedToUri(targetUri, password, includeKeys);
                         // No screen change follows an export: the folder status line says it wrote.
@@ -260,12 +279,12 @@ public class BackupSyncActivity extends NightjarActivity {
                     } finally {
                         Arrays.fill(password, '\0');
                     }
-                }));
+                }, () -> Arrays.fill(password, '\0')));
     }
 
     private void promptPasswordToEnableAutoSync() {
         promptSavePasswordDialog(R.string.backup_auto_sync_toggle, false, (password, ignoredIncludeKeys) ->
-                ioExecutor.execute(() -> {
+                runIo(() -> {
                     try {
                         if (!BackupPasswordVault.storePassphrase(this, password)) {
                             LimeLog.warning("Backup auto-sync: Android Keystore unavailable");
@@ -294,12 +313,12 @@ public class BackupSyncActivity extends NightjarActivity {
                     } finally {
                         Arrays.fill(password, '\0');
                     }
-                }));
+                }, () -> Arrays.fill(password, '\0')));
     }
 
     private void promptPasswordForFolderSync() {
         promptSavePasswordDialog(R.string.backup_sync_now_button, true, (password, includeKeys) ->
-                ioExecutor.execute(() -> {
+                runIo(() -> {
                     try {
                         manager.syncBackupToConfiguredFolder(password, includeKeys);
                         runOnUiThread(() -> refreshFolderUi());
@@ -317,55 +336,59 @@ public class BackupSyncActivity extends NightjarActivity {
                     } finally {
                         Arrays.fill(password, '\0');
                     }
-                }));
+                }, () -> Arrays.fill(password, '\0')));
     }
 
     private void promptRestorePasswordForFile(Uri sourceUri) {
-        promptUnlockPasswordDialog(password -> ioExecutor.execute(() -> {
+        promptUnlockPasswordDialog(password -> runIo(() -> {
             try {
                 String envelope = manager.readEncryptedFromUri(sourceUri);
-                ClientBackupManager.BackupPreview preview = manager.previewEncrypted(envelope, password);
-                runOnUiThread(() -> showPreApplyPreviewDialog(envelope, password, preview));
+                ClientBackupManager.PreparedRestore prepared = manager.prepareRestore(envelope, password);
+                runOnUiThread(() -> showPreApplyPreviewDialog(prepared));
             } catch (BackupCrypto.BackupDecryptionException e) {
-                Arrays.fill(password, '\0');
                 runOnUiThread(() -> showError(getString(R.string.backup_wrong_password)));
             } catch (Exception e) {
                 LimeLog.warning("Backup restore (file) failed: " + e);
-                Arrays.fill(password, '\0');
                 runOnUiThread(() -> showError(getString(R.string.backup_restore_failed_generic)));
+            } finally {
+                Arrays.fill(password, '\0');
             }
-        }));
+        }, () -> Arrays.fill(password, '\0')));
     }
 
     private void promptPasswordForFolderRestore() {
-        promptUnlockPasswordDialog(password -> ioExecutor.execute(() -> {
+        promptUnlockPasswordDialog(password -> runIo(() -> {
             try {
                 String envelope = manager.readBackupFromConfiguredFolder();
-                ClientBackupManager.BackupPreview preview = manager.previewEncrypted(envelope, password);
-                runOnUiThread(() -> showPreApplyPreviewDialog(envelope, password, preview));
+                ClientBackupManager.PreparedRestore prepared = manager.prepareRestore(envelope, password);
+                runOnUiThread(() -> showPreApplyPreviewDialog(prepared));
             } catch (ClientBackupManager.FolderPermissionRevokedException e) {
-                Arrays.fill(password, '\0');
                 runOnUiThread(() -> {
                     refreshFolderUi();
                     showError(getString(R.string.backup_folder_revoked));
                 });
             } catch (BackupCrypto.BackupDecryptionException e) {
-                Arrays.fill(password, '\0');
                 runOnUiThread(() -> showError(getString(R.string.backup_wrong_password)));
             } catch (Exception e) {
                 LimeLog.warning("Backup restore (folder) failed: " + e);
-                Arrays.fill(password, '\0');
                 runOnUiThread(() -> showError(getString(R.string.backup_restore_failed_generic)));
+            } finally {
+                Arrays.fill(password, '\0');
             }
-        }));
+        }, () -> Arrays.fill(password, '\0')));
     }
 
-    private void showPreApplyPreviewDialog(String envelope, char[] password,
-                                           ClientBackupManager.BackupPreview preview) {
+    private void showPreApplyPreviewDialog(ClientBackupManager.PreparedRestore prepared) {
         if (isFinishing() || isDestroyed()) {
-            Arrays.fill(password, '\0');
+            prepared.clear();
             return;
         }
+        if (pendingRestore != null && pendingRestore != prepared) {
+            pendingRestore.clear();
+        }
+        pendingRestore = prepared;
+        applyingPendingRestore = false;
+        ClientBackupManager.BackupPreview preview = prepared.preview;
         StringBuilder sb = new StringBuilder();
         sb.append(getString(R.string.backup_preview_section_line,
                 getString(R.string.backup_section_preferences),
@@ -410,22 +433,18 @@ public class BackupSyncActivity extends NightjarActivity {
         }
 
         final boolean[] startedRestore = {false};
-        new NavigationDialogBuilder(this)
+        androidx.appcompat.app.AlertDialog dialog = new NavigationDialogBuilder(this)
                 .setTitle(R.string.backup_preview_title)
                 .setView(container)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setOnDismissListener(d -> {
-                    if (!startedRestore[0]) {
-                        Arrays.fill(password, '\0');
-                    }
-                })
                 .setPositiveButton(R.string.backup_apply_restore_button, (d, w) -> {
                     startedRestore[0] = true;
+                    applyingPendingRestore = true;
                     boolean applyKeys = applyKeysCheckbox != null && applyKeysCheckbox.isChecked();
-                    ioExecutor.execute(() -> {
+                    runIo(() -> {
                         try {
                             ClientBackupManager.RestoreResult res =
-                                    manager.restoreEncrypted(envelope, password, applyKeys);
+                                    manager.applyPreparedRestore(prepared, applyKeys);
                             runOnUiThread(() -> Toast.makeText(this,
                                     getString(R.string.backup_restore_success, res.totalApplied()),
                                     Toast.LENGTH_LONG).show());
@@ -433,11 +452,31 @@ public class BackupSyncActivity extends NightjarActivity {
                             LimeLog.warning("Backup restore apply failed: " + e);
                             runOnUiThread(() -> showError(getString(R.string.backup_restore_failed_generic)));
                         } finally {
-                            Arrays.fill(password, '\0');
+                            prepared.clear();
+                            runOnUiThread(() -> {
+                                if (pendingRestore == prepared) {
+                                    pendingRestore = null;
+                                    applyingPendingRestore = false;
+                                }
+                            });
+                        }
+                    }, () -> {
+                        prepared.clear();
+                        if (pendingRestore == prepared) {
+                            pendingRestore = null;
+                            applyingPendingRestore = false;
                         }
                     });
                 })
-                .show();
+                .create();
+        UiHelper.showDialog(this, dialog, d -> {
+            if (!startedRestore[0]) {
+                prepared.clear();
+                if (pendingRestore == prepared) {
+                    pendingRestore = null;
+                }
+            }
+        });
     }
 
     private interface SavePasswordCallback {
@@ -480,7 +519,7 @@ public class BackupSyncActivity extends NightjarActivity {
             includeKeys = null;
         }
 
-        new NavigationDialogBuilder(this)
+        UiHelper.showDialog(this, new NavigationDialogBuilder(this)
                 .setTitle(titleRes)
                 .setView(box)
                 .setNegativeButton(android.R.string.cancel, null)
@@ -497,7 +536,7 @@ public class BackupSyncActivity extends NightjarActivity {
                     }
                     callback.onConfirmed(p1.toCharArray(), includeKeys != null && includeKeys.isChecked());
                 })
-                .show();
+                .create());
     }
 
     private void promptUnlockPasswordDialog(UnlockPasswordCallback callback) {
@@ -511,7 +550,7 @@ public class BackupSyncActivity extends NightjarActivity {
         pass.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         box.addView(pass);
 
-        new NavigationDialogBuilder(this)
+        UiHelper.showDialog(this, new NavigationDialogBuilder(this)
                 .setTitle(R.string.backup_unlock_title)
                 .setView(box)
                 .setNegativeButton(android.R.string.cancel, null)
@@ -523,17 +562,17 @@ public class BackupSyncActivity extends NightjarActivity {
                     }
                     callback.onPassword(value.toCharArray());
                 })
-                .show();
+                .create());
     }
 
     private void showError(String message) {
         if (isFinishing() || isDestroyed()) {
             return;
         }
-        new NavigationDialogBuilder(this)
+        UiHelper.showDialog(this, new NavigationDialogBuilder(this)
                 .setTitle(R.string.backup_sync_title)
                 .setMessage(message)
                 .setPositiveButton(android.R.string.ok, null)
-                .show();
+                .create());
     }
 }

@@ -1,14 +1,20 @@
 package com.limelight.console;
 
+import android.app.Activity;
+import android.app.Application;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.LruCache;
 
 import com.limelight.LimeLog;
 import com.limelight.binding.PlatformBinding;
+import com.limelight.grid.assets.MemoryAssetLoader;
 import com.limelight.nativeapi.ConsoleSnapshot;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
@@ -31,6 +37,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
@@ -51,6 +58,7 @@ final class HeroArtLoader {
     };
 
     private static final ThreadPoolExecutor WORKER = createWorker();
+    private static final AtomicBoolean TRIM_REGISTERED = new AtomicBoolean(false);
 
     private static ThreadPoolExecutor createWorker() {
         ThreadPoolExecutor pool = new ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS,
@@ -80,9 +88,83 @@ final class HeroArtLoader {
     private volatile boolean released;
 
     HeroArtLoader(Context context, String uniqueId) {
-        this.context = context.getApplicationContext();
+        Context app = context != null ? context.getApplicationContext() : null;
+        this.context = app != null ? app : context;
         this.uniqueId = uniqueId;
         this.fetcher = this::defaultFetchHostHeroBytes;
+        ensureTrimRegistered(this.context);
+    }
+
+    /** Hooks Application memory trim and stream-start lifecycle events without coupling Game/Application directly. */
+    static void ensureTrimRegistered(Context context) {
+        if (!(context instanceof Application) || !TRIM_REGISTERED.compareAndSet(false, true)) {
+            return;
+        }
+        Application app = (Application) context;
+        app.registerComponentCallbacks(new ComponentCallbacks2() {
+            @Override
+            public void onTrimMemory(int level) {
+                handleTrimMemory(level);
+            }
+
+            @Override
+            public void onConfigurationChanged(Configuration newConfig) {
+            }
+
+            @Override
+            public void onLowMemory() {
+                handleLowMemory();
+            }
+        });
+        app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+            @Override
+            public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
+                Package pkg = activity.getClass().getPackage();
+                if (pkg != null
+                        && "com.limelight".equals(pkg.getName())
+                        && "Game".equals(activity.getClass().getSimpleName())) {
+                    trimForStreaming();
+                }
+            }
+
+            @Override public void onActivityStarted(Activity activity) { }
+            @Override public void onActivityResumed(Activity activity) { }
+            @Override public void onActivityPaused(Activity activity) { }
+            @Override public void onActivityStopped(Activity activity) { }
+            @Override public void onActivitySaveInstanceState(Activity activity, Bundle outState) { }
+            @Override public void onActivityDestroyed(Activity activity) { }
+        });
+    }
+
+    static void handleTrimMemory(int level) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+                || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            MEMORY.evictAll();
+            CoverLoaders.clearMemoryCache();
+            MemoryAssetLoader.trimMemory(level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+                    || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL);
+        } else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            MEMORY.trimToSize(Math.max(1, CACHE_MAX_BYTES / 2));
+            CoverLoaders.trimMemoryCache(8 * 1024 * 1024);
+            MemoryAssetLoader.trimMemory(false);
+        }
+    }
+
+    static void handleLowMemory() {
+        MEMORY.evictAll();
+        CoverLoaders.clearMemoryCache();
+        MemoryAssetLoader.trimMemory(true);
+    }
+
+    static void trimForStreaming() {
+        MEMORY.evictAll();
+        CoverLoaders.clearMemoryCache();
+        MemoryAssetLoader.trimMemory(false);
+    }
+
+    static int memoryCacheSizeForTest() {
+        return MEMORY.size();
     }
 
     /** For tests: overrides worker executor and host network fetcher. */

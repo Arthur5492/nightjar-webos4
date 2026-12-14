@@ -207,8 +207,12 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
 
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
-        views.onInput(com.limelight.ui.InputSource.of(event),
-                event.getDevice() == null ? 0 : event.getDevice().getVendorId());
+        com.limelight.ui.InputSource source = com.limelight.ui.InputSource.of(event);
+        if (source != null) {
+            int vendor = source == com.limelight.ui.InputSource.PAD && event.getDevice() != null
+                    ? event.getDevice().getVendorId() : 0;
+            views.onInput(source, vendor);
+        }
         return super.dispatchGenericMotionEvent(event);
     }
 
@@ -267,6 +271,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
 
     @Override
     protected void onDestroy() {
+        views.dismissDialogs();
         com.limelight.utils.Dialog.closeDialogs(this);
         handler.removeCallbacksAndMessages(null);
         if (feed != null) {
