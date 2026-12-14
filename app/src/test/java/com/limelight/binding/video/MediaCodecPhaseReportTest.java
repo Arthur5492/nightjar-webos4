@@ -45,7 +45,180 @@ public class MediaCodecPhaseReportTest {
         OneFrameCodec.onHandoff = null;
     }
 
-    @Test public void onlyRepeatedDeadlineConflictsSeparateLowestLatencyFramesAtPanelRate() throws Exception {
+    @Test public void fastPanelSeparatesTheFirstRealCollisionAndKeepsReportingReadiness() throws Exception {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            for (int rate : new int[] {119_880, 120_000, 144_000, 240_000}) {
+                SlackBridge.slacks.clear();
+                MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+                renderer.setStreamFrameRateMilliHz(rate);
+                renderer.refreshSlotsEnabled = true;
+                long period = 1_000_000_000_000L / rate;
+                renderer.vsyncIntervalNs = period;
+                renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
+                try {
+                    long lastStamp = 0;
+                    for (int i = 0; i < 120; i++) {
+                        long tick = VSYNC_NS + (i + 1) * period;
+                        boolean late = i % 2 == 0;
+                        long ready = tick + (late ? 200_000 : -700_000);
+                        long anchor = late ? tick : tick - period;
+                        renderer.onFrameTimeline(anchor, anchor + 2 * period, anchor + period);
+                        long stamp = releaseOutput(renderer, i, ready);
+                        assertTrue("timestamps must advance", stamp > lastStamp);
+                        lastStamp = stamp;
+                        // The first member of each pair misses its deadline. Both
+                        // would land on the same refresh if released immediately.
+                        long earliest = tick + (late ? 2 : 1) * period;
+                        long turn = Math.max(earliest, RefreshSlots.firstVsyncNs(stamp, anchor, period, 0));
+                        assertEquals("one turn per output at " + rate + ", frame " + i, tick + 2 * period, turn);
+                        assertEquals(ready + (late ? 0 : period), renderer.frameLatencyStats.lastCaptureSubmitNs);
+                        assertEquals(late ? period - 200_000 : 700_000, SlackBridge.slacks.get(i).longValue());
+                    }
+                } finally {
+                    renderer.videoDecoder.release();
+                }
+            }
+        }
+    }
+
+    @Test public void aFrameAtTheLatchProtectsThePreviousBufferWithoutASecondHold() {
+        long period = 8_333_333L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(120_000);
+            renderer.vsyncIntervalNs = period;
+            renderer.refreshSlotsEnabled = true;
+            renderer.onFrameTimeline(VSYNC_NS, VSYNC_NS + 2 * period, VSYNC_NS + period);
+            long first = VSYNC_NS + 2_000_000;
+            assertEquals(first, renderer.vsyncPacer.latencyDisplayNs(first));
+            // A buffer slightly after the nominal deadline can still be latched
+            // for the previous frame's turn. Mark its own earliest turn explicitly.
+            long next = VSYNC_NS + period + 40_000;
+            long stamp = renderer.vsyncPacer.latencyDisplayNs(next);
+            assertEquals(VSYNC_NS + 3 * period - period / 2, stamp);
+            assertEquals(next, renderer.vsyncPacer.refreshSlotHandoffNs(next, stamp));
+            long sync = VSYNC_NS + 2 * period;
+            renderer.onFrameTimeline(sync, sync + 2 * period, sync + period);
+            long clear = sync + 5_000_000;
+            assertEquals(clear, renderer.vsyncPacer.latencyDisplayNs(clear));
+        }
+    }
+
+    @Test public void fastPanelAgesTheCallbackIndependentlyOfItsEarlierGridAnchor() {
+        long period = 8_333_333L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(120_000);
+            renderer.vsyncIntervalNs = period;
+            renderer.refreshSlotsEnabled = true;
+            // The callback came just before the next refresh. Its grid anchor
+            // is almost a full period older than the sample itself.
+            long sample = VSYNC_NS + period - 100_000;
+            long present = VSYNC_NS + 3 * period;
+            renderer.onFrameTimeline(sample, present, present - period / 2);
+            assertEquals(VSYNC_NS, renderer.vsyncTimeNs);
+            long first = present - period - period / 2 + 200_000;
+            assertEquals(first, renderer.vsyncPacer.latencyDisplayNs(first));
+            long next = present - period / 2 - 700_000;
+            long stamp = renderer.vsyncPacer.latencyDisplayNs(next);
+            assertEquals(present + period - period / 2, stamp);
+            assertEquals(next + period, renderer.vsyncPacer.refreshSlotHandoffNs(next, stamp));
+            // The same spacing one turn later must not extend an expired sample.
+            assertEquals(next + period, renderer.vsyncPacer.latencyDisplayNs(next + period));
+        }
+    }
+
+    @Test public void fastPanelLeavesOnTimeSwipesImmediateAndForgetsStaleTurns() {
+        long period = 8_333_333L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(120_000);
+            renderer.vsyncIntervalNs = period;
+            renderer.refreshSlotsEnabled = true;
+            renderer.hostPhaseLock = false;
+            for (int i = 0; i < 120; i++) {
+                long sync = VSYNC_NS + i * period;
+                renderer.onFrameTimeline(sync, sync + 2 * period, sync + period);
+                long ready = sync + period - (i % 2 == 0 ? 100_000 : 700_000);
+                assertEquals("both sides still make their own latch", ready, renderer.vsyncPacer.latencyDisplayNs(ready));
+            }
+            for (int mode = 0; mode < 9; mode++) {
+                long sync = VSYNC_NS + (130 + mode * 10) * period;
+                renderer.onFrameTimeline(sync, sync + 2 * period, sync + period);
+                long first = sync + 100_000;
+                assertEquals(first, renderer.vsyncPacer.latencyDisplayNs(first));
+                long next = sync + period - 700_000;
+                switch (mode) {
+                    case 0: renderer.vsyncPacer.resetPacingOnRecovery(); break;
+                    case 1: renderer.outputHasArrSupport = true; break;
+                    case 2: renderer.prefs.vrr = true; break;
+                    case 3: renderer.refreshSlotsEnabled = false; break;
+                    case 4: renderer.vsyncPacer.doFrame(sync); break;
+                    case 5: renderer.setStreamFrameRateMilliHz(90_000); break;
+                    case 6: next = first + 200_000; break; // Decoder drain.
+                    case 7: renderer.onFrameTimeline(sync, sync + 2 * period, sync + period / 4); break;
+                    default: next += 3 * period; break; // Stale callback.
+                }
+                long stamp = renderer.vsyncPacer.latencyDisplayNs(next);
+                assertEquals("mode " + mode, next, stamp);
+                assertEquals(next, renderer.vsyncPacer.refreshSlotHandoffNs(next, stamp));
+                renderer.outputHasArrSupport = renderer.prefs.vrr = false;
+                renderer.refreshSlotsEnabled = true;
+                renderer.setStreamFrameRateMilliHz(120_000);
+            }
+        }
+    }
+
+    @Test public void changingDeadlineCannotStretchAOneRefreshHoldIntoTwo() {
+        long period = 8_333_333L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(120_000);
+            renderer.vsyncIntervalNs = period;
+            renderer.refreshSlotsEnabled = true;
+            renderer.onFrameTimeline(VSYNC_NS, VSYNC_NS + 2 * period, VSYNC_NS + period);
+            renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + period / 10);
+            renderer.vsyncPacer.latencyDisplayNs(VSYNC_NS + 7 * period / 10);
+            long third = VSYNC_NS + 21 * period / 20;
+            long stamp = renderer.vsyncPacer.latencyDisplayNs(third);
+            assertEquals(third + period, renderer.vsyncPacer.refreshSlotHandoffNs(third, stamp));
+            // A shorter lead moves the next reachable refresh backwards even
+            // though the change is below the half-period timeline reset threshold.
+            long present = VSYNC_NS + 3 * period;
+            renderer.onFrameTimeline(VSYNC_NS + period, present, present - 3 * period / 5);
+            long fourth = VSYNC_NS + 27 * period / 20;
+            stamp = renderer.vsyncPacer.latencyDisplayNs(fourth);
+            assertEquals(fourth, renderer.vsyncPacer.refreshSlotHandoffNs(fourth, stamp));
+            assertEquals(fourth, stamp);
+        }
+    }
+
+    @Test public void earlyRecoveryAfterAJitterSpikeIsBoundedToOneTurnAndExpires() {
+        long period = 8_333_333L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(120_000);
+            renderer.vsyncIntervalNs = period;
+            renderer.refreshSlotsEnabled = true;
+            renderer.onFrameTimeline(VSYNC_NS, VSYNC_NS + 2 * period, VSYNC_NS + period);
+            long first = VSYNC_NS + 100_000;
+            assertEquals(first, renderer.vsyncPacer.latencyDisplayNs(first));
+            for (int i = 0; i < 50; i++) {
+                long tick = VSYNC_NS + i * period;
+                renderer.onFrameTimeline(tick, tick + 2 * period, tick + period);
+                // Back to a steady cadence with more than half a turn to spare.
+                // The first recovery frame would still overwrite its predecessor.
+                long ready = tick + period / 3;
+                long stamp = renderer.vsyncPacer.latencyDisplayNs(ready);
+                long hold = renderer.vsyncPacer.refreshSlotHandoffNs(ready, stamp) - ready;
+                assertEquals(i * period < 300_000_000L ? period : 0L, hold);
+                if (i == 0) assertEquals(tick + 3 * period - period / 2, stamp);
+                if (i == 49) assertEquals(ready, stamp);
+            }
+        }
+    }
+
+    @Test public void longerTurnsNeedRepeatedDeadlineConflictsToSeparateLowestLatencyFrames() throws Exception {
         checkLatencyConflicts(false);
         checkLatencyConflicts(true);
     }

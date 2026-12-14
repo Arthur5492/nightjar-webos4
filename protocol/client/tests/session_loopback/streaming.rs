@@ -228,6 +228,49 @@ fn a_session_streams_recovers_and_ends_through_the_decode_queue() {
 }
 
 #[test]
+fn a_lost_recovery_is_retried_even_if_video_goes_silent() {
+    let host = start_host(None);
+    let record = Arc::new(Mutex::new(Record::default()));
+    let session = start_session(&host, roaming_config(), &record);
+    let client = host.peer(Media::Video);
+    let mut packetizer = Packetizer {
+        seq: 100,
+        spi: 0,
+        frame: 1,
+    };
+    let requests = || crate::recorder::count(&host.control_messages, ptype::REQUEST_IDR_FRAME);
+    let send = |packets: Vec<Vec<u8>>| {
+        for packet in packets {
+            host.video.send_to(&packet, client).unwrap();
+        }
+    };
+    send(packetizer.frame(&h264_idr(), 2));
+    until("initial IDR", || {
+        requests() >= 1 && record.lock().unwrap().frames.len() == 1
+    });
+    let startup = requests();
+    // Frame 2 never arrives. Frame 3 reveals the gap but needs the missing reference.
+    let _ = packetizer.frame(&h264_p(), 1);
+    send(packetizer.frame(&h264_p(), 1));
+    until("initial recovery request", || requests() > startup);
+    // The host's answer is lost and a still desktop sends no further video.
+    until("network recovery retry without video", || {
+        requests() > startup + 1
+    });
+    assert_eq!(record.lock().unwrap().frames.len(), 1);
+    send(packetizer.frame(&h264_idr(), 2));
+    send(packetizer.frame(&h264_p(), 1));
+    until("recovered playback", || {
+        record.lock().unwrap().frames.len() >= 3
+    });
+    assert_eq!(
+        record.lock().unwrap().frames,
+        [(1, FrameType::Idr), (4, FrameType::Idr), (5, FrameType::P)]
+    );
+    session.stop();
+}
+
+#[test]
 fn packed_chroma_recovers_packet_loss_and_key_frames_with_logical_decoder_geometry() {
     run_session(false, Some(VIDEO_FORMAT_AV1_MAIN8));
 }

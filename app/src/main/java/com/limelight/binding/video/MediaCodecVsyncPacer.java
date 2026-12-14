@@ -45,6 +45,8 @@ final class MediaCodecVsyncPacer {
     private final RefreshSlots.Slot refreshSlot = new RefreshSlots.Slot();
     private final RefreshSlots.Slot vsyncRefreshSlot = new RefreshSlots.Slot();
     private final VsyncTimeline.LatchConflicts latchConflicts = new VsyncTimeline.LatchConflicts();
+    private long previousFastReleaseNs;
+    private long timelineSampleNs;
     private boolean liveDeadline;
     private volatile boolean slotPlateauLogged;
     private volatile boolean slotSharedLogged;
@@ -396,7 +398,7 @@ final class MediaCodecVsyncPacer {
             // Wait for a sample from the new mode before reporting its phase.
             r.vsyncTimeNs = 0;
             liveDeadline = false;
-            latchConflicts.reset();
+            resetLatencySamples();
             r.refreshSlots.reset();
             r.pyroWaveDisplayClock.reset(r.vsyncIntervalNs);
         }
@@ -431,8 +433,9 @@ final class MediaCodecVsyncPacer {
             callbackVsyncNs = frameTimeNanos - r.appVsyncOffsetNs;
             r.vsyncTimeNs = anchorNs > 0 ? anchorNs : callbackVsyncNs;
             liveDeadline = anchorNs > 0 && deadlineLeadNs > 0;
+            timelineSampleNs = frameTimeNanos;
             if (!liveDeadline || Math.abs(deadlineLeadNs - r.vsyncPresentationDeadlineNs) > r.vsyncIntervalNs / 2) {
-                latchConflicts.reset();
+                resetLatencySamples();
             }
             if (deadlineLeadNs >= 0) r.vsyncPresentationDeadlineNs = deadlineLeadNs;
             reportedNs = reportedPresentationDeadlineNs;
@@ -711,9 +714,15 @@ final class MediaCodecVsyncPacer {
         return vrrForHolds(adaptiveInUse());
     }
 
+    // Guarded by vsyncMonitor. A new timeline must not inherit a pending turn.
+    private void resetLatencySamples() {
+        previousFastReleaseNs = 0;
+        latchConflicts.reset();
+    }
+
     void resetLatencyRecovery() {
         synchronized (r.vsyncMonitor) {
-            latchConflicts.reset();
+            resetLatencySamples();
             forgetDecoderSlot();
         }
     }
@@ -726,13 +735,13 @@ final class MediaCodecVsyncPacer {
     }
 
     /**
-     * Only repeated 1:1 latch conflicts need separate turns. A host that accepts phase
-     * reports can still have no spare source picture to steer at 1:1. Keep reporting
-     * the unpaced readiness so the host can take over when it has room again.
+     * At 1:1 even a host accepting phase reports can have no spare picture to steer.
+     * Keep reporting unpaced readiness, including when two outputs need separate turns.
      */
     long latencyDisplayNs(long releaseNs) {
         int fpsMilliHz = r.streamFrameRateMilliHz;
         long vsyncNs, intervalNs, recoveryLeadNs = 0;
+        boolean fast = false, restart = false;
         synchronized (r.vsyncMonitor) {
             vsyncNs = r.vsyncTimeNs;
             intervalNs = r.vsyncIntervalNs;
@@ -740,18 +749,66 @@ final class MediaCodecVsyncPacer {
                     fpsMilliHz >= 1000 && fpsMilliHz <= 1_000_000 &&
                     !r.prefs.vrr && !r.outputHasArrSupport && r.upscaler == null && r.vulkanRenderer == null &&
                     AvSyncOffset.appliedOffsetMs() == 0) {
-                recoveryLeadNs = latchConflicts.recoveryLeadNs(releaseNs, vsyncNs, intervalNs,
-                        r.vsyncPresentationDeadlineNs, cachedFrameIntervalNs(fpsMilliHz));
+                long frameNs = cachedFrameIntervalNs(fpsMilliHz);
+                long leadNs = r.vsyncPresentationDeadlineNs;
+                // The grid anchor can be nearly a refresh older than the callback
+                // it came from. Age the sample by its frame time instead.
+                if (intervalNs <= VsyncTimeline.MAX_SHORT_TURN_NS && releaseNs >= vsyncNs &&
+                        VsyncTimeline.freshAtPanelRate(releaseNs, timelineSampleNs, intervalNs, leadNs, frameNs)) {
+                    // Track the turn of immediate outputs too. Waiting for a run of
+                    // collisions loses the first frame of every short crossing.
+                    fast = true;
+                    long spacingNs = releaseNs - previousFastReleaseNs;
+                    restart = previousFastReleaseNs == 0 || spacingNs < intervalNs / 4 ||
+                            spacingNs > 2 * intervalNs;
+                    previousFastReleaseNs = releaseNs;
+                    // A half-millisecond safety margin can move an on-time release
+                    // across the latch. Allow 1% of a turn for the codec handoff.
+                    recoveryLeadNs = leadNs + intervalNs / 100;
+                } else {
+                    previousFastReleaseNs = 0;
+                    recoveryLeadNs = latchConflicts.recoveryLeadNs(releaseNs, vsyncNs, intervalNs, leadNs, frameNs);
+                }
             } else {
-                latchConflicts.reset();
+                resetLatencySamples();
             }
         }
         if (recoveryLeadNs != 0) {
             if (holdStampActive) holdStampNs(releaseNs, 1, false);
+            if (fast) {
+                return fastDisplayNs(releaseNs, vsyncNs, intervalNs, recoveryLeadNs, restart);
+            }
             return stampRefreshSlot(releaseNs, vsyncNs, intervalNs, recoveryLeadNs, refreshSlot);
         }
         forgetDecoderSlot();
         return r.hostPhaseLock ? heldDisplayNs(releaseNs) : releaseNs;
+    }
+
+    private long fastDisplayNs(long releaseNs, long vsyncNs, long intervalNs, long leadNs, boolean restart) {
+        long previousTurnNs = restart ? 0 : refreshSlot.vsyncNs;
+        long previousTargetNs = previousTurnNs != 0 ? refreshSlot.targetNs : 0;
+        long slackNs = latchSlackNs(releaseNs, vsyncNs, intervalNs, leadNs);
+        // A frame arriving early can still take its predecessor's turn. Keep the
+        // claim across jitter, letting the planner shed a sustained offset.
+        if (restart) forgetDecoderSlot();
+        r.refreshSlots.plan(releaseNs, vsyncNs, intervalNs, leadNs, refreshSlot);
+        if (refreshSlot.vsyncNs == 0) return releaseNs;
+        // A shorter live deadline can move the earliest reachable refresh back
+        // under an existing claim. Never hold for two refreshes to preserve it.
+        if (refreshSlot.holdNs > intervalNs) {
+            forgetDecoderSlot();
+            return releaseNs;
+        }
+
+        // A release just past the predicted latch can still replace the previous
+        // buffer. Make its own turn explicit without adding another refresh.
+        boolean atEdge = previousTurnNs != 0 && slackNs > intervalNs - intervalNs / 16 &&
+                Math.abs(refreshSlot.vsyncNs - previousTurnNs - intervalNs) < intervalNs / 2;
+        if (refreshSlot.holdNs == 0 && !atEdge) {
+            // Return to immediate timestamps without reversing a pending pair.
+            refreshSlot.targetNs = Math.max(releaseNs, previousTargetNs + 1);
+        }
+        return refreshSlot.targetNs;
     }
 
     long heldDisplayNs(long releaseNs) {

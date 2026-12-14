@@ -208,6 +208,14 @@ impl ReanchorGate {
         }
     }
 
+    /// A keyframe request already went out. Allow time for its response without
+    /// counting another loss or shortening a recovery wave's longer deadline.
+    pub fn keyframe_requested(&mut self, now_ms: u64) {
+        if let Some(deadline) = &mut self.deadline_ms {
+            *deadline = (*deadline).max(now_ms.saturating_add(REANCHOR_FREEZE_MAX_MS));
+        }
+    }
+
     /// Monotonic arm count. The overdue backstop asks again without arming and does not move it.
     pub fn arms(&self) -> u64 {
         self.arms
@@ -346,7 +354,7 @@ impl ReanchorGate {
             }
         }
         if self.awaiting && self.deadline_ms.is_some_and(|d| now_ms >= d) {
-            self.deadline_ms = Some(now_ms + REANCHOR_FREEZE_MAX_MS);
+            self.keyframe_requested(now_ms);
             want_keyframe = true;
         }
         want_keyframe

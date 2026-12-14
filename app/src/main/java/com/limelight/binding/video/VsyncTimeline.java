@@ -48,6 +48,16 @@ final class VsyncTimeline {
         return loggedLeadNs < 0 || Math.abs(leadNs - loggedLeadNs) >= 1_000_000;
     }
 
+    static boolean freshAtPanelRate(long releaseNs, long sampleNs, long intervalNs, long leadNs, long frameNs) {
+        return intervalNs > 0 && intervalNs <= 1_000_000_000L && leadNs > 0 &&
+                Math.abs(frameNs - intervalNs) <= intervalNs / 200 &&
+                sampleNs > 0 && releaseNs >= sampleNs && releaseNs - sampleNs <= 2 * intervalNs;
+    }
+
+    // At 120 Hz (including fractional rates) and faster, a single contested turn
+    // costs at most 8.5 ms. On slower panels require sustained trouble first.
+    static final long MAX_SHORT_TURN_NS = 8_500_000L;
+
     /**
      * Two adjacent MediaCodec releases can land on the same side of one latch even when the
      * stream and display have the same rate. SurfaceFlinger then replaces the first buffer.
@@ -75,9 +85,7 @@ final class VsyncTimeline {
 
         /** The live lead to use for recovery, or zero to keep releasing immediately. */
         long recoveryLeadNs(long releaseNs, long anchorNs, long intervalNs, long leadNs, long frameNs) {
-            if (intervalNs <= 0 || intervalNs > 1_000_000_000L || leadNs <= 0 ||
-                    Math.abs(frameNs - intervalNs) > intervalNs / 200 ||
-                    anchorNs <= 0 || releaseNs < anchorNs || releaseNs - anchorNs > 2 * intervalNs) {
+            if (!freshAtPanelRate(releaseNs, anchorNs, intervalNs, leadNs, frameNs)) {
                 reset();
                 return 0;
             }
