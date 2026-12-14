@@ -164,6 +164,114 @@ class FlatpakTests(unittest.TestCase):
         self.assertEqual(preserved["DISPLAY"], ":1")
         self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", preserved)
 
+    def test_build_session_env_prefers_live_gamescope_1_and_clears_stale_desktop_vars(self) -> None:
+        existing_dirs = {"/run/user/1000"}
+
+        class _DummyProc:
+            pid = 4322
+
+        def _launch(env: Mapping[str, str]) -> list[str]:
+            res = launch_flatpak(
+                host_ref="host-uuid-1",
+                install=FlatpakInstall(installed=True, branch="stable"),
+                popen=lambda argv, **kwargs: _DummyProc(),
+                env=env,
+            )
+            self.assertTrue(res["ok"])
+            return list(res["argv"])
+
+        # Game Mode with stale gamescope-0 in base_env and live gamescope-1 socket:
+        # live gamescope-1 must win over stale gamescope-0.
+        gamescope_1 = build_session_env(
+            Path("/home/deck"),
+            base_env={
+                "HOME": "/root",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+                "GAMESCOPE_WAYLAND_DISPLAY": "gamescope-0",
+                "WAYLAND_DISPLAY": "wayland-0",
+            },
+            uid=1000,
+            is_posix=True,
+            path_exists=lambda p: p in {"/run/user/1000/gamescope-0", "/run/user/1000/gamescope-1"},
+            path_is_dir=lambda p: p in existing_dirs,
+            socket_connectable=lambda p: p == "/run/user/1000/gamescope-1",
+        )
+        self.assertEqual(gamescope_1["GAMESCOPE_WAYLAND_DISPLAY"], "gamescope-1")
+        self.assertNotIn("WAYLAND_DISPLAY", gamescope_1)
+        self.assertEqual(gamescope_1["XDG_CURRENT_DESKTOP"], "gamescope")
+        self.assertEqual(gamescope_1["XDG_SESSION_TYPE"], "x11")
+        argv_gamemode = _launch(gamescope_1)
+        self.assertIn("--nosocket=wayland", argv_gamemode)
+        self.assertIn("--socket=x11", argv_gamemode)
+
+        # Desktop Mode fallback after Game Mode: stale GAMESCOPE_WAYLAND_DISPLAY,
+        # XDG_CURRENT_DESKTOP=gamescope, XDG_SESSION_TYPE=x11, and WAYLAND_DISPLAY=gamescope-0
+        # are cleared so `launch_flatpak` does not disable Wayland.
+        desktop_after_gamemode = build_session_env(
+            Path("/home/deck"),
+            base_env={
+                "HOME": "/root",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+                "GAMESCOPE_WAYLAND_DISPLAY": "gamescope-0",
+                "XDG_CURRENT_DESKTOP": "gamescope",
+                "XDG_SESSION_TYPE": "x11",
+                "WAYLAND_DISPLAY": "gamescope-0",
+            },
+            uid=1000,
+            is_posix=True,
+            path_exists=lambda p: p in {"/run/user/1000/gamescope-0", "/run/user/1000/wayland-0"},
+            path_is_dir=lambda p: p in existing_dirs,
+            socket_connectable=lambda p: p == "/run/user/1000/wayland-0",
+        )
+        self.assertNotIn("GAMESCOPE_WAYLAND_DISPLAY", desktop_after_gamemode)
+        self.assertNotIn("XDG_CURRENT_DESKTOP", desktop_after_gamemode)
+        self.assertNotIn("XDG_SESSION_TYPE", desktop_after_gamemode)
+        self.assertEqual(desktop_after_gamemode["WAYLAND_DISPLAY"], "wayland-0")
+        argv_desktop = _launch(desktop_after_gamemode)
+        self.assertNotIn("--nosocket=wayland", argv_desktop)
+        self.assertNotIn("--socket=x11", argv_desktop)
+
+        # Desktop Mode with real desktop env + stale gamescope vars preserves KDE desktop name
+        # while dropping stale gamescope x11/display vars on live Wayland.
+        desktop_kde = build_session_env(
+            Path("/home/deck"),
+            base_env={
+                "HOME": "/root",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+                "GAMESCOPE_WAYLAND_DISPLAY": "gamescope-0",
+                "XDG_CURRENT_DESKTOP": "KDE",
+                "XDG_SESSION_TYPE": "x11",
+            },
+            uid=1000,
+            is_posix=True,
+            path_exists=lambda p: p in {"/run/user/1000/wayland-0"},
+            path_is_dir=lambda p: p in existing_dirs,
+            socket_connectable=lambda p: p == "/run/user/1000/wayland-0",
+        )
+        self.assertNotIn("GAMESCOPE_WAYLAND_DISPLAY", desktop_kde)
+        self.assertEqual(desktop_kde["XDG_CURRENT_DESKTOP"], "KDE")
+        self.assertNotIn("XDG_SESSION_TYPE", desktop_kde)
+        self.assertEqual(desktop_kde["WAYLAND_DISPLAY"], "wayland-0")
+
+        # Pure X11 Desktop Mode without stale gamescope vars preserves XDG_CURRENT_DESKTOP/XDG_SESSION_TYPE.
+        pure_x11 = build_session_env(
+            Path("/home/deck"),
+            base_env={
+                "HOME": "/root",
+                "XDG_RUNTIME_DIR": "/run/user/1000",
+                "XDG_CURRENT_DESKTOP": "KDE",
+                "XDG_SESSION_TYPE": "x11",
+            },
+            uid=1000,
+            is_posix=True,
+            path_exists=lambda p: p in {"/tmp/.X11-unix/X0"},
+            path_is_dir=lambda p: p in existing_dirs,
+            socket_connectable=lambda p: False,
+        )
+        self.assertEqual(pure_x11["XDG_CURRENT_DESKTOP"], "KDE")
+        self.assertEqual(pure_x11["XDG_SESSION_TYPE"], "x11")
+        self.assertNotIn("--nosocket=wayland", _launch({"GAMESCOPE_WAYLAND_DISPLAY": "  "}))
+
     def test_parse_flatpak_info_and_updates(self) -> None:
         info = parse_flatpak_info(SAMPLE_FLATPAK_INFO)
         self.assertTrue(info.installed)

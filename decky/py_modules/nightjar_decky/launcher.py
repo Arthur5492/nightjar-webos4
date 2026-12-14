@@ -39,7 +39,7 @@ def launch_flatpak(
         flatpak_bin=flatpak_bin,
     )
     clean_env = clean_subprocess_env(env)
-    if clean_env.get("GAMESCOPE_WAYLAND_DISPLAY"):
+    if (clean_env.get("GAMESCOPE_WAYLAND_DISPLAY") or "").strip():
         # Game Mode: keep Flatpak off every Wayland socket (its wayland-0 autodiscovery
         # would bind gamescope's wlserver or a stale desktop socket and the window would
         # never be shown) and put Nightjar on gamescope's Xwayland like a Steam game

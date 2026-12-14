@@ -83,6 +83,8 @@ pub enum Event {
     /// A host's native API read (Rubylight): its capabilities, library, session and more.
     Native { uuid: String, result: Result<Box<crate::hosts::NativeRead>, String> },
     Quit { uuid: String, result: Result<(), String> },
+    /// A detached native session action completed on the PC; refresh host state and game list.
+    RefreshHost { uuid: String },
     Woke { result: Result<(), String> },
     Stage { session_id: u64, stage: String },
     StreamStarted { session_id: u64, running: Box<Running> },
@@ -2272,6 +2274,12 @@ impl<'a> App<'a> {
                 }
                 self.dirty = true;
             }
+            Event::RefreshHost { uuid } => {
+                if let Some(id) = self.id_of(&uuid) {
+                    self.hosts.refresh(&uuid);
+                    self.load_apps(id);
+                }
+            }
             Event::Woke { result } => {
                 if let Err(e) = result {
                     self.launcher.message("Wake-on-LAN failed", e);
@@ -2731,67 +2739,44 @@ impl<'a> App<'a> {
 
     // ---------------------------------------------------------------- drawing
 
+    fn wait_schedule(&self) -> WaitSchedule {
+        WaitSchedule {
+            dirty: self.dirty,
+            has_input: !self.input.is_empty(),
+            has_waker: crate::sdl::has_waker(),
+            repaint_at: self.repaint_at,
+            toast_at: self.overlay.toast.as_ref().map(|(_, at)| *at),
+            shortcut_at: self.overlay.shortcut_held.as_ref().map(|(_, at)| *at),
+            streaming: self.streaming(),
+            launcher_awake_until: self.launcher_awake_until,
+            in_controller_test: self.in_controller_test(),
+            curtain_down: self.curtain_down(),
+            streaming_input: self.streaming_input(),
+            mouse_active: self.pads.mouse_active(),
+            guide_check_until: self.guide_check_until,
+            overlay_sampling: self.launcher.settings.overlay || self.overlay.open,
+            overlay_sample_at: self.overlay.sample.map(|(at, ..)| at),
+        }
+    }
+
     /// How long the main loop may wait for an SDL event: computed from the nearest active
     /// deadline so idle launcher/streaming sleeps cleanly instead of polling at 250 Hz.
     pub fn wait_ms(&self) -> i32 {
-        if self.dirty || !self.input.is_empty() {
-            return 0;
-        }
-        let now = Instant::now();
-        let mut wait = if crate::sdl::has_waker() {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_millis(50)
-        };
-        let mut cap = |d: Duration| wait = wait.min(d);
-        if let Some(at) = self.repaint_at {
-            cap(at.saturating_duration_since(now));
-        }
-        if let Some((_, at)) = &self.overlay.toast {
-            cap(Duration::from_secs(4).saturating_sub(now.saturating_duration_since(*at)));
-        }
-        if let Some((_, at)) = &self.overlay.shortcut_held {
-            cap(Duration::from_millis(80).saturating_sub(now.saturating_duration_since(*at)));
-        }
-        if !self.streaming()
-            && let Some(until) = self.launcher_awake_until
-        {
-            cap(until.saturating_duration_since(now));
-        }
-        if self.streaming() {
-            if self.curtain_down() {
-                cap(Duration::from_millis(50));
-            }
-            if self.streaming_input() {
-                if self.pads.mouse_active() {
-                    cap(Duration::from_millis(25));
-                }
-                if self.guide_check_until.is_some_and(|until| now < until) {
-                    cap(Duration::from_millis(20));
-                }
-            }
-            if self.launcher.settings.overlay || self.overlay.open {
-                match self.overlay.sample {
-                    Some((at, ..)) => {
-                        cap(Duration::from_secs(1).saturating_sub(now.saturating_duration_since(at)));
-                    }
-                    None => cap(Duration::ZERO),
-                }
-            }
-        }
-        duration_to_wait_ms(wait)
+        self.wait_schedule().wait_ms(Instant::now())
     }
 
-    /// Whether to draw this round: driven by dirty state, queued input, or egui's scheduled
-    /// `repaint_at` deadline — never redrawing an idle launcher at 60 FPS or static overlays at 10 Hz.
+    /// Whether to draw this round: driven by dirty state, queued input, egui's scheduled
+    /// `repaint_at` deadline, or an active Controller Test — never redrawing an idle launcher at
+    /// 60 FPS or static overlays at 10 Hz.
     pub fn needs_frame(&mut self) -> bool {
-        let repaint_due = self.repaint_at.is_some_and(|at| Instant::now() >= at);
-        if self.dirty || !self.input.is_empty() || repaint_due {
-            self.dirty = false;
-            self.repaint_at = None;
-            return true;
-        }
-        false
+        let in_controller_test = self.in_controller_test();
+        should_draw_frame(
+            &mut self.dirty,
+            !self.input.is_empty(),
+            &mut self.repaint_at,
+            in_controller_test,
+            Instant::now(),
+        )
     }
 
     pub fn transparent(&self) -> bool {
@@ -3467,18 +3452,21 @@ impl<'a> App<'a> {
         }
     }
 
-    /// A native session action (End session, Close game) on a worker, the stream ending after it.
+    /// A native session action (End session, Close game) on a worker, registered under
+    /// [`stream::spawn_host_teardown`] before ending the stream so relaunch/shutdown wait for it.
     fn session_action(&mut self, action: rubylight_native_api::session::ActionId) {
         let Some(running) = &self.running else {
             return;
         };
         let client = running.client.detached();
+        let uuid = running.uuid.clone();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        stream::spawn_host_teardown(move || {
             if let Err(e) = client.session_action(action) {
                 logf!("session action {action:?}: {e}");
                 send_event(&tx, Event::Toast(format!("The PC refused: {e}")));
             }
+            send_event(&tx, Event::RefreshHost { uuid });
         });
         self.end_stream(false, None);
     }
@@ -3575,6 +3563,97 @@ fn stream_controls_hint(pad_count: usize, capture_system_keys: bool) -> &'static
             "BACK on the remote, or Start + Back on the controller, opens the Control Center."
         }
     }
+}
+
+/// Inputs driving the main loop's next sleep budget (`App::wait_ms`).
+#[derive(Clone, Copy, Debug, Default)]
+struct WaitSchedule {
+    dirty: bool,
+    has_input: bool,
+    has_waker: bool,
+    repaint_at: Option<Instant>,
+    toast_at: Option<Instant>,
+    shortcut_at: Option<Instant>,
+    streaming: bool,
+    launcher_awake_until: Option<Instant>,
+    in_controller_test: bool,
+    curtain_down: bool,
+    streaming_input: bool,
+    mouse_active: bool,
+    guide_check_until: Option<Instant>,
+    overlay_sampling: bool,
+    overlay_sample_at: Option<Instant>,
+}
+
+impl WaitSchedule {
+    fn wait_ms(&self, now: Instant) -> i32 {
+        if self.dirty || self.has_input {
+            return 0;
+        }
+        let mut wait = if self.has_waker {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(50)
+        };
+        let mut cap = |d: Duration| wait = wait.min(d);
+        if let Some(at) = self.repaint_at {
+            cap(at.saturating_duration_since(now));
+        }
+        if let Some(at) = self.toast_at {
+            cap(Duration::from_secs(4).saturating_sub(now.saturating_duration_since(at)));
+        }
+        if let Some(at) = self.shortcut_at {
+            cap(Duration::from_millis(80).saturating_sub(now.saturating_duration_since(at)));
+        }
+        if !self.streaming
+            && let Some(until) = self.launcher_awake_until
+        {
+            cap(until.saturating_duration_since(now));
+        }
+        if self.in_controller_test {
+            cap(Duration::from_millis(16));
+        }
+        if self.streaming {
+            if self.curtain_down {
+                cap(Duration::from_millis(50));
+            }
+            if self.streaming_input {
+                if self.mouse_active {
+                    cap(Duration::from_millis(25));
+                }
+                if self.guide_check_until.is_some_and(|until| now < until) {
+                    cap(Duration::from_millis(20));
+                }
+            }
+            if self.overlay_sampling {
+                match self.overlay_sample_at {
+                    Some(at) => {
+                        cap(Duration::from_secs(1)
+                            .saturating_sub(now.saturating_duration_since(at)));
+                    }
+                    None => cap(Duration::ZERO),
+                }
+            }
+        }
+        duration_to_wait_ms(wait)
+    }
+}
+
+/// Decides whether the main loop should render a frame now, clearing `dirty` and `repaint_at`.
+fn should_draw_frame(
+    dirty: &mut bool,
+    has_input: bool,
+    repaint_at: &mut Option<Instant>,
+    in_controller_test: bool,
+    now: Instant,
+) -> bool {
+    let repaint_due = repaint_at.is_some_and(|at| now >= at);
+    if *dirty || has_input || repaint_due || in_controller_test {
+        *dirty = false;
+        *repaint_at = None;
+        return true;
+    }
+    false
 }
 
 /// Converts a sleep duration to milliseconds for `SDL_WaitEventTimeout`, rounding sub-millisecond
@@ -3791,5 +3870,62 @@ mod tests {
         assert!(!tv_decoder_behind_tick(60.0, 60.0, frame_60, 80.0, 5.0, Some(1.0)));
         // High NDL submit latency (>= 80% of frame interval) triggers.
         assert!(tv_decoder_behind_tick(120.0, 120.0, frame_120, 8.0, 0.0, Some(7.0)));
+    }
+
+    #[test]
+    fn wait_schedule_and_needs_frame_wake_while_in_controller_test() {
+        let now = Instant::now();
+        let idle = WaitSchedule {
+            has_waker: true,
+            ..WaitSchedule::default()
+        };
+        assert_eq!(idle.wait_ms(now), 200);
+        let mut dirty = false;
+        let mut repaint_at = None;
+        assert!(!should_draw_frame(
+            &mut dirty,
+            false,
+            &mut repaint_at,
+            false,
+            now
+        ));
+
+        // Controller Test caps SDL wait to <= 16 ms and always ticks frames even when no new
+        // SDL events arrive (so holding East animates and exits reliably at 1.2 s).
+        let testing = WaitSchedule {
+            in_controller_test: true,
+            ..idle
+        };
+        assert_eq!(testing.wait_ms(now), 16);
+        assert!(should_draw_frame(
+            &mut dirty,
+            false,
+            &mut repaint_at,
+            true,
+            now
+        ));
+
+        // Explicit egui `repaint_at` also wakes `wait_ms` and triggers `should_draw_frame` on time.
+        let scheduled = WaitSchedule {
+            repaint_at: Some(now + Duration::from_millis(12)),
+            ..idle
+        };
+        assert_eq!(scheduled.wait_ms(now), 12);
+        repaint_at = Some(now + Duration::from_millis(12));
+        assert!(!should_draw_frame(
+            &mut dirty,
+            false,
+            &mut repaint_at,
+            false,
+            now
+        ));
+        assert!(should_draw_frame(
+            &mut dirty,
+            false,
+            &mut repaint_at,
+            false,
+            now + Duration::from_millis(12)
+        ));
+        assert!(repaint_at.is_none());
     }
 }

@@ -652,22 +652,49 @@ fn connect(
     })
 }
 
-/// Ends a stream; with `quit`, also closes the game on the PC. Registers with [`stop_gate`]
-/// before returning so an immediate reconnect waits for NDL teardown before loading again.
-pub fn stop(running: Running, quit: Option<HostClient>) {
-    let guard = stop_gate().begin_stop();
+/// Runs `task` on a detached worker thread registered with [`stop_gate`] before returning, so an
+/// immediate [`start`] or [`wait_for_stops`] on shutdown waits for host teardown to complete.
+pub(crate) fn spawn_host_teardown(task: impl FnOnce() + Send + 'static) {
+    spawn_stop_on_gate(stop_gate(), task);
+}
+
+fn spawn_stop_on_gate(gate: &'static StopGate, task: impl FnOnce() + Send + 'static) {
+    let guard = gate.begin_stop();
     std::thread::spawn(move || {
-        {
-            let _guard = guard;
+        let _guard = guard;
+        task();
+    });
+}
+
+fn stop_on_gate(
+    gate: &'static StopGate,
+    stop_media: impl FnOnce() + Send + 'static,
+    cancel_host: impl FnOnce() + Send + 'static,
+) {
+    spawn_stop_on_gate(gate, move || {
+        stop_media();
+        cancel_host();
+    });
+}
+
+/// Ends a stream; with `quit`, also closes the game on the PC. Registers with [`stop_gate`]
+/// before returning so an immediate reconnect waits for NDL teardown and any host `/cancel`
+/// request before loading again.
+pub fn stop(running: Running, quit: Option<HostClient>) {
+    stop_on_gate(
+        stop_gate(),
+        move || {
             running.session.stop();
             running.media.unload();
-        }
-        if let Some(client) = quit
-            && let Err(e) = client.cancel()
-        {
-            logf!("quit after stream: {e}");
-        }
-    });
+        },
+        move || {
+            if let Some(client) = quit
+                && let Err(e) = client.cancel()
+            {
+                logf!("quit after stream: {e}");
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -745,6 +772,55 @@ mod tests {
         assert!(!gate.wait_until_idle_until(Instant::now() + Duration::from_millis(20)));
         drop(guard);
         assert!(gate.wait_until_idle_until(Instant::now() + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn stop_keeps_gate_locked_until_host_cancel_completes() {
+        let gate: &'static StopGate = Box::leak(Box::new(StopGate::default()));
+        let (media_tx, media_rx) = std::sync::mpsc::channel();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        stop_on_gate(
+            gate,
+            move || {
+                let _ = media_tx.send(());
+            },
+            move || {
+                let _ = cancel_rx.recv();
+            },
+        );
+        media_rx.recv().expect("media unload finished");
+        // Rapid relaunch/shutdown must stay blocked while `/cancel` is still in flight.
+        assert!(!gate.wait_until_idle_until(Instant::now() + Duration::from_millis(25)));
+        let _ = cancel_tx.send(());
+        assert!(gate.wait_until_idle_until(Instant::now() + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn spawn_host_teardown_and_stop_keep_gate_locked_across_both() {
+        let gate: &'static StopGate = Box::leak(Box::new(StopGate::default()));
+        let (action_tx, action_rx) = std::sync::mpsc::channel();
+        let (stop_done_tx, stop_done_rx) = std::sync::mpsc::channel();
+        spawn_host_teardown_on_test_gate(gate, move || {
+            let _ = action_rx.recv();
+        });
+        stop_on_gate(
+            gate,
+            || {},
+            move || {
+                let _ = stop_done_tx.send(());
+            },
+        );
+        stop_done_rx.recv().expect("stream stop finished");
+        assert!(!gate.wait_until_idle_until(Instant::now() + Duration::from_millis(25)));
+        let _ = action_tx.send(());
+        assert!(gate.wait_until_idle(&Interrupt::default()));
+    }
+
+    fn spawn_host_teardown_on_test_gate(
+        gate: &'static StopGate,
+        task: impl FnOnce() + Send + 'static,
+    ) {
+        spawn_stop_on_gate(gate, task);
     }
 
     #[test]
