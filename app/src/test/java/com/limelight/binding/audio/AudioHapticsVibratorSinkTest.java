@@ -40,10 +40,10 @@ public class AudioHapticsVibratorSinkTest {
         final AtomicInteger cancels = new AtomicInteger();
         final AtomicBoolean throwOnVibrate = new AtomicBoolean();
         final AtomicReference<Thread> lastCallerThread = new AtomicReference<>();
-        volatile CountDownLatch onVibrateEnter;
-        volatile CountDownLatch blockVibrate;
-        volatile CountDownLatch onThrowDone;
-        volatile CountDownLatch onNextVibrate;
+        final AtomicReference<CountDownLatch> onVibrateEnter = new AtomicReference<>();
+        final AtomicReference<CountDownLatch> blockVibrate = new AtomicReference<>();
+        final AtomicReference<CountDownLatch> onThrowDone = new AtomicReference<>();
+        final AtomicReference<CountDownLatch> onNextVibrate = new AtomicReference<>();
     }
 
     @Implements(className = "android.os.SystemVibrator")
@@ -67,23 +67,25 @@ public class AudioHapticsVibratorSinkTest {
             SinkProbe p = PROBES.get(real);
             if (p == null) return;
             p.lastCallerThread.set(Thread.currentThread());
-            CountDownLatch enter = p.onVibrateEnter;
+            // Consume single-shot test latches before signalling entry so the test thread
+            // cannot clear blockVibrate before the worker thread reads it.
+            CountDownLatch gate = p.blockVibrate.getAndSet(null);
+            CountDownLatch enter = p.onVibrateEnter.getAndSet(null);
             if (enter != null) enter.countDown();
-            CountDownLatch gate = p.blockVibrate;
             if (gate != null) {
                 try {
-                    gate.await(2, TimeUnit.SECONDS);
+                    gate.await(5, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
             }
             if (p.throwOnVibrate.getAndSet(false)) {
-                CountDownLatch thrown = p.onThrowDone;
+                CountDownLatch thrown = p.onThrowDone.getAndSet(null);
                 if (thrown != null) thrown.countDown();
                 throw new RuntimeException("simulated vibrator binder failure");
             }
             p.vibrates.incrementAndGet();
-            CountDownLatch next = p.onNextVibrate;
+            CountDownLatch next = p.onNextVibrate.getAndSet(null);
             if (next != null) next.countDown();
         }
 
@@ -124,12 +126,12 @@ public class AudioHapticsVibratorSinkTest {
             // First vibrate throws RuntimeException; worker must stay alive/recover for subsequent vibrate.
             CountDownLatch threw = new CountDownLatch(1);
             probe.throwOnVibrate.set(true);
-            probe.onThrowDone = threw;
+            probe.onThrowDone.set(threw);
             sink.vibrateDevice(180, true, 30);
             assertTrue(threw.await(2, TimeUnit.SECONDS));
 
             CountDownLatch recovered = new CountDownLatch(1);
-            probe.onNextVibrate = recovered;
+            probe.onNextVibrate.set(recovered);
             sink.vibrateDevice(200, true, 30);
             assertTrue("Worker must recover and execute vibration after Vibrator exception",
                     recovered.await(2, TimeUnit.SECONDS));
@@ -147,30 +149,39 @@ public class AudioHapticsVibratorSinkTest {
         AudioHapticsEngine.AndroidOutputSink sink = new AudioHapticsEngine.AndroidOutputSink(newFakeVibrator(probe), null);
         CountDownLatch inFirstVibrate = new CountDownLatch(1);
         CountDownLatch releaseFirstVibrate = new CountDownLatch(1);
-        probe.onVibrateEnter = inFirstVibrate;
-        probe.blockVibrate = releaseFirstVibrate;
+        probe.onVibrateEnter.set(inFirstVibrate);
+        probe.blockVibrate.set(releaseFirstVibrate);
 
-        sink.vibrateDevice(180, true, 30);
-        assertTrue(inFirstVibrate.await(2, TimeUnit.SECONDS));
+        try {
+            sink.vibrateDevice(180, true, 30);
+            assertTrue(inFirstVibrate.await(2, TimeUnit.SECONDS));
+            Thread worker = probe.lastCallerThread.get();
+            assertNotNull(worker);
 
-        // Queue a second vibration while the worker is blocked in the first call, then close() before unblocking.
-        probe.onVibrateEnter = null;
-        probe.blockVibrate = null;
-        sink.vibrateDevice(220, true, 30);
+            // Queue a second vibration while the worker is blocked in the first call, then close()
+            // before unblocking. The worker already consumed both latches before signalling entry.
+            sink.vibrateDevice(220, true, 30);
 
-        Thread closer = new Thread(sink::close, "test-sink-close");
-        closer.start();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-        while (!Boolean.TRUE.equals(ReflectionHelpers.getField(sink, "vibratorClosed"))) {
-            assertTrue("close() should mark vibratorClosed promptly", System.nanoTime() < deadline);
-            Thread.yield();
+            Thread closer = new Thread(sink::close, "test-sink-close");
+            closer.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (!Boolean.TRUE.equals(ReflectionHelpers.getField(sink, "vibratorClosed"))) {
+                assertTrue("close() should mark vibratorClosed promptly", System.nanoTime() < deadline);
+                Thread.yield();
+            }
+            releaseFirstVibrate.countDown();
+            closer.join(2000);
+            assertFalse(closer.isAlive());
+
+            worker.join(2000);
+            assertFalse("Vibrator worker thread must exit after close()", worker.isAlive());
+
+            assertEquals("Queued pendingWork must not vibrate once close() sets vibratorClosed",
+                    1, probe.vibrates.get());
+            assertTrue("close() must cancel the vibrator", probe.cancels.get() >= 1);
+        } finally {
+            releaseFirstVibrate.countDown();
+            sink.close();
         }
-        releaseFirstVibrate.countDown();
-        closer.join(2000);
-        assertFalse(closer.isAlive());
-
-        assertEquals("Queued pendingWork must not vibrate once close() sets vibratorClosed",
-                1, probe.vibrates.get());
-        assertTrue("close() must cancel the vibrator", probe.cancels.get() >= 1);
     }
 }
