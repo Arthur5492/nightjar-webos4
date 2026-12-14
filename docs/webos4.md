@@ -68,4 +68,4 @@ Nightjar cannot add the device itself. On a rooted TV, its owner can create the 
 
 ## Tests
 
-The unit tests in `starfish.rs` cover the transport choice, the frame endings, the delay sums and the messages sent to LG's libraries. They build for the TV's target and run on a TV, with the app's data folder pointed elsewhere by `NIGHTJAR_DATA_DIR`. The pipeline itself runs only inside the installed app, so picture and delay are checked with a real stream and `nightjar.log` (lines starting with `starfish:`).
+The unit tests in `starfish.rs` cover the transport choice, the frame endings, the delay sums and the messages sent to LG's libraries. [The webOS 4 workflow](../.github/workflows/webos4.yml) runs them on Linux and builds the package. Built for the TV's target, they also run on a TV, with the app's data folder pointed elsewhere by `NIGHTJAR_DATA_DIR`. The pipeline itself runs only inside the installed app, so picture and delay are checked with a real stream and `nightjar.log` (lines starting with `starfish:`).

@@ -8,7 +8,7 @@
 >
 > - **Install:** this fork has no releases. [Build the `.ipk`](docs/webos.md#build-the-ipk) and install it [with webOS Dev Manager](docs/webos.md#install-with-webos-dev-manager). It takes the place of the official Nightjar on the TV, because both have the same app id; an update from the official Homebrew Channel repository replaces it in turn.
 > - **How it works:** [The webOS 4 media path](docs/webos4.md).
-> - **Branches:** `main` is for every webOS 4 TV. `lg-50um7360psa` adds the setup notes and tools for that one TV.
+> - **Branches:** `main` is for every webOS 4 TV. `lg-50um7360psa` adds the setup notes and tools for that one TV. `test` receives each stable release of the official Nightjar first, and reaches `main` only after a stream on a TV.
 >
 > The links and downloads below are the original project's.
 
