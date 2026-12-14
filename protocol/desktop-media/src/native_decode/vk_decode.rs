@@ -31,7 +31,7 @@ use vk::native::{
     StdVideoH264SequenceParameterSetVui, StdVideoH264SpsFlags, StdVideoH264SpsVuiFlags,
 };
 
-use super::dpb::{Dpb, DpbError, RefLists};
+use super::dpb::{Dpb, DpbError, RefFrame};
 use super::types::{CodecParams, ParseError, PictureInfo, SliceKind};
 
 /// Device extensions the probe requires, in `vk::String` order of the enable list.
@@ -995,20 +995,9 @@ impl Drop for OutputLease {
     }
 }
 
-/// The distinct slot indices the default lists name, L0 first (deduplicated).
-fn listed_slots(lists: &RefLists) -> Vec<usize> {
-    let mut listed: Vec<usize> = Vec::new();
-    for reference in lists.l0.iter().chain(lists.l1.iter()) {
-        if !listed.contains(&reference.slot) {
-            listed.push(reference.slot);
-        }
-    }
-    listed
-}
-
 /// Inserts `info` through the DPB's protected allocation, mapping its
 /// no-safe-victim outcome to this session's fatal reference-eviction refusal:
-/// `Dpb::apply_picture` protects every slot in `info`'s spec default lists,
+/// `Dpb::apply_picture` protects every slot in `info`'s spec reference lists,
 /// every long-term slot and every MMCO-named slot, evicts transient-first, and
 /// returns `DpbError::Exhausted` without mutating the DPB when no safe victim
 /// exists. Exhausted surfaces as [`VkDecodeError::ReferenceEvicted`] (fatal:
@@ -1053,16 +1042,52 @@ pub(super) fn begin_reference_slots<'a>(
     slots
 }
 
-/// The reference lists a picture submits against: an IDR picture decodes against
-/// an empty DPB (`apply_picture` clears it), so its lists are empty regardless of
-/// what the pre-clear DPB held — lists taken before the clear would bind stale
-/// pre-clear references (and trip the replaced-by-current check spuriously).
-fn ref_lists_for(dpb: &Dpb, info: &PictureInfo) -> RefLists {
+/// All active DPB reference pictures submitted in `pReferenceSlots` for `info`:
+/// an IDR clears the DPB and binds no prior references, while any non-IDR
+/// binds every live short- and long-term reference slot regardless of
+/// `num_ref_idx_l0/l1_active`, because `ref_pic_list_modification` (Moonlight
+/// RFI / LTR) can select any retained DPB slot.
+fn active_h264_references(dpb: &Dpb, info: &PictureInfo) -> Vec<RefFrame> {
     if info.is_idr {
-        RefLists::default()
+        Vec::new()
     } else {
-        dpb.default_ref_lists_for(info)
+        dpb.references().collect()
     }
+}
+
+/// Builds `StdVideoDecodeH264ReferenceInfo` for one active DPB reference slot:
+/// per Vulkan Video H.264, `FrameNum` carries `long_term_frame_idx` for long-term
+/// references and `frame_num` for short-term references.
+fn build_h264_reference_info(
+    reference: &RefFrame,
+    delta_poc_bottom: i32,
+) -> StdVideoDecodeH264ReferenceInfo {
+    build_setup_reference_info(
+        reference.long_term_frame_idx.unwrap_or(reference.frame_num),
+        reference.poc,
+        delta_poc_bottom,
+        reference.long_term_frame_idx.is_some(),
+    )
+}
+
+/// Builds `StdVideoDecodeH264ReferenceInfo` for `pSetupReferenceSlot` from the
+/// allocated DPB slot `slot_index` (not `frame_num` lookup, which breaks across
+/// MMCO op 5 frame_num reset or stale-frame aliasing).
+fn build_h264_setup_reference_info(
+    dpb: &Dpb,
+    slot_index: usize,
+    info: &PictureInfo,
+) -> StdVideoDecodeH264ReferenceInfo {
+    let lt_idx = info
+        .is_reference
+        .then(|| dpb.slot_long_term_frame_idx(slot_index))
+        .flatten();
+    build_setup_reference_info(
+        lt_idx.unwrap_or(info.frame_num),
+        info.poc,
+        info.delta_poc_bottom,
+        lt_idx.is_some(),
+    )
 }
 
 /// Whether `params` is exactly the parameter set a session opened with. Full
@@ -1786,9 +1811,9 @@ pub struct Session {
     /// The `maxActiveReferencePictures` this session was created with: a picture
     /// naming more distinct active references is refused before submit.
     active_reference_pictures: u32,
-    /// Bottom POC (`poc + delta_poc_bottom`) recorded per DPB slot when its
-    /// picture was applied, for the active-reference `PicOrderCnt` pairs.
-    slot_poc_bottom: Vec<i32>,
+    /// `delta_poc_bottom` recorded per DPB slot when its picture was applied, so
+    /// active-reference `PicOrderCnt` stays consistent even after MMCO op 5 rebasing.
+    slot_poc_delta: Vec<i32>,
     /// The full parameter set this session opened with: a picture whose
     /// parameters differ in any field (not just the SPS/PPS ids) is refused.
     opened_params: CodecParams,
@@ -2790,12 +2815,14 @@ impl Session {
                 coded,
                 display: (params.display_width, params.display_height),
                 active_reference_pictures: active,
-                slot_poc_bottom: vec![0; slots as usize],
+                slot_poc_delta: vec![0; slots as usize],
                 opened_params: params.clone(),
-                // Capacity is the session slot count, so software-DPB slots and
-                // image-pool slots always agree (a driver advertising fewer
-                // slots than max_num_ref_frames must not index past the pools).
-                dpb: Dpb::new(slots, 1u32 << (log2_max_frame_num_minus4 + 4)),
+                // Use the SPS `max_num_ref_frames` + 1 decode slot (capacity <= slots,
+                // verified at open above) rather than inflating the SPS reference budget.
+                dpb: Dpb::with_decode_slot(
+                    params.max_num_ref_frames,
+                    1u32 << (log2_max_frame_num_minus4 + 4),
+                ),
                 std_params,
                 sps_id,
                 pps_id,
@@ -3311,16 +3338,20 @@ impl Session {
             self.generation,
             Arc::clone(&self.output_pool),
         ));
-        // IDR pictures decode against the cleared DPB: empty lists (see
-        // `ref_lists_for`), never the stale pre-clear references.
-        let lists = ref_lists_for(&self.dpb, info);
-        let distinct_active = listed_slots(&lists).len();
-        if distinct_active > self.active_reference_pictures as usize {
+        // IDR pictures decode against the cleared DPB: empty set, never stale
+        // pre-clear references. Non-IDR pictures submit every live DPB reference
+        // slot so `ref_pic_list_modification` (RFI/LTR) can select any retained slot.
+        let references = active_h264_references(&self.dpb, info);
+        if references.len() > self.active_reference_pictures as usize {
             return unsupported(format!(
-                "picture names {distinct_active} distinct active references, over this \
+                "picture names {} active references, over this \
                  session's {} maxActiveReferencePictures",
+                references.len(),
                 self.active_reference_pictures
             ));
+        }
+        if references.len() >= self.dpb.capacity() {
+            return Err(VkDecodeError::ReferenceEvicted);
         }
         // Insert through the DPB's protected allocation (see
         // `apply_picture_guarded`): listed, long-term and MMCO-named slots are
@@ -3328,16 +3359,9 @@ impl Session {
         // `Exhausted` refusal propagates fatally before any mutation or
         // submission. An IDR clears the DPB in `apply_picture` regardless.
         let slot_index = apply_picture_guarded(&mut self.dpb, info)?;
-        // Record this picture's bottom POC for later reference infos naming
-        // this slot (see the active-reference PicOrderCnt below).
-        self.slot_poc_bottom[slot_index] = info.poc + info.delta_poc_bottom;
-        // Reference entries, deduplicated by slot, L0 first (the order the lists present).
-        let mut references: Vec<&super::dpb::RefFrame> = Vec::new();
-        for reference in lists.l0.iter().chain(lists.l1.iter()) {
-            if !references.iter().any(|seen| seen.slot == reference.slot) {
-                references.push(reference);
-            }
-        }
+        // Record this picture's bottom-field delta for later reference infos naming
+        // this slot (see `build_h264_reference_info`).
+        self.slot_poc_delta[slot_index] = info.delta_poc_bottom;
         let mut std_references: Vec<StdVideoDecodeH264ReferenceInfo> = Vec::new();
         let mut dpb_slot_infos: Vec<vk::VideoDecodeH264DpbSlotInfoKHR> = Vec::new();
         let mut resources = Vec::new();
@@ -3346,23 +3370,10 @@ impl Session {
             resources.push(self.dpb_picture_resource(reference.slot));
         }
         for (index, reference) in references.iter().enumerate() {
-            let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeH264ReferenceInfoFlags>() };
-            // Frame pictures: both field flags stay clear. Setting both would tell the
-            // driver this entry is a complementary field pair (it then counts as two
-            // active reference pictures and is read with field semantics), while our
-            // DPB slots are whole frames.
-            flags.set_used_for_long_term_reference(u32::from(
-                reference.long_term_frame_idx.is_some(),
+            std_references.push(build_h264_reference_info(
+                reference,
+                self.slot_poc_delta[reference.slot],
             ));
-            flags.set_is_non_existing(0);
-            std_references.push(StdVideoDecodeH264ReferenceInfo {
-                flags,
-                FrameNum: reference.frame_num as u16,
-                reserved: 0,
-                // The reference's own bottom POC (recorded when it was applied),
-                // matching the picture/setup pair shape `[poc, poc + delta]`.
-                PicOrderCnt: [reference.poc, self.slot_poc_bottom[reference.slot]],
-            });
             dpb_slot_infos.push(vk::VideoDecodeH264DpbSlotInfoKHR::default());
             slots.push(
                 vk::VideoReferenceSlotInfoKHR::default()
@@ -3389,12 +3400,7 @@ impl Session {
         // serves only reconstruction), and always wants the reconstructed picture's
         // reference info chained. The slot is activated only when the codec semantics
         // request reference picture setup (is_reference, from nal_ref_idc).
-        let setup_reference = build_setup_reference_info(
-            info.frame_num,
-            info.poc,
-            info.delta_poc_bottom,
-            info.is_reference && self.dpb.is_long_term_pinned(info.frame_num),
-        );
+        let setup_reference = build_h264_setup_reference_info(&self.dpb, slot_index, info);
         let setup_dpb_slot_info =
             vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(&setup_reference);
         let mut setup_slot = vk::VideoReferenceSlotInfoKHR::default()
@@ -6255,14 +6261,110 @@ mod tests {
         current.slice_type = SliceKind::P;
         current.num_ref_idx_l0_active = 1;
         current.num_ref_idx_l1_active = 0;
-        let non_idr = ref_lists_for(&dpb, &current);
-        assert_eq!(non_idr.l0.len(), 1, "a normal picture lists the occupant");
+        let non_idr = active_h264_references(&dpb, &current);
+        assert_eq!(non_idr.len(), 1, "a normal picture lists the occupant");
         current.is_idr = true;
-        let idr = ref_lists_for(&dpb, &current);
+        let idr = active_h264_references(&dpb, &current);
         assert!(
-            idr.l0.is_empty() && idr.l1.is_empty(),
+            idr.is_empty(),
             "an IDR decodes against the cleared DPB, never stale references"
         );
+    }
+
+    #[test]
+    fn active_references_keep_all_dpb_slots_even_when_active_count_is_1() {
+        // Low-latency RFI/LTR stream: SPS allows 4 refs, DPB holds 3 frames
+        // (including an LTR at frame 0), current P-slice sets num_ref_idx_l0_active = 1.
+        // Vulkan `pReferenceSlots` must bind all 3 DPB slots, never truncate to 1.
+        let mut dpb = Dpb::with_decode_slot(4, 16);
+        for frame_num in 0..3 {
+            dpb.apply_picture(&dpb_picture(frame_num, frame_num as i32 * 2))
+                .unwrap();
+        }
+        assert!(dpb.mark_long_term(0, 2));
+        let mut current = dpb_picture(3, 6);
+        current.slice_type = SliceKind::P;
+        current.num_ref_idx_l0_active = 1;
+        let refs = active_h264_references(&dpb, &current);
+        assert_eq!(refs.len(), 3, "every live DPB ref must be bound");
+        let ref_infos: Vec<_> = refs
+            .iter()
+            .map(|r| build_h264_reference_info(r, 0))
+            .collect();
+        let ltr = ref_infos
+            .iter()
+            .find(|info| info.flags.used_for_long_term_reference() == 1)
+            .expect("LTR slot included");
+        assert_eq!(
+            ltr.FrameNum, 2,
+            "LTR ReferenceInfo::FrameNum must be long_term_frame_idx (2), not frame_num (0)"
+        );
+        let st = ref_infos
+            .iter()
+            .find(|info| info.PicOrderCnt[0] == 4)
+            .expect("short-term slot included");
+        assert_eq!(st.flags.used_for_long_term_reference(), 0);
+        assert_eq!(st.FrameNum, 2);
+    }
+
+    #[test]
+    fn setup_reference_uses_allocated_slot_and_long_term_frame_idx() {
+        use crate::native_decode::types::MmcoOp;
+        let mut dpb = Dpb::with_decode_slot(16, 16);
+        assert_eq!(
+            dpb.capacity(),
+            17,
+            "with_decode_slot(16) reserves 16 ref slots + 1 decode target"
+        );
+        // IDR with long_term_reference_flag: FrameNum must be long_term_frame_idx (0).
+        let mut idr_lt = dpb_picture(7, 0);
+        idr_lt.is_idr = true;
+        idr_lt.ref_marking.long_term_reference_flag = true;
+        let idr_slot = dpb.apply_picture(&idr_lt).unwrap();
+        let idr_setup = build_h264_setup_reference_info(&dpb, idr_slot, &idr_lt);
+        assert_eq!(idr_setup.flags.used_for_long_term_reference(), 1);
+        assert_eq!(idr_setup.FrameNum, 0);
+
+        // Non-reference picture sharing frame_num=7 with the LTR slot must NOT inherit LTR.
+        let mut non_ref = dpb_picture(7, 2);
+        non_ref.is_reference = false;
+        non_ref.nal_ref_idc = 0;
+        let non_ref_slot = dpb.apply_picture(&non_ref).unwrap();
+        let non_ref_setup = build_h264_setup_reference_info(&dpb, non_ref_slot, &non_ref);
+        assert_eq!(non_ref_setup.flags.used_for_long_term_reference(), 0);
+        assert_eq!(non_ref_setup.FrameNum, 7);
+
+        // MMCO op 5 + op 4 + op 6 (long_term_frame_idx = 3) resets slot.frame_num = 0
+        // while info.frame_num = 9: slot-based lookup still detects LT3 and sets FrameNum = 3.
+        let mut op5_op6 = dpb_picture(9, 10);
+        op5_op6.ref_marking.adaptive = true;
+        op5_op6.ref_marking.ops = vec![
+            MmcoOp {
+                operation: 5,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 0,
+                max_long_term_frame_idx_plus1: 0,
+            },
+            MmcoOp {
+                operation: 4,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 0,
+                max_long_term_frame_idx_plus1: 4,
+            },
+            MmcoOp {
+                operation: 6,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 3,
+                max_long_term_frame_idx_plus1: 0,
+            },
+        ];
+        let op6_slot = dpb.apply_picture(&op5_op6).unwrap();
+        let op6_setup = build_h264_setup_reference_info(&dpb, op6_slot, &op5_op6);
+        assert_eq!(op6_setup.flags.used_for_long_term_reference(), 1);
+        assert_eq!(op6_setup.FrameNum, 3);
     }
 
     #[test]

@@ -44,7 +44,9 @@ use std::fmt;
 
 use super::dpb::{Dpb, MAX_DPB_SLOTS, RefFrame};
 use super::hevc::{long_term_lsb_lt, long_term_poc, long_term_used};
-use super::types::{Codec, CodecParams, HevcParams, HevcPictureInfo, PictureInfo, SliceKind};
+use super::types::{
+    Codec, CodecParams, HevcParams, HevcPictureInfo, HevcScalingLists, PictureInfo, SliceKind,
+};
 use super::v4l2_decode::capture_buffer_count;
 
 // ---- VA constants (va/va.h unless noted; values verified against the headers) ----
@@ -1077,13 +1079,18 @@ impl H264Dpb {
         let (refs, list0, list1) = if info.is_idr {
             (Vec::<VaRefH264>::new(), Vec::new(), Vec::new())
         } else {
-            let lists = self.dpb.default_ref_lists_for(info);
+            let lists = self.dpb.ref_lists_for(info);
             (
                 self.dpb.references().map(|r| self.reference(r)).collect(),
                 lists.l0.into_iter().map(|r| self.reference(r)).collect(),
                 lists.l1.into_iter().map(|r| self.reference(r)).collect(),
             )
         };
+        if !info.is_idr && refs.len() >= self.dpb.capacity() {
+            return Err(VaapiDecodeError::Unsupported(
+                "H.264 DPB has no free decode slot without evicting an active reference".into(),
+            ));
+        }
         let target = pool
             .slots
             .iter()
@@ -1096,12 +1103,16 @@ impl H264Dpb {
             VaapiDecodeError::Unsupported(format!("H.264 DPB refused the picture: {error}"))
         })?;
         self.targets[index] = (surfaces[target], info.delta_poc_bottom);
+        let curr_lt_idx = info
+            .is_reference
+            .then(|| self.dpb.slot_long_term_frame_idx(index))
+            .flatten();
         let curr = VaRefH264 {
             surface: surfaces[target],
-            frame_idx: info.frame_num,
+            frame_idx: curr_lt_idx.unwrap_or(info.frame_num),
             flags: if !info.is_reference {
                 0
-            } else if self.dpb.is_long_term_pinned(info.frame_num) {
+            } else if curr_lt_idx.is_some() {
                 VA_PICTURE_H264_LONG_TERM_REFERENCE
             } else {
                 VA_PICTURE_H264_SHORT_TERM_REFERENCE
@@ -1681,23 +1692,62 @@ pub fn build_hevc_picture_params(
     Ok(out)
 }
 
-/// Pure `VAIQMatrixBufferHEVC` builder: the PPS scaling lists when the PPS signals
-/// them, else the SPS lists (the parser's resolved defaults travel when neither
-/// does — the header asks for defaults to be sent even then). DC entries carry the
-/// signalled `dc_coef_minus8 + 8` the VA struct documents.
+/// HEVC Table 7-5 default 4x4 scaling list.
+const HEVC_DEFAULT_SCALING_LIST_4X4: [u8; 16] = [16; 16];
+/// HEVC Table 7-6 default scaling list, intra matrices (`matrixId` 0..2).
+const HEVC_DEFAULT_SCALING_LIST_INTRA: [u8; 64] = [
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18, 17, 18, 18, 17, 18, 21, 19, 20,
+    21, 20, 19, 21, 24, 22, 22, 24, 24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35, 35, 31,
+    29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115,
+];
+/// HEVC Table 7-6 default scaling list, inter matrices (`matrixId` 3..5).
+const HEVC_DEFAULT_SCALING_LIST_INTER: [u8; 64] = [
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 20, 20, 20,
+    20, 20, 20, 20, 24, 24, 24, 24, 24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28, 28, 28,
+    28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
+];
+
+/// HEVC §7.4.5 Table 7-5/7-6 default scaling lists used when `scaling_list_enabled_flag`
+/// is true and neither the SPS nor the PPS carries explicit `scaling_list_data( )`.
+fn hevc_default_scaling_lists() -> HevcScalingLists {
+    let table_for = |matrix: usize| {
+        if matrix < 3 {
+            HEVC_DEFAULT_SCALING_LIST_INTRA
+        } else {
+            HEVC_DEFAULT_SCALING_LIST_INTER
+        }
+    };
+    HevcScalingLists {
+        scaling_list_dc_coef_minus8_16x16: [8; 6],
+        scaling_list_dc_coef_minus8_32x32: [8; 6],
+        scaling_list_4x4: [HEVC_DEFAULT_SCALING_LIST_4X4; 6],
+        scaling_list_8x8: std::array::from_fn(table_for),
+        scaling_list_16x16: std::array::from_fn(table_for),
+        scaling_list_32x32: std::array::from_fn(table_for),
+    }
+}
+
+/// Pure `VAIQMatrixBufferHEVC` builder: PPS scaling lists when the PPS signals
+/// them, else SPS lists when the SPS signals them, else HEVC Table 7-5/7-6 default
+/// scaling lists (the parser leaves `ScalingLists::default()` all-zero when neither
+/// parameter set carries `scaling_list_data()`). DC entries carry `dc_coef_minus8 + 8`.
 pub fn build_hevc_iq_matrix(info: &HevcPictureInfo) -> Result<VaIqMatrixHevc> {
     let params = &info.params;
+    let default_lists;
     let lists = if params.pps_scaling_list_data_present_flag {
         &params.pps_scaling_lists
-    } else {
+    } else if params.scaling_list_data_present_flag {
         &params.scaling_lists
+    } else {
+        default_lists = hevc_default_scaling_lists();
+        &default_lists
     };
     let dc16: [u8; 6] = lists
         .scaling_list_dc_coef_minus8_16x16
-        .map(|dc| u8::try_from(dc + 8).unwrap_or(0));
+        .map(|dc| u8::try_from(i32::from(dc) + 8).unwrap_or(0));
     let dc32_all: [u8; 6] = lists
         .scaling_list_dc_coef_minus8_32x32
-        .map(|dc| u8::try_from(dc + 8).unwrap_or(0));
+        .map(|dc| u8::try_from(i32::from(dc) + 8).unwrap_or(0));
     // The parser keeps six 32x32 slots, but cros-codecs steps matrixId by 3 for
     // the 32x32 size: the two signalled lists (and their DC coefficients) live
     // in slots 0 and 3, slot 1 is never written — reading [1] handed the driver
@@ -1899,73 +1949,112 @@ pub fn build_hevc_slice_params(
     Ok(params)
 }
 
-/// Builds the HEVC slice `RefPicList` index arrays: list 0 is the short-term
-/// entries before the current picture (`used_by_curr_pic_s0` where set, in
-/// signalled order) followed by the long-term entries used by the current picture;
-/// list 1 mirrors it with the after entries. `refs` is the picture's
-/// `ReferenceFrames` order; indices are positions in it. Entries whose POC no
-/// reference slot holds are skipped (the driver sees a shorter list — the session
-/// protects every named POC from reuse, so this is a defensive path, exercised by
-/// the pure tests). Truncation to the active counts is the caller's (the slice
-/// params carry the `-1` counts separately, mirroring the H.264 lists).
+/// Builds one HEVC `RefPicList` per ITU-T H.265 §8.3.4.2 (Equations 8-8..8-11):
+/// repeats `[primary, secondary, lt_curr]` cyclically up to `max(active, base.len())`
+/// and selects either sequential entries or `list_entry_lX` when modified.
+fn build_hevc_ref_list(
+    primary: &[Option<u8>],
+    secondary: &[Option<u8>],
+    lt_curr: &[Option<u8>],
+    active_minus1: u8,
+    modified: bool,
+    mod_entries: &[u32],
+) -> ([u8; 15], usize) {
+    let mut base = Vec::with_capacity(primary.len() + secondary.len() + lt_curr.len());
+    base.extend_from_slice(primary);
+    base.extend_from_slice(secondary);
+    base.extend_from_slice(lt_curr);
+    if base.is_empty() {
+        return ([0xffu8; 15], 0);
+    }
+    let active = (usize::from(active_minus1) + 1).min(15);
+    let temp_len = active.max(base.len());
+    let mut list = [0xffu8; 15];
+    let mut count = 0usize;
+    for r_idx in 0..active {
+        let resolved = if modified {
+            mod_entries
+                .get(r_idx)
+                .copied()
+                .and_then(|entry| usize::try_from(entry).ok())
+                .filter(|&idx| idx < temp_len)
+                .and_then(|idx| base[idx % base.len()])
+        } else {
+            base[r_idx % base.len()]
+        };
+        if let Some(entry) = resolved {
+            list[count] = entry;
+            count += 1;
+        }
+    }
+    (list, count)
+}
+
+/// Builds the HEVC slice `RefPicList` index arrays per ITU-T H.265 §8.3.4.2:
+/// - List 0 (P and B slices): `StCurrBefore`, then `StCurrAfter`, then `LtCurr`
+///   (repeated cyclically to `num_ref_idx_l0_active_minus1 + 1`), then reordered
+///   if `ref_pic_list_modification_flag_l0` is set.
+/// - List 1 (B slices only): `StCurrAfter`, then `StCurrBefore`, then `LtCurr`
+///   (repeated cyclically to `num_ref_idx_l1_active_minus1 + 1`), then reordered
+///   if `ref_pic_list_modification_flag_l1` is set.
+///
+/// `refs` is the picture's `ReferenceFrames` order; indices are positions in it.
+/// Entries whose POC no reference slot holds are skipped (defensive path).
 fn hevc_ref_list_indices(
     info: &HevcPictureInfo,
     refs: &[i32],
     long_term: &[Option<i32>],
 ) -> ([u8; 15], usize, [u8; 15], usize) {
+    if !matches!(info.slice_type, SliceKind::P | SliceKind::B) {
+        return ([0xffu8; 15], 0, [0xffu8; 15], 0);
+    }
     let find = |poc: i32| {
         refs.iter()
             .position(|reference| *reference == poc)
             .map(|index| index as u8)
     };
-    let mut list0 = [0xffu8; 15];
-    let mut n0 = 0usize;
-    for (index, delta) in info.short_term_ref_poc_deltas.iter().enumerate() {
-        let used = if index < info.short_term_ref_pic_set.used_by_curr_pic_s0.len() {
-            info.short_term_ref_pic_set.used_by_curr_pic_s0[index]
-        } else {
-            // Positions past the s0 count are the s1 entries (deltas are negatives
-            // then positives): fall through to the s1 used flags below.
-            false
-        };
-        if used
-            && let Some(entry) = find(info.poc + *delta)
-            && n0 < 15
-        {
-            list0[n0] = entry;
-            n0 += 1;
-        }
-    }
-    let mut list1 = [0xffu8; 15];
-    let mut n1 = 0usize;
-    for (offset, delta) in info.short_term_ref_pic_set.delta_poc_s1.iter().enumerate() {
-        let used = info
-            .short_term_ref_pic_set
-            .used_by_curr_pic_s1
-            .get(offset)
-            .copied()
-            .unwrap_or(false);
-        if used
-            && let Some(entry) = find(info.poc + *delta)
-            && n1 < 15
-        {
-            list1[n1] = entry;
-            n1 += 1;
-        }
-    }
-    // Long-term entries used by the current picture append to list 0 (HEVC puts
-    // them after the short-term entries of both lists' derivation; the driver
-    // rebuilds the spec lists from the RPS anyway — VA asks for the indices of
-    // the pictures the lists name, in list order).
-    for (index, poc) in long_term.iter().enumerate() {
-        if long_term_used(info, index)
-            && let Some(entry) = poc.and_then(find)
-            && n0 < 15
-        {
-            list0[n0] = entry;
-            n0 += 1;
-        }
-    }
+    let st = &info.short_term_ref_pic_set;
+    let st_curr_before: Vec<Option<u8>> = st
+        .delta_poc_s0
+        .iter()
+        .zip(st.used_by_curr_pic_s0.iter())
+        .filter(|&(_, &used)| used)
+        .map(|(&delta, _)| find(info.poc + delta))
+        .collect();
+    let st_curr_after: Vec<Option<u8>> = st
+        .delta_poc_s1
+        .iter()
+        .zip(st.used_by_curr_pic_s1.iter())
+        .filter(|&(_, &used)| used)
+        .map(|(&delta, _)| find(info.poc + delta))
+        .collect();
+    let lt_curr: Vec<Option<u8>> = long_term
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| long_term_used(info, index))
+        .map(|(_, poc)| poc.and_then(find))
+        .collect();
+    let rplm = &info.ref_pic_list_modification;
+    let (list0, n0) = build_hevc_ref_list(
+        &st_curr_before,
+        &st_curr_after,
+        &lt_curr,
+        info.num_ref_idx_l0_active_minus1,
+        rplm.ref_pic_list_modification_flag_l0,
+        &rplm.list_entry_l0,
+    );
+    let (list1, n1) = if info.slice_type == SliceKind::B {
+        build_hevc_ref_list(
+            &st_curr_after,
+            &st_curr_before,
+            &lt_curr,
+            info.num_ref_idx_l1_active_minus1,
+            rplm.ref_pic_list_modification_flag_l1,
+            &rplm.list_entry_l1,
+        )
+    } else {
+        ([0xffu8; 15], 0)
+    };
     (list0, n0, list1, n1)
 }
 
@@ -2064,17 +2153,18 @@ mod linux {
     use std::sync::{Arc, Mutex, OnceLock};
 
     pub(super) type GetDisplayDrm = unsafe extern "C" fn(c_int) -> *mut c_void;
-    type Initialize = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
-    type Terminate = unsafe extern "C" fn(*mut c_void) -> c_int;
-    type QueryVendorString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
-    type QueryConfigProfiles = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
-    type QueryConfigEntrypoints =
+    pub(super) type Initialize = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
+    pub(super) type Terminate = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub(super) type QueryVendorString = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+    pub(super) type QueryConfigProfiles =
+        unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
+    pub(super) type QueryConfigEntrypoints =
         unsafe extern "C" fn(*mut c_void, c_int, *mut c_int, *mut c_int) -> c_int;
-    type GetConfigAttributes =
+    pub(super) type GetConfigAttributes =
         unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut VaConfigAttrib, c_int) -> c_int;
-    type QuerySurfaceAttributes =
+    pub(super) type QuerySurfaceAttributes =
         unsafe extern "C" fn(*mut c_void, u32, *mut VaSurfaceAttrib, *mut c_uint) -> c_int;
-    type CreateConfig = unsafe extern "C" fn(
+    pub(super) type CreateConfig = unsafe extern "C" fn(
         *mut c_void,
         c_int,
         c_int,
@@ -2082,8 +2172,8 @@ mod linux {
         c_int,
         *mut u32,
     ) -> c_int;
-    type DestroyConfig = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
-    type CreateSurfaces = unsafe extern "C" fn(
+    pub(super) type DestroyConfig = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
+    pub(super) type CreateSurfaces = unsafe extern "C" fn(
         *mut c_void,
         c_uint,
         c_uint,
@@ -2093,8 +2183,8 @@ mod linux {
         *mut VaSurfaceAttrib,
         c_uint,
     ) -> c_int;
-    type DestroySurfaces = unsafe extern "C" fn(*mut c_void, *mut u32, c_int) -> c_int;
-    type CreateContext = unsafe extern "C" fn(
+    pub(super) type DestroySurfaces = unsafe extern "C" fn(*mut c_void, *mut u32, c_int) -> c_int;
+    pub(super) type CreateContext = unsafe extern "C" fn(
         *mut c_void,
         u32,
         c_int,
@@ -2104,13 +2194,39 @@ mod linux {
         c_int,
         *mut u32,
     ) -> c_int;
-    type DestroyContext = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
-    type CreateBuffer =
+    pub(super) type DestroyContext = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
+    pub(super) type CreateBuffer =
         unsafe extern "C" fn(*mut c_void, u32, u32, c_uint, c_uint, *mut c_void, *mut u32) -> c_int;
-    type DestroyBuffer = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
-    type BeginPicture = unsafe extern "C" fn(*mut c_void, u32, u32) -> c_int;
-    type RenderPicture = unsafe extern "C" fn(*mut c_void, u32, *mut u32, c_int) -> c_int;
-    type EndPicture = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
+    pub(super) type DestroyBuffer = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
+    pub(super) type BeginPicture = unsafe extern "C" fn(*mut c_void, u32, u32) -> c_int;
+    pub(super) type RenderPicture =
+        unsafe extern "C" fn(*mut c_void, u32, *mut u32, c_int) -> c_int;
+    pub(super) type EndPicture = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
+
+    /// Copy-able VA entry-point dispatch table so tests can substitute a mock
+    /// without loading `libva.so.2`.
+    #[derive(Clone, Copy)]
+    pub(super) struct VaVtable {
+        pub(super) get_display_drm: GetDisplayDrm,
+        pub(super) initialize: Initialize,
+        pub(super) terminate: Terminate,
+        pub(super) query_vendor_string: QueryVendorString,
+        pub(super) query_config_profiles: QueryConfigProfiles,
+        pub(super) query_config_entrypoints: QueryConfigEntrypoints,
+        pub(super) get_config_attributes: GetConfigAttributes,
+        pub(super) query_surface_attributes: QuerySurfaceAttributes,
+        pub(super) create_config: CreateConfig,
+        pub(super) destroy_config: DestroyConfig,
+        pub(super) create_surfaces: CreateSurfaces,
+        pub(super) destroy_surfaces: DestroySurfaces,
+        pub(super) create_context: CreateContext,
+        pub(super) destroy_context: DestroyContext,
+        pub(super) create_buffer: CreateBuffer,
+        pub(super) destroy_buffer: DestroyBuffer,
+        pub(super) begin_picture: BeginPicture,
+        pub(super) render_picture: RenderPicture,
+        pub(super) end_picture: EndPicture,
+    }
 
     /// libva's entry points this session calls: the core symbols from
     /// `libva.so.2` (the same library `dmabuf::linux` loads for the FFmpeg
@@ -2120,26 +2236,7 @@ mod linux {
     /// `dmabuf::linux::Libva`'s `_library`), so no function pointer or display
     /// made through them can ever be unmapped under a live session.
     struct LibvaFns {
-        get_display_drm: GetDisplayDrm,
-        initialize: Initialize,
-        terminate: Terminate,
-        #[allow(dead_code)]
-        query_vendor_string: QueryVendorString,
-        query_config_profiles: QueryConfigProfiles,
-        query_config_entrypoints: QueryConfigEntrypoints,
-        get_config_attributes: GetConfigAttributes,
-        query_surface_attributes: QuerySurfaceAttributes,
-        create_config: CreateConfig,
-        destroy_config: DestroyConfig,
-        create_surfaces: CreateSurfaces,
-        destroy_surfaces: DestroySurfaces,
-        create_context: CreateContext,
-        destroy_context: DestroyContext,
-        create_buffer: CreateBuffer,
-        destroy_buffer: DestroyBuffer,
-        begin_picture: BeginPicture,
-        render_picture: RenderPicture,
-        end_picture: EndPicture,
+        vtable: VaVtable,
         _library: libloading::Library,
         /// `libva-drm.so.2` when it loaded (the usual split packaging);
         /// `None` on merged builds where core libva exported
@@ -2178,7 +2275,7 @@ mod linux {
         }
     }
 
-    fn libva_fns() -> Result<&'static LibvaFns> {
+    fn libva_fns() -> Result<&'static VaVtable> {
         static FNS: OnceLock<std::result::Result<LibvaFns, String>> = OnceLock::new();
         FNS.get_or_init(|| unsafe {
             // SAFETY: libva's exported functions, with their va.h signatures.
@@ -2206,36 +2303,39 @@ mod linux {
                 };
             }
             Ok(LibvaFns {
-                get_display_drm,
-                initialize: sym!(b"vaInitialize\0", Initialize),
-                terminate: sym!(b"vaTerminate\0", Terminate),
-                query_vendor_string: sym!(b"vaQueryVendorString\0", QueryVendorString),
-                query_config_profiles: sym!(b"vaQueryConfigProfiles\0", QueryConfigProfiles),
-                query_config_entrypoints: sym!(
-                    b"vaQueryConfigEntrypoints\0",
-                    QueryConfigEntrypoints
-                ),
-                get_config_attributes: sym!(b"vaGetConfigAttributes\0", GetConfigAttributes),
-                query_surface_attributes: sym!(
-                    b"vaQuerySurfaceAttributes\0",
-                    QuerySurfaceAttributes
-                ),
-                create_config: sym!(b"vaCreateConfig\0", CreateConfig),
-                destroy_config: sym!(b"vaDestroyConfig\0", DestroyConfig),
-                create_surfaces: sym!(b"vaCreateSurfaces\0", CreateSurfaces),
-                destroy_surfaces: sym!(b"vaDestroySurfaces\0", DestroySurfaces),
-                create_context: sym!(b"vaCreateContext\0", CreateContext),
-                destroy_context: sym!(b"vaDestroyContext\0", DestroyContext),
-                create_buffer: sym!(b"vaCreateBuffer\0", CreateBuffer),
-                destroy_buffer: sym!(b"vaDestroyBuffer\0", DestroyBuffer),
-                begin_picture: sym!(b"vaBeginPicture\0", BeginPicture),
-                render_picture: sym!(b"vaRenderPicture\0", RenderPicture),
-                end_picture: sym!(b"vaEndPicture\0", EndPicture),
+                vtable: VaVtable {
+                    get_display_drm,
+                    initialize: sym!(b"vaInitialize\0", Initialize),
+                    terminate: sym!(b"vaTerminate\0", Terminate),
+                    query_vendor_string: sym!(b"vaQueryVendorString\0", QueryVendorString),
+                    query_config_profiles: sym!(b"vaQueryConfigProfiles\0", QueryConfigProfiles),
+                    query_config_entrypoints: sym!(
+                        b"vaQueryConfigEntrypoints\0",
+                        QueryConfigEntrypoints
+                    ),
+                    get_config_attributes: sym!(b"vaGetConfigAttributes\0", GetConfigAttributes),
+                    query_surface_attributes: sym!(
+                        b"vaQuerySurfaceAttributes\0",
+                        QuerySurfaceAttributes
+                    ),
+                    create_config: sym!(b"vaCreateConfig\0", CreateConfig),
+                    destroy_config: sym!(b"vaDestroyConfig\0", DestroyConfig),
+                    create_surfaces: sym!(b"vaCreateSurfaces\0", CreateSurfaces),
+                    destroy_surfaces: sym!(b"vaDestroySurfaces\0", DestroySurfaces),
+                    create_context: sym!(b"vaCreateContext\0", CreateContext),
+                    destroy_context: sym!(b"vaDestroyContext\0", DestroyContext),
+                    create_buffer: sym!(b"vaCreateBuffer\0", CreateBuffer),
+                    destroy_buffer: sym!(b"vaDestroyBuffer\0", DestroyBuffer),
+                    begin_picture: sym!(b"vaBeginPicture\0", BeginPicture),
+                    render_picture: sym!(b"vaRenderPicture\0", RenderPicture),
+                    end_picture: sym!(b"vaEndPicture\0", EndPicture),
+                },
                 _library: library,
                 _drm_library: drm_library,
             })
         })
         .as_ref()
+        .map(|loaded| &loaded.vtable)
         .map_err(|e| VaapiDecodeError::Unsupported(e.clone()))
     }
 
@@ -2346,7 +2446,7 @@ mod linux {
     }
 
     fn probe_display(
-        fns: &'static LibvaFns,
+        fns: &'static VaVtable,
         display: *mut c_void,
         codec: Codec,
     ) -> Result<((), String)> {
@@ -2463,7 +2563,7 @@ mod linux {
     /// the coded size first), so this restores FFmpeg's exact call shape; the
     /// diagnostic line prints every argument so a rerun shows them.
     fn create_context_on(
-        fns: &LibvaFns,
+        fns: &VaVtable,
         display: *mut c_void,
         config: u32,
         surfaces: &[u32],
@@ -2515,7 +2615,7 @@ mod linux {
         path: String,
         generation: u64,
         params: VaSessionParams,
-        fns: &'static LibvaFns,
+        fns: &'static VaVtable,
         display: usize,
         config: u32,
         /// The live decode context id (recreated by `flush` under `io_lock`;
@@ -2541,7 +2641,7 @@ mod linux {
         }
 
         fn context_id(&self) -> u32 {
-            self.context.load(Ordering::Relaxed)
+            self.context.load(Ordering::Acquire)
         }
 
         /// Creates every buffer in `specs` ((type, data pointer, byte size)) on this
@@ -2715,6 +2815,91 @@ mod linux {
         pub lease: OutputLease,
     }
 
+    /// RAII guard for resources created during `Session::open_on_display`; destroys
+    /// them in reverse creation order if any later step returns early with an error.
+    struct OpenGuard {
+        fns: &'static VaVtable,
+        display: *mut c_void,
+        config: u32,
+        surfaces: Vec<u32>,
+        context: u32,
+        armed: bool,
+    }
+
+    impl OpenGuard {
+        fn new(fns: &'static VaVtable, display: *mut c_void) -> Self {
+            Self {
+                fns,
+                display,
+                config: 0,
+                surfaces: Vec::new(),
+                context: 0,
+                armed: true,
+            }
+        }
+
+        fn disarm(mut self) -> (u32, Vec<u32>, u32) {
+            self.armed = false;
+            (
+                self.config,
+                std::mem::take(&mut self.surfaces),
+                self.context,
+            )
+        }
+    }
+
+    impl Drop for OpenGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            // SAFETY: only handles recorded after their creation call succeeded are
+            // stored here; `display` remains open until `open` terminates it.
+            unsafe {
+                if self.context != 0 {
+                    (self.fns.destroy_context)(self.display, self.context);
+                }
+                if !self.surfaces.is_empty() {
+                    (self.fns.destroy_surfaces)(
+                        self.display,
+                        self.surfaces.as_mut_ptr(),
+                        self.surfaces.len() as c_int,
+                    );
+                }
+                if self.config != 0 {
+                    (self.fns.destroy_config)(self.display, self.config);
+                }
+            }
+        }
+    }
+
+    /// RAII bracket ensuring a successful `vaBeginPicture` always closes with
+    /// `vaEndPicture` even when `vaRenderPicture` returns an error.
+    struct PictureGuard {
+        fns: &'static VaVtable,
+        display: *mut c_void,
+        context: u32,
+        active: bool,
+    }
+
+    impl PictureGuard {
+        fn disarm(mut self) {
+            self.active = false;
+        }
+    }
+
+    impl Drop for PictureGuard {
+        fn drop(&mut self) {
+            if self.active {
+                // SAFETY: `vaBeginPicture` succeeded on this context and `vaEndPicture`
+                // has not been invoked yet; close the bracket before destroying buffers.
+                unsafe {
+                    (self.fns.end_picture)(self.display, self.context);
+                }
+            }
+        }
+    }
+
     /// A stateful VA-API decode session. Methods take `&self` (interior locking
     /// serializes the context), so one session can be shared between the decode
     /// thread and lease drops on the presenter thread.
@@ -2763,6 +2948,16 @@ mod linux {
             if display.is_null() {
                 return unsupported(format!("vaGetDisplayDRM({path}) returned no display"));
             }
+            Self::open_with_vtable(fns, display, file, path, params)
+        }
+
+        pub(super) fn open_with_vtable(
+            fns: &'static VaVtable,
+            display: *mut c_void,
+            file: std::fs::File,
+            path: &str,
+            params: VaSessionParams,
+        ) -> Result<Self> {
             let opened = Self::open_on_display(fns, display, file, path, params);
             if opened.is_err() {
                 // SAFETY: `display` was never handed out on the error path.
@@ -2772,7 +2967,7 @@ mod linux {
         }
 
         fn open_on_display(
-            fns: &'static LibvaFns,
+            fns: &'static VaVtable,
             display: *mut c_void,
             file: std::fs::File,
             path: &str,
@@ -2881,6 +3076,7 @@ mod linux {
                     params.coded_height
                 ));
             }
+            let mut guard = OpenGuard::new(fns, display);
             let mut config = 0u32;
             // SAFETY: `config_attribs` is live for the call; `config` receives
             // the id. The attribs carry the `vaGetConfigAttributes`-offered
@@ -2904,6 +3100,7 @@ mod linux {
                 },
                 "vaCreateConfig",
             )?;
+            guard.config = config;
             // Surface memory: ask what the just-created config supports (the
             // FFmpeg hwcontext sequence: config first, then attrib query — a
             // bare display/profile query is not enough), and require an
@@ -2927,8 +3124,6 @@ mod linux {
                 let count = (num as usize).min(surface_attribs.len());
                 let supported = surface_mem_type_mask(&surface_attribs[..count]);
                 if pick_surface_mem_type(supported).is_none() {
-                    // SAFETY: `config` is live and being abandoned on this error path.
-                    unsafe { (fns.destroy_config)(display, config) };
                     return unsupported(format!(
                         "VA-API on {path} ({vendor}) offers no exportable surface memory (attribs {count}, mem-type mask {supported:#x})"
                     ));
@@ -2953,45 +3148,27 @@ mod linux {
             let num_attribs = surface_attribs.len() as c_uint;
             // SAFETY: `config`'s display; `surfaces` sized for the request;
             // `surface_attribs` is live for the call and never empty.
-            let created = unsafe {
-                (fns.create_surfaces)(
-                    display,
-                    VA_RT_FORMAT_YUV420,
-                    params.coded_width,
-                    params.coded_height,
-                    surfaces.as_mut_ptr(),
-                    count as c_uint,
-                    surface_attribs.as_mut_ptr(),
-                    num_attribs,
-                )
-            };
-            if created != 0 {
-                // SAFETY: `config` is live and being abandoned on this error
-                // path; any surfaces the driver filled are destroyed first
-                // (`open` terminates the display after this returns Err). No
-                // context exists yet.
+            // Surfaces are recorded in `guard` only on success so a failed call
+            // never feeds uncreated zero IDs to `vaDestroySurfaces`.
+            check(
                 unsafe {
-                    (fns.destroy_surfaces)(display, surfaces.as_mut_ptr(), surfaces.len() as c_int);
-                    (fns.destroy_config)(display, config);
-                };
-                return Err(VaapiDecodeError::Va(created, "vaCreateSurfaces"));
-            }
-            let context = match create_context_on(fns, display, config, &surfaces, &params) {
-                Ok(context) => context,
-                Err(error) => {
-                    // SAFETY: `surfaces`/`config` are live and being abandoned
-                    // here; `open` terminates the display after this Err.
-                    unsafe {
-                        (fns.destroy_surfaces)(
-                            display,
-                            surfaces.as_mut_ptr(),
-                            surfaces.len() as c_int,
-                        );
-                        (fns.destroy_config)(display, config);
-                    }
-                    return Err(error);
-                }
-            };
+                    (fns.create_surfaces)(
+                        display,
+                        VA_RT_FORMAT_YUV420,
+                        params.coded_width,
+                        params.coded_height,
+                        surfaces.as_mut_ptr(),
+                        count as c_uint,
+                        surface_attribs.as_mut_ptr(),
+                        num_attribs,
+                    )
+                },
+                "vaCreateSurfaces",
+            )?;
+            guard.surfaces = surfaces;
+            let context = create_context_on(fns, display, config, &guard.surfaces, &params)?;
+            guard.context = context;
+            let (config, surfaces, context) = guard.disarm();
             let dpb = (params.codec == Codec::H264).then(|| H264Dpb::new(&params));
             Ok(Arc::new(Inner {
                 _file: file,
@@ -3042,12 +3219,18 @@ mod linux {
                 .io_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // SAFETY: the context is this session's; destroying it is the flush contract.
-            unsafe {
-                check(
-                    (self.inner.fns.destroy_context)(self.inner.display(), self.inner.context_id()),
-                    "vaDestroyContext",
-                )?;
+            let old_context = self.inner.context_id();
+            if old_context != 0 {
+                // SAFETY: the context is this session's; destroying it is the flush contract.
+                unsafe {
+                    check(
+                        (self.inner.fns.destroy_context)(self.inner.display(), old_context),
+                        "vaDestroyContext",
+                    )?;
+                }
+                // Clear immediately so Drop (or a retry) never double-destroys if
+                // `create_context_on` fails below.
+                self.inner.context.store(0, Ordering::Release);
             }
             let context = create_context_on(
                 self.inner.fns,
@@ -3056,7 +3239,7 @@ mod linux {
                 &self.inner.surfaces,
                 &self.inner.params,
             )?;
-            self.inner.context.store(context, Ordering::Relaxed);
+            self.inner.context.store(context, Ordering::Release);
             let mut state = self
                 .inner
                 .state
@@ -3090,12 +3273,21 @@ mod linux {
         fn render_buffers(&self, target: u32, buffers: &[u32]) -> Result<()> {
             let inner = &self.inner;
             let context = inner.context_id();
+            if context == 0 {
+                return bad_params("VA-API decode context is unavailable after a failed flush");
+            }
             // SAFETY: context/target are this session's; buffers were just created.
             unsafe {
                 check(
                     (inner.fns.begin_picture)(inner.display(), context, target),
                     "vaBeginPicture",
                 )?;
+                let pic_guard = PictureGuard {
+                    fns: inner.fns,
+                    display: inner.display(),
+                    context,
+                    active: true,
+                };
                 for buffer in buffers {
                     check(
                         (inner.fns.render_picture)(
@@ -3107,6 +3299,7 @@ mod linux {
                         "vaRenderPicture",
                     )?;
                 }
+                pic_guard.disarm();
                 check(
                     (inner.fns.end_picture)(inner.display(), context),
                     "vaEndPicture",
@@ -3131,6 +3324,9 @@ mod linux {
                 .io_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.inner.context_id() == 0 {
+                return bad_params("VA-API decode context is unavailable after a failed flush");
+            }
             let H264Picture {
                 target,
                 curr,
@@ -3213,6 +3409,9 @@ mod linux {
                 .io_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.inner.context_id() == 0 {
+                return bad_params("VA-API decode context is unavailable after a failed flush");
+            }
             let HevcPicture {
                 target,
                 refs,
@@ -3943,10 +4142,14 @@ mod tests {
         );
         assert_eq!(pic.reference_frames[0].flags, VA_PICTURE_HEVC_INVALID);
         let iq = build_hevc_iq_matrix(&info).unwrap();
+        let default_lists;
         let lists = if info.params.pps_scaling_list_data_present_flag {
             &info.params.pps_scaling_lists
-        } else {
+        } else if info.params.scaling_list_data_present_flag {
             &info.params.scaling_lists
+        } else {
+            default_lists = hevc_default_scaling_lists();
+            &default_lists
         };
         assert_eq!(iq.scaling_list_4x4, lists.scaling_list_4x4);
         assert_eq!(iq.scaling_list_16x16, lists.scaling_list_16x16);
@@ -3998,6 +4201,7 @@ mod tests {
             .expect("first AU parses");
         let mut info = info;
         info.params.pps_scaling_list_data_present_flag = false;
+        info.params.scaling_list_data_present_flag = true;
         info.params.scaling_lists.scaling_list_32x32[1] = [7; 64];
         info.params.scaling_lists.scaling_list_32x32[3] = [9; 64];
         info.params.scaling_lists.scaling_list_dc_coef_minus8_32x32 = [0, 5, 0, 8, 0, 0];
@@ -4263,6 +4467,226 @@ mod tests {
         }
         assert!(n0 <= 15 && n1 <= 15);
     }
+
+    #[test]
+    fn h264_dpb_prepare_applies_rplm_and_slot_based_ltr_frame_idx() {
+        use crate::native_decode::types::{MmcoOp, RefPicListModification};
+        let clip = crate::mp4::read(H264_CLIP).unwrap();
+        let mut parser = crate::native_decode::Parser::new();
+        let first = parser
+            .parse_access_unit(Codec::H264, &clip.samples[0])
+            .unwrap();
+        let mut params = VaSessionParams::h264(&first.params).unwrap();
+        params.max_num_ref_frames = 4;
+        let mut dpb = H264Dpb::new(&params);
+        let mut pool = SurfacePool::new(params.surface_count());
+        let surfaces = [10, 11, 12, 13, 14, 15];
+
+        // Frame 0: IDR with long_term_reference_flag = true -> LT0, frame_idx = 0 (not info.frame_num!).
+        let mut idr = first.clone();
+        idr.frame_num = 5;
+        idr.poc = 0;
+        idr.ref_marking.long_term_reference_flag = true;
+        let p0 = dpb.prepare(&pool, &surfaces, &idr).unwrap();
+        assert_eq!(p0.curr.flags, VA_PICTURE_H264_LONG_TERM_REFERENCE);
+        assert_eq!(
+            p0.curr.frame_idx, 0,
+            "IDR with long_term_reference_flag must report long_term_frame_idx 0"
+        );
+
+        // Frame 1: non-reference frame sharing frame_num = 5 must NOT inherit LT flags.
+        let mut non_ref = first.clone();
+        non_ref.is_idr = false;
+        non_ref.is_reference = false;
+        non_ref.nal_ref_idc = 0;
+        non_ref.frame_num = 5;
+        non_ref.poc = 2;
+        non_ref.slice_type = SliceKind::P;
+        let p1 = dpb.prepare(&pool, &surfaces, &non_ref).unwrap();
+        assert_eq!(p1.curr.flags, 0);
+        assert_eq!(p1.curr.frame_idx, 5);
+
+        // Frame 2: short-term reference frame_num = 1, poc = 4.
+        let mut st = first.clone();
+        st.is_idr = false;
+        st.frame_num = 1;
+        st.poc = 4;
+        st.slice_type = SliceKind::P;
+        let p2 = dpb.prepare(&pool, &surfaces, &st).unwrap();
+        assert_eq!(p2.curr.flags, VA_PICTURE_H264_SHORT_TERM_REFERENCE);
+        assert_eq!(p2.curr.frame_idx, 1);
+
+        // Frame 3: P-slice with num_ref_idx_l0_active = 1 and RPLM selecting LT0 (p0.curr.surface).
+        // Without RPLM, default list0 would contain [p2.curr] (frame_num = 1).
+        let mut rfi = first.clone();
+        rfi.is_idr = false;
+        rfi.frame_num = 2;
+        rfi.poc = 6;
+        rfi.slice_type = SliceKind::P;
+        rfi.num_ref_idx_l0_active = 1;
+        rfi.ref_list_modification_l0 = vec![
+            RefPicListModification {
+                modification_of_pic_nums_idc: 2,
+                abs_diff_pic_num_minus1: 0,
+                long_term_pic_num: 0,
+            },
+            RefPicListModification {
+                modification_of_pic_nums_idc: 3,
+                abs_diff_pic_num_minus1: 0,
+                long_term_pic_num: 0,
+            },
+        ];
+        let p3 = dpb.prepare(&pool, &surfaces, &rfi).unwrap();
+        assert_eq!(p3.list0.len(), 1);
+        assert_eq!(
+            p3.list0[0].surface, p0.curr.surface,
+            "RPLM idc=2 must place LT0 into RefPicList0[0]"
+        );
+        assert_eq!(p3.list0[0].frame_idx, 0);
+        assert_eq!(p3.list0[0].flags, VA_PICTURE_H264_LONG_TERM_REFERENCE);
+        let slice_params = build_h264_slice_params(&rfi, 0, &p3.list0, &p3.list1, 4, 100).unwrap();
+        assert_eq!(slice_params.ref_pic_list0[0].picture_id, p0.curr.surface);
+        assert_eq!(slice_params.ref_pic_list0[0].frame_idx, 0);
+        assert_eq!(
+            slice_params.ref_pic_list0[0].flags,
+            VA_PICTURE_H264_LONG_TERM_REFERENCE
+        );
+
+        // Frame 4: MMCO op 5 + op 4 + op 6 (LT2) with coded frame_num = 9 (resets slot.frame_num = 0).
+        // Slot-based lookup still sees LT2 and sets curr.frame_idx = 2.
+        let mut op5_op6 = first;
+        op5_op6.is_idr = false;
+        op5_op6.frame_num = 9;
+        op5_op6.poc = 12;
+        op5_op6.slice_type = SliceKind::P;
+        op5_op6.ref_marking.adaptive = true;
+        op5_op6.ref_marking.ops = vec![
+            MmcoOp {
+                operation: 5,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 0,
+                max_long_term_frame_idx_plus1: 0,
+            },
+            MmcoOp {
+                operation: 4,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 0,
+                max_long_term_frame_idx_plus1: 3,
+            },
+            MmcoOp {
+                operation: 6,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 2,
+                max_long_term_frame_idx_plus1: 0,
+            },
+        ];
+        pool.acquire_lease(p3.target);
+        let p4 = dpb.prepare(&pool, &surfaces, &op5_op6).unwrap();
+        assert_eq!(p4.curr.flags, VA_PICTURE_H264_LONG_TERM_REFERENCE);
+        assert_eq!(p4.curr.frame_idx, 2);
+        pool.release_lease(p3.target);
+    }
+
+    #[test]
+    fn hevc_iq_matrix_uses_table_defaults_when_scaling_lists_absent() {
+        let clip = crate::mp4::read(HEVC_CLIP).expect("bundled HEVC clip");
+        let mut parser = crate::native_decode::HevcParser::new();
+        let mut info = parser
+            .parse_access_unit(&clip.samples[0])
+            .expect("first AU parses");
+        info.params.scaling_list_enabled_flag = true;
+        info.params.scaling_list_data_present_flag = false;
+        info.params.scaling_lists = Default::default();
+        info.params.pps_scaling_list_data_present_flag = false;
+        info.params.pps_scaling_lists = Default::default();
+
+        let iq = build_hevc_iq_matrix(&info).unwrap();
+        assert_eq!(iq.scaling_list_4x4, [[16; 16]; 6]);
+        assert_eq!(iq.scaling_list_8x8[0], HEVC_DEFAULT_SCALING_LIST_INTRA);
+        assert_eq!(iq.scaling_list_8x8[3], HEVC_DEFAULT_SCALING_LIST_INTER);
+        assert_eq!(iq.scaling_list_16x16[0], HEVC_DEFAULT_SCALING_LIST_INTRA);
+        assert_eq!(iq.scaling_list_16x16[5], HEVC_DEFAULT_SCALING_LIST_INTER);
+        assert_eq!(iq.scaling_list_32x32[0], HEVC_DEFAULT_SCALING_LIST_INTRA);
+        assert_eq!(iq.scaling_list_32x32[1], HEVC_DEFAULT_SCALING_LIST_INTER);
+        assert_eq!(iq.scaling_list_dc_16x16, [16; 6]);
+        assert_eq!(iq.scaling_list_dc_32x32, [16; 2]);
+    }
+
+    #[test]
+    fn hevc_ref_list_indices_build_gpb_l1_bidirectional_and_modified_lists() {
+        let clip = crate::mp4::read(HEVC_CLIP).expect("bundled HEVC clip");
+        let mut parser = crate::native_decode::HevcParser::new();
+        let _ = parser
+            .parse_access_unit(&clip.samples[0])
+            .expect("first AU parses");
+        let mut info = parser
+            .parse_access_unit(&clip.samples[1])
+            .expect("second AU parses");
+
+        // 1) GPB / low-delay B frame: StCurrAfter empty, StCurrBefore has [8, 6], LtCurr has [0].
+        // Refs in slot order: [0 (POC 0), 1 (POC 6), 2 (POC 8)].
+        info.slice_type = SliceKind::B;
+        info.poc = 10;
+        info.num_ref_idx_l0_active_minus1 = 2;
+        info.num_ref_idx_l1_active_minus1 = 2;
+        info.short_term_ref_pic_set = Default::default();
+        info.short_term_ref_pic_set.delta_poc_s0 = vec![-2, -4];
+        info.short_term_ref_pic_set.used_by_curr_pic_s0 = vec![true, true];
+        info.short_term_ref_poc_deltas = vec![-2, -4];
+        info.num_long_term_sps = 0;
+        info.num_long_term_pics = 1;
+        info.used_by_curr_pic_lt = vec![true];
+        info.ref_pic_list_modification = Default::default();
+        let refs = [0, 6, 8];
+        let lt = [Some(0)];
+        let (l0, n0, l1, n1) = hevc_ref_list_indices(&info, &refs, &lt);
+        assert_eq!(
+            &l0[..n0],
+            &[2, 1, 0],
+            "L0: StCurrBefore, StCurrAfter, LtCurr"
+        );
+        assert_eq!(
+            &l1[..n1],
+            &[2, 1, 0],
+            "GPB L1 must include StCurrBefore and LtCurr (not all-0xFF)"
+        );
+
+        // 2) Bidirectional B frame with both StCurrBefore [8] and StCurrAfter [12] and LtCurr [0]:
+        // L0 = [8 (2), 12 (3), 0 (0)], L1 = [12 (3), 8 (2), 0 (0)].
+        let refs_bi = [0, 6, 8, 12];
+        info.short_term_ref_pic_set.delta_poc_s0 = vec![-2];
+        info.short_term_ref_pic_set.used_by_curr_pic_s0 = vec![true];
+        info.short_term_ref_pic_set.delta_poc_s1 = vec![2];
+        info.short_term_ref_pic_set.used_by_curr_pic_s1 = vec![true];
+        info.short_term_ref_poc_deltas = vec![-2, 2];
+        let (l0, n0, l1, n1) = hevc_ref_list_indices(&info, &refs_bi, &lt);
+        assert_eq!(&l0[..n0], &[2, 3, 0]);
+        assert_eq!(&l1[..n1], &[3, 2, 0]);
+
+        // 3) HEVC ref_pic_list_modification reordering L0=[LtCurr(2), StCurrAfter(1)] and L1=[StCurrBefore(1), LtCurr(2)].
+        info.num_ref_idx_l0_active_minus1 = 1;
+        info.num_ref_idx_l1_active_minus1 = 1;
+        info.ref_pic_list_modification
+            .ref_pic_list_modification_flag_l0 = true;
+        info.ref_pic_list_modification.list_entry_l0 = vec![2, 1];
+        info.ref_pic_list_modification
+            .ref_pic_list_modification_flag_l1 = true;
+        info.ref_pic_list_modification.list_entry_l1 = vec![1, 2];
+        let (l0, n0, l1, n1) = hevc_ref_list_indices(&info, &refs_bi, &lt);
+        assert_eq!(&l0[..n0], &[0, 3]);
+        assert_eq!(&l1[..n1], &[2, 0]);
+
+        // 4) P-slice includes StCurrAfter in L0 if used and leaves L1 empty even when l1_active > 0.
+        info.slice_type = SliceKind::P;
+        info.ref_pic_list_modification = Default::default();
+        info.num_ref_idx_l0_active_minus1 = 2;
+        let (l0, n0, _l1, n1) = hevc_ref_list_indices(&info, &refs_bi, &lt);
+        assert_eq!(&l0[..n0], &[2, 3, 0]);
+        assert_eq!(n1, 0);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -4442,5 +4866,458 @@ mod linux_gpu_tests {
         let descriptor = decoded.lease.descriptor().expect("surface exports");
         crate::dmabuf::check_nv12_layers(descriptor).expect("NV12 separate layers");
         assert_eq!(descriptor.width, 1920);
+    }
+
+    mod mock_va {
+        use super::super::linux::VaVtable;
+        use super::*;
+        use std::cell::RefCell;
+        use std::ffi::{c_char, c_int, c_uint, c_void};
+
+        #[derive(Default)]
+        pub struct MockState {
+            pub fail_query_surface_attribs: bool,
+            pub fail_create_surfaces: bool,
+            pub fail_create_context_on_call: usize,
+            pub fail_render_picture: bool,
+            pub create_config_calls: usize,
+            pub destroy_config_ids: Vec<u32>,
+            pub create_surfaces_calls: usize,
+            pub destroy_surfaces_calls: Vec<Vec<u32>>,
+            pub create_context_calls: usize,
+            pub destroy_context_ids: Vec<u32>,
+            pub destroy_buffer_ids: Vec<u32>,
+            pub begin_picture_calls: usize,
+            pub end_picture_calls: usize,
+            pub terminate_calls: usize,
+            pub events: Vec<&'static str>,
+            next_id: u32,
+        }
+
+        thread_local! {
+            static STATE: RefCell<MockState> = RefCell::new(MockState::default());
+        }
+
+        pub fn reset(configure: impl FnOnce(&mut MockState)) {
+            STATE.with(|cell| {
+                let mut s = MockState::default();
+                configure(&mut s);
+                *cell.borrow_mut() = s;
+            });
+        }
+
+        pub fn snapshot() -> MockState {
+            STATE.with(|cell| {
+                let s = cell.borrow();
+                MockState {
+                    fail_query_surface_attribs: s.fail_query_surface_attribs,
+                    fail_create_surfaces: s.fail_create_surfaces,
+                    fail_create_context_on_call: s.fail_create_context_on_call,
+                    fail_render_picture: s.fail_render_picture,
+                    create_config_calls: s.create_config_calls,
+                    destroy_config_ids: s.destroy_config_ids.clone(),
+                    create_surfaces_calls: s.create_surfaces_calls,
+                    destroy_surfaces_calls: s.destroy_surfaces_calls.clone(),
+                    create_context_calls: s.create_context_calls,
+                    destroy_context_ids: s.destroy_context_ids.clone(),
+                    destroy_buffer_ids: s.destroy_buffer_ids.clone(),
+                    begin_picture_calls: s.begin_picture_calls,
+                    end_picture_calls: s.end_picture_calls,
+                    terminate_calls: s.terminate_calls,
+                    events: s.events.clone(),
+                    next_id: s.next_id,
+                }
+            })
+        }
+
+        fn next_id() -> u32 {
+            STATE.with(|cell| {
+                let mut s = cell.borrow_mut();
+                s.next_id += 1;
+                s.next_id
+            })
+        }
+
+        unsafe extern "C" fn get_display_drm(_fd: c_int) -> *mut c_void {
+            std::ptr::dangling_mut::<c_void>()
+        }
+
+        unsafe extern "C" fn initialize(
+            _display: *mut c_void,
+            major: *mut c_int,
+            minor: *mut c_int,
+        ) -> c_int {
+            unsafe {
+                *major = 1;
+                *minor = 22;
+            }
+            0
+        }
+
+        unsafe extern "C" fn terminate(_display: *mut c_void) -> c_int {
+            STATE.with(|cell| cell.borrow_mut().terminate_calls += 1);
+            0
+        }
+
+        unsafe extern "C" fn query_vendor_string(_display: *mut c_void) -> *const c_char {
+            c"mock-vaapi".as_ptr()
+        }
+
+        unsafe extern "C" fn query_config_profiles(
+            _display: *mut c_void,
+            profiles: *mut c_int,
+            num: *mut c_int,
+        ) -> c_int {
+            unsafe {
+                *profiles.add(0) = VA_PROFILE_H264_HIGH;
+                *profiles.add(1) = VA_PROFILE_HEVC_MAIN;
+                *num = 2;
+            }
+            0
+        }
+
+        unsafe extern "C" fn query_config_entrypoints(
+            _display: *mut c_void,
+            _profile: c_int,
+            entrypoints: *mut c_int,
+            num: *mut c_int,
+        ) -> c_int {
+            unsafe {
+                *entrypoints.add(0) = VA_ENTRYPOINT_VLD;
+                *num = 1;
+            }
+            0
+        }
+
+        unsafe extern "C" fn get_config_attributes(
+            _display: *mut c_void,
+            _profile: c_int,
+            _entrypoint: c_int,
+            attribs: *mut VaConfigAttrib,
+            num: c_int,
+        ) -> c_int {
+            for i in 0..num.max(0) as usize {
+                unsafe {
+                    let a = &mut *attribs.add(i);
+                    match a.attrib_type {
+                        VA_CONFIG_ATTRIB_RT_FORMAT => a.value = VA_RT_FORMAT_YUV420,
+                        VA_CONFIG_ATTRIB_MAX_PICTURE_WIDTH => a.value = 4096,
+                        VA_CONFIG_ATTRIB_MAX_PICTURE_HEIGHT => a.value = 4096,
+                        _ => {}
+                    }
+                }
+            }
+            0
+        }
+
+        unsafe extern "C" fn query_surface_attributes(
+            _display: *mut c_void,
+            _config: u32,
+            attribs: *mut VaSurfaceAttrib,
+            num: *mut c_uint,
+        ) -> c_int {
+            let fail = STATE.with(|cell| cell.borrow().fail_query_surface_attribs);
+            if fail {
+                return -1;
+            }
+            unsafe {
+                *attribs.add(0) = VaSurfaceAttrib {
+                    attrib_type: VA_SURFACE_ATTRIB_MEMORY_TYPE,
+                    flags: VA_SURFACE_ATTRIB_SETTABLE,
+                    value: VaGenericValue::integer(VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 as i32),
+                };
+                *num = 1;
+            }
+            0
+        }
+
+        unsafe extern "C" fn create_config(
+            _display: *mut c_void,
+            _profile: c_int,
+            _entrypoint: c_int,
+            _attribs: *mut VaConfigAttrib,
+            _num: c_int,
+            config: *mut u32,
+        ) -> c_int {
+            let id = next_id();
+            STATE.with(|cell| cell.borrow_mut().create_config_calls += 1);
+            unsafe { *config = id };
+            0
+        }
+
+        unsafe extern "C" fn destroy_config(_display: *mut c_void, config: u32) -> c_int {
+            STATE.with(|cell| cell.borrow_mut().destroy_config_ids.push(config));
+            0
+        }
+
+        unsafe extern "C" fn create_surfaces(
+            _display: *mut c_void,
+            _format: c_uint,
+            _w: c_uint,
+            _h: c_uint,
+            surfaces: *mut u32,
+            count: c_uint,
+            _attribs: *mut VaSurfaceAttrib,
+            _num_attribs: c_uint,
+        ) -> c_int {
+            let fail = STATE.with(|cell| {
+                let mut s = cell.borrow_mut();
+                s.create_surfaces_calls += 1;
+                s.fail_create_surfaces
+            });
+            if fail {
+                return -2;
+            }
+            for i in 0..count as usize {
+                let id = next_id();
+                unsafe { *surfaces.add(i) = id };
+            }
+            0
+        }
+
+        unsafe extern "C" fn destroy_surfaces(
+            _display: *mut c_void,
+            surfaces: *mut u32,
+            count: c_int,
+        ) -> c_int {
+            let ids =
+                unsafe { std::slice::from_raw_parts(surfaces, count.max(0) as usize) }.to_vec();
+            STATE.with(|cell| cell.borrow_mut().destroy_surfaces_calls.push(ids));
+            0
+        }
+
+        unsafe extern "C" fn create_context(
+            _display: *mut c_void,
+            _config: u32,
+            _w: c_int,
+            _h: c_int,
+            _flags: c_int,
+            _targets: *mut u32,
+            _num_targets: c_int,
+            context: *mut u32,
+        ) -> c_int {
+            let fail = STATE.with(|cell| {
+                let mut s = cell.borrow_mut();
+                s.create_context_calls += 1;
+                s.fail_create_context_on_call == s.create_context_calls
+            });
+            if fail {
+                return -3;
+            }
+            let id = next_id();
+            unsafe { *context = id };
+            0
+        }
+
+        unsafe extern "C" fn destroy_context(_display: *mut c_void, context: u32) -> c_int {
+            STATE.with(|cell| cell.borrow_mut().destroy_context_ids.push(context));
+            0
+        }
+
+        unsafe extern "C" fn create_buffer(
+            _display: *mut c_void,
+            _context: u32,
+            _kind: u32,
+            _size: c_uint,
+            _num: c_uint,
+            _data: *mut c_void,
+            buf: *mut u32,
+        ) -> c_int {
+            let id = next_id();
+            unsafe { *buf = id };
+            0
+        }
+
+        unsafe extern "C" fn destroy_buffer(_display: *mut c_void, buf: u32) -> c_int {
+            STATE.with(|cell| {
+                let mut s = cell.borrow_mut();
+                s.destroy_buffer_ids.push(buf);
+                s.events.push("destroy_buffer");
+            });
+            0
+        }
+
+        unsafe extern "C" fn begin_picture(
+            _display: *mut c_void,
+            _ctx: u32,
+            _target: u32,
+        ) -> c_int {
+            STATE.with(|cell| {
+                let mut s = cell.borrow_mut();
+                s.begin_picture_calls += 1;
+                s.events.push("begin_picture");
+            });
+            0
+        }
+
+        unsafe extern "C" fn render_picture(
+            _display: *mut c_void,
+            _ctx: u32,
+            _bufs: *mut u32,
+            _num: c_int,
+        ) -> c_int {
+            let fail = STATE.with(|cell| cell.borrow().fail_render_picture);
+            if fail { -4 } else { 0 }
+        }
+
+        unsafe extern "C" fn end_picture(_display: *mut c_void, _ctx: u32) -> c_int {
+            STATE.with(|cell| {
+                let mut s = cell.borrow_mut();
+                s.end_picture_calls += 1;
+                s.events.push("end_picture");
+            });
+            0
+        }
+
+        pub static VTABLE: VaVtable = VaVtable {
+            get_display_drm,
+            initialize,
+            terminate,
+            query_vendor_string,
+            query_config_profiles,
+            query_config_entrypoints,
+            get_config_attributes,
+            query_surface_attributes,
+            create_config,
+            destroy_config,
+            create_surfaces,
+            destroy_surfaces,
+            create_context,
+            destroy_context,
+            create_buffer,
+            destroy_buffer,
+            begin_picture,
+            render_picture,
+            end_picture,
+        };
+    }
+
+    fn mock_h264_session_params() -> (VaSessionParams, Vec<u8>, PictureInfo) {
+        let clip = crate::mp4::read(crate::latency_bench::H264_CLIP).unwrap();
+        let mut parser = crate::native_decode::Parser::new();
+        let au = clip.samples[0].clone();
+        let info = parser.parse_access_unit(Codec::H264, &au).unwrap();
+        let params = VaSessionParams::h264(&info.params).unwrap();
+        (params, au, info)
+    }
+
+    #[test]
+    fn open_cleans_up_config_and_skips_destroy_surfaces_on_error() {
+        let (params, _, _) = mock_h264_session_params();
+        let dummy_display = 0x1234usize as *mut std::ffi::c_void;
+
+        // 1) vaQuerySurfaceAttributes failure destroys config and terminates display.
+        mock_va::reset(|s| s.fail_query_surface_attribs = true);
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let err =
+            VaapiSession::open_with_vtable(&mock_va::VTABLE, dummy_display, file, "mock", params)
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            VaapiDecodeError::Va(-1, "vaQuerySurfaceAttributes")
+        ));
+        let st = mock_va::snapshot();
+        assert_eq!(st.create_config_calls, 1);
+        assert_eq!(st.destroy_config_ids, vec![1], "VAConfigID must not leak");
+        assert_eq!(st.destroy_surfaces_calls.len(), 0);
+        assert_eq!(st.terminate_calls, 1);
+
+        // 2) vaCreateSurfaces failure destroys config and does NOT call vaDestroySurfaces on zeros.
+        mock_va::reset(|s| s.fail_create_surfaces = true);
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let err =
+            VaapiSession::open_with_vtable(&mock_va::VTABLE, dummy_display, file, "mock", params)
+                .unwrap_err();
+        assert!(matches!(err, VaapiDecodeError::Va(-2, "vaCreateSurfaces")));
+        let st = mock_va::snapshot();
+        assert_eq!(st.destroy_config_ids, vec![1]);
+        assert!(
+            st.destroy_surfaces_calls.is_empty(),
+            "vaDestroySurfaces must not be called on zeroed array when vaCreateSurfaces failed"
+        );
+        assert_eq!(st.terminate_calls, 1);
+
+        // 3) vaCreateContext failure destroys created surfaces and config.
+        mock_va::reset(|s| s.fail_create_context_on_call = 1);
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let err =
+            VaapiSession::open_with_vtable(&mock_va::VTABLE, dummy_display, file, "mock", params)
+                .unwrap_err();
+        assert!(matches!(err, VaapiDecodeError::Va(-3, "vaCreateContext")));
+        let st = mock_va::snapshot();
+        assert_eq!(st.destroy_surfaces_calls.len(), 1);
+        assert_eq!(st.destroy_surfaces_calls[0].len(), params.surface_count());
+        assert_eq!(st.destroy_config_ids, vec![1]);
+        assert_eq!(st.terminate_calls, 1);
+    }
+
+    #[test]
+    fn flush_failure_zeroes_context_and_never_double_destroys_on_drop() {
+        let (params, au, info) = mock_h264_session_params();
+        let dummy_display = 0x1234usize as *mut std::ffi::c_void;
+        // Fail the second vaCreateContext (inside flush).
+        mock_va::reset(|s| s.fail_create_context_on_call = 2);
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let session =
+            VaapiSession::open_with_vtable(&mock_va::VTABLE, dummy_display, file, "mock", params)
+                .unwrap();
+
+        let err = session.flush().unwrap_err();
+        assert!(matches!(err, VaapiDecodeError::Va(-3, "vaCreateContext")));
+        // Subsequent decode refuses cleanly while context is 0 instead of passing 0 to libva.
+        assert!(matches!(
+            session.decode_h264(&au, &info),
+            Err(VaapiDecodeError::BadParams(_))
+        ));
+        drop(session);
+
+        let st = mock_va::snapshot();
+        assert_eq!(
+            st.destroy_context_ids.len(),
+            1,
+            "destroyed context must not be double-destroyed in Drop: {:?}",
+            st.destroy_context_ids
+        );
+        assert_eq!(st.destroy_surfaces_calls.len(), 1);
+        assert_eq!(st.destroy_config_ids.len(), 1);
+        assert_eq!(st.terminate_calls, 1);
+    }
+
+    #[test]
+    fn render_picture_failure_still_calls_end_picture_before_destroying_buffers() {
+        let (params, au, info) = mock_h264_session_params();
+        let dummy_display = 0x1234usize as *mut std::ffi::c_void;
+        mock_va::reset(|s| s.fail_render_picture = true);
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let session =
+            VaapiSession::open_with_vtable(&mock_va::VTABLE, dummy_display, file, "mock", params)
+                .unwrap();
+
+        let err = session.decode_h264(&au, &info).unwrap_err();
+        assert!(matches!(err, VaapiDecodeError::Va(-4, "vaRenderPicture")));
+        drop(session);
+
+        let st = mock_va::snapshot();
+        assert_eq!(st.begin_picture_calls, 1);
+        assert_eq!(
+            st.end_picture_calls, 1,
+            "vaBeginPicture must always pair with vaEndPicture on vaRenderPicture failure"
+        );
+        assert!(!st.destroy_buffer_ids.is_empty());
+        let end_pos = st
+            .events
+            .iter()
+            .position(|&e| e == "end_picture")
+            .expect("end_picture event");
+        let first_destroy_pos = st
+            .events
+            .iter()
+            .position(|&e| e == "destroy_buffer")
+            .expect("destroy_buffer event");
+        assert!(
+            end_pos < first_destroy_pos,
+            "vaEndPicture must run before vaDestroyBuffer: {:?}",
+            st.events
+        );
     }
 }
