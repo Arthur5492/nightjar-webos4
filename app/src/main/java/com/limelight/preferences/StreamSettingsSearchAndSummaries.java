@@ -41,6 +41,9 @@ final class StreamSettingsSearchAndSummaries {
         StreamSettings activity = (StreamSettings) fragment.getActivity();
         PreferenceScreen screen = fragment.getPreferenceManager().createPreferenceScreen(activity);
         String query = activity.searchQuery;
+        if (!query.isEmpty()) {
+            fragment.prepareSearchSummaries();
+        }
         String section = StreamSettings.normalizeSection(
                 fragment.getArguments() == null ? null : fragment.getArguments().getString(StreamSettingsFragment.ARG_SECTION));
         String[] categories = section == null ? null : StreamSettings.SECTIONS.get(section);
@@ -126,7 +129,11 @@ final class StreamSettingsSearchAndSummaries {
             empty.setLayoutResource(R.layout.settings_preference);
             screen.addPreference(empty);
         }
-        StreamSettingsChrome.stylePreferences(screen, activity);
+        if (!query.isEmpty()) {
+            StreamSettingsChrome.stylePreferences(screen, activity);
+        }
+        // Attach/detach header views (Controller Studio card) before binding the new PreferenceScreen adapter.
+        fragment.syncStudioCard();
         fragment.setPreferenceScreen(screen);
         fragment.displayedResultCount = resultCount;
         TextView label = activity.contextLabel;
@@ -275,8 +282,7 @@ final class StreamSettingsSearchAndSummaries {
             if (value != null && PreferenceConfiguration.BITRATE_PREF_STRING.equals(pref.getKey())) {
                 // A chosen bitrate below PyroWave's minimum stays; the value line says what it costs.
                 // Measured at the size the stream gets, also when the resolution follows the screen.
-                PreferenceConfiguration config = PreferenceConfiguration.readPreferences(activity);
-                String warning = PreferenceConfiguration.pyroWaveBelowMinimumWarning(activity, config);
+                String warning = pyroWaveBelowMinimumWarning(activity, prefs);
                 if (warning != null) value = value + "\n" + warning;
             }
             if (value != null && SettingRules.micEffectMissing(pref.getKey(), prefs, fragment.micEffects())) {
@@ -287,6 +293,32 @@ final class StreamSettingsSearchAndSummaries {
                 setSummaryIfChanged(pref, nextSummary);
             }
         }
+    }
+
+    private static String pyroWaveBelowMinimumWarning(Context context, SharedPreferences prefs) {
+        if (!"forcepyrowave".equals(PreferenceResolution.safeString(
+                prefs, PreferenceConfiguration.VIDEO_FORMAT_PREF_STRING, PreferenceConfiguration.DEFAULT_VIDEO_FORMAT))) {
+            return null;
+        }
+        if (!PreferenceResolution.isBitrateUserSet(prefs)) {
+            return null;
+        }
+        String res = PreferenceResolution.streamResolution(context, prefs);
+        int width = PreferenceConfiguration.getWidthFromResolutionString(res);
+        int height = PreferenceConfiguration.getHeightFromResolutionString(res);
+        int fps = PreferenceResolution.parseFps(PreferenceResolution.safeString(
+                prefs, PreferenceConfiguration.FPS_PREF_STRING, PreferenceConfiguration.DEFAULT_FPS));
+        int bitrate = prefs.getInt(PreferenceConfiguration.BITRATE_PREF_STRING,
+                prefs.getInt(PreferenceConfiguration.BITRATE_PREF_OLD_STRING, 0) * 1000);
+        if (bitrate == 0) {
+            return null;
+        }
+        int minimum = com.limelight.nvstream.PyroWaveBitrateFloor.minimumKbps(width, height, fps);
+        if (bitrate >= minimum) {
+            return null;
+        }
+        return context.getString(R.string.summary_bitrate_pyrowave_below_minimum,
+                (minimum + 999) / 1000, width, height, fps);
     }
 
     private static void setSummaryIfChanged(Preference pref, CharSequence summary) {

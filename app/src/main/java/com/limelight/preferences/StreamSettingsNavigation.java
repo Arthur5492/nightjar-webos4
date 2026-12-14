@@ -56,6 +56,24 @@ final class StreamSettingsNavigation {
     private final Handler navigationHandler = new Handler();
     private final Runnable searchUpdate = this::renderSearch;
     private final Runnable sectionPreview = this::runSectionPreview;
+    StreamSettingsDisplayOptions.DisplayCapabilities displayCapabilities;
+    private StreamSettings.SettingsFragment.DecoderWidthProbe cachedDecoderProbe;
+    private Integer cachedDecoderResW;
+
+    synchronized Integer cachedDecoderWidth(StreamSettings.SettingsFragment.DecoderWidthProbe probe) {
+        return cachedDecoderProbe == probe ? cachedDecoderResW : null;
+    }
+
+    synchronized void cacheDecoderWidth(StreamSettings.SettingsFragment.DecoderWidthProbe probe, int width) {
+        cachedDecoderProbe = probe;
+        cachedDecoderResW = width;
+    }
+
+    private synchronized void invalidateHardwareCache() {
+        displayCapabilities = null;
+        cachedDecoderProbe = null;
+        cachedDecoderResW = null;
+    }
 
     StreamSettingsNavigation(StreamSettings activity) {
         this.activity = activity;
@@ -99,6 +117,10 @@ final class StreamSettingsNavigation {
     }
 
     void reloadSettings() {
+        reloadSettings(true);
+    }
+
+    private void reloadSettings(boolean refreshOptions) {
         navigationHandler.removeCallbacks(searchUpdate);
         navigationHandler.removeCallbacks(sectionPreview);
         activity.previewSection = null;
@@ -119,17 +141,36 @@ final class StreamSettingsNavigation {
         applyRailFold();
         Display active = PreferenceConfiguration.activeDisplay(activity);
         if (active == null) active = activity.getWindowManager().getDefaultDisplay();
-        previousDisplayId = active != null ? active.getDisplayId() : Display.INVALID_DISPLAY;
+        int displayId = active != null ? active.getDisplayId() : Display.INVALID_DISPLAY;
         Display.Mode mode = active != null ? active.getMode() : null;
-        previousDisplayPixelCount = mode != null ? mode.getPhysicalWidth() * mode.getPhysicalHeight() : 0;
-        android.app.FragmentTransaction transaction = activity.getFragmentManager().beginTransaction();
-        if (activity.twoPane && activity.getFragmentManager().findFragmentById(R.id.settings_sections) == null) {
-            transaction.add(R.id.settings_sections, new StreamSettings.RootFragment());
+        int pixelCount = mode != null ? mode.getPhysicalWidth() * mode.getPhysicalHeight() : 0;
+        boolean displayChanged = previousDisplayId != Display.INVALID_DISPLAY
+                && (displayId != previousDisplayId || pixelCount != previousDisplayPixelCount);
+        previousDisplayId = displayId;
+        previousDisplayPixelCount = pixelCount;
+        if (displayChanged) {
+            invalidateHardwareCache();
         }
+        android.app.FragmentManager fragments = activity.getFragmentManager();
+        boolean needSections = activity.twoPane && fragments.findFragmentById(R.id.settings_sections) == null;
         // Search results count as one page, so typing does not bring the pane in again on every key.
         if (activity.rail != null) activity.rail.enterPane(activity.searchQuery.isEmpty() ? String.valueOf(activity.section) : "");
-        transaction.replace(R.id.stream_settings, activity.section == null && activity.searchQuery.isEmpty() ?
-                new StreamSettings.RootFragment() : StreamSettings.SettingsFragment.forSection(activity.section)).commit();
+        boolean wantRoot = activity.section == null && activity.searchQuery.isEmpty();
+        android.app.Fragment current = fragments.findFragmentById(R.id.stream_settings);
+        if (!wantRoot && !displayChanged && current instanceof StreamSettings.SettingsFragment
+                && !current.isRemoving() && ((StreamSettingsFragment) current).isInitialized()) {
+            if (needSections) {
+                fragments.beginTransaction().add(R.id.settings_sections, new StreamSettings.RootFragment()).commit();
+            }
+            ((StreamSettingsFragment) current).switchSectionInPlace(activity.section, refreshOptions);
+        } else {
+            android.app.FragmentTransaction transaction = fragments.beginTransaction();
+            if (needSections) {
+                transaction.add(R.id.settings_sections, new StreamSettings.RootFragment());
+            }
+            transaction.replace(R.id.stream_settings, wantRoot ?
+                    new StreamSettings.RootFragment() : StreamSettings.SettingsFragment.forSection(activity.section)).commit();
+        }
         activity.ui.updateHeader();
         markSection();
         // Rows More settings just unfolded reach the list with its next pass (PreferenceGroupAdapter queues it): the
@@ -321,7 +362,7 @@ final class StreamSettingsNavigation {
             // The pane turned from a section into results in place: on a TV the search row takes the mark.
             markSection();
         } else {
-            reloadSettings();
+            reloadSettings(false);
         }
     }
 
@@ -333,7 +374,7 @@ final class StreamSettingsNavigation {
         changingQuery = false;
         activity.searchView.clearFocus();
         activity.searchView.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
-        reloadSettings();
+        reloadSettings(false);
     }
 
     /**
@@ -446,7 +487,7 @@ final class StreamSettingsNavigation {
             setSearchQuery("");
             return;
         }
-        reloadSettings();
+        reloadSettings(false);
     }
 
     void navigateBack() {

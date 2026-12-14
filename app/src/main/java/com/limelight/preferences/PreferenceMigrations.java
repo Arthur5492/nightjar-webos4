@@ -10,12 +10,33 @@ import com.limelight.binding.video.PerformanceOverlay;
 import com.limelight.binding.video.UpscalingPolicy;
 import com.limelight.binding.video.VideoRendererChoice;
 
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
+
 import static com.limelight.preferences.SettingsCatalogGen.*;
 
 /**
  * One-time preference migrations, retired-key cleanups, and streaming reset helpers for {@link PreferenceConfiguration}.
  */
 final class PreferenceMigrations {
+    private static final Set<String> RETIRED_KEY_SET = new HashSet<>(Arrays.asList(RETIRED_KEYS));
+    private static final WeakHashMap<SharedPreferences, RetiredTracker> RETIRED_TRACKERS = new WeakHashMap<>();
+
+    private static final class RetiredTracker {
+        boolean clean;
+        boolean cleaning;
+        final SharedPreferences.OnSharedPreferenceChangeListener listener = (p, key) -> {
+            synchronized (RETIRED_TRACKERS) {
+                if (!cleaning && (key == null || RETIRED_KEY_SET.contains(key))) {
+                    clean = false;
+                }
+            }
+        };
+    }
+
     private PreferenceMigrations() {}
 
     static void resetStreamingSettings(Context context) {
@@ -111,9 +132,14 @@ final class PreferenceMigrations {
 
     static void migrateToNativeDefaults(Context context) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
-        migrateToNativeDefaults(prefs, PreferenceResolution.nativeResolution(context),
-                PreferenceResolution.panelMaxRefreshRate(context));
-        if (prefs.getInt(PREFS_VERSION_PREF_STRING, 0) == FOLLOW_SCREEN_VERSION) {
+        int version = prefs.getInt(PREFS_VERSION_PREF_STRING, 0);
+        if (version < FOLLOW_SCREEN_VERSION) {
+            String nativeResolution = PreferenceResolution.nativeResolution(context);
+            float maxHz = version < NATIVE_DEFAULTS_VERSION ? PreferenceResolution.panelMaxRefreshRate(context) : 60f;
+            migrateToNativeDefaults(prefs, nativeResolution, maxHz);
+            version = prefs.getInt(PREFS_VERSION_PREF_STRING, 0);
+        }
+        if (version == FOLLOW_SCREEN_VERSION) {
             int changed = HostStreamProfile.migrateAllToNative(context);
             if (changed > 0) {
                 com.limelight.LimeLog.info("PC stream profiles switched from 1920x1080 to native: " + changed);
@@ -144,13 +170,35 @@ final class PreferenceMigrations {
 
     /** Removes every retired preference key listed in {@link SettingsCatalogGen#RETIRED_KEYS}. */
     static void retireUnusedPrefs(SharedPreferences prefs) {
-        SharedPreferences.Editor editor = null;
-        for (String key : RETIRED_KEYS) {
-            if (prefs.contains(key)) {
-                editor = (editor != null ? editor : prefs.edit()).remove(key);
+        RetiredTracker tracker;
+        synchronized (RETIRED_TRACKERS) {
+            tracker = RETIRED_TRACKERS.get(prefs);
+            if (tracker == null) {
+                tracker = new RetiredTracker();
+                prefs.registerOnSharedPreferenceChangeListener(tracker.listener);
+                RETIRED_TRACKERS.put(prefs, tracker);
+            }
+            if (tracker.clean && prefs.contains(PREFS_VERSION_PREF_STRING)) {
+                return;
+            }
+            tracker.cleaning = true;
+        }
+        try {
+            SharedPreferences.Editor editor = null;
+            for (String key : RETIRED_KEYS) {
+                if (prefs.contains(key)) {
+                    editor = (editor != null ? editor : prefs.edit()).remove(key);
+                }
+            }
+            if (editor != null) editor.apply();
+            synchronized (RETIRED_TRACKERS) {
+                tracker.clean = true;
+            }
+        } finally {
+            synchronized (RETIRED_TRACKERS) {
+                tracker.cleaning = false;
             }
         }
-        if (editor != null) editor.apply();
     }
 
     static void migrateOverlayMode(SharedPreferences prefs) {
@@ -189,18 +237,28 @@ final class PreferenceMigrations {
     }
 
     static void retireOscStyle(Context context, SharedPreferences prefs) {
-        Object style = prefs.getAll().get(RETIRED_OSC_STYLE_PREF_STRING);
-        com.limelight.binding.input.pad.ClassicLayoutMigration.retireStyle(context, "modern".equals(style),
+        boolean modern = false;
+        boolean present = prefs.contains(RETIRED_OSC_STYLE_PREF_STRING);
+        if (present) {
+            try {
+                modern = "modern".equals(prefs.getString(RETIRED_OSC_STYLE_PREF_STRING, null));
+            } catch (ClassCastException ignored) {
+                // Legacy non-string values (e.g. int) map to classic, matching prior behavior.
+            }
+        }
+        com.limelight.binding.input.pad.ClassicLayoutMigration.retireStyle(context, modern,
                 prefs.getBoolean(FLIP_FACE_BUTTONS_PREF_STRING, DEFAULT_FLIP_FACE_BUTTONS));
-        if (style != null) prefs.edit().remove(RETIRED_OSC_STYLE_PREF_STRING).apply();
+        if (present) prefs.edit().remove(RETIRED_OSC_STYLE_PREF_STRING).apply();
     }
 
     static void migrateKeyNames(SharedPreferences prefs) {
         com.limelight.ui.AppTheme.migrateTheme(prefs);
+        Map<String, ?> all = null;
         SharedPreferences.Editor editor = null;
         for (String[] rename : RENAMED_PREFS) {
             if (!prefs.contains(rename[0])) continue;
-            Object value = prefs.getAll().get(rename[0]);
+            if (all == null) all = prefs.getAll();
+            Object value = all.get(rename[0]);
             editor = editor != null ? editor : prefs.edit();
             if (value instanceof Boolean) editor.putBoolean(rename[1], (Boolean) value);
             else if (value instanceof String) editor.putString(rename[1], (String) value);

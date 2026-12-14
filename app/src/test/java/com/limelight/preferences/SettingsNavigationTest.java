@@ -228,6 +228,50 @@ public class SettingsNavigationTest {
         }
     }
 
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    public void switchingSectionsReusesSettingsFragmentAndCachesDecoderProbe() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger probes = new java.util.concurrent.atomic.AtomicInteger();
+        StreamSettings.SettingsFragment.DecoderWidthProbe previous = StreamSettings.SettingsFragment.decoderWidthProbe;
+        StreamSettings.SettingsFragment.decoderWidthProbe = context -> {
+            probes.incrementAndGet();
+            return 3840;
+        };
+        ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup().visible();
+        try {
+            StreamSettings screen = controller.get();
+            settle(screen);
+            StreamSettings.SettingsFragment initial = (StreamSettings.SettingsFragment)
+                    screen.getFragmentManager().findFragmentById(R.id.stream_settings);
+            assertNotNull(initial);
+            if (initial.decoderProbe != null) {
+                initial.decoderProbe.join(5000);
+            }
+            settle(screen);
+
+            for (String section : new String[] {"video", "display", "controller", "input", "simple"}) {
+                screen.showSection(section);
+                settle(screen);
+                StreamSettings.SettingsFragment current = (StreamSettings.SettingsFragment)
+                        screen.getFragmentManager().findFragmentById(R.id.stream_settings);
+                assertSame("section switch to " + section + " must reuse SettingsFragment in-place", initial, current);
+                assertEquals(section, current.getArguments().getString(StreamSettingsFragment.ARG_SECTION));
+                android.widget.ListView list = current.getView().findViewById(android.R.id.list);
+                if ("controller".equals(section)) {
+                    assertEquals(1, list.getHeaderViewsCount());
+                    assertNotNull(current.visibleStudio());
+                } else {
+                    assertEquals(0, list.getHeaderViewsCount());
+                    assertNull(current.visibleStudio());
+                }
+            }
+            assertEquals("decoder probe must run only once across section switches", 1, probes.get());
+        } finally {
+            StreamSettings.SettingsFragment.decoderWidthProbe = previous;
+            controller.pause().stop().destroy();
+        }
+    }
+
     private static Preference firstResult(PreferenceGroup group) {
         for (int i = 0; i < group.getPreferenceCount(); i++) {
             Preference preference = group.getPreference(i);

@@ -94,7 +94,13 @@ public class UiHelper {
 
     public static void setLocale(Activity activity)
     {
-        String locale = PreferenceConfiguration.readPreferences(activity).language;
+        SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(activity);
+        String locale = PreferenceConfiguration.DEFAULT_LANGUAGE;
+        try {
+            String stored = prefs.getString("list_languages", PreferenceConfiguration.DEFAULT_LANGUAGE);
+            if (stored != null) locale = stored;
+        } catch (ClassCastException ignored) {
+        }
         if (!locale.equals(PreferenceConfiguration.DEFAULT_LANGUAGE)) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 // On Android 13, migrate this non-default language setting into the OS native API

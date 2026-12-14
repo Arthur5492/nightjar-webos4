@@ -23,13 +23,16 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.text.Normalizer;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 @SuppressWarnings("unchecked")
 public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
@@ -37,6 +40,10 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     private static final int SMALL_WIDTH_DP = 104;
     private static final int LARGE_WIDTH_DP = 160;
     private static final float HIDDEN_ALPHA = 0.45f;
+    private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
+    private static final Comparator<AppView.AppObject> HOST_COMPARATOR =
+            Comparator.comparing((AppView.AppObject app) -> !app.isRunning)
+                    .thenComparing((lhs, rhs) -> lhs.app.compareForDisplay(rhs.app));
     /** The covers that step back while one has the selection. */
     private final com.limelight.ui.CoverCard.Group coverGroup = new com.limelight.ui.CoverCard.Group();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -52,6 +59,7 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     private java.util.function.Consumer<NvApp> artListener;
     private Set<Integer> hiddenAppIds = new HashSet<>();
     private ArrayList<AppView.AppObject> allApps = new ArrayList<>();
+    private boolean hostSorted = true;
     private final java.util.Map<String, String> normalizedTitles = new java.util.HashMap<>();
     /** The sort chosen for Home, which this PC's list follows; by title A to Z the list stays in the PC's order. */
     private HomeView.Sort sort = HomeView.Sort.TITLE;
@@ -102,8 +110,9 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     }
 
     private static String normalizeSearch(String value) {
-        return Normalizer.normalize(value == null ? "" : value, Normalizer.Form.NFD)
-                .replaceAll("\\p{M}+", "").toLowerCase(Locale.ROOT).trim();
+        String raw = value == null ? "" : value;
+        return COMBINING_MARKS.matcher(Normalizer.normalize(raw, Normalizer.Form.NFD))
+                .replaceAll("").toLowerCase(Locale.ROOT).trim();
     }
 
     private String normalizedTitle(String name) {
@@ -235,8 +244,19 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
 
     /** The running game first, then the host's order. */
     private static void sortByHost(List<AppView.AppObject> list) {
-        Collections.sort(list, Comparator.comparing((AppView.AppObject app) -> !app.isRunning)
-                .thenComparing((lhs, rhs) -> lhs.app.compareForDisplay(rhs.app)));
+        Collections.sort(list, HOST_COMPARATOR);
+    }
+
+    private static void insertSortedByHost(List<AppView.AppObject> list, AppView.AppObject app) {
+        int pos = Collections.binarySearch(list, app, HOST_COMPARATOR);
+        if (pos < 0) {
+            pos = -pos - 1;
+        } else {
+            while (pos < list.size() && HOST_COMPARATOR.compare(list.get(pos), app) == 0) {
+                pos++;
+            }
+        }
+        list.add(pos, app);
     }
 
     /**
@@ -245,14 +265,20 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
      */
     private void sortList(List<AppView.AppObject> list) {
         sortByHost(list);
-        if ((sort == HomeView.Sort.TITLE || sort == HomeView.Sort.HOST_ORDER) && order == HomeView.Order.ASCENDING) return;
+        if ((sort == HomeView.Sort.TITLE || sort == HomeView.Sort.HOST_ORDER) && order == HomeView.Order.ASCENDING) {
+            hostSorted = true;
+            return;
+        }
         List<LibraryOrder.Facts> facts = new ArrayList<>(list.size());
         for (AppView.AppObject app : list) {
             int id = app.app.getAppId();
             facts.add(new LibraryOrder.Facts(app.app.getAppName(), lastPlayed.get(id), playtimeMinutes.get(id)));
         }
         int[] places = LibraryOrder.ofPc(facts, sort, order);
-        if (places == null) return;
+        if (places == null) {
+            hostSorted = true;
+            return;
+        }
         List<AppView.AppObject> sorted = new ArrayList<>(list.size());
         for (int at : places) {
             if (list.get(at).isRunning) sorted.add(list.get(at));
@@ -262,6 +288,44 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         }
         list.clear();
         list.addAll(sorted);
+        hostSorted = false;
+    }
+
+    private void stageAddedApps(Collection<AppView.AppObject> apps) {
+        for (AppView.AppObject app : apps) {
+            app.isHidden = hiddenAppIds.contains(app.app.getAppId());
+            allApps.add(app);
+            if (isVisible(app)) {
+                loader.queueCacheLoad(app.app);
+            }
+        }
+    }
+
+    /** Adds a batch of apps, sorting and notifying observers once. */
+    public void addApps(Collection<AppView.AppObject> apps) {
+        if (apps == null || apps.isEmpty()) return;
+        stageAddedApps(apps);
+        notifyDataSetChanged();
+    }
+
+    /** Removes a batch of apps in linear time without notifying observers until the caller flushes. */
+    public void removeApps(Collection<AppView.AppObject> apps) {
+        if (apps == null || apps.isEmpty()) return;
+        Set<AppView.AppObject> toRemove = Collections.newSetFromMap(new IdentityHashMap<>(apps.size()));
+        toRemove.addAll(apps);
+        allApps.removeAll(toRemove);
+        itemList.removeAll(toRemove);
+    }
+
+    /** Applies batched additions and removals, sorting and notifying at most once when {@code notify} is true. */
+    public void applyAppChanges(Collection<AppView.AppObject> added, Collection<AppView.AppObject> removed, boolean notify) {
+        removeApps(removed);
+        if (added != null && !added.isEmpty()) {
+            stageAddedApps(added);
+        }
+        if (notify) {
+            notifyDataSetChanged();
+        }
     }
 
     public void addApp(AppView.AppObject app) {
@@ -270,8 +334,12 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
 
         // Always add the app to the all apps list
         // The host's order while apps arrive one by one; the chosen sort follows in notifyDataSetChanged.
-        allApps.add(app);
-        sortByHost(allApps);
+        if (hostSorted) {
+            insertSortedByHost(allApps, app);
+        } else {
+            allApps.add(app);
+            sortByHost(allApps);
+        }
 
         // Add the app to the adapter data if it's not hidden
         if (isVisible(app)) {
@@ -279,9 +347,14 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
             loader.queueCacheLoad(app.app);
 
             // Add the app to our sorted list
-            itemList.add(app);
-            sortByHost(itemList);
+            if (hostSorted) {
+                insertSortedByHost(itemList, app);
+            } else {
+                itemList.add(app);
+                sortByHost(itemList);
+            }
         }
+        hostSorted = true;
     }
 
     public void removeApp(AppView.AppObject app) {
@@ -313,6 +386,7 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         super.clear();
         allApps.clear();
         normalizedTitles.clear();
+        hostSorted = true;
     }
 
     @Override

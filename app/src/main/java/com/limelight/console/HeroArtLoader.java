@@ -77,6 +77,7 @@ final class HeroArtLoader {
     private final Set<String> missingHostHeroes = ConcurrentHashMap.newKeySet();
     private Executor worker = WORKER;
     private HostFetcher fetcher;
+    private volatile boolean released;
 
     HeroArtLoader(Context context, String uniqueId) {
         this.context = context.getApplicationContext();
@@ -115,12 +116,21 @@ final class HeroArtLoader {
         return cached != null && !cached.isRecycled() ? cached : null;
     }
 
+    /** Cancels pending UI deliveries and clears queued callback references when the hosting screen goes away. */
+    void release() {
+        released = true;
+        synchronized (inFlight) {
+            inFlight.clear();
+        }
+        main.removeCallbacksAndMessages(null);
+    }
+
     /**
      * Resolves wide hero art asynchronously. Invokes every queued {@code onReady} callback on
      * the main thread if a crisp wide hero bitmap was loaded.
      */
     void load(ComputerDetails host, NvApp app, ConsoleSnapshot.Source source, Consumer<Bitmap> onReady) {
-        if (app == null || onReady == null) return;
+        if (released || app == null || onReady == null) return;
         String key = keyOf(host, app, source);
         Bitmap mem = MEMORY.get(key);
         if (mem != null && !mem.isRecycled()) {
@@ -144,6 +154,12 @@ final class HeroArtLoader {
         }
 
         worker.execute(() -> {
+            if (released) {
+                synchronized (inFlight) {
+                    inFlight.remove(key);
+                }
+                return;
+            }
             Bitmap loaded = null;
             try {
                 if (tryHost) {
@@ -151,7 +167,7 @@ final class HeroArtLoader {
                     if (disk.isFile() && disk.length() > 0) {
                         loaded = decodeBounded(disk);
                     }
-                    if (loaded == null) {
+                    if (loaded == null && !released) {
                         try {
                             loaded = fetchHostHero(host, app, disk);
                         } catch (FileNotFoundException notFound) {
@@ -163,12 +179,12 @@ final class HeroArtLoader {
                         }
                     }
                 }
-                if (loaded == null && checkInfoHero) {
+                if (loaded == null && checkInfoHero && !released) {
                     GameInfo info = GameInfo.get(context);
                     GameInfo.Game lookup = GameInfo.Game.of(app);
                     File infoHero = tryHost && !missingHostHeroes.contains(key)
                             ? info.cachedHero(lookup) : info.fetchHero(lookup);
-                    if (infoHero != null) loaded = decodeBounded(infoHero);
+                    if (infoHero != null && !released) loaded = decodeBounded(infoHero);
                 }
                 if (loaded != null) {
                     MEMORY.put(key, loaded);
@@ -180,9 +196,10 @@ final class HeroArtLoader {
                 synchronized (inFlight) {
                     callbacks = inFlight.remove(key);
                 }
-                if (loaded != null && callbacks != null && !callbacks.isEmpty()) {
+                if (!released && loaded != null && callbacks != null && !callbacks.isEmpty()) {
                     final Bitmap ready = loaded;
                     Runnable deliver = () -> {
+                        if (released) return;
                         for (Consumer<Bitmap> cb : callbacks) {
                             cb.accept(ready);
                         }
