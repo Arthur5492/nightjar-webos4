@@ -22,9 +22,21 @@ import java.util.Collections;
  */
 final class ControllerSlotRouter {
     private final ControllerHandler handler;
+    private volatile int activeMaskEpoch;
+    private boolean activeMaskValid;
+    private int cachedActiveEpoch;
+    private boolean cachedSendControllers;
+    private boolean cachedMultiController;
+    private boolean cachedOnscreenController;
+    private boolean cachedLayoutGamepadUsed;
+    private short cachedActiveMask;
 
     ControllerSlotRouter(ControllerHandler handler) {
         this.handler = handler;
+    }
+
+    void invalidateActiveMask() {
+        activeMaskEpoch++;
     }
 
     void onInputDeviceAdded(int deviceId) {
@@ -53,6 +65,8 @@ final class ControllerSlotRouter {
             }
             // Out of the map first, so a built-in device no longer holds player 1 in the mask.
             handler.inputDeviceContexts.remove(deviceId);
+            handler.gamepad.clearTouchDevice(deviceId);
+            invalidateActiveMask();
             releaseControllerNumber(context);
             context.destroy();
             if (joyConPeer != null && joyConPeer.assignedControllerNumber && !handler.stopped &&
@@ -92,6 +106,7 @@ final class ControllerSlotRouter {
         ControllerHandler.InputDeviceContext newContext = handler.createInputDeviceContextForDevice(device);
         newContext.migrateContext(existingContext);
         handler.inputDeviceContexts.put(deviceId, newContext);
+        invalidateActiveMask();
     }
 
     void announcePresence() {
@@ -193,6 +208,7 @@ final class ControllerSlotRouter {
                 context.assignedControllerNumber, handler.prefConfig.sendControllers, handler.prefConfig.multiController,
                 handler.prefConfig.onscreenController, handler.layoutGamepadUsed, hasBuiltInPlayerOne(),
                 handler.gamepad.hasPendingControllerArrival(context.controllerNumber));
+        invalidateActiveMask();
         short activeControllerMask = (short) (released & 0xFFFF);
         if ((released & (1 << 16)) != 0) {
             // A cleared slot can retire a pre-launch prepared pad even before arrival.
@@ -428,6 +444,7 @@ final class ControllerSlotRouter {
 
         LimeLog.info("Assigned as controller " + context.controllerNumber);
         context.assignedControllerNumber = true;
+        invalidateActiveMask();
         handler.notifySlotTopologyChanged();
         return true;
     }
@@ -574,9 +591,30 @@ final class ControllerSlotRouter {
     }
 
     short getActiveControllerMask() {
-        return NightjarInputJni.activeControllerMask(
-                handler.slotStateHandle, handler.prefConfig.sendControllers, handler.prefConfig.multiController,
-                handler.prefConfig.onscreenController, handler.layoutGamepadUsed, hasBuiltInPlayerOne());
+        boolean sendControllers = handler.prefConfig.sendControllers;
+        boolean multiController = handler.prefConfig.multiController;
+        boolean onscreenController = handler.prefConfig.onscreenController;
+        boolean layoutUsed = handler.layoutGamepadUsed;
+        int epoch = activeMaskEpoch;
+        if (activeMaskValid
+                && cachedActiveEpoch == epoch
+                && cachedSendControllers == sendControllers
+                && cachedMultiController == multiController
+                && cachedOnscreenController == onscreenController
+                && cachedLayoutGamepadUsed == layoutUsed) {
+            return cachedActiveMask;
+        }
+        short mask = NightjarInputJni.activeControllerMask(
+                handler.slotStateHandle, sendControllers, multiController,
+                onscreenController, layoutUsed, hasBuiltInPlayerOne());
+        cachedActiveEpoch = epoch;
+        cachedSendControllers = sendControllers;
+        cachedMultiController = multiController;
+        cachedOnscreenController = onscreenController;
+        cachedLayoutGamepadUsed = layoutUsed;
+        cachedActiveMask = mask;
+        activeMaskValid = true;
+        return mask;
     }
 
     // Called only on the connection worker. Give the USB service time to finish its

@@ -122,6 +122,11 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     final ConcurrentHashMap<Integer, InputDeviceContext> inputDeviceContexts = new ConcurrentHashMap<>();
     final ConcurrentHashMap<Integer, UsbDeviceContext> usbDeviceContexts = new ConcurrentHashMap<>();
     final ConcurrentHashMap<Short, AbstractController> waveformControllers = new ConcurrentHashMap<>();
+    volatile AbstractController[] waveformControllerSnapshot = new AbstractController[0];
+
+    void refreshWaveformControllerSnapshot() {
+        waveformControllerSnapshot = waveformControllers.values().toArray(new AbstractController[0]);
+    }
     final ConcurrentHashMap<Short, WaveformHapticsSink> companionWaveformSinks = new ConcurrentHashMap<>();
     final ConcurrentHashMap<Short, UsbRumbleSink> companionRumbleSinks = new ConcurrentHashMap<>();
     final Set<Integer> failedUsbDevices = ConcurrentHashMap.newKeySet();
@@ -161,8 +166,13 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     final PreferenceConfiguration prefConfig;
     /** Session-wide LI_CTYPE_* override from {@code list_emulated_controller}; 0 keeps per-controller connectAs. */
     final byte forcedControllerType;
-    /** The chosen "Buttons to show/hide the Control Center" as button flags; 0 when Unset. */
-    final int menuComboMask;
+    private volatile String cachedMenuCombo;
+    private volatile String cachedMenuQuitCombo;
+    private volatile int cachedMenuComboMask;
+    private volatile boolean cachedMenuComboValid;
+    private volatile String cachedQuitCombo;
+    private volatile int cachedQuitComboMask;
+    private volatile boolean cachedQuitComboValid;
     final boolean touchpadButtonSession, onscreenOwnPlayerSession, steamControlsSession;
     volatile float steamPadTouchX = Float.NaN;
     final short deviceFallbackSlot;
@@ -197,7 +207,13 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         this.gestures = gestures;
         this.prefConfig = prefConfig;
         this.forcedControllerType = EmulatedControllerPolicy.forcedControllerType(prefConfig.emulatedController);
-        this.menuComboMask = NightjarInputJni.menuComboMask(prefConfig.gamepadMenuCombo, prefConfig.gamepadQuitCombo);
+        this.cachedMenuCombo = prefConfig.gamepadMenuCombo;
+        this.cachedMenuQuitCombo = prefConfig.gamepadQuitCombo;
+        this.cachedMenuComboMask = NightjarInputJni.menuComboMask(prefConfig.gamepadMenuCombo, prefConfig.gamepadQuitCombo);
+        this.cachedMenuComboValid = true;
+        this.cachedQuitCombo = prefConfig.gamepadQuitCombo;
+        this.cachedQuitComboMask = NightjarInputJni.quitComboMask(prefConfig.gamepadQuitCombo);
+        this.cachedQuitComboValid = true;
         this.touchpadButtonSession = prefConfig.showTouchpadButton && !prefConfig.onlyL3R3;
         this.onscreenOwnPlayerSession = onscreenOwnsPlayerOne(prefConfig);
         this.steamControlsSession = prefConfig.oscSteamControls;
@@ -581,7 +597,10 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     public void reportLayoutGamepadState(int buttonFlags, short leftStickX, short leftStickY,
                                          short rightStickX, short rightStickY, byte leftTrigger, byte rightTrigger) {
         if (stopped) return;
-        layoutGamepadUsed = true;
+        if (!layoutGamepadUsed) {
+            layoutGamepadUsed = true;
+            slots.invalidateActiveMask();
+        }
         layoutInputMap = buttonFlags;
         layoutLeftStickX = leftStickX;
         layoutLeftStickY = leftStickY;
@@ -666,6 +685,31 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     static boolean motionOverridesType(byte detected, boolean hasMotion, ControllerButtonMap map) { return NightjarInputJni.motionOverridesType(detected, hasMotion, map.connectAs()); }
     static boolean needsClickpadEmulation(ControllerButtonMap map) { return NightjarInputJni.needsClickpadEmulation(map.targetButtonFlags()); }
 
+    /** The chosen "Buttons to show/hide the Control Center" as button flags; 0 when Unset. */
+    int effectiveMenuComboMask() {
+        String menu = prefConfig.gamepadMenuCombo;
+        String quit = prefConfig.gamepadQuitCombo;
+        if (!cachedMenuComboValid
+                || !java.util.Objects.equals(menu, cachedMenuCombo)
+                || !java.util.Objects.equals(quit, cachedMenuQuitCombo)) {
+            cachedMenuComboMask = NightjarInputJni.menuComboMask(menu, quit);
+            cachedMenuCombo = menu;
+            cachedMenuQuitCombo = quit;
+            cachedMenuComboValid = true;
+        }
+        return cachedMenuComboMask;
+    }
+
+    int effectiveQuitComboMask() {
+        String quit = prefConfig.gamepadQuitCombo;
+        if (!cachedQuitComboValid || !java.util.Objects.equals(quit, cachedQuitCombo)) {
+            cachedQuitComboMask = NightjarInputJni.quitComboMask(quit);
+            cachedQuitCombo = quit;
+            cachedQuitComboValid = true;
+        }
+        return cachedQuitComboMask;
+    }
+
     /** Effective connect-as type for a controller: session emulated-controller override beats per-controller connectAs. */
     byte effectiveConnectAs(ControllerButtonMap map) {
         if (forcedControllerType != MoonBridge.LI_CTYPE_UNKNOWN) {
@@ -679,7 +723,89 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     }
 
     boolean dropsMotionAndTouchpadFor(ControllerButtonMap map) {
-        return NightjarInputJni.dropsMotionAndTouchpad(effectiveConnectAs(map));
+        return effectiveConnectAs(map) == MoonBridge.LI_CTYPE_XBOX;
+    }
+
+    static boolean shouldArmMenuComboWith(int heldButtons, int menuComboMask) {
+        return menuComboMask != 0 && heldButtons == menuComboMask;
+    }
+
+    static boolean shouldOpenMenuOnRelease(boolean pendingExit, int inputMap, boolean pressedEmpty) {
+        return pendingExit && inputMap == 0 && pressedEmpty;
+    }
+
+    static long saturatingSub(long a, long b) {
+        long res = a - b;
+        if (((a ^ b) & (a ^ res)) < 0) {
+            return a >= 0 ? Long.MAX_VALUE : Long.MIN_VALUE;
+        }
+        return res;
+    }
+
+    static long tapHoldRemainingMs(long downTimeMs, long eventTimeMs) {
+        long elapsed = saturatingSub(eventTimeMs, downTimeMs);
+        return saturatingSub(25L, elapsed);
+    }
+
+    static boolean startLongPressTogglesMouse(long startDownTimeMs, long eventTimeMs, boolean mouseEmulationEnabled) {
+        return mouseEmulationEnabled && saturatingSub(eventTimeMs, startDownTimeMs) > 750L;
+    }
+
+    static int flipFaceButtonKeyCode(int keyCode) {
+        switch (keyCode) {
+            case android.view.KeyEvent.KEYCODE_BUTTON_A:
+                return android.view.KeyEvent.KEYCODE_BUTTON_B;
+            case android.view.KeyEvent.KEYCODE_BUTTON_B:
+                return android.view.KeyEvent.KEYCODE_BUTTON_A;
+            case android.view.KeyEvent.KEYCODE_BUTTON_X:
+                return android.view.KeyEvent.KEYCODE_BUTTON_Y;
+            case android.view.KeyEvent.KEYCODE_BUTTON_Y:
+                return android.view.KeyEvent.KEYCODE_BUTTON_X;
+            default:
+                return keyCode;
+        }
+    }
+
+    static boolean isHandledGamepadKey(int keyCode, int scanCode, boolean hasPaddles) {
+        switch (keyCode) {
+            case android.view.KeyEvent.KEYCODE_BUTTON_MODE:
+            case android.view.KeyEvent.KEYCODE_BUTTON_START:
+            case android.view.KeyEvent.KEYCODE_MENU:
+            case android.view.KeyEvent.KEYCODE_BACK:
+            case android.view.KeyEvent.KEYCODE_BUTTON_SELECT:
+            case android.view.KeyEvent.KEYCODE_DPAD_LEFT:
+            case android.view.KeyEvent.KEYCODE_DPAD_RIGHT:
+            case android.view.KeyEvent.KEYCODE_DPAD_UP:
+            case android.view.KeyEvent.KEYCODE_DPAD_DOWN:
+            case android.view.KeyEvent.KEYCODE_DPAD_UP_LEFT:
+            case android.view.KeyEvent.KEYCODE_DPAD_UP_RIGHT:
+            case android.view.KeyEvent.KEYCODE_DPAD_DOWN_LEFT:
+            case android.view.KeyEvent.KEYCODE_DPAD_DOWN_RIGHT:
+            case android.view.KeyEvent.KEYCODE_BUTTON_B:
+            case android.view.KeyEvent.KEYCODE_DPAD_CENTER:
+            case android.view.KeyEvent.KEYCODE_BUTTON_A:
+            case android.view.KeyEvent.KEYCODE_BUTTON_X:
+            case android.view.KeyEvent.KEYCODE_BUTTON_Y:
+            case android.view.KeyEvent.KEYCODE_BUTTON_L1:
+            case android.view.KeyEvent.KEYCODE_BUTTON_R1:
+            case android.view.KeyEvent.KEYCODE_BUTTON_THUMBL:
+            case android.view.KeyEvent.KEYCODE_BUTTON_THUMBR:
+            case android.view.KeyEvent.KEYCODE_MEDIA_RECORD:
+            case android.view.KeyEvent.KEYCODE_BUTTON_1:
+            case android.view.KeyEvent.KEYCODE_BUTTON_L2:
+            case android.view.KeyEvent.KEYCODE_BUTTON_R2:
+            case ControllerButtonMap.TARGET_TOUCHPAD:
+            case ControllerButtonMap.TARGET_MISC:
+            case ControllerButtonMap.TARGET_PADDLE1:
+            case ControllerButtonMap.TARGET_PADDLE2:
+            case ControllerButtonMap.TARGET_PADDLE3:
+            case ControllerButtonMap.TARGET_PADDLE4:
+                return true;
+            case android.view.KeyEvent.KEYCODE_UNKNOWN:
+                return hasPaddles && scanCode >= 0x2c4 && scanCode <= 0x2c7;
+            default:
+                return false;
+        }
     }
 
     short arrivalCapabilitiesFor(short capabilities, ControllerButtonMap map) {
@@ -949,6 +1075,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             super.destroy();
             motion.unregisterUsbDeviceMotion(this);
             waveformControllers.remove((short) controllerNumber, device);
+            refreshWaveformControllerSnapshot();
         }
 
         @Override public void sendControllerArrival() { lifecycle.sendUsbDeviceArrival(this); }

@@ -1,6 +1,7 @@
 #include <aaudio/AAudio.h>
 #include <jni.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,9 +22,9 @@
 // 10 ms packet at 48 kHz in one piece.
 #define AUDIO_WRITE_CHUNK_FRAMES 1024
 #define AUDIO_WRITE_CHUNK_SAMPLES (AUDIO_WRITE_CHUNK_FRAMES * 2)
-// How long nativeWriteAudio waits, in 1 ms steps, for the callback to make room before it calls
-// the output stalled.
-#define AUDIO_WRITE_STALL_WAITS 100
+// How long nativeWriteAudio waits for the callback to make room before calling the output stalled.
+#define AUDIO_WRITE_STALL_MS 100
+#define AUDIO_WRITE_STALL_WAITS AUDIO_WRITE_STALL_MS
 // nativeWriteAudio's answers (AndroidAudioRenderer.NATIVE_WRITE_*): the packet is in the ring;
 // the callback took nothing for AUDIO_WRITE_STALL_WAITS while the stream still runs, and the
 // rest of the packet is dropped; the stream stopped or disconnected, and must be reopened.
@@ -107,6 +108,61 @@ typedef struct {
     // stalls (longer), which are concealed: a reserve grown for them would not cover the next one.
     atomic_uint limitFrames, jitterGaps, stallGaps;
 } AudioOutput;
+
+typedef struct {
+    bool loaded;
+    void* library;
+    aaudio_result_t (*AAudio_createStreamBuilder)(AAudioStreamBuilder**);
+    aaudio_result_t (*AAudioStreamBuilder_delete)(AAudioStreamBuilder*);
+    void (*AAudioStreamBuilder_setDirection)(AAudioStreamBuilder*, aaudio_direction_t);
+    void (*AAudioStreamBuilder_setSharingMode)(AAudioStreamBuilder*, aaudio_sharing_mode_t);
+    void (*AAudioStreamBuilder_setPerformanceMode)(AAudioStreamBuilder*, aaudio_performance_mode_t);
+    void (*AAudioStreamBuilder_setFormat)(AAudioStreamBuilder*, aaudio_format_t);
+    void (*AAudioStreamBuilder_setChannelCount)(AAudioStreamBuilder*, int32_t);
+    void (*AAudioStreamBuilder_setSampleRate)(AAudioStreamBuilder*, int32_t);
+    void (*AAudioStreamBuilder_setDataCallback)(AAudioStreamBuilder*, AAudioStream_dataCallback, void*);
+    void (*AAudioStreamBuilder_setErrorCallback)(AAudioStreamBuilder*, AAudioStream_errorCallback, void*);
+    aaudio_result_t (*AAudioStreamBuilder_openStream)(AAudioStreamBuilder*, AAudioStream**);
+    int32_t (*AAudioStream_getSampleRate)(AAudioStream*);
+    int32_t (*AAudioStream_getChannelCount)(AAudioStream*);
+    aaudio_format_t (*AAudioStream_getFormat)(AAudioStream*);
+    aaudio_performance_mode_t (*AAudioStream_getPerformanceMode)(AAudioStream*);
+    int32_t (*AAudioStream_getFramesPerBurst)(AAudioStream*);
+    int32_t (*AAudioStream_getBufferCapacityInFrames)(AAudioStream*);
+    int32_t (*AAudioStream_getBufferSizeInFrames)(AAudioStream*);
+    aaudio_result_t (*AAudioStream_setBufferSizeInFrames)(AAudioStream*, int32_t);
+    int32_t (*AAudioStream_getXRunCount)(AAudioStream*);
+    int32_t (*AAudioStream_getDeviceId)(AAudioStream*);
+    aaudio_stream_state_t (*AAudioStream_getState)(AAudioStream*);
+    aaudio_result_t (*AAudioStream_requestStart)(AAudioStream*);
+    aaudio_result_t (*AAudioStream_requestStop)(AAudioStream*);
+    aaudio_result_t (*AAudioStream_close)(AAudioStream*);
+    aaudio_result_t (*AAudioStream_waitForStateChange)(AAudioStream*, aaudio_stream_state_t, aaudio_stream_state_t*, int64_t);
+    void (*setChannelMask)(AAudioStreamBuilder*, int32_t);
+    void (*setDeviceId)(AAudioStreamBuilder*, int32_t);
+    int32_t (*getDeviceId)(AAudioStream*);
+    void (*setUsage)(AAudioStreamBuilder*, aaudio_usage_t);
+} AAudioLibrary;
+
+static AAudioLibrary aaudioLibrary;
+static pthread_once_t aaudioLibraryOnce = PTHREAD_ONCE_INIT;
+
+static void loadAAudioLibrary(void) {
+    // Loading at runtime keeps API 25 installations (AAudio is API 26) independent of libaaudio,
+    // and keeping libaaudio.so loaded for the process lifetime prevents vendor teardown races.
+    void* library = dlopen("libaaudio.so", RTLD_NOW | RTLD_LOCAL);
+    if (!library) return;
+    aaudioLibrary.library = library;
+#define AUDIO_LOAD(name) aaudioLibrary.name = dlsym(library, #name); if (!aaudioLibrary.name) return;
+    AUDIO_FUNCTIONS(AUDIO_LOAD)
+#undef AUDIO_LOAD
+    aaudioLibrary.AAudioStream_waitForStateChange = dlsym(library, "AAudioStream_waitForStateChange");
+    aaudioLibrary.setChannelMask = dlsym(library, "AAudioStreamBuilder_setChannelMask");
+    aaudioLibrary.setDeviceId = dlsym(library, "AAudioStreamBuilder_setDeviceId");
+    aaudioLibrary.getDeviceId = dlsym(library, "AAudioStream_getDeviceId");
+    aaudioLibrary.setUsage = dlsym(library, "AAudioStreamBuilder_setUsage");
+    aaudioLibrary.loaded = true;
+}
 
 // Up to frames frames of Opus concealment into pcm, a multiple of 2.5 ms at a time; returns the frames
 // filled. The decoder is called only while the ring is empty: once stalled audio is coming back in, a
@@ -227,6 +283,7 @@ static bool audioSkipLate(AudioOutput* output, uint64_t nowNs, uint32_t frames, 
 }
 
 static aaudio_data_callback_result_t audioData(AAudioStream* stream, void* data, void* buffer, int32_t frames) {
+    (void)stream;
     AudioOutput* output = data;
     if (atomic_load(&output->stopped)) return AAUDIO_CALLBACK_RESULT_STOP;
     audioFill(output, buffer, (uint32_t)frames);
@@ -234,13 +291,18 @@ static aaudio_data_callback_result_t audioData(AAudioStream* stream, void* data,
 }
 
 static void audioError(AAudioStream* stream, void* data, aaudio_result_t error) {
+    (void)stream;
+    (void)error;
     // Closing from the AAudio callback can deadlock. The decode thread performs fallback.
-    atomic_store(&((AudioOutput*)data)->stopped, true);
+    AudioOutput* output = (AudioOutput*)data;
+    atomic_store_explicit(&output->stopped, true, memory_order_seq_cst);
+    audioQueueWake(&output->queue);
 }
 
 static void closeAudio(AudioOutput* output) {
     if (!output) return;
-    atomic_store(&output->stopped, true);
+    atomic_store_explicit(&output->stopped, true, memory_order_seq_cst);
+    audioQueueWake(&output->queue);
     if (output->stream) {
         output->AAudioStream_requestStop(output->stream);
         if (output->AAudioStream_waitForStateChange) {
@@ -253,18 +315,16 @@ static void closeAudio(AudioOutput* output) {
             }
         }
         output->AAudioStream_close(output->stream);
-        struct timespec ts = { 0, 10000000L };
-        nanosleep(&ts, NULL);
     }
     free(output->queue.samples);
-    // Keep libaaudio.so loaded for the process lifetime so vendor audio/binder teardown
-    // threads never jump into an unmapped DSO.
     free(output);
 }
 
 JNIEXPORT jlong JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeOpenAudio(JNIEnv* env, jclass clazz, jint rate,
         jint channels, jint channelMask, jlong concealer, jint preferredDeviceId) {
+    (void)env;
+    (void)clazz;
     AudioOutput* output = calloc(1, sizeof(*output));
     if (!output) return 0;
     atomic_init(&output->stopped, false);
@@ -277,19 +337,19 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeOpenAudio(JNIEnv* en
     output->rate = (uint32_t)rate;
     // The concealer decodes stereo only; a surround stall plays silence.
     output->conceal = channels == 2 ? (int (*)(int16_t*, int))(intptr_t)concealer : NULL;
-    if (channels < 2 || channels > AUDIO_MAX_CHANNELS) goto failed;
-    // Loading at runtime keeps API 25 installations (AAudio is API 26) independent of libaaudio.
-    output->library = dlopen("libaaudio.so", RTLD_NOW | RTLD_LOCAL);
-    if (!output->library) goto failed;
-#define AUDIO_LOAD(name) output->name = dlsym(output->library, #name); if (!output->name) goto failed;
-    AUDIO_FUNCTIONS(AUDIO_LOAD)
-#undef AUDIO_LOAD
-    output->AAudioStream_waitForStateChange = dlsym(output->library, "AAudioStream_waitForStateChange");
+    if (channels < 2 || channels > AUDIO_MAX_CHANNELS || rate <= 0) goto failed;
+    pthread_once(&aaudioLibraryOnce, loadAAudioLibrary);
+    if (!aaudioLibrary.loaded) goto failed;
+    output->library = aaudioLibrary.library;
+#define AUDIO_COPY(name) output->name = aaudioLibrary.name;
+    AUDIO_FUNCTIONS(AUDIO_COPY)
+#undef AUDIO_COPY
+    output->AAudioStream_waitForStateChange = aaudioLibrary.AAudioStream_waitForStateChange;
     // API 32: without it AAudio cannot place surround channels, and AudioTrack plays the stream.
-    void (*setChannelMask)(AAudioStreamBuilder*, int32_t) = dlsym(output->library, "AAudioStreamBuilder_setChannelMask");
+    void (*setChannelMask)(AAudioStreamBuilder*, int32_t) = aaudioLibrary.setChannelMask;
     if (channels != 2 && (!setChannelMask || channelMask <= 0)) goto failed;
-    void (*setDeviceId)(AAudioStreamBuilder*, int32_t) = dlsym(output->library, "AAudioStreamBuilder_setDeviceId");
-    int32_t (*getDeviceId)(AAudioStream*) = dlsym(output->library, "AAudioStream_getDeviceId");
+    void (*setDeviceId)(AAudioStreamBuilder*, int32_t) = aaudioLibrary.setDeviceId;
+    int32_t (*getDeviceId)(AAudioStream*) = aaudioLibrary.getDeviceId;
     if (preferredDeviceId > 0 && !setDeviceId) goto failed;
     AAudioStreamBuilder* builder = NULL;
     if (output->AAudio_createStreamBuilder(&builder) != AAUDIO_OK) goto failed;
@@ -299,8 +359,7 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeOpenAudio(JNIEnv* en
     if (channels == 2) output->AAudioStreamBuilder_setChannelCount(builder, channels);
     else setChannelMask(builder, channelMask);
     output->AAudioStreamBuilder_setSampleRate(builder, rate);
-    void (*setUsage)(AAudioStreamBuilder*, aaudio_usage_t) = dlsym(output->library, "AAudioStreamBuilder_setUsage");
-    if (setUsage) setUsage(builder, AAUDIO_USAGE_GAME);
+    if (aaudioLibrary.setUsage) aaudioLibrary.setUsage(builder, AAUDIO_USAGE_GAME);
     output->AAudioStreamBuilder_setDataCallback(builder, audioData, output);
     output->AAudioStreamBuilder_setErrorCallback(builder, audioError, output);
     // When a preferred device ID is requested (nightjar#285), do not fall back to AAUDIO_UNSPECIFIED:
@@ -331,9 +390,13 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeOpenAudio(JNIEnv* en
     int burst = output->AAudioStream_getFramesPerBurst(output->stream);
     int capacity = output->AAudioStream_getBufferCapacityInFrames(output->stream);
     if (burst <= 0 || burst > rate / 10 || capacity < burst) goto failed;
-    // A power-of-two ring also preserves the index when the 32-bit counters wrap.
+    // Size the ring for at least 16 bursts and 100 ms so the 40 ms reserve + 40 ms late bound fit
+    // without blocking on small-burst HALs, as a power of two so 32-bit counters wrap cleanly.
+    uint32_t minCapacity = (uint32_t)burst * 16;
+    uint32_t rateCapacity = (uint32_t)rate / 10;
+    if (minCapacity < rateCapacity) minCapacity = rateCapacity;
     uint32_t ringCapacity = 1;
-    while (ringCapacity < (uint32_t)burst * 16) ringCapacity *= 2;
+    while (ringCapacity < minCapacity) ringCapacity *= 2;
     output->queue.samples = calloc((size_t)ringCapacity * (size_t)channels, sizeof(int16_t));
     if (!output->queue.samples) goto failed;
     int target = output->AAudioStream_setBufferSizeInFrames(output->stream, burst * 2);
@@ -356,22 +419,42 @@ static bool audioStreamStopped(AudioOutput* output) {
     return state != AAUDIO_STREAM_STATE_STARTED && state != AAUDIO_STREAM_STATE_STARTING;
 }
 
-static uint32_t writeAudioFrames(AudioOutput* output, const int16_t* pcm, uint32_t frames, int* waits) {
+static uint64_t monotonicNs(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+}
+
+static uint32_t writeAudioFrames(AudioOutput* output, const int16_t* pcm, uint32_t frames, uint64_t* stallStartNs) {
     uint32_t channels = output->queue.channels;
     if (!channels) return 0;
     uint32_t done = 0;
-    while (done < frames && !atomic_load(&output->stopped)) {
+    uint64_t limitNs = (uint64_t)AUDIO_WRITE_STALL_MS * 1000000ull;
+    while (done < frames && !atomic_load_explicit(&output->stopped, memory_order_acquire)) {
         uint32_t count = audioQueueWrite(&output->queue, pcm + (size_t)done * channels, frames - done);
-        if (!count) {
-            // Counted since the callback last made room: a reserve smaller than a packet
-            // waits for it on every write, and only a callback that stops draining stalls.
-            if (++(*waits) >= AUDIO_WRITE_STALL_WAITS) break;
-            struct timespec pause = {0, 1000000};
-            nanosleep(&pause, NULL);
+        if (count > 0) {
+            *stallStartNs = 0;
+            done += count;
             continue;
         }
-        *waits = 0;
-        done += count;
+        uint64_t nowNs = monotonicNs();
+        if (*stallStartNs == 0) *stallStartNs = nowNs;
+        uint64_t elapsedNs = nowNs - *stallStartNs;
+        if (elapsedNs >= limitNs) break;
+
+        atomic_fetch_add_explicit(&output->queue.waiters, 1, memory_order_seq_cst);
+        uint32_t seq = atomic_load_explicit(&output->queue.wakeSeq, memory_order_acquire);
+        if (!atomic_load_explicit(&output->stopped, memory_order_seq_cst)) {
+            count = audioQueueWrite(&output->queue, pcm + (size_t)done * channels, frames - done);
+            if (count > 0) {
+                atomic_fetch_sub_explicit(&output->queue.waiters, 1, memory_order_relaxed);
+                *stallStartNs = 0;
+                done += count;
+                continue;
+            }
+            audioQueueWait(&output->queue, seq, limitNs - elapsedNs);
+        }
+        atomic_fetch_sub_explicit(&output->queue.waiters, 1, memory_order_relaxed);
     }
     return done;
 }
@@ -379,6 +462,7 @@ static uint32_t writeAudioFrames(AudioOutput* output, const int16_t* pcm, uint32
 JNIEXPORT jint JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudio(JNIEnv* env, jclass clazz,
         jlong handle, jshortArray samples, jint length) {
+    (void)clazz;
     AudioOutput* output = (AudioOutput*)(intptr_t)handle;
     uint32_t channels = output ? output->queue.channels : 0;
     if (!output || !samples || channels == 0 || channels > AUDIO_MAX_CHANNELS || length < 0 ||
@@ -388,12 +472,12 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudio(JNIEnv* e
     jshort chunk[AUDIO_WRITE_CHUNK_SAMPLES];
     uint32_t frames = (uint32_t)length / channels;
     uint32_t position = 0;
-    int waits = 0;
-    while (position < frames && !atomic_load(&output->stopped)) {
+    uint64_t stallStartNs = 0;
+    while (position < frames && !atomic_load_explicit(&output->stopped, memory_order_acquire)) {
         uint32_t pieceFrames = frames - position;
         if (pieceFrames > AUDIO_WRITE_CHUNK_SAMPLES / channels) pieceFrames = AUDIO_WRITE_CHUNK_SAMPLES / channels;
         (*env)->GetShortArrayRegion(env, samples, (jsize)(position * channels), (jsize)(pieceFrames * channels), chunk);
-        uint32_t done = writeAudioFrames(output, chunk, pieceFrames, &waits);
+        uint32_t done = writeAudioFrames(output, chunk, pieceFrames, &stallStartNs);
         position += done;
         if (done < pieceFrames) break;
     }
@@ -411,8 +495,8 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudioDirect(JNI
     AudioOutput* output = (AudioOutput*)(intptr_t)handle;
     const int16_t* pcm = (const int16_t*)(intptr_t)pcmPtr;
     if (!output || !pcm || !output->queue.channels || frames < 0) return AUDIO_WRITE_STOPPED;
-    int waits = 0;
-    uint32_t done = writeAudioFrames(output, pcm, (uint32_t)frames, &waits);
+    uint64_t stallStartNs = 0;
+    uint32_t done = writeAudioFrames(output, pcm, (uint32_t)frames, &stallStartNs);
     if (atomic_load(&output->stopped)) return AUDIO_WRITE_STOPPED;
     if (done == (uint32_t)frames) return AUDIO_WRITE_DONE;
     return audioStreamStopped(output) ? AUDIO_WRITE_STOPPED : AUDIO_WRITE_STALLED;
@@ -425,22 +509,25 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeCopyShorts(JNIEnv* e
     (void)clazz;
     const jshort* src = (const jshort*)(intptr_t)pcmPtr;
     if (!src || !dst || count <= 0 || count > (*env)->GetArrayLength(env, dst)) return;
-    jshort* out = (*env)->GetShortArrayElements(env, dst, NULL);
-    if (!out) return;
-    memcpy(out, src, (size_t)count * sizeof(jshort));
-    (*env)->ReleaseShortArrayElements(env, dst, out, 0);
+    (*env)->SetShortArrayRegion(env, dst, 0, (jsize)count, src);
 }
 
-// stop() and cleanup(), from another thread than the writer's: a write waiting on a full ring ends at
-// its next 1 ms step, answering AUDIO_WRITE_STOPPED, instead of holding the renderer for its whole wait.
+// stop() and cleanup(), from another thread than the writer's: wakes any blocked write immediately,
+// answering AUDIO_WRITE_STOPPED instead of holding the renderer for its stall wait.
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAbortAudio(JNIEnv* env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
     AudioOutput* output = (AudioOutput*)(intptr_t)handle;
-    if (output) atomic_store(&output->stopped, true);
+    if (output) {
+        atomic_store_explicit(&output->stopped, true, memory_order_seq_cst);
+        audioQueueWake(&output->queue);
+    }
 }
 
 JNIEXPORT jintArray JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(JNIEnv* env, jclass clazz, jlong handle) {
+    (void)clazz;
     AudioOutput* output = (AudioOutput*)(intptr_t)handle;
     if (!output || !output->stream) return NULL;
     int xruns = output->AAudioStream_getXRunCount(output->stream);
@@ -479,6 +566,8 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioLatencyMillis(J
 // so a larger one adds latency without covering a network stall.
 JNIEXPORT jint JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioBuffer(JNIEnv* env, jclass clazz, jlong handle, jint frames) {
+    (void)env;
+    (void)clazz;
     AudioOutput* output = (AudioOutput*)(intptr_t)handle;
     if (!output || !output->stream) return 0;
     int32_t granted = output->AAudioStream_setBufferSizeInFrames(output->stream, frames);
@@ -488,6 +577,8 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioBuffer(JNIEnv* 
 // The jitter reserve in the ring, sized for its own starvation. Hardware capacity does not bound it.
 JNIEXPORT jint JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserve(JNIEnv* env, jclass clazz, jlong handle, jint frames) {
+    (void)env;
+    (void)clazz;
     AudioOutput* output = (AudioOutput*)(intptr_t)handle;
     if (!output) return 0;
     if (frames <= 0) return (jint)atomic_load(&output->queue.targetFrames);
@@ -500,6 +591,8 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserve(JNIEnv*
 // still grow to cover it. Until it is set (0) every gap is a stall.
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserveLimit(JNIEnv* env, jclass clazz, jlong handle, jint frames) {
+    (void)env;
+    (void)clazz;
     AudioOutput* output = (AudioOutput*)(intptr_t)handle;
     if (!output) return;
     atomic_store(&output->limitFrames, frames > 0 ? (uint32_t)frames : 0);
@@ -508,6 +601,8 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioReserveLimit(JN
 // Frames in the ring that the callback has not taken yet; the decode thread's per-packet drop check.
 JNIEXPORT jint JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioQueued(JNIEnv* env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
     AudioOutput* output = (AudioOutput*)(intptr_t)handle;
     if (!output) return 0;
     return (jint)(atomic_load(&output->queue.writtenFrames) - atomic_load(&output->queue.readFrames));
@@ -518,6 +613,8 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioQueued(JNIEnv* 
 JNIEXPORT jboolean JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSkipLate(JNIEnv* env, jclass clazz, jlong handle,
         jint frames, jint pendingFrames) {
+    (void)env;
+    (void)clazz;
     AudioOutput* output = (AudioOutput*)(intptr_t)handle;
     if (!output) return JNI_FALSE;
     struct timespec now;
@@ -549,5 +646,7 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioCheckAndQueued(
 
 JNIEXPORT void JNICALL
 Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeCloseAudio(JNIEnv* env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
     closeAudio((AudioOutput*)(intptr_t)handle);
 }

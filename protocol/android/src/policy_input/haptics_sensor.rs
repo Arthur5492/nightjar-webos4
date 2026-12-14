@@ -492,35 +492,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_validate
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_transformGyro(
-    mut env: JNIEnv,
-    _: JClass,
-    x: jfloat,
-    y: jfloat,
-    z: jfloat,
-    x_axis: jint,
-    y_axis: jint,
-    z_axis: jint,
-    x_sign: jint,
-    y_sign: jint,
-    z_sign: jint,
-    h_sens: jfloat,
-    v_sens: jfloat,
-    out: JFloatArray,
-) {
-    let mapping = GyroMapping::validate(
-        [x_axis, y_axis, z_axis],
-        [x_sign, y_sign, z_sign],
-        h_sens,
-        v_sens,
-    )
-    .unwrap_or_default();
-    let res = mapping.transform([x, y, z]);
-    write_floats(&mut env, &out, &res);
-}
-
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_motionFilterCreate(
     _: JNIEnv,
     _: JClass,

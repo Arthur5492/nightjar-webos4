@@ -310,7 +310,7 @@ public final class NightjarPolicyJni {
 
     public static native long residencyOp(int op, long handle, long a, long b);
     public static native long residencyOnOutputAndTrack(long handle, long inputToOutputNs, long nowNs,
-                                                        long contentIntervalNs);
+                                                        long contentIntervalNs, int depth);
     public static native long displayGateOp(int op, long handle, long a, long b, long c,
                                             boolean fa, boolean fb);
     public static native boolean displayGateStillHeld(long handle, int minBuckets, double maxSlope);
@@ -318,6 +318,7 @@ public final class NightjarPolicyJni {
     public static native long debtOp(int op, long handle, long a, long b, long c, long d, int e, boolean flag);
     public static native String debtTakeEvent(long handle);
     public static native long inFlightOp(int op, long handle, long a, long b);
+    public static native int inFlightCountAndRelease(long handle, long nowNs, long codecPtsUs, long dueAtNs);
 
     public static native boolean displayQueueApplies(boolean settingOn, boolean latencyOrBalanced,
                                                      boolean scheduled, boolean renderCallbacks,
@@ -333,9 +334,6 @@ public final class NightjarPolicyJni {
     public static native String presentSchedulerOverlayLine(long handle);
 
     public static native long recoveryBackoffOp(int op, long handle, int framesOut);
-    public static native int decoderWantsCatchUp(long residencyHandle, int mode, long enqueueNs, long nowNs,
-                                                 int fpsMilliHz, int drained, int maxOutputDrain,
-                                                 boolean scheduled, int framesIn, int framesOut, int depthBase);
     public static native int decoderRecoveryOp(int op, boolean hasVendorKeys, boolean hasDecoder,
                                                boolean alreadyHungWithKeys, int attempts,
                                                int framesOut, int framesOutAtLastRecovery,

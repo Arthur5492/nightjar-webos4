@@ -78,7 +78,9 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
 
     private final Thread worker;
     private final CountDownLatch shutdownLatch = new CountDownLatch(1);
+    private final Object testLock = new Object();
     private Thread testThread;
+    private volatile Thread stoppingTestThread;
 
     private KishiUsbHapticsSink(
             UsbDeviceConnection connection,
@@ -228,30 +230,61 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
     }
 
     @Override
-    public synchronized void testChannels() {
+    public void testChannels() {
         if (!isOperational()) {
             return;
         }
         cancelTest();
-        testCancelRequested = false;
-        updateTesting(true);
-        Thread t = new Thread(this::runChannelTest, "Kishi waveform test");
-        t.setDaemon(true);
-        testThread = t;
-        t.start();
+        synchronized (testLock) {
+            if (!isOperational()) {
+                return;
+            }
+            testCancelRequested = false;
+            updateTesting(true);
+            Thread t = new Thread(this::runChannelTest, "Kishi waveform test");
+            t.setDaemon(true);
+            testThread = t;
+            t.start();
+        }
+    }
+
+    /** Signals any running channel test to stop without blocking the caller thread. */
+    public void cancelTestAsync() {
+        Thread t;
+        synchronized (testLock) {
+            testCancelRequested = true;
+            t = testThread;
+            testThread = null;
+            if (t != null && t != Thread.currentThread()) {
+                stoppingTestThread = t;
+            }
+        }
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+        }
+        updateTesting(false);
     }
 
     @Override
-    public synchronized void cancelTest() {
-        testCancelRequested = true;
-        Thread t = testThread;
-        testThread = null;
+    public void cancelTest() {
+        Thread t;
+        synchronized (testLock) {
+            testCancelRequested = true;
+            t = testThread;
+            testThread = null;
+            if (t == null) {
+                t = stoppingTestThread;
+            }
+        }
         if (t != null && t != Thread.currentThread()) {
             t.interrupt();
             try {
                 t.join(150);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+            }
+            if (!t.isAlive() && stoppingTestThread == t) {
+                stoppingTestThread = null;
             }
         }
         updateTesting(false);
@@ -514,7 +547,7 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
 
     /** Signals the output worker to shut down and release interface 3 without blocking the caller. */
     public void stopAsync() {
-        cancelTest();
+        cancelTestAsync();
         synchronized (queueLock) {
             if (stopped) {
                 return;
@@ -533,8 +566,20 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
         if (Thread.currentThread() == worker) {
             return shutdownLatch.getCount() == 0;
         }
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
         try {
-            return shutdownLatch.await(Math.max(0L, timeoutMs), TimeUnit.MILLISECONDS);
+            Thread test = stoppingTestThread;
+            if (test != null && test != Thread.currentThread()) {
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, deadlineNs - System.nanoTime()));
+                if (remainingMs > 0L) {
+                    test.join(remainingMs);
+                }
+                if (!test.isAlive()) {
+                    stoppingTestThread = null;
+                }
+            }
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, deadlineNs - System.nanoTime()));
+            return shutdownLatch.await(remainingMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return shutdownLatch.getCount() == 0;

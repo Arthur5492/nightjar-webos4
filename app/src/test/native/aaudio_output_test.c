@@ -90,7 +90,7 @@ static void stallsAreConcealedAndTheirPacketsSkipped(void) {
         }
         now += 200000;
     }
-    assert(skipped == 25 && kept == 8 && refilled == 1728);
+    assert(skipped == 25 && kept == 8 && refilled == 1920);
     assert(atomic_load(&output.skippedFrames) == (uint32_t)skipped * 240);
     assert(atomic_load(&output.skippedFrames) <= atomic_load(&output.concealedFrames));
     // A packet at its own pace is never skipped, even with time still late and the ring full.
@@ -164,7 +164,7 @@ static void gapsAreJitterOrStalls(void) {
     for (int i = 0; i < 3; i++) audioFill(&output, pcm, 192);
     assert(output.dryRun == 96);
     assert(atomic_load(&output.jitterGaps) == 0 && atomic_load(&output.stallGaps) == 0);
-    assert(audioQueueWrite(&output.queue, input, 480) == 432);
+    assert(audioQueueWrite(&output.queue, input, 432) == 432);
     audioFill(&output, pcm, 192);
     assert(!output.concealing);
     assert(atomic_load(&output.jitterGaps) == 1 && atomic_load(&output.stallGaps) == 0);
@@ -266,9 +266,9 @@ static void writesComeOverInPieces(void) {
     // A ring with room for 100 frames takes them, waits out its 100 ms for the rest, and calls the
     // output stalled: nothing says it stopped, so it is not reopened.
     static AudioOutput full;
-    static int16_t smallRing[256 * 2];
+    static int16_t smallRing[100 * 2];
     memset(&full, 0, sizeof(full));
-    audioQueueInit(&full.queue, smallRing, 256, 100);
+    audioQueueInit(&full.queue, smallRing, 100, 100);
     jlong fullHandle = (jlong)(intptr_t)&full;
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudio(&env, NULL, fullHandle, (jshortArray)&small, 240 * 2) == AUDIO_WRITE_STALLED);
     assert(atomic_load(&full.queue.writtenFrames) == 100);
@@ -276,7 +276,7 @@ static void writesComeOverInPieces(void) {
 
     // A stopped output takes nothing.
     atomic_store(&full.stopped, true);
-    audioQueueInit(&full.queue, smallRing, 256, 256);
+    audioQueueInit(&full.queue, smallRing, 100, 100);
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudio(&env, NULL, fullHandle, (jshortArray)&small, 240 * 2) == AUDIO_WRITE_STOPPED);
     assert(atomic_load(&full.queue.writtenFrames) == 0);
 }
@@ -371,7 +371,7 @@ static void* slowCallback(void* context) {
 // still reports the stream running, and a stopped stream only once it no longer does.
 static void stallsAreToldApartFromStoppedStreams(void) {
     static AudioOutput output;
-    static int16_t ring[256 * 2], input[240 * 2];
+    static int16_t ring[100 * 2], input[240 * 2];
     FakeShorts packet = {240 * 2, input};
     const struct JNINativeInterface functions = {
         .GetArrayLength = arrayLength,
@@ -383,7 +383,7 @@ static void stallsAreToldApartFromStoppedStreams(void) {
     output.stream = (AAudioStream*)&output;
     output.AAudioStream_getState = fakeState;
 
-    audioQueueInit(&output.queue, ring, 256, 100);
+    audioQueueInit(&output.queue, ring, 100, 100);
     pthread_t callback;
     assert(pthread_create(&callback, NULL, slowCallback, &output) == 0);
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudio(&env, NULL, handle, (jshortArray)&packet, 240 * 2) == AUDIO_WRITE_DONE);
@@ -391,7 +391,7 @@ static void stallsAreToldApartFromStoppedStreams(void) {
     assert(atomic_load(&output.queue.writtenFrames) == 240);
 
     // The callback paused past the write's 100 ms: stalled, the rest dropped, the stream kept.
-    audioQueueInit(&output.queue, ring, 256, 100);
+    audioQueueInit(&output.queue, ring, 100, 100);
     streamState = AAUDIO_STREAM_STATE_STARTED;
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudio(&env, NULL, handle, (jshortArray)&packet, 240 * 2) == AUDIO_WRITE_STALLED);
     assert(atomic_load(&output.queue.writtenFrames) == 100);
@@ -408,11 +408,11 @@ static void* abortAfterAWhile(void* context) {
     return NULL;
 }
 
-// stop() and cleanup() abort a write waiting on a full ring from their own thread: it returns at
-// its next 1 ms step as stopped, long before its 100 ms, with the rest of the packet unwritten.
+// stop() and cleanup() abort a write waiting on a full ring from their own thread: it wakes
+// immediately via futex as stopped, long before its 100 ms, with the rest of the packet unwritten.
 static void anAbortEndsAWriteWaitingOnAFullRing(void) {
     static AudioOutput output;
-    static int16_t ring[256 * 2], input[240 * 2];
+    static int16_t ring[100 * 2], input[240 * 2];
     FakeShorts packet = {240 * 2, input};
     const struct JNINativeInterface functions = {
         .GetArrayLength = arrayLength,
@@ -423,7 +423,7 @@ static void anAbortEndsAWriteWaitingOnAFullRing(void) {
     memset(&output, 0, sizeof(output));
     output.stream = (AAudioStream*)&output;
     output.AAudioStream_getState = fakeState;
-    audioQueueInit(&output.queue, ring, 256, 100);
+    audioQueueInit(&output.queue, ring, 100, 100);
     pthread_t aborter;
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -434,6 +434,67 @@ static void anAbortEndsAWriteWaitingOnAFullRing(void) {
     long elapsedMs = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
     assert(elapsedMs < AUDIO_WRITE_STALL_WAITS);
     assert(atomic_load(&output.queue.writtenFrames) == 100);
+}
+
+static int setShortRegionCalls;
+
+static void setShortRegion(JNIEnv* env, jshortArray array, jsize start, jsize length, const jshort* buf) {
+    (void)env;
+    FakeShorts* shorts = (FakeShorts*)array;
+    assert(start >= 0 && length >= 0 && start + length <= shorts->length);
+    memcpy(shorts->data + start, buf, (size_t)length * sizeof(jshort));
+    setShortRegionCalls++;
+}
+
+static jshort* failGetShortElements(JNIEnv* env, jshortArray array, jboolean* copy) {
+    (void)env;
+    (void)array;
+    (void)copy;
+    assert(0 && "nativeCopyShorts must not call GetShortArrayElements");
+    return NULL;
+}
+
+static void writesPastTargetFramesAndCopyShortsWithoutPinning(void) {
+    // 96-frame HAL where targetFrames = 192 < 240-frame Opus packet: writes complete immediately.
+    static AudioOutput output;
+    static int16_t ring[2048 * 2], input[480 * 2];
+    for (int i = 0; i < 480 * 2; i++) input[i] = (int16_t)(i - 300);
+    memset(&output, 0, sizeof(output));
+    output.stream = (AAudioStream*)&output;
+    output.AAudioStream_getState = fakeState;
+    audioQueueInit(&output.queue, ring, 2048, 192);
+    jlong handle = (jlong)(intptr_t)&output;
+
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudioDirect(NULL, NULL,
+            handle, (jlong)(intptr_t)input, 240) == AUDIO_WRITE_DONE);
+    assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudioDirect(NULL, NULL,
+            handle, (jlong)(intptr_t)(input + 240 * 2), 240) == AUDIO_WRITE_DONE);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    long elapsedMs = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+    assert(elapsedMs < 20);
+    assert(atomic_load(&output.queue.writtenFrames) == 480);
+    assert(memcmp(ring, input, sizeof(input)) == 0);
+
+    // nativeCopyShorts uses SetShortArrayRegion rather than GetShortArrayElements.
+    int16_t dstBuf[16] = {0};
+    FakeShorts dst = {16, dstBuf};
+    const struct JNINativeInterface functions = {
+        .GetArrayLength = arrayLength,
+        .GetShortArrayElements = failGetShortElements,
+        .SetShortArrayRegion = setShortRegion,
+    };
+    JNIEnv env = &functions;
+    setShortRegionCalls = 0;
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeCopyShorts(&env, NULL,
+            (jlong)(intptr_t)input, (jshortArray)&dst, 8);
+    assert(setShortRegionCalls == 1);
+    assert(memcmp(dstBuf, input, 8 * sizeof(int16_t)) == 0);
+    // Out-of-bounds count is safely ignored.
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeCopyShorts(&env, NULL,
+            (jlong)(intptr_t)input, (jshortArray)&dst, 17);
+    assert(setShortRegionCalls == 1);
 }
 
 int main(void) {
@@ -512,6 +573,7 @@ int main(void) {
     surroundWritesAndFadesKeepEveryChannel();
     stallsAreToldApartFromStoppedStreams();
     anAbortEndsAWriteWaitingOnAFullRing();
+    writesPastTargetFramesAndCopyShortsWithoutPinning();
     puts("AAudio output tests passed");
     return 0;
 }

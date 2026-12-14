@@ -763,7 +763,7 @@ impl AudioRenderer for Audio {
         let pending_ms = crate::engine::pending_audio_ms() as i32;
         let try_direct = &mut self.try_direct_audio;
         b.with_env(|env| {
-            if *try_direct && crate::engine::microphone_state() != crate::engine::MIC_STATE_READY {
+            if *try_direct {
                 let status = b.int(
                     env,
                     b.m.ar_play_direct,
@@ -773,11 +773,23 @@ impl AudioRenderer for Audio {
                         bridge::int(pending_ms),
                     ],
                 );
-                if status == Some(1) {
-                    return Ok(());
-                }
-                if status == Some(-1) {
-                    *try_direct = false;
+                match direct_audio_outcome(status) {
+                    DirectAudioOutcome::Played { echo_output_ms } => {
+                        if let Some(output_ms) = echo_output_ms {
+                            crate::echo::tap_reference(
+                                pcm,
+                                self.channels,
+                                self.sample_rate,
+                                output_ms,
+                            );
+                        }
+                        return Ok(());
+                    }
+                    DirectAudioOutcome::FallbackToArray { disable_direct } => {
+                        if disable_direct {
+                            *try_direct = false;
+                        }
+                    }
                 }
             }
             let shorts = <&JShortArray>::from(array.as_obj());
@@ -806,6 +818,26 @@ impl AudioRenderer for Audio {
         self.array = None;
         self.try_direct_audio = false;
         self.bridge.post(self.bridge.m.ar_cleanup, &[]);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectAudioOutcome {
+    Played { echo_output_ms: Option<i32> },
+    FallbackToArray { disable_direct: bool },
+}
+
+fn direct_audio_outcome(status: Option<i32>) -> DirectAudioOutcome {
+    match status {
+        Some(code) if code > 0 => DirectAudioOutcome::Played {
+            echo_output_ms: ((code & 3) == 3).then_some(code >> 2),
+        },
+        Some(-1) => DirectAudioOutcome::FallbackToArray {
+            disable_direct: true,
+        },
+        _ => DirectAudioOutcome::FallbackToArray {
+            disable_direct: false,
+        },
     }
 }
 

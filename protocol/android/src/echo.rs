@@ -15,10 +15,11 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
 
-use jni::objects::{JClass, JShortArray};
-use jni::sys::{jboolean, jint, jintArray, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
+use jni::objects::{JClass, JShortArray};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jintArray, jlong};
 use sonora::config::{EchoCanceller, HighPassFilter, MaxProcessingRate, Pipeline};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
@@ -160,6 +161,21 @@ impl Canceller {
 }
 
 static CANCELLERS: Slab<Canceller> = Slab::new();
+static ACTIVE_CANCELLER: AtomicI64 = AtomicI64::new(0);
+
+/// Feeds decoded host playback directly into the active canceller without copying through Java.
+pub(crate) fn tap_reference(pcm: &[i16], channels: usize, sample_rate: u32, output_ms: i32) {
+    if sample_rate != RATE as u32 || channels == 0 || pcm.is_empty() {
+        return;
+    }
+    let handle = ACTIVE_CANCELLER.load(Ordering::Acquire);
+    if handle <= 0 {
+        return;
+    }
+    if let Some(canceller) = CANCELLERS.get(handle) {
+        canceller.reference(pcm, channels, output_ms);
+    }
+}
 
 thread_local! {
     static SCRATCH: RefCell<Vec<i16>> = const { RefCell::new(Vec::new()) };
@@ -170,7 +186,11 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoCreate(
     _: JNIEnv,
     _: JClass,
 ) -> jlong {
-    CANCELLERS.insert(Canceller::new())
+    let handle = CANCELLERS.insert(Canceller::new());
+    if handle > 0 {
+        ACTIVE_CANCELLER.store(handle, Ordering::Release);
+    }
+    handle
 }
 
 #[unsafe(no_mangle)]
@@ -233,11 +253,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoProcess(
             && env
                 .set_short_array_region(&pcm, 0, frame.as_slice())
                 .is_ok();
-        if done {
-            JNI_TRUE
-        } else {
-            JNI_FALSE
-        }
+        if done { JNI_TRUE } else { JNI_FALSE }
     })
 }
 
@@ -259,8 +275,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoStats(
     _: JClass,
     handle: jlong,
 ) -> jintArray {
-    let (erle, delay, heard) =
-        CANCELLERS.get(handle).map_or((None, None, false), |c| c.stats());
+    let (erle, delay, heard) = CANCELLERS
+        .get(handle)
+        .map_or((None, None, false), |c| c.stats());
     // {ERLE measured, ERLE in tenths of a dB (negative when it added echo), delay or -1, heard}.
     let erle = erle.filter(|value| value.is_finite());
     let values = [
@@ -284,6 +301,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoDestroy(
     _: JClass,
     handle: jlong,
 ) {
+    let _ = ACTIVE_CANCELLER.compare_exchange(handle, 0, Ordering::AcqRel, Ordering::Acquire);
     CANCELLERS.remove(handle);
 }
 
@@ -476,6 +494,37 @@ mod tests {
         assert!(CANCELLERS.get(-1).is_none());
         assert!(!CANCELLERS.remove(0));
         assert!(!CANCELLERS.remove(-1));
+    }
+
+    #[test]
+    fn active_canceller_tap_reference_feeds_canceller_without_jni_and_honors_lifecycle() {
+        let h1 = CANCELLERS.insert(Canceller::new());
+        assert!(h1 > 0);
+        ACTIVE_CANCELLER.store(h1, Ordering::Release);
+
+        // Mismatched sample rate or zero channels must be ignored harmlessly.
+        tap_reference(&[1000, -1000], 2, 44_100, 10);
+        tap_reference(&[1000, -1000], 0, RATE as u32, 10);
+
+        // Feeding 10ms at 48kHz stereo populates the canceller's reference queue directly.
+        let stereo_frame = vec![4000i16; FRAME * 2];
+        tap_reference(&stereo_frame, 2, RATE as u32, 12);
+        {
+            let c = CANCELLERS.get(h1).expect("active canceller");
+            let r = lock(&c.reference);
+            assert_eq!(r.queued.len(), FRAME);
+        }
+
+        // Removing an older handle must never clobber a newer active canceller.
+        let h2 = CANCELLERS.insert(Canceller::new());
+        ACTIVE_CANCELLER.store(h2, Ordering::Release);
+        let _ = ACTIVE_CANCELLER.compare_exchange(h1, 0, Ordering::AcqRel, Ordering::Acquire);
+        CANCELLERS.remove(h1);
+        assert_eq!(ACTIVE_CANCELLER.load(Ordering::Acquire), h2);
+
+        let _ = ACTIVE_CANCELLER.compare_exchange(h2, 0, Ordering::AcqRel, Ordering::Acquire);
+        CANCELLERS.remove(h2);
+        assert_eq!(ACTIVE_CANCELLER.load(Ordering::Acquire), 0);
     }
 
     #[test]

@@ -36,6 +36,7 @@ import com.limelight.nvstream.http.HostHttpResponseException;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
+import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarSessionJni;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -87,6 +88,7 @@ public class NvConnection {
     final boolean isMonkey;
     final Context appContext;
     volatile ComputerDetails hostDetails = new ComputerDetails();
+    private volatile PermissionCache permissionCache;
     NvHTTP http;
     NvHTTP foundationAbrHttp;
     private Thread connectionThread;
@@ -673,8 +675,51 @@ public class NvConnection {
                 inputBatcher::flush, 0, inputIntervalNs, TimeUnit.NANOSECONDS);
     }
 
-    public boolean canSendInput() { return (NvConnectionActions.streamPermissionBits(this, hostDetails) & 1) != 0; }
-    public boolean canSendControllerInput() { return canSendInput() && (NvConnectionActions.streamPermissionBits(this, hostDetails) & 2) != 0; }
+    private static final class PermissionCache {
+        final ComputerDetails details;
+        final boolean stopRequested;
+        final boolean paired;
+        final long permission;
+        final boolean runtimeBitrate;
+        final int bits;
+
+        PermissionCache(ComputerDetails details, boolean stopRequested, boolean paired,
+                        long permission, boolean runtimeBitrate, int bits) {
+            this.details = details;
+            this.stopRequested = stopRequested;
+            this.paired = paired;
+            this.permission = permission;
+            this.runtimeBitrate = runtimeBitrate;
+            this.bits = bits;
+        }
+    }
+
+    private int cachedStreamPermissionBits() {
+        ComputerDetails details = hostDetails;
+        boolean stopped = stopRequested;
+        boolean paired = details != null && details.pairState == PairingManager.PairState.PAIRED;
+        long permission = details != null ? details.permission : 0L;
+        boolean runtimeBitrate = details != null
+                && details.caps.has(HostCapabilities.Feature.RUNTIME_BITRATE);
+        PermissionCache cache = permissionCache;
+        if (cache != null
+                && cache.details == details
+                && cache.stopRequested == stopped
+                && cache.paired == paired
+                && cache.permission == permission
+                && cache.runtimeBitrate == runtimeBitrate) {
+            return cache.bits;
+        }
+        int bits = NvConnectionActions.streamPermissionBits(this, details);
+        permissionCache = new PermissionCache(
+                details, stopped, paired, permission, runtimeBitrate, bits);
+        return bits;
+    }
+
+    public boolean canSendInput() { return (cachedStreamPermissionBits() & 1) != 0; }
+    public boolean canSendControllerInput() {
+        return canSendInput() && (cachedStreamPermissionBits() & 2) != 0;
+    }
 
     // --- Host Actions & Native API ---
 

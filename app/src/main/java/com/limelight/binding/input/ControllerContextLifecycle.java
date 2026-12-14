@@ -149,6 +149,7 @@ final class ControllerContextLifecycle {
         handler.usbDeviceContexts.clear();
         usbContextCaches.clear();
         handler.waveformControllers.clear();
+        handler.refreshWaveformControllerSnapshot();
         handler.companionWaveformSinks.clear();
         for (UsbRumbleSink sink : new ArrayList<>(handler.companionRumbleSinks.values())) {
             sink.stop();
@@ -753,6 +754,7 @@ final class ControllerContextLifecycle {
         short capabilities = cache.capabilities;
         if ((capabilities & MoonBridge.LI_CCAP_HAPTICS_PCM) != 0) {
             handler.waveformControllers.put((short) context.controllerNumber, context.device);
+            handler.refreshWaveformControllerSnapshot();
             if (context.device instanceof com.limelight.binding.input.driver.DualSenseController) {
                 short slot = context.controllerNumber;
                 ((com.limelight.binding.input.driver.DualSenseController) context.device)

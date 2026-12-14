@@ -5,14 +5,12 @@ use jni::objects::{JBooleanArray, JClass, JFloatArray, JIntArray, JShortArray, J
 use jni::sys::{JNI_FALSE, jboolean, jdouble, jfloat, jint, jlong, jshort};
 use nightjar_policy::controller::deadzone::{fixed_step_delta, fixed_step_next};
 use nightjar_policy::controller::state_machine::{
-    GuideOp, MouseTickPlan, ScrollStick, UsbInputStates, guide_hold_step, hold_quit_combo,
-    menu_combo_mask, mouse_packet_step, mouse_tick_step, pick_menu_mouse_target, quit_button_flag, quit_combo_mask,
-    release_quit_combo, should_arm_menu_combo, should_arm_menu_combo_with,
-    should_open_menu_on_release,
-    start_long_press_toggles_mouse, tap_hold_remaining_ms, usb_guide_hold_step,
+    GuideOp, MouseTickPlan, ScrollStick, UsbInputStates, guide_hold_step, menu_combo_mask,
+    mouse_packet_step, mouse_tick_step, pick_menu_mouse_target, quit_button_flag, quit_combo_mask,
+    usb_guide_hold_step,
 };
 
-use super::{USB_STATE_SLAB, jbool, write_floats, write_ints};
+use super::{USB_STATE_SLAB, write_floats, write_ints};
 use crate::string;
 
 #[unsafe(no_mangle)]
@@ -42,7 +40,13 @@ fn usb_steer_menu_step(
     out_keys: &mut [i32; 14],
 ) -> (jint, usize) {
     let Some((clear_combos, keys, count)) = USB_STATE_SLAB.with(handle, |s| {
-        s.steer_menu_with_triggers(controller_id, buttons as u32, left_trigger, right_trigger, menu_combo as u32)
+        s.steer_menu_with_triggers(
+            controller_id,
+            buttons as u32,
+            left_trigger,
+            right_trigger,
+            menu_combo as u32,
+        )
     }) else {
         out_keys[0] = 0;
         return (0, 1);
@@ -172,42 +176,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_quitButt
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_holdQuitComboStep(
-    mut env: JNIEnv,
-    _: JClass,
-    pending: jboolean,
-    buttons: jint,
-    combo: JString,
-) -> jboolean {
-    let combo = string(&mut env, &combo);
-    jbool(hold_quit_combo(
-        pending != JNI_FALSE,
-        buttons as u32,
-        combo.as_deref().unwrap_or(""),
-    ))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_releaseQuitComboStep(
-    _: JNIEnv,
-    _: JClass,
-    pending: jboolean,
-    buttons: jint,
-) -> jint {
-    let (new_pending, should_leave) = release_quit_combo(pending != JNI_FALSE, buttons as u32);
-    i32::from(new_pending) | (i32::from(should_leave) << 1)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_shouldArmMenuCombo(
-    _: JNIEnv,
-    _: JClass,
-    held_buttons: jint,
-) -> jboolean {
-    jbool(should_arm_menu_combo(held_buttons as u32))
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_menuComboMask(
     mut env: JNIEnv,
     _: JClass,
@@ -217,16 +185,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_menuComb
     let menu = string(&mut env, &menu);
     let quit = string(&mut env, &quit);
     menu_combo_mask(menu.as_deref().unwrap_or(""), quit.as_deref().unwrap_or("")) as jint
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_shouldArmMenuComboWith(
-    _: JNIEnv,
-    _: JClass,
-    held_buttons: jint,
-    custom: jint,
-) -> jboolean {
-    jbool(should_arm_menu_combo_with(held_buttons as u32, custom as u32))
 }
 
 /// One controller button in the open Control Center sheet, through the menu combo's gate kept in
@@ -255,46 +213,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_menuComb
         Step::Replay => 2,
         Step::Close => 3,
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_shouldOpenMenuOnRelease(
-    _: JNIEnv,
-    _: JClass,
-    pending_exit: jboolean,
-    input_map: jint,
-    pressed_empty: jboolean,
-) -> jboolean {
-    jbool(should_open_menu_on_release(
-        pending_exit != JNI_FALSE,
-        input_map as u32,
-        pressed_empty != JNI_FALSE,
-    ))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_tapHoldRemainingMs(
-    _: JNIEnv,
-    _: JClass,
-    down_time_ms: jlong,
-    event_time_ms: jlong,
-) -> jlong {
-    tap_hold_remaining_ms(down_time_ms, event_time_ms)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_startLongPressTogglesMouse(
-    _: JNIEnv,
-    _: JClass,
-    start_down_time_ms: jlong,
-    event_time_ms: jlong,
-    mouse_emulation_enabled: jboolean,
-) -> jboolean {
-    jbool(start_long_press_toggles_mouse(
-        start_down_time_ms,
-        event_time_ms,
-        mouse_emulation_enabled != JNI_FALSE,
-    ))
 }
 
 #[unsafe(no_mangle)]
@@ -450,9 +368,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_mousePac
 }
 
 fn mouse_tick_flags(plan: MouseTickPlan) -> i32 {
-    i32::from(plan.has_move1)
-        | (i32::from(plan.has_move2) << 1)
-        | (i32::from(plan.has_scroll) << 2)
+    i32::from(plan.has_move1) | (i32::from(plan.has_move2) << 1) | (i32::from(plan.has_scroll) << 2)
 }
 
 #[unsafe(no_mangle)]

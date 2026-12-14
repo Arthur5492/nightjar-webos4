@@ -6,6 +6,7 @@ import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Shows each decoded frame at the host's frame time plus a small delay that covers recent jitter
@@ -148,8 +149,9 @@ final class HostFrameClock {
         if (!schedule && !probe && !trackRate) return;
         int minIntervalUs = maxRefreshHz > 0 ? (int) (1_000_000f / maxRefreshHz) : 0;
         scheduling = schedule;
-        trackingRate = trackRate;
         bridge.start(minIntervalUs, adaptive);
+        resetContentRateCache();
+        trackingRate = trackRate;
         started = true;
         clear();
         if (!probe) return;
@@ -180,6 +182,7 @@ final class HostFrameClock {
             started = false;
             bridge.stop();
         }
+        resetContentRateCache();
     }
 
     /**
@@ -195,6 +198,13 @@ final class HostFrameClock {
     void reset() {
         clear();
         bridge.reset();
+        resetContentRateCache();
+    }
+
+    private void resetContentRateCache() {
+        int nextVer = contentRateVersion.incrementAndGet();
+        cachedContentRateMilliHz = 0;
+        cachedContentRateVersion = nextVer;
     }
 
     private synchronized void clear() {
@@ -203,9 +213,16 @@ final class HostFrameClock {
     }
 
     /** Remembers the host timestamp of the frame queued with the codec timestamp codecPtsUs. */
+    private final AtomicInteger contentRateVersion = new AtomicInteger();
+    private volatile int cachedContentRateVersion;
+    private volatile int cachedContentRateMilliHz;
+
     void onQueued(long codecPtsUs, long frameHostUs) {
         remember(codecPtsUs, frameHostUs);
-        if (trackingRate && frameHostUs >= 0) bridge.observe(frameHostUs);
+        if (trackingRate && frameHostUs >= 0) {
+            bridge.observe(frameHostUs);
+            contentRateVersion.incrementAndGet();
+        }
     }
 
     private synchronized void remember(long codecPtsUs, long frameHostUs) {
@@ -279,7 +296,13 @@ final class HostFrameClock {
      * started with trackRate, or after it stopped. Fed by [onQueued].
      */
     int contentRateMilliHz() {
-        return trackingRate ? bridge.contentRate() : 0;
+        if (!trackingRate) return 0;
+        int ver = contentRateVersion.get();
+        if (ver != cachedContentRateVersion) {
+            cachedContentRateMilliHz = bridge.contentRate();
+            cachedContentRateVersion = ver;
+        }
+        return cachedContentRateMilliHz;
     }
 
     /** One overlay line, or null before the first scheduled frame. */

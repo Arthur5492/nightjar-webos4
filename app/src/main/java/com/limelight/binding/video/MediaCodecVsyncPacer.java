@@ -169,6 +169,7 @@ final class MediaCodecVsyncPacer {
     private volatile RefreshSlotsAppliesCache refreshSlotsAppliesCache;
     // Tracks whether native HoldStamp currently holds non-default state so 1:1 refresh frames skip JNI reset.
     private boolean holdStampActive;
+    private boolean refreshSlotsActive;
 
     private static final long SAFE_LATCH_BOUND = 1L << 59;
 
@@ -399,7 +400,10 @@ final class MediaCodecVsyncPacer {
             r.vsyncTimeNs = 0;
             liveDeadline = false;
             resetLatencySamples();
-            r.refreshSlots.reset();
+            if (refreshSlotsActive) {
+                r.refreshSlots.reset();
+                refreshSlotsActive = false;
+            }
             r.pyroWaveDisplayClock.reset(r.vsyncIntervalNs);
         }
         r.framePresenter.cadenceGuard.onStreamOrDisplayCadence(r.streamFrameRateMilliHz, intervalNs);
@@ -728,8 +732,9 @@ final class MediaCodecVsyncPacer {
     }
 
     private void forgetDecoderSlot() {
-        if (refreshSlot.vsyncNs != 0) {
+        if (refreshSlot.vsyncNs != 0 || refreshSlotsActive) {
             r.refreshSlots.reset();
+            refreshSlotsActive = false;
             refreshSlot.vsyncNs = 0;
         }
     }
@@ -791,6 +796,7 @@ final class MediaCodecVsyncPacer {
         // A frame arriving early can still take its predecessor's turn. Keep the
         // claim across jitter, letting the planner shed a sustained offset.
         if (restart) forgetDecoderSlot();
+        refreshSlotsActive = true;
         r.refreshSlots.plan(releaseNs, vsyncNs, intervalNs, leadNs, refreshSlot);
         if (refreshSlot.vsyncNs == 0) return releaseNs;
         // A shorter live deadline can move the earliest reachable refresh back
@@ -910,7 +916,10 @@ final class MediaCodecVsyncPacer {
         int fpsMilliHz = r.streamFrameRateMilliHz;
         if (!grid || fpsMilliHz < 1000 || fpsMilliHz > 1_000_000 ||
                 !cachedRefreshSlotsApplies(cachedFrameIntervalNs(fpsMilliHz), intervalNs)) {
-            r.refreshSlots.reset();
+            if (refreshSlotsActive) {
+                r.refreshSlots.reset();
+                refreshSlotsActive = false;
+            }
             slot.vsyncNs = 0;
             slot.shared = false;
             slot.holdNs = 0;
@@ -921,6 +930,7 @@ final class MediaCodecVsyncPacer {
 
     private long stampRefreshSlot(long releaseNs, long vsyncNs, long intervalNs, long deadlineNs,
                                   RefreshSlots.Slot slot) {
+        refreshSlotsActive = true;
         r.refreshSlots.plan(releaseNs, vsyncNs, intervalNs, deadlineNs, slot);
         if (!slotPlateauLogged) {
             slotPlateauLogged = true;

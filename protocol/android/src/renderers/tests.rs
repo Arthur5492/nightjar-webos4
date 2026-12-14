@@ -336,7 +336,10 @@ fn audio_stream_stats_tracks_codec_format_and_resets_cleanly() {
     };
     record_audio_setup(&opus_setup);
     AUDIO_BYTES.fetch_add(160, Ordering::Relaxed);
-    assert_eq!(audio_stream_stats(), [i64::from(CODEC_OPUS), 2, 48_000, 16, 160]);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_OPUS), 2, 48_000, 16, 160]
+    );
 
     let pcm_setup = AudioSetup {
         configuration: AudioConfiguration::SURROUND_51,
@@ -347,7 +350,10 @@ fn audio_stream_stats_tracks_codec_format_and_resets_cleanly() {
         pcm_format: None,
     };
     record_audio_setup(&pcm_setup);
-    assert_eq!(audio_stream_stats(), [i64::from(CODEC_PCM), 6, 48_000, 16, 0]);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_PCM), 6, 48_000, 16, 0]
+    );
 
     let eac3_setup = AudioSetup {
         configuration: AudioConfiguration::SURROUND_51,
@@ -358,8 +364,51 @@ fn audio_stream_stats_tracks_codec_format_and_resets_cleanly() {
         pcm_format: None,
     };
     record_audio_setup(&eac3_setup);
-    assert_eq!(audio_stream_stats(), [i64::from(CODEC_EAC3), 6, 48_000, 0, 0]);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_EAC3), 6, 48_000, 0, 0]
+    );
 
     reset_audio_stream_stats();
     assert_eq!(audio_stream_stats(), [0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn direct_audio_outcome_decodes_played_echo_ms_and_fallback_codes() {
+    assert_eq!(
+        direct_audio_outcome(Some(1)),
+        DirectAudioOutcome::Played {
+            echo_output_ms: None
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some((42 << 2) | 3)),
+        DirectAudioOutcome::Played {
+            echo_output_ms: Some(42)
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some(3)),
+        DirectAudioOutcome::Played {
+            echo_output_ms: Some(0)
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some(0)),
+        DirectAudioOutcome::FallbackToArray {
+            disable_direct: false
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some(-1)),
+        DirectAudioOutcome::FallbackToArray {
+            disable_direct: true
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(None),
+        DirectAudioOutcome::FallbackToArray {
+            disable_direct: false
+        }
+    );
 }
