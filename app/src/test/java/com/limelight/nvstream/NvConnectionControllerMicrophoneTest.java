@@ -7,18 +7,23 @@ import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
+import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
+import org.robolectric.shadows.ShadowAudioRecord;
 import org.robolectric.util.ReflectionHelpers;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
@@ -422,6 +427,180 @@ public class NvConnectionControllerMicrophoneTest {
             assertEquals("Unmute microphone", controllerButton.getContentDescription());
         } finally {
             activity.close();
+        }
+    }
+
+    @After
+    public void clearAudioRecordSource() {
+        ShadowAudioRecord.clearSource();
+    }
+
+    @Test public void stopMicrophoneRacingBeforeStartDoesNotOrphanCaptureThread() throws Exception {
+        ShadowAudioRecord.setSource(new ShadowAudioRecord.AudioRecordSource() {
+            @Override public int readInShortArray(short[] data, int offset, int size, boolean blocking) {
+                try {
+                    Thread.sleep(MicrophoneCapture.FRAME_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return size;
+            }
+        });
+        RealLifecycleConnection connection = new RealLifecycleConnection(73);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            connection.nextBeforeStart.set(() -> {
+                try {
+                    worker.submit(() -> NvConnectionAudio.stopMicrophone(connection)).get(5, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            connection.startOrdinary();
+            assertEquals(1, connection.realCaptures.size());
+            RaceCapture capture = connection.realCaptures.get(0);
+            assertFalse("orphaned MicrophoneCapture must be stopped", capture.isCapturing());
+            assertNull("orphaned capture thread must terminate and clear", ReflectionHelpers.getField(capture, "thread"));
+            assertFalse(connection.isMicrophoneCapturing());
+            assertNull(ReflectionHelpers.getField(connection, "microphone"));
+        } finally {
+            for (RaceCapture capture : connection.realCaptures) {
+                capture.stop();
+            }
+            worker.shutdownNow();
+        }
+    }
+
+    @Test public void controllerAttachAndDetachRacingBeforeStartStopsOrphanWithoutClobberingReplacement() throws Exception {
+        ShadowAudioRecord.setSource(new ShadowAudioRecord.AudioRecordSource() {
+            @Override public int readInShortArray(short[] data, int offset, int size, boolean blocking) {
+                try {
+                    Thread.sleep(MicrophoneCapture.FRAME_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return size;
+            }
+        });
+        RealLifecycleConnection connection = new RealLifecycleConnection(73);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        Object pad = new Object();
+        try {
+            connection.nextBeforeStart.set(() -> {
+                try {
+                    worker.submit(() -> {
+                        connection.controllerMicrophoneState(pad, true, true, false);
+                        connection.controllerMicrophoneState(pad, true, false, false);
+                    }).get(5, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            connection.startOrdinary();
+            assertEquals(2, connection.realCaptures.size());
+            RaceCapture first = connection.realCaptures.get(0);
+            RaceCapture second = connection.realCaptures.get(1);
+            assertFalse("orphaned first capture must be stopped", first.isCapturing());
+            assertNull("orphaned first thread must terminate and clear", ReflectionHelpers.getField(first, "thread"));
+            assertTrue("replacement capture must remain active", second.isCapturing());
+            assertSame(second, ReflectionHelpers.getField(connection, "microphone"));
+            assertTrue(connection.isMicrophoneCapturing());
+        } finally {
+            NvConnectionAudio.stopMicrophone(connection);
+            for (RaceCapture capture : connection.realCaptures) {
+                capture.stop();
+            }
+            worker.shutdownNow();
+        }
+    }
+
+    @Test public void stopRequestedBeforePostStartRecheckClearsOwnershipAndStopsCapture() throws Exception {
+        ShadowAudioRecord.setSource(new ShadowAudioRecord.AudioRecordSource() {
+            @Override public int readInShortArray(short[] data, int offset, int size, boolean blocking) {
+                try {
+                    Thread.sleep(MicrophoneCapture.FRAME_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return size;
+            }
+        });
+        RealLifecycleConnection connection = new RealLifecycleConnection(73);
+        AtomicInteger notifications = new AtomicInteger();
+        AtomicBoolean heldLockInListener = new AtomicBoolean();
+        connection.setMicrophoneStateListener(() -> {
+            if (Thread.holdsLock(connection)) {
+                heldLockInListener.set(true);
+            }
+            notifications.incrementAndGet();
+        });
+        int initialNotifications = notifications.get();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            connection.nextBeforeStart.set(() -> {
+                try {
+                    worker.submit(() -> {
+                        synchronized (connection) {
+                            ReflectionHelpers.setField(connection, "stopRequested", true);
+                        }
+                    }).get(5, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            connection.startOrdinary();
+            assertEquals(1, connection.realCaptures.size());
+            RaceCapture capture = connection.realCaptures.get(0);
+            assertFalse("capture must stop when stopRequested becomes true", capture.isCapturing());
+            assertNull(ReflectionHelpers.getField(capture, "thread"));
+            assertNull(ReflectionHelpers.getField(connection, "microphone"));
+            assertFalse("micStateListener must not fire under synchronized (conn)", heldLockInListener.get());
+            assertTrue("clearing orphaned microphone ownership must notify state listeners",
+                    notifications.get() > initialNotifications);
+        } finally {
+            for (RaceCapture capture : connection.realCaptures) {
+                capture.stop();
+            }
+            worker.shutdownNow();
+        }
+    }
+
+    private static class RealLifecycleConnection extends NvConnection {
+        final List<RaceCapture> realCaptures = new ArrayList<>();
+        final AtomicReference<Runnable> nextBeforeStart = new AtomicReference<>();
+
+        RealLifecycleConnection(int appId) {
+            super(null, new ComputerDetails.AddressTuple("127.0.0.1", 47989), 47984, "test",
+                    new StreamConfiguration.Builder().setApp(new NvApp("Test", appId, false)).build(), null, null);
+            ReflectionHelpers.setField(this, "micEnabled", true);
+            ReflectionHelpers.setField(this, "micPermitted", true);
+            ReflectionHelpers.setField(this, "nativeConnected", true);
+        }
+
+        @Override boolean microphoneCapturePermitted() { return canSendInput(); }
+
+        @Override MicrophoneCapture createMicrophoneCapture(boolean muted, MicrophoneCapture.FailureListener failed) {
+            RaceCapture capture = new RaceCapture(muted, failed, nextBeforeStart.getAndSet(null));
+            realCaptures.add(capture);
+            return capture;
+        }
+
+        void startOrdinary() { ReflectionHelpers.callInstanceMethod(this, "startMicrophone"); }
+    }
+
+    private static class RaceCapture extends MicrophoneCapture {
+        private final Runnable beforeStart;
+
+        RaceCapture(boolean muted, MicrophoneCapture.FailureListener failed, Runnable beforeStart) {
+            super((pcm, samples) -> 0, muted, com.limelight.binding.audio.MicProcessing.DEFAULT, null, null, failed);
+            this.beforeStart = beforeStart;
+        }
+
+        @Override public void start() {
+            if (beforeStart != null) {
+                beforeStart.run();
+            }
+            super.start();
         }
     }
 

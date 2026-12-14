@@ -239,6 +239,22 @@ final class NvConnectionAudio {
         }
         // Start outside synchronized (conn) so captureStartListener never fires under the connection lock.
         started.start();
+        boolean orphaned;
+        boolean cleared = false;
+        synchronized (conn) {
+            orphaned = conn.microphone != started || conn.stopRequested;
+            if (orphaned && conn.microphone == started) {
+                conn.microphone = null;
+                cleared = true;
+            }
+        }
+        if (orphaned) {
+            started.stop();
+            if (cleared) {
+                notifyMicrophoneStateChanged(conn);
+            }
+            return;
+        }
         notifyMicrophoneStateChanged(conn);
     }
 

@@ -146,13 +146,18 @@ final class StreamSettingsSearchAndSummaries {
     /**
      * A row of SettingRules.WHEN_ROWS in the list while it can do nothing (it holds a changed value, or a search result
      * opened it) says why: a switch in its summary, a list or slider after its value, as unusedReason's rows do.
+     * When {@code scope} is non-null, only rows present in {@code scope} are updated so off-screen sections whose
+     * base summaries were not reset do not accumulate duplicate reason suffixes.
      */
-    static void showWhenReasons(StreamSettingsFragment fragment, SharedPreferences prefs) {
+    static void showWhenReasons(StreamSettingsFragment fragment, SharedPreferences prefs, PreferenceGroup scope) {
         StreamSettings activity = (StreamSettings) fragment.getActivity();
         if (activity == null) return;
         List<String> rows = new ArrayList<>(SettingRules.WHEN_ROWS);
         rows.addAll(SettingRules.NOTE_ROWS);
         for (String key : rows) {
+            if (scope != null && scope.findPreference(key) == null) {
+                continue;
+            }
             Preference pref = fragment.allPreferences.get(key);
             if (pref == null || SettingRules.TAGGED_SWITCHES.contains(key) || fragment.hidden.contains(key)
                     || fragment.idle.contains(key) || fragment.folded.contains(key)) {

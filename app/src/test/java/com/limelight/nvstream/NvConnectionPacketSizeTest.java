@@ -176,9 +176,10 @@ public class NvConnectionPacketSizeTest {
         assertEquals(1392, NvConnectionHapticsFlagTest.CapturingBridge.packetSize);
         assertFalse(autoPublic.context.jumboFallback);
 
-        // Explicit STREAM_CFG_LOCAL + default 1392 + jumboFrames=true probes 8160 and upgrades to 8192.
+        // Explicit STREAM_CFG_LOCAL + default 1392 + jumboFrames=true probes 8160 (skipping the
+        // redundant 1392 control probe on a clean <0.5% loss pass) and upgrades to 8192.
         NvConnection localPass = startStream("192.0.2.1", StreamConfiguration.STREAM_CFG_LOCAL, 1392, jumboHostXml);
-        assertEquals(List.of(8160, 1392), FakeHost.probedPacketSizes);
+        assertEquals(List.of(8160), FakeHost.probedPacketSizes);
         assertEquals(8192, NvConnectionHapticsFlagTest.CapturingBridge.packetSize);
         assertFalse(localPass.context.jumboFallback);
 
@@ -336,13 +337,13 @@ public class NvConnectionPacketSizeTest {
         int[] autoLanPass = NightjarSessionJni.resolvePacketSizePreflight(
                 0, true, false, 8192, true, 1392, true, false, 0, passingProbe);
         assertArrayEquals(new int[] {8192, 0}, autoLanPass);
-        assertEquals(List.of(8160, 1392), probedSizes);
+        assertEquals(List.of(8160), probedSizes);
 
         probedSizes.clear();
         int[] localLanPass = NightjarSessionJni.resolvePacketSizePreflight(
                 1, true, false, 8192, true, 1392, true, false, 0, passingProbe);
         assertArrayEquals(new int[] {8192, 0}, localLanPass);
-        assertEquals(List.of(8160, 1392), probedSizes);
+        assertEquals(List.of(8160), probedSizes);
 
         probedSizes.clear();
         int[] autoLanFail = NightjarSessionJni.resolvePacketSizePreflight(

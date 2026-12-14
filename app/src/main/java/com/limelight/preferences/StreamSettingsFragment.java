@@ -140,7 +140,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
             for (PreferenceCategory category : searchCategories.keySet()) {
                 StreamSettingsSearchAndSummaries.updateValueSummaries(this, category);
             }
-            StreamSettingsSearchAndSummaries.showWhenReasons(this, prefs);
+            StreamSettingsSearchAndSummaries.showWhenReasons(this, prefs, null);
             searchSummariesStale = false;
             filterPreferences();
         } else {
@@ -148,7 +148,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
             filterPreferences();
             updateSimpleScreenSummary();
             StreamSettingsSearchAndSummaries.updateValueSummaries(this, getPreferenceScreen());
-            StreamSettingsSearchAndSummaries.showWhenReasons(this, prefs);
+            StreamSettingsSearchAndSummaries.showWhenReasons(this, prefs, getPreferenceScreen());
         }
         applyListNavigationAndFocus(true);
     }
@@ -171,7 +171,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         for (PreferenceCategory category : searchCategories.keySet()) {
             StreamSettingsSearchAndSummaries.updateValueSummaries(this, category);
         }
-        StreamSettingsSearchAndSummaries.showWhenReasons(this, prefs);
+        StreamSettingsSearchAndSummaries.showWhenReasons(this, prefs, null);
         searchSummariesStale = false;
     }
 
@@ -181,7 +181,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         SharedPreferences prefs = getPreferenceManager().getSharedPreferences();
         applySettingRules(prefs);
         StreamSettingsSearchAndSummaries.updateValueSummaries(this, getPreferenceScreen());
-        StreamSettingsSearchAndSummaries.showWhenReasons(this, prefs);
+        StreamSettingsSearchAndSummaries.showWhenReasons(this, prefs, getPreferenceScreen());
         syncStudioCard();
     }
 
@@ -670,7 +670,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
             for (PreferenceCategory category : searchCategories.keySet()) {
                 StreamSettingsSearchAndSummaries.updateValueSummaries(this, category);
             }
-            StreamSettingsSearchAndSummaries.showWhenReasons(this, settings);
+            StreamSettingsSearchAndSummaries.showWhenReasons(this, settings, null);
             searchSummariesStale = false;
             screen.removeAll();
             filterPreferences();
@@ -680,7 +680,7 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
             filterPreferences();
             updateSimpleScreenSummary();
             StreamSettingsSearchAndSummaries.updateValueSummaries(this, getPreferenceScreen());
-            StreamSettingsSearchAndSummaries.showWhenReasons(this, settings);
+            StreamSettingsSearchAndSummaries.showWhenReasons(this, settings, getPreferenceScreen());
         }
         initialized = true;
         initialStateApplied = true;
