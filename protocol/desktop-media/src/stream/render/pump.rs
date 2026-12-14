@@ -221,7 +221,7 @@ impl Streaming {
                         Some(ModeApply::Rate(mode)) => {
                             self.pending_mode = None;
                             self.late_mode = None;
-                            self.stream_rate_changed(mode.fps_millihz.div_ceil(1000));
+                            self.stream_rate_changed(mode.fps_millihz);
                         }
                         // The timeout already put the old mode back: apply the whole asked mode.
                         Some(ModeApply::Whole(mode)) => {
@@ -275,7 +275,7 @@ impl Streaming {
                     u32::from(before.requested.height),
                     before.requested.fps_millihz.div_ceil(1000),
                 );
-                self.stream_rate_changed(before.fps_millihz.div_ceil(1000).max(1));
+                self.stream_rate_changed(before.fps_millihz);
             }
             let quality_on = self.quality_mode != QualityMode::Off;
             self.quality_policy = None;

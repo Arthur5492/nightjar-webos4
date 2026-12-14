@@ -764,7 +764,8 @@ public class ComputerManagerService extends Service {
                 if (snap.optBoolean("needs_vpn_stun", false) && details.uuid != null) {
                     scheduleVpnStun(details.uuid, details.externalPort);
                 }
-                if (details.state == ComputerDetails.State.ONLINE) wakeTargets.polled(details);
+                // Offline invalidates a pending read and lets the next wake refresh immediately.
+                wakeTargets.polled(details);
                 final Context appCtx = getApplicationContext();
                 com.limelight.nativeapi.HubSyncController.onPumpSnapshot(this, details, d -> com.limelight.nativeapi.HubSyncController.nativeClientFor(appCtx, d));
                 ComputerManagerListener currentListener = listener;
@@ -910,8 +911,7 @@ public class ComputerManagerService extends Service {
         String certB64 = optNull(snap, "server_cert_b64");
         if (certB64 != null) target.serverCert = decodeCert(certB64);
         if (si != null) {
-            int port = target.activeAddress != null ? target.activeAddress.port : NvHTTP.DEFAULT_HTTP_PORT;
-            NvHTTP.applyServerInfoSnapshot(target, si, port);
+            NvHTTP.applyServerInfoSnapshot(target, si);
         } else {
             String capsRaw = optNull(snap, "capabilities_json");
             if (capsRaw != null && !capsRaw.isEmpty()) {

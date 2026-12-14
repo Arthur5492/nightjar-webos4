@@ -446,6 +446,7 @@ final class PreferenceReader {
         config.hevcLowLatencyMode = PreferenceConfiguration.readHevcLowLatencyMode(prefs);
         config.disableHevcLowLatency = config.hevcLowLatencyMode == HEVC_LOW_LATENCY_OFF;
         config.phonePerformanceHints = prefs.getBoolean(PHONE_PERFORMANCE_HINTS_PREF_STRING, true);
+        config.decoderCpuWarmup = prefs.getString(DECODER_CPU_WARMUP_PREF_STRING, "off");
         config.fractionalVsync = prefs.getBoolean(FRACTIONAL_VSYNC_PREF_STRING, DEFAULT_FRACTIONAL_VSYNC);
         config.clientRoaming = prefs.getBoolean(CLIENT_ROAMING_PREF_STRING, true);
         config.roamingMetered = prefs.getBoolean(ROAMING_METERED_PREF_STRING, false);

@@ -364,6 +364,121 @@ fn reads_on(_: &super::super::drm_vrr::Display) -> super::super::drm_vrr::Readin
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn recurring_uneven_turns_on_a_wayland_grid_can_complete_an_inconclusive_check() {
+    use super::super::wl_presentation::{Outcome, Shown, VSYNC};
+
+    let mut probe = drm_probe(reads_on);
+    probe.drm = Some(super::super::drm_vrr::Reading::Unknown(
+        "no matching CRTC".into(),
+    ));
+    let mut now = 1_000_000;
+    for frame in 1..=440 {
+        let turns = match frame {
+            // A burst during startup, then two separate hitches much later.
+            63 | 67 | 390 | 439 => 3,
+            64 | 68 | 391 | 440 => 1,
+            _ => 2,
+        };
+        now += 8_333 * turns;
+        let shown = Shown {
+            frame,
+            ready_us: now - 7_000,
+            requested_us: now - 6_000,
+            refresh_ns: 8_333_333,
+            outcome: Outcome::Presented {
+                to_glass_ns: Some(6_000_000),
+                flags: VSYNC,
+            },
+        };
+        probe.observe_wayland(&shown, 120.0, 60_000);
+        probe.decide_unavailable(around());
+        assert_eq!(probe.fixed_refresh(), frame == 440, "picture {frame}");
+    }
+
+    // A real reading always wins, and evidence belongs to this display.
+    probe.drm = Some(reads_on(&dp1(0)));
+    probe.decide_unavailable(around());
+    assert!(probe.verdict().refreshes_on_present());
+    probe.forget();
+    probe.drm = Some(super::super::drm_vrr::Reading::Unknown("moved".into()));
+    probe.decide_unavailable(around());
+    assert!(!probe.fixed_refresh());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wayland_needs_a_matching_grid_and_an_actual_cadence_error() {
+    use super::super::wl_presentation::{Outcome, Shown, VSYNC};
+
+    let check = |hz, fps, period, flags, jitter, skip, correction: bool| {
+        let mut grid = WaylandGrid::default();
+        let mut now = 1_000_000;
+        for frame in 1..=130 {
+            let turns = match frame {
+                87 | 127 if correction => 1,
+                88 | 128 if correction => 3,
+                _ => 2,
+            };
+            now += 8_333 * turns;
+            if frame == skip {
+                continue;
+            }
+            grid.observe(
+                &Shown {
+                    frame,
+                    ready_us: now - 7_000,
+                    requested_us: now - 6_000 + u64::from(frame % 2) * jitter,
+                    refresh_ns: period,
+                    outcome: Outcome::Presented {
+                        to_glass_ns: Some(6_000_000),
+                        flags,
+                    },
+                },
+                hz,
+                fps,
+            );
+        }
+        grid.fixed
+    };
+    let ns = 8_333_333;
+    assert!(check(120.0, 60_000, ns, VSYNC, 0, 0, true));
+    assert!(
+        !check(120.0, 60_000, ns, VSYNC, 0, 0, false),
+        "already steady"
+    );
+    assert!(
+        !check(120.0, 60_000, 0, VSYNC, 0, 0, true),
+        "variable or unknown refresh"
+    );
+    assert!(
+        !check(120.0, 60_000, ns, 0, 0, 0, true),
+        "no vblank confirmation"
+    );
+    assert!(
+        !check(120.0, 60_000, ns, VSYNC, 900, 0, true),
+        "timestamps off the grid"
+    );
+    assert!(
+        !check(120.0, 60_000, ns, VSYNC, 0, 87, true),
+        "missing feedback"
+    );
+    assert!(
+        !check(120.0, 60_000, ns, VSYNC, 0, 65, true),
+        "too few consecutive samples"
+    );
+    assert!(!check(120.0, 120_000, ns, VSYNC, 0, 0, true), "one-to-one");
+    assert!(
+        !check(120.0, 50_000, ns, VSYNC, 0, 0, true),
+        "not an integer multiple"
+    );
+    assert!(
+        !check(144.0, 72_000, ns, VSYNC, 0, 0, true),
+        "another output's period"
+    );
+}
+
+#[cfg(target_os = "linux")]
 fn dp1(_: u32) -> super::super::drm_vrr::Display {
     super::super::drm_vrr::Display { name: Some("DP-1".into()), width: 3440, height: 1440, refresh_hz: 144.0 }
 }

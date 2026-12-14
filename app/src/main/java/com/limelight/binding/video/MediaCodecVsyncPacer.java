@@ -17,6 +17,7 @@ import android.os.Process;
 import android.view.Choreographer;
 
 import com.limelight.LimeLog;
+import com.limelight.binding.audio.AvSyncOffset;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -31,6 +32,7 @@ final class MediaCodecVsyncPacer {
 
     private long nextFrameTimeNanos;
     private int pacingFrameRateMilliHz;
+    private long pacingIntervalNs;
     private boolean missedDueVsync;
     // Fractional V-Sync: native hold stamp state and the refresh grid the phase report aims at
     // (0 and 1 without a hold), set where a frame is released as it comes out (holdStampNs).
@@ -39,9 +41,11 @@ final class MediaCodecVsyncPacer {
     private volatile long heldAnchorNs;
     /** The refreshes smoothDisplayNs last logged holding each frame for, 1 before it held any. Decoder thread. */
     private int smoothHoldLogged = 1;
-    // Balanced at the panel's own rate: each thread owns its own reusable Slot; reset when the display changes.
+    // At the panel rate the decoder and Choreographer each own a reusable slot.
     private final RefreshSlots.Slot refreshSlot = new RefreshSlots.Slot();
     private final RefreshSlots.Slot vsyncRefreshSlot = new RefreshSlots.Slot();
+    private final VsyncTimeline.LatchConflicts latchConflicts = new VsyncTimeline.LatchConflicts();
+    private boolean liveDeadline;
     private volatile boolean slotPlateauLogged;
     private volatile boolean slotSharedLogged;
     volatile HandlerThread choreographerHandlerThread;
@@ -244,7 +248,9 @@ final class MediaCodecVsyncPacer {
     void resetPacingOnRecovery() {
         nextFrameTimeNanos = 0;
         pacingFrameRateMilliHz = 0;
+        pacingIntervalNs = 0;
         missedDueVsync = false;
+        if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY) resetLatencyRecovery();
     }
 
     static long nextVsyncTimeNs(long nowNs, long vsyncNs, long intervalNs, long presentationDeadlineNs) {
@@ -261,11 +267,10 @@ final class MediaCodecVsyncPacer {
                 && readyNs >= -SAFE_LATCH_BOUND && readyNs <= SAFE_LATCH_BOUND
                 && vsyncNs <= SAFE_LATCH_BOUND
                 && presentationDeadlineNs >= -SAFE_LATCH_BOUND && presentationDeadlineNs <= SAFE_LATCH_BOUND) {
-            long lead = Math.max(0L, presentationDeadlineNs);
-            long diff = readyNs + lead - vsyncNs;
-            long intervals = Math.max(1L, Math.floorDiv(diff, intervalNs) + 1L);
-            long nextVsync = vsyncNs + intervals * intervalNs;
-            return nextVsync - presentationDeadlineNs - readyNs;
+            // Same phase calculation as vsync::latch_slack_ns. A callback during
+            // handoff can move the anchor past the ready time by whole refreshes.
+            long since = readyNs + Math.max(0L, presentationDeadlineNs) - vsyncNs;
+            return intervalNs - Math.floorMod(since, intervalNs);
         }
         return NightjarPolicyJni.vsyncTiming(2, readyNs, vsyncNs, intervalNs, presentationDeadlineNs, 0, false);
     }
@@ -390,6 +395,8 @@ final class MediaCodecVsyncPacer {
             r.appVsyncOffsetNs = r.streamDisplay.getAppVsyncOffsetNanos();
             // Wait for a sample from the new mode before reporting its phase.
             r.vsyncTimeNs = 0;
+            liveDeadline = false;
+            latchConflicts.reset();
             r.refreshSlots.reset();
             r.pyroWaveDisplayClock.reset(r.vsyncIntervalNs);
         }
@@ -423,6 +430,10 @@ final class MediaCodecVsyncPacer {
             // Keep Choreographer cadence monotonic even when VsyncTimeline.anchorNs steps by a refresh.
             callbackVsyncNs = frameTimeNanos - r.appVsyncOffsetNs;
             r.vsyncTimeNs = anchorNs > 0 ? anchorNs : callbackVsyncNs;
+            liveDeadline = anchorNs > 0 && deadlineLeadNs > 0;
+            if (!liveDeadline || Math.abs(deadlineLeadNs - r.vsyncPresentationDeadlineNs) > r.vsyncIntervalNs / 2) {
+                latchConflicts.reset();
+            }
             if (deadlineLeadNs >= 0) r.vsyncPresentationDeadlineNs = deadlineLeadNs;
             reportedNs = reportedPresentationDeadlineNs;
         }
@@ -451,8 +462,10 @@ final class MediaCodecVsyncPacer {
         // Only the Choreographer thread advances the cadence. A rate change starts a new
         // timeline here instead of racing its deadline from a connection/UI callback.
         int fpsMilliHz = r.streamFrameRateMilliHz;
-        if (pacingFrameRateMilliHz != fpsMilliHz) {
+        long intervalNs = r.vsyncIntervalNs;
+        if (pacingFrameRateMilliHz != fpsMilliHz || pacingIntervalNs != intervalNs) {
             pacingFrameRateMilliHz = fpsMilliHz;
+            pacingIntervalNs = intervalNs;
             nextFrameTimeNanos = 0;
             missedDueVsync = false;
         }
@@ -462,7 +475,7 @@ final class MediaCodecVsyncPacer {
         // multiple each frame gets the same number of refreshes, as fractional V-Sync holds them,
         // so the setting does nothing here (SettingRules.fractionalVsyncApplies). Phase lock
         // reports decoder-ready arrival slack against this held render grid (reportBalancedPhaseSlack).
-        if (FramePacingPolicy.isFrameDue(nextFrameTimeNanos, callbackVsyncNs, r.vsyncIntervalNs)) {
+        if (FramePacingPolicy.isFrameDue(nextFrameTimeNanos, callbackVsyncNs, intervalNs)) {
             int nextOutputBuffer;
             synchronized (r.outputBufferQueue) {
                 nextOutputBuffer = r.outputBufferQueue.poll();
@@ -470,7 +483,7 @@ final class MediaCodecVsyncPacer {
             if (nextOutputBuffer == IntRing.EMPTY) {
                 missedDueVsync = true;
             } else {
-                long releaseNs = System.nanoTime();
+                long releaseNs = r.nowNs();
                 long outputNs = r.frameLatencyStats.getOutputNs(nextOutputBuffer);
                 try {
                     if (r.framePresenter.displayQueueDropDue(releaseNs)) {
@@ -484,13 +497,9 @@ final class MediaCodecVsyncPacer {
                         r.framePresenter.releaseOutputFrame(nextOutputBuffer, displayAtNs);
                         r.noteFrameRendered();
                     }
-                    long intervalNs = r.vsyncIntervalNs;
-                    boolean lateVsync = missedDueVsync ||
-                            (nextFrameTimeNanos != 0 && intervalNs > 0 &&
-                                    callbackVsyncNs - nextFrameTimeNanos >= (intervalNs * 3L) / 4L);
-                    missedDueVsync = false;
                     nextFrameTimeNanos = FramePacingPolicy.nextFrameTimeNsMilliHz(
-                            lateVsync ? 0L : nextFrameTimeNanos, callbackVsyncNs, fpsMilliHz);
+                            missedDueVsync ? 0L : nextFrameTimeNanos, callbackVsyncNs, intervalNs, fpsMilliHz);
+                    missedDueVsync = false;
                     reportBalancedPhaseSlack(outputNs, frameTimeNanos);
                 } catch (IllegalStateException ignored) {
                     // The frame was counted as submitted before the release threw.
@@ -702,10 +711,52 @@ final class MediaCodecVsyncPacer {
         return vrrForHolds(adaptiveInUse());
     }
 
+    void resetLatencyRecovery() {
+        synchronized (r.vsyncMonitor) {
+            latchConflicts.reset();
+            forgetDecoderSlot();
+        }
+    }
+
+    private void forgetDecoderSlot() {
+        if (refreshSlot.vsyncNs != 0) {
+            r.refreshSlots.reset();
+            refreshSlot.vsyncNs = 0;
+        }
+    }
+
+    /**
+     * Only repeated 1:1 latch conflicts need separate turns. A host that accepts phase
+     * reports can still have no spare source picture to steer at 1:1. Keep reporting
+     * the unpaced readiness so the host can take over when it has room again.
+     */
+    long latencyDisplayNs(long releaseNs) {
+        int fpsMilliHz = r.streamFrameRateMilliHz;
+        long vsyncNs, intervalNs, recoveryLeadNs = 0;
+        synchronized (r.vsyncMonitor) {
+            vsyncNs = r.vsyncTimeNs;
+            intervalNs = r.vsyncIntervalNs;
+            if (liveDeadline && r.refreshSlotsEnabled && r.outputVsyncAvailable &&
+                    fpsMilliHz >= 1000 && fpsMilliHz <= 1_000_000 &&
+                    !r.prefs.vrr && !r.outputHasArrSupport && r.upscaler == null && r.vulkanRenderer == null &&
+                    AvSyncOffset.appliedOffsetMs() == 0) {
+                recoveryLeadNs = latchConflicts.recoveryLeadNs(releaseNs, vsyncNs, intervalNs,
+                        r.vsyncPresentationDeadlineNs, cachedFrameIntervalNs(fpsMilliHz));
+            } else {
+                latchConflicts.reset();
+            }
+        }
+        if (recoveryLeadNs != 0) {
+            if (holdStampActive) holdStampNs(releaseNs, 1, false);
+            return stampRefreshSlot(releaseNs, vsyncNs, intervalNs, recoveryLeadNs, refreshSlot);
+        }
+        forgetDecoderSlot();
+        return r.hostPhaseLock ? heldDisplayNs(releaseNs) : releaseNs;
+    }
+
     long heldDisplayNs(long releaseNs) {
-        // Lowest latency takes each frame as it comes unless the host locks its phase: a fractional
-        // hold only adds a refresh of wait to a mode that does not use one. Smoothest, capped and
-        // Balanced keep theirs.
+        // Lowest latency uses a fractional hold only with host phase lock. Recovery at
+        // the panel's own rate uses a separate grid and never enables a fractional hold.
         int refreshes = r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY
                 && !r.hostPhaseLock ? 1 : heldRefreshes();
         long stampNs = holdStampNs(releaseNs, refreshes, false);
@@ -726,10 +777,7 @@ final class MediaCodecVsyncPacer {
             // Without a usable grid keep MediaCodec's untimed release overload.
             return refreshSlot.vsyncNs != 0 ? target : 0;
         }
-        if (refreshSlot.vsyncNs != 0) {
-            r.refreshSlots.reset();
-            refreshSlot.vsyncNs = 0;
-        }
+        forgetDecoderSlot();
         return holdStampNs(releaseNs, refreshes, true);
     }
 
@@ -811,6 +859,11 @@ final class MediaCodecVsyncPacer {
             slot.holdNs = 0;
             return allowHold ? heldDisplayNs(releaseNs) : releaseNs;
         }
+        return stampRefreshSlot(releaseNs, vsyncNs, intervalNs, deadlineNs, slot);
+    }
+
+    private long stampRefreshSlot(long releaseNs, long vsyncNs, long intervalNs, long deadlineNs,
+                                  RefreshSlots.Slot slot) {
         r.refreshSlots.plan(releaseNs, vsyncNs, intervalNs, deadlineNs, slot);
         if (!slotPlateauLogged) {
             slotPlateauLogged = true;
@@ -924,6 +977,8 @@ final class MediaCodecVsyncPacer {
                 r.framePresenter.countRenderRelease(r.heldIndex, nowNs, releaseNs);
             }
             r.framePresenter.releaseOutputFrame(r.heldIndex, releaseNs);
+            // Sample the final output after any scheduler replacement and before codec handoff.
+            reportPhaseSlack(nowNs);
         }
     }
 

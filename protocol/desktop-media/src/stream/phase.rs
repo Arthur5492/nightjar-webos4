@@ -195,6 +195,13 @@ impl HeldAnchor {
     pub fn presented(&mut self, count: u32) {
         let aimed = self.pending.take();
         let late_aim = std::mem::take(&mut self.pending_late);
+        // A turn counted from an unconfirmed picture already includes the
+        // last observed delay. DXGI can repeat one sample for many frames.
+        // Don't add that same refresh on every prediction. Keep prev_late
+        // until a different picture confirms or clears the compositor delay.
+        if self.shown_at.is_none() && self.aimed.is_some() && aimed.is_some() {
+            self.late = 0;
+        }
         (self.picture, self.shown_at, self.aimed) = (count, None, aimed);
         if count == 0 {
             return;
@@ -406,13 +413,24 @@ impl HeldClock {
 
     /// Frame `frame` reached the display at `at_us`. The last picture's time is where the next turn
     /// counts from. The feedback of the picture before it may come only after the last one went out
-    /// (the compositor answers at the refresh, the poll runs after a present): with nothing else
-    /// known of the last picture, it shows a hold after that one.
+    /// (the compositor answers at the refresh, the poll runs after a present). Keep the last
+    /// picture's intended turn on the measured display clock even when feedback is a frame
+    /// behind. Otherwise a small difference between nominal and actual refresh accumulates
+    /// until the present goes out before the turn opens.
     pub fn shown(&mut self, frame: u32, at_us: u64) {
         if self.picture == Some(frame) {
             self.shown_us = Some(at_us);
-        } else if self.before == Some(frame) && self.shown_us.is_none() && self.aimed_us.is_none() && self.held > 1 {
-            self.aimed_us = Some(at_us + u64::from(self.held) * self.period_us);
+        } else if self.before == Some(frame)
+            && self.shown_us.is_none()
+            && self.held > 1
+            && self.period_us > 0
+        {
+            // Preserve a deliberate shorter or longer turn. With no aim yet, start a
+            // full turn after the picture that the compositor just confirmed.
+            let ticks = self.aimed_us.map_or(u64::from(self.held), |aim| {
+                (aim.saturating_sub(at_us) + self.period_us / 2) / self.period_us
+            });
+            self.aimed_us = Some(at_us + ticks.max(1) * self.period_us);
         }
     }
 

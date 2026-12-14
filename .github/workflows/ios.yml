@@ -1,5 +1,7 @@
 name: iOS
 
+# Main is mirrored from RamazanKara/Rubylight only after nightjar-ios.yml passes there,
+# so this workflow runs on pull requests and manual dispatches rather than duplicating main pushes.
 on:
   pull_request:
     paths:
@@ -9,24 +11,76 @@ on:
       - 'app/src/main/assets/**'
       - 'app/src/main/res/**'
       - '.github/workflows/ios.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'protocol/**'
-      - 'scripts/**'
-      - 'app/build.gradle'
-      - 'app/src/main/assets/**'
-      - 'app/src/main/res/**'
-      - '.github/workflows/ios.yml'
   workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  ios:
-    name: iOS on macos-15-intel
-    runs-on: macos-15-intel
+  ios-device:
+    name: iOS device on macos-15
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+      # Pinned to the host's compiler (rust-toolchain.toml in the Rubylight repo).
+      RUSTUP_TOOLCHAIN: '1.98.1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    defaults:
+      run:
+        working-directory: protocol
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          bash ../scripts/install-apple-build-tools.sh nasm
+          rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          rustup target add aarch64-apple-ios
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: 'protocol -> target'
+          key: ios-device-${{ hashFiles('protocol/Cargo.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: media-cache
+        with:
+          path: protocol/target/ios-native/iphoneos-*/prefix
+          key: ios-media-device-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/ios-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch') }}
+      - name: Build static iOS device media libraries
+        if: steps.media-cache.outputs.cache-hit != 'true'
+        run: bash desktop-media/ios-deps.sh "$PWD/target/ios-native" iphoneos arm64
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.media-cache.outputs.cache-hit != 'true'
+        with:
+          path: protocol/target/ios-native/iphoneos-*/prefix
+          key: ${{ steps.media-cache.outputs.cache-primary-key }}
+      - name: Build and verify device .ipa (aarch64-apple-ios)
+        run: |
+          python3 desktop/package-ios.py --ipa
+          ipa=$(ls target/aarch64-apple-ios/release/Nightjar-*-ios-arm64.ipa)
+          python3 desktop/tests/verify_ios_bundle.py --platform device --arch arm64 "$ipa"
+          python3 -m unittest discover -s desktop/tests -p "test_package_ios.py"
+          mkdir -p "$RUNNER_TEMP/ios-artifacts"
+          cp "$ipa" "$RUNNER_TEMP/ios-artifacts/"
+      - name: Upload iOS .ipa
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nightjar-ios-device
+          path: ${{ runner.temp }}/ios-artifacts
+          retention-days: 7
+
+  ios-simulator:
+    name: iOS simulator on macos-15
+    runs-on: macos-15
     timeout-minutes: 75
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '16.0'
@@ -54,33 +108,30 @@ jobs:
           fi
           echo "SIM_ARCH=$sim_arch" >> "$GITHUB_ENV"
           echo "SIM_TRIPLE=$sim_triple" >> "$GITHUB_ENV"
-          rustup target add aarch64-apple-ios "$sim_triple"
+          rustup target add "$sim_triple"
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphonesimulator --show-sdk-path
           xcrun simctl list runtimes available
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: 'protocol -> target'
-          key: ios-${{ hashFiles('protocol/Cargo.toml') }}
+          key: ios-simulator-${{ hashFiles('protocol/Cargo.toml') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: media-cache
         with:
-          path: protocol/target/ios-native/*/prefix
-          key: ios-media-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/ios-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch') }}
-      - name: Build and verify device .ipa (aarch64-apple-ios)
-        run: |
-          python3 desktop/package-ios.py --ipa
-          ipa=$(ls target/aarch64-apple-ios/release/Nightjar-*-ios-arm64.ipa)
-          python3 desktop/tests/verify_ios_bundle.py --platform device --arch arm64 "$ipa"
-          python3 -m unittest discover -s desktop/tests -p "test_package_ios.py"
-          mkdir -p "$RUNNER_TEMP/ios-artifacts"
-          cp "$ipa" "$RUNNER_TEMP/ios-artifacts/"
-      - name: Build and verify simulator .app
-        run: |
-          python3 desktop/package-ios.py --debug --simulator --arch "$SIM_ARCH"
-          python3 desktop/tests/verify_ios_bundle.py --platform simulator --arch "$SIM_ARCH" "target/$SIM_TRIPLE/debug/Nightjar.app"
-      - name: Smoke-test Nightjar.app on a booted iOS Simulator
+          path: protocol/target/ios-native/iphonesimulator-*/prefix
+          key: ios-media-simulator-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/ios-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch') }}
+      - name: Build static iOS Simulator media libraries
+        if: steps.media-cache.outputs.cache-hit != 'true'
+        run: bash desktop-media/ios-deps.sh "$PWD/target/ios-native" iphonesimulator "$SIM_ARCH"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.media-cache.outputs.cache-hit != 'true'
+        with:
+          path: protocol/target/ios-native/iphonesimulator-*/prefix
+          key: ${{ steps.media-cache.outputs.cache-primary-key }}
+      # Start booting the Simulator before compiling Nightjar.app so boot overlaps with compilation.
+      - name: Select and start booting iOS Simulator
         run: |
           set -euo pipefail
           udid=$(python3 - <<'PY'
@@ -136,9 +187,18 @@ jobs:
           print(udid)
           PY
           )
-          echo "$(date -u +%H:%M:%S) Using iOS Simulator UDID: $udid"
+          echo "SIM_UDID=$udid" >> "$GITHUB_ENV"
+          echo "$(date -u +%H:%M:%S) Booting iOS Simulator UDID: $udid"
           xcrun simctl boot "$udid" || true
-          echo "$(date -u +%H:%M:%S) Waiting for Simulator boot..."
+      - name: Build and verify simulator .app
+        run: |
+          python3 desktop/package-ios.py --debug --simulator --arch "$SIM_ARCH"
+          python3 desktop/tests/verify_ios_bundle.py --platform simulator --arch "$SIM_ARCH" "target/$SIM_TRIPLE/debug/Nightjar.app"
+      - name: Smoke-test Nightjar.app on a booted iOS Simulator
+        run: |
+          set -euo pipefail
+          udid="$SIM_UDID"
+          echo "$(date -u +%H:%M:%S) Waiting for Simulator boot ($udid)..."
           xcrun simctl bootstatus "$udid" -b
           echo "$(date -u +%H:%M:%S) Installing Nightjar.app..."
           xcrun simctl install "$udid" "target/$SIM_TRIPLE/debug/Nightjar.app"
@@ -170,9 +230,9 @@ jobs:
           xcrun simctl io "$udid" screenshot "$RUNNER_TEMP/ios-artifacts/ios-simulator-launch.png"
           xcrun simctl terminate "$udid" io.github.ramazankara.nightjar.ios || true
           xcrun simctl shutdown "$udid" || true
-      - name: Upload iOS .ipa and Simulator screenshot
+      - name: Upload iOS Simulator screenshot
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: nightjar-ios
+          name: nightjar-ios-simulator
           path: ${{ runner.temp }}/ios-artifacts
           retention-days: 7

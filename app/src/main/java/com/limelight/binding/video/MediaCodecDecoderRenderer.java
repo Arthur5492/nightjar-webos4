@@ -263,6 +263,19 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     }
     public String takeCompositorWatchEvent() { return compositorWatch.takeEvent(); }
     public boolean isCompositorKeepaliveLockedOn() { return compositorWatch.isLockedOn(); }
+    public boolean isCallbackRecoveryLocked() { return compositorWatch.isCallbackRecoveryLocked(); }
+    public boolean startRememberedCompositorProbe() {
+        return compositorWatch.startRememberedProbe(System.nanoTime());
+    }
+
+    /** A frame callback describes the screen only when the codec outputs straight to the display. */
+    public String directCompositorTarget() {
+        String decoder = activeDecoderName;
+        if (decoder == null || !session.frameRenderedListenerSet || vulkanRenderer != null
+                || upscaler != null || packing != null || vsyncPacer.streamExceedsDisplayRefresh()) return null;
+        return decoder + "|" + videoFormat + "|" + initialWidth + "x" + initialHeight + "@"
+                + streamFrameRateMilliHz + "|" + prefs.framePacing;
+    }
     public void setRenderTarget(Surface renderTarget, int width, int height) { this.renderTarget = renderTarget; renderWidth = width; renderHeight = height; }
     public void updateRenderSize(int width, int height) { if (width > 0 && height > 0) { renderWidth = width; renderHeight = height; } }
     void noteFrameRendered() { pendingRenderedFrames.incrementAndGet(); }

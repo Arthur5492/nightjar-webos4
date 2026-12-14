@@ -416,6 +416,129 @@ fn a_late_packet_in_a_block_without_parity_is_not_a_lost_frame() {
     assert!(lost(&events), "speculative loss with parity");
 }
 
+fn after_decoded_idr_with_rfi() -> (Host, VideoReceiver) {
+    let mut host = Host::new();
+    let mut rx = VideoReceiver::new(VideoConfig {
+        rfi: true,
+        ..config(0x1)
+    });
+    for packet in host.frame(&h264_idr(), 2) {
+        rx.receive(&packet, 1_000, &mut Vec::new());
+    }
+    rx.frame_decoded(FrameType::Idr);
+    (host, rx)
+}
+
+#[test]
+fn a_speculative_invalidation_does_not_discard_a_complete_or_repaired_frame() {
+    // Let one more data packet than parity can repair arrive late. With five data
+    // packets and one parity packet, the order is 0, 3, 4, 1, 2, 5.
+    for (count, fec, missing) in [
+        (5, 20, false),
+        (5, 20, true),
+        (15, 10, false),
+        (30, 5, false),
+    ] {
+        let (mut host, mut rx) = after_decoded_idr_with_rfi();
+        host.fec_percent = fec;
+        let mut events = Vec::new();
+        let payload = h264_p(count * (PACKET_SIZE - 16) - 16);
+        let packets = host.frame(&payload, 1);
+        let late = packets.len() - count + 1;
+        let order = [0]
+            .into_iter()
+            .chain(late + 1..count)
+            .chain(1..=late)
+            .chain(count..packets.len());
+        for (arrival, index) in order.enumerate() {
+            if missing && index == 1 {
+                continue;
+            }
+            // Every packet was a separate socket read.
+            let now = 17_000 + 40 * arrival as u64;
+            rx.receive_in_batch(&packets[index], now, true, &mut events);
+            assert_eq!(
+                rx.stats().frame_drops,
+                0,
+                "a drop arms the post-loss freeze"
+            );
+        }
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            VideoEvent::Signal(VideoSignal::InvalidateFrames { .. } | VideoSignal::RequestIdr)
+        )));
+        assert_eq!(rx.stats().packets_recovered, u64::from(missing));
+        assert_eq!(frames(&events).len(), 1);
+        let completed = count - 1 + usize::from(missing);
+        assert_eq!(
+            frames(&events)[0].enqueue_time_us,
+            17_000 + 40 * completed as u64
+        );
+        assert_eq!(&frames(&events)[0].data()[..payload.len()], &payload);
+        // A normal inter frame can follow without an anchor from the host.
+        for packet in host.frame(&h264_p(100), 1) {
+            rx.receive(&packet, 34_000, &mut events);
+        }
+        assert_eq!(frames(&events).len(), 2);
+        assert_eq!(rx.stats().frame_drops, 0);
+    }
+}
+
+#[test]
+fn a_speculative_invalidation_still_reports_real_loss_early_and_only_once() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    let packets = host.frame(&h264_p(5000), 1);
+    rx.receive_in_batch(&packets[0], 17_000, true, &mut events);
+    rx.receive_in_batch(&packets[3], 17_040, true, &mut events);
+    let requests = |events: &[VideoEvent]| {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
+                )
+            })
+            .count()
+    };
+    assert_eq!(requests(&events), 0);
+    rx.receive_in_batch(&packets[4], 18_041, true, &mut events);
+    assert_eq!(
+        requests(&events),
+        1,
+        "a persistent gap is reported before parity"
+    );
+    rx.receive_in_batch(&packets[5], 18_100, true, &mut events);
+    let repair = host.frame(&h264_p(2000), 5);
+    rx.receive(&repair[0], 34_000, &mut events);
+    assert_eq!(rx.stats().frame_drops, 1, "confirmed at the block boundary");
+    for packet in &repair[1..] {
+        rx.receive(packet, 34_100, &mut events);
+    }
+    assert_eq!(requests(&events), 1);
+    assert_eq!(frames(&events).len(), 1);
+    assert!(frames(&events)[0].after_invalidation);
+}
+
+#[test]
+fn loss_of_the_whole_tail_is_reported_as_soon_as_the_next_block_starts() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    let packets = host.frame(&h264_p(5000), 1);
+    rx.receive_in_batch(&packets[0], 17_000, false, &mut events);
+    rx.receive_in_batch(&packets[3], 17_040, true, &mut events);
+    assert_eq!(rx.stats().frame_drops, 0);
+
+    let next = host.frame(&h264_p(5000), 1);
+    rx.receive_in_batch(&next[0], 17_200, false, &mut events);
+    assert_eq!(rx.stats().frame_drops, 1);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
+    )));
+}
+
 #[test]
 fn encrypted_packets_decrypt() {
     use aes_gcm::aead::generic_array::GenericArray;

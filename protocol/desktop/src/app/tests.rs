@@ -26,6 +26,30 @@ fn windows_only_uses_scrgb_swapchain_for_hdr_10bit_sdr_and_ai_on_hdr_display() {
 }
 
 #[test]
+fn passive_controller_events_use_the_time_left_before_the_next_picture() {
+    let start = Instant::now();
+    let after_poll = start + Duration::from_micros(800);
+    let remaining = |wait, repeat, repaint| {
+        stream_deadline(start, after_poll, wait, repeat, repaint)
+            .saturating_duration_since(after_poll)
+    };
+    let frame = Duration::from_micros(1200);
+    assert_eq!(remaining(frame, None, None), Duration::from_micros(400));
+    assert_eq!(
+        remaining(Duration::from_micros(700), None, None),
+        Duration::ZERO
+    );
+    // The repeat uses the same clock as the picture, with a 1 ms allowance.
+    assert_eq!(
+        remaining(frame, Some(Duration::ZERO), None),
+        Duration::from_micros(200)
+    );
+    // The menu asks for the repaint after polling, with no time to subtract again.
+    let repaint = Duration::from_micros(300);
+    assert_eq!(remaining(frame, None, Some(repaint)), repaint);
+}
+
+#[test]
 fn stream_sleep_avoids_busy_spin() {
     // Sub-1.5 ms pacing tail uses kernel timer SDL_DelayNS, never SDL_DelayPrecise.
     assert_eq!(stream_sleep(Duration::from_micros(800), None), StreamSleep::DelayNs(800_000));

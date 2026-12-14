@@ -98,12 +98,14 @@ final class GameLifecycle {
 
     /** Device screen just turned off via Power/sleep: trigger Quick Suspend before Doze cuts sockets. */
     void onScreenOff() {
+        game.videoOutput.pauseDecoderWarmup();
         maybeAutoSuspendForSleep(false);
     }
 
     /** Lock screen dismissed: reconnect a sleep-stopped stream or resume a still-connected quick-wake stream. */
     void onUserPresent() {
         if (game.isFinishing() || game.isDestroyed()) return;
+        game.videoOutput.updatePlaybackState();
         game.sleepSuspendAttempted = false;
         if (!game.foreground) return;
         if (game.streamRecovery.resumeStoppedStreamIfNeeded(true)) {
@@ -276,7 +278,7 @@ final class GameLifecycle {
                 UiHelper.notifyStreamExitingPiP(game);
             }
         }
-        game.videoOutput.updateCompositorHeartbeat();
+        game.videoOutput.updatePlaybackState();
         game.videoOutput.updateHdrMaxBrightness();
         game.overlays.updateHardwareMetricsPolling();
     }
@@ -666,7 +668,7 @@ final class GameLifecycle {
             game.audioHapticsEngine.setPaused(false);
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) applyAudioFrontState(true);
-        game.videoOutput.updateCompositorHeartbeat();
+        game.videoOutput.updatePlaybackState();
         game.videoOutput.updateHdrMaxBrightness();
         game.videoOutput.armHdrRecomposition();
         if (AutoQuickSuspendPolicy.shouldDeferResumeForKeyguard(game.autoSuspendedForSleep, game.isKeyguardLocked())
@@ -716,7 +718,7 @@ final class GameLifecycle {
             game.audioHapticsEngine.setPaused(true);
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) applyAudioFrontState(false);
-        game.videoOutput.updateCompositorHeartbeat();
+        game.videoOutput.updatePlaybackState();
         game.videoOutput.updateHdrMaxBrightness();
         game.recoveryCancelledOnPause = game.recoveryHandoffInProgress || game.pendingRecovery != null
                 || (game.streamRecovery.isRecoveryAttempt() && game.connecting);

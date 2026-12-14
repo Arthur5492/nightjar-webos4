@@ -42,6 +42,7 @@ public class JmDNSDiscoveryAgent extends MdnsDiscoveryAgent {
 
         @Override public void serviceRemoved(ServiceEvent event) {
             String name = event.getInfo().getName();
+            serviceLost(name, generation);
             synchronized (pendingResolution) {
                 pendingResolution.remove(name);
                 pendingRetries.remove(name);

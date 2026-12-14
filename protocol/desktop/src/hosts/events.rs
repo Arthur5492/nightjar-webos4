@@ -21,6 +21,14 @@ impl Hosts {
         while let Ok(event) = self.events.try_recv() {
             drained_any = true;
             match event {
+                Event::LanMiss { id, seq } => {
+                    // A miss must not supersede a slower full poll's answer.
+                    if self.poll_landed(id, seq) {
+                        self.start_poll(id, Lane::Asked);
+                    } else if let Some(host) = self.get_mut(id).filter(|h| h.poll_seq == seq) {
+                        host.polling = false;
+                    }
+                }
                 Event::Info {
                     id,
                     seq,
@@ -585,6 +593,17 @@ impl Hosts {
         let Some(index) = self.list.iter().position(|h| h.id == id) else {
             return false;
         };
+        // The user can pin a different endpoint while a poll is in flight.
+        // Its old result cannot identify, merge or update the newly pinned PC.
+        let accepts = |h: &Host| {
+            h.record
+                .pinned_address
+                .as_deref()
+                .is_none_or(|a| a == address)
+        };
+        if !accepts(&self.list[index]) {
+            return false;
+        }
         // A newly found address may belong to a host already listed under another one.
         if let Ok(info) = &result {
             if let Some(certificate) = self.link_claims.get(&id)
@@ -680,7 +699,9 @@ impl Hosts {
                 self.drop_workers(gone);
                 changed = true;
                 let index = self.list.iter().position(|h| h.id == keep_id).unwrap_or(0);
-                changed |= self.store_info(index, address, path, result);
+                if accepts(&self.list[index]) {
+                    changed |= self.store_info(index, address, path, result);
+                }
                 // The sighting's poll is over with it: the kept PC is asked over pinned HTTPS now.
                 if keep_id != id && self.get_mut(keep_id).is_some_and(|h| std::mem::take(&mut h.pinned_check)) {
                     self.poll_one(keep_id);
@@ -720,6 +741,7 @@ impl Hosts {
                 host.via_remote = (remote && host.record.address != address && host.record.pinned_address.is_none())
                     .then(|| address.clone());
                 if !remote {
+                    host.announced.clear();
                     changed |= move_to(&mut host.record, &address);
                 }
                 if host.record.unique_id != info.unique_id {
@@ -729,6 +751,9 @@ impl Hosts {
                         clear_hub_id = Some(host.record.unique_id.clone());
                         host.record.notices.clear();
                         host.record.other_http_ports.clear();
+                        host.record.mac = None;
+                        host.record.wake_macs.clear();
+                        host.record.wake_broadcasts.clear();
                         host.record.full_chroma = Default::default();
                     }
                     host.native = Native::default();
@@ -746,10 +771,10 @@ impl Hosts {
                     host.record.https_port = info.https_port;
                     changed = true;
                 }
-                if host.record.mac.is_none() && info.mac_address.is_some() {
-                    host.record.mac = info.mac_address.clone();
-                    changed = true;
-                }
+                changed |= nightjar_policy::wol::remember_mac(
+                    &mut host.record.mac,
+                    info.mac_address.as_deref(),
+                );
                 // The PC's own ExternalIP replaces a STUN answer (Moonlight V+ PC's NvComputer).
                 if let Some(external) = info.external_ip.as_deref().and_then(public_ipv4)
                     && host.record.remote_address.as_deref() != Some(external.as_str()) {
@@ -826,8 +851,6 @@ impl Hosts {
                 host.record.name = name;
                 crate::logfile::add_secrets(&host.record);
             }
-            // Seen on this network: its own address reaches it again, not the router's.
-            host.via_remote = None;
             let record = &mut host.record;
             if record.pinned_address.is_none() && record.remote_address.as_ref() == Some(&record.address)
                 && let Some(at) = record.other_addresses.iter().position(|a| texts.contains(a)) {
@@ -835,8 +858,30 @@ impl Hosts {
                     let port = http_port(record.http_port);
                     record.set_primary_endpoint(&promoted, port);
                     record.address = promoted;
+                    host.via_remote = None;
                     return true;
                 }
+            // A stable IPv6 address can identify an existing card while DHCP
+            // has changed its IPv4 address. Try the announcement before the
+            // stale addresses, but only a verified reply can change the card.
+            if record.pinned_address.is_none()
+                && http_port(record.http_port) == port
+                && (host.reach != Reach::Online
+                    || host.via_remote.is_some()
+                    || !texts.contains(&record.address))
+            {
+                for address in &texts {
+                    nightjar_core::report::redact::add_secret(address);
+                }
+                let fresh = host.announced != texts;
+                host.announced = texts;
+                let id = host.id;
+                if host.asked_poll.is_none()
+                    && (fresh || host.last_poll.is_none_or(|t| t.elapsed() >= POLL_INTERVAL))
+                {
+                    self.check_lan(id);
+                }
+            }
             return false;
         }
         let id = self.insert(HostRecord {

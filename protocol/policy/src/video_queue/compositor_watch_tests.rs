@@ -73,7 +73,123 @@ fn trigger1_dead_callbacks_probe_and_lock_when_recovered() {
     now += SEC_NS;
     assert_eq!(w.poll(now, false, false), CompositorAction::None);
     assert!(w.is_locked_on());
+    assert!(w.is_callback_recovery_locked());
     assert!(w.take_event().is_some());
+}
+
+#[test]
+fn remembered_probe_requires_fresh_callback_evidence() {
+    let mut w = CompositorWatch::new();
+    let now = 10 * SEC_NS;
+    feed_second(
+        &mut w,
+        now - SEC_NS,
+        60,
+        |_| FRAME_60_NS,
+        |_| Some(FRAME_60_NS),
+    );
+    assert!(w.start_remembered_probe(now));
+    assert!(!w.start_remembered_probe(now));
+    assert!(!w.is_locked_on());
+
+    // A late release notification from before attachment cannot count as the 15th release.
+    w.on_released(now - 1, true);
+    feed_second(&mut w, now, 14, |_| FRAME_60_NS, |_| Some(FRAME_60_NS));
+    assert_eq!(w.poll(now + SEC_NS, false, false), CompositorAction::None);
+    assert!(!w.is_callback_recovery_locked());
+    feed_second(
+        &mut w,
+        now + SEC_NS,
+        60,
+        |_| FRAME_60_NS,
+        |i| (i % 2 == 0).then_some(FRAME_60_NS),
+    );
+    assert_eq!(
+        w.poll(now + 2 * SEC_NS, false, false),
+        CompositorAction::None
+    );
+    assert!(w.is_callback_recovery_locked());
+    assert!(!w.start_remembered_probe(now + 2 * SEC_NS));
+    w.reset_window();
+    assert!(w.is_callback_recovery_locked());
+}
+
+#[test]
+fn remembered_probe_ignores_batched_callbacks_for_earlier_frames() {
+    let start = 10 * SEC_NS;
+    let old = start - SEC_NS;
+    // A frame handed off before the probe can even reach the display after it starts.
+    for (handoff, render) in [(old, old), (old, start), (0, old)] {
+        let mut w = CompositorWatch::new();
+        assert!(w.start_remembered_probe(start));
+        feed_second(&mut w, start, 15, |_| FRAME_60_NS, |_| None);
+        for i in 0..8 {
+            let gap = i * FRAME_60_NS;
+            let handoff_ns = if handoff == 0 { 0 } else { handoff + gap };
+            w.on_rendered(handoff_ns, render + gap, start + SEC_NS);
+        }
+        assert_eq!(w.poll(start + SEC_NS, false, false), CompositorAction::None);
+        assert!(!w.is_locked_on(), "handoff={handoff}, render={render}");
+        assert_eq!(
+            w.poll(start + TRIGGER1_PROBE_NS, false, false),
+            CompositorAction::Stop
+        );
+    }
+}
+
+#[test]
+fn remembered_probe_accepts_fresh_renders_without_handoff_timestamps() {
+    let start = 10 * SEC_NS;
+    let mut w = CompositorWatch::new();
+    assert!(w.start_remembered_probe(start));
+    for i in 0..15 {
+        let timestamp = start + i * FRAME_60_NS;
+        w.on_released(timestamp, true);
+        w.on_rendered(0, timestamp, timestamp);
+    }
+    assert_eq!(w.poll(start + SEC_NS, false, false), CompositorAction::None);
+    assert!(w.is_callback_recovery_locked());
+}
+
+#[test]
+fn remembered_probe_expires_without_samples_and_leaves_normal_detection_armed() {
+    let mut w = CompositorWatch::new();
+    let deadline = SEC_NS + TRIGGER1_PROBE_NS;
+    assert!(w.start_remembered_probe(SEC_NS));
+    assert_eq!(w.poll(deadline - 1, false, false), CompositorAction::None);
+    assert!(!w.start_remembered_probe(deadline - 1));
+    assert_eq!(w.poll(deadline, false, false), CompositorAction::Stop);
+    assert!(!w.is_locked_on());
+    assert!(!w.start_remembered_probe(deadline));
+    assert_eq!(w.trigger1_failures, 0);
+
+    let mut now = deadline;
+    for i in 1..=TRIGGER1_DEAD_STREAK_SECS {
+        feed_second(&mut w, now, 60, |_| FRAME_60_NS, |_| None);
+        now += SEC_NS;
+        let expected = if i == TRIGGER1_DEAD_STREAK_SECS {
+            CompositorAction::KeepOn
+        } else {
+            CompositorAction::None
+        };
+        assert_eq!(w.poll(now, false, false), expected);
+    }
+}
+
+#[test]
+fn remembered_probe_stops_once_on_suppression_or_reset() {
+    for (overlay, manual) in [(true, false), (false, true), (false, false)] {
+        let mut w = CompositorWatch::new();
+        assert!(w.start_remembered_probe(SEC_NS));
+        feed_second(&mut w, SEC_NS, 60, |_| FRAME_60_NS, |_| Some(FRAME_60_NS));
+        if !overlay && !manual {
+            w.reset_window();
+        }
+        assert_eq!(w.poll(2 * SEC_NS, overlay, manual), CompositorAction::Stop);
+        assert!(!w.is_callback_recovery_locked());
+        assert!(!w.start_remembered_probe(2 * SEC_NS));
+        assert_eq!(w.poll(3 * SEC_NS, false, false), CompositorAction::None);
+    }
 }
 
 #[test]
@@ -93,7 +209,11 @@ fn trigger1_gives_up_if_hal_never_delivers_callbacks() {
             now += SEC_NS;
             let act = w.poll(now, false, false);
             if i == 2 {
-                assert_eq!(act, CompositorAction::KeepOn, "attempt {attempt} should start KeepOn");
+                assert_eq!(
+                    act,
+                    CompositorAction::KeepOn,
+                    "attempt {attempt} should start KeepOn"
+                );
             } else {
                 assert_eq!(act, CompositorAction::None);
             }
@@ -131,7 +251,11 @@ fn trigger1_retries_once_for_escalated_keepalive_and_locks_on_recovery() {
     for i in 0..3 {
         feed_second(&mut w, now, 60, |_| FRAME_60_NS, |_| None);
         now += SEC_NS;
-        let expected = if i == 2 { CompositorAction::KeepOn } else { CompositorAction::None };
+        let expected = if i == 2 {
+            CompositorAction::KeepOn
+        } else {
+            CompositorAction::None
+        };
         assert_eq!(w.poll(now, false, false), expected);
     }
     let mut stopped = false;
@@ -149,7 +273,11 @@ fn trigger1_retries_once_for_escalated_keepalive_and_locks_on_recovery() {
     for i in 0..3 {
         feed_second(&mut w, now, 60, |_| FRAME_60_NS, |_| None);
         now += SEC_NS;
-        let expected = if i == 2 { CompositorAction::KeepOn } else { CompositorAction::None };
+        let expected = if i == 2 {
+            CompositorAction::KeepOn
+        } else {
+            CompositorAction::None
+        };
         assert_eq!(w.poll(now, false, false), expected);
     }
     // Escalated keepalive restores render callbacks -> LockedOn.
@@ -244,6 +372,7 @@ fn trigger2_persistent_judder_escalates_to_stage2_and_locks() {
         assert_eq!(w.poll(now, false, false), CompositorAction::None);
     }
     assert!(w.is_locked_on());
+    assert!(!w.is_callback_recovery_locked());
 }
 
 #[test]

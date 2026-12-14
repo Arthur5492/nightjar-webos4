@@ -1192,6 +1192,13 @@
             android:title="@string/title_phone_performance_hints"
             android:dialogMessage="@string/summary_phone_performance_hints"
             android:defaultValue="true" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_decoder_cpu_warmup"
+            android:title="@string/title_decoder_cpu_warmup"
+            android:dialogMessage="@string/summary_decoder_cpu_warmup"
+            android:entries="@array/decoder_cpu_warmup_names"
+            android:entryValues="@array/decoder_cpu_warmup_values"
+            android:defaultValue="off" />
         <!-- Shown on arm64 Adreno devices only, like the driver screen itself (GpuDriverStore.isSupported). -->
         <Preference android:key="gpu_driver" android:title="@string/gpu_driver_title" />
     </PreferenceCategory>

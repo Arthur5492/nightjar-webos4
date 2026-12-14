@@ -7,6 +7,41 @@ import static org.junit.Assert.*;
 public class VsyncTimelineTest {
     private static final long SIXTY = 16_666_667;
 
+    @Test public void onlyNearRateOutputsWithLiveDeadlinesCanBuildUpConflicts() {
+        long period = 8_333_333;
+        for (long frame : new long[] {period, 8_341_675, 8_500_000, 2 * period}) {
+            VsyncTimeline.LatchConflicts watch = new VsyncTimeline.LatchConflicts();
+            for (int k = 0; k < 120; k++) {
+                long anchor = 1_000_000_000L + k * period;
+                long release = anchor + 6_000_000L - (k % 2 == 0 ? 100_000 : 800_000);
+                long lead = watch.recoveryLeadNs(release, anchor, period, period - 6_000_000L, frame);
+                assertEquals(k >= 3 && frame <= 8_341_675, lead > 0);
+            }
+            // An obsolete callback or a missing deadline cancels the history.
+            long anchor = 1_000_000_000L + 120 * period;
+            assertEquals(0, watch.recoveryLeadNs(anchor + 6_000_000, anchor - 3 * period, period, 2_000_000, frame));
+            assertEquals(0, watch.recoveryLeadNs(anchor + period, anchor, period, 0, frame));
+            assertEquals(0, watch.recoveryLeadNs(anchor + period + 1, 0, period, 2_000_000, frame));
+        }
+    }
+
+    @Test public void cleanFramesIsolatedHitchesAndDecoderDrainsStayImmediate() {
+        long period = 10_000_000L;
+        VsyncTimeline.LatchConflicts watch = new VsyncTimeline.LatchConflicts();
+        for (int i = 0; i < 300; i++) {
+            // An occasional late keyframe crosses the latch once a second.
+            long sync = 1_000_000_000L + i * period;
+            long release = sync + (i % 100 == 0 ? 7_900_000L : 7_000_000L);
+            assertEquals(0, watch.recoveryLeadNs(release, sync, period, 2_000_000, period));
+        }
+        // Two buffers handed off together are catch-up, not a phase crossing.
+        for (int i = 0; i < 100; i++) {
+            long sync = 5_000_000_000L + 2 * i * period;
+            assertEquals(0, watch.recoveryLeadNs(sync + 2_000_000, sync, period, 2_000_000, period));
+            assertEquals(0, watch.recoveryLeadNs(sync + 3_000_000, sync, period, 2_000_000, period));
+        }
+    }
+
     @Test public void theAnchorIsTheLatestVsyncNotAfterTheFrameTime() {
         long frame = 1_000_000_000L;
         // Presented two refreshes and a bit after the callback's frame time.

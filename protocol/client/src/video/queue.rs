@@ -46,6 +46,8 @@ pub(super) struct RtpQueue {
     block_timestamp: u32,
     block_presentation_us: u64,
     reported_lost_frame: bool,
+    /// Arrival time of the first over-budget gap in this block.
+    gap_since_us: Option<u64>,
 
     current_frame: u32,
 
@@ -99,6 +101,7 @@ impl RtpQueue {
             block_timestamp: 0,
             block_presentation_us: 0,
             reported_lost_frame: false,
+            gap_since_us: None,
             current_frame: 1,
             current_block: 0,
             last_block: 0,
@@ -128,6 +131,7 @@ impl RtpQueue {
     }
 
     fn purge_pending<S: VideoSink>(&mut self, io: &mut Io<S>) {
+        self.gap_since_us = None;
         for packet in self.pending.drain(..) {
             io.pools.recycle_packet(packet.buf);
         }
@@ -250,32 +254,57 @@ impl RtpQueue {
         Ok(())
     }
 
-    /// Returns 0 once the block is complete, recovering missing data shards when enough
-    /// packets arrived.
-    fn reconstruct_frame<S: VideoSink>(
+    /// Check once the read is drained. Packets already in hand can fill the gap, and
+    /// invalidating a reference commits the decoder to skipping it even if FEC succeeds.
+    pub(super) fn predict_loss<S: VideoSink>(
         &mut self,
         depacketizer: &mut Depacketizer,
         io: &mut Io<S>,
-    ) -> i32 {
-        let total = self.buffer_data_packets + self.buffer_parity_packets;
-        let needed = self.buffer_data_packets;
+        grace_us: u64,
+    ) {
+        let Some(since) = self.gap_since_us else {
+            return;
+        };
+        // A decoder change can retire RFI between datagrams of this read.
+        if !self.rfi {
+            self.gap_since_us = None;
+            return;
+        }
+        // Across reads defer only a borderline prediction: a single late packet
+        // would put the gap back within the parity budget. A wider gap, parity
+        // or the first arrival outside the burst ends the grace. With no further
+        // packets the next block still confirms the loss in add_ordinary.
+        if grace_us != 0
+            && self.received_parity_packets == 0
+            && self.missing_packets == self.buffer_parity_packets + 1
+            && io.now_us.saturating_sub(since) <= grace_us
+        {
+            return;
+        }
+        self.gap_since_us = None;
+        self.notify_frame_lost(depacketizer, io, self.current_frame, true);
+        self.reported_lost_frame = true;
+    }
 
-        if (self.pending.len() as u32) < needed {
-            // Without recent reordering from this host, a block missing more packets than its
-            // parity can only be lost, so report it before the next frame arrives. A block
-            // without parity can't tell a late packet from a lost one: one packet overtaken on
-            // Wi-Fi would cost the frame and a keyframe, so its loss waits for the next block.
+    /// Returns 0 once the block is complete, recovering missing data shards when enough
+    /// packets arrived.
+    fn reconstruct_frame<S: VideoSink>(&mut self, io: &mut Io<S>) -> i32 {
+        if self.pending.len() < self.buffer_data_packets as usize {
+            // Without parity a late packet is indistinguishable from a loss. With it,
+            // remember when the first gap exceeded what this block could repair.
             if self.rfi
                 && !self.reported_lost_frame
                 && !self.received_oos_data
                 && self.buffer_parity_packets > 0
-                && self.missing_packets > total.wrapping_sub(needed)
+                && self.missing_packets > self.buffer_parity_packets
             {
-                self.notify_frame_lost(depacketizer, io, self.current_frame, true);
-                self.reported_lost_frame = true;
+                self.gap_since_us.get_or_insert(io.now_us);
+            } else {
+                self.gap_since_us = None;
             }
             return -1;
         }
+        self.gap_since_us = None;
 
         if self.reported_lost_frame && !self.received_oos_data {
             // The prediction was wrong; stop predicting for a while.
@@ -302,7 +331,7 @@ impl RtpQueue {
             return -3;
         };
 
-        let total = total as usize;
+        let total = (self.buffer_data_packets + self.buffer_parity_packets) as usize;
         let receive_size = self.packet_size + MAX_RTP_HEADER_SIZE;
         self.fec_missing.clear();
         self.fec_missing.resize(total, true);
@@ -730,7 +759,7 @@ impl RtpQueue {
             self.forward_ready(seq, depacketizer, io);
         }
 
-        if self.reconstruct_frame(depacketizer, io) == 0 {
+        if self.reconstruct_frame(io) == 0 {
             self.finish_fec_block(io, false);
             self.stage_complete_fec_block(depacketizer, io);
             if self.current_block < self.last_block {

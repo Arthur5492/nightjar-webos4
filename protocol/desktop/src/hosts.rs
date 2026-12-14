@@ -407,6 +407,7 @@ impl Hosts {
             background_poll: None,
             asked_poll: None,
             asked_again: false,
+            announced: Vec::new(),
             recheck_until: None,
             pinned_check: false,
             via_remote: None,
@@ -419,11 +420,14 @@ impl Hosts {
 
     /// Starts polling every due host; returns `true` when at least one host started polling.
     pub fn poll_tracked(&mut self, shown: bool, waking: Option<u64>) -> bool {
+        #[cfg(target_os = "ios")]
+        self.update_discovery_state();
         if self.identity.is_none() {
             return false;
         }
-        let due = self.due(Instant::now(), shown, waking);
-        let mut started = false;
+        let now = Instant::now();
+        let due = self.due(now, shown, waking);
+        let mut started = self.check_waking_lan(now, waking);
         for id in due {
             if self.get(id).is_some() {
                 self.start_poll(id, Lane::Background);
@@ -687,6 +691,7 @@ impl Hosts {
                     record.other_addresses.push(old);
                 }
                 record.set_pinned_endpoint(Some(address), http_port(record.http_port));
+                host.announced.clear();
             }
         }
         true

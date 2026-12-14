@@ -23,7 +23,7 @@ pub const MAX_PENDING: usize = 32;
 /// How one presented picture went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// On the glass `to_glass_ns` after the present call (None when the compositor's clock is not
+    /// On the glass `to_glass_ns` after the feedback request (None when the compositor's clock is not
     /// a monotonic one), with the feedback's kind bits.
     Presented { to_glass_ns: Option<u64>, flags: u32 },
     /// Replaced before it was shown.
@@ -33,7 +33,7 @@ pub enum Outcome {
 }
 
 /// One answered request: the stream's frame number, when its picture was decoded (session clock,
-/// µs), when its present was called (session clock, µs), and the outcome.
+/// µs), when feedback was requested (session clock, µs), and the outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shown {
     pub frame: u32,

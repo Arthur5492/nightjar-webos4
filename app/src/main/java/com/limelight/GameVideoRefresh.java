@@ -48,6 +48,9 @@ final class GameVideoRefresh {
     private long refreshRecoveryAtMs;
     private boolean refreshRecoveredAfterReapply;
     CompositorHeartbeat refreshHeartbeat;
+    private String callbackProbeTarget;
+    private boolean rememberedProbe;
+    private long startupDeadlineMs;
     // One GPU composition of the Vulkan renderer's HDR picture each time it starts or the stream comes back to the front,
     // as opening the stream menu gives it: some screens show it as SDR until then (HdrRecomposition).
     private final HdrRecomposition hdrRecomposition = new HdrRecomposition();
@@ -260,11 +263,24 @@ final class GameVideoRefresh {
             // Re-apply the surface frame-rate vote after Vulkan/PyroWave swapchain creation binds the ANativeWindow (nightjar#168).
             voteSurfaceFrameRate(game.videoSurface);
         }
+        // Adding a new composition layer several seconds into playback can interrupt the picture.
+        // Only retry at startup after this exact output has already recovered in two streams.
+        // Exclude recoveries that follow a later mode switch or judder episode.
+        startupDeadlineMs = SystemClock.uptimeMillis() + 15_000;
+        String target = tvCompositorTarget();
+        if (target != null && TvCompositorHistory.proven(game.tombstonePrefs, target, System.currentTimeMillis())
+                && game.decoderRenderer.startRememberedCompositorProbe()) {
+            callbackProbeTarget = target;
+            rememberedProbe = true;
+            output.setAutoCompositorKeepalive(true);
+        }
         game.bitrateHandler.removeCallbacks(output.pollRefreshSwitch);
         game.bitrateHandler.postDelayed(output.pollRefreshSwitch, 1000);
     }
 
     void stopRefreshSwitchPolling() {
+        callbackProbeTarget = null;
+        rememberedProbe = false;
         game.bitrateHandler.removeCallbacks(output.pollRefreshSwitch);
         output.clearAutoCompositorKeepalive();
         stopRefreshHeartbeat();
@@ -465,6 +481,31 @@ final class GameVideoRefresh {
         }
     }
 
+    private String tvCompositorTarget() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || game.tombstonePrefs == null
+                || game.decoderRenderer == null || game.renderView == null || !game.surfaceCreated
+                || !game.connected || !game.foreground || game.isInPictureInPictureMode()
+                || game.externalPresentation != null || game.app == null || game.app.getRole() != NvApp.Role.STREAM
+                || refreshHeartbeat != null || (game.overlays != null && game.overlays.isPerformanceOverlayVisible())
+                || !output.isTelevision() || game.tombstonePrefs.getInt("CrashCount", 0) != 0) return null;
+        android.view.SurfaceView surface = game.renderView.getSurfaceView();
+        android.view.SurfaceControl control = surface == null ? null : surface.getSurfaceControl();
+        if (control == null || !control.isValid()) return null;
+        String decoder = game.decoderRenderer.directCompositorTarget();
+        Display display = output.getVideoDisplay();
+        if (decoder == null || display == null || !display.isValid()
+                || display.getDisplayId() != Display.DEFAULT_DISPLAY) return null;
+        Display.Mode mode = display.getMode();
+        return BuildConfig.VERSION_CODE + "|" + Build.FINGERPRINT + "|" + mode.getModeId() + "|"
+                + mode.getPhysicalWidth() + "x" + mode.getPhysicalHeight() + "@" + mode.getRefreshRate()
+                + "|" + decoder;
+    }
+
+    private boolean transparentLayerRunning() {
+        CompositorHeartbeat layer = output.compositorHeartbeat;
+        return layer != null && layer.running() && layer.usesSurfaceControl();
+    }
+
     private void checkCompositorWatch() {
         if (game.decoderRenderer == null || !game.connected || game.isDestroyed()
                 || (game.app != null && game.app.getRole() == NvApp.Role.INPUT_ONLY)) {
@@ -482,6 +523,13 @@ final class GameVideoRefresh {
         }
         boolean overlayVisible = (game.overlays != null && game.overlays.isPerformanceOverlayVisible())
                 || refreshHeartbeat != null;
+        if (rememberedProbe && (!transparentLayerRunning() || !callbackProbeTarget.equals(tvCompositorTarget()))) {
+            if (!transparentLayerRunning()) TvCompositorHistory.forget(game.tombstonePrefs, callbackProbeTarget);
+            game.decoderRenderer.resetCompositorWatchWindow();
+            output.clearAutoCompositorKeepalive();
+            rememberedProbe = false;
+            callbackProbeTarget = null;
+        }
         int action = game.decoderRenderer.pollCompositorKeepaliveAction(overlayVisible, false);
         String event;
         while ((event = game.decoderRenderer.takeCompositorWatchEvent()) != null) {
@@ -490,13 +538,26 @@ final class GameVideoRefresh {
         if (action == com.limelight.binding.video.CompositorWatch.ACTION_PULSE) {
             output.pulseCompositorKeepalive(500L);
         } else if (action == com.limelight.binding.video.CompositorWatch.ACTION_KEEP_ON) {
+            if (!output.surfaceControlKeepaliveTried && SystemClock.uptimeMillis() < startupDeadlineMs) {
+                callbackProbeTarget = tvCompositorTarget();
+            }
             output.setAutoCompositorKeepalive(true);
         } else if (action == com.limelight.binding.video.CompositorWatch.ACTION_STOP) {
-            if (overlayVisible) {
+            if (rememberedProbe) TvCompositorHistory.forget(game.tombstonePrefs, callbackProbeTarget);
+            if (overlayVisible || rememberedProbe) {
                 output.clearAutoCompositorKeepalive();
             } else {
                 output.setAutoCompositorKeepalive(false);
             }
+            callbackProbeTarget = null;
+            rememberedProbe = false;
+        } else if (callbackProbeTarget != null && game.decoderRenderer.isCompositorKeepaliveLockedOn()) {
+            if (!rememberedProbe && game.decoderRenderer.isCallbackRecoveryLocked()
+                    && transparentLayerRunning() && callbackProbeTarget.equals(tvCompositorTarget())) {
+                TvCompositorHistory.recordRecovery(game.tombstonePrefs, callbackProbeTarget, System.currentTimeMillis());
+            }
+            callbackProbeTarget = null;
+            rememberedProbe = false;
         }
     }
 

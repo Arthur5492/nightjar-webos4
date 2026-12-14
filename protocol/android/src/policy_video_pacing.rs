@@ -213,15 +213,17 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_framePa
     next: jboolean,
     due_ns: jlong,
     vsync_ns: jlong,
+    vsync_interval_ns: jlong,
     fps_milli_hz: jint,
 ) -> jlong {
     if next == JNI_FALSE {
         return video_pacing::frame_interval_ns(fps_milli_hz).unwrap_or(-1);
     }
-    video_pacing::next_frame_time_ns_milli_hz(due_ns, vsync_ns, fps_milli_hz).unwrap_or_else(|| {
-        throw_invalid_rate(&mut env);
-        0
-    })
+    video_pacing::next_frame_time_ns_for_vsync(due_ns, vsync_ns, vsync_interval_ns, fps_milli_hz)
+        .unwrap_or_else(|| {
+            throw_invalid_rate(&mut env);
+            0
+        })
 }
 
 #[unsafe(no_mangle)]

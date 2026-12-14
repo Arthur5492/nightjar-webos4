@@ -1167,6 +1167,10 @@ fn away_wake_keys_follow_native_offerings_unpair_and_remove() {
         Some(crate::hosts::wake_relay::KeptEntry::NoRelay)
     );
     assert!(matches!(hosts.start_wake(id, 2), WakeStart::NoRelay { .. }));
+    // Subnet detection can miss the home LAN, for example on a routed Wi-Fi network.
+    hosts.get_mut(id).unwrap().record.mac = Some("02:00:00:00:00:01".into());
+    assert!(matches!(hosts.start_wake(id, 3), WakeStart::Lan));
+    assert!(hosts.no_relay_hint(id).is_some());
     hosts.remove(id);
     assert_eq!(hosts.wake_relay_keys.get("uid-1"), None);
 

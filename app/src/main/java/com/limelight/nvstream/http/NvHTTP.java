@@ -200,11 +200,11 @@ public class NvHTTP implements AutoCloseable {
     }
 
     /**
-     * Populates session, LAN/WAN endpoints, capabilities, and host family flags from a
-     * Rust {@code server_info_json} object produced by {@code HostManager}.
+     * Adds the live session and capability fields to a Rust HostManager snapshot.
+     * Its top-level fields already contain the selected endpoints and last usable MAC.
      */
-    public static void applyServerInfoSnapshot(ComputerDetails target, Json.Obj snap, int httpPort) {
-        NvHttpJson.applyServerInfoSnapshot(target, snap, httpPort);
+    public static void applyServerInfoSnapshot(ComputerDetails target, Json.Obj snap) {
+        NvHttpJson.applyServerInfoSnapshot(target, snap);
     }
 
     private Json.Obj parseSnapshot(String serverInfo) throws XmlPullParserException, IOException {

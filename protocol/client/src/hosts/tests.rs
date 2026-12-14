@@ -119,6 +119,7 @@ fn host_store_upsert_preserves_all_desktop_shared_fields_and_pinned_endpoint() {
     desktop.shared.other_http_ports = vec![48000];
     desktop.shared.pinned_address = Some("10.0.0.5".into());
     desktop.shared.remote_address = Some("203.0.113.5".into());
+    desktop.shared.mac = Some("aa:bb:cc:dd:ee:01".into());
     desktop.shared.wake_macs = vec!["aa:bb:cc:dd:ee:02".into()];
     desktop.shared.wake_broadcasts = vec!["10.0.0.255".into()];
     desktop.shared.own_wake_macs = vec!["aa:bb:cc:dd:ee:03".into()];
@@ -139,6 +140,7 @@ fn host_store_upsert_preserves_all_desktop_shared_fields_and_pinned_endpoint() {
     let mut android_update = HostEntry::default();
     android_update.shared.unique_id = "pc-desk".into();
     android_update.shared.name = "Rig-Renamed".into();
+    android_update.shared.mac = Some("00:00:00:00:00:00".into());
     android_update.shared.address = "192.168.1.9".into();
     android_update.shared.http_port = 47989;
     android_update.local_endpoint = EndpointSlot::new("192.168.1.9", 47989);
@@ -148,6 +150,7 @@ fn host_store_upsert_preserves_all_desktop_shared_fields_and_pinned_endpoint() {
 
     let loaded = store.get_by_uuid("pc-desk").unwrap();
     assert_eq!(loaded.shared.name, "Rig-Renamed");
+    assert_eq!(loaded.shared.mac.as_deref(), Some("aa:bb:cc:dd:ee:01"));
     assert_eq!(
         loaded.local_endpoint,
         EndpointSlot::new("192.168.1.9", 47989)

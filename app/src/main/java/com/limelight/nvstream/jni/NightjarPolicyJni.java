@@ -263,7 +263,8 @@ public final class NightjarPolicyJni {
 
     public static native boolean framePacingBool(int op, int mode, boolean fa, boolean fb, boolean fc,
                                                  long a, long b, long c, int fpsMilliHz);
-    public static native long framePacingTimeNs(boolean next, long dueNs, long vsyncNs, int fpsMilliHz);
+    public static native long framePacingTimeNs(boolean next, long dueNs, long vsyncNs,
+                                               long vsyncIntervalNs, int fpsMilliHz);
     public static native int framePacingIntOp(int op, int a, int b, int c, int d, float hz);
     public static native float framePacingLimitRefreshHz(float askedHz, float startHz, int fps,
                                                          boolean batterySaver, boolean thermalCritical, float peakHz);

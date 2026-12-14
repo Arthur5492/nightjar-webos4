@@ -395,6 +395,47 @@ fn the_turns_keep_one_phase_on_the_refresh_grid() {
 }
 
 #[test]
+fn dxgi_holds_survive_jitter_and_intermittently_stale_statistics() {
+    // QPC at 10 MHz. Frames are ready on either side of the opening refresh
+    // and the latest DXGI sample occasionally predates the preceding picture.
+    for hz in [120_000u64, 119_880] {
+        let period = 10_000_000_000 / hz;
+        let at = |tick: u32| u64::from(tick) * 10_000_000_000 / hz;
+        let mut stats = StatsWatch::default();
+        let mut anchor = HeldAnchor::default();
+        anchor.presented(1);
+        for frame in 1..=600 {
+            let turn = 100 + 2 * frame;
+            let open = at(turn - 1);
+            let now = open - 9_000 + [0, 7_000, 10_000, 15_000, 3_000][frame as usize % 5];
+            let stale = frame % 7 == 0;
+            let sync = turn - 1 - u32::from(now < open) - u32::from(stale);
+            let lag = u32::from(sync < turn - 2);
+            assert!(stats.refresh_matches(at(sync), sync, period));
+            let last = anchor.last_refresh(frame - lag, turn - 2 - 2 * lag, sync, stale);
+            let wait = anchor.hold(
+                now,
+                at(sync),
+                sync,
+                last,
+                2,
+                period,
+                50_000,
+                4_000,
+                30_000,
+                20_000_000,
+            );
+            let submitted = now + wait;
+            assert!(
+                submitted >= open && submitted < at(turn) - 50_000,
+                "{hz} mHz, frame {frame} submitted outside its turn"
+            );
+            anchor.presented(frame + 1);
+        }
+    }
+}
+
+#[test]
 fn a_clocked_hold_counts_its_turns_from_the_last_pictures_time() {
     let mut clock = HeldClock::default();
     assert_eq!(clock.hold(10_000, 2, 8_333, 5_000, HELD_LATCH_GUARD_US), 0, "no picture yet");
@@ -461,6 +502,32 @@ fn a_late_answer_for_the_picture_before_starts_the_turns() {
     clock.shown(1, 200_000);
     clock.shown(2, 124_999);
     assert_eq!(clock.timing(145_000, 2, P), Some((141_665, 16_666_000)));
+}
+
+#[test]
+fn delayed_wayland_feedback_keeps_the_hold_on_the_display_clock() {
+    // A nominal 120 Hz mode running at 119.88 Hz. The compositor answers one
+    // picture behind. Extrapolating forever from its first answer drifts by
+    // more than the guard in half a second and opens the wrong refresh.
+    let (nominal, actual) = (8_333, 8_342);
+    let mut clock = HeldClock::default();
+    let shown = |n: u32| 1_000_000 + u64::from(n) * 2 * actual;
+    for frame in 0..600 {
+        if frame >= 2 {
+            clock.shown(frame - 2, shown(frame - 2));
+        }
+        let open = shown(frame) - actual;
+        let ready = open - 1_000;
+        let wait = clock.hold(ready, 2, nominal, 5_000, HELD_LATCH_GUARD_US);
+        if frame >= 2 {
+            let present = ready + wait;
+            assert!(
+                present >= open && present < open + 2 * HELD_LATCH_GUARD_US,
+                "frame {frame}: presented at {present}, turn opened at {open}"
+            );
+        }
+        clock.presented(frame);
+    }
 }
 
 #[test]
@@ -906,6 +973,50 @@ fn windowed_dwm_lagged_stats_never_deadlock_across_steady_or_gap_frames() {
     let wait_124 = uncalibrated.hold(u64::from(sync_124) * P + 1_000, u64::from(sync_124) * P, sync_124, last, 2, P, M, G, u64::MAX, 0);
     assert!(wait_124 <= 2 * P + G, "wait {wait_124} must recover within healthy held=2 window");
     assert_eq!(uncalibrated.pending, Some(aim_123 + 2), "must resume +2 grid, not +3");
+}
+
+#[test]
+fn a_single_late_dxgi_sample_cannot_add_a_refresh_to_every_following_picture() {
+    // At 120 Hz a windowed swap chain can keep reporting the very same
+    // PresentCount and SyncRefreshCount for over 200 ms. Picture 31 was
+    // shown one refresh late, and 32 is already in flight when we learn it.
+    let mut anchor = HeldAnchor {
+        pending: Some(102),
+        ..Default::default()
+    };
+    anchor.presented(31);
+    anchor.pending = Some(104);
+    anchor.presented(32);
+    let period = 8_333;
+    for i in 0..15_u32 {
+        let last = anchor.last_refresh(31, 103, 103, true);
+        // The phase report and hold can read the same statistics.
+        assert_eq!(last, anchor.last_refresh(31, 103, 103, true));
+        let expected = 107 + 2 * i;
+        let ready = u64::from(expected - 2) * period - 3_000;
+        let wait = anchor.hold(
+            ready,
+            103 * period,
+            103,
+            last,
+            2,
+            period,
+            5_000,
+            400,
+            EARLY_SPARE_US,
+            EARLY_FOR_US,
+        );
+        assert_eq!(anchor.pending, Some(expected), "picture {}", 33 + i);
+        assert_eq!(ready + wait, u64::from(expected - 1) * period + 400);
+        assert_eq!(
+            anchor.compose_offset, 0,
+            "a repeat cannot confirm composition"
+        );
+        anchor.presented(33 + i);
+    }
+    // A genuinely new late observation still calibrates the compositor.
+    assert_eq!(anchor.last_refresh(47, 136, 136, false), Some(135));
+    assert_eq!(anchor.compose_offset, 1);
 }
 
 #[test]

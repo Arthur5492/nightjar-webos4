@@ -43,10 +43,9 @@ final class VendorLowLatencyKeys {
     static final Collection<String> QUALCOMM_DECLARED_ONLY = Collections.unmodifiableList(Arrays.asList(
             "vendor.qti-ext-dec-info-misr.disable", "vendor.qti-ext-dec-instant-decode.enable",
             "vendor.qti-ext-dec-error-correction.conceal"));
-    // Qualcomm's extension keys apply only to its own decoders, matched by codec-name prefix. A
-    // decoder of another vendor can list them (the Dolby Vision decoder on the Lenovo Legion Tab
-    // Y700 declares picture-order and the output-fence pair) but does not implement them: those
-    // keys there broke the picture into white line segments (issue 129).
+    // Even unrelated decoders can list these keys. On the Lenovo Legion Tab Y700,
+    // c2.dolby.decoder.hevc declares picture-order and the output-fence pair, but they
+    // broke the picture into white line segments (issue 129).
     private static final String QUALCOMM_EXT_PREFIX = "vendor.qti-ext";
     // The prefixes of MediaCodecHelper.qualcommDecoderPrefixes, repeated here so the filter is
     // independent of that class's initialization.
@@ -161,7 +160,11 @@ final class VendorLowLatencyKeys {
      * declares them (issue 129).
      */
     static Map<String, Integer> forSupported(String decoderName, Collection<String> integerParams) {
-        boolean qualcomm = isQualcommDecoder(decoderName);
+        return forSupported(isQualcommDecoder(decoderName), integerParams);
+    }
+
+    // Only configuration can additionally confirm a Qualcomm-backed Dolby Vision decoder.
+    static Map<String, Integer> forSupported(boolean qualcomm, Collection<String> integerParams) {
         Map<String, Integer> keys = new LinkedHashMap<>();
         for (Map.Entry<String, Integer> known : KNOWN.entrySet()) {
             if ((qualcomm || !isQualcommExt(known.getKey())) &&

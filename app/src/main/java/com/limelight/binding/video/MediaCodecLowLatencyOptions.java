@@ -36,8 +36,8 @@ final class MediaCodecLowLatencyOptions {
     }
 
     /**
-     * Decoders whose vendor keys follow Artemis and the derflacco fork but were never run on
-     * MediaTek, NVIDIA, Amlogic, Exynos or Tensor hardware by us; the stream log marks them Experimental.
+     * The stream log marks vendor tuning we have yet to test on the corresponding hardware,
+     * including presets from Artemis and the derflacco fork.
      */
     static boolean isExperimentalVendorDecoder(String decoderName) {
         return MediaCodecHelper.isDecoderInList(MediaCodecCapabilities.mediaTekDecoderPrefixes, decoderName)
@@ -45,7 +45,8 @@ final class MediaCodecLowLatencyOptions {
                 || MediaCodecHelper.isDecoderInList(MediaCodecCapabilities.amlogicDecoderPrefixes, decoderName)
                 || MediaCodecHelper.isDecoderInList(MediaCodecCapabilities.exynosDecoderPrefixes, decoderName)
                 || MediaCodecHelper.isDecoderInList(MediaCodecCapabilities.googleDecoderPrefixes, decoderName)
-                || decoderName.toLowerCase(Locale.ROOT).startsWith("c2.qcom");
+                || decoderName.toLowerCase(Locale.ROOT).startsWith("c2.qcom")
+                || isQualcommDolbyVision(decoderName);
     }
 
     static boolean decoderSupportsKnownVendorLowLatencyOption(String decoderName) {
@@ -74,7 +75,23 @@ final class MediaCodecLowLatencyOptions {
         return false;
     }
 
-    private static boolean decoderSupportsMaxOperatingRate(String decoderName) {
+    // The generic Codec2 Dolby Vision decoder can wrap a Snapdragon decoder (#365). SoC
+    // identity is required because the device brand and declared QTI keys are inconclusive.
+    // In particular, c2.dolby.decoder.hevc corrupts the picture with those keys (#129).
+    private static boolean isQualcommDolbyVision(String decoderName) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                !decoderName.toLowerCase(Locale.ROOT).startsWith("c2.dolby.vision")) {
+            return false;
+        }
+        String manufacturer = Build.SOC_MANUFACTURER;
+        if (manufacturer == null) return false;
+        String soc = manufacturer.trim();
+        return "QTI".equalsIgnoreCase(soc) || "Qualcomm".equalsIgnoreCase(soc) ||
+                "Qualcomm Technologies, Inc.".equalsIgnoreCase(soc) ||
+                "Qualcomm Technologies Inc.".equalsIgnoreCase(soc);
+    }
+
+    private static boolean decoderSupportsMaxOperatingRate(boolean qualcomm) {
         // Operate at maximum rate to lower latency as much as possible on
         // some Qualcomm platforms. We could also set KEY_PRIORITY to 0 (realtime)
         // but that will actually result in the decoder crashing if it can't satisfy
@@ -84,8 +101,7 @@ final class MediaCodecLowLatencyOptions {
         //
         // NB: Even on Android 10, this optimization still provides significant
         // performance gains on Pixel 2.
-        return MediaCodecHelper.isDecoderInList(MediaCodecCapabilities.qualcommDecoderPrefixes, decoderName) &&
-                !MediaCodecHelper.isAdreno620();
+        return qualcomm && !MediaCodecHelper.isAdreno620();
     }
 
     // "vdec-lowlatency" is read by the OMX layer of MediaTek and Amazon/Amlogic builds. Codec2
@@ -157,6 +173,11 @@ final class MediaCodecLowLatencyOptions {
             }
         }
         boolean useVendorOptions = vendorLowLatency && !disableLowLatency;
+        // Keep this exception local to Dolby Vision configuration. Disabling vendor keys
+        // after a hang must also restore the generic priority hint instead of the top rate.
+        boolean qualcomm = VendorLowLatencyKeys.isQualcommDecoder(decoderInfo.getName()) ||
+                (useVendorOptions && HdrFormatPolicy.MIME_DOLBY_VISION.equals(mime) &&
+                        isQualcommDolbyVision(decoderInfo.getName()));
         if (lowLatency && !disableLowLatency && tryNumber < 1) {
             // Official Android 11+ low latency option (KEY_LOW_LATENCY). Many decoders honour it
             // without advertising FEATURE_LowLatency, and decoders that don't know it ignore it.
@@ -207,7 +228,7 @@ final class MediaCodecLowLatencyOptions {
             // does send it to MediaTek).
             boolean rateOnly = useVendorOptions && (MediaCodecHelper.isDecoderInList(MediaCodecCapabilities.tegraDecoderPrefixes, decoderInfo.getName()) ||
                     MediaCodecHelper.isDecoderInList(MediaCodecCapabilities.mediaTekDecoderPrefixes, decoderInfo.getName()));
-            if (rateOnly || decoderSupportsMaxOperatingRate(decoderInfo.getName())) {
+            if (rateOnly || decoderSupportsMaxOperatingRate(qualcomm)) {
                 videoFormat.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);
                 setNewOption = true;
             }
@@ -298,12 +319,11 @@ final class MediaCodecLowLatencyOptions {
             // first; the last vendor try keeps only the low-latency switches themselves. The
             // declared-only Snapdragon extras go on the first try alone, so a decoder that rejects
             // one of them still gets the confirmed Qualcomm keys on the next tries.
-            if (tryNumber == 0 && MediaCodecHelper.isDecoderInList(MediaCodecCapabilities.qualcommDecoderPrefixes, decoderInfo.getName()) &&
-                    snapdragonExtrasLogged.add(decoderInfo.getName())) {
+            if (tryNumber == 0 && qualcomm && snapdragonExtrasLogged.add(decoderInfo.getName())) {
                 LimeLog.info(decoderInfo.getName() + " declares Snapdragon extras: " +
                         VendorLowLatencyKeys.declaredQualcommExtras(vendorParams));
             }
-            for (Map.Entry<String, Integer> key : VendorLowLatencyKeys.forSupported(decoderInfo.getName(), vendorParams).entrySet()) {
+            for (Map.Entry<String, Integer> key : VendorLowLatencyKeys.forSupported(qualcomm, vendorParams).entrySet()) {
                 if (tryNumber > 0 && VendorLowLatencyKeys.QUALCOMM_DECLARED_ONLY.contains(key.getKey())) {
                     continue;
                 }
@@ -316,7 +336,7 @@ final class MediaCodecLowLatencyOptions {
             // without always listing them as vendor parameters; without the software fence each
             // frame waits several milliseconds longer. The first tries set the full Qualcomm set,
             // the later ones only what the decoder declares.
-            if (tryNumber < 3 && MediaCodecHelper.isDecoderInList(MediaCodecCapabilities.qualcommDecoderPrefixes, decoderInfo.getName())) {
+            if (tryNumber < 3 && qualcomm) {
                 for (Map.Entry<String, Integer> key : VendorLowLatencyKeys.qualcommKeys().entrySet()) {
                     if (!videoFormat.containsKey(key.getKey())) {
                         videoFormat.setInteger(key.getKey(), key.getValue());
@@ -330,7 +350,7 @@ final class MediaCodecLowLatencyOptions {
             //
             // Used below Android 12, where declared vendor parameters can't be listed.
             // NOTE: Update VendorLowLatencyKeys.KNOWN if you modify this code!
-            if (MediaCodecHelper.isDecoderInList(MediaCodecCapabilities.qualcommDecoderPrefixes, decoderInfo.getName())) {
+            if (qualcomm) {
                 // Examples of Qualcomm's vendor extensions for Snapdragon 845:
                 // https://cs.android.com/android/platform/superproject/+/master:hardware/qcom/sdm845/media/mm-video-v4l2/vidc/vdec/src/omx_vdec_extensions.hpp
                 // https://cs.android.com/android/_/android/platform/hardware/qcom/sm8150/media/+/0621ceb1c1b19564999db8293574a0e12952ff6c
@@ -375,8 +395,7 @@ final class MediaCodecLowLatencyOptions {
         // The fork also sets picture-order to 0 after the keys above; on the Snapdragon 8 Gen 2
         // (c2.qti.hevc.decoder.low_latency) that made the decoder produce no output at all
         // (28 frames in, none out, DecoderHungException after 5 s), so it is not ported.
-        if (useVendorOptions && tryNumber < 3 &&
-                MediaCodecHelper.isDecoderInList(MediaCodecCapabilities.qualcommDecoderPrefixes, decoderInfo.getName())) {
+        if (useVendorOptions && tryNumber < 3 && qualcomm) {
             // Off by default: the decoder may drop a picture the display then never sees.
             // debug.nightjar.qti_frame_drop 1 turns it on for A/B runs.
             if (MediaCodecCapabilities.debugSwitch("qti_frame_drop", false)) {

@@ -14,6 +14,7 @@ import com.limelight.LimeLog;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -112,6 +113,9 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
                     }
 
                     NsdManager.ServiceInfoCallback serviceInfoCallback = new NsdManager.ServiceInfoCallback() {
+                        private List<InetAddress> announced;
+                        private int announcedPort;
+
                         @Override
                         public void onServiceInfoCallbackRegistrationFailed(int errorCode) {
                             synchronized (listenerLock) {
@@ -123,19 +127,34 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
 
                         @Override
                         public void onServiceUpdated(NsdServiceInfo nsdServiceInfo) {
+                            List<InetAddress> addresses = new ArrayList<>(nsdServiceInfo.getHostAddresses());
+                            int port = nsdServiceInfo.getPort();
                             synchronized (listenerLock) {
                                 if (serviceCallbacks.get(serviceKey) != this) {
                                     return;
                                 }
+                                // NSD can replace a lease without a goodbye. Once an endpoint
+                                // leaves this list it must be probed if it returns. Reordering
+                                // or adding an adapter leaves the existing probes valid.
+                                if (announced != null && (announcedPort != port || !addresses.containsAll(announced))) {
+                                    serviceLost(serviceKey.first, generation);
+                                }
+                                announced = addresses;
+                                announcedPort = port;
                             }
                             LimeLog.info("NSD: Machine resolved: " + nsdServiceInfo.getServiceName());
-                            reportNewComputer(nsdServiceInfo.getServiceName(), nsdServiceInfo.getPort(),
-                                    getV4Addrs(nsdServiceInfo.getHostAddresses()),
-                                    getV6Addrs(nsdServiceInfo.getHostAddresses()), generation);
+                            reportNewComputer(nsdServiceInfo.getServiceName(), port,
+                                    getV4Addrs(addresses), getV6Addrs(addresses), generation);
                         }
 
                         @Override
                         public void onServiceLost() {
+                            synchronized (listenerLock) {
+                                if (serviceCallbacks.get(serviceKey) == this) {
+                                    announced = null;
+                                    serviceLost(serviceKey.first, generation);
+                                }
+                            }
                         }
 
                         @Override
@@ -158,6 +177,7 @@ public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
                     }
 
                     LimeLog.info("NSD: Machine lost: " + nsdServiceInfo.getServiceName());
+                    serviceLost(nsdServiceInfo.getServiceName(), generation);
 
                     NsdManager.ServiceInfoCallback serviceInfoCallback = serviceCallbacks.remove(Pair.create(nsdServiceInfo.getServiceName(), nsdServiceInfo.getNetwork()));
                     if (serviceInfoCallback != null) {

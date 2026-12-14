@@ -596,7 +596,7 @@ fn receive_batch_stamped<'b>(
                     signals: &mut *signals,
                     recovery_anchor: None,
                 };
-                receiver.receive(datagram, now, &mut sink);
+                receiver.receive_in_batch(datagram, now, next == count, &mut sink);
                 let recovery_anchor = sink.recovery_anchor;
                 let drops_after = receiver.stats().frame_drops;
                 if drops_after != drops_before

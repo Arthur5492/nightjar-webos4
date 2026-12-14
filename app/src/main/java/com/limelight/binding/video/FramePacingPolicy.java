@@ -71,11 +71,15 @@ public final class FramePacingPolicy {
     }
 
     static long nextFrameTimeNsMilliHz(long dueNs, long vsyncNs, int fpsMilliHz) {
-        return NightjarPolicyJni.framePacingTimeNs(true, dueNs, vsyncNs, fpsMilliHz);
+        return nextFrameTimeNsMilliHz(dueNs, vsyncNs, 0, fpsMilliHz);
+    }
+
+    static long nextFrameTimeNsMilliHz(long dueNs, long vsyncNs, long vsyncIntervalNs, int fpsMilliHz) {
+        return NightjarPolicyJni.framePacingTimeNs(true, dueNs, vsyncNs, vsyncIntervalNs, fpsMilliHz);
     }
 
     static long frameIntervalNs(int fpsMilliHz) {
-        long intervalNs = NightjarPolicyJni.framePacingTimeNs(false, 0, 0, fpsMilliHz);
+        long intervalNs = NightjarPolicyJni.framePacingTimeNs(false, 0, 0, 0, fpsMilliHz);
         if (intervalNs < 0) {
             throw new IllegalArgumentException("Invalid stream frame rate");
         }

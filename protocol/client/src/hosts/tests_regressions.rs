@@ -26,6 +26,119 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn repeated_polls_and_reopen_keep_the_answering_lan_endpoint_and_wake_mac() {
+    let dir = temp_dir("wake");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for mac in ["02:AA:BB:CC:DD:01", "00:00:00:00:00:00", "invalid"] {
+            let (mut socket, _) = listener.accept().unwrap();
+            reply_http_xml(
+                &mut socket,
+                &format!(
+                    r#"<root status_code="200"><uniqueid>pc-wake</uniqueid><hostname>PC</hostname><state>MJ_SERVER_FREE</state><PairStatus>0</PairStatus><mac>{mac}</mac><LocalIP>192.0.2.77</LocalIP></root>"#
+                ),
+            );
+        }
+    });
+    let mgr = HostManager::open(&dir, Some(Arc::new(fixture()))).unwrap();
+    let local = EndpointSlot::new("127.0.0.1", port);
+    let snap = mgr
+        .add_computer_blocking(HostEntry {
+            local_endpoint: local.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    // An adapter named by LocalIP may be on another network. The next poll has
+    // to be able to reach the address that actually answered discovery.
+    assert_eq!(snap.entry.local_endpoint, local);
+    drop(mgr);
+    let mgr = HostManager::open(&dir, Some(Arc::new(fixture()))).unwrap();
+    for _ in 0..2 {
+        mgr.poll_host("pc-wake", true);
+        let snap = mgr.get_snapshot("pc-wake").unwrap();
+        assert_eq!(snap.state, HostReachState::Online);
+        assert_eq!(snap.active_endpoint, local);
+        assert_eq!(snap.entry.shared.mac.as_deref(), Some("02:AA:BB:CC:DD:01"));
+        assert_eq!(mgr.store().get_by_uuid("pc-wake").unwrap(), snap.entry);
+    }
+    server.join().unwrap();
+    drop(mgr);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rediscovery_supersedes_a_poll_of_the_sleeping_pc() {
+    let dir = temp_dir("wake-race");
+    let mgr = HostManager::open(&dir, Some(Arc::new(fixture()))).unwrap();
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut entry = HostEntry::default();
+    entry.shared.unique_id = "pc-wake".into();
+    entry.local_endpoint = EndpointSlot::new("127.0.0.1", old.local_addr().unwrap().port());
+    mgr.upsert_tuple(entry);
+    let poller = mgr.clone();
+    let poll = std::thread::spawn(move || poller.poll_host("pc-wake", true));
+    let (mut stalled, _) = old.accept().unwrap();
+    assert!(read_http_head(&mut stalled).ends_with(b"\r\n\r\n"));
+    drop(old);
+
+    let new = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = new.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = new.accept().unwrap();
+        reply_http_xml(
+            &mut socket,
+            r#"<root status_code="200"><uniqueid>pc-wake</uniqueid><hostname>Awake</hostname><state>MJ_SERVER_FREE</state><PairStatus>0</PairStatus><mac>02:aa:bb:cc:dd:01</mac></root>"#,
+        );
+    });
+    let found = mgr
+        .add_computer_blocking(HostEntry {
+            local_endpoint: EndpointSlot::new("127.0.0.1", port),
+            ..Default::default()
+        })
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(found.state, HostReachState::Online);
+    drop(stalled);
+    poll.join().unwrap();
+    assert_eq!(mgr.get_snapshot("pc-wake").unwrap(), found);
+    drop(mgr);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn discovering_another_endpoint_does_not_override_a_pinned_pc() {
+    let dir = temp_dir("wake-pin");
+    let mgr = HostManager::open(&dir, Some(Arc::new(fixture()))).unwrap();
+    let pin = EndpointSlot::new("127.0.0.1", 12345);
+    let mut entry = HostEntry::default();
+    entry.shared.unique_id = "pc-pin".into();
+    entry.pinned_endpoint = pin.clone();
+    mgr.upsert_tuple(entry);
+    mgr.pin_address("pc-pin", pin.clone()).unwrap();
+
+    let new = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = new.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = new.accept().unwrap();
+        reply_http_xml(
+            &mut socket,
+            r#"<root status_code="200"><uniqueid>pc-pin</uniqueid><state>MJ_SERVER_FREE</state><PairStatus>0</PairStatus></root>"#,
+        );
+    });
+    mgr.add_computer_blocking(HostEntry {
+        local_endpoint: EndpointSlot::new("127.0.0.1", port),
+        ..Default::default()
+    });
+    server.join().unwrap();
+    let snap = mgr.get_snapshot("pc-pin").unwrap();
+    assert_eq!(snap.active_endpoint, pin);
+    assert_ne!(snap.state, HostReachState::Online);
+    drop(mgr);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn host_manager_clear_mutations_persist_across_reload() {
     let dir = temp_dir("clear-persist");
     let cert_pem = fixture().certificate_pem().to_owned();

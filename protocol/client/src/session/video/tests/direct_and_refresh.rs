@@ -408,6 +408,56 @@ fn each_datagram_of_a_batch_reports_its_own_arrival_to_the_feedback() {
 }
 
 #[test]
+fn a_reordered_video_batch_is_drained_before_the_post_loss_freeze() {
+    use crate::video::tests::{Host, config};
+
+    // AV1, five data packets and one parity packet. Even parity can arrive before
+    // the two stragglers. The socket already returned all of them in one read.
+    for (order, lost) in [
+        (&[0, 3, 5, 4, 1, 2][..], false),
+        (&[0, 3, 4, 5][..], true),
+        // A duplicate at the end of the read must not suppress a real loss.
+        (&[0, 3, 4, 5, 5][..], true),
+        // A gap of two beyond the parity budget needs no grace, even before parity.
+        (&[0, 4][..], true),
+    ] {
+        let mut host = Host::new();
+        let mut receiver = VideoReceiver::new(crate::video::VideoConfig {
+            rfi: true,
+            ..config(0x1000)
+        });
+        for packet in host.frame(&[0x5a; 100], 2) {
+            receiver.receive(&packet, 1_000, &mut Vec::new());
+        }
+        receiver.frame_decoded(FrameType::Idr);
+        let shared = VideoShared::new(receiver);
+        let packets = host.frame(&[0x3c; 5000], 1);
+        let mut signals = Vec::new();
+        let mut invalidations = 0;
+        receive_batch_stamped(
+            &shared,
+            None,
+            &mut signals,
+            order.len(),
+            |i| &packets[order[i]],
+            |i| Some(17_000 + i as u64 * 40),
+            &mut None,
+            &mut StagedChunks::default(),
+            |signals| {
+                invalidations += signals
+                    .drain(..)
+                    .filter(|s| matches!(s, VideoSignal::InvalidateFrames { first: 2, last: 2 }))
+                    .count();
+            },
+        );
+        assert_eq!(invalidations, usize::from(lost), "{order:?}");
+        assert_eq!(shared.reanchor_active.load(Ordering::Acquire), lost);
+        assert_eq!(shared.queue.len(), usize::from(!lost));
+        assert_eq!(lock(&shared.stats).frame_drops, u64::from(lost));
+    }
+}
+
+#[test]
 fn reanchor_gate_holds_concealed_p_frames_until_idr_or_ltr_recovery_anchor() {
     let shared = VideoShared::new(records(false));
     // Clean stream takes the lock-free path and presents P frames.

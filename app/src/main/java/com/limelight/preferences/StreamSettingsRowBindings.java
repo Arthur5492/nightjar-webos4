@@ -343,6 +343,9 @@ final class StreamSettingsRowBindings {
             return true;
         });
         fragment.findPreference("checkbox_phone_performance_hints").setEnabled(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            fragment.removeSetting("list_decoder_cpu_warmup");
+        }
         // The same check as the driver screen: custom drivers load on arm64 Adreno and Mali devices.
         if (!activity.supportsGpuDrivers()) {
             fragment.removeSetting("gpu_driver");
