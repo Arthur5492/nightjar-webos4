@@ -410,6 +410,58 @@ public class GameStreamMenuTest {
         }
     }
 
+    @Test
+    public void oneHzStreamDvrStateTickUsesTextOnlyRefreshWithoutRebuildingStreamMenu() {
+        Game game = streamingGame("rubylight-serverinfo.xml");
+        game.streamDvr = new com.limelight.ui.StreamMenuDvrSection(
+                game, (id, op, dur) -> true, text -> { }, android.os.SystemClock::elapsedRealtime);
+        game.streamDvr.setOnChange(game.menuActions::refreshStreamMenu);
+        StreamMenu menu = open(game);
+        try {
+            com.limelight.nvstream.jni.MoonBridge.setupBridge(null, null, game, null);
+            // StreamMenuDvrSection.RECORDING = 2, NONE = 0
+            com.limelight.nvstream.jni.MoonBridge.bridgeClDvrState(0, 2, 0, 30, 0, 5, 0L, 0L);
+            idle();
+
+            com.google.android.material.button.MaterialButton saveBefore = menu.reveal(StreamMenu.Item.SAVE_CLIP);
+            com.google.android.material.button.MaterialButton recordBefore = menu.reveal(StreamMenu.Item.RECORD);
+            assertNotNull(saveBefore);
+            assertNotNull(recordBefore);
+            saveBefore.requestFocus();
+            assertTrue(saveBefore.hasFocus());
+
+            // 1 Hz timer tick while still recording updates labels in-place without rebuilding views or losing focus.
+            com.limelight.nvstream.jni.MoonBridge.bridgeClDvrState(0, 2, 0, 30, 0, 6, 0L, 0L);
+            idle();
+
+            assertSame("Save clip view must be retained across 1 Hz ticks", saveBefore, menu.reveal(StreamMenu.Item.SAVE_CLIP));
+            assertSame("Record view must be retained across 1 Hz ticks", recordBefore, menu.reveal(StreamMenu.Item.RECORD));
+            assertTrue("Focus must remain on Save clip across 1 Hz ticks", saveBefore.hasFocus());
+            assertFalse("notifyingTextOnly flag resets cleanly", game.streamDvr.isNotifyingTextOnly());
+
+            java.util.List<String> shownTexts = new java.util.ArrayList<>();
+            java.util.ArrayDeque<View> queue = new java.util.ArrayDeque<>();
+            queue.add(menu.sheet().getWindow().getDecorView());
+            while (!queue.isEmpty()) {
+                View v = queue.pop();
+                if (v instanceof android.widget.TextView) {
+                    shownTexts.add(((android.widget.TextView) v).getText().toString());
+                }
+                if (v instanceof android.view.ViewGroup) {
+                    for (int i = 0; i < ((android.view.ViewGroup) v).getChildCount(); i++) {
+                        queue.add(((android.view.ViewGroup) v).getChildAt(i));
+                    }
+                }
+            }
+            assertTrue(shownTexts.toString(), shownTexts.contains("Recording 00:06"));
+            assertTrue(shownTexts.toString(), shownTexts.contains("Last 30 s ready"));
+        } finally {
+            com.limelight.nvstream.jni.MoonBridge.cleanupBridge();
+            menu.sheet().dismiss();
+            idle();
+        }
+    }
+
     private static void runMenuAction(Game game) {
         idle();
         WindowFocusActionQueue queue = ReflectionHelpers.getField(game, "windowFocusActions");

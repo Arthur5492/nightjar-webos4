@@ -280,7 +280,8 @@ final class GameKeyboardInput {
         if (event.isCtrlPressed()) {
             modifier |= KeyboardPacket.MODIFIER_CTRL;
         }
-        if (KeyboardTranslator.altHeld(event.getMetaState(), game.prefConfig.rightAltAsMeta)) {
+        boolean rightAltAsMeta = game.prefConfig != null && game.prefConfig.rightAltAsMeta;
+        if (KeyboardTranslator.altHeld(event.getMetaState(), rightAltAsMeta)) {
             modifier |= KeyboardPacket.MODIFIER_ALT;
         }
         if (event.isMetaPressed()) {
@@ -313,6 +314,9 @@ final class GameKeyboardInput {
         if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER && ControllerHandler.isRemoteControlEvent(event)) {
             return KeyEvent.KEYCODE_ENTER;
         }
+        if (game.prefConfig == null) {
+            return keyCode;
+        }
         boolean backAsEscape = game.prefConfig.sendsSystemKeys(game.inWindow()) && !game.prefConfig.backOpensMenu;
         boolean keyboardBack = false;
         if (keyCode == KeyEvent.KEYCODE_BACK && (game.prefConfig.backAsMeta || backAsEscape)) {
@@ -344,7 +348,7 @@ final class GameKeyboardInput {
     }
 
     private boolean handlePhysicalBackMenuKey(KeyEvent event) {
-        if (!game.connected || !game.prefConfig.backOpensMenu || event.getKeyCode() != KeyEvent.KEYCODE_BACK) return false;
+        if (!game.connected || game.prefConfig == null || !game.prefConfig.backOpensMenu || event.getKeyCode() != KeyEvent.KEYCODE_BACK) return false;
         // A handheld's dedicated Back can share its gamepad device. Reserve that physical key
         // before controller remapping, while keeping Select/Start and keyboard Windows-key mode.
         if (physicalKeyCode(event) != KeyEvent.KEYCODE_BACK) return false;
@@ -710,7 +714,11 @@ final class GameKeyboardInput {
                         return true;
                     }
                     if (game.conn != null && game.conn.canSendInput() && game.keyboardTranslator != null) {
-                        short translated = game.keyboardTranslator.translate(keyCode, event.getScanCode(), event.getDeviceId());
+                        if (game.keyboardTranslator == null) {
+                return false;
+            }
+
+            short translated = game.keyboardTranslator.translate(keyCode, event.getScanCode(), event.getDeviceId());
                         if (translated != 0) {
                             sendKeyboardInput(translated, KeyboardPacket.KEY_DOWN, getModifierState(event),
                                     game.keyboardTranslator.hasNormalizedMapping(keyCode, event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
@@ -720,10 +728,17 @@ final class GameKeyboardInput {
                 }
                 return false;
             }
+            if (game.keyboardTranslator == null || game.conn == null) {
+                return false;
+            }
             hostKeyboard.onInput(SystemClock.uptimeMillis());
 
             // We'll send it as a raw key event if we have a key mapping, otherwise we'll send it
             // as UTF-8 text (if it's a printable character).
+            if (game.keyboardTranslator == null) {
+                return false;
+            }
+
             short translated = game.keyboardTranslator.translate(keyCode, event.getScanCode(), event.getDeviceId());
             if (translated == 0) {
                 // Make sure it has a valid Unicode representation and it's not a dead character
@@ -791,7 +806,11 @@ final class GameKeyboardInput {
             if (!game.grabbedInput) {
                 if (canConsumeUngrabbedEscape(keyCode)) {
                     if (game.conn != null && game.conn.canSendInput() && game.keyboardTranslator != null) {
-                        short translated = game.keyboardTranslator.translate(keyCode, event.getScanCode(), event.getDeviceId());
+                        if (game.keyboardTranslator == null) {
+                return false;
+            }
+
+            short translated = game.keyboardTranslator.translate(keyCode, event.getScanCode(), event.getDeviceId());
                         if (translated != 0) {
                             sendKeyboardInput(translated, KeyboardPacket.KEY_UP, getModifierState(event),
                                     game.keyboardTranslator.hasNormalizedMapping(keyCode, event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
@@ -799,6 +818,10 @@ final class GameKeyboardInput {
                     }
                     return true;
                 }
+                return false;
+            }
+
+            if (game.keyboardTranslator == null) {
                 return false;
             }
 
@@ -1081,6 +1104,8 @@ final class GameKeyboardInput {
         game.modifierFlags = 0;
         specialKeyCode = KeyEvent.KEYCODE_UNKNOWN;
         waitingForAllModifiersUp = false;
-        game.getWindow().getDecorView().removeCallbacks(game.toggleGrab);
+        if (game.getWindow() != null) {
+            game.getWindow().getDecorView().removeCallbacks(game.toggleGrab);
+        }
     }
 }

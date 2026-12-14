@@ -100,6 +100,13 @@ public class ComputerManagerService extends Service {
     private volatile boolean pollingActive;
     private volatile boolean destroyed;
     private boolean discoveryServiceBound;
+    private final com.limelight.nativeapi.HubSyncController.ClientFactory hubSyncClients = d -> {
+        Context appCtx = getApplicationContext();
+        if (appCtx == null) appCtx = this;
+        IdentityManager ids = idManager;
+        return com.limelight.nativeapi.HubSyncController.nativeClientFor(
+                appCtx, d, ids == null ? null : ids.getUniqueId());
+    };
 
     private ConnectivityManager.NetworkCallback networkCallback;
     private ConnectivityManager.NetworkCallback vpnCallback;
@@ -227,6 +234,10 @@ public class ComputerManagerService extends Service {
             }
         }
 
+        public boolean waitForHostManagerReady() {
+            return awaitHostManagerHandle() != 0 && !destroyed;
+        }
+
         public void waitForPollingStopped() {
             long handle = awaitHostManagerHandle();
             if (handle != 0) NightjarHostsJni.hostManagerWaitForPollingStopped(handle);
@@ -283,8 +294,9 @@ public class ComputerManagerService extends Service {
         }
 
         public ComputerDetails getComputer(String uuid) {
+            if (uuid == null) return null;
             long handle = awaitHostManagerHandle();
-            if (handle == 0 || uuid == null) return null;
+            if (handle == 0) return null;
             String raw = NightjarHostsJni.hostManagerGetSnapshot(handle, uuid);
             if (raw == null || raw.isEmpty()) return null;
             try {
@@ -767,7 +779,8 @@ public class ComputerManagerService extends Service {
                 // Offline invalidates a pending read and lets the next wake refresh immediately.
                 wakeTargets.polled(details);
                 final Context appCtx = getApplicationContext();
-                com.limelight.nativeapi.HubSyncController.onPumpSnapshot(this, details, d -> com.limelight.nativeapi.HubSyncController.nativeClientFor(appCtx, d));
+                com.limelight.nativeapi.HubSyncController.onPumpSnapshot(
+                        appCtx == null ? this : appCtx, details, hubSyncClients);
                 ComputerManagerListener currentListener = listener;
                 if (currentListener != null && !destroyed) currentListener.notifyComputerUpdated(details);
             } catch (Json.SyntaxException ignored) {

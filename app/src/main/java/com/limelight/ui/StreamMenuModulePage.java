@@ -53,7 +53,7 @@ final class StreamMenuModulePage {
     // What each of the model's cards became: a card or a status row. Hotkeys go by the model's order.
     private View[] cells = new View[0];
     private StepSlider bitrateSlider;
-    private TextView bitrateShown, audioNote, launchNotice, encoderLoad;
+    private TextView bitrateShown, audioNote, launchNotice, encoderLoad, dvrSaveNote, dvrRecordNote;
     private MaterialButton hostUpdateBanner;
     private String hostUpdateShown;
     private MenuRow bitrateRow;
@@ -76,7 +76,7 @@ final class StreamMenuModulePage {
         grid = null;
         cells = new View[0];
         bitrateSlider = null;
-        bitrateShown = audioNote = launchNotice = encoderLoad = null;
+        bitrateShown = audioNote = launchNotice = encoderLoad = dvrSaveNote = dvrRecordNote = null;
         hostUpdateBanner = null;
         hostUpdateShown = null;
         bitrateRow = null;
@@ -123,7 +123,7 @@ final class StreamMenuModulePage {
         boolean audio = quick && o.role == com.limelight.nvstream.http.NvApp.Role.STREAM && o.hostAudioUnread;
         boolean notice = quick && o.launchNotice != null && !o.launchNotice.isEmpty();
         boolean encoder = ControlCenterModel.PICTURE.equals(tab) && o.encoderLoad != null;
-        String dvr = quick && o.dvr != null ? o.dvr.shown() : null;
+        String dvr = quick && o.dvr != null ? o.dvr.structureKey() : null;
         String update = quick && o.hostUpdateVersion != null && !o.hostUpdateVersion.isEmpty() ? o.hostUpdateVersion : null;
         boolean padPreset = (ControlCenterModel.CONTROLS_PC.equals(tab) || ControlCenterModel.CONTROLLER.equals(tab))
                 && o.padPresetSwitch != null;
@@ -234,8 +234,10 @@ final class StreamMenuModulePage {
         }
         // Instant Replay buffer/recording status folded into Quick when Stream DVR is active.
         if (quick && o.dvr != null) {
-            dvrShown = o.dvr.shown();
-            o.dvr.addNotes(view);
+            dvrShown = o.dvr.structureKey();
+            TextView[] dvrNotes = o.dvr.addNotes(view);
+            dvrSaveNote = dvrNotes[0];
+            dvrRecordNote = dvrNotes[1];
         }
         boolean showPadPresetRow = (ControlCenterModel.CONTROLS_PC.equals(page.module)
                 || ControlCenterModel.CONTROLLER.equals(page.module)) && o.padPresetSwitch != null;
@@ -345,5 +347,25 @@ final class StreamMenuModulePage {
     /** The encoder's load as the PC says it now. */
     void showEncoderLoad(String percent) {
         if (encoderLoad != null && percent != null) encoderLoad.setText(activity.getString(R.string.hardware_gpu_encoder, percent));
+    }
+
+    /** Whether the rendered Quick page already matches {@code dvr}'s structural layout. */
+    boolean dvrStructureMatches(StreamMenuDvrSection dvr) {
+        String wanted = dvr != null ? dvr.structureKey() : null;
+        return java.util.Objects.equals(wanted, dvrShown);
+    }
+
+    /** Updates the retained Instant Replay note labels in place without rebuilding the page. */
+    void showDvr(StreamMenuDvrSection dvr) {
+        if (dvr == null || (dvrSaveNote == null && dvrRecordNote == null)) return;
+        StreamMenuDvrSection.Row[] dvrRows = dvr.rows();
+        setNoteTextIfChanged(dvrSaveNote, dvrRows[0].detail);
+        setNoteTextIfChanged(dvrRecordNote, dvrRows[1].detail);
+    }
+
+    private static void setNoteTextIfChanged(TextView view, String text) {
+        if (view != null && text != null && !android.text.TextUtils.equals(view.getText(), text)) {
+            view.setText(text);
+        }
     }
 }

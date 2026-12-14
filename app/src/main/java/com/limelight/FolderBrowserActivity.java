@@ -77,8 +77,9 @@ public final class FolderBrowserActivity extends NightjarActivity {
     private ComputerManagerService.ComputerManagerBinder manager;
     private final ServiceConnection service = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            if (!(binder instanceof ComputerManagerService.ComputerManagerBinder)) return;
             manager = (ComputerManagerService.ComputerManagerBinder) binder;
-            start();
+            start(manager);
         }
         @Override public void onServiceDisconnected(ComponentName name) { manager = null; }
     };
@@ -112,15 +113,17 @@ public final class FolderBrowserActivity extends NightjarActivity {
                 .putExtra(EXTRA_PC_UUID, computer.uuid).putExtra(EXTRA_PC_NAME, computer.displayName()));
     }
 
-    private void start() {
+    private void start(ComputerManagerService.ComputerManagerBinder boundManager) {
+        if (work.computer != null || work.folders != null || work.folder != null || work.loading) {
+            return;
+        }
         String uuid = getIntent().getStringExtra(EXTRA_PC_UUID);
-        ComputerDetails saved = uuid == null ? null : manager.getComputer(uuid);
-        if (saved == null || saved.serverCert == null) {
+        if (uuid == null || uuid.isEmpty()) {
             work.fail(getString(R.string.folders_pair_first));
             work.dropDeferred();
             return;
         }
-        work.start(new ComputerDetails(saved), manager.getUniqueId());
+        work.startFromService(uuid, boundManager);
     }
 
     private void navigateBack() {
@@ -306,7 +309,10 @@ public final class FolderBrowserActivity extends NightjarActivity {
     }
 
     @Override protected void onDestroy() {
-        if (bound) unbindService(service);
+        if (bound) {
+            bound = false;
+            unbindService(service);
+        }
         super.onDestroy();
     }
 
@@ -392,6 +398,37 @@ public final class FolderBrowserActivity extends NightjarActivity {
             // before this process can own a pending row of its own.
             transfers.execute(() -> FolderTransferIo.sweepPendingDownloads(
                     application.getContentResolver()));
+        }
+
+        void startFromService(String uuid, ComputerManagerService.ComputerManagerBinder boundManager) {
+            if (computer != null || folders != null || folder != null || loading || cleared || executor.isShutdown()) {
+                return;
+            }
+            if (uuid == null || uuid.isEmpty() || boundManager == null) {
+                fail(text(R.string.folders_pair_first));
+                dropDeferred();
+                return;
+            }
+            int current = begin();
+            executor.execute(() -> {
+                ComputerDetails saved = boundManager.getComputer(uuid);
+                if (saved == null || saved.serverCert == null) {
+                    main.post(() -> {
+                        if (cleared || current != generation) return;
+                        loading = false;
+                        fail(text(R.string.folders_pair_first));
+                        dropDeferred();
+                    });
+                    return;
+                }
+                ComputerDetails copy = new ComputerDetails(saved);
+                String uid = boundManager.getUniqueId();
+                main.post(() -> {
+                    if (cleared || current != generation) return;
+                    loading = false;
+                    start(copy, uid);
+                });
+            });
         }
 
         void start(ComputerDetails computer, String uniqueId) {

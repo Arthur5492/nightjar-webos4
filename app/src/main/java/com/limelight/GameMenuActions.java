@@ -201,7 +201,12 @@ final class GameMenuActions {
 
     // The stream's size or rate changed: a menu left open names the new ones in its header. UI thread.
     void refreshStreamMenu() {
-        if (streamMenuSheet != null) streamMenuSheet.refresh();
+        if (streamMenuSheet == null) return;
+        if (game.streamDvr != null && game.streamDvr.isNotifyingTextOnly()) {
+            streamMenuSheet.refreshDvr(game.streamDvr);
+            return;
+        }
+        streamMenuSheet.refresh();
     }
 
     void onQuickSuspendControl(int requestId, int state, int reason, int suspendedCount, long suspendedSinceUnixMs) {

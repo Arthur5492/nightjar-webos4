@@ -69,7 +69,7 @@ final class GameTouchInput {
 
     /** Called when a physical mouse/touchpad event arrives; engages Automatic mouse mode or Local mouse cursor lazily if needed. */
     void notePhysicalMouseUsed() {
-        if (physicalMouseSeen) return;
+        if (physicalMouseSeen || game.prefConfig == null) return;
         hasExternalMouse();
         physicalMouseSeen = true;
         fingerTouch.syncMouseLocalCursor();
@@ -82,6 +82,7 @@ final class GameTouchInput {
 
     /** Called on the UI thread when input devices are added, changed, or removed. */
     void onInputDevicesChanged() {
+        if (game.prefConfig == null) return;
         boolean externalMouse = hasExternalMouse();
         boolean externalMouseRemoved = hadExternalMouse && !externalMouse;
         hadExternalMouse = externalMouse;
@@ -489,7 +490,7 @@ final class GameTouchInput {
         }
 
         // Grab/ungrab system keyboard shortcuts, unless the user leaves them to Android
-        game.setMetaKeyCaptureState(grab && game.prefConfig.sendsSystemKeys(game.inWindow()));
+        game.setMetaKeyCaptureState(grab && game.prefConfig != null && game.prefConfig.sendsSystemKeys(game.inWindow()));
 
         game.grabbedInput = grab;
         syncCursorVisibility();
@@ -586,10 +587,12 @@ final class GameTouchInput {
     // Returns true if the event was consumed
     // NB: View is only present if called from a view callback
     boolean handleMotionEvent(View view, MotionEvent event) {
-        game.keyboardInput.noteStreamPress(view, event);
+        if (game.streamView != null && game.prefConfig != null) {
+            game.keyboardInput.noteStreamPress(view, event);
+        }
         if (game.gameTouchControls != null && game.gameTouchControls.isEditing() &&
                 (event.getSource() & InputDevice.SOURCE_CLASS_POINTER) != 0) return true;
-        if (game.desktopGestures != null &&
+        if (game.desktopGestures != null && game.prefConfig != null &&
                 game.desktopGestures.viewport().isTransformed() && event.getPointerCount() > 0 &&
                 (event.getSource() & InputDevice.SOURCE_CLASS_POINTER) != 0 &&
                 (!game.prefConfig.touchscreenTrackpad || event.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER)) {
@@ -611,7 +614,7 @@ final class GameTouchInput {
 
     private boolean handleMotionEventUntransformed(View view, MotionEvent event) {
         // Pass through mouse/touch/joystick input if we're not grabbing
-        if (!game.grabbedInput) {
+        if (!game.grabbedInput || game.prefConfig == null) {
             return false;
         }
 
@@ -622,11 +625,12 @@ final class GameTouchInput {
                 game.keyboardInput.handlePcKeyboardMotion(event);
                 return true;
             }
-            if (game.controllerHandler.handleMotionEvent(event)) {
+            if (game.controllerHandler != null && game.controllerHandler.handleMotionEvent(event)) {
                 return true;
             }
         }
-        else if ((deviceSources & InputDevice.SOURCE_CLASS_JOYSTICK) != 0 && game.controllerHandler.tryHandleTouchpadEvent(event)) {
+        else if ((deviceSources & InputDevice.SOURCE_CLASS_JOYSTICK) != 0
+                && game.controllerHandler != null && game.controllerHandler.tryHandleTouchpadEvent(event)) {
             return true;
         }
         else if ((eventSource & InputDevice.SOURCE_CLASS_POINTER) != 0 ||
@@ -677,9 +681,12 @@ final class GameTouchInput {
 
     @SuppressLint("ClickableViewAccessibility")
     boolean onTouch(View view, MotionEvent event) {
+        if (event == null || view == null || game.prefConfig == null) return false;
         noteTouchArrivals(event);
-        game.keyboardInput.noteStreamPress(view, event);
-        if (game.desktopGestures != null && game.foreground && game.connected && game.streamMenu == null
+        if (game.streamView != null && game.prefConfig != null) {
+            game.keyboardInput.noteStreamPress(view, event);
+        }
+        if (game.desktopGestures != null && game.prefConfig != null && game.foreground && game.connected && game.streamMenu == null
                 && (game.desktopGestures.enabled()
                 || (game.prefConfig.pinchToZoom && !game.nativeTouchEnabled && touchMode() != TouchMode.OFF))) {
             MotionEvent relative = MotionEvent.obtain(event);
@@ -713,9 +720,11 @@ final class GameTouchInput {
         touchArrivals.sample(event.getEventTime());
         String line = touchArrivals.delivered(android.os.SystemClock.uptimeMillis());
         if (line != null) {
-            android.view.Display display = game.videoOutput.getVideoDisplay();
-            LimeLog.info(line + ", display at " + display.getRefreshRate() + " Hz" +
-                    (" of " + display.getMode().getRefreshRate() + " Hz"));
+            android.view.Display display = game.videoOutput != null ? game.videoOutput.getVideoDisplay() : null;
+            if (display != null) {
+                LimeLog.info(line + ", display at " + display.getRefreshRate() + " Hz" +
+                        (" of " + display.getMode().getRefreshRate() + " Hz"));
+            }
         }
     }
 

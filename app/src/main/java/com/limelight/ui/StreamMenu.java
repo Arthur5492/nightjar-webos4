@@ -757,12 +757,14 @@ public final class StreamMenu {
     public void refresh() {
         if (page != Page.MAIN || !dock.isShowing()) return;
         Options o = options.get();
+        List<Entry> currentOffered = offered(o);
         StepSlider slider = modulePage.bitrateSlider();
         boolean sliding = slider != null && (slider.isTouching() || slider.isPressed());
-        if (StreamMenuCatalog.items(offered(o)).equals(offeredItems) && modulePage.notesMatch(module, o)) {
-            if (!sliding) refreshToggles(o);
+        if (StreamMenuCatalog.items(currentOffered).equals(offeredItems) && modulePage.notesMatch(module, o)) {
+            if (!sliding) refreshToggles(currentOffered);
             showHeader(o);
             modulePage.showEncoderLoad(o.encoderLoad);
+            if (ControlCenterModel.QUICK.equals(module)) modulePage.showDvr(o.dvr);
         } else if (!sliding) {
             int scrollY = view.scroll().getScrollY();
             boolean onRail = dock.railFocused();
@@ -771,6 +773,20 @@ public final class StreamMenu {
             if (onRail) dock.focusRail();
             view.scroll().scrollTo(0, scrollY);
             view.scroll().post(() -> view.scroll().scrollTo(0, scrollY));
+        }
+    }
+
+    /**
+     * Updates dynamic Stream DVR status/timer labels in place without re-evaluating full menu options
+     * or rebuilding the Control Center page, falling back to {@link #refresh()} if structure changed.
+     */
+    public void refreshDvr(StreamMenuDvrSection dvr) {
+        if (page != Page.MAIN || !dock.isShowing() || dvr == null) return;
+        if (!ControlCenterModel.QUICK.equals(module)) return;
+        if (modulePage.dvrStructureMatches(dvr)) {
+            modulePage.showDvr(dvr);
+        } else {
+            refresh();
         }
     }
 
@@ -786,7 +802,8 @@ public final class StreamMenu {
     private void showHeader(Options o) {
         String[] header = header(o);
         if (!android.text.TextUtils.equals(dock.heading(), header[0])) dock.setHeading(header[0]);
-        dock.setSubtitle(header[1]);
+        CharSequence wantedSub = header[1] != null ? header[1] : "";
+        if (!android.text.TextUtils.equals(dock.subtitle().getText(), wantedSub)) dock.setSubtitle(header[1]);
     }
 
     /** The line saying the host's audio settings could not be read, or null when the page has none. */
@@ -827,12 +844,13 @@ public final class StreamMenu {
             return;
         }
         listener.onStreamMenuItem(entry.item);
-        if (entry.keepsMenuOpen()) refreshToggles(options.get());
+        if (entry.keepsMenuOpen()) refreshToggles(offered(options.get()));
     }
 
     // A switch changes in place: show its new state without rebuilding the page or moving focus.
-    private void refreshToggles(Options o) {
-        for (Entry entry : mainPage(o)) {
+    private void refreshToggles(List<Entry> currentOffered) {
+        for (Entry entry : currentOffered) {
+            if (entry.section == Section.SESSION && entry.destructive) continue;
             MaterialButton button = rows.get(entry.item);
             if (entry.checked == null || button == null || modulePage.refresh(entry, button)) continue;
             boolean checked = Boolean.TRUE.equals(entry.checked);

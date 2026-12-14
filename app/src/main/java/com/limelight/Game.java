@@ -324,7 +324,7 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
     final BroadcastReceiver pipReceiver = streamLoops.pipReceiver();
     InputCaptureProvider inputCaptureProvider;
     int modifierFlags = 0;
-    boolean grabbedInput = true;
+    boolean grabbedInput = false;
     boolean cursorVisible = false;
     StreamView streamView;
     final StreamSafeAreaController safeArea = new StreamSafeAreaController(this);
@@ -846,11 +846,43 @@ public class Game extends Activity implements SurfaceHolder.Callback, TextureVie
         if (shapes != null) shapes.acceptPosition(visible, xNorm, yNorm);
     }
 
+    private final Object cursorStateLock = new Object();
+    private boolean cursorStatePosted;
+    private int pendingCursorFlags, pendingCursorXNorm, pendingCursorYNorm;
+    private int pendingCursorClipLeft, pendingCursorClipTop, pendingCursorClipRight, pendingCursorClipBottom;
+    private final Runnable applyCursorState = () -> {
+        int flags, xNorm, yNorm, clipLeft, clipTop, clipRight, clipBottom;
+        synchronized (cursorStateLock) {
+            cursorStatePosted = false;
+            flags = pendingCursorFlags;
+            xNorm = pendingCursorXNorm;
+            yNorm = pendingCursorYNorm;
+            clipLeft = pendingCursorClipLeft;
+            clipTop = pendingCursorClipTop;
+            clipRight = pendingCursorClipRight;
+            clipBottom = pendingCursorClipBottom;
+        }
+        if (!isFinishing() && !isDestroyed()) {
+            touchInput.onCursorState(flags, xNorm, yNorm, clipLeft, clipTop, clipRight, clipBottom);
+        }
+    };
+
     @Override
     public void cursorState(int flags, int xNorm, int yNorm, int clipLeft, int clipTop, int clipRight, int clipBottom,
                             int seq) {
         if (automaticMouse == null) return;
-        runOnUiThread(() -> touchInput.onCursorState(flags, xNorm, yNorm, clipLeft, clipTop, clipRight, clipBottom));
+        synchronized (cursorStateLock) {
+            pendingCursorFlags = flags;
+            pendingCursorXNorm = xNorm;
+            pendingCursorYNorm = yNorm;
+            pendingCursorClipLeft = clipLeft;
+            pendingCursorClipTop = clipTop;
+            pendingCursorClipRight = clipRight;
+            pendingCursorClipBottom = clipBottom;
+            if (cursorStatePosted) return;
+            cursorStatePosted = true;
+        }
+        runOnUiThread(applyCursorState);
     }
 
     @Override public void controllerAudio(int kind, byte[] payload) { controllerHandler.handleControllerAudio(kind, payload); }

@@ -788,4 +788,39 @@ public class ComputerManagerLifecycleTest {
             stuckEvents.join(2000);
         }
     }
+
+    @Test
+    public void getComputerWithNullUuidAndWaitForHostManagerReadyWorkWithoutDiscoveryBinding() throws Exception {
+        ComputerDetails stored = new ComputerDetails();
+        stored.uuid = "no-discovery-pc";
+        stored.name = "Workstation";
+        seedHost(stored);
+
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        Manager service = controller.get();
+        ComputerManagerService.ComputerManagerBinder binder =
+                (ComputerManagerService.ComputerManagerBinder) service.onBind(null);
+        try {
+            assertTrue("waitForHostManagerReady succeeds when DiscoveryService is unbound", binder.waitForHostManagerReady());
+            Object lock = ReflectionHelpers.getField(service, "hostManagerLock");
+            long originalHandle = ReflectionHelpers.getField(service, "hostManagerHandle");
+            ReflectionHelpers.setField(service, "hostManagerInitStarted", true);
+            ReflectionHelpers.setField(service, "hostManagerInitDone", false);
+            ReflectionHelpers.setField(service, "hostManagerHandle", 0L);
+
+            long startNs = System.nanoTime();
+            assertNull("getComputer(null) returns immediately without blocking on init", binder.getComputer(null));
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs) < 200);
+
+            synchronized (lock) {
+                ReflectionHelpers.setField(service, "hostManagerHandle", originalHandle);
+                ReflectionHelpers.setField(service, "hostManagerInitDone", true);
+                lock.notifyAll();
+            }
+            assertNotNull(binder.getComputer("no-discovery-pc"));
+            assertNotNull(binder.getUniqueId());
+        } finally {
+            controller.destroy();
+        }
+    }
 }

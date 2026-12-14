@@ -105,6 +105,7 @@ final class GameStreamUiSetup {
     }
 
     static boolean onCreate(Game game, GameConnection conn, Bundle savedInstanceState) {
+        game.grabbedInput = false;
         if (savedInstanceState != null) {
             LimeLog.info("Stream restored after process death");
             game.messages.alert(R.string.stream_restore_help, Toast.LENGTH_LONG);
@@ -241,7 +242,6 @@ final class GameStreamUiSetup {
                 .getString("performance_overlay_mode", PerformanceOverlay.MODE_COMPACT));
         game.overlayCorner = OverlayPlacement.Corner.parse(game.prefConfig.overlayPosition);
         game.overlays.bindPerformanceOverlay();
-        game.overlays.updatePerformanceOverlay();
         game.radialWheel.bindView(game.findViewById(R.id.radialQuickWheel));
 
         game.inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(game);
@@ -326,7 +326,10 @@ final class GameStreamUiSetup {
             willStreamHdr = refusal == HdrPolicy.Refusal.NONE;
             if (!willStreamHdr) game.overlays.refuseHdr(refusal);
         }
-        if (mediaStream && game.prefConfig.enablePerfOverlay) game.performanceOverlayScroll.setVisibility(View.VISIBLE);
+        if (mediaStream && game.prefConfig.enablePerfOverlay) {
+            game.performanceOverlayScroll.setVisibility(View.VISIBLE);
+            game.overlays.updatePerformanceOverlay();
+        }
 
         game.decoderRenderer = new MediaCodecDecoderRenderer(
                 game, game.prefConfig, new CrashListener() {
@@ -624,6 +627,7 @@ final class GameStreamUiSetup {
             return true;
         }
         game.renderView.getHolder().addCallback(game);
+        game.grabbedInput = true;
         return true;
     }
 

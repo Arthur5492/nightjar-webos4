@@ -58,6 +58,11 @@ final class GameOverlays {
         hardwareMetrics = null;
         updatePerformanceOverlay();
     };
+    private volatile boolean perfOverlayDirtyWhileHidden;
+    private java.text.DateFormat cachedTimeFormat;
+    private java.util.Locale cachedTimeFormatLocale;
+    private long cachedTimeFormatAtMs;
+    private final java.util.Date cachedClockDate = new java.util.Date();
     private boolean batteryReceiverRegistered;
     private String cachedBatteryText;
     private final android.content.BroadcastReceiver batteryReceiver = new android.content.BroadcastReceiver() {
@@ -96,6 +101,9 @@ final class GameOverlays {
     }
 
     void unregisterBatteryReceiver() {
+        cachedTimeFormat = null;
+        cachedTimeFormatLocale = null;
+        cachedTimeFormatAtMs = 0L;
         if (!batteryReceiverRegistered) {
             return;
         }
@@ -363,6 +371,7 @@ final class GameOverlays {
         game.performanceOverlayScroll.setVisibility(visibleNow ? View.VISIBLE : View.GONE);
         if (visibleNow) {
             reapplyCustomOverlayPosition();
+            updatePerformanceOverlay();
         }
         // A hidden overlay lays out no bounds to hear about; the hint returns to the top here.
         placeStreamMenuHint();
@@ -531,6 +540,9 @@ final class GameOverlays {
      * that occurred while hidden never leave the HUD stranded off-screen.
      */
     void reapplyCustomOverlayPosition() {
+        if (perfOverlayDirtyWhileHidden && isPerformanceOverlayVisible()) {
+            updatePerformanceOverlay();
+        }
         if (hudConfig == null || !hudConfig.customPositionEnabled || game.externalPresentation != null) {
             return;
         }
@@ -608,6 +620,11 @@ final class GameOverlays {
     }
 
     void updatePerformanceOverlay() {
+        if (!isPerformanceOverlayVisible()) {
+            perfOverlayDirtyWhileHidden = true;
+            return;
+        }
+        perfOverlayDirtyWhileHidden = false;
         // Micro is Compact's line without its labels: it shows, waits and is described as Compact does.
         boolean micro = PerformanceOverlay.MODE_MICRO.equals(game.overlayMode);
         boolean compact = micro || PerformanceOverlay.MODE_COMPACT.equals(game.overlayMode);
@@ -706,7 +723,17 @@ final class GameOverlays {
     }
 
     private String compactClockText() {
-        return android.text.format.DateFormat.getTimeFormat(game).format(new java.util.Date());
+        java.util.Locale locale = game.getResources().getConfiguration().locale;
+        long nowUptime = SystemClock.uptimeMillis();
+        if (cachedTimeFormat == null
+                || !java.util.Objects.equals(locale, cachedTimeFormatLocale)
+                || nowUptime - cachedTimeFormatAtMs >= 60_000L) {
+            cachedTimeFormat = android.text.format.DateFormat.getTimeFormat(game);
+            cachedTimeFormatLocale = locale;
+            cachedTimeFormatAtMs = nowUptime;
+        }
+        cachedClockDate.setTime(System.currentTimeMillis());
+        return cachedTimeFormat.format(cachedClockDate);
     }
 
     private TextView secondOverlayColumn() {
@@ -776,6 +803,9 @@ final class GameOverlays {
             return;
         }
         if (hardwareMetricsPolling) return;
+        if (perfOverlayDirtyWhileHidden) {
+            updatePerformanceOverlay();
+        }
         int generation = ++hardwareMetricsGeneration;
         hardwareMetricsPolling = game.conn.startHardwareMetricsPolling(metrics -> game.bitrateHandler.post(() ->
                 receiveHardwareMetrics(generation, metrics)));
@@ -979,10 +1009,21 @@ final class GameOverlays {
 
     void onPerfUpdate(final String video, final String network, final String decode, final CharSequence statisticsText,
                       final CharSequence compactText, final CharSequence microText) {
+        if (!game.connected || game.isFinishing() || game.isDestroyed()) {
+            return;
+        }
+        if (game.prefConfig != null && !game.prefConfig.enablePerfOverlay && !isPerformanceOverlayVisible()) {
+            perfOverlayDirtyWhileHidden = true;
+            return;
+        }
         game.runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 if (!game.connected || game.isFinishing() || game.isDestroyed()) {
+                    return;
+                }
+                if (!isPerformanceOverlayVisible()) {
+                    perfOverlayDirtyWhileHidden = true;
                     return;
                 }
                 String displayLine = displayRefreshOverlayLine();
