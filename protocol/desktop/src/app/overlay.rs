@@ -156,9 +156,76 @@ pub(crate) struct StreamOverlay {
     pub(crate) open_soft_keyboard: bool,
     /// Set when the player edits or resets the on-screen virtual gamepad layout.
     pub(crate) osc_layout_dirty: bool,
+    /// Debounced async disk writer for problem reports, stream settings, and OSC layouts.
+    pub(crate) disk_io: super::session::StreamDiskIo,
+    /// Cached formatted `"app · host"` title so visible HUD frames avoid allocating every frame.
+    cached_title: Option<(String, String, String)>,
+    /// Cached UTF-8 script scan for `(app_name, host_name)` so `ensure_overlay_fonts` avoids
+    /// rescanning session titles on every frame.
+    title_scripts: Option<(String, String, theme::ScriptSet)>,
+    /// Interface language whose overlay fallback fonts are already settled in `egui::Context`.
+    fonts_settled: Option<(strings::Lang, theme::ScriptSet)>,
+    /// Cached `(menu_visible, ui_zoom, control_center_scale)` for `follow_overlay_zoom`.
+    zoom_key: Option<(bool, u32, u32)>,
+    /// Set when an SDL window/display/scale event invalidates the cached overlay zoom.
+    pub(crate) zoom_dirty: bool,
+    /// Cached zoom factor from the last `follow_overlay_zoom` evaluation.
+    cached_zoom_factor: Option<f32>,
+    /// Last `MobileContext` stored in `egui::Context`, avoiding redundant non-iOS write locks.
+    mobile_context_set: Option<ui::safe_area::MobileContext>,
 }
 
 impl StreamOverlay {
+    pub(crate) fn formatted_title(&mut self, app_name: &str, host_name: &str) -> &str {
+        let stale = self
+            .cached_title
+            .as_ref()
+            .is_none_or(|(app, host, _)| app != app_name || host != host_name);
+        if stale {
+            let formatted = format!("{app_name} · {host_name}");
+            self.cached_title = Some((app_name.to_owned(), host_name.to_owned(), formatted));
+        }
+        &self.cached_title.as_ref().expect("populated above").2
+    }
+
+    fn cached_title_str(&self) -> &str {
+        self.cached_title.as_ref().map_or("", |(_, _, title)| title.as_str())
+    }
+
+    /// Ensures overlay fallback fonts for `lang` and the session's `app_name`/`host_name` without
+    /// rescanning immutable title strings or locking `ctx` once fonts have settled.
+    pub(crate) fn ensure_fonts(
+        &mut self,
+        ctx: &egui::Context,
+        lang: strings::Lang,
+        app_name: &str,
+        host_name: &str,
+    ) {
+        let title_scripts = match &self.title_scripts {
+            Some((app, host, scripts)) if app == app_name && host == host_name => *scripts,
+            _ => {
+                let mut scripts = theme::ScriptSet::from_text(app_name);
+                scripts.merge(theme::ScriptSet::from_text(host_name));
+                self.title_scripts = Some((app_name.to_owned(), host_name.to_owned(), scripts));
+                self.fonts_settled = None;
+                scripts
+            }
+        };
+        if self.fonts_settled.is_some_and(|(settled_lang, _)| settled_lang == lang) {
+            return;
+        }
+        self.fonts_settled = None;
+        let mut scripts = theme::ScriptSet::current(ctx);
+        scripts.merge(title_scripts);
+        theme::fonts_for_scripts(ctx, lang, scripts);
+        let wanted = scripts.without_primary(lang);
+        let settled = ctx.data(|d| d.get_temp::<strings::Lang>(theme::fonts_key()) == Some(lang))
+            && theme::ScriptSet::current(ctx) == wanted;
+        if settled {
+            self.fonts_settled = Some((lang, wanted));
+        }
+    }
+
     pub(crate) fn close_session_page(&mut self, streaming: &mut Streaming) {
         if self.session_page.as_ref().is_some_and(session_page::Page::busy) {
             return;
@@ -219,6 +286,7 @@ pub(crate) fn kms_display_hdr(_window: *mut SDL_Window) -> bool {
 /// Loads stream-overlay fonts while preserving every non-Latin fallback script already active in
 /// `ctx` (from the launcher) and unioning any scripts present in `app_name` / `host_name` so
 /// entering or leaving a stream never wipes fallback fonts or rebuilds the font atlas.
+#[cfg(test)]
 pub(crate) fn ensure_overlay_fonts(ctx: &egui::Context, lang: strings::Lang, app_name: &str, host_name: &str) {
     let mut scripts = theme::ScriptSet::current(ctx);
     scripts.merge(theme::ScriptSet::from_text(app_name));
@@ -229,21 +297,13 @@ pub(crate) fn ensure_overlay_fonts(ctx: &egui::Context, lang: strings::Lang, app
 pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mut SDL_Renderer, s: &mut Streaming, overlay: &mut StreamOverlay, pads: &mut Gamepads, shortcuts: &mut shortcuts::Shortcuts) -> bool {
     // Glass holds nothing while a stream plays, and draws no live blur over its video.
     gui.set_over_video(true);
-    // A stream started from the command line never drew the launcher, which loads these too.
-    ensure_overlay_fonts(&gui.ctx, strings::current(), &s.facts.app_name, &s.facts.host_name);
-    gui.follow_overlay_zoom(window, s.menu_visible, overlay.ui_zoom, overlay.control_center_scale);
-    s.mobile.ui_zoom_factor = gui.ctx.zoom_factor().max(0.1);
-    ui::safe_area::set_mobile_context(
-        &gui.ctx,
-        startup::mobile_context_with_info(window, gui.ctx.zoom_factor(), overlay.cached_ios_info),
-    );
     let mut shortcuts_changed = false;
     // While the game is paused on the PC, its line shows where a toast does.
     let toast = s.toast.as_ref().map(|(t, _)| t.clone()).or_else(|| s.quick_suspend.banner().map(str::to_owned));
     let input_only = s.facts.role == nightjar_core::http::AppRole::InputOnly;
     let small_stream = s.small_stream_input_only();
     let mic_only = s.mic_only();
-    if !s.menu_visible {
+    if !s.menu_visible && overlay.menu_was_visible {
         s.settle_bitrate_slider(nightjar_desktop_ui::stream_overlay_widgets::take_pending_bitrate_slider(&gui.ctx));
     }
     if s.menu_visible || !s.is_focused() {
@@ -306,10 +366,36 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         s.kms_overlay_hidden();
         return false;
     }
+    // A stream started from the command line never drew the launcher, which loads these too.
+    overlay.ensure_fonts(&gui.ctx, strings::current(), &s.facts.app_name, &s.facts.host_name);
+    let zoom_key = (s.menu_visible, overlay.ui_zoom, overlay.control_center_scale);
+    if std::mem::take(&mut overlay.zoom_dirty) || overlay.zoom_key != Some(zoom_key) {
+        let zoom = gui.follow_overlay_zoom(
+            window,
+            s.menu_visible,
+            overlay.ui_zoom,
+            overlay.control_center_scale,
+        );
+        overlay.zoom_key = Some(zoom_key);
+        overlay.cached_zoom_factor = Some(zoom);
+        s.mobile.ui_zoom_factor = zoom.max(0.1);
+    } else if let Some(zoom) = overlay.cached_zoom_factor {
+        s.mobile.ui_zoom_factor = zoom.max(0.1);
+    }
+    let mobile_ctx = if cfg!(target_os = "ios") {
+        let zoom = overlay.cached_zoom_factor.unwrap_or_else(|| gui.ctx.zoom_factor());
+        startup::mobile_context_with_info(window, zoom, overlay.cached_ios_info)
+    } else {
+        ui::safe_area::MobileContext::default()
+    };
+    if overlay.mobile_context_set != Some(mobile_ctx) {
+        ui::safe_area::set_mobile_context(&gui.ctx, mobile_ctx);
+        overlay.mobile_context_set = Some(mobile_ctx);
+    }
     let mode = s.overlay_mode;
     let (anchor, offset) = overlay_anchor(s.overlay_corner);
     let visible = s.overlay_visible;
-    let title = format!("{} · {}", s.facts.app_name, s.facts.host_name);
+    let _ = overlay.formatted_title(&s.facts.app_name, &s.facts.host_name);
     // Screen readers get the menu and the Remote Input screen, not every frame of the overlay.
     gui.set_readable(s.menu_visible || input_only);
     // The menu and the screens that take input always run egui. The overlay repaints the shapes it
@@ -330,7 +416,7 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         s,
         mode,
         live,
-        &title,
+        overlay.cached_title_str(),
         toast.as_deref(),
         gui.surface(window, renderer),
         compact_device_line.as_ref(),
@@ -349,6 +435,7 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         }
         return false;
     }
+    let title = overlay.cached_title_str().to_owned();
     let output = gui.run(window, renderer, |ui| {
         let ctx = ui.ctx().clone();
         // The curtain in the root layer, opaque over the picture; the menu and the toasts draw over it.
@@ -444,7 +531,7 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         } else if s.menu_visible && overlay.session_page.is_none() {
             let renderer_name = sdl::renderer_name(renderer);
             shortcuts_changed |= control_center::show(&ctx, window, &renderer_name, s, overlay, pads, shortcuts, &title);
-        } else {
+        } else if overlay.menu_was_visible {
             s.settle_bitrate_slider(nightjar_desktop_ui::stream_overlay_widgets::take_pending_bitrate_slider(&ctx));
         }
         // The HUD: shapes on `SURFACE_HUD_*`, no blur and no shadow, under the Control Center.
@@ -731,9 +818,38 @@ mod overlay_font_tests {
         // Entering a stream whose title introduces another script unions it without dropping prior scripts.
         let mut expected = initial;
         expected.merge(theme::ScriptSet::from_text("Ведьмак"));
+        let mut overlay = StreamOverlay::default();
         wait_for_scripts(&ctx, expected, || {
-            ensure_overlay_fonts(&ctx, strings::Lang::En, "Ведьмак", "PC");
+            overlay.ensure_fonts(&ctx, strings::Lang::En, "Ведьмак", "PC");
         });
         assert_eq!(theme::ScriptSet::current(&ctx), expected);
+
+        // Once settled, repeat steady frames hit `fonts_settled` without touching `ctx`, while a
+        // language switch invalidates `fonts_settled`.
+        assert_eq!(overlay.fonts_settled, Some((strings::Lang::En, expected)));
+        ctx.data_mut(|d| d.remove::<strings::Lang>(theme::fonts_key()));
+        overlay.ensure_fonts(&ctx, strings::Lang::En, "Ведьмак", "PC");
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<strings::Lang>(theme::fonts_key())),
+            None,
+            "settled cache hit must skip ctx font lookup/writes"
+        );
+        // Switching language invalidates the prior `(En, expected)` cache entry (entering the slow
+        // path, updating `ctx` once loaded or leaving `fonts_settled` at `None` while pending).
+        overlay.ensure_fonts(&ctx, strings::Lang::De, "Ведьмак", "PC");
+        assert_ne!(
+            overlay.fonts_settled,
+            Some((strings::Lang::En, expected)),
+            "switching language must invalidate previous settled-font cache"
+        );
+    }
+
+    #[test]
+    fn stream_overlay_caches_formatted_title() {
+        let mut overlay = StreamOverlay::default();
+        assert_eq!(overlay.formatted_title("Doom", "DeskPC"), "Doom · DeskPC");
+        assert_eq!(overlay.formatted_title("Doom", "DeskPC"), "Doom · DeskPC");
+        assert_eq!(overlay.formatted_title("Hades", "DeskPC"), "Hades · DeskPC");
+        assert_eq!(overlay.formatted_title("Hades", "CouchPC"), "Hades · CouchPC");
     }
 }

@@ -977,6 +977,7 @@ fn init_app_inner(
     let mut pads = Gamepads::default();
     pads.mappings = mappings;
     pads.configure(&settings);
+    pads.set_sc26_waker(Some(waker.clone()));
     let updates = update_check::Updates::start(
         settings.check_updates
             && !cfg!(feature = "demo-library")

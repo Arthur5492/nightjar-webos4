@@ -42,6 +42,9 @@ pub struct Gui {
     /// Which tier glass lands on, and the render targets of its live blur.
     glass: Glass,
     chain: Chain,
+    /// Whether `set_over_video` has already pushed `theme::set_over_video` and
+    /// `feedback_hook::set_stream_active` for the current state, avoiding per-frame `ctx` locks.
+    over_video_set: Option<bool>,
     /// The tier the context holds, so a stream's frames do not write it again.
     tier_set: Option<Tier>,
     no_output_said: bool,
@@ -290,20 +293,32 @@ impl Gui {
         menu_visible: bool,
         ui_zoom: u32,
         control_center_scale: u32,
-    ) {
-        let scale = Scale::of(window);
-        let height = monitor_size(window, &scale).map(|size| size.y);
-        let zoom = nightjar_desktop_ui::ui::viewport_scale::overlay_zoom_percent(
-            menu_visible,
-            ui_zoom,
-            control_center_scale,
-            height,
-            scale.pixels_per_point,
-        ) as f32
-            / 100.0;
+    ) -> f32 {
+        let zoom = if (menu_visible && control_center_scale != 0) || ui_zoom != 0 {
+            nightjar_desktop_ui::ui::viewport_scale::overlay_zoom_percent(
+                menu_visible,
+                ui_zoom,
+                control_center_scale,
+                None,
+                1.0,
+            ) as f32
+                / 100.0
+        } else {
+            let scale = Scale::of(window);
+            let height = monitor_size(window, &scale).map(|size| size.y);
+            nightjar_desktop_ui::ui::viewport_scale::overlay_zoom_percent(
+                menu_visible,
+                ui_zoom,
+                control_center_scale,
+                height,
+                scale.pixels_per_point,
+            ) as f32
+                / 100.0
+        };
         if (self.ctx.zoom_factor() - zoom).abs() > f32::EPSILON {
             self.ctx.set_zoom_factor(zoom);
         }
+        zoom
     }
 
     pub fn new() -> Self {
@@ -337,6 +352,7 @@ impl Gui {
                 glass
             },
             chain: Chain::default(),
+            over_video_set: None,
             tier_set: None,
             no_output_said: false,
             window_state: std::ptr::null_mut(),
@@ -391,10 +407,13 @@ impl Gui {
             self.chain.release();
             self.clear_touch_state();
         }
-        // The stream menu and overlay keep the night look in every theme.
-        crate::theme::set_over_video(&self.ctx, over_video);
-        // The motors and the speakers belong to the game while it is on screen.
-        nightjar_desktop_ui::ui::feedback_hook::set_stream_active(&self.ctx, over_video);
+        if self.over_video_set != Some(over_video) {
+            self.over_video_set = Some(over_video);
+            // The stream menu and overlay keep the night look in every theme.
+            crate::theme::set_over_video(&self.ctx, over_video);
+            // The motors and the speakers belong to the game while it is on screen.
+            nightjar_desktop_ui::ui::feedback_hook::set_stream_active(&self.ctx, over_video);
+        }
     }
 
     /// Tells this pass's glass its tier.
@@ -1060,4 +1079,54 @@ fn paint_pointer(ctx: &egui::Context) {
         painter.add(egui::Shape::convex_polygon(piece, white, egui::Stroke::NONE));
     }
     painter.add(egui::Shape::closed_line(outline.to_vec(), black));
+}
+
+#[cfg(test)]
+mod dda37_cache_tests {
+    use super::*;
+    use nightjar_desktop_ui::theme;
+
+    #[test]
+    fn set_over_video_caches_state_and_follow_overlay_zoom_skips_display_on_fixed_scale() {
+        theme::own_look(theme::Look::Day);
+        let mut gui = Gui::new();
+        assert_eq!(gui.over_video_set, None);
+        assert_eq!(theme::look(), theme::Look::Day);
+
+        gui.set_over_video(true);
+        assert_eq!(gui.over_video_set, Some(true));
+        assert_eq!(theme::look(), theme::Look::Night);
+
+        // Reset thread-local over_video behind `gui`: repeated `set_over_video(true)` must hit
+        // the `over_video_set` cache and skip redundant `theme::set_over_video` / `ctx` writes.
+        theme::set_over_video(&gui.ctx, false);
+        assert_eq!(theme::look(), theme::Look::Day);
+        gui.set_over_video(true);
+        assert_eq!(
+            theme::look(),
+            theme::Look::Day,
+            "cached set_over_video(true) must skip redundant theme/ctx updates"
+        );
+        gui.set_over_video(false);
+        assert_eq!(gui.over_video_set, Some(false));
+        gui.set_over_video(true);
+        assert_eq!(theme::look(), theme::Look::Night);
+
+        // Fixed Control Center scale (130%) or UI zoom (150%) never queries a window/display.
+        let cc_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), true, 0, 130);
+        assert!((cc_zoom - 1.30).abs() < 1e-4);
+        gui.ctx
+            .run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        assert!((gui.ctx.zoom_factor() - 1.30).abs() < 1e-4);
+
+        let fixed_zoom = gui.follow_overlay_zoom(std::ptr::null_mut(), false, 150, 0);
+        assert!((fixed_zoom - 1.50).abs() < 1e-4);
+        gui.ctx
+            .run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        assert!((gui.ctx.zoom_factor() - 1.50).abs() < 1e-4);
+    }
 }

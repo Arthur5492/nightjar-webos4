@@ -69,6 +69,65 @@ pub(crate) const fn should_run_launcher_ui(g: LauncherUiGate) -> bool {
     real_update || animation_tick
 }
 
+/// Visible idle launcher wakeup cadence when waiting for non-animation housekeeping.
+pub(crate) const LAUNCHER_IDLE_VISIBLE_MS: i32 = 250;
+/// Minimized or hidden-to-tray launcher wakeup ceiling (clamped down by host/nav timers).
+pub(crate) const LAUNCHER_IDLE_HIDDEN_MS: i32 = 5_000;
+/// Active busy wakeup cadence.
+pub(crate) const LAUNCHER_ACTIVE_POLL_MS: i32 = 16;
+
+/// Inputs computing the launcher's `SDL_WaitEventTimeout` budget for one iteration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LauncherTimeoutInputs {
+    pub renderer_lost: bool,
+    pub state_changed: bool,
+    pub sc26_event: bool,
+    pub busy: bool,
+    pub seen: bool,
+    pub nav_repeat_in: Option<Duration>,
+    pub repaint_in: Option<Duration>,
+    pub next_host_poll: Option<Duration>,
+}
+
+/// Computes the launcher wait timeout in milliseconds, relaxing idle minimized/tray windows up to
+/// [`LAUNCHER_IDLE_HIDDEN_MS`] (clamped by scheduled timers) and waking immediately (`0`) when
+/// background work already queued a UI update before waiting.
+pub(crate) const fn launcher_idle_timeout_ms(i: LauncherTimeoutInputs) -> i32 {
+    if i.renderer_lost || i.state_changed || i.sc26_event {
+        return 0;
+    }
+    let mut timeout = if i.busy {
+        LAUNCHER_ACTIVE_POLL_MS
+    } else if i.seen {
+        LAUNCHER_IDLE_VISIBLE_MS
+    } else {
+        LAUNCHER_IDLE_HIDDEN_MS
+    };
+    if let Some(next) = i.nav_repeat_in {
+        let ms = next.as_millis();
+        let capped = if ms > 250 { 250 } else { ms as i32 };
+        let step = capped + 1;
+        if step < timeout {
+            timeout = step;
+        }
+    }
+    if let Some(wait) = i.repaint_in {
+        let ms = wait.as_nanos().div_ceil(1_000_000);
+        let clamped = if ms > i32::MAX as u128 { i32::MAX } else { ms as i32 };
+        if clamped < timeout {
+            timeout = clamped;
+        }
+    }
+    if let Some(wait) = i.next_host_poll {
+        let ms = wait.as_nanos().div_ceil(1_000_000);
+        let clamped = if ms > i32::MAX as u128 { i32::MAX } else { ms as i32 };
+        if clamped < timeout {
+            timeout = clamped;
+        }
+    }
+    timeout
+}
+
 /// SDL events that can change whether this window's display supports HDR (`nightjar#276`):
 /// HDR state changes, display/mode changes, display hotplug, or regaining window focus (after
 /// toggling OS HDR in another window).
@@ -403,6 +462,8 @@ impl App {
         self.leave_hdr_after_stream();
         #[cfg(windows)]
         self.apply_graphics_card();
+        // Drain screenshot completions that arrived before wait so toasts render immediately.
+        state_changed |= self.drain_screenshot_results();
         // Wait for input or a worker; animate the spinner while something runs.
         let busy = self.attempts.is_connecting() || self.waking.host().is_some() || self.network_launch.is_some() || self.network_test.is_some()
             || self.probe.is_some()
@@ -410,27 +471,40 @@ impl App {
             || matches!(self.launcher.dialog, Dialog::Pairing { .. })
             || self.identity.is_some() || self.autostream.is_some()
             || self.launcher.pin.as_ref().is_some_and(pin_ui::PinLock::busy);
-        let frame = Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
         // SAFETY: a live window, read on the main thread.
-        let seen = animations_seen(unsafe { SDL_GetWindowFlags(self.window) });
-        let timeout = if busy || (seen && self.launcher.settings.controllers && self.pads.has_sc26()) {
-            16
-        } else {
-            250
-        };
-        // A held direction wakes the loop for its next step.
-        let timeout = self.nav_repeat.next(Instant::now()).map_or(timeout, |next| timeout.min(next.as_millis().min(250) as i32 + 1));
-        // So does egui while it animates or settles a layout, at most once per refresh: without
-        // this, a scroll, a hover fade or an opening list moved only when the next input came.
-        // Not while nobody can see it: minimized, hidden, covered or in the background, the loop
-        // keeps its own wake for workers and input.
-        let timeout = if self.is_renderer_lost() { 0 } else if seen { self.gui.repaint_in(frame).map_or(timeout, |wait| timeout.min(ceil_ms(wait))) } else { timeout };
+        let flags_before = unsafe { SDL_GetWindowFlags(self.window) };
+        let seen = animations_seen(flags_before);
+        let shown_before = window_shown(flags_before);
+        let repaint_in = seen.then(|| {
+            let frame =
+                Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
+            self.gui.repaint_in(frame)
+        }).flatten();
+        let now = Instant::now();
+        let next_host_poll = (!self.attempts.is_connecting())
+            .then(|| self.hosts.next_poll_in(now, shown_before, self.waking.host()))
+            .flatten();
+        // SC26 events and async screenshot encodes wake SDL directly via `self.waker`, so neither
+        // needs a 16 ms active-poll clamp when the launcher is otherwise idle.
+        let timeout = launcher_idle_timeout_ms(LauncherTimeoutInputs {
+            renderer_lost: self.is_renderer_lost(),
+            state_changed,
+            sc26_event,
+            busy,
+            seen,
+            nav_repeat_in: self.nav_repeat.next(now),
+            repaint_in,
+            next_host_poll,
+        });
         let wake_before = LAUNCHER_WAKE_EVENTS.with(Cell::get);
         self.wait_launcher_events(timeout, seen);
         let sdl_event = LAUNCHER_WAKE_EVENTS.with(Cell::get) != wake_before;
         if !self.running {
             return;
         }
+        // Drain screenshot completions finishing during wait BEFORE `should_run_launcher_ui` and
+        // `gui.run()` so completion toasts appear immediately on the very next drawn frame.
+        state_changed |= self.drain_screenshot_results();
         // Before a stream this frame may start, which holds the screen itself.
         self.screen_awake.apply(Instant::now());
         // Before anything this frame launches or draws: SDL lost its device (`recover_renderer`).
@@ -872,8 +946,11 @@ impl App {
             }
             return;
         }
-        let repaint_due = animations_seen_now
-            && self.gui.repaint_in(frame).is_some_and(|wait| wait.is_zero());
+        let repaint_due = animations_seen_now && {
+            let frame =
+                Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
+            self.gui.repaint_in(frame).is_some_and(|wait| wait.is_zero())
+        };
         if !should_run_launcher_ui(LauncherUiGate {
             shown: shown_now,
             animations_seen: animations_seen_now,
@@ -1061,7 +1138,7 @@ impl App {
             if drew && !self.is_renderer_lost() {
                 #[cfg(feature = "demo-library")]
                 self.demo_drew();
-                self.take_screenshot("launcher");
+                self.capture_pending_screenshot("launcher");
                 // SAFETY: a live renderer.
                 present_failed = !unsafe { SDL_RenderPresent(self.renderer) };
                 if !present_failed {
@@ -1224,6 +1301,75 @@ mod idle_gate_tests {
         assert!(!should_run_launcher_ui(LauncherUiGate { busy_or_animating: true, ..IDLE_UNFOCUSED }));
         assert!(!should_run_launcher_ui(LauncherUiGate { repaint_due: true, ..IDLE_UNFOCUSED }));
         assert!(!should_run_launcher_ui(LauncherUiGate { controller_test: true, ..IDLE_UNFOCUSED }));
+    }
+
+    #[test]
+    fn launcher_idle_timeout_relaxes_when_hidden_or_sc26_disabled_and_wakes_on_screenshot() {
+        use super::{
+            launcher_idle_timeout_ms, LauncherTimeoutInputs, LAUNCHER_ACTIVE_POLL_MS,
+            LAUNCHER_IDLE_HIDDEN_MS, LAUNCHER_IDLE_VISIBLE_MS,
+        };
+        use std::time::Duration;
+
+        let base = LauncherTimeoutInputs::default();
+        assert_eq!(launcher_idle_timeout_ms(base), LAUNCHER_IDLE_HIDDEN_MS);
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs { seen: true, ..base }),
+            LAUNCHER_IDLE_VISIBLE_MS
+        );
+        // Active work clamps to 16 ms; SC26 events and screenshot completions wake via waker -> 0 ms.
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                seen: true,
+                busy: true,
+                ..base
+            }),
+            LAUNCHER_ACTIVE_POLL_MS
+        );
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                seen: true,
+                sc26_event: true,
+                ..base
+            }),
+            0
+        );
+        // Host recheck/wake timer clamps the 5 s minimized budget.
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                next_host_poll: Some(Duration::from_millis(900)),
+                ..base
+            }),
+            900
+        );
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                state_changed: true,
+                ..base
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn screenshot_results_drain_before_draw_and_produce_toast_without_extra_interaction() {
+        use super::{launcher_idle_timeout_ms, LauncherTimeoutInputs};
+        let mut toasts = Vec::new();
+        let changed = super::helpers::apply_screenshot_results(
+            vec![Ok(std::path::PathBuf::from("/tmp/nightjar-test.png"))],
+            &mut |toast| toasts.push(toast),
+        );
+        assert!(changed);
+        assert_eq!(toasts.len(), 1);
+        assert!(toasts[0].contains("nightjar-test.png"));
+        // Draining completion sets `state_changed = true`, yielding immediate 0 ms draw timeout.
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                state_changed: changed,
+                ..LauncherTimeoutInputs::default()
+            }),
+            0
+        );
     }
 }
 

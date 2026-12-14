@@ -197,6 +197,15 @@ impl App {
         // The PC's automatic bitrate goes off after the window has gone, not with the process.
         self.teardown_kms_hdr_calibration();
         self.gui_back_from_overlay();
+        self.overlay.disk_io.flush_and_join(
+            &self.launcher.settings,
+            &self.store,
+            self.streaming.as_ref().map(|(s, _)| s),
+            &self.waker,
+        );
+        if let Some(err) = self.overlay.disk_io.take_settings_error() {
+            eprintln!("nightjar: saving settings failed: {err}");
+        }
         let mut abr_stops: Vec<_> = self.abr_stops.drain(..).map(|(_, stop)| stop).collect();
         let (stop, teardown) = match self.streaming.take() {
             Some((streaming, _)) => streaming.finish(self.window, &mut self.pads),
@@ -576,12 +585,12 @@ pub(crate) struct PadPoll {
 }
 
 impl PadPoll {
-    /// Hotplug check when no controllers are open (or controllers are disabled for a stream).
+    /// Hotplug check when no controllers are open (or controllers are disabled for the UI/stream).
     pub(crate) const ENUM_INTERVAL: Duration = Duration::from_secs(2);
-    /// Launcher UI cadence when a controller is connected and the window is visible.
+    /// Launcher UI cadence when a controller is connected, enabled for UI navigation, and the window is visible.
     pub(crate) const LAUNCHER_INTERVAL: Duration = Duration::from_millis(16);
-    /// Launcher cadence while minimized or hidden.
-    pub(crate) const LAUNCHER_HIDDEN_INTERVAL: Duration = Duration::from_millis(250);
+    /// Launcher cadence while minimized or hidden: only hotplug detection runs (`ENUM_INTERVAL`).
+    pub(crate) const LAUNCHER_HIDDEN_INTERVAL: Duration = Self::ENUM_INTERVAL;
     /// Stream cadence while a controller was used recently: 1000 Hz, as SDL's own poll.
     pub(crate) const STREAM_ACTIVE_INTERVAL: Duration = Duration::from_millis(1);
     /// Stream cadence while open controllers have been idle (mouse/keyboard play, cutscenes): the
@@ -590,13 +599,34 @@ impl PadPoll {
     /// How long after the last controller input the stream stays on `STREAM_ACTIVE_INTERVAL`.
     pub(crate) const ACTIVE_HOLD: Duration = Duration::from_secs(1);
 
-    /// Target polling interval for the current state.
+    /// Target polling interval for the current state (assuming launcher UI gamepad polling is enabled).
+    #[cfg(test)]
     pub(crate) fn interval(&self, now: Instant, pads_open: bool, streaming: bool, sends_to_stream: bool, window_seen: bool) -> Duration {
+        self.interval_for(now, pads_open, streaming, sends_to_stream, window_seen, true)
+    }
+
+    /// Target polling interval for the current state, also accounting for whether launcher UI
+    /// gamepad polling is active (`ui_gamepad_enabled` or interactive Controller Test).
+    pub(crate) fn interval_for(
+        &self,
+        now: Instant,
+        pads_open: bool,
+        streaming: bool,
+        sends_to_stream: bool,
+        window_seen: bool,
+        ui_gamepad_active: bool,
+    ) -> Duration {
         if !pads_open {
             return Self::ENUM_INTERVAL;
         }
         if !streaming {
-            return if window_seen { Self::LAUNCHER_INTERVAL } else { Self::LAUNCHER_HIDDEN_INTERVAL };
+            return if !window_seen {
+                Self::LAUNCHER_HIDDEN_INTERVAL
+            } else if !ui_gamepad_active {
+                Self::ENUM_INTERVAL
+            } else {
+                Self::LAUNCHER_INTERVAL
+            };
         }
         if !sends_to_stream {
             return Self::ENUM_INTERVAL;
@@ -610,10 +640,30 @@ impl PadPoll {
 
     /// How long until the next `SDL_UpdateJoysticks()` call is due (`Duration::ZERO` when due now).
     pub(crate) fn next_in(&self, now: Instant, pads_open: bool, streaming: bool, sends_to_stream: bool, window_seen: bool) -> Duration {
+        self.next_in_for(now, pads_open, streaming, sends_to_stream, window_seen, true)
+    }
+
+    /// How long until the next `SDL_UpdateJoysticks()` call is due, factoring `ui_gamepad_active`.
+    pub(crate) fn next_in_for(
+        &self,
+        now: Instant,
+        pads_open: bool,
+        streaming: bool,
+        sends_to_stream: bool,
+        window_seen: bool,
+        ui_gamepad_active: bool,
+    ) -> Duration {
         let Some(last) = self.last_poll else {
             return Duration::ZERO;
         };
-        let interval = self.interval(now, pads_open, streaming, sends_to_stream, window_seen);
+        let interval = self.interval_for(
+            now,
+            pads_open,
+            streaming,
+            sends_to_stream,
+            window_seen,
+            ui_gamepad_active,
+        );
         interval.saturating_sub(now.saturating_duration_since(last))
     }
 
@@ -748,16 +798,26 @@ impl App {
         woke
     }
 
+    pub(crate) fn launcher_pad_poll_active(&self) -> bool {
+        self.ui_gamepad_enabled()
+            || (self.launcher.screen == Screen::Controllers && self.launcher.controller_test)
+    }
+
     /// Polls launcher events with adaptive joystick cadence instead of SDL's 1000 Hz wakeup.
-    /// Loops internally across 16 ms joystick poll slices until either a waking event arrives or
+    /// Loops internally across joystick poll slices until either a waking event arrives or
     /// `timeout` elapses, avoiding redundant launcher redraws while a controller sits idle (#179).
     pub(super) fn wait_launcher_events(&mut self, timeout: i32, seen: bool) {
+        let ui_pad_active = self.launcher_pad_poll_active();
         #[cfg(target_os = "ios")]
         {
             let _ = timeout;
             let now = Instant::now();
             let pads_open = !self.pads.pads.is_empty();
-            if self.pad_poll.next_in(now, pads_open, false, false, seen).is_zero() {
+            if self
+                .pad_poll
+                .next_in_for(now, pads_open, false, false, seen, ui_pad_active)
+                .is_zero()
+            {
                 // SAFETY: SDL joystick update on the main thread.
                 unsafe { SDL_UpdateJoysticks() };
                 self.pad_poll.polled(now);
@@ -783,7 +843,11 @@ impl App {
             loop {
                 let now = Instant::now();
                 let pads_open = !self.pads.pads.is_empty();
-                if self.pad_poll.next_in(now, pads_open, false, false, seen).is_zero() {
+                if self
+                    .pad_poll
+                    .next_in_for(now, pads_open, false, false, seen, ui_pad_active)
+                    .is_zero()
+                {
                     // SAFETY: SDL joystick update on the main thread.
                     unsafe { SDL_UpdateJoysticks() };
                     self.pad_poll.polled(now);
@@ -804,8 +868,14 @@ impl App {
                 if remaining.is_zero() {
                     return;
                 }
-                let pad_wait =
-                    self.pad_poll.next_in(Instant::now(), !self.pads.pads.is_empty(), false, false, seen);
+                let pad_wait = self.pad_poll.next_in_for(
+                    Instant::now(),
+                    !self.pads.pads.is_empty(),
+                    false,
+                    false,
+                    seen,
+                    ui_pad_active,
+                );
                 if pad_wait.is_zero() {
                     continue;
                 }
@@ -940,3 +1010,35 @@ pub(crate) use win_renderer::windows_needs_linear;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod idle_poll_tests {
+    use super::*;
+
+    #[test]
+    fn pad_poll_relaxes_hidden_launcher_and_disabled_ui_gamepad() {
+        let now = Instant::now();
+        let mut poll = PadPoll::default();
+        poll.polled(now);
+
+        assert_eq!(
+            PadPoll::LAUNCHER_HIDDEN_INTERVAL,
+            PadPoll::ENUM_INTERVAL,
+            "minimized/hidden launcher only checks hotplug at 2 s"
+        );
+        assert_eq!(
+            poll.next_in_for(now, true, false, false, false, true),
+            PadPoll::ENUM_INTERVAL
+        );
+        assert_eq!(
+            poll.next_in_for(now, true, false, false, true, false),
+            PadPoll::ENUM_INTERVAL,
+            "--disable-ui-gamepad relaxes visible launcher joystick poll to 2 s"
+        );
+        assert_eq!(
+            poll.next_in_for(now, true, false, false, true, true),
+            PadPoll::LAUNCHER_INTERVAL,
+            "active launcher gamepad navigation still polls at 16 ms when visible"
+        );
+    }
+}

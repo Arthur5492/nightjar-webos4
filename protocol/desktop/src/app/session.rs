@@ -3,7 +3,7 @@
 use super::*;
 
 mod runtime;
-pub(crate) use runtime::{PendingEnd, TimerResolution};
+pub(crate) use runtime::{PendingEnd, StreamDiskIo, TimerResolution};
 use runtime::{REASON_WAIT, save_stream_settings};
 
 impl App {
@@ -498,6 +498,21 @@ impl App {
         let Some((mut streaming, _timer)) = self.streaming.take() else {
             return;
         };
+        self.overlay.disk_io.flush_and_join(
+            &self.launcher.settings,
+            &self.store,
+            Some(&streaming),
+            &self.waker,
+        );
+        if let Some(err) = self.overlay.disk_io.take_settings_error() {
+            eprintln!("nightjar: saving settings failed: {err}");
+            if first_save_failure(&mut self.save_failed_told) {
+                self.launcher.notify(
+                    tr("Changes could not be saved"),
+                    save_failed_text(self.store.dir()),
+                );
+            }
+        }
         // The lock watch belongs to the stream: stop it with the stream, so no
         // observer or poller outlives the stream it was started for.
         drop(self.session_lock.take());
@@ -814,10 +829,9 @@ impl App {
                 std::env::consts::ARCH,
                 self.launcher.settings.decoder,
             );
-            match logfile::logs_dir().and_then(|dir| logfile::write_report(&dir, &header)) {
-                Ok(_) => streaming.show_toast(tr("Problem report saved.")),
-                Err(e) => streaming.show_toast(format!("{}: {e}", tr("Could not save the report"))),
-            }
+            self.overlay
+                .disk_io
+                .request_problem_report(header, &self.waker);
         }
         let pad_active = super::controllers_allowed_for(
             streaming,
@@ -832,9 +846,21 @@ impl App {
         } else {
             streaming.wait()
         };
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
         let wait = match wait {
-            stream::Wait::For(d) if self.pads.has_sc26() && (pad_active || menu_visible) => {
-                stream::Wait::For(d.min(Duration::from_millis(16)))
+            stream::Wait::For(d) => {
+                let mut d = d;
+                if self.pads.has_sc26() && (pad_active || menu_visible) {
+                    d = d.min(Duration::from_millis(16));
+                }
+                if let Some(flush_in) = self
+                    .overlay
+                    .disk_io
+                    .next_flush_in(Instant::now(), pointer_dragging)
+                {
+                    d = d.min(flush_in);
+                }
+                stream::Wait::For(d)
             }
             other => other,
         };
@@ -962,12 +988,28 @@ impl App {
         if streaming.update_overlay() && streaming.overlay_visible {
             streaming.note_overlay_updated();
         }
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
         save_stream_settings(
             &mut self.launcher.settings,
             &self.store,
-            &mut self.save_failed_told,
+            &mut self.overlay.disk_io,
             streaming,
+            pointer_dragging,
+            self.overlay.osc_editor.active,
+            &self.waker,
         );
+        if let Some(err) = self.overlay.disk_io.take_settings_error() {
+            eprintln!("nightjar: saving settings failed: {err}");
+            if first_save_failure(&mut self.save_failed_told) {
+                streaming.show_toast(save_failed_text(self.store.dir()));
+            }
+        }
+        if let Some(result) = self.overlay.disk_io.take_problem_report_result() {
+            match result {
+                Ok(()) => streaming.show_toast(tr("Problem report saved.")),
+                Err(e) => streaming.show_toast(format!("{}: {e}", tr("Could not save the report"))),
+            }
+        }
         // macOS asks for the password for a USB device or to remove Nightjar's USB helper, and
         // its prompt may not say why: the stream does, again and again for as long as the
         // prompt is up.
@@ -1003,6 +1045,7 @@ impl App {
         let screenshot = std::mem::take(&mut self.screenshot_requested);
         sdl::read_back_frames(renderer, screenshot);
         let dir = self.screenshot_dir.clone();
+        let waker = self.waker.clone();
         let main_renderer = self.renderer;
         let gui_overlay = &mut self.gui_overlay;
         let mut released_textures = false;
@@ -1030,13 +1073,11 @@ impl App {
                     .map_or(0, |d| d.as_millis());
                 let path = dir.join(format!("nightjar-stream-{stamp}.png"));
                 // Only the pixels are copied here; the PNG encodes on a background thread and
-                // the toast above announces it when it lands.
-                match sdl::screenshot_async(renderer, path) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        eprintln!("nightjar: screenshot failed: {e}");
-                        s.show_toast(trf("Screenshot failed: {}", &[&e]));
-                    }
+                // wakes the main loop via `waker` when the result lands.
+                let wake = waker.clone();
+                if let Err(e) = sdl::screenshot_async_with_waker(renderer, path, move || wake()) {
+                    eprintln!("nightjar: screenshot failed: {e}");
+                    s.show_toast(trf("Screenshot failed: {}", &[&e]));
                 }
             }
         });
@@ -1049,14 +1090,24 @@ impl App {
             streaming.show_toast(trf("Could not save shortcuts: {}", &[&e]));
         }
         if std::mem::take(&mut self.overlay.osc_layout_dirty) {
-            let dir = self.store.dir();
-            if let Ok(json) = serde_json::to_vec_pretty(&streaming.mobile.pad_layout_landscape) {
-                let _ = std::fs::write(dir.join("osc_layout_landscape.json"), json);
-            }
-            if let Ok(json) = serde_json::to_vec_pretty(&streaming.mobile.pad_layout_portrait) {
-                let _ = std::fs::write(dir.join("osc_layout_portrait.json"), json);
-            }
+            let pointer_dragging = self.gui.ctx.dragged_id().is_some();
+            self.overlay.disk_io.schedule_osc(
+                Instant::now(),
+                !self.overlay.osc_editor.active,
+                pointer_dragging,
+            );
         }
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
+        self.overlay.disk_io.flush_ready(
+            Instant::now(),
+            pointer_dragging,
+            streaming.menu_visible,
+            self.overlay.osc_editor.active,
+            &self.launcher.settings,
+            &self.store,
+            streaming,
+            &self.waker,
+        );
         // No picture for 12 s after the start means the stream never came up.
         if streaming.facts.role != nightjar_core::http::AppRole::InputOnly
             && !streaming.has_picture()
@@ -1174,6 +1225,18 @@ impl App {
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
+        if matches!(
+            kind,
+            SDL_EVENT_WINDOW_RESIZED
+                | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+                | SDL_EVENT_WINDOW_DISPLAY_CHANGED
+                | SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED
+                | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
+                | SDL_EVENT_DISPLAY_ADDED
+                | SDL_EVENT_DISPLAY_REMOVED
+        ) {
+            self.overlay.zoom_dirty = true;
+        }
         if matches!(
             kind,
             SDL_EVENT_WINDOW_HDR_STATE_CHANGED
