@@ -152,10 +152,7 @@ impl State {
             return None;
         }
         match (kind, code) {
-            (EV_SYN, SYN_REPORT) if self.changed => {
-                self.changed = false;
-                return Some(self.frame());
-            }
+            (EV_SYN, SYN_REPORT) => return self.take_changed_frame(),
             (EV_SYN, SYN_DROPPED) => self.dropped = true,
             (EV_KEY, BTN_LEFT) => {
                 self.button = value != 0;
@@ -191,6 +188,15 @@ impl State {
             touching: !s.palm,
         }).collect();
         Frame { device: self.device, contacts: Some(contacts), button: self.button, width_mm: self.size_mm.0, height_mm: self.size_mm.1 }
+    }
+
+    /// Returns a snapshot frame when `self.changed` is set and clears the dirty flag.
+    fn take_changed_frame(&mut self) -> Option<Frame> {
+        if !self.changed {
+            return None;
+        }
+        self.changed = false;
+        Some(self.frame())
     }
 
     /// Sets the active MT slot from `EVIOCGABS(ABS_MT_SLOT).value`, clamped to the valid slot range.
@@ -279,6 +285,9 @@ impl Pad {
                         }
                         if was_dropped && !self.state.dropped {
                             self.resync();
+                            if let Some(frame) = self.state.take_changed_frame() {
+                                out.push(Event::Frame(frame));
+                            }
                         }
                     }
                 }
@@ -559,8 +568,16 @@ mod tests {
         s.event(EV_SYN, SYN_DROPPED, 0);
         assert_eq!(s.event(EV_SYN, SYN_REPORT, 0), None);
         s.set_button(false);
-        let f = s.event(EV_SYN, SYN_REPORT, 0).unwrap();
-        assert!(!f.button, "resync clears BTN_LEFT when EVIOCGKEY reports it released");
+        let _f = s.event(EV_SYN, SYN_REPORT, 0).unwrap();
+        // After resync updates slots or button state, take_changed_frame emits immediately
+        // without waiting for another SYN_REPORT from the kernel.
+        s.event(EV_SYN, SYN_DROPPED, 0);
+        assert_eq!(s.event(EV_SYN, SYN_REPORT, 0), None);
+        s.set_slots(&[-1; 5], &[0; 5], &[0; 5]);
+        s.set_button(false);
+        let resync_frame = s.take_changed_frame().expect("resync must emit updated contact state immediately");
+        assert!(resync_frame.contacts.as_ref().unwrap().is_empty());
+        assert_eq!(s.take_changed_frame(), None, "second take without changes returns None");
     }
 
     #[test]

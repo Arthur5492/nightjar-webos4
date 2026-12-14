@@ -84,6 +84,12 @@ impl Streaming {
                         self.clipboard_sync_step(step);
                     }
                 }
+                Notice::KeyboardLayout(layout) => {
+                    #[cfg(target_os = "linux")]
+                    self.on_keyboard_layout_probe(layout);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = layout;
+                }
                 Notice::Control(event) => self.control_event(event, pads),
                 Notice::ServerCommand(result) => {
                     self.command_busy = false;

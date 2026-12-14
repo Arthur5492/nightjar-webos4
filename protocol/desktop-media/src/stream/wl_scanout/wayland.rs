@@ -20,9 +20,9 @@ use super::{
 
 mod protocol;
 use protocol::{
-    color_feedback, create_pq, manager, preferred, ChangedData, CmData, Conn, DmabufData,
-    ImageData, InfoData, Object, CM_DESTROY, CM_GET_SURFACE, CM_SURFACE_IF, DMABUF_DESTROY,
-    DMABUF_FEEDBACK_DESTROY, DMABUF_FEEDBACK_IF, DMABUF_FEEDBACK_LISTENER,
+    color_feedback, create_pq, manager, ChangedData, CmData, Conn, DmabufData, ImageData,
+    InfoData, Object, CM_DESTROY, CM_GET_SURFACE, CM_IF, CM_LISTENER, CM_SURFACE_IF,
+    DMABUF_DESTROY, DMABUF_FEEDBACK_DESTROY, DMABUF_FEEDBACK_IF, DMABUF_FEEDBACK_LISTENER,
     DMABUF_GET_SURFACE_FEEDBACK, DMABUF_IF, DMABUF_LISTENER, FEEDBACK_DESTROY,
     FEEDBACK_GET_PREFERRED, IMAGE_DESTROY, IMAGE_GET_INFORMATION, IMAGE_IF, IMAGE_LISTENER,
     INFO_IF, INFO_LISTENER, SURFACE_DESTROY, SURFACE_SET_IMAGE_DESCRIPTION,
@@ -421,6 +421,25 @@ pub fn pump_installed() {
     }
 }
 
+/// Asynchronous discovery state for [`Probe`], mirroring [`HdrDescription`]'s step machine
+/// so Frame 1 never blocks on synchronous `wl_display_roundtrip_queue` calls.
+enum ProbeSetup {
+    Registry,
+    ColorManager(Object<CmData>),
+    Preferred {
+        manager: Object<CmData>,
+        feedback: Object<ChangedData>,
+        image: Object<ImageData>,
+    },
+    PreferredInfo {
+        manager: Object<CmData>,
+        feedback: Object<ChangedData>,
+        image: Object<ImageData>,
+        info: Object<InfoData>,
+    },
+    Ready,
+}
+
 /// The stream's look at the compositor: its globals, the preferred description, and the
 /// surface's dmabuf feedback over the stream.
 pub struct Probe {
@@ -428,6 +447,7 @@ pub struct Probe {
     dmabuf: *mut Proxy,
     feedback: Option<Object<DmabufData>>,
     polls: u32,
+    setup: ProbeSetup,
     conn: Conn,
 }
 
@@ -435,55 +455,217 @@ pub struct Probe {
 unsafe impl Send for Probe {}
 
 impl Probe {
+    /// Starts non-blocking scanout & colour capability discovery on `window` without waiting
+    /// for compositor replies on the first frame.
+    pub fn begin(window: *mut SDL_Window) -> Result<Self, String> {
+        let conn = Conn::begin(window)?;
+        Ok(Probe {
+            seen: Seen {
+                preferred: Err("the compositor has not answered yet".into()),
+                ..Seen::default()
+            },
+            dmabuf: null_mut(),
+            feedback: None,
+            polls: 0,
+            setup: ProbeSetup::Registry,
+            conn,
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(window: *mut SDL_Window) -> Result<Self, String> {
-        let conn = Conn::open(window)?;
-        let mut probe = Probe { seen: Seen::default(), dmabuf: null_mut(), feedback: None, polls: 0, conn };
-        for (_, interface, version) in probe.conn.globals() {
-            probe.seen.globals.note(interface, *version);
-        }
-        // SAFETY: objects of our connection, destroyed in Drop.
-        unsafe {
-            probe.seen.preferred = probe.read_preferred();
-            if probe.seen.globals.dmabuf >= 4
-                && let Some(dmabuf) = probe.conn.bind(&DMABUF_IF.0, 4)
-            {
-                probe.dmabuf = dmabuf;
-                probe.conn.listen(dmabuf, &DMABUF_LISTENER, null_mut());
-                let proxy = (probe.conn.api.marshal_flags)(dmabuf, DMABUF_GET_SURFACE_FEEDBACK, &DMABUF_FEEDBACK_IF.0, 4, 0, null_mut::<c_void>(), probe.conn.surface);
-                probe.feedback = Object::new(&probe.conn, proxy, &DMABUF_FEEDBACK_LISTENER);
-                probe.conn.roundtrip();
+        let mut probe = Self::begin(window)?;
+        while probe.setting_up() {
+            if !probe.conn.roundtrip() {
+                probe.abort_setup();
+                break;
             }
+            probe.advance();
+        }
+        if probe.seen.globals.dmabuf >= 4 && probe.feedback.is_some() {
+            probe.conn.roundtrip();
         }
         probe.sync();
         Ok(probe)
     }
 
-    /// The preferred description, through objects made and dropped here.
-    unsafe fn read_preferred(&self) -> Result<DescriptionInfo, String> {
-        let manager = unsafe { manager(&self.conn) }?;
-        let read = unsafe { color_feedback(&self.conn, &manager) }.and_then(|feedback| {
-            let answer = unsafe { preferred(&self.conn, &feedback) };
+    fn setting_up(&self) -> bool {
+        !matches!(self.setup, ProbeSetup::Ready)
+    }
+
+    fn cleanup_color_objects(
+        &self,
+        info: Option<Object<InfoData>>,
+        image: Option<Object<ImageData>>,
+        feedback: Option<Object<ChangedData>>,
+        manager: Option<Object<CmData>>,
+    ) {
+        if let Some(info) = info {
+            // SAFETY: live proxy owned by `self.conn`.
+            unsafe { (self.conn.api.destroy)(info.proxy) };
+        }
+        if let Some(image) = image {
+            self.conn.destroy(image.proxy, IMAGE_DESTROY);
+        }
+        if let Some(feedback) = feedback {
             self.conn.destroy(feedback.proxy, FEEDBACK_DESTROY);
-            answer.map(|(image, info)| {
-                self.conn.destroy(image.proxy, IMAGE_DESTROY);
-                info
-            })
-        });
-        self.conn.destroy(manager.proxy, CM_DESTROY);
-        read
+        }
+        if let Some(manager) = manager {
+            self.conn.destroy(manager.proxy, CM_DESTROY);
+        }
+    }
+
+    fn abort_setup(&mut self) {
+        match std::mem::replace(&mut self.setup, ProbeSetup::Ready) {
+            ProbeSetup::Registry | ProbeSetup::Ready => {}
+            ProbeSetup::ColorManager(manager) => {
+                self.cleanup_color_objects(None, None, None, Some(manager));
+            }
+            ProbeSetup::Preferred { manager, feedback, image } => {
+                self.cleanup_color_objects(None, Some(image), Some(feedback), Some(manager));
+            }
+            ProbeSetup::PreferredInfo { manager, feedback, image, info } => {
+                self.cleanup_color_objects(Some(info), Some(image), Some(feedback), Some(manager));
+            }
+        }
+    }
+
+    fn advance(&mut self) {
+        let step = std::mem::replace(&mut self.setup, ProbeSetup::Ready);
+        self.setup = match step {
+            ProbeSetup::Registry => {
+                if !self.conn.registry_ready() {
+                    ProbeSetup::Registry
+                } else {
+                    for (_, interface, version) in self.conn.globals() {
+                        self.seen.globals.note(interface, *version);
+                    }
+                    // SAFETY: objects belong to `self.conn`, destroyed in `Drop` or cleanup.
+                    unsafe {
+                        if self.seen.globals.dmabuf >= 4
+                            && let Some(dmabuf) = self.conn.bind(&DMABUF_IF.0, 4)
+                        {
+                            self.dmabuf = dmabuf;
+                            self.conn.listen(dmabuf, &DMABUF_LISTENER, null_mut());
+                            let proxy = (self.conn.api.marshal_flags)(
+                                dmabuf,
+                                DMABUF_GET_SURFACE_FEEDBACK,
+                                &DMABUF_FEEDBACK_IF.0,
+                                4,
+                                0,
+                                null_mut::<c_void>(),
+                                self.conn.surface,
+                            );
+                            self.feedback = Object::new(&self.conn, proxy, &DMABUF_FEEDBACK_LISTENER);
+                        }
+                        if self.seen.globals.color_manager == 0 {
+                            self.seen.preferred = Err("the compositor offers no wp_color_manager_v1".into());
+                            self.conn.flush();
+                            ProbeSetup::Ready
+                        } else if let Some(proxy) = self.conn.bind(&CM_IF.0, 1)
+                            && let Some(manager) = Object::<CmData>::new(&self.conn, proxy, &CM_LISTENER)
+                        {
+                            self.conn.flush();
+                            ProbeSetup::ColorManager(manager)
+                        } else {
+                            self.seen.preferred = Err("wp_color_manager_v1 could not be bound".into());
+                            self.conn.flush();
+                            ProbeSetup::Ready
+                        }
+                    }
+                }
+            }
+            ProbeSetup::ColorManager(manager) => {
+                if !manager.data.done {
+                    ProbeSetup::ColorManager(manager)
+                } else {
+                    // SAFETY: `manager` and `self.conn` are live on our private queue.
+                    match unsafe { color_feedback(&self.conn, &manager) } {
+                        Ok(feedback) => unsafe {
+                            let proxy = (self.conn.api.marshal_flags)(
+                                feedback.proxy,
+                                FEEDBACK_GET_PREFERRED,
+                                &IMAGE_IF.0,
+                                self.conn.version(feedback.proxy),
+                                0,
+                                null_mut::<c_void>(),
+                            );
+                            if let Some(image) = Object::<ImageData>::new(&self.conn, proxy, &IMAGE_LISTENER) {
+                                self.conn.flush();
+                                ProbeSetup::Preferred { manager, feedback, image }
+                            } else {
+                                self.seen.preferred = Err("no image description".into());
+                                self.cleanup_color_objects(None, None, Some(feedback), Some(manager));
+                                ProbeSetup::Ready
+                            }
+                        },
+                        Err(why) => {
+                            self.seen.preferred = Err(why);
+                            self.cleanup_color_objects(None, None, None, Some(manager));
+                            ProbeSetup::Ready
+                        }
+                    }
+                }
+            }
+            ProbeSetup::Preferred { manager, feedback, image } => {
+                match image.data.state.clone() {
+                    None => ProbeSetup::Preferred { manager, feedback, image },
+                    Some(Err(why)) => {
+                        self.seen.preferred = Err(why);
+                        self.cleanup_color_objects(None, Some(image), Some(feedback), Some(manager));
+                        ProbeSetup::Ready
+                    }
+                    Some(Ok(())) => unsafe {
+                        let proxy = (self.conn.api.marshal_flags)(
+                            image.proxy,
+                            IMAGE_GET_INFORMATION,
+                            &INFO_IF.0,
+                            self.conn.version(image.proxy),
+                            0,
+                            null_mut::<c_void>(),
+                        );
+                        if let Some(info) = Object::<InfoData>::new(&self.conn, proxy, &INFO_LISTENER) {
+                            self.conn.flush();
+                            ProbeSetup::PreferredInfo { manager, feedback, image, info }
+                        } else {
+                            self.seen.preferred = Err("no description information".into());
+                            self.cleanup_color_objects(None, Some(image), Some(feedback), Some(manager));
+                            ProbeSetup::Ready
+                        }
+                    },
+                }
+            }
+            ProbeSetup::PreferredInfo { manager, feedback, image, info } => {
+                if !info.data.done {
+                    ProbeSetup::PreferredInfo { manager, feedback, image, info }
+                } else {
+                    self.seen.preferred = Ok(info.data.info);
+                    self.cleanup_color_objects(Some(info), Some(image), Some(feedback), Some(manager));
+                    ProbeSetup::Ready
+                }
+            }
+            ProbeSetup::Ready => ProbeSetup::Ready,
+        };
     }
 
     fn sync(&mut self) {
-        if let Some(feedback) = &self.feedback {
+        if let Some(feedback) = &mut self.feedback
+            && feedback.data.dirty
+        {
+            feedback.data.dirty = false;
             self.seen.dmabuf = feedback.data.log.clone();
         }
     }
 
-    /// Reads what arrived, every 16th call (a poll per call would be wasted).
+    /// Reads what arrived without blocking; runs every 16th call once setup completes and clones
+    /// dmabuf logs only when new `feedback_done` events arrived.
     pub fn poll(&mut self) {
         self.polls = self.polls.wrapping_add(1);
-        if self.polls.is_multiple_of(16) {
+        if self.setting_up() || self.polls.is_multiple_of(16) {
             self.conn.pump();
+            if self.setting_up() {
+                self.advance();
+            }
             self.sync();
         }
     }
@@ -491,6 +673,9 @@ impl Probe {
     /// What was seen, up to now.
     pub fn seen(&mut self) -> &Seen {
         self.conn.pump();
+        if self.setting_up() {
+            self.advance();
+        }
         self.sync();
         &self.seen
     }
@@ -498,6 +683,7 @@ impl Probe {
 
 impl Drop for Probe {
     fn drop(&mut self) {
+        self.abort_setup();
         if let Some(feedback) = self.feedback.take() {
             self.conn.destroy(feedback.proxy, DMABUF_FEEDBACK_DESTROY);
         }

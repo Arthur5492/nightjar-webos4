@@ -20,6 +20,19 @@ pub(super) fn shows_hdr(hdr_mode: Option<bool>, hdr_stream: bool, color_trc: i32
     hdr_mode.unwrap_or(hdr_stream || color_trc == TRC_PQ || color_trc == TRC_HLG)
 }
 
+/// Whether `next` changes any structural plane/pipeline parameter relative to `previous`,
+/// ignoring dynamic per-frame HLG display floats (`[4]` peak, `[5]` gamma, `[7]` white / 80
+/// when HLG flag `128` is active on both) so EDR/HDR headroom changes update uniforms in place
+/// without tearing down GPU textures or passes.
+pub(super) fn planar_format_changed(previous: [u32; 8], next: [u32; 8]) -> bool {
+    const HLG_FLAG: u32 = 1 << 7;
+    if previous[6] & HLG_FLAG != 0 && next[6] & HLG_FLAG != 0 {
+        previous[0..4] != next[0..4] || previous[6] != next[6]
+    } else {
+        previous != next
+    }
+}
+
 /// The plane shader's constants for a software-decoded planar picture: its colour description is
 /// FFmpeg's, read as `colorspace` reads it (the shader's matrix 0 is BT.601, 2 BT.2020, else BT.709).
 /// An HDR picture with the HLG transfer gets the shader's HLG flag (128), never PQ, with the
@@ -334,4 +347,47 @@ pub(super) fn pixel_format_name(format: SDL_PixelFormat) -> String {
     unsafe { std::ffi::CStr::from_ptr(name) }
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hlg_headroom_changes_do_not_invalidate_structural_planar_format() {
+        let info = FrameInfo {
+            kind: media::FRAME_P010,
+            width: 3840,
+            height: 2160,
+            ten_bit: 1,
+            pts: 0,
+            color_range: 1,
+            color_space: 9,
+            color_trc: TRC_HLG,
+            centred_chroma: false,
+            data: [std::ptr::null_mut(); 3],
+            linesize: [0; 3],
+        };
+        let layout = media::PlanarLayout {
+            width: 3840,
+            height: 2160,
+            chroma444: false,
+            ten_bit: true,
+        };
+        let p_low = planar_parameters(&info, layout, true, 1.0, 2.5);
+        let p_high = planar_parameters(&info, layout, true, 2.0, 5.0);
+        assert_ne!(p_low, p_high, "dynamic HLG display floats differ");
+        assert!(
+            !planar_format_changed(p_low, p_high),
+            "HLG headroom/white changes must update uniforms without destroying VideoTexture"
+        );
+
+        let pq_info = FrameInfo { color_trc: TRC_PQ, ..info };
+        let pq = planar_parameters(&pq_info, layout, true, 1.0, 2.5);
+        assert!(planar_format_changed(p_low, pq), "transfer change is structural");
+
+        let resized = media::PlanarLayout { width: 1920, height: 1080, ..layout };
+        let p_small = planar_parameters(&info, resized, true, 1.0, 2.5);
+        assert!(planar_format_changed(p_low, p_small), "dimensions change is structural");
+    }
 }

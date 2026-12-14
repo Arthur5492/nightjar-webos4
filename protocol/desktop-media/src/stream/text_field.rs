@@ -194,6 +194,70 @@ pub fn types(key: SDL_Keycode, held: SDL_Keymod) -> bool {
         && (!has(SDL_KMOD_CTRL) || has(SDL_KMOD_ALT))
 }
 
+/// Tracks reported keyboard layouts and coalesces concurrent off-thread layout probes so
+/// rapid keymap updates never launch overlapping `gsettings` processes.
+#[derive(Default)]
+pub struct KeyboardLayoutState {
+    last: Option<KeyboardLayout>,
+    #[cfg(any(target_os = "linux", test))]
+    probing: bool,
+    #[cfg(any(target_os = "linux", test))]
+    reprobe: bool,
+    unknown_logged: bool,
+}
+
+impl KeyboardLayoutState {
+    /// Starts an asynchronous layout probe; returns `false` if one is already running (marking
+    /// a pending re-probe to run when the current one completes).
+    #[cfg(any(target_os = "linux", test))]
+    pub fn begin_probe(&mut self) -> bool {
+        if self.probing {
+            self.reprobe = true;
+            return false;
+        }
+        self.probing = true;
+        self.reprobe = false;
+        true
+    }
+
+    /// Completes an asynchronous layout probe, returning a layout to send if it changed from the
+    /// last reported layout and whether another probe was queued while this one ran.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn finish_probe(
+        &mut self,
+        layout: Option<KeyboardLayout>,
+    ) -> (Option<KeyboardLayout>, bool) {
+        self.probing = false;
+        let reprobe = std::mem::take(&mut self.reprobe);
+        let candidate = self.candidate(layout);
+        (candidate, reprobe)
+    }
+
+    /// Filters a synchronously read layout to only `Some` when it differs from the last sent one.
+    pub fn candidate(&mut self, layout: Option<KeyboardLayout>) -> Option<KeyboardLayout> {
+        let layout = layout?;
+        if self.last.as_ref() == Some(&layout) {
+            return None;
+        }
+        Some(layout)
+    }
+
+    /// Records a successfully sent layout so duplicate reports are suppressed.
+    pub fn mark_sent(&mut self, layout: KeyboardLayout) {
+        self.last = Some(layout);
+        self.unknown_logged = false;
+    }
+
+    /// Returns `true` the first time an unknown layout is observed without a reported layout.
+    pub fn note_unknown_once(&mut self) -> bool {
+        if self.last.is_some() || self.unknown_logged {
+            return false;
+        }
+        self.unknown_logged = true;
+        true
+    }
+}
+
 /// The keyboard layout this client types with, for hosts that take a report.
 pub fn current_layout() -> Option<KeyboardLayout> {
     #[cfg(windows)]
@@ -466,5 +530,30 @@ mod tests {
         assert_eq!(xkb_layout("KEYMAP=us\n"), None);
         assert_eq!(xkb_layout("XKBLAYOUT=\"\"\n"), None);
         assert_eq!(xkb_layout("XKBLAYOUT=\"de fr\"\n"), None, "not a tag the wire carries");
+    }
+
+    #[test]
+    fn keyboard_layout_state_coalesces_probes_and_dedups_sent_layouts() {
+        let de = KeyboardLayout { source: LayoutSource::Xkb, klid: 0, tag: "de".into() };
+        let us = KeyboardLayout { source: LayoutSource::Xkb, klid: 0, tag: "us".into() };
+        let mut state = KeyboardLayoutState::default();
+        assert!(state.note_unknown_once());
+        assert!(!state.note_unknown_once(), "unknown layout log emits only once");
+
+        assert!(state.begin_probe());
+        assert!(!state.begin_probe(), "overlapping probe coalesces into reprobe");
+        let (candidate, reprobe) = state.finish_probe(Some(de.clone()));
+        assert_eq!(candidate.as_ref(), Some(&de));
+        assert!(reprobe);
+        state.mark_sent(de.clone());
+
+        assert!(state.begin_probe());
+        let (dup, reprobe) = state.finish_probe(Some(de));
+        assert_eq!(dup, None, "unchanged layout is suppressed");
+        assert!(!reprobe);
+
+        assert!(state.begin_probe());
+        let (changed, _) = state.finish_probe(Some(us.clone()));
+        assert_eq!(changed, Some(us));
     }
 }

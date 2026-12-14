@@ -396,7 +396,7 @@ impl Streaming {
             cursor_warning: false,
             text_field: text_field::TextField::default(),
             ime_guard: ime_guard::StreamImeGuard::default(),
-            keyboard_layout: None,
+            keyboard_layout: text_field::KeyboardLayoutState::default(),
             clipboard_busy: false,
             clipboard_sync: None,
             clipboard_async_tx: None,

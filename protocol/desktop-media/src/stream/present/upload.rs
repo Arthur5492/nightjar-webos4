@@ -223,15 +223,35 @@ impl VideoTexture {
             && self.importer.is_none();
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let reusable = pixel_buffer.is_null();
+        let headroom_reusable = self.texture_headroom == texture_headroom
+            || (format == SDL_PIXELFORMAT_RGBA64_FLOAT
+                && self.texture_headroom.is_some()
+                && texture_headroom.is_some());
+        let white_reusable = self.white_level == white_level || space == SDL_COLORSPACE_SRGB_LINEAR;
         if reusable
             && !self.texture.is_null()
             && self.format == format
             && self.width == width
             && self.height == height
             && self.colorspace == space
-            && self.white_level == white_level
-            && self.texture_headroom == texture_headroom
+            && white_reusable
+            && headroom_reusable
         {
+            if self.texture_headroom != texture_headroom
+                && let Some(headroom) = texture_headroom
+            {
+                // SAFETY: `self.texture` is live on the calling thread; update its headroom
+                // property in place for `SdlLook::of` without tearing down the target.
+                unsafe {
+                    SDL_SetFloatProperty(
+                        SDL_GetTextureProperties(self.texture),
+                        SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT,
+                        headroom,
+                    );
+                }
+                self.texture_headroom = Some(headroom);
+            }
+            self.white_level = white_level;
             return true;
         }
         self.destroy();
@@ -1052,7 +1072,7 @@ impl VideoTexture {
         };
         if self
             .pyrowave_format
-            .is_some_and(|previous| previous != parameters)
+            .is_some_and(|previous| planar_format_changed(previous, parameters))
         {
             self.destroy();
         }
@@ -1121,6 +1141,8 @@ impl VideoTexture {
                     return false;
                 }
             }
+        } else if self.planes.is_some() {
+            self.pyrowave_format = Some(parameters);
         }
         let texture = self.planes_target();
         let (Some(planes), Some(pass)) = (self.vulkan.as_mut(), self.planes.as_mut()) else {

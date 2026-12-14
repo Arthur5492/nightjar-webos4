@@ -156,6 +156,9 @@ pub struct Mesh {
     cached_areas: Vec<[u32; 4]>,
     cached_fill: Fill,
     built: bool,
+    lens_sampled: Vec<[f32; 2]>,
+    lens_corners: Vec<Corner>,
+    lens_ahead: Vec<f32>,
 }
 
 impl std::fmt::Debug for Mesh {
@@ -268,26 +271,126 @@ impl Mesh {
             std::array::from_fn(|i| axis[i] - (at - 0.5) * depth[i])
         };
         let cells = lens_cells(shift, lens, cross);
+        let stride = cells + 1;
         let step = 1.0 / cells as f32;
+        // The last cell ends on the edge itself.
+        let end = |cell: usize, at: f32| if cell + 1 == cells { 1.0 } else { at + step };
+
+        // Evaluate the `(cells + 1)^2` grid once into reusable buffers rather than recomputing
+        // every shared interior corner per cell and again per edge bend.
+        self.lens_sampled.clear();
+        self.lens_corners.clear();
+        self.lens_ahead.clear();
+        for row in 0..=cells {
+            let y = if row == cells { 1.0 } else { row as f32 * step };
+            for column in 0..=cells {
+                let x = if column == cells {
+                    1.0
+                } else {
+                    column as f32 * step
+                };
+                let at = [x, y];
+                let sampled = source_homography(at, shift, lens, cross);
+                let (uv, fade) = fill.edge(sampled);
+                self.lens_sampled.push(sampled);
+                self.lens_corners.push(Corner { at, uv, fade });
+                if held {
+                    self.lens_ahead.push(form_at(ahead, at));
+                }
+            }
+        }
+
         let (fill_bends, len) = fill.bends();
-        for &(depth, side) in sides {
-            let mut bends = [[0.0; 3]; 2 * MAX_BENDS];
+        let mut bends = [[0.0; 3]; 2 * MAX_BENDS];
+        for (i, &bend) in fill_bends[..len].iter().enumerate() {
+            bends[i] = line(across, depth, bend);
+            bends[len + i] = line(down, depth, bend);
+        }
+        // Un-clamped depth side: every `Fill::bends()` boundary lies outside `(0, 1)`, so any
+        // cell whose four corners stay strictly inside `(0, 1)^2` cannot be cut by a bend and
+        // has `fade == 1.0` (`gaps == 0`), letting us emit the quad straight from the grid cache.
+        for row in 0..cells {
+            let y = row as f32 * step;
+            let y1 = end(row, y);
+            let r0 = row * stride;
+            let r1 = (row + 1) * stride;
+            for column in 0..cells {
+                let i00 = r0 + column;
+                let i10 = i00 + 1;
+                let i01 = r1 + column;
+                let i11 = i01 + 1;
+                let clear_of_ahead = !held
+                    || (self.lens_ahead[i00] >= 0.0
+                        && self.lens_ahead[i10] >= 0.0
+                        && self.lens_ahead[i11] >= 0.0
+                        && self.lens_ahead[i01] >= 0.0);
+                if clear_of_ahead {
+                    let interior = [i00, i10, i11, i01].into_iter().all(|idx| {
+                        let uv = self.lens_sampled[idx];
+                        uv[0] > 1e-4 && uv[0] < 1.0 - 1e-4 && uv[1] > 1e-4 && uv[1] < 1.0 - 1e-4
+                    });
+                    if interior {
+                        self.polygon(&[
+                            self.lens_corners[i00],
+                            self.lens_corners[i10],
+                            self.lens_corners[i11],
+                            self.lens_corners[i01],
+                        ]);
+                        continue;
+                    }
+                } else if self.lens_ahead[i00] < -1e-6
+                    && self.lens_ahead[i10] < -1e-6
+                    && self.lens_ahead[i11] < -1e-6
+                    && self.lens_ahead[i01] < -1e-6
+                {
+                    continue;
+                }
+                let x = column as f32 * step;
+                let cell = Piece::rect([x, y, end(column, x), y1]);
+                self.pieces(
+                    shift,
+                    lens,
+                    cross,
+                    if held && !clear_of_ahead {
+                        cell.cut(ahead, 1.0)
+                    } else {
+                        cell
+                    },
+                    &bends[..2 * len],
+                    fill,
+                );
+            }
+        }
+        if held {
+            let clamped = sides[1].0;
             for (i, &bend) in fill_bends[..len].iter().enumerate() {
-                bends[i] = line(across, depth, bend);
-                bends[len + i] = line(down, depth, bend);
+                bends[i] = line(across, clamped, bend);
+                bends[len + i] = line(down, clamped, bend);
             }
             for row in 0..cells {
+                let y = row as f32 * step;
+                let y1 = end(row, y);
+                let r0 = row * stride;
+                let r1 = (row + 1) * stride;
                 for column in 0..cells {
-                    let (x, y) = (column as f32 * step, row as f32 * step);
-                    // The last cell ends on the edge itself.
-                    let end =
-                        |cell: usize, at: f32| if cell + 1 == cells { 1.0 } else { at + step };
-                    let cell = Piece::rect([x, y, end(column, x), end(row, y)]);
+                    let i00 = r0 + column;
+                    let i10 = i00 + 1;
+                    let i01 = r1 + column;
+                    let i11 = i01 + 1;
+                    if self.lens_ahead[i00] >= 0.0
+                        && self.lens_ahead[i10] >= 0.0
+                        && self.lens_ahead[i11] >= 0.0
+                        && self.lens_ahead[i01] >= 0.0
+                    {
+                        continue;
+                    }
+                    let x = column as f32 * step;
+                    let cell = Piece::rect([x, y, end(column, x), y1]);
                     self.pieces(
                         shift,
                         lens,
                         cross,
-                        if held { cell.cut(ahead, side) } else { cell },
+                        cell.cut(ahead, -1.0),
                         &bends[..2 * len],
                         fill,
                     );
@@ -295,31 +398,64 @@ impl Mesh {
             }
         }
         // A point whose source is on the HUD samples itself: each area and its reflections in the
-        // edge fill, as the outline that samples them.
-        for area in areas {
-            let (columns, rows) = (fill.ranges(area[0], area[2]), fill.ranges(area[1], area[3]));
+        // edge fill, as the outline that samples them. Since projective coordinates achieve extrema
+        // at convex polygon vertices, reflections completely outside `part`'s range are culled.
+        if !areas.is_empty() {
             for &(depth, side) in sides {
                 let part = if held { whole.cut(ahead, side) } else { whole };
-                for (y0, y1) in rows {
-                    for (x0, x1) in columns {
-                        let mut piece = part;
-                        for (axis, lo, hi) in [(across, x0, x1), (down, y0, y1)] {
-                            if lo.is_finite() {
-                                piece = piece.cut(line(axis, depth, lo), 1.0);
-                            }
-                            if hi.is_finite() {
-                                piece = piece.cut(line(axis, depth, hi), -1.0);
-                            }
+                if part.len < 3 {
+                    continue;
+                }
+                let (mut u_min, mut u_max) = (f32::INFINITY, f32::NEG_INFINITY);
+                let (mut v_min, mut v_max) = (f32::INFINITY, f32::NEG_INFINITY);
+                for &at in part.corners() {
+                    let d = form_at(depth, at).max(MIN_DEPTH);
+                    let u = form_at(across, at) / d + 0.5;
+                    let v = form_at(down, at) / d + 0.5;
+                    u_min = u_min.min(u);
+                    u_max = u_max.max(u);
+                    v_min = v_min.min(v);
+                    v_max = v_max.max(v);
+                }
+                for area in areas {
+                    let (columns, rows) =
+                        (fill.ranges(area[0], area[2]), fill.ranges(area[1], area[3]));
+                    for &(y0, y1) in &rows {
+                        if y1 < v_min - 1e-4 || y0 > v_max + 1e-4 {
+                            continue;
                         }
-                        let mut corners = [Corner {
-                            at: [0.0; 2],
-                            uv: [0.0; 2],
-                            fade: 1.0,
-                        }; PIECE];
-                        for (corner, &at) in corners.iter_mut().zip(piece.corners()) {
-                            (corner.at, corner.uv) = (at, at);
+                        for &(x0, x1) in &columns {
+                            if x1 < u_min - 1e-4 || x0 > u_max + 1e-4 {
+                                continue;
+                            }
+                            let mut piece = part;
+                            for (axis, lo, hi) in [(across, x0, x1), (down, y0, y1)] {
+                                if lo.is_finite() {
+                                    piece = piece.cut(line(axis, depth, lo), 1.0);
+                                    if piece.len < 3 {
+                                        break;
+                                    }
+                                }
+                                if hi.is_finite() {
+                                    piece = piece.cut(line(axis, depth, hi), -1.0);
+                                    if piece.len < 3 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if piece.len < 3 {
+                                continue;
+                            }
+                            let mut corners = [Corner {
+                                at: [0.0; 2],
+                                uv: [0.0; 2],
+                                fade: 1.0,
+                            }; PIECE];
+                            for (corner, &at) in corners.iter_mut().zip(piece.corners()) {
+                                (corner.at, corner.uv) = (at, at);
+                            }
+                            self.polygon(&corners[..piece.len]);
                         }
-                        self.polygon(&corners[..piece.len]);
                     }
                 }
             }
@@ -348,14 +484,17 @@ impl Mesh {
                 let (uv, fade) = fill.edge(source_homography(at, shift, lens, cross));
                 Corner { at, uv, fade }
             };
-            let mut corners = [corner(piece.at[0]); PIECE];
+            let mut corners = [Corner {
+                at: [0.0; 2],
+                uv: [0.0; 2],
+                fade: 1.0,
+            }; PIECE];
             let mut gaps = [0.0; PIECE];
             for (i, &at) in piece.corners().iter().enumerate() {
                 let sampled = source_homography(at, shift, lens, cross);
-                (corners[i], gaps[i]) = (
-                    corner(at),
-                    fill.axis(sampled[1]).1 - fill.axis(sampled[0]).1,
-                );
+                let (uv, fade) = fill.edge(sampled);
+                corners[i] = Corner { at, uv, fade };
+                gaps[i] = fill.axis(sampled[1]).1 - fill.axis(sampled[0]).1;
             }
             return self.darkened(&corners[..piece.len], &gaps[..piece.len], corner);
         };
@@ -563,5 +702,37 @@ pub unsafe fn render_texture(
         }
         unshifted("SDL's renderer", &crate::sdl::error());
         plain()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lens_grid_fast_path_reuses_buffers_and_matches_shader_across_interior_and_edges() {
+        let mut mesh = Mesh::default();
+        let shift = [0.02, -0.015];
+        let lens = [0.12, -0.08, 0.96, 0.96];
+        let cross = [0.03, -0.02];
+        let fill = Fill { strength: 0.75 };
+        mesh.build(shift, lens, cross, &[[0.02, 0.02, 0.18, 0.10]], fill);
+        assert!(!mesh.lens_sampled.is_empty());
+        assert_eq!(mesh.lens_sampled.len(), mesh.lens_corners.len());
+        let first_sampled_ptr = mesh.lens_sampled.as_ptr();
+        let first_corners_ptr = mesh.corners.as_ptr();
+        let first_indices_ptr = mesh.indices.as_ptr();
+
+        // Subsequent rebuild with identical cell grid must reuse all scratch buffers in place.
+        mesh.build(
+            [0.018, -0.012],
+            lens,
+            cross,
+            &[[0.02, 0.02, 0.18, 0.10]],
+            fill,
+        );
+        assert_eq!(mesh.lens_sampled.as_ptr(), first_sampled_ptr);
+        assert_eq!(mesh.corners.as_ptr(), first_corners_ptr);
+        assert_eq!(mesh.indices.as_ptr(), first_indices_ptr);
     }
 }

@@ -461,10 +461,12 @@ fn vt444_kernel_parameters_map_8_and_10_bit_ranges_onto_code_values() {
     assert!(
         close(luma(&full10, sample10(0.0)), 0.0) && close(luma(&full10, sample10(1023.0)), 1.0)
     );
-    // Matrices: BT.601 for its spaces, BT.709 otherwise (the meta already mapped them).
+    // Matrices: BT.601 for spaces 5/6, BT.2020 for spaces 9/10, and BT.709 otherwise.
     for (space, expected) in [
         (5, [1.402, -0.3441, -0.7141, 1.772]),
         (6, [1.402, -0.3441, -0.7141, 1.772]),
+        (9, [1.4746, -0.1646, -0.5714, 1.8814]),
+        (10, [1.4746, -0.1646, -0.5714, 1.8814]),
         (1, [1.5748, -0.1873, -0.4681, 1.8556]),
         (2, [1.5748, -0.1873, -0.4681, 1.8556]),
     ] {

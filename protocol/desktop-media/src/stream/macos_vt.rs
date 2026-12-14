@@ -495,6 +495,7 @@ pub const fn vt_rung_admits(metal_renderer: bool, gpu_renderer: bool, format: u3
 pub fn vt444_kernel_parameters(meta: &VtFrameMeta) -> [f32; 8] {
     let (kr, kb) = match meta.color_space {
         5 | 6 => (0.299, 0.114),
+        9 | 10 => (0.2627, 0.0593),
         _ => (0.2126, 0.0722),
     };
     let kg = 1.0 - kr - kb;

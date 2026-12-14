@@ -450,8 +450,8 @@ pub struct Streaming {
     text_field: text_field::TextField,
     /// RAII guard suspending Windows IME while keyboard input is captured into the stream.
     ime_guard: ime_guard::StreamImeGuard,
-    /// The keyboard layout last reported to the host.
-    keyboard_layout: Option<rubylight_protocol::keyboard_layout::KeyboardLayout>,
+    /// The keyboard layout last reported to the host and single-flight probe state.
+    keyboard_layout: text_field::KeyboardLayoutState,
     clipboard_busy: bool,
     /// Clipboard sync, while the PC offered it.
     clipboard_sync: Option<clipboard_sync::Sync<clipboard_sync::Sdl>>,
@@ -623,25 +623,81 @@ impl Streaming {
     }
 
     /// Sends the keyboard layout to a host that takes it, at the start and when it changed.
+    /// On Linux, probing reads files and runs `gsettings`, so it runs off the SDL main thread.
     fn report_keyboard_layout(&mut self) {
         if !self.facts.keyboard_layout {
             return;
         }
-        let Some(layout) = text_field::current_layout() else {
-            if self.keyboard_layout.is_none() {
+        #[cfg(target_os = "linux")]
+        {
+            if !self.keyboard_layout.begin_probe() {
+                return;
+            }
+            let shared = self.shared.clone();
+            if std::thread::Builder::new()
+                .name("keyboard-layout".into())
+                .spawn(move || {
+                    shared.notify(Notice::KeyboardLayout(text_field::current_layout()));
+                })
+                .is_err()
+            {
+                let (_, reprobe) = self.keyboard_layout.finish_probe(None);
+                if self.keyboard_layout.note_unknown_once() {
+                    eprintln!("nightjar: keyboard layout probe failed to spawn");
+                }
+                if reprobe {
+                    self.report_keyboard_layout();
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.apply_keyboard_layout(text_field::current_layout());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn on_keyboard_layout_probe(
+        &mut self,
+        layout: Option<rubylight_protocol::keyboard_layout::KeyboardLayout>,
+    ) {
+        let (candidate, reprobe) = self.keyboard_layout.finish_probe(layout);
+        self.send_keyboard_layout(candidate);
+        if reprobe {
+            self.report_keyboard_layout();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn apply_keyboard_layout(
+        &mut self,
+        layout: Option<rubylight_protocol::keyboard_layout::KeyboardLayout>,
+    ) {
+        let candidate = self.keyboard_layout.candidate(layout);
+        self.send_keyboard_layout(candidate);
+    }
+
+    fn send_keyboard_layout(
+        &mut self,
+        candidate: Option<rubylight_protocol::keyboard_layout::KeyboardLayout>,
+    ) {
+        if !self.facts.keyboard_layout {
+            return;
+        }
+        let Some(layout) = candidate else {
+            if self.keyboard_layout.note_unknown_once() {
                 eprintln!("nightjar: keyboard layout unknown, not reported");
             }
             return;
         };
-        if self.keyboard_layout.as_ref() == Some(&layout) {
-            return;
-        }
         match self.session.send(ClientMessage::KeyboardLayout(layout.clone())) {
             Ok(()) => {
                 eprintln!("nightjar: keyboard layout {:?} {}", layout.source, layout.tag);
-                self.keyboard_layout = Some(layout);
+                self.keyboard_layout.mark_sent(layout);
             }
-            Err(error) => eprintln!("nightjar: could not report the keyboard layout {}: {error}", layout.tag),
+            Err(error) => {
+                eprintln!("nightjar: could not report the keyboard layout {}: {error}", layout.tag);
+            }
         }
     }
 
@@ -660,7 +716,7 @@ impl Streaming {
         let images = self.facts.image_clipboard;
         let files_upload = self.plan.info.capabilities.has(nightjar_core::http::Feature::FileUpload);
         let files_download = self.plan.info.capabilities.has(nightjar_core::http::Feature::FileDownload);
-        let (sync, hello) = clipboard_sync::Sync::start_with_caps(
+        let (sync, hello, startup_actions) = clipboard_sync::Sync::start_with_caps(
             clipboard_sync::Sdl,
             images,
             files_upload,
@@ -670,6 +726,9 @@ impl Streaming {
             Ok(()) => {
                 eprintln!("nightjar: clipboard sync on (images={images}, files_up={files_upload}, files_down={files_download})");
                 self.clipboard_sync = Some(sync);
+                for action in startup_actions {
+                    self.enqueue_clipboard_sync_action(action);
+                }
             }
             Err(error) => {
                 eprintln!("nightjar: clipboard sync: could not start: {error}");
@@ -703,89 +762,14 @@ impl Streaming {
 
     fn enqueue_clipboard_sync_action(&mut self, action: clipboard_sync::AsyncAction) {
         if self.clipboard_async_tx.is_none() {
-            let Some(client) = lock(&self.shared.host_client).clone() else {
-                if let Some(sync) = self.clipboard_sync.as_mut() {
-                    sync.clear_in_flight_upload();
-                }
-                return;
-            };
             let (tx, rx) = std::sync::mpsc::channel::<clipboard_sync::AsyncAction>();
             let shared = self.shared.clone();
             if std::thread::Builder::new()
                 .name("clipboard sync io".into())
                 .spawn(move || {
                     for action in rx {
-                        let done = match action {
-                            clipboard_sync::AsyncAction::UploadBlob {
-                                mime,
-                                data,
-                                companion_text,
-                                content_hash,
-                            } => match client.upload_clipboard_blob(mime, &data) {
-                                Ok(blob_ref) => clipboard_sync::AsyncDone::BlobUploaded {
-                                    blob_ref,
-                                    companion_text,
-                                    content_hash,
-                                },
-                                Err(e) => clipboard_sync::AsyncDone::Failed(format!("upload blob: {e}")),
-                            },
-                            clipboard_sync::AsyncAction::DownloadBlob {
-                                blob_ref,
-                                companion_text,
-                            } => match client.download_clipboard_blob(&blob_ref.id) {
-                                Ok((mime, data)) => {
-                                    if mime == rubylight_protocol::clipboard_sync::MIME_PNG {
-                                        match crate::clipboard::prepare_png_with_hash(&data) {
-                                            Ok((prepared, hash)) => {
-                                                clipboard_sync::AsyncDone::BlobDownloaded {
-                                                    mime,
-                                                    data,
-                                                    prepared: Some((prepared, hash)),
-                                                    companion_text,
-                                                }
-                                            }
-                                            Err(e) => clipboard_sync::AsyncDone::Failed(format!(
-                                                "decode downloaded image: {e}"
-                                            )),
-                                        }
-                                    } else {
-                                        clipboard_sync::AsyncDone::BlobDownloaded {
-                                            mime,
-                                            data,
-                                            prepared: None,
-                                            companion_text,
-                                        }
-                                    }
-                                }
-                                Err(e) => clipboard_sync::AsyncDone::Failed(format!("download blob: {e}")),
-                            },
-                            clipboard_sync::AsyncAction::DownloadFiles { offer } => {
-                                match clipboard_sync::download_offer_to_staging(&client, &offer) {
-                                    Ok((staging, paths)) => clipboard_sync::AsyncDone::FilesDownloaded {
-                                        staging,
-                                        paths,
-                                        offer_hash: rubylight_protocol::clipboard_sync::content_hash_file_offer(&offer),
-                                    },
-                                    Err(e) => clipboard_sync::AsyncDone::Failed(format!("download files: {e}")),
-                                }
-                            }
-                            clipboard_sync::AsyncAction::ServeFileChunk { req, path } => {
-                                match clipboard_sync::read_file_chunk(&path, req.offset, req.length) {
-                                    Ok(bytes) => match client.upload_file_transfer_chunk(&req.ticket, &bytes) {
-                                        Ok(()) => clipboard_sync::AsyncDone::ChunkServed,
-                                        Err(e) => clipboard_sync::AsyncDone::Failed(format!("serve chunk: {e}")),
-                                    },
-                                    Err(e) => {
-                                        let _ = client.reject_file_transfer_chunk(&req.ticket, &e);
-                                        clipboard_sync::AsyncDone::Failed(format!("read chunk: {e}"))
-                                    }
-                                }
-                            }
-                            clipboard_sync::AsyncAction::RejectFileChunk { ticket, reason } => {
-                                let _ = client.reject_file_transfer_chunk(&ticket, &reason);
-                                clipboard_sync::AsyncDone::ChunkServed
-                            }
-                        };
+                        let client = lock(&shared.host_client).clone();
+                        let done = clipboard_sync::run_async_action(client.as_deref(), action);
                         shared.notify(Notice::ClipboardSyncAsync(done));
                     }
                 })

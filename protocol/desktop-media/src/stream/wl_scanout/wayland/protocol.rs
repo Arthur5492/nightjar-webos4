@@ -6,8 +6,8 @@ use std::ptr::{null, null_mut};
 use sdl3_sys::everything::*;
 
 use crate::stream::wl_presentation::wayland::{
-    Api, Interface, Message, Proxy, Queue, Shared, DISPLAY_GET_REGISTRY, MARSHAL_FLAG_DESTROY,
-    REGISTRY_BIND,
+    Api, Interface, Message, Proxy, Queue, Shared, SyncFence, DISPLAY_GET_REGISTRY,
+    MARSHAL_FLAG_DESTROY, REGISTRY_BIND,
 };
 use super::super::cm::{PRIMARIES_BT2020, TF_ST2084_PQ};
 use super::super::{ColorSupport, DescriptionInfo, DmabufLog, PqParams};
@@ -50,7 +50,7 @@ static CM_EVENTS: Shared<[Message; 5]> = Shared([
     message(c"supported_primaries_named", c"u", NULLS.0.as_ptr()),
     message(c"done", c"", NULLS.0.as_ptr()),
 ]);
-static CM_IF: Shared<Interface> = Shared(interface(c"wp_color_manager_v1", 1, &CM_REQUESTS.0, &CM_EVENTS.0));
+pub(super) static CM_IF: Shared<Interface> = Shared(interface(c"wp_color_manager_v1", 1, &CM_REQUESTS.0, &CM_EVENTS.0));
 pub(super) const CM_DESTROY: u32 = 0;
 pub(super) const CM_GET_SURFACE: u32 = 2;
 const CM_GET_SURFACE_FEEDBACK: u32 = 3;
@@ -167,7 +167,7 @@ struct RegistryListener {
     global_remove: OneU,
 }
 #[repr(C)]
-struct CmListener {
+pub(super) struct CmListener {
     intent: OneU,
     feature: OneU,
     tf: OneU,
@@ -219,7 +219,7 @@ struct RegistryData {
 #[derive(Default)]
 pub(super) struct CmData {
     pub(super) support: ColorSupport,
-    done: bool,
+    pub(super) done: bool,
 }
 #[derive(Default)]
 pub(super) struct ChangedData {
@@ -241,6 +241,7 @@ pub(super) struct DmabufData {
     flags: u32,
     indices: Vec<u16>,
     pub(super) log: DmabufLog,
+    pub(super) dirty: bool,
 }
 
 // SAFETY (all listeners): `data` is the box the listener was added with, which outlives its
@@ -323,6 +324,7 @@ unsafe extern "C" fn feedback_done(data: Data, _: *mut Proxy) {
     let data = dmabuf(data);
     let tranches = std::mem::take(&mut data.tranches);
     data.log.add(&tranches);
+    data.dirty = true;
 }
 unsafe extern "C" fn feedback_format_table(data: Data, _: *mut Proxy, fd: i32, size: u32) {
     let data = dmabuf(data);
@@ -367,7 +369,7 @@ unsafe extern "C" fn feedback_tranche_flags(data: Data, _: *mut Proxy, flags: u3
 }
 
 static REGISTRY_LISTENER: RegistryListener = RegistryListener { global: registry_global, global_remove: ignore_u };
-static CM_LISTENER: CmListener = CmListener { intent: cm_intent, feature: cm_feature, tf: cm_tf, primaries: cm_primaries, done: cm_done };
+pub(super) static CM_LISTENER: CmListener = CmListener { intent: cm_intent, feature: cm_feature, tf: cm_tf, primaries: cm_primaries, done: cm_done };
 static CHANGED_LISTENER: ChangedListener = ChangedListener { changed: preferred_changed };
 pub(super) static IMAGE_LISTENER: ImageListener = ImageListener { failed: image_failed, ready: image_ready };
 pub(super) static INFO_LISTENER: InfoListener = InfoListener {
@@ -403,10 +405,13 @@ pub(super) struct Conn {
     queue: *mut Queue,
     registry: *mut Proxy,
     registry_data: Box<RegistryData>,
+    registry_sync: Option<SyncFence>,
 }
 
 impl Conn {
-    pub(super) fn open(window: *mut SDL_Window) -> Result<Self, String> {
+    /// Opens a private Wayland queue and sends `wl_display.get_registry` + `wl_display.sync`
+    /// asynchronously without blocking on a round trip.
+    pub(super) fn begin(window: *mut SDL_Window) -> Result<Self, String> {
         // SAFETY: a live window; the pointers are SDL's own Wayland objects.
         let (display, surface) = unsafe {
             let props = SDL_GetWindowProperties(window);
@@ -425,7 +430,15 @@ impl Conn {
             if queue.is_null() {
                 return Err("no Wayland event queue".into());
             }
-            let mut conn = Conn { api, display, surface, queue, registry: null_mut(), registry_data: Box::new(RegistryData { globals: Vec::new() }) };
+            let mut conn = Conn {
+                api,
+                display,
+                surface,
+                queue,
+                registry: null_mut(),
+                registry_data: Box::new(RegistryData { globals: Vec::new() }),
+                registry_sync: None,
+            };
             let wrapper = (conn.api.create_wrapper)(display);
             if wrapper.is_null() {
                 return Err("no Wayland display wrapper".into());
@@ -439,11 +452,37 @@ impl Conn {
             }
             let data: *mut RegistryData = &mut *conn.registry_data;
             conn.listen(conn.registry, &REGISTRY_LISTENER, data.cast());
+            conn.registry_sync = SyncFence::issue(&conn.api, display, queue);
+            if conn.registry_sync.is_none() {
+                return Err("no Wayland sync callback".into());
+            }
+            conn.flush();
+            Ok(conn)
+        }
+    }
+
+    pub(super) fn registry_ready(&mut self) -> bool {
+        let Some(sync) = &self.registry_sync else {
+            return true;
+        };
+        if !sync.is_done() {
+            return false;
+        }
+        if let Some(sync) = self.registry_sync.take() {
+            // SAFETY: `sync` was issued on `self.api`.
+            unsafe { sync.destroy(&self.api) };
+        }
+        true
+    }
+
+    pub(super) fn open(window: *mut SDL_Window) -> Result<Self, String> {
+        let mut conn = Self::begin(window)?;
+        while !conn.registry_ready() {
             if !conn.roundtrip() {
                 return Err("the Wayland registry round trip failed".into());
             }
-            Ok(conn)
         }
+        Ok(conn)
     }
 
     pub(super) fn globals(&self) -> &[(u32, String, u32)] {
@@ -516,6 +555,9 @@ impl Drop for Conn {
     fn drop(&mut self) {
         // SAFETY: our own objects, destroyed once, after those made from them.
         unsafe {
+            if let Some(sync) = self.registry_sync.take() {
+                sync.destroy(&self.api);
+            }
             if !self.registry.is_null() {
                 (self.api.destroy)(self.registry);
             }
@@ -571,59 +613,6 @@ pub(super) unsafe fn color_feedback(conn: &Conn, manager: &Object<CmData>) -> Re
     // SAFETY: a live manager; get_surface_feedback's "no" with SDL's surface.
     let proxy = unsafe { (conn.api.marshal_flags)(manager.proxy, CM_GET_SURFACE_FEEDBACK, &CM_FEEDBACK_IF.0, conn.version(manager.proxy), 0, null_mut::<c_void>(), conn.surface) };
     unsafe { Object::new(conn, proxy, &CHANGED_LISTENER) }.ok_or_else(|| "no colour surface feedback".into())
-}
-
-/// Waits a few round trips for an image description's ready or failed; on failure it is gone.
-unsafe fn ready(conn: &Conn, image: Option<Object<ImageData>>) -> Result<Object<ImageData>, String> {
-    let mut image = image.ok_or("no image description")?;
-    let data = image.data();
-    for _ in 0..4 {
-        // SAFETY: the box, read between dispatches.
-        match unsafe { (*data).state.clone() } {
-            Some(Ok(())) => return Ok(image),
-            Some(Err(why)) => {
-                conn.destroy(image.proxy, IMAGE_DESTROY);
-                return Err(why);
-            }
-            None if !conn.roundtrip() => break,
-            None => {}
-        }
-    }
-    conn.destroy(image.proxy, IMAGE_DESTROY);
-    Err("the compositor did not answer for the image description".into())
-}
-
-/// The compositor's preferred description for the surface, and what it says.
-///
-/// # Safety
-/// `conn` and `feedback` must be live Wayland objects on the same queue.
-pub(super) unsafe fn preferred(conn: &Conn, feedback: &Object<ChangedData>) -> Result<(Object<ImageData>, DescriptionInfo), String> {
-    // SAFETY: a live feedback object; get_preferred's "n".
-    let proxy = unsafe { (conn.api.marshal_flags)(feedback.proxy, FEEDBACK_GET_PREFERRED, &IMAGE_IF.0, conn.version(feedback.proxy), 0, null_mut::<c_void>()) };
-    let image = unsafe { ready(conn, Object::new(conn, proxy, &IMAGE_LISTENER)) }?;
-    // SAFETY: a ready description; get_information's "n".
-    let proxy = unsafe { (conn.api.marshal_flags)(image.proxy, IMAGE_GET_INFORMATION, &INFO_IF.0, conn.version(image.proxy), 0, null_mut::<c_void>()) };
-    let Some(mut info) = (unsafe { Object::<InfoData>::new(conn, proxy, &INFO_LISTENER) }) else {
-        conn.destroy(image.proxy, IMAGE_DESTROY);
-        return Err("no description information".into());
-    };
-    let data = info.data();
-    for _ in 0..4 {
-        // SAFETY: the box, read between dispatches.
-        if unsafe { (*data).done } || !conn.roundtrip() {
-            break;
-        }
-    }
-    // The info object ends with its done event; the client only frees its proxy.
-    // SAFETY: our proxy, destroyed once.
-    unsafe { (conn.api.destroy)(info.proxy) };
-    // SAFETY: as above.
-    let (done, described) = unsafe { ((*data).done, (*data).info) };
-    if !done {
-        conn.destroy(image.proxy, IMAGE_DESTROY);
-        return Err("the compositor did not describe its preferred description".into());
-    }
-    Ok((image, described))
 }
 
 /// Asks for a PQ BT.2020 description with `params`' luminances; its ready or failed comes later.

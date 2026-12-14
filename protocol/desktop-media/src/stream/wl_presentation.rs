@@ -167,22 +167,21 @@ impl Glass {
     /// Right before the present: asks for its feedback if it shows a picture (`next_picture`).
     pub fn request(&mut self, window: *mut sdl3_sys::everything::SDL_Window, now_us: u64) {
         let Some((frame, ready_us)) = self.next.take() else { return };
-        let feedback = self.feedback.get_or_insert_with(|| {
-            let opened = Feedback::open(window);
-            match &opened {
-                Ok(feedback) if feedback.timed() => eprintln!("nightjar: presentation: wp_presentation feedback on every picture"),
-                Ok(_) => eprintln!("nightjar: presentation: wp_presentation feedback on every picture, without times (the compositor's clock is not monotonic)"),
-                Err(why) => eprintln!("nightjar: presentation: feedback not offered ({why})"),
+        if self.feedback.is_none() {
+            let begun = Feedback::begin(window);
+            if let Err(why) = &begun {
+                eprintln!("nightjar: presentation: feedback not offered ({why})");
             }
-            opened
-        });
-        if let Ok(feedback) = feedback {
+            self.feedback = Some(begun);
+        }
+        self.check_feedback_setup();
+        if let Some(Ok(feedback)) = &mut self.feedback {
             feedback.request(frame, ready_us, now_us);
         }
         self.first_request_us.get_or_insert(now_us);
         use super::wl_scanout::{env_on, Probe, SCANOUT_PROBE_ENV};
         if self.pictures == 0 && env_on(SCANOUT_PROBE_ENV) {
-            self.scanout = Some(Probe::open(window));
+            self.scanout = Some(Probe::begin(window));
         }
         // The swapchain's format and mode, now and then (a few property reads).
         if self.pictures.is_multiple_of(256) {
@@ -191,14 +190,38 @@ impl Glass {
         self.pictures += 1;
     }
 
+    fn check_feedback_setup(&mut self) {
+        let transition = match &mut self.feedback {
+            Some(Ok(feedback)) => feedback.take_setup_transition(),
+            _ => None,
+        };
+        match transition {
+            Some(Ok(true)) => {
+                eprintln!("nightjar: presentation: wp_presentation feedback on every picture");
+            }
+            Some(Ok(false)) => {
+                eprintln!("nightjar: presentation: wp_presentation feedback on every picture, without times (the compositor's clock is not monotonic)");
+            }
+            Some(Err(why)) => {
+                eprintln!("nightjar: presentation: feedback not offered ({why})");
+                self.feedback = Some(Err(why));
+            }
+            None => {}
+        }
+    }
+
     /// The pictures answered since the last call, tallied for the end of the stream.
     pub fn poll(&mut self, now_us: u64) -> &[Shown] {
         if let Some(Ok(probe)) = &mut self.scanout {
             probe.poll();
         }
         super::wl_scanout::pump_installed();
+        if let Some(Ok(feedback)) = &mut self.feedback {
+            feedback.pump(now_us);
+        }
+        self.check_feedback_setup();
         let Some(Ok(feedback)) = &mut self.feedback else { return &[] };
-        let shown = feedback.poll(now_us);
+        let shown = feedback.take_out();
         for answer in shown {
             self.stats.add(answer.outcome);
             if let Some(glass_us) = answer.glass_us() {
@@ -224,7 +247,10 @@ impl Glass {
     /// Whether the glass times can count fractional V-Sync's turns (`phase::glass_times`): not
     /// known until an answer was due.
     pub fn times(&self, now_us: u64) -> super::phase::HeldTimes {
-        let offered = self.feedback.as_ref().map(|feedback| feedback.as_ref().is_ok_and(Feedback::timed));
+        let offered = self.feedback.as_ref().and_then(|feedback| match feedback {
+            Ok(feedback) => feedback.timed_known(),
+            Err(_) => Some(false),
+        });
         super::phase::glass_times(offered, self.first_request_us, self.last_timed_us, now_us)
     }
 
@@ -315,7 +341,21 @@ pub(crate) mod wayland {
         event_count: 3,
         events: FEEDBACK_EVENTS.0.as_ptr(),
     });
+    static CALLBACK_EVENTS: Shared<[Message; 1]> = Shared([Message {
+        name: c"done".as_ptr(),
+        signature: c"u".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    }]);
+    static CALLBACK_INTERFACE: Shared<Interface> = Shared(Interface {
+        name: c"wl_callback".as_ptr(),
+        version: 1,
+        method_count: 0,
+        methods: null(),
+        event_count: 1,
+        events: CALLBACK_EVENTS.0.as_ptr(),
+    });
 
+    pub(crate) const DISPLAY_SYNC: u32 = 0;
     pub(crate) const DISPLAY_GET_REGISTRY: u32 = 1;
     pub(crate) const REGISTRY_BIND: u32 = 0;
     const PRESENTATION_DESTROY: u32 = 0;
@@ -346,7 +386,7 @@ pub(crate) mod wayland {
         pub(crate) flush: unsafe extern "C" fn(*mut c_void) -> c_int,
         pub(crate) get_fd: unsafe extern "C" fn(*mut c_void) -> c_int,
         pub(crate) registry_interface: *const Interface,
-        pub(crate) _library: libloading::Library,
+        pub(crate) _library: Option<libloading::Library>,
     }
 
     impl Api {
@@ -380,7 +420,7 @@ pub(crate) mod wayland {
                     flush: get!("wl_display_flush"),
                     get_fd: get!("wl_display_get_fd"),
                     registry_interface,
-                    _library: library,
+                    _library: Some(library),
                 })
             }
         }
@@ -411,6 +451,67 @@ pub(crate) mod wayland {
         Discarded,
     }
 
+    /// Non-blocking `wl_display.sync` fence whose `done` callback marks asynchronous setup steps.
+    pub(crate) struct SyncFence {
+        proxy: *mut Proxy,
+        done: Box<bool>,
+    }
+
+    impl SyncFence {
+        /// Sends `wl_display.sync` on `queue` without blocking.
+        ///
+        /// # Safety
+        /// `display` and `queue` must be live libwayland objects.
+        pub(crate) unsafe fn issue(api: &Api, display: *mut c_void, queue: *mut Queue) -> Option<Self> {
+            unsafe {
+                let wrapper = (api.create_wrapper)(display);
+                if wrapper.is_null() {
+                    return None;
+                }
+                (api.set_queue)(wrapper, queue);
+                let version = (api.get_version)(wrapper);
+                let proxy = (api.marshal_flags)(
+                    wrapper,
+                    DISPLAY_SYNC,
+                    &CALLBACK_INTERFACE.0,
+                    version,
+                    0,
+                    null_mut::<c_void>(),
+                );
+                (api.wrapper_destroy)(wrapper);
+                if proxy.is_null() {
+                    return None;
+                }
+                let mut done = Box::new(false);
+                (api.add_listener)(
+                    proxy,
+                    CALLBACK_LISTENER.0.as_ptr().cast(),
+                    (&mut *done as *mut bool).cast(),
+                );
+                Some(Self { proxy, done })
+            }
+        }
+
+        pub(crate) fn is_done(&self) -> bool {
+            *self.done
+        }
+
+        /// Destroys the callback proxy.
+        ///
+        /// # Safety
+        /// `self` was created against `api` and has not been destroyed yet.
+        pub(crate) unsafe fn destroy(self, api: &Api) {
+            unsafe { (api.destroy)(self.proxy) };
+        }
+    }
+
+    enum SetupState {
+        Registry(SyncFence),
+        Clock(SyncFence),
+        Ready,
+        Failed,
+    }
+
     /// The feedback of one window's presents.
     pub struct Feedback {
         api: Box<Api>,
@@ -419,6 +520,8 @@ pub(crate) mod wayland {
         queue: *mut Queue,
         registry: *mut Proxy,
         globals: Box<Globals>,
+        setup: SetupState,
+        setup_transition: Option<Result<bool, String>>,
         clock: libc::clockid_t,
         monotonic: bool,
         /// The requests in flight (slot numbers), oldest first, and the slots not in use.
@@ -470,9 +573,15 @@ pub(crate) mod wayland {
         unsafe { (*data.cast::<Pending>()).answer = Some(Answer::Discarded) };
     }
 
+    unsafe extern "C" fn sync_done(data: *mut c_void, _callback: *mut Proxy, _serial: u32) {
+        // SAFETY: `data` points to `SyncFence::done`, alive while the proxy is active.
+        unsafe { *data.cast::<bool>() = true };
+    }
+
     type GlobalFn = unsafe extern "C" fn(*mut c_void, *mut Proxy, u32, *const c_char, u32);
     type RemoveFn = unsafe extern "C" fn(*mut c_void, *mut Proxy, u32);
     type ClockFn = unsafe extern "C" fn(*mut c_void, *mut Proxy, u32);
+    type SyncCallbackFn = unsafe extern "C" fn(*mut c_void, *mut Proxy, u32);
     type SyncFn = unsafe extern "C" fn(*mut c_void, *mut Proxy, *mut Proxy);
     type PresentedFn = unsafe extern "C" fn(*mut c_void, *mut Proxy, u32, u32, u32, u32, u32, u32, u32);
     type DiscardedFn = unsafe extern "C" fn(*mut c_void, *mut Proxy);
@@ -493,6 +602,7 @@ pub(crate) mod wayland {
 
     static REGISTRY_LISTENER: RegistryListener = RegistryListener { global, global_remove };
     static PRESENTATION_LISTENER: Shared<[ClockFn; 1]> = Shared([clock_id]);
+    static CALLBACK_LISTENER: Shared<[SyncCallbackFn; 1]> = Shared([sync_done]);
     static FEEDBACK_LISTENER: FeedbackListener = FeedbackListener { sync_output, presented, discarded };
 
     fn clock_ns(clock: libc::clockid_t) -> Option<u64> {
@@ -502,8 +612,9 @@ pub(crate) mod wayland {
     }
 
     impl Feedback {
-        /// Feedback for `window`'s presents, or why there is none ("not offered").
-        pub fn open(window: *mut SDL_Window) -> Result<Self, String> {
+        /// Starts non-blocking presentation feedback discovery on `window` without synchronous
+        /// compositor round trips; finishes asynchronously across `request`/`poll`.
+        pub fn begin(window: *mut SDL_Window) -> Result<Self, String> {
             // SAFETY: a live window; the pointers are SDL's own Wayland objects.
             let (display, surface) = unsafe {
                 let props = SDL_GetWindowProperties(window);
@@ -527,6 +638,8 @@ pub(crate) mod wayland {
                     queue,
                     registry: null_mut(),
                     globals: Box::new(Globals { presentation: null_mut(), clock: None, api: null() }),
+                    setup: SetupState::Failed,
+                    setup_transition: None,
                     clock: libc::CLOCK_MONOTONIC,
                     monotonic: false,
                     pending: VecDeque::with_capacity(MAX_PENDING),
@@ -547,23 +660,118 @@ pub(crate) mod wayland {
                 if feedback.registry.is_null() { return Err("no Wayland registry".into()); }
                 let globals: *mut Globals = &mut *feedback.globals;
                 (feedback.api.add_listener)(feedback.registry, (&REGISTRY_LISTENER as *const RegistryListener).cast(), globals.cast());
-                if (feedback.api.roundtrip_queue)(display, queue) < 0 { return Err("the Wayland registry round trip failed".into()); }
-                if feedback.globals.presentation.is_null() { return Err("the compositor does not offer wp_presentation".into()); }
-                // The clock_id event follows the bind.
-                if (feedback.api.roundtrip_queue)(display, queue) < 0 { return Err("the wp_presentation round trip failed".into()); }
-                let Some(clock) = feedback.globals.clock else { return Err("the compositor sent no presentation clock".into()) };
-                feedback.clock = clock as libc::clockid_t;
-                feedback.monotonic = feedback.clock == libc::CLOCK_MONOTONIC || feedback.clock == libc::CLOCK_MONOTONIC_RAW;
+                let Some(sync) = SyncFence::issue(&feedback.api, display, queue) else {
+                    return Err("no Wayland sync callback".into());
+                };
+                feedback.setup = SetupState::Registry(sync);
+                (feedback.api.flush)(display);
                 Ok(feedback)
             }
         }
 
+        /// Feedback for `window`'s presents, or why there is none ("not offered").
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub fn open(window: *mut SDL_Window) -> Result<Self, String> {
+            let mut feedback = Self::begin(window)?;
+            while matches!(feedback.setup, SetupState::Registry(_) | SetupState::Clock(_)) {
+                // SAFETY: live display and private queue owned by `feedback`.
+                if unsafe { (feedback.api.roundtrip_queue)(feedback.display, feedback.queue) } < 0 {
+                    return Err("the Wayland presentation round trip failed".into());
+                }
+                feedback.advance_setup();
+            }
+            if let Some(Err(why)) = feedback.take_setup_transition() {
+                return Err(why);
+            }
+            Ok(feedback)
+        }
+
+        fn advance_setup(&mut self) {
+            let prev = std::mem::replace(&mut self.setup, SetupState::Ready);
+            self.setup = match prev {
+                SetupState::Registry(sync) => {
+                    if !sync.is_done() && self.globals.presentation.is_null() {
+                        SetupState::Registry(sync)
+                    } else if let Some(clock) = self.globals.clock {
+                        // SAFETY: `sync` belongs to `self.api`.
+                        unsafe { sync.destroy(&self.api) };
+                        self.clock = clock as libc::clockid_t;
+                        self.monotonic = self.clock == libc::CLOCK_MONOTONIC
+                            || self.clock == libc::CLOCK_MONOTONIC_RAW;
+                        self.setup_transition = Some(Ok(self.monotonic));
+                        SetupState::Ready
+                    } else if !self.globals.presentation.is_null() {
+                        // SAFETY: `sync` and `display`/`queue` are live on `self`.
+                        unsafe {
+                            sync.destroy(&self.api);
+                            match SyncFence::issue(&self.api, self.display, self.queue) {
+                                Some(clock_sync) => {
+                                    (self.api.flush)(self.display);
+                                    SetupState::Clock(clock_sync)
+                                }
+                                None => {
+                                    self.setup_transition = Some(Err("no Wayland sync callback".into()));
+                                    SetupState::Failed
+                                }
+                            }
+                        }
+                    } else {
+                        // `sync.is_done()` fired without `wp_presentation` in the registry.
+                        // SAFETY: `sync` belongs to `self.api`.
+                        unsafe { sync.destroy(&self.api) };
+                        self.setup_transition = Some(Err("the compositor does not offer wp_presentation".into()));
+                        SetupState::Failed
+                    }
+                }
+                SetupState::Clock(sync) => {
+                    if let Some(clock) = self.globals.clock {
+                        // SAFETY: `sync` belongs to `self.api`.
+                        unsafe { sync.destroy(&self.api) };
+                        self.clock = clock as libc::clockid_t;
+                        self.monotonic = self.clock == libc::CLOCK_MONOTONIC
+                            || self.clock == libc::CLOCK_MONOTONIC_RAW;
+                        self.setup_transition = Some(Ok(self.monotonic));
+                        SetupState::Ready
+                    } else if sync.is_done() {
+                        // SAFETY: `sync` belongs to `self.api`.
+                        unsafe { sync.destroy(&self.api) };
+                        self.setup_transition = Some(Err("the compositor sent no presentation clock".into()));
+                        SetupState::Failed
+                    } else {
+                        SetupState::Clock(sync)
+                    }
+                }
+                other => other,
+            };
+        }
+
+        pub(super) fn take_setup_transition(&mut self) -> Option<Result<bool, String>> {
+            self.setup_transition.take()
+        }
+
         /// Whether present to glass can be timed (the compositor's clock is monotonic).
-        pub fn timed(&self) -> bool { self.monotonic }
+        pub fn timed(&self) -> bool {
+            matches!(self.setup, SetupState::Ready) && self.monotonic
+        }
+
+        /// `None` while async setup is still waiting on the compositor, else `Some(timed)`.
+        pub fn timed_known(&self) -> Option<bool> {
+            match self.setup {
+                SetupState::Ready => Some(self.monotonic),
+                SetupState::Failed => Some(false),
+                SetupState::Registry(_) | SetupState::Clock(_) => None,
+            }
+        }
 
         /// Asks for the feedback of the next commit, the coming present's: call right before it.
         /// `frame` and `ready_us` come back with the answer; `now_us` is the session clock.
         pub fn request(&mut self, frame: u32, ready_us: u64, now_us: u64) {
+            if !matches!(self.setup, SetupState::Ready) {
+                self.pump(now_us);
+                if !matches!(self.setup, SetupState::Ready) {
+                    return;
+                }
+            }
             // The poll before the present read what had arrived; only a full queue reads again.
             if self.pending.len() >= MAX_PENDING { self.pump(now_us); }
             if self.pending.len() >= MAX_PENDING
@@ -599,12 +807,16 @@ pub(crate) mod wayland {
         /// call, valid until the next one.
         pub fn poll(&mut self, now_us: u64) -> &[Shown] {
             self.pump(now_us);
+            self.take_out()
+        }
+
+        pub(super) fn take_out(&mut self) -> &[Shown] {
             self.out.clear();
             std::mem::swap(&mut self.done, &mut self.out);
             &self.out
         }
 
-        fn pump(&mut self, now_us: u64) {
+        pub(super) fn pump(&mut self, now_us: u64) {
             // SAFETY: SDL's live display and our queue; the read protocol shared with SDL's thread.
             unsafe {
                 if (self.api.prepare_read_queue)(self.display, self.queue) == 0 {
@@ -617,6 +829,9 @@ pub(crate) mod wayland {
                     }
                 }
                 (self.api.dispatch_queue_pending)(self.display, self.queue);
+            }
+            if !matches!(self.setup, SetupState::Ready | SetupState::Failed) {
+                self.advance_setup();
             }
             // One pass over the queue in place: each request leaves from the front and the
             // waiting ones go back to the back, in order, without a queue of its own.
@@ -646,12 +861,107 @@ pub(crate) mod wayland {
             self.done.push(Shown { frame: pending.frame, ready_us: pending.ready_us, requested_us: pending.requested_us, refresh_ns, outcome });
             self.free.push(slot);
         }
+
+        #[cfg(test)]
+        pub(super) fn test_ready_with_presented(
+            frame: u32,
+            ready_us: u64,
+            requested_us: u64,
+            requested_ns: u64,
+            presented_ns: Option<u64>,
+            refresh_ns: u32,
+            flags: u32,
+        ) -> Self {
+            unsafe extern "C" fn noop_marshal(_: *mut Proxy, _: u32, _: *const Interface, _: u32, _: u32) -> *mut Proxy { null_mut() }
+            unsafe extern "C" fn noop_add_listener(_: *mut Proxy, _: *const c_void, _: *mut c_void) -> c_int { 0 }
+            unsafe extern "C" fn noop_destroy(_: *mut Proxy) {}
+            unsafe extern "C" fn noop_get_version(_: *mut Proxy) -> u32 { 0 }
+            unsafe extern "C" fn noop_create_wrapper(_: *mut c_void) -> *mut c_void { null_mut() }
+            unsafe extern "C" fn noop_wrapper_destroy(_: *mut c_void) {}
+            unsafe extern "C" fn noop_set_queue(_: *mut Proxy, _: *mut Queue) {}
+            unsafe extern "C" fn noop_create_queue(_: *mut c_void) -> *mut Queue { null_mut() }
+            unsafe extern "C" fn noop_queue_destroy(_: *mut Queue) {}
+            unsafe extern "C" fn noop_display_ret(_: *mut c_void, _: *mut Queue) -> c_int { 0 }
+            unsafe extern "C" fn noop_prepare_read(_: *mut c_void, _: *mut Queue) -> c_int { -1 }
+            unsafe extern "C" fn noop_read_events(_: *mut c_void) -> c_int { 0 }
+            unsafe extern "C" fn noop_cancel_read(_: *mut c_void) {}
+            unsafe extern "C" fn noop_flush(_: *mut c_void) -> c_int { 0 }
+            unsafe extern "C" fn noop_get_fd(_: *mut c_void) -> c_int { -1 }
+
+            // SAFETY: test-only stub pointer, never invoked while `setup == Ready` and `globals.presentation.is_null()`.
+            let marshal_flags: MarshalFlags = unsafe {
+                std::mem::transmute::<
+                    unsafe extern "C" fn(*mut Proxy, u32, *const Interface, u32, u32) -> *mut Proxy,
+                    MarshalFlags,
+                >(noop_marshal)
+            };
+            let api = Box::new(Api {
+                marshal_flags,
+                add_listener: noop_add_listener,
+                destroy: noop_destroy,
+                get_version: noop_get_version,
+                create_wrapper: noop_create_wrapper,
+                wrapper_destroy: noop_wrapper_destroy,
+                set_queue: noop_set_queue,
+                create_queue: noop_create_queue,
+                queue_destroy: noop_queue_destroy,
+                roundtrip_queue: noop_display_ret,
+                dispatch_queue_pending: noop_display_ret,
+                prepare_read_queue: noop_prepare_read,
+                read_events: noop_read_events,
+                cancel_read: noop_cancel_read,
+                flush: noop_flush,
+                get_fd: noop_get_fd,
+                registry_interface: null(),
+                _library: None,
+            });
+            let slot = 0;
+            let free: Vec<usize> = (1..MAX_PENDING).rev().collect();
+            let mut slots = vec![
+                Pending { proxy: null_mut(), frame: 0, ready_us: 0, requested_us: 0, requested_ns: 0, answer: None };
+                MAX_PENDING
+            ]
+            .into_boxed_slice();
+            slots[slot] = Pending {
+                proxy: null_mut(),
+                frame,
+                ready_us,
+                requested_us,
+                requested_ns,
+                answer: Some(Answer::Presented { ns: presented_ns, refresh_ns, flags }),
+            };
+            let mut pending = VecDeque::with_capacity(MAX_PENDING);
+            pending.push_back(slot);
+            let _ = free.capacity();
+            Self {
+                api,
+                display: null_mut(),
+                surface: null_mut(),
+                queue: null_mut(),
+                registry: null_mut(),
+                globals: Box::new(Globals { presentation: null_mut(), clock: None, api: null() }),
+                setup: SetupState::Ready,
+                setup_transition: None,
+                clock: libc::CLOCK_MONOTONIC,
+                monotonic: true,
+                pending,
+                free,
+                slots,
+                done: Vec::with_capacity(MAX_PENDING),
+                out: Vec::with_capacity(MAX_PENDING),
+            }
+        }
     }
 
     impl Drop for Feedback {
         fn drop(&mut self) {
             // SAFETY: our own objects, destroyed once, children first.
             unsafe {
+                let setup = std::mem::replace(&mut self.setup, SetupState::Failed);
+                match setup {
+                    SetupState::Registry(sync) | SetupState::Clock(sync) => sync.destroy(&self.api),
+                    SetupState::Ready | SetupState::Failed => {}
+                }
                 while let Some(slot) = self.pending.pop_front() { (self.api.destroy)(self.slots[slot].proxy); }
                 if !self.globals.presentation.is_null() {
                     (self.api.marshal_flags)(self.globals.presentation, PRESENTATION_DESTROY, null(), (self.api.get_version)(self.globals.presentation), MARSHAL_FLAG_DESTROY);
@@ -774,5 +1084,30 @@ mod tests {
         assert_eq!(flag_names(0), "");
         assert_eq!(flag_names(VSYNC | ZERO_COPY), "vsync|zero_copy");
         assert_eq!(flag_names(0xf), "vsync|hw_clock|hw_completion|zero_copy");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn glass_poll_returns_and_tallies_feedback_without_double_take_out() {
+        let mut glass = Glass {
+            feedback: Some(Ok(Feedback::test_ready_with_presented(
+                7,
+                900,
+                1_000,
+                2_000_000,
+                Some(8_500_000),
+                16_666_667,
+                VSYNC | ZERO_COPY,
+            ))),
+            ..Default::default()
+        };
+        let shown = glass.poll(10_000);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].frame, 7);
+        assert_eq!(shown[0].glass_us(), Some(7_500));
+        assert!(glass.timing(10_000));
+        assert_eq!(glass.last_refresh_ns, Some(16_666_667));
+        assert!(glass.stats.line().contains("over 1 presents"), "{}", glass.stats.line());
+        assert!(glass.poll(10_100).is_empty());
     }
 }

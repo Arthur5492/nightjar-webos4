@@ -549,13 +549,13 @@ impl VideoTexture {
         );
         if self
             .pyrowave_format
-            .is_some_and(|previous| previous != parameters)
+            .is_some_and(|previous| planar_format_changed(previous, parameters))
         {
             self.destroy();
         }
         // The HLG picture's own peak over its white, which SDL tone maps down to an output with less.
         let texture_headroom = hlg.map(|display| display.peak / display.white);
-        self.ensure_with(
+        if !self.ensure_with(
             renderer,
             SDL_PIXELFORMAT_RGBA64_FLOAT,
             info.width,
@@ -564,8 +564,13 @@ impl VideoTexture {
             white_level,
             texture_headroom,
             std::ptr::null_mut(),
-        )
-        .then_some(parameters)
+        ) {
+            return None;
+        }
+        if self.planes.is_some() {
+            self.pyrowave_format = Some(parameters);
+        }
+        Some(parameters)
     }
 
     /// Draws a Vulkan video picture (`crate::vulkan_video`) as a planar picture of its depth and

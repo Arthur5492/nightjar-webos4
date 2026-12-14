@@ -1640,9 +1640,6 @@ impl VideoDecoder for Decoder {
     }
 
     fn cleanup(&mut self) {
-        lock(&self.shared.frames).clear();
-        lock(&self.shared.pacer_backlog).clear();
-        self.in_flight.clear();
         if let Some(summary) = self
             .pyrowave
             .as_ref()
@@ -1744,6 +1741,11 @@ impl VideoDecoder for Decoder {
             self.vaapi_refused = false;
         }
         self.pyrowave = None;
+        // Clear queues only after every decoder/callback session is stopped and dropped so late
+        // async callbacks cannot push stale frames into freshly cleared queues.
+        lock(&self.shared.frames).clear();
+        lock(&self.shared.pacer_backlog).clear();
+        self.in_flight.clear();
         // Sticky per-stream setup state must not survive into a reuse of this
         // Decoder: production opens a fresh one per session, so this changes
         // nothing there, but a reused decoder would otherwise start with the
@@ -2122,5 +2124,35 @@ mod rung_frame_failed_tests {
             |decoder| decoder.v4l2_direct.is_some(),
             |decoder| decoder.v4l2_direct.is_none() && decoder.v4l2_refused,
         );
+    }
+
+    #[test]
+    fn cleanup_stops_decoders_before_clearing_queues() {
+        let shared = Shared::new(Arc::new(|| {}), 8);
+        let mut decoder = Decoder::new(shared.clone(), Hardware::None);
+        let setup = rung_setup();
+        decoder.setup(&setup).unwrap();
+        let before = decoder_generation();
+        lock(&shared.frames).push_back(Decoded {
+            picture: crate::media::Picture::Taken,
+            setup,
+            rtp: 1,
+            number: 1,
+            receive_us: 0,
+            enqueue_us: 0,
+            input_us: 0,
+            ready_us: 0,
+            host_latency: 0,
+            capture_start_host_us: 0,
+            early: 0,
+            first_block_us: 0,
+            visible: None,
+        });
+        decoder.cleanup();
+        assert!(decoder.decoder.is_none());
+        assert!(lock(&shared.frames).is_empty());
+        assert!(lock(&shared.pacer_backlog).is_empty());
+        assert!(decoder.in_flight.is_empty());
+        let _ = before;
     }
 }

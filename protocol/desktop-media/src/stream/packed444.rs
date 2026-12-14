@@ -566,34 +566,83 @@ impl Reconstruction {
         frame: &media::Frame,
         parameters: &[u32; 12],
     ) -> bool {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let mapped = (frame.info().kind == media::FRAME_VIDEOTOOLBOX).then(|| frame.map_to_memory());
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let frame = match &mapped {
-            Some(Some(frame)) => frame,
-            Some(None) => return false,
-            None => frame,
-        };
-        let info = frame.info();
         // SAFETY: The frame owns initialized raw planes. The validated coded dimensions
         // bound each row copy; SDL owns every mapped buffer and GPU object below.
         unsafe {
-            // SDL may resize its buffers at the flush: the presenting draw's view is let go first.
-            #[cfg(windows)]
-            if let Some(native) = &self.native { native.release_back_buffer(); }
-            if !SDL_FlushRenderer(renderer) {
-                return false;
-            }
             #[cfg(windows)]
             if let Some(native) = &self.native {
-                return info.kind == media::FRAME_D3D11
+                // SDL may resize its buffers at the flush: the presenting draw's view is let go first.
+                native.release_back_buffer();
+                if !SDL_FlushRenderer(renderer) {
+                    return false;
+                }
+                return frame.info().kind == media::FRAME_D3D11
                     && native.draw(frame, parameters);
             }
-            if !matches!(info.kind, media::FRAME_NV12 | media::FRAME_P010) {
-                return false;
-            }
+            // Note: SDL 3.4's public GPU backend provides no API to import an IOSurface/CVPixelBuffer
+            // directly into an SDL_GPUTexture/SDL_GPUBuffer, so upload uses GPU transfer staging.
+            // Avoid a redundant pre-upload SDL_FlushRenderer here (fill() flushes after drawing)
+            // and lock CVPixelBuffer planes directly before falling back to frame.map_to_memory().
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let (vt_lock, mapped) = if frame.info().kind == media::FRAME_VIDEOTOOLBOX {
+                let pb = frame
+                    .raw_ptr()
+                    .map(|raw| (*raw).data[3].cast::<std::ffi::c_void>())
+                    .filter(|p| !p.is_null());
+                let locked = pb.and_then(|p| super::macos_vt::native::lock_vt444_planes(p));
+                if locked.is_some() {
+                    (locked, None)
+                } else {
+                    let Some(mem) = frame.map_to_memory() else {
+                        return false;
+                    };
+                    (None, Some(mem))
+                }
+            } else {
+                (None, None)
+            };
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let (info, plane_ptrs, plane_strides) = if let Some(ref locked) = vt_lock {
+                (
+                    frame.info(),
+                    [locked.plane0.cast::<u8>().cast_const(), locked.plane1.cast::<u8>().cast_const()],
+                    locked.row_bytes,
+                )
+            } else if let Some(ref mem) = mapped {
+                let m = mem.info();
+                if !matches!(m.kind, media::FRAME_NV12 | media::FRAME_P010) {
+                    return false;
+                }
+                (
+                    m,
+                    [m.data[0].cast::<u8>().cast_const(), m.data[1].cast::<u8>().cast_const()],
+                    [m.linesize[0], m.linesize[1]],
+                )
+            } else {
+                let f_info = frame.info();
+                if !matches!(f_info.kind, media::FRAME_NV12 | media::FRAME_P010) {
+                    return false;
+                }
+                (
+                    f_info,
+                    [f_info.data[0].cast::<u8>().cast_const(), f_info.data[1].cast::<u8>().cast_const()],
+                    [f_info.linesize[0], f_info.linesize[1]],
+                )
+            };
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            let (info, plane_ptrs, plane_strides) = {
+                let f_info = frame.info();
+                if !matches!(f_info.kind, media::FRAME_NV12 | media::FRAME_P010) {
+                    return false;
+                }
+                (
+                    f_info,
+                    [f_info.data[0].cast::<u8>().cast_const(), f_info.data[1].cast::<u8>().cast_const()],
+                    [f_info.linesize[0], f_info.linesize[1]],
+                )
+            };
             let row = info.width as usize * if info.ten_bit != 0 { 2 } else { 1 };
-            if info.linesize[0] < row as i32 || info.linesize[1] < row as i32 {
+            if plane_strides[0] < row as i32 || plane_strides[1] < row as i32 {
                 return false;
             }
             let mapped = SDL_MapGPUTransferBuffer(self.device, self.transfer, true).cast::<u8>();
@@ -602,13 +651,21 @@ impl Reconstruction {
             }
             let mut offset = 0;
             for plane in 0..2 {
-                for y in 0..info.height as usize / if plane == 0 { 1 } else { 2 } {
-                    ptr::copy_nonoverlapping(
-                        info.data[plane].add(y * info.linesize[plane] as usize),
-                        mapped.add(offset),
-                        row,
-                    );
-                    offset += row;
+                let rows = info.height as usize / if plane == 0 { 1 } else { 2 };
+                let stride = plane_strides[plane] as usize;
+                if stride == row {
+                    let bytes = row * rows;
+                    ptr::copy_nonoverlapping(plane_ptrs[plane], mapped.add(offset), bytes);
+                    offset += bytes;
+                } else {
+                    for y in 0..rows {
+                        ptr::copy_nonoverlapping(
+                            plane_ptrs[plane].add(y * stride),
+                            mapped.add(offset),
+                            row,
+                        );
+                        offset += row;
+                    }
                 }
             }
             SDL_UnmapGPUTransferBuffer(self.device, self.transfer);

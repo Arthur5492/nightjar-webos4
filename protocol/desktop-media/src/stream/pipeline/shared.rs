@@ -71,6 +71,8 @@ pub enum Notice {
     ClipboardImage(Result<Option<crate::clipboard::Prepared>, String>),
     /// Background HTTPS/file-staging result for live automatic clipboard sync.
     ClipboardSyncAsync(super::super::clipboard_sync::AsyncDone),
+    /// Keyboard layout read off the UI thread.
+    KeyboardLayout(Option<rubylight_protocol::keyboard_layout::KeyboardLayout>),
     ServerCommand(Result<Vec<u8>, String>),
     /// The host's answer to opening its menu; the error is the text to show.
     HostMenu(Result<(), String>),
