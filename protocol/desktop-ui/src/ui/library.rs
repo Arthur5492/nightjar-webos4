@@ -294,20 +294,19 @@ impl Launcher {
                 }
                 // Hidden games stay out of the PC's list as off Home, unless asked for.
                 let source = Source::of(host);
-                let hides = |app: &nightjar_policy::http::App| console::is_hidden(&source, &app.uuid, app.id as u32, &self.hidden_games);
-                let mut shown: Vec<_> = apps.iter().collect();
-                let any_hidden = if self.hidden_games.is_empty() {
-                    false
-                } else if self.show_hidden_apps {
-                    apps.iter().any(hides)
-                } else {
-                    shown.retain(|app| !hides(app));
-                    shown.len() != apps.len()
-                };
                 // The sort chosen for Home orders this list too; by title A to Z it stays as the PC arranged it.
                 let sources: Vec<Source> = view.hosts.list.iter().map(Source::of).collect();
                 let library = self.library.get(&sources, &self.hidden_games);
-                let shown = console::pc_list(shown, id, library.shown().iter().chain(library.hidden()), console::Sort::of(&self.settings));
+                let pc_list = self.library.pc_apps(
+                    &source,
+                    apps,
+                    &library,
+                    self.show_hidden_apps,
+                    console::Sort::of(&self.settings),
+                    &self.hidden_games,
+                );
+                let shown = &pc_list.indices;
+                let any_hidden = pc_list.any_hidden;
                 // The running game lights the page from its cover, on screen or not (`page_backdrop`).
                 if let Some(app) = running_app_id(host) {
                     request_cover_unseen(ui, view, id, app as u32, commands);
@@ -316,14 +315,18 @@ impl Launcher {
                 let mut pinned = Vec::with_capacity(3);
                 if self.focus_screen {
                     let target = running
-                        .and_then(|r| shown.iter().position(|app| app.matches_running_app(r, None)))
+                        .and_then(|r| {
+                            shown
+                                .iter()
+                                .position(|&idx| apps[idx].matches_running_app(r, None))
+                        })
                         .unwrap_or(0);
                     push_pinned_row(&mut pinned, (!shown.is_empty()).then_some(target / columns));
                 }
                 for wanted in [&self.restore_key, &self.focused_key].into_iter().flatten() {
                     if let Some(raw) = wanted.strip_prefix("app:")
                         && let Ok(app_id) = raw.parse::<i32>()
-                        && let Some(pos) = shown.iter().position(|app| app.id == app_id)
+                        && let Some(pos) = shown.iter().position(|&idx| apps[idx].id == app_id)
                     {
                         push_pinned_row(&mut pinned, Some(pos / columns));
                     }
@@ -333,7 +336,8 @@ impl Launcher {
                     let chunk = &shown[start..(start + columns).min(shown.len())];
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = POSTER_GAP;
-                        for (i, app) in chunk.iter().enumerate() {
+                        for (i, &idx) in chunk.iter().enumerate() {
+                            let app = &apps[idx];
                             let is_running = running.is_some_and(|r| app.matches_running_app(r, None));
                             let art = shown_art(view, id, app.id as u32);
                             let response = bare_poster(ui, Id::unique(("cover-in", id, app.id)), &app.name, art, if is_running { Badge::Running } else { Badge::None }, width);

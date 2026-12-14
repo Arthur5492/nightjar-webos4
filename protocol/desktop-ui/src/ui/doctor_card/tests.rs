@@ -660,3 +660,29 @@ fn expanded_technical_drawer_renders_localized_measurements_without_english_fall
         }
     }
 }
+
+#[test]
+fn non_finite_or_negative_measurements_suppress_key_lines() {
+    for bad in [
+        KeyNumber::LossPercent { percent: -1.0 },
+        KeyNumber::LossPercent { percent: f32::NAN },
+        KeyNumber::HostP95 {
+            ms: -2.0,
+            budget_ms: 8.3,
+        },
+        KeyNumber::HostP95 {
+            ms: f32::INFINITY,
+            budget_ms: 8.3,
+        },
+        KeyNumber::DecodeMs {
+            ms: 5.0,
+            budget_ms: 0.0,
+        },
+        KeyNumber::DisplayP95 {
+            ms: -0.5,
+            budget_ms: -1.0,
+        },
+    ] {
+        assert_eq!(copy::key_line(&bad), None, "expected None for {bad:?}");
+    }
+}

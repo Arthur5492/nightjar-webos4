@@ -221,11 +221,16 @@ impl Entry {
     }
 
     pub fn collections(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out: Vec<String> = Vec::new();
         for copy in &self.copies {
             for name in &copy.collections {
-                if !out.contains(name) {
-                    out.push(name.clone());
+                let trimmed = name.trim();
+                if !trimmed.is_empty()
+                    && !out
+                        .iter()
+                        .any(|existing| super::filters::same_collection(existing, trimmed))
+                {
+                    out.push(trimmed.to_owned());
                 }
             }
         }
@@ -406,7 +411,12 @@ pub fn merge_rich_library(sources: &[RichSource<'_>]) -> Vec<Entry> {
                         .unwrap_or_default()
                 }
             } else if rich.extra.is_some() {
-                game.collections.clone()
+                game.collections
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
             } else {
                 Vec::new()
             };

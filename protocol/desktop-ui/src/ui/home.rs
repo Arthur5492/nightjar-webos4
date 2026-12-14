@@ -25,9 +25,7 @@ pub(super) struct Hero {
 pub(super) struct HomeData {
     /// The merged library: Home shows what of it is not hidden.
     pub library: std::rc::Rc<console::Merged>,
-    pub playing: Vec<console::Continue>,
-    pub recent: Vec<console::Recently>,
-    pub starred: Vec<console::Starred>,
+    pub slices: std::rc::Rc<console::HomeSlices>,
     pub hero: Option<Hero>,
 }
 
@@ -35,20 +33,15 @@ impl HomeData {
     pub(super) fn gather(launcher: &Launcher, sources: &[Source<'_>]) -> Self {
         let library = launcher.library.get(sources, &launcher.hidden_games);
         let entries = library.shown();
-        let playing = console::continue_playing(sources);
-        // A running game stays under Continue: hiding must not lose the way back to it.
-        let recent = console::recently_shown(
+        let slices = launcher.library.home_slices(
             sources,
             &launcher.recents,
-            &playing,
+            &launcher.favourites,
             &launcher.hidden_games,
             6,
         );
-        let starred: Vec<_> = console::favourite_games(sources, &launcher.favourites)
-            .into_iter()
-            .filter(|s| console::not_hidden(sources, s.host, s.app_id, &launcher.hidden_games))
-            .collect();
-        let hero = playing
+        let hero = slices
+            .playing
             .first()
             .map(|p| Hero {
                 host: p.host,
@@ -56,7 +49,7 @@ impl HomeData {
                 title: p.title.clone(),
             })
             .or_else(|| {
-                recent.first().map(|r| Hero {
+                slices.recent.first().map(|r| Hero {
                     host: r.host,
                     app: r.app_id,
                     title: r.title.clone(),
@@ -78,9 +71,7 @@ impl HomeData {
             });
         Self {
             library,
-            playing,
-            recent,
-            starred,
+            slices,
             hero,
         }
     }
@@ -200,11 +191,10 @@ impl Launcher {
     ) {
         let HomeData {
             library,
-            playing,
-            recent,
-            starred,
+            slices,
             hero,
         } = data;
+        let (playing, recent, starred) = (&slices.playing, &slices.recent, &slices.starred);
         let entries = library.shown();
         let home_rows = cached_home_rows(ui.ctx(), &library, sources, &self.settings, &self.recents);
         let group = home_rows.shown_group;
@@ -312,7 +302,7 @@ impl Launcher {
                                 if response.has_focus() && unstar_pressed(ui) {
                                     commands.push(Command::ToggleFavourite(item.favourite.clone()));
                                     // The focus moves to the next favourite (else the previous), not back to the top.
-                                    match favourite_neighbour(&starred, index) {
+                                    match favourite_neighbour(starred, index) {
                                         Some(near) => this.restore_key = Some(near),
                                         None => this.focus_screen = true,
                                     }

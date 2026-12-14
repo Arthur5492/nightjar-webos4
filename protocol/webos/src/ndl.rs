@@ -158,6 +158,9 @@ struct State {
 pub struct Ndl {
     api: Api,
     state: RwLock<State>,
+    /// Serializes calls to `NDL_DirectMediaGetError` until the returned C string is copied,
+    /// because NDL returns a pointer to an internal shared buffer.
+    error_lock: Mutex<()>,
 }
 
 static FORMAT_S16LE: &CStr = c"S16LE";
@@ -245,11 +248,15 @@ impl Ndl {
                 audio_mode: AudioMode::Pcm { channels: 2 },
                 hdr: Mutex::new(None),
             }),
+            error_lock: Mutex::new(()),
         }
     }
 
     fn error(&self) -> String {
-        // SAFETY: returns a NUL-terminated string owned by NDL, or null.
+        let _guard = self.error_lock.lock().unwrap_or_else(|p| p.into_inner());
+        // SAFETY: returns a NUL-terminated string owned by NDL, or null; `error_lock` serialises
+        // copying the string so concurrent failures cannot overwrite NDL's shared error buffer
+        // while `CStr::from_ptr` is reading it.
         let text = unsafe { (self.api.get_error)() };
         if text.is_null() {
             "unknown error".to_owned()
@@ -1001,5 +1008,42 @@ mod tests {
         assert!(gen3 > gen2);
         assert_eq!(ndl.audio_mode(), AudioMode::Pcm { channels: 2 });
         assert_eq!(LAST_AUDIO_TYPE.load(Ordering::SeqCst), AUDIO_PCM);
+    }
+
+    #[test]
+    fn error_calls_serialize_shared_get_error_buffer_access() {
+        static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static MAX_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+
+        unsafe extern "C" fn slow_get_error() -> *const c_char {
+            let now = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+            MAX_IN_FLIGHT.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            c"serialized error".as_ptr()
+        }
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        IN_FLIGHT.store(0, Ordering::SeqCst);
+        MAX_IN_FLIGHT.store(0, Ordering::SeqCst);
+        let mut ndl = fake_ndl();
+        ndl.api.get_error = slow_get_error;
+        let ndl = Arc::new(ndl);
+
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let ndl = Arc::clone(&ndl);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                ndl.error()
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), "serialized error");
+        }
+        assert_eq!(MAX_IN_FLIGHT.load(Ordering::SeqCst), 1);
     }
 }

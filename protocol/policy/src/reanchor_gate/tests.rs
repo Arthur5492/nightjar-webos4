@@ -563,6 +563,22 @@ fn a_wave_start_asks_on_a_strict_decoder_and_resumes_a_lenient_one() {
 }
 
 #[test]
+fn uncredited_drop_mid_freeze_resets_marks_and_local_sei_without_delaying_backstop() {
+    let mut g = ReanchorGate::new(0);
+    assert!(g.poll(1, T), "initial drop arms freeze");
+    assert_eq!(g.on_decoded(POINT, false, T + 50), GateVerdict::Hold);
+    assert!(!g.on_local_recovery(local(true, false)));
+
+    // A second uncredited drop mid-freeze invalidates both the prior wave mark and prior SEI.
+    assert!(!g.poll(2, T + 100));
+    assert_eq!(g.arms(), 1);
+    assert!(!g.on_local_recovery(local(false, true)));
+    assert_eq!(g.on_decoded(POINT, false, T + 120), GateVerdict::Hold);
+    assert!(g.is_holding(), "must require a full fresh wave after the new drop");
+    assert_eq!(g.on_decoded(POINT, false, T + 140), GateVerdict::Present);
+}
+
+#[test]
 fn a_second_gap_while_withholding_restarts_the_mark() {
     let mut a = AuAdmission::default();
     assert_eq!(

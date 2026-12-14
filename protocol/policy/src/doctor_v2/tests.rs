@@ -360,6 +360,35 @@ fn a_slow_decoder_names_full_chroma_and_steps_down() {
         &CAN,
     );
     assert!(hot.advice.contains(&Advice::CoolDown));
+    // Thermal pressure without decode samples (`worst_decode_ms < 0.0`) emits KeyNumber::None.
+    let hot_no_decode = diagnose(
+        &Report {
+            worst_decode_ms: -1.0,
+            ..report(&[Finding::Heat])
+        },
+        None,
+        &stream(),
+        &device(Platform::Android),
+        &CAN,
+    );
+    assert_eq!(hot_no_decode.cause, RootCause::DecodePressure);
+    assert_eq!(hot_no_decode.key, KeyNumber::None);
+    // Bitrate stepdown is omitted once live_kbps is already at or below TRIAL_FLOOR_KBPS.
+    let at_floor = Abilities {
+        live_kbps: rubylight_native_api::doctor::TRIAL_FLOOR_KBPS,
+        ..CAN
+    };
+    let net_at_floor = diagnose(
+        &Report {
+            worst_loss_percent: 4.0,
+            ..report(&[Finding::Network])
+        },
+        None,
+        &stream(),
+        &device(Platform::Android),
+        &at_floor,
+    );
+    assert!(net_at_floor.remedies.is_empty());
     // A host that cannot change the stream's mode gets the advice alone.
     let fixed = Abilities {
         resize: false,

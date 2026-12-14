@@ -12,8 +12,9 @@ mod tests;
 
 pub use filters::{
     effective_sort_for_filter, filtered, fit_row, home_rows, library_filters, offered_groups,
-    offered_sorts, shown_group, store_name, FilterChip, HomeFilterKey, HomeProjection, HomeRow,
-    LibraryFilter, LibraryMemo, Played, ProjectedCard, ProjectedChip, RowKind, Sort,
+    offered_sorts, same_collection, shown_group, store_name, FilterChip, HomeFilterKey,
+    HomeProjection, HomeRow, LibraryFilter, LibraryMemo, Played, ProjectedCard, ProjectedChip,
+    RowKind, Sort,
 };
 pub use hidden::{
     build_hidden_listings, hide_keys, hide_keys_by_id, is_hidden, is_hidden_entry, not_hidden,

@@ -245,18 +245,23 @@ impl Policy {
         );
         let recent = |r: &&Move| now_ms.saturating_sub(r.at_ms) <= RECENTRE_WINDOW_MS;
         let mut expiry: Option<u64> = None;
+        let mut ages = [0u64; RECENT_REPORTS];
         for anchor in self.reports.iter().filter(recent) {
-            let mut ages: Vec<u64> = self
-                .reports
-                .iter()
-                .filter(recent)
-                .filter(|r| (r.x - anchor.x).abs() <= tolerance && (r.y - anchor.y).abs() <= tolerance)
-                .map(|r| now_ms.saturating_sub(r.at_ms))
-                .collect();
-            if ages.len() >= RECENTRE_REPORTS {
+            let mut len = 0usize;
+            for r in self.reports.iter().filter(recent) {
+                if (r.x - anchor.x).abs() <= tolerance
+                    && (r.y - anchor.y).abs() <= tolerance
+                    && len < ages.len()
+                {
+                    ages[len] = now_ms.saturating_sub(r.at_ms);
+                    len += 1;
+                }
+            }
+            if len >= RECENTRE_REPORTS {
                 // True until the RECENTRE_REPORTS-th newest of these reports ages out.
-                ages.sort_unstable();
-                let candidate = now_ms + (RECENTRE_WINDOW_MS - ages[RECENTRE_REPORTS - 1]) + 1;
+                let slice = &mut ages[..len];
+                slice.sort_unstable();
+                let candidate = now_ms + (RECENTRE_WINDOW_MS - slice[RECENTRE_REPORTS - 1]) + 1;
                 expiry = Some(expiry.map_or(candidate, |e| e.max(candidate)));
             }
         }

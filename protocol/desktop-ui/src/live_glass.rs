@@ -116,17 +116,23 @@ impl std::hash::Hasher for FastHasher {
 /// triangle, so a hover elsewhere in the same batched mesh leaves it alone. Equal hashes mean the
 /// chain's last output still holds.
 pub fn fingerprint(primitives: &[ClippedPrimitive], regions: &[Rect]) -> u64 {
+    if regions.is_empty() {
+        return FastHasher::new().finish();
+    }
     let mut hash = FastHasher::new();
+    let mut near = Vec::with_capacity(regions.len());
     for clipped in primitives {
         let Primitive::Mesh(mesh) = &clipped.primitive else {
             continue;
         };
         let clip = clipped.clip_rect;
-        let near: Vec<Rect> = regions
-            .iter()
-            .map(|r| r.expand(BLUR_REACH).intersect(clip))
-            .filter(|r| r.is_positive())
-            .collect();
+        near.clear();
+        near.extend(
+            regions
+                .iter()
+                .map(|r| r.expand(BLUR_REACH).intersect(clip))
+                .filter(|r| r.is_positive()),
+        );
         if near.is_empty() {
             continue;
         }
