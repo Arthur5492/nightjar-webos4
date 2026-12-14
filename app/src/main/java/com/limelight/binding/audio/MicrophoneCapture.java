@@ -45,6 +45,7 @@ public class MicrophoneCapture {
     private final MicRoute route;
     private final EffectsListener effectsListener;
     private final FailureListener failureListener;
+    private volatile Runnable captureStartListener;
     // Set when an output device came or went; the capture thread checks the route at its next frame.
     private volatile boolean routeChanged;
     private final Object lock = new Object();
@@ -78,6 +79,18 @@ public class MicrophoneCapture {
         return processing;
     }
 
+    /** Registers a callback invoked when capture starts or opens its hardware recorder. */
+    public void setCaptureStartListener(Runnable listener) {
+        this.captureStartListener = listener;
+    }
+
+    private void notifyCaptureStarted() {
+        Runnable listener = captureStartListener;
+        if (listener != null) {
+            listener.run();
+        }
+    }
+
     /** Updates the live microphone input device selection and wakes the capture thread. */
     public void setInputSelection(MicRoute.InputMode mode, boolean allowBluetoothMic) {
         if (route != null) {
@@ -94,31 +107,41 @@ public class MicrophoneCapture {
         return route != null ? route.resolveCurrentInput() : null;
     }
 
-    public synchronized void start() {
-        if (thread != null) {
-            if (thread.isAlive()) {
-                // Revive the still-running thread from a timed-out stop(): without
-                // running = true its loop would exit at the next check and capture
-                // would silently stay off for the stream.
+    public void start() {
+        boolean startedNow = false;
+        synchronized (this) {
+            if (thread != null) {
+                if (thread.isAlive()) {
+                    // Revive the still-running thread from a timed-out stop(): without
+                    // running = true its loop would exit at the next check and capture
+                    // would silently stay off for the stream.
+                    synchronized (lock) {
+                        running = true;
+                        lock.notifyAll();
+                    }
+                    startedNow = true;
+                } else {
+                    // A previous capture thread that outlived its stop() join and has now ended
+                    // (or one that ended on its own): its slot is free to reuse.
+                    thread = null;
+                }
+            }
+            if (!startedNow) {
                 synchronized (lock) {
                     running = true;
-                    lock.notifyAll();
                 }
-                return;
+                // Automatic echo cancellation and the microphone choice depend on the route.
+                if (route != null) {
+                    route.watch(() -> routeChanged = true);
+                }
+                thread = new Thread(this::run, "Microphone");
+                thread.start();
+                startedNow = true;
             }
-            // A previous capture thread that outlived its stop() join and has now ended
-            // (or one that ended on its own): its slot is free to reuse.
-            thread = null;
         }
-        synchronized (lock) {
-            running = true;
+        if (startedNow) {
+            notifyCaptureStarted();
         }
-        // Automatic echo cancellation and the microphone choice depend on the route.
-        if (route != null) {
-            route.watch(() -> routeChanged = true);
-        }
-        thread = new Thread(this::run, "Microphone");
-        thread.start();
     }
 
     public void stop() {
@@ -480,6 +503,7 @@ public class MicrophoneCapture {
                     if (!routedLogged) {
                         routedLogged = true;
                         reportRoutedInput(record, audioSource, applied, scoActive[0]);
+                        notifyCaptureStarted();
                     }
                     if (canceller != null) canceller.restart();
                 }

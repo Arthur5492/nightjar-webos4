@@ -222,7 +222,7 @@ final class GameLifecycle {
                 }
                 game.keyboardInput.hidePcKeyboard();
 
-                game.performanceOverlayScroll.setVisibility(View.GONE);
+                game.overlays.setPerformanceOverlayVisible(false);
                 game.notificationOverlayView.setVisibility(View.GONE);
                 game.overlays.dismissStreamMenuHint(false);
                 game.radialWheel.dismiss(false);
@@ -262,7 +262,7 @@ final class GameLifecycle {
                 game.touchInput.updateMenuButton();
 
                 if (game.prefConfig.enablePerfOverlay && game.app.getRole() != NvApp.Role.INPUT_ONLY) {
-                    game.performanceOverlayScroll.setVisibility(View.VISIBLE);
+                    game.overlays.setPerformanceOverlayVisible(true);
                     game.overlays.reapplyCustomOverlayPosition();
                 }
 

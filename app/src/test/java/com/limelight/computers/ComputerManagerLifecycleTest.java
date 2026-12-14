@@ -823,4 +823,47 @@ public class ComputerManagerLifecycleTest {
             controller.destroy();
         }
     }
+
+    @Test
+    public void serviceDestroyCleansUpAwaitingCapsEntryAndDropsServiceReference() throws Exception {
+        ServiceController<Manager> controller = Robolectric.buildService(Manager.class).create();
+        Manager service = controller.get();
+        com.limelight.nativeapi.HubSyncController.ClientFactory factory =
+                ReflectionHelpers.getField(service, "hubSyncClients");
+        ComputerDetails details = new ComputerDetails();
+        details.uuid = "awaiting-caps-leak-test";
+        details.state = ComputerDetails.State.ONLINE;
+        details.pairState = com.limelight.nvstream.http.PairingManager.PairState.PAIRED;
+        details.caps = TestHosts.caps(TestHosts.serverInfo("rubylight-serverinfo.xml")
+                .replace("</root>", "<NativeApiVersion>1</NativeApiVersion></root>"));
+        com.limelight.nativeapi.KnownCapabilities.forget(details.uuid);
+        try {
+            com.limelight.nativeapi.HubSyncController.onHostOnline(service, details, factory);
+            Map<?, ?> awaiting = ReflectionHelpers.getStaticField(
+                    com.limelight.nativeapi.HubSyncController.class, "AWAITING_CAPS");
+            assertTrue("Online host without KnownCapabilities queues into AWAITING_CAPS",
+                    awaiting.containsKey(details.uuid));
+
+            controller.destroy();
+            assertFalse("Service destroy removes its AWAITING_CAPS entry",
+                    awaiting.containsKey(details.uuid));
+            assertNull("Cleared HubSyncClientFactory refuses new clients after destroy",
+                    factory.create(details));
+
+            // Verify HubSyncClientFactory does not strongly retain a garbage-collected Service even if kept externally.
+            Manager ephemeral = new Manager();
+            java.lang.ref.WeakReference<Manager> ephemeralRef = new java.lang.ref.WeakReference<>(ephemeral);
+            com.limelight.nativeapi.HubSyncController.ClientFactory ephemeralFactory =
+                    ReflectionHelpers.getField(ephemeral, "hubSyncClients");
+            ephemeral = null;
+            for (int i = 0; i < 8 && ephemeralRef.get() != null; i++) {
+                System.gc();
+                Thread.sleep(10);
+            }
+            assertNull("HubSyncClientFactory must not strongly retain ComputerManagerService", ephemeralRef.get());
+            assertNull(ephemeralFactory.create(details));
+        } finally {
+            com.limelight.nativeapi.HubSyncController.forget(RuntimeEnvironment.getApplication(), details.uuid);
+        }
+    }
 }

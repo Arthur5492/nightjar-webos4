@@ -94,8 +94,66 @@ final class ControllerRumbleRouter {
     private static final int FAST_SLOTS = 16;
     private static final long SECONDARY_VIBRATOR_MIN_INTERVAL_MS = 33L;
 
-    private static volatile VibrationAttributes cachedVibrationAttrs;
+    // Stored as Object so minSdk 25 class reflection never loads API 30 VibrationAttributes eagerly.
+    private static volatile Object cachedVibrationAttrs;
     private static volatile AudioAttributes cachedGameAudioAttrs;
+
+    private static final class SecondarySlotCache {
+        private final long[] fast = new long[FAST_SLOTS];
+        private final boolean[] hasFast = new boolean[FAST_SLOTS];
+        private Map<Short, Long> overflow;
+
+        long get(short slot) {
+            if (slot >= 0 && slot < FAST_SLOTS) {
+                return hasFast[slot] ? fast[slot] : 0L;
+            }
+            if (overflow != null) {
+                Long prev = overflow.get(slot);
+                return prev != null ? prev : 0L;
+            }
+            return 0L;
+        }
+
+        void put(short slot, long packed) {
+            if (slot >= 0 && slot < FAST_SLOTS) {
+                if (packed == 0L) {
+                    hasFast[slot] = false;
+                    fast[slot] = 0L;
+                } else {
+                    hasFast[slot] = true;
+                    fast[slot] = packed;
+                }
+                return;
+            }
+            if (packed == 0L) {
+                if (overflow != null) {
+                    overflow.remove(slot);
+                }
+            } else {
+                if (overflow == null) {
+                    overflow = new HashMap<>(4);
+                }
+                overflow.put(slot, packed);
+            }
+        }
+
+        void remove(short slot) {
+            if (slot >= 0 && slot < FAST_SLOTS) {
+                hasFast[slot] = false;
+                fast[slot] = 0L;
+            } else if (overflow != null) {
+                overflow.remove(slot);
+            }
+        }
+
+        void clear() {
+            Arrays.fill(hasFast, false);
+            Arrays.fill(fast, 0L);
+            if (overflow != null) {
+                overflow.clear();
+            }
+        }
+    }
 
     private final ControllerHandler handler;
     private final int[] rumblePauseOut = new int[81];
@@ -113,10 +171,9 @@ final class ControllerRumbleRouter {
     private boolean rumblePaused;
     // Under handler.rumbleLock: arbitrates host rumble, Steam haptics, hardware waveforms, authored fallback, and audio-to-haptics.
     final RumblePriorityTracker priority = new RumblePriorityTracker();
-    private final long[] lastSecondarySentFast = new long[FAST_SLOTS];
-    private final boolean[] hasSecondarySentFast = new boolean[FAST_SLOTS];
+    private final SecondarySlotCache secondaryOtherCache = new SecondarySlotCache();
+    private final SecondarySlotCache secondaryBinderCache = new SecondarySlotCache();
     private final long[] lastSecondaryVibratorMsFast = new long[FAST_SLOTS];
-    private Map<Short, Long> lastSecondarySentOverflow;
     private final Map<Short, SteamMotorHold> steamSlotMotors = new HashMap<>();
     private final Set<Short> steamNativeActiveSlots = new HashSet<>();
     private boolean standardDeviceRumbleActive;
@@ -245,9 +302,9 @@ final class ControllerRumbleRouter {
 
     @TargetApi(31)
     static VibrationAttributes rumbleVibrationAttributes() {
-        VibrationAttributes cached = cachedVibrationAttrs;
+        Object cached = cachedVibrationAttrs;
         if (cached != null) {
-            return cached;
+            return (VibrationAttributes) cached;
         }
         VibrationAttributes.Builder builder = new VibrationAttributes.Builder();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -256,9 +313,9 @@ final class ControllerRumbleRouter {
             // be suppressed by hardware-feedback policies on Android TV).
             builder.setUsage(VibrationAttributes.USAGE_MEDIA);
         }
-        cached = builder.build();
-        cachedVibrationAttrs = cached;
-        return cached;
+        VibrationAttributes built = builder.build();
+        cachedVibrationAttrs = built;
+        return built;
     }
 
     private static AudioAttributes gameAudioAttributes() {
@@ -934,55 +991,16 @@ final class ControllerRumbleRouter {
     }
 
     private void clearLastSecondarySentLocked() {
-        Arrays.fill(hasSecondarySentFast, false);
-        Arrays.fill(lastSecondarySentFast, 0L);
+        secondaryOtherCache.clear();
+        secondaryBinderCache.clear();
         Arrays.fill(lastSecondaryVibratorMsFast, 0L);
-        if (lastSecondarySentOverflow != null) {
-            lastSecondarySentOverflow.clear();
-        }
     }
 
     private void removeLastSecondarySentLocked(short controllerNumber) {
+        secondaryOtherCache.remove(controllerNumber);
+        secondaryBinderCache.remove(controllerNumber);
         if (controllerNumber >= 0 && controllerNumber < FAST_SLOTS) {
-            hasSecondarySentFast[controllerNumber] = false;
-            lastSecondarySentFast[controllerNumber] = 0L;
             lastSecondaryVibratorMsFast[controllerNumber] = 0L;
-        } else if (lastSecondarySentOverflow != null) {
-            lastSecondarySentOverflow.remove(controllerNumber);
-        }
-    }
-
-    private long getLastSecondarySentLocked(short controllerNumber) {
-        if (controllerNumber >= 0 && controllerNumber < FAST_SLOTS) {
-            return hasSecondarySentFast[controllerNumber] ? lastSecondarySentFast[controllerNumber] : 0L;
-        }
-        if (lastSecondarySentOverflow != null) {
-            Long prev = lastSecondarySentOverflow.get(controllerNumber);
-            return prev != null ? prev : 0L;
-        }
-        return 0L;
-    }
-
-    private void putLastSecondarySentLocked(short controllerNumber, long packed) {
-        if (controllerNumber >= 0 && controllerNumber < FAST_SLOTS) {
-            if (packed == 0L) {
-                hasSecondarySentFast[controllerNumber] = false;
-                lastSecondarySentFast[controllerNumber] = 0L;
-            } else {
-                hasSecondarySentFast[controllerNumber] = true;
-                lastSecondarySentFast[controllerNumber] = packed;
-            }
-            return;
-        }
-        if (packed == 0L) {
-            if (lastSecondarySentOverflow != null) {
-                lastSecondarySentOverflow.remove(controllerNumber);
-            }
-        } else {
-            if (lastSecondarySentOverflow == null) {
-                lastSecondarySentOverflow = new HashMap<>(4);
-            }
-            lastSecondarySentOverflow.put(controllerNumber, packed);
         }
     }
 
@@ -1000,8 +1018,9 @@ final class ControllerRumbleRouter {
     private void applySecondaryToSlotLocked(
             short controllerNumber, short low, short high, long nowMs, boolean rateLimitVibrator) {
         long packed = (((long) low & 0xFFFFL) << 16) | ((long) high & 0xFFFFL);
-        long prevVal = getLastSecondarySentLocked(controllerNumber);
-        if (prevVal == packed) {
+        long prevOther = secondaryOtherCache.get(controllerNumber);
+        long prevBinder = secondaryBinderCache.get(controllerNumber);
+        if (prevOther == packed && prevBinder == packed) {
             return;
         }
         boolean allowVibratorBinder = true;
@@ -1014,44 +1033,55 @@ final class ControllerRumbleRouter {
                 allowVibratorBinder = false;
             }
         }
-        if (allowVibratorBinder) {
-            putLastSecondarySentLocked(controllerNumber, packed);
+
+        boolean needOther = prevOther != packed;
+        boolean needBinder = prevBinder != packed && allowVibratorBinder;
+        if (needOther) {
+            secondaryOtherCache.put(controllerNumber, packed);
+        }
+        if (needBinder) {
+            secondaryBinderCache.put(controllerNumber, packed);
         }
 
         boolean droveCompanion = false;
         boolean droveBinder = false;
-        for (ControllerHandler.InputDeviceContext deviceContext : handler.inputDeviceContexts.values()) {
-            if (deviceContext.assignedControllerNumber && deviceContext.controllerNumber == controllerNumber) {
-                if (handler.companionRumbleSinks.containsKey(controllerNumber)) {
-                    droveCompanion = true;
-                    applyDirectMotorsToInputDevice(deviceContext, low, high);
-                } else if (allowVibratorBinder) {
-                    droveBinder = true;
-                    applyDirectMotorsToInputDevice(deviceContext, low, high);
+        if (needOther || needBinder) {
+            for (ControllerHandler.InputDeviceContext deviceContext : handler.inputDeviceContexts.values()) {
+                if (deviceContext.assignedControllerNumber && deviceContext.controllerNumber == controllerNumber) {
+                    if (handler.companionRumbleSinks.containsKey(controllerNumber)) {
+                        droveCompanion = true;
+                        if (needOther) {
+                            applyDirectMotorsToInputDevice(deviceContext, low, high);
+                        }
+                    } else if (needBinder) {
+                        droveBinder = true;
+                        applyDirectMotorsToInputDevice(deviceContext, low, high);
+                    }
                 }
             }
         }
         if (droveBinder && controllerNumber >= 0 && controllerNumber < FAST_SLOTS) {
             lastSecondaryVibratorMsFast[controllerNumber] = packed == 0L ? 0L : nowMs;
         }
-        if (!droveCompanion) {
-            UsbRumbleSink companion = handler.companionRumbleSinks.get(controllerNumber);
-            if (companion != null) {
-                companion.rumble(feel(low), feel(high));
-                if (handler.stopped) {
-                    companion.rumble((short) 0, (short) 0);
+        if (needOther) {
+            if (!droveCompanion) {
+                UsbRumbleSink companion = handler.companionRumbleSinks.get(controllerNumber);
+                if (companion != null) {
+                    companion.rumble(feel(low), feel(high));
+                    if (handler.stopped) {
+                        companion.rumble((short) 0, (short) 0);
+                    }
                 }
             }
-        }
-        List<AbstractController> usbPads = handler.usb.usbPadsOf(controllerNumber);
-        if (usbPads != null && !usbPads.isEmpty()) {
-            putLastSecondarySentLocked(controllerNumber, packed);
-            synchronized (handler.usbRumbleLock) {
-                if (handler.stopped) {
-                    return;
-                }
-                for (AbstractController pad : usbPads) {
-                    pad.rumble(feel(low), feel(high));
+            List<AbstractController> usbPads = handler.usb.usbPadsOf(controllerNumber);
+            if (usbPads != null && !usbPads.isEmpty()) {
+                synchronized (handler.usbRumbleLock) {
+                    if (handler.stopped) {
+                        return;
+                    }
+                    for (AbstractController pad : usbPads) {
+                        pad.rumble(feel(low), feel(high));
+                    }
                 }
             }
         }

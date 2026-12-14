@@ -117,6 +117,7 @@ public class NvConnection {
     final AtomicReference<List<MicProcessing.Effect>> micNotice = new AtomicReference<>();
     final AtomicBoolean micFailed = new AtomicBoolean();
     volatile Runnable micNoticeListener;
+    volatile Runnable micStateListener;
 
     static final class ControllerMicrophoneState {
         final boolean allowed, ready, hostMuted;
@@ -217,6 +218,7 @@ public class NvConnection {
         synchronized (this) {
             if (stopRequested) return;
             stopRequested = true;
+            micStateListener = null;
             controllerMicrophones.clear();
             stopHardwareMetricsPolling();
             metricsHandle = hardwareMetricsPollerHandle;
@@ -639,16 +641,25 @@ public class NvConnection {
         if (listener != null && (micNotice.get() != null || micFailed.get())) listener.run();
     }
 
+    /** Registers a callback invoked whenever microphone availability, route, or mute state changes. */
+    public void setMicrophoneStateListener(Runnable listener) {
+        micStateListener = listener;
+        if (listener != null) listener.run();
+    }
+
     public List<MicProcessing.Effect> takeMicrophoneNotice() { return micNotice.getAndSet(null); }
     public boolean takeMicrophoneFailure() { return micFailed.getAndSet(false); }
     public synchronized MicrophoneStatus getMicrophoneStatus() { return NvConnectionAudio.getMicrophoneStatus(this); }
 
     public void setMicrophoneMuted(boolean muted) {
+        boolean changed;
         synchronized (this) {
+            changed = micMuted != muted;
             micMuted = muted;
             if (microphone != null) microphone.setMuted(muted);
         }
         if (!muted && nativeConnected) NvConnectionAudio.startMicrophone(this, true);
+        if (changed) NvConnectionAudio.notifyMicrophoneStateChanged(this);
     }
 
     public boolean isMicrophoneMuted() { return micMuted; }

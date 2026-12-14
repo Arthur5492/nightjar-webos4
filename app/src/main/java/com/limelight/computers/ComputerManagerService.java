@@ -100,13 +100,46 @@ public class ComputerManagerService extends Service {
     private volatile boolean pollingActive;
     private volatile boolean destroyed;
     private boolean discoveryServiceBound;
-    private final com.limelight.nativeapi.HubSyncController.ClientFactory hubSyncClients = d -> {
-        Context appCtx = getApplicationContext();
-        if (appCtx == null) appCtx = this;
-        IdentityManager ids = idManager;
-        return com.limelight.nativeapi.HubSyncController.nativeClientFor(
-                appCtx, d, ids == null ? null : ids.getUniqueId());
-    };
+    private static final class HubSyncClientFactory implements com.limelight.nativeapi.HubSyncController.ClientFactory {
+        private final java.lang.ref.WeakReference<ComputerManagerService> serviceRef;
+        private volatile Context appContext;
+        private volatile String uniqueId;
+        private volatile boolean cleared;
+
+        HubSyncClientFactory(ComputerManagerService service) {
+            this.serviceRef = new java.lang.ref.WeakReference<>(service);
+        }
+
+        void setUniqueId(String uniqueId) {
+            this.uniqueId = uniqueId;
+        }
+
+        void clear() {
+            cleared = true;
+            appContext = null;
+            uniqueId = null;
+            serviceRef.clear();
+        }
+
+        @Override
+        public com.limelight.nativeapi.NativeApiClient create(ComputerDetails d) {
+            if (cleared) return null;
+            Context ctx = appContext;
+            if (ctx == null) {
+                ComputerManagerService service = serviceRef.get();
+                if (service == null) return null;
+                ctx = service.getApplicationContext();
+                if (ctx != null) {
+                    appContext = ctx;
+                } else {
+                    ctx = service;
+                }
+            }
+            return com.limelight.nativeapi.HubSyncController.nativeClientFor(ctx, d, uniqueId);
+        }
+    }
+
+    private final HubSyncClientFactory hubSyncClients = new HubSyncClientFactory(this);
 
     private ConnectivityManager.NetworkCallback networkCallback;
     private ConnectivityManager.NetworkCallback vpnCallback;
@@ -589,6 +622,7 @@ public class ComputerManagerService extends Service {
             if (destroyed) return;
             IdentityManager ids = new IdentityManager(this);
             idManager = ids;
+            hubSyncClients.setUniqueId(ids.getUniqueId());
             String certPem = "";
             String keyPem = "";
             LimelightCryptoProvider crypto = PlatformBinding.getCryptoProvider(this);
@@ -842,6 +876,8 @@ public class ComputerManagerService extends Service {
 
     @Override
     public void onDestroy() {
+        hubSyncClients.clear();
+        com.limelight.nativeapi.HubSyncController.clearPendingClients(hubSyncClients);
         synchronized (discoveryServiceConnection) {
             destroyed = true;
             discoveryServiceConnection.notifyAll();

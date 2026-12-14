@@ -253,4 +253,22 @@ public class MicrophoneCaptureTest {
         assertTrue("stop() must wake and join quickly instead of waiting 500ms+: " + elapsedMs,
                 elapsedMs < 350L);
     }
+
+    @Test
+    public void captureStartListenerFiresWhenRecordingStarts() throws Exception {
+        CountDownLatch recorded = new CountDownLatch(1);
+        ShadowAudioRecord.setSource(new ShadowAudioRecord.AudioRecordSource() {
+            @Override public int readInShortArray(short[] data, int offset, int size, boolean blocking) {
+                recorded.countDown();
+                return size;
+            }
+        });
+        AtomicInteger starts = new AtomicInteger();
+        MicrophoneCapture capture = new MicrophoneCapture((pcm, samples) -> 0, false);
+        capture.setCaptureStartListener(starts::incrementAndGet);
+        capture.start();
+        assertTrue(recorded.await(5, TimeUnit.SECONDS));
+        assertTrue("captureStartListener fires on start/recording", starts.get() >= 1);
+        capture.stop();
+    }
 }

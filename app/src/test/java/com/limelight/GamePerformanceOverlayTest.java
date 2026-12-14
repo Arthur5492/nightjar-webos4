@@ -308,16 +308,25 @@ public class GamePerformanceOverlayTest {
         ReflectionHelpers.setField(game, "prefConfig", prefs);
         ReflectionHelpers.setField(game, "foreground", true);
         ReflectionHelpers.setField(game, "connected", true);
-        ReflectionHelpers.setField(game.overlays, "compactPerformanceText",
-                com.limelight.binding.video.PerformanceOverlay.compactText(game, 120.0f, 120, 4, 0.0f, 2.0f));
-        ReflectionHelpers.setField(game.overlays, "statisticsPerformanceText", "120 FPS stats");
+        ReflectionHelpers.setField(game.overlays, "compactPerformanceText", "");
+        ReflectionHelpers.setField(game.overlays, "statisticsPerformanceText", "");
+        ReflectionHelpers.setField(game.overlays, "debugPerformanceText", "");
 
-        // Trigger both onPerfUpdate (!enablePerfOverlay -> early return before runOnUiThread)
+        CharSequence compact = com.limelight.binding.video.PerformanceOverlay
+                .compactText(game, 120.0f, 120, 4, 0.0f, 2.0f);
+        // Trigger both background-thread onPerfUpdate while hidden (no UI wakeup, no View read)
         // and enabled-in-PiP hidden UI guard (View.GONE).
-        game.overlays.onPerfUpdate("120 FPS video", "8 ms net", "2 ms dec", "120 FPS stats", "120 FPS compact", "120 FPS");
+        Thread bg = new Thread(() -> game.overlays.onPerfUpdate(
+                "120 FPS video", "8 ms net", "2 ms dec", "120 FPS stats", compact, "120 FPS"));
+        bg.start();
+        try {
+            bg.join(2000);
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
         prefs.enablePerfOverlay = true;
-        game.overlays.onPerfUpdate("120 FPS video", "8 ms net", "2 ms dec", "120 FPS stats", "120 FPS compact", "120 FPS");
+        game.overlays.onPerfUpdate("120 FPS video", "8 ms net", "2 ms dec", "120 FPS stats", compact, "120 FPS");
         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
         ReflectionHelpers.callInstanceMethod(game.overlays, "updatePerformanceOverlay");
 
@@ -330,7 +339,17 @@ public class GamePerformanceOverlayTest {
         assertTrue("hidden tick marks cached overlay dirty for reveal",
                 (Boolean) ReflectionHelpers.getField(game.overlays, "perfOverlayDirtyWhileHidden"));
 
-        // Revealing on PiP exit / custom layout reapplies the cached text immediately.
+        // Hidden HUD still materializes Copy Performance Stats and Stream Diagnostics lazily on demand.
+        ReflectionHelpers.callInstanceMethod(game.overlays, "copyPerformanceStats");
+        ClipboardManager clipboard = (ClipboardManager) game.getSystemService(Context.CLIPBOARD_SERVICE);
+        String copied = clipboard.getPrimaryClip().getItemAt(0).getText().toString();
+        assertTrue("copyPerformanceStats must include video telemetry even when HUD is off: " + copied,
+                copied.contains("120 FPS video") && copied.contains("8 ms net") && copied.contains("2 ms dec"));
+        String diagnostics = game.overlays.buildStreamDiagnosticsText();
+        assertTrue("Stream diagnostics must include Stream telemetry even when HUD is off: " + diagnostics,
+                diagnostics.contains("120 FPS video") && diagnostics.contains("2 ms dec"));
+
+        // Revealing on PiP exit / custom layout materializes and renders the cached snapshot immediately.
         scroll.setVisibility(android.view.View.VISIBLE);
         game.overlays.reapplyCustomOverlayPosition();
         assertFalse((Boolean) ReflectionHelpers.getField(game.overlays, "perfOverlayDirtyWhileHidden"));
@@ -338,5 +357,28 @@ public class GamePerformanceOverlayTest {
                 overlay.getText().toString().startsWith("● 120.0 FPS · 4 ms RTT · 0.0% loss · "));
         assertNotNull("visible compact overlay resolves clock format",
                 ReflectionHelpers.getField(game.overlays, "cachedTimeFormat"));
+    }
+
+    @Test
+    public void backgroundPerfUpdateWhileHiddenDoesNotDereferencePerformanceOverlayScroll() throws Exception {
+        Game game = game();
+        ReflectionHelpers.setField(game, "prefConfig", new PreferenceConfiguration());
+        ReflectionHelpers.setField(game, "connected", true);
+        ReflectionHelpers.setField(game, "app", new NvApp("Game", 73, false));
+        // Even if performanceOverlayScroll is null/rebound concurrently, background thread reads volatile perfOverlayVisible only.
+        game.overlays.setPerformanceOverlayVisible(false);
+        ReflectionHelpers.setField(game, "performanceOverlayScroll", null);
+        ReflectionHelpers.setField(game.overlays, "debugPerformanceText", "");
+        ReflectionHelpers.setField(game.overlays, "statisticsPerformanceText", "");
+
+        Thread bg = new Thread(() -> game.overlays.onPerfUpdate(
+                "1920x1080 HEVC", "4 ms RTT", "1.5 ms decode", "stats line", "compact line", "micro line"));
+        bg.start();
+        bg.join(2000);
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+
+        ReflectionHelpers.callInstanceMethod(game.overlays, "copyPerformanceStats");
+        ClipboardManager clipboard = (ClipboardManager) game.getSystemService(Context.CLIPBOARD_SERVICE);
+        assertTrue(clipboard.getPrimaryClip().getItemAt(0).getText().toString().contains("1920x1080 HEVC"));
     }
 }

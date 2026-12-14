@@ -105,13 +105,17 @@ public final class MicButton extends View {
 
     /** Shows the session again: whether the host offers the microphone, and the mute state the menu or a controller changed. */
     public void refresh() {
+        int prevVisibility = getVisibility();
         int visibility = !suppressed && host.offered() ? VISIBLE : GONE;
-        if (visibility != getVisibility()) {
+        if (visibility != prevVisibility) {
             if (visibility == GONE) {
                 setPressed(false);
                 dragging = false;
             }
             setVisibility(visibility);
+            if (visibility == VISIBLE) {
+                place();
+            }
         }
         if (visibility == VISIBLE && isAttachedToWindow()) {
             schedulePoll();

@@ -354,6 +354,77 @@ public class NvConnectionControllerMicrophoneTest {
         } finally { worker.shutdownNow(); }
     }
 
+    @Test public void micButtonShowsImmediatelyOnNormalStartAndMidStreamControllerAttachWithoutPolling() {
+        org.robolectric.android.controller.ActivityController<com.limelight.ui.UiNavigationTest.Screen> activity =
+                org.robolectric.Robolectric.buildActivity(com.limelight.ui.UiNavigationTest.Screen.class).setup().visible();
+        try {
+            android.widget.FrameLayout frame = new android.widget.FrameLayout(activity.get());
+            activity.get().setContentView(frame, new android.widget.FrameLayout.LayoutParams(1600, 720));
+
+            Connection ordinary = new Connection(73);
+            int[] notices = {0};
+            ordinary.setMicrophoneNoticeListener(() -> notices[0]++);
+            com.limelight.ui.MicButton button = new com.limelight.ui.MicButton(activity.get(), new com.limelight.ui.MicButton.Host() {
+                @Override public boolean offered() { return ordinary.getMicrophoneStatus().canMute(); }
+                @Override public boolean muted() { return ordinary.isMicrophoneMuted(); }
+                @Override public void setMuted(boolean muted) { ordinary.setMicrophoneMuted(muted); }
+                @Override public float topRowBottom() { return Float.NaN; }
+            });
+            frame.addView(button, button.layoutParams());
+            button.setSuppressed(false);
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertEquals("MicButton starts GONE before startMicrophone()", android.view.View.GONE, button.getVisibility());
+            assertFalse("Poll stays paused while GONE",
+                    (boolean) ReflectionHelpers.getField(button, "pollScheduled"));
+
+            ordinary.setMicrophoneStateListener(() -> activity.get().runOnUiThread(button::refresh));
+            ordinary.startOrdinary();
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertEquals("MicButton must appear immediately when startMicrophone succeeds",
+                    android.view.View.VISIBLE, button.getVisibility());
+            assertEquals("Normal mic start must not trigger notice alerts", 0, notices[0]);
+
+            // Simulate a stream before any phone mic capture is open and a controller mic attaches mid-stream.
+            Connection controllerOnly = new Connection(74);
+            com.limelight.ui.MicButton controllerButton = new com.limelight.ui.MicButton(activity.get(), new com.limelight.ui.MicButton.Host() {
+                @Override public boolean offered() { return controllerOnly.getMicrophoneStatus().canMute(); }
+                @Override public boolean muted() { return controllerOnly.isMicrophoneMuted(); }
+                @Override public void setMuted(boolean muted) { controllerOnly.setMicrophoneMuted(muted); }
+                @Override public float topRowBottom() { return Float.NaN; }
+            });
+            frame.addView(controllerButton, controllerButton.layoutParams());
+            controllerButton.setSuppressed(false);
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertEquals(android.view.View.GONE, controllerButton.getVisibility());
+
+            int[] stateEvents = {0};
+            controllerOnly.setMicrophoneStateListener(() -> {
+                stateEvents[0]++;
+                activity.get().runOnUiThread(controllerButton::refresh);
+            });
+            int afterRegister = stateEvents[0];
+            Object pad = new Object();
+            controllerOnly.controllerMicrophoneState(pad, true, true, false);
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertEquals("MicButton must appear immediately on mid-stream controller mic attach",
+                    android.view.View.VISIBLE, controllerButton.getVisibility());
+            assertEquals("Mute microphone", controllerButton.getContentDescription());
+            int afterAttach = stateEvents[0];
+            assertTrue(afterAttach > afterRegister);
+
+            // Duplicate identical controller state must not emit redundant notifications.
+            controllerOnly.controllerMicrophoneState(pad, true, true, false);
+            assertEquals(afterAttach, stateEvents[0]);
+
+            // Controller/local mute toggle updates MicButton state immediately.
+            controllerOnly.setMicrophoneMuted(true);
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertEquals("Unmute microphone", controllerButton.getContentDescription());
+        } finally {
+            activity.close();
+        }
+    }
+
     private static class Connection extends NvConnection {
         boolean permitted = true;
         final List<Capture> captures = new ArrayList<>();

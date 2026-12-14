@@ -323,7 +323,7 @@ final class GameStreamUiSetup {
             if (!willStreamHdr) game.overlays.refuseHdr(refusal);
         }
         if (mediaStream && game.prefConfig.enablePerfOverlay) {
-            game.performanceOverlayScroll.setVisibility(View.VISIBLE);
+            game.overlays.setPerformanceOverlayVisible(true);
             game.overlays.updatePerformanceOverlay();
         }
 
@@ -560,6 +560,11 @@ final class GameStreamUiSetup {
             });
             ((FrameLayout) game.streamView.getParent()).addView(game.micButton, game.micButton.layoutParams());
             game.touchInput.updateMicButton();
+            game.conn.setMicrophoneStateListener(() -> game.runOnUiThread(() -> {
+                if (!game.isFinishing() && !game.isDestroyed()) {
+                    game.touchInput.updateMicButton();
+                }
+            }));
         }
         if (MenuButton.offered(game)) {
             game.menuButton = new MenuButton(game, new MenuButton.Host() {

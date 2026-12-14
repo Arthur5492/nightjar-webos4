@@ -122,46 +122,102 @@ public class UiSoundscapeTest {
         assertTrue(UiSoundscape.shouldPlay(app));
     }
 
-    /** AAU-23: rapid chimes reuse a single synchronized TrackHandle and suspend releases cleanly without leaking owner refs. */
+    /** B1 / AAU-23: static tracks load PCM before play, reuse cached handles per event, and suspend asynchronously without blocking UI. */
     @Test
-    public void rapidChimesReuseSingleTrackAndWeakStreamOwnersDoNotLeak() throws Exception {
+    public void staticTracksLoadBeforePlayReusePerEventAndSuspendNonBlocking() throws Exception {
         Context app = RuntimeEnvironment.getApplication();
         java.util.concurrent.atomic.AtomicInteger created = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger plays = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger reloads = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicInteger releases = new java.util.concurrent.atomic.AtomicInteger();
-        java.util.concurrent.CountDownLatch firstWrite = new java.util.concurrent.CountDownLatch(1);
-        java.util.concurrent.CountDownLatch thirdWrite = new java.util.concurrent.CountDownLatch(3);
+        java.util.List<String> sequence = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        java.util.concurrent.CountDownLatch firstPlay = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch secondPlay = new java.util.concurrent.CountDownLatch(2);
+        java.util.concurrent.CountDownLatch thirdPlay = new java.util.concurrent.CountDownLatch(3);
+        java.util.concurrent.CountDownLatch fourthPlay = new java.util.concurrent.CountDownLatch(4);
+        java.util.concurrent.CountDownLatch allReleased = new java.util.concurrent.CountDownLatch(2);
+        java.util.concurrent.CountDownLatch insideSlowPlay = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseSlowPlay = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean blockNextPlay = new java.util.concurrent.atomic.AtomicBoolean();
         UiSoundscape.setTrackFactoryForTest(bufferBytes -> {
-            created.incrementAndGet();
+            int id = created.incrementAndGet();
             return new UiSoundscape.TrackHandle() {
+                boolean written;
                 @Override public boolean isInitialized() { return true; }
-                @Override public void play() { }
+                @Override public void play() {
+                    assertTrue("static TrackHandle must write PCM before play()", written);
+                    sequence.add("play#" + id);
+                    plays.incrementAndGet();
+                    firstPlay.countDown();
+                    secondPlay.countDown();
+                    thirdPlay.countDown();
+                    fourthPlay.countDown();
+                    if (blockNextPlay.compareAndSet(true, false)) {
+                        insideSlowPlay.countDown();
+                        try {
+                            releaseSlowPlay.await(2, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
                 @Override public int write(short[] pcm, int offset, int length) {
+                    assertEquals("static track allocates exact PCM byte size", pcm.length * 2, bufferBytes);
+                    written = true;
+                    sequence.add("write#" + id);
                     writes.incrementAndGet();
-                    firstWrite.countDown();
-                    thirdWrite.countDown();
                     return length;
                 }
-                @Override public void pause() { }
-                @Override public void flush() { }
-                @Override public void stop() { }
-                @Override public void release() { releases.incrementAndGet(); }
+                @Override public int reloadStaticData() {
+                    sequence.add("reload#" + id);
+                    reloads.incrementAndGet();
+                    return 0;
+                }
+                @Override public void stop() { sequence.add("stop#" + id); }
+                @Override public void release() {
+                    releases.incrementAndGet();
+                    allReleased.countDown();
+                }
             };
         });
 
         UiSoundscape.play(app, Haptics.Event.FOCUS_TICK);
-        assertTrue(firstWrite.await(2, java.util.concurrent.TimeUnit.SECONDS));
-        UiSoundscape.play(app, Haptics.Event.TOGGLE);
-        Thread.sleep(35);
+        assertTrue(firstPlay.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals("write#1", sequence.get(0));
+        assertEquals("play#1", sequence.get(1));
+
+        // Replaying the same event reuses the cached static TrackHandle via reloadStaticData() without rewriting.
+        Thread.sleep(50);
+        UiSoundscape.play(app, Haptics.Event.FOCUS_TICK);
+        assertTrue(secondPlay.await(2, java.util.concurrent.TimeUnit.SECONDS));
         UiSoundscape.play(app, Haptics.Event.CONFIRM);
-        assertTrue(thirdWrite.await(2, java.util.concurrent.TimeUnit.SECONDS));
-        assertEquals("reuses one TrackHandle across chimes", 1, created.get());
-        assertEquals("does not release TrackHandle between menu chimes", 0, releases.get());
+        assertTrue(thirdPlay.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        Thread.sleep(15);
+        UiSoundscape.play(app, Haptics.Event.FOCUS_TICK);
+        assertTrue(fourthPlay.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals("distinct events cache one static TrackHandle per event", 2, created.get());
+        assertEquals("writes happen only once per cached track", 2, writes.get());
+        assertTrue("replayed cached tracks rewind with reloadStaticData()", reloads.get() >= 1);
+        assertEquals("does not release cached TrackHandles between menu chimes", 0, releases.get());
+
+        // Suspending while PLAYER holds TRACK_LOCK inside play() must never block the caller/UI thread.
+        blockNextPlay.set(true);
+        Thread.sleep(60);
+        UiSoundscape.play(app, Haptics.Event.CONFIRM);
+        assertTrue(insideSlowPlay.await(2, java.util.concurrent.TimeUnit.SECONDS));
 
         Object owner = new Object();
         java.lang.ref.WeakReference<Object> ownerRef = new java.lang.ref.WeakReference<>(owner);
+        long startNs = System.nanoTime();
         UiSoundscape.suspendForStream(owner);
-        assertEquals("suspend releases active TrackHandle", 1, releases.get());
+        long suspendMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+        assertTrue("suspendForStream must not block on TRACK_LOCK (" + suspendMs + " ms)", suspendMs < 200);
+
+        releaseSlowPlay.countDown();
+        assertTrue("all cached tracks release asynchronously on PLAYER",
+                allReleased.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        assertEquals("both cached TrackHandles released on suspend", 2, releases.get());
 
         owner = null;
         for (int i = 0; i < 8 && ownerRef.get() != null; i++) {

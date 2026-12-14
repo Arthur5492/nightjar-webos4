@@ -8,6 +8,7 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 
+import com.limelight.LimeLog;
 import com.limelight.binding.input.ControllerHandler;
 import com.limelight.nvstream.jni.NightjarInputJni;
 
@@ -521,13 +522,13 @@ public final class AudioHapticsEngine {
     }
 
     /** Production Android vibrator + ControllerHandler motor sink. */
-    private static final class AndroidOutputSink implements OutputSink {
+    static final class AndroidOutputSink implements OutputSink {
         private final Vibrator vibrator;
         private final ControllerHandler controllerHandler;
         private final Object vibratorLock = new Object();
         private final long[] pwmPattern = new long[3];
         private Thread vibratorThread;
-        private boolean vibratorClosed;
+        private volatile boolean vibratorClosed;
         private boolean pendingWork;
         private boolean pendingCancel;
         private int pendingAmplitude;
@@ -535,7 +536,15 @@ public final class AudioHapticsEngine {
         private int pendingTransientDurationMs;
 
         AndroidOutputSink(Context context, ControllerHandler controllerHandler) {
+            this(resolveVibrator(context), controllerHandler);
+        }
+
+        AndroidOutputSink(Vibrator vibrator, ControllerHandler controllerHandler) {
             this.controllerHandler = controllerHandler;
+            this.vibrator = (vibrator != null && vibrator.hasVibrator()) ? vibrator : null;
+        }
+
+        private static Vibrator resolveVibrator(Context context) {
             Vibrator v = null;
             if (context != null) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -547,7 +556,7 @@ public final class AudioHapticsEngine {
                     v = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
                 }
             }
-            this.vibrator = (v != null && v.hasVibrator()) ? v : null;
+            return v;
         }
 
         @Override
@@ -566,7 +575,7 @@ public final class AudioHapticsEngine {
         private AudioAttributes cachedAudioAttrs;
 
         private void ensureVibratorWorkerLocked() {
-            if (vibratorThread != null || vibratorClosed) {
+            if ((vibratorThread != null && vibratorThread.isAlive()) || vibratorClosed) {
                 return;
             }
             Thread t = new Thread(this::runVibratorLoop, "AudioHaptics-Vibrator");
@@ -576,34 +585,48 @@ public final class AudioHapticsEngine {
         }
 
         private void runVibratorLoop() {
-            while (true) {
-                boolean doCancel;
-                int amp;
-                boolean transientPulse;
-                int durationMs;
-                synchronized (vibratorLock) {
-                    while (!pendingWork && !vibratorClosed) {
-                        try {
-                            vibratorLock.wait();
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
+            try {
+                while (true) {
+                    boolean doCancel;
+                    int amp;
+                    boolean transientPulse;
+                    int durationMs;
+                    synchronized (vibratorLock) {
+                        while (!pendingWork && !vibratorClosed) {
+                            try {
+                                vibratorLock.wait();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
+                        if (vibratorClosed) {
+                            pendingWork = false;
+                            pendingCancel = false;
                             return;
                         }
+                        doCancel = pendingCancel;
+                        amp = pendingAmplitude;
+                        transientPulse = pendingTransient;
+                        durationMs = pendingTransientDurationMs;
+                        pendingWork = false;
+                        pendingCancel = false;
                     }
-                    if (!pendingWork && vibratorClosed) {
-                        return;
+                    try {
+                        if (doCancel) {
+                            vibrator.cancel();
+                        } else if (!vibratorClosed) {
+                            applyVibrate(amp, transientPulse, durationMs);
+                        }
+                    } catch (RuntimeException e) {
+                        LimeLog.warning("AudioHaptics vibrator failed: " + e.getMessage());
                     }
-                    doCancel = pendingCancel;
-                    amp = pendingAmplitude;
-                    transientPulse = pendingTransient;
-                    durationMs = pendingTransientDurationMs;
-                    pendingWork = false;
-                    pendingCancel = false;
                 }
-                if (doCancel) {
-                    vibrator.cancel();
-                } else {
-                    applyVibrate(amp, transientPulse, durationMs);
+            } finally {
+                synchronized (vibratorLock) {
+                    if (vibratorThread == Thread.currentThread()) {
+                        vibratorThread = null;
+                    }
                 }
             }
         }
@@ -688,20 +711,20 @@ public final class AudioHapticsEngine {
         @Override
         public void cancelDevice() {
             lastSustainedAmplitude = -1;
-            if (vibrator != null) {
-                synchronized (vibratorLock) {
-                    if (vibratorClosed) {
-                        vibrator.cancel();
-                        return;
-                    }
-                    if (vibratorThread == null) {
-                        vibrator.cancel();
-                        return;
-                    }
-                    pendingCancel = true;
-                    pendingWork = true;
-                    vibratorLock.notifyAll();
+            if (vibrator == null) {
+                return;
+            }
+            synchronized (vibratorLock) {
+                if (vibratorClosed) {
+                    return;
                 }
+                if ((vibratorThread == null || !vibratorThread.isAlive()) && lastVibrateMs == 0L) {
+                    return;
+                }
+                ensureVibratorWorkerLocked();
+                pendingCancel = true;
+                pendingWork = true;
+                vibratorLock.notifyAll();
             }
         }
 
@@ -710,7 +733,10 @@ public final class AudioHapticsEngine {
             Thread toJoin;
             synchronized (vibratorLock) {
                 vibratorClosed = true;
+                pendingWork = false;
+                pendingCancel = false;
                 toJoin = vibratorThread;
+                vibratorThread = null;
                 vibratorLock.notifyAll();
             }
             if (toJoin != null && toJoin != Thread.currentThread()) {
@@ -721,7 +747,9 @@ public final class AudioHapticsEngine {
                 }
             }
             if (vibrator != null) {
-                vibrator.cancel();
+                try {
+                    vibrator.cancel();
+                } catch (RuntimeException ignored) { }
             }
         }
 

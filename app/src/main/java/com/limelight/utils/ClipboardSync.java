@@ -18,6 +18,8 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -118,6 +120,8 @@ public final class ClipboardSync {
     private int told;
     private Uri lastSeenImageUri;
     private Uri lastWrittenImageUri;
+    private volatile File activeIncomingImage;
+    private final Set<File> stagedIncomingImages = ConcurrentHashMap.newKeySet();
 
     public ClipboardSync(Context context, Bridge bridge, Clipboard clipboard, Consumer<String> say) {
         this(context, bridge, clipboard, say, false, null, Runnable::run, Runnable::run);
@@ -346,6 +350,7 @@ public final class ClipboardSync {
             File incoming = null;
             try {
                 incoming = ClipboardImages.newIncoming(context);
+                stagedIncomingImages.add(incoming);
                 try (FileOutputStream out = new FileOutputStream(incoming)) {
                     out.write(png);
                 }
@@ -355,7 +360,10 @@ public final class ClipboardSync {
             } catch (Exception e) {
                 LimeLog.warning("Clipboard sync: could not stage incoming image: " + e.getMessage());
             } finally {
-                if (incoming != null) ClipboardImages.discard(incoming);
+                if (incoming != null) {
+                    stagedIncomingImages.remove(incoming);
+                    ClipboardImages.discard(incoming);
+                }
             }
         });
     }
@@ -368,8 +376,10 @@ public final class ClipboardSync {
             File incoming = null;
             try {
                 incoming = ClipboardImages.newIncoming(context);
+                stagedIncomingImages.add(incoming);
                 String gotMime = imageTransport.downloadBlob(id, incoming);
                 if (!MIME_PNG.equals(gotMime)) {
+                    stagedIncomingImages.remove(incoming);
                     ClipboardImages.discard(incoming);
                     incoming = null;
                     return;
@@ -381,36 +391,61 @@ public final class ClipboardSync {
             } catch (Exception e) {
                 LimeLog.warning("Clipboard sync: could not download image blob: " + e.getMessage());
             } finally {
-                if (incoming != null) ClipboardImages.discard(incoming);
+                if (incoming != null) {
+                    stagedIncomingImages.remove(incoming);
+                    ClipboardImages.discard(incoming);
+                }
             }
         });
     }
 
     private void placeIncomingImage(File file) {
         if (!running) {
+            stagedIncomingImages.remove(file);
             ClipboardImages.discard(file);
             return;
         }
+        File previousActive = activeIncomingImage;
         Uri previousWritten = lastWrittenImageUri;
         Uri previousSeen = lastSeenImageUri;
         Uri uri = clipboard.writeImage(file, sharedUri -> {
             // Set before setPrimaryClip so synchronous OnPrimaryClipChangedListener never echoes.
+            activeIncomingImage = file;
             lastWrittenImageUri = sharedUri;
             lastSeenImageUri = sharedUri;
         });
         if (uri != null) {
+            activeIncomingImage = file;
             lastWrittenImageUri = uri;
             lastSeenImageUri = uri;
+            stagedIncomingImages.remove(file);
             try {
-                worker.execute(() -> ClipboardImages.keepOnly(context, file));
+                worker.execute(this::cleanupStaleIncomingImages);
             } catch (RejectedExecutionException ignored) {
                 // Sync stopped concurrently; next receive cleans stale cache files.
             }
         } else {
+            activeIncomingImage = previousActive;
             lastWrittenImageUri = previousWritten;
             lastSeenImageUri = previousSeen;
+            stagedIncomingImages.remove(file);
             ClipboardImages.discard(file);
             tell(TOLD_WRITE, context.getString(R.string.clipboard_sync_write_failed));
+        }
+    }
+
+    private void cleanupStaleIncomingImages() {
+        File dir = new File(context.getCacheDir(), ClipboardImages.DIRECTORY);
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File candidate : files) {
+            // Inverse of placeIncomingImage's write order (activeIncomingImage = file, then staged.remove(file))
+            // so a racing UI placement can never fall through both checks and get deleted.
+            if (!stagedIncomingImages.contains(candidate) && !candidate.equals(activeIncomingImage)) {
+                ClipboardImages.discard(candidate);
+            }
         }
     }
 

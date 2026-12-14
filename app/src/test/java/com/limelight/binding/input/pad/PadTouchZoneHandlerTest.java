@@ -26,6 +26,7 @@ public class PadTouchZoneHandlerTest {
         final Map<Integer, Boolean> mice = new HashMap<>();
         final List<int[]> moves = new ArrayList<>();
         final List<Integer> taps = new ArrayList<>();
+        final List<float[]> stickEvents = new ArrayList<>();
         float lastStickX, lastStickY;
         boolean lastStickRight;
         int keyTransitions;
@@ -56,6 +57,7 @@ public class PadTouchZoneHandlerTest {
             lastStickRight = right;
             lastStickX = x;
             lastStickY = y;
+            stickEvents.add(new float[] {x, y});
         }
     }
 
@@ -236,5 +238,47 @@ public class PadTouchZoneHandlerTest {
         move.move(1, 300f, 360f, 300f, 360f, 210_000_000L, 2f, true);
         assertEquals("Historical sample on MOVE_STICK must be ignored", beforeX, move.stickX(), 0f);
         move.release();
+    }
+
+    @Test
+    public void stationaryDragAimButtonDoesNotSnapLookStickAndHistoricalStickCoalesces() {
+        RecordingSink sink = new RecordingSink();
+        PadTouchZoneHandler.AimForwarder aim = new PadTouchZoneHandler.AimForwarder();
+        aim.setSinks(sink, sink);
+        PadTouchZone lookZone = new PadTouchZone("ls", PadTouchZone.Kind.LOOK_STICK, 0.5f, 0f, 1f, 1f);
+        PadTouchZoneHandler look = new PadTouchZoneHandler(lookZone, new PadHeldInputs(sink), aim, 1);
+        look.setSinks(sink, sink);
+
+        float travel = PadTouchZoneHandler.defaultTravelRadius(800f, 720f, 2f);
+        look.down(0, 900f, 360f, 900f, 360f, 800f, 720f, travel, 100L);
+        look.move(0, 940f, 360f, 940f, 360f, 116_000_000L, 2f, false);
+        look.move(0, 980f, 360f, 980f, 360f, 132_000_000L, 2f, false);
+        float aimedX = sink.lastStickX;
+        assertTrue("LOOK_STICK must be deflected right", aimedX > 0f);
+
+        // Engage stationary dragAim button in slot 2 while finger 1 aims.
+        assertTrue(aim.begin(2, 1400f, 500f));
+        int eventsBefore = sink.stickEvents.size();
+        assertFalse("Zero-delta non-historical move must not emit",
+                aim.move(2, 1400f, 500f, 148_000_000L, 2f, false));
+        assertFalse("Non-finite coordinate must not emit or snap stick",
+                aim.move(2, Float.NaN, 500f, 156_000_000L, 2f, false));
+        assertEquals("Stationary dragAim button must never snap LOOK_STICK to center",
+                eventsBefore, sink.stickEvents.size());
+        assertEquals(aimedX, sink.lastStickX, 0f);
+
+        // Historical non-zero stick samples coalesce and flush on final zero-delta non-historical sample.
+        assertTrue(aim.move(2, 1430f, 500f, 164_000_000L, 2f, true));
+        assertTrue(aim.move(2, 1460f, 500f, 172_000_000L, 2f, true));
+        assertEquals("Historical stick samples wait for non-historical flush", eventsBefore, sink.stickEvents.size());
+        assertTrue("Final same-coord sample flushes coalesced stick motion",
+                aim.move(2, 1460f, 500f, 180_000_000L, 2f, false));
+        assertEquals(eventsBefore + 1, sink.stickEvents.size());
+        assertTrue(sink.lastStickX > 0f);
+
+        // Subsequent zero-delta sample without pending historical motion does not re-emit.
+        assertFalse(aim.move(2, 1460f, 500f, 188_000_000L, 2f, false));
+        assertEquals(eventsBefore + 1, sink.stickEvents.size());
+        aim.cancelAll();
     }
 }

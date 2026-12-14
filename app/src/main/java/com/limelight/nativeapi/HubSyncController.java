@@ -359,6 +359,16 @@ public final class HubSyncController {
         }
     }
 
+    /** Removes any pending capability-deferred triggers registered by {@code clients} on Service destroy. */
+    public static void clearPendingClients(ClientFactory clients) {
+        if (clients == null) return;
+        for (Map.Entry<String, PendingTrigger> entry : AWAITING_CAPS.entrySet()) {
+            if (entry.getValue().clients == clients) {
+                AWAITING_CAPS.remove(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
     /** Removes persisted Hub Sync state and cached capabilities when a PC is deleted or unpaired. */
     public static void forget(Context context, String hostUuid) {
         if (hostUuid == null) return;

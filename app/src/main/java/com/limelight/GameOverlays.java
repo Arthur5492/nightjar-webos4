@@ -29,12 +29,34 @@ final class GameOverlays {
         this.game = game;
     }
 
+    private static final class RawPerfSnapshot {
+        final String video;
+        final String network;
+        final String decode;
+        final CharSequence statisticsText;
+        final CharSequence compactText;
+        final CharSequence microText;
+
+        RawPerfSnapshot(String video, String network, String decode,
+                        CharSequence statisticsText, CharSequence compactText, CharSequence microText) {
+            this.video = video;
+            this.network = network;
+            this.decode = decode;
+            this.statisticsText = statisticsText;
+            this.compactText = compactText;
+            this.microText = microText;
+        }
+    }
+
     private CharSequence debugPerformanceText = "";
     private CharSequence statisticsPerformanceText = "";
     private CharSequence compactPerformanceText = "";
     private CharSequence microPerformanceText = "";
     private PerformanceHudConfig hudConfig = PerformanceHudConfig.defaults();
-    private PerformanceHudConfig.Snapshot latestSnapshot;
+    private volatile PerformanceHudConfig.Snapshot latestSnapshot;
+    private volatile RawPerfSnapshot latestRawPerf;
+    private volatile boolean perfOverlayVisible;
+    private RawPerfSnapshot materializedRawPerf;
     private com.limelight.ui.OverlayDragController dragController;
     // The look last given to the overlay's views (Micro's size, style, HDR contrast, opacity), so a second's update leaves them alone.
     private Boolean styledMicro;
@@ -162,8 +184,10 @@ final class GameOverlays {
             game.performanceOverlayView = game.findViewById(R.id.performanceOverlay);
         }
         if (game.performanceOverlayScroll == null || game.performanceOverlayView == null) {
+            perfOverlayVisible = false;
             return;
         }
+        perfOverlayVisible = game.performanceOverlayScroll.getVisibility() == View.VISIBLE;
         hudConfig = PerformanceHudConfig.load(game);
         applyPassiveFrameRateCategory();
         com.limelight.ui.StreamGlass.dressHud(game.performanceOverlayScroll);
@@ -252,8 +276,12 @@ final class GameOverlays {
             if (localScroll != null) {
                 localScroll.setVisibility(View.GONE);
             }
+            perfOverlayVisible = false;
             styledMicro = null;
             styledOpacity = -1;
+        } else {
+            perfOverlayVisible = game.performanceOverlayScroll != null
+                    && game.performanceOverlayScroll.getVisibility() == View.VISIBLE;
         }
     }
 
@@ -354,12 +382,17 @@ final class GameOverlays {
 
     /** Receives structured live telemetry snapshots for 4-style and per-metric HUD formatting. */
     void onPerfSnapshot(PerformanceHudConfig.Snapshot snapshot) {
-        game.runOnUiThread(() -> {
-            if (!game.connected || game.isFinishing() || game.isDestroyed()) {
-                return;
-            }
-            latestSnapshot = snapshot;
-        });
+        if (!game.connected || game.isFinishing() || game.isDestroyed()) {
+            return;
+        }
+        latestSnapshot = snapshot;
+    }
+
+    void setPerformanceOverlayVisible(boolean visible) {
+        perfOverlayVisible = visible;
+        if (game.performanceOverlayScroll != null) {
+            game.performanceOverlayScroll.setVisibility(visible ? View.VISIBLE : View.GONE);
+        }
     }
 
     void togglePerformanceOverlay() {
@@ -368,7 +401,7 @@ final class GameOverlays {
         }
         game.prefConfig.enablePerfOverlay = !game.prefConfig.enablePerfOverlay;
         boolean visibleNow = game.prefConfig.enablePerfOverlay && !game.isHidingOverlays;
-        game.performanceOverlayScroll.setVisibility(visibleNow ? View.VISIBLE : View.GONE);
+        setPerformanceOverlayVisible(visibleNow);
         if (visibleNow) {
             reapplyCustomOverlayPosition();
             updatePerformanceOverlay();
@@ -381,7 +414,10 @@ final class GameOverlays {
     }
 
     boolean isPerformanceOverlayVisible() {
-        return game.performanceOverlayScroll != null && game.performanceOverlayScroll.getVisibility() == View.VISIBLE;
+        View scroll = game.performanceOverlayScroll;
+        boolean visible = scroll != null && scroll.getVisibility() == View.VISIBLE;
+        perfOverlayVisible = visible;
+        return visible;
     }
 
     boolean isDebugOverlay() {
@@ -540,7 +576,7 @@ final class GameOverlays {
      * that occurred while hidden never leave the HUD stranded off-screen.
      */
     void reapplyCustomOverlayPosition() {
-        if (perfOverlayDirtyWhileHidden && isPerformanceOverlayVisible()) {
+        if ((perfOverlayDirtyWhileHidden || latestRawPerf != materializedRawPerf) && isPerformanceOverlayVisible()) {
             updatePerformanceOverlay();
         }
         if (hudConfig == null || !hudConfig.customPositionEnabled || game.externalPresentation != null) {
@@ -625,6 +661,7 @@ final class GameOverlays {
             return;
         }
         perfOverlayDirtyWhileHidden = false;
+        materializeLatestPerf(false);
         // Micro is Compact's line without its labels: it shows, waits and is described as Compact does.
         boolean micro = PerformanceOverlay.MODE_MICRO.equals(game.overlayMode);
         boolean compact = micro || PerformanceOverlay.MODE_COMPACT.equals(game.overlayMode);
@@ -797,7 +834,7 @@ final class GameOverlays {
                 && !PerformanceOverlay.MODE_MICRO.equals(game.overlayMode)
                 && (hudConfig == null || hudConfig.hasMetric(PerformanceHudConfig.METRIC_HOST_HW));
         if (!game.foreground || !game.connected || game.conn == null || game.isFinishing() || game.isDestroyed() || game.isHidingOverlays ||
-                game.performanceOverlayScroll == null || game.performanceOverlayScroll.getVisibility() != View.VISIBLE ||
+                !isPerformanceOverlayVisible() ||
                 (!modeWantsHw && !customWantsHw)) {
             stopHardwareMetricsPolling();
             return;
@@ -841,6 +878,7 @@ final class GameOverlays {
     }
 
     void copyPerformanceStats() {
+        materializeLatestPerf(true);
         CharSequence text = hardwarePerformanceText(true);
         if (text.length() == 0) {
             game.messages.alert(R.string.overlay_empty, Toast.LENGTH_LONG);
@@ -906,6 +944,7 @@ final class GameOverlays {
     }
 
     String buildStreamDiagnosticsText() {
+        materializeLatestPerf(true);
         com.limelight.nvstream.http.ComputerDetails details = game.conn != null ? game.conn.getHostDetails() : null;
         String pcUuid = details != null ? details.uuid : game.getIntent().getStringExtra(Game.EXTRA_PC_UUID);
         com.limelight.nativeapi.NativeCapabilities caps =
@@ -1012,56 +1051,67 @@ final class GameOverlays {
         if (!game.connected || game.isFinishing() || game.isDestroyed()) {
             return;
         }
-        if (game.prefConfig != null && !game.prefConfig.enablePerfOverlay && !isPerformanceOverlayVisible()) {
+        latestRawPerf = new RawPerfSnapshot(video, network, decode, statisticsText, compactText, microText);
+        boolean visible = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+                ? isPerformanceOverlayVisible()
+                : perfOverlayVisible;
+        if (!visible) {
             perfOverlayDirtyWhileHidden = true;
             return;
         }
-        game.runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (!game.connected || game.isFinishing() || game.isDestroyed()) {
-                    return;
-                }
-                if (!isPerformanceOverlayVisible()) {
-                    perfOverlayDirtyWhileHidden = true;
-                    return;
-                }
-                String displayLine = displayRefreshOverlayLine();
-                String networkText = !game.adaptation.isAdaptiveBitrateEnabled() ? network : network + "\n" +
-                        game.getString(R.string.stream_auto_bitrate_status, game.currentBitrate / 1000.0);
-                if (game.adaptiveQuality != null) {
-                    AdaptiveQualityController.Target quality = game.adaptiveQuality.current();
-                    networkText += "\n" + game.getString(R.string.quality_status,
-                            game.getResources().getStringArray(R.array.adaptive_quality_names)[game.adaptation.qualityMode().ordinal()],
-                            quality.width, quality.height, quality.fps);
-                } else if (game.qualityStatus != null) {
-                    networkText += "\n" + game.qualityStatus;
-                }
-                MicrophoneStatus micStatus = game.conn.getMicrophoneStatus();
-                if (micStatus.label != 0) {
-                    networkText += "\n" + game.getString(micStatus.label);
-                }
-                for (String note : game.messages.notes()) {
-                    if (!note.equals(game.qualityStatus)) networkText += "\n" + note;
-                }
-                networkText += "\n" + game.menuActions.wifiText(game.streamHealth.stallPeriodMs());
-                float[] warpNumbers = new float[MoonBridge.FRAME_WARP_STATUS_NUMBERS];
-                String warpLine = PerformanceOverlay.frameWarpText(game, MoonBridge.frameWarpStatus(warpNumbers),
-                        warpNumbers);
-                debugPerformanceText = PerformanceOverlay.debugText(game,
-                        video + displayLine + (warpLine != null ? "\n" + warpLine : ""), networkText, decode);
-                statisticsPerformanceText = warpLine != null ? TextUtils.concat(statisticsText, "\n", warpLine) :
-                        statisticsText;
-                compactPerformanceText = compactText;
-                microPerformanceText = microText;
-                updatePerformanceOverlay();
+        game.runOnUiThread(() -> {
+            if (!game.connected || game.isFinishing() || game.isDestroyed()) {
+                return;
             }
+            if (!isPerformanceOverlayVisible()) {
+                perfOverlayDirtyWhileHidden = true;
+                return;
+            }
+            updatePerformanceOverlay();
         });
     }
 
+    private void materializeLatestPerf(boolean force) {
+        RawPerfSnapshot snap = latestRawPerf;
+        if (snap == null || (!force && snap == materializedRawPerf)) {
+            return;
+        }
+        String displayLine = displayRefreshOverlayLine();
+        String networkText = !game.adaptation.isAdaptiveBitrateEnabled() ? snap.network : snap.network + "\n" +
+                game.getString(R.string.stream_auto_bitrate_status, game.currentBitrate / 1000.0);
+        if (game.adaptiveQuality != null) {
+            AdaptiveQualityController.Target quality = game.adaptiveQuality.current();
+            networkText += "\n" + game.getString(R.string.quality_status,
+                    game.getResources().getStringArray(R.array.adaptive_quality_names)[game.adaptation.qualityMode().ordinal()],
+                    quality.width, quality.height, quality.fps);
+        } else if (game.qualityStatus != null) {
+            networkText += "\n" + game.qualityStatus;
+        }
+        MicrophoneStatus micStatus = game.conn != null
+                ? game.conn.getMicrophoneStatus() : MicrophoneStatus.OFF;
+        if (micStatus.label != 0) {
+            networkText += "\n" + game.getString(micStatus.label);
+        }
+        for (String note : game.messages.notes()) {
+            if (!note.equals(game.qualityStatus)) networkText += "\n" + note;
+        }
+        networkText += "\n" + game.menuActions.wifiText(game.streamHealth.stallPeriodMs());
+        float[] warpNumbers = new float[MoonBridge.FRAME_WARP_STATUS_NUMBERS];
+        String warpLine = PerformanceOverlay.frameWarpText(game, MoonBridge.frameWarpStatus(warpNumbers),
+                warpNumbers);
+        debugPerformanceText = PerformanceOverlay.debugText(game,
+                snap.video + displayLine + (warpLine != null ? "\n" + warpLine : ""), networkText, snap.decode);
+        statisticsPerformanceText = warpLine != null
+                ? TextUtils.concat(snap.statisticsText, "\n", warpLine) : snap.statisticsText;
+        compactPerformanceText = snap.compactText;
+        microPerformanceText = snap.microText;
+        materializedRawPerf = snap;
+    }
+
     private String displayRefreshOverlayLine() {
-        if (!game.prefConfig.vrr) return "";
-        Display display = game.videoOutput.getVideoDisplay();
+        if (game.prefConfig == null || !game.prefConfig.vrr) return "";
+        Display display = game.videoOutput != null ? game.videoOutput.getVideoDisplay() : null;
+        if (display == null) return "";
         float modeRefreshRate = display.getMode().getRefreshRate();
         return "\n" + game.getString(R.string.perf_overlay_vrr, modeRefreshRate, display.getRefreshRate(),
                 game.useArr ? "ARR" : game.getString(R.string.perf_overlay_vrr_max_hz));
