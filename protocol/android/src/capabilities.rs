@@ -61,6 +61,7 @@ fn feature_key(feature: Feature) -> &'static str {
         Feature::Sleep => "sleep",
         Feature::PcRestart => "pc_restart",
         Feature::PcShutdown => "pc_shutdown",
+        Feature::PcHibernate => "pc_hibernate",
         Feature::HostUpdate => "host_update",
         Feature::PairingApprove => "pairing_approve",
         Feature::AwayWakeRelay => "away_wake_relay",

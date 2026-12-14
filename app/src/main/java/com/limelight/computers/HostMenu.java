@@ -56,6 +56,7 @@ public final class HostMenu {
     public static final int UPDATE_HOST = 24;
     public static final int PAIR_ANOTHER = 25;
     public static final int WEB_UI = 26;
+    public static final int HIBERNATE = 27;
 
     private HostMenu() {
     }
@@ -134,6 +135,20 @@ public final class HostMenu {
             action.setOnClickListener(v -> {
                 sheet.dismiss();
                 onAction.accept(SLEEP);
+            });
+        }
+        SleepEntry hibernate = pcPowerEntry(details, state, HostCapabilities.Feature.PC_HIBERNATE);
+        if (hibernate == SleepEntry.ENABLED || (hibernate == SleepEntry.DISABLED && sleep == SleepEntry.HIDDEN)) {
+            String label = activity.getString(R.string.host_menu_hibernate);
+            MaterialButton action = hibernate == SleepEntry.ENABLED ? sheet.addAction(R.drawable.ic_power, label)
+                    : sheet.addAction(R.drawable.ic_power, label,
+                            activity.getString(R.string.host_feature_reason_sleep_permission));
+            if (hibernate == SleepEntry.DISABLED) {
+                action.setAlpha(DISABLED_ALPHA);
+            }
+            action.setOnClickListener(v -> {
+                sheet.dismiss();
+                onAction.accept(HIBERNATE);
             });
         }
         SleepEntry restart = pcPowerEntry(details, state, HostCapabilities.Feature.PC_RESTART);
@@ -227,8 +242,10 @@ public final class HostMenu {
         if (availability.isSupported()) {
             return SleepEntry.ENABLED;
         }
-        return availability.reason == HostCapabilities.Reason.RESTART_SHUTDOWN_PERMISSION ? SleepEntry.DISABLED
-                : SleepEntry.HIDDEN;
+        HostCapabilities.Reason needed = feature == HostCapabilities.Feature.PC_HIBERNATE
+                ? HostCapabilities.Reason.SLEEP_PERMISSION
+                : HostCapabilities.Reason.RESTART_SHUTDOWN_PERMISSION;
+        return availability.reason == needed ? SleepEntry.DISABLED : SleepEntry.HIDDEN;
     }
 
     /**

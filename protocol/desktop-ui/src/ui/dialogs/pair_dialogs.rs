@@ -57,15 +57,21 @@ impl Launcher {
                     let title = match action {
                         PcPower::Restart => trf("Restart {}?", &[&name]),
                         PcPower::ShutDown => trf("Shut down {}?", &[&name]),
+                        PcPower::Hibernate => trf("Hibernate {}?", &[&name]),
                     };
                     ui.label(RichText::new(title).font(semibold(text::SECTION)));
-                    ui.label(RichText::new(tr("Apps with unsaved work on the PC can block this.")).color(ON_SURFACE_VARIANT));
+                    let subtitle = match action {
+                        PcPower::Hibernate => tr("The PC saves its session to disk and powers off."),
+                        PcPower::Restart | PcPower::ShutDown => tr("Apps with unsaved work on the PC can block this."),
+                    };
+                    ui.label(RichText::new(subtitle).color(ON_SURFACE_VARIANT));
                     // As Sleep PC: the asking line sits left of the buttons and the action button is
                     // there from the start, only off, so nothing moves under the pointer or the
-                    // focus. Shut down keeps a line's room for the PC saying it cannot wake again.
+                    // focus. Shut down and Hibernate keep a line's room for the PC saying it cannot wake again.
                     let waiting = offer.is_none();
-                    let no_wake = action == PcPower::ShutDown && matches!(offer, Some((_, _, false)));
-                    if action == PcPower::ShutDown {
+                    let powers_off = matches!(action, PcPower::ShutDown | PcPower::Hibernate);
+                    let no_wake = powers_off && matches!(offer, Some((_, _, false)));
+                    if powers_off {
                         ui.add_space(space::M);
                         ui.add_visible(no_wake, egui::Label::new(RichText::new(tr("Once off, this PC may only start with its power button.")).color(ERROR)));
                     }
@@ -73,6 +79,7 @@ impl Launcher {
                         let label = match action {
                             PcPower::Restart => en("Restart"),
                             PcPower::ShutDown => en("Shut down"),
+                            PcPower::Hibernate => en("Hibernate"),
                         };
                         let go = ui.add_enabled_ui(!waiting, |ui| primary_button(ui, label)).inner;
                         if let (true, Some((token, at, _))) = (go.clicked(), offer) {

@@ -86,37 +86,29 @@ impl App {
             };
             match stream_window_mode(wanted, handheld::gamescope(), kms::active()) {
                 WindowMode::Fullscreen => {
-                    let mut mode: SDL_DisplayMode = std::mem::zeroed();
                     let id = SDL_GetDisplayForWindow(self.window);
-                    if SDL_GetClosestFullscreenDisplayMode(
-                        id,
+                    let refresh_hz =
+                        fullscreen_refresh_hz(connecting.vrr(), &mode_refresh_rates(id), facts.fps);
+                    sdl::enter_exclusive_fullscreen(
+                        self.window,
                         facts.width,
                         facts.height,
-                        fullscreen_refresh_hz(connecting.vrr(), &mode_refresh_rates(id), facts.fps),
-                        true,
-                        &mut mode,
-                    ) {
-                        SDL_SetWindowFullscreenMode(self.window, &mode);
-                    } else {
-                        SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    }
-                    SDL_SetWindowFullscreen(self.window, true);
+                        refresh_hz,
+                    );
                 }
                 // Own Space is SDL's fullscreen on the desktop's mode, as Borderless: whether that
                 // goes to a Space was decided at start (`sdl::fullscreen_spaces`).
                 WindowMode::Borderless | WindowMode::Space => {
-                    SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    SDL_SetWindowFullscreen(self.window, true);
+                    sdl::set_window_fullscreen(self.window, true);
                 }
                 // The launcher may be fullscreen from its Window setting: a windowed stream
                 // leaves it (not under gamescope, where there is no desktop to be on).
                 WindowMode::Windowed if !handheld::fills_screen() => {
-                    SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    SDL_SetWindowFullscreen(self.window, false);
+                    sdl::set_window_fullscreen(self.window, false);
                 }
                 WindowMode::Windowed => {}
             }
-            SDL_SyncWindow(self.window);
+            sdl::sync_window(self.window);
         }
         self.remember_recent(&connecting);
         // A stream with full chroma: what its PC offered is kept for the next launch there.

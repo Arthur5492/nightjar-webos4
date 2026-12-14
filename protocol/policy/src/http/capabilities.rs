@@ -143,7 +143,9 @@ impl HostCapabilities {
             listed("session.continue_here") && permissions.view && permissions.launch;
         evidence.restart_offered = listed("power.restart");
         evidence.shutdown_offered = listed("power.shutdown");
+        evidence.hibernate_offered = listed("power.hibernate");
         evidence.restart_shutdown_permission = native.files.restart_shutdown;
+        evidence.native_sleep_permission = native.files.sleep;
         evidence.update_offered = listed("update") && permissions.host_control;
         evidence.pairing_offered = listed("pairing.approve");
         evidence.pairing_permission = native.files.pairing_approve || permissions.host_control;

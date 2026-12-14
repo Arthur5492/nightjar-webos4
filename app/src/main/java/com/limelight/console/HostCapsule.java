@@ -162,6 +162,9 @@ final class HostCapsule {
             case HostMenu.SLEEP:
                 actions.sleep(details);
                 break;
+            case HostMenu.HIBERNATE:
+                actions.pcPower(details, NativePcPower.Action.HIBERNATE);
+                break;
             case HostMenu.RESTART:
                 actions.pcPower(details, NativePcPower.Action.RESTART);
                 break;

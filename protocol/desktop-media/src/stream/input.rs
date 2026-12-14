@@ -887,8 +887,7 @@ impl Streaming {
                     unsafe {
                         let fullscreen = SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN != 0;
                         if fullscreen {
-                            SDL_SetWindowFullscreenMode(window, std::ptr::null());
-                            SDL_SetWindowFullscreen(window, false);
+                            crate::sdl::set_window_fullscreen(window, false);
                         } else {
                             let exclusive = self.settings.window_mode
                                 == crate::config::WindowMode::Fullscreen
@@ -896,7 +895,6 @@ impl Streaming {
                                 && !crate::kms::active();
                             if exclusive {
                                 let id = SDL_GetDisplayForWindow(window);
-                                let mut mode: SDL_DisplayMode = std::mem::zeroed();
                                 let refresh_hz = if self.plan.vrr {
                                     let mut count = 0;
                                     let modes = SDL_GetFullscreenDisplayModes(id, &mut count);
@@ -913,23 +911,17 @@ impl Streaming {
                                 } else {
                                     self.facts.fps as f32
                                 };
-                                if SDL_GetClosestFullscreenDisplayMode(
-                                    id,
+                                crate::sdl::enter_exclusive_fullscreen(
+                                    window,
                                     self.facts.width,
                                     self.facts.height,
                                     refresh_hz,
-                                    true,
-                                    &mut mode,
-                                ) {
-                                    SDL_SetWindowFullscreenMode(window, &mode);
-                                } else {
-                                    SDL_SetWindowFullscreenMode(window, std::ptr::null());
-                                }
+                                );
                             } else {
-                                SDL_SetWindowFullscreenMode(window, std::ptr::null());
+                                crate::sdl::set_window_fullscreen(window, true);
                             }
-                            SDL_SetWindowFullscreen(window, true);
                         }
+                        crate::sdl::sync_window(window);
                     }
                     self.raise_all_keys_with_pad_mask(pads.active_mask());
                     return;

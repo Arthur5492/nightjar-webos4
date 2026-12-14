@@ -56,6 +56,7 @@
     "continue_here": "unknown",
     "pc_restart": "unknown",
     "pc_shutdown": "unknown",
+    "pc_hibernate": "unknown",
     "host_update": "unknown",
     "pairing_approve": "unknown",
     "quick_suspend": "unsupported",

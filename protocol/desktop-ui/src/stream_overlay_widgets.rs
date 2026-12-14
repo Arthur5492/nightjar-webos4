@@ -374,6 +374,7 @@ pub struct UsbDeviceView {
     pub usbipd: bool,
     pub can_auto: bool,
     pub auto_on: bool,
+    pub ignored: bool,
     pub opening: bool,
     pub active: Option<(u32, String)>,
 }
@@ -410,6 +411,7 @@ pub enum UsbUiAction {
     AttachUsbipd(String),
     Detach(u32),
     SetAuto(String, bool),
+    SetIgnored(String, bool),
     /// Give back what Nightjar left shared in usbipd-win (Windows asks for administrator rights).
     GiveBackUsbipd,
     /// Remove Nightjar's USB helper and the devices it was allowed (macOS asks for an
@@ -443,10 +445,14 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
     if ui.button(tr("Refresh")).clicked() {
         actions.push(UsbUiAction::Refresh);
     }
+    let visible: Vec<&UsbDeviceView> = view.devices.iter().filter(|d| !d.ignored).collect();
+    let hidden: Vec<&UsbDeviceView> = view.devices.iter().filter(|d| d.ignored).collect();
     if view.devices.is_empty() {
         ui.add(egui::Label::new(egui::RichText::new(tr("No USB devices are plugged in here.")).weak()).wrap());
+    } else if visible.is_empty() {
+        ui.add(egui::Label::new(egui::RichText::new(tr("All plugged-in USB devices are hidden.")).weak()).wrap());
     }
-    for device in &view.devices {
+    for device in visible {
         ui.add_space(6.0);
         ui.add(egui::Label::new(format!("{} ({:04x}:{:04x}, {})", device.name, device.vid, device.pid, device.busid)).wrap());
         ui.horizontal_wrapped(|ui| {
@@ -489,6 +495,13 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
                     }
                 }
             }
+            if ui
+                .button(tr("Hide"))
+                .on_hover_text(tr("Never offer this USB device model for forwarding."))
+                .clicked()
+            {
+                actions.push(UsbUiAction::SetIgnored(device.busid.clone(), true));
+            }
         });
         if let Some(blocked) = &device.blocked_message {
             ui.add(
@@ -500,6 +513,24 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
                 .wrap(),
             );
         }
+    }
+    if !hidden.is_empty() {
+        ui.add_space(8.0);
+        ui.collapsing(trf("Hidden devices ({})", &[&hidden.len()]), |ui| {
+            for device in hidden {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{} ({:04x}:{:04x})", device.name, device.vid, device.pid)).weak(),
+                        )
+                        .wrap(),
+                    );
+                    if ui.button(tr("Show")).clicked() {
+                        actions.push(UsbUiAction::SetIgnored(device.busid.clone(), false));
+                    }
+                });
+            }
+        });
     }
     if usb_leftover_notice(ui, view.usbipd_left, view.usbipd_giving_back) {
         actions.push(UsbUiAction::GiveBackUsbipd);
@@ -718,6 +749,7 @@ mod tests {
                     usbipd: false,
                     can_auto: true,
                     auto_on: false,
+                    ignored: false,
                     opening: false,
                     active: None,
                 },
@@ -730,6 +762,7 @@ mod tests {
                     usbipd: true,
                     can_auto: true,
                     auto_on: true,
+                    ignored: false,
                     opening: false,
                     active: None,
                 },
@@ -742,6 +775,7 @@ mod tests {
                     usbipd: false,
                     can_auto: true,
                     auto_on: false,
+                    ignored: false,
                     opening: false,
                     active: Some((7, "Attached".into())),
                 },

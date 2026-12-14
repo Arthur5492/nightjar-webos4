@@ -458,6 +458,128 @@ fn a_reordered_video_batch_is_drained_before_the_post_loss_freeze() {
 }
 
 #[test]
+fn a_recovery_anchor_arriving_at_the_backstop_does_not_request_another_idr() {
+    use crate::video::tests::{Host, config};
+
+    for kind in [2, 5] {
+        let mut host = Host::new();
+        let mut receiver = VideoReceiver::new(crate::video::VideoConfig {
+            rfi: true,
+            ..config(0x1000)
+        });
+        for packet in host.frame(&[0x5a; 100], 2) {
+            receiver.receive(&packet, 1_000, &mut Vec::new());
+        }
+        receiver.frame_decoded(FrameType::Idr);
+        let shared = VideoShared::new(receiver);
+        let _ = host.frame(&[0x3c; 100], 1); // Frame 2 was lost.
+        let mut staged = StagedChunks::default();
+        feed_calls(&shared, &mut staged, &host.frame(&[0x3c; 100], 1), 2);
+        assert!(shared.reanchor_active.load(Ordering::Acquire));
+        lock(&shared.reanchor).hasten(0);
+
+        let mut packets = host.frame(&[0x5a; 100], kind);
+        // The socket read also holds the start of a larger, still incomplete frame.
+        packets.push(host.frame(&[0x3c; 2000], 1).remove(0));
+        let mut routed = Vec::new();
+        receive_batch(
+            &shared,
+            None,
+            &mut Vec::new(),
+            packets.len(),
+            |i| &packets[i],
+            &mut None,
+            &mut staged,
+            |signals| {
+                if signals.contains(&VideoSignal::FrameSeen { frame: 5 }) {
+                    // The repair must have ended its section before this later datagram.
+                    assert!(routed.contains(&VideoSignal::FrameReceived {
+                        frame: 4,
+                        ltr: false
+                    }));
+                }
+                routed.append(signals);
+            },
+        );
+        assert!(routed.contains(&VideoSignal::FrameSeen { frame: 5 }));
+        assert!(
+            !routed.contains(&VideoSignal::RequestIdr),
+            "{kind}: {routed:?}"
+        );
+        assert!(shared.reanchor_active.load(Ordering::Acquire));
+        let frame = shared.queue.flush().pop().unwrap();
+        assert_eq!(frame.number, 4);
+        assert!(shared.reanchor_admit(&frame));
+        assert!(!shared.reanchor_active.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn another_confirmed_loss_requests_an_idr_without_a_second_backstop_request() {
+    use crate::video::tests::{Host, config};
+    use nightjar_policy::reanchor_gate::REANCHOR_FREEZE_MAX_MS;
+
+    let shared = VideoShared::new(VideoReceiver::new(config(0x1000)));
+    let mut host = Host::new();
+    let mut staged = StagedChunks::default();
+    feed_calls(&shared, &mut staged, &host.frame(&[0x5a; 100], 2), 2);
+    // The first loss, another 17 ms before retry, then one right at the deadline.
+    for remaining_ms in [None, Some(17), Some(0)] {
+        let _ = host.frame(&[0x3c; 100], 1); // A new confirmed gap.
+        let before = now_us() / 1000;
+        if let Some(remaining) = remaining_ms {
+            lock(&shared.reanchor).hasten(before + remaining);
+        }
+        let packets = host.frame(&[0x3c; 100], 1);
+        let mut requests = 0;
+        receive_batch(
+            &shared,
+            None,
+            &mut Vec::new(),
+            packets.len(),
+            |i| &packets[i],
+            &mut None,
+            &mut staged,
+            |signals| {
+                requests += signals
+                    .drain(..)
+                    .filter(|s| matches!(s, VideoSignal::RequestIdr))
+                    .count();
+            },
+        );
+        let after = now_us() / 1000;
+        assert_eq!(requests, 1, "remaining: {remaining_ms:?}");
+        assert!(shared.reanchor_active.load(Ordering::Acquire));
+        // Check a snapshot so the next real packet still uses the session clock.
+        let drops = lock(&shared.stats).frame_drops;
+        let mut gate = lock(&shared.reanchor).clone();
+        assert_eq!(gate.arms(), 1, "one uninterrupted recovery");
+        assert!(!gate.poll(drops, before + REANCHOR_FREEZE_MAX_MS - 1));
+        assert!(gate.poll(drops, after + REANCHOR_FREEZE_MAX_MS));
+    }
+}
+
+#[test]
+fn a_recovery_anchor_rejected_by_the_queue_cannot_cancel_the_backstop() {
+    use crate::video::tests::{Host, config};
+
+    let shared = VideoShared::with_queue_bound(VideoReceiver::new(config(0x1000)), 1);
+    let mut host = Host::new();
+    let mut staged = StagedChunks::default();
+    feed_calls(&shared, &mut staged, &host.frame(&[0x5a; 100], 2), 2);
+    assert_eq!(shared.queue.len(), 1);
+    let _ = host.frame(&[0x3c; 100], 1); // Frame 2 was lost.
+    // The same datagram reveals the gap and completes the IDR that the full queue refuses.
+    feed_calls(&shared, &mut staged, &host.frame(&[0x5a; 100], 2), 2);
+    assert_eq!(shared.counters.queue_overflows.load(Ordering::Relaxed), 1);
+    assert_eq!(shared.queue.len(), 0);
+    assert!(shared.reanchor_active.load(Ordering::Acquire));
+    lock(&shared.reanchor).hasten(0);
+    let drops = lock(&shared.stats).frame_drops;
+    assert!(shared.reanchor_poll(drops, false, None));
+}
+
+#[test]
 fn reanchor_gate_holds_concealed_p_frames_until_idr_or_ltr_recovery_anchor() {
     let shared = VideoShared::new(records(false));
     // Clean stream takes the lock-free path and presents P frames.

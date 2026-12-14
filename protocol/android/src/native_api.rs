@@ -407,11 +407,11 @@ pub fn execute(host: &dyn Host, op: &str, argument: &str) -> String {
         "power.capabilities" => power(host.power_capabilities()),
         "power.sleep" => power(host.sleep(argument)),
         "pc_power" => ok(host.pc_power()),
-        "pc_power.restart" | "pc_power.shutdown" => {
-            let action = if op == "pc_power.restart" {
-                PcPower::Restart
-            } else {
-                PcPower::ShutDown
+        "pc_power.restart" | "pc_power.shutdown" | "pc_power.hibernate" => {
+            let action = match op {
+                "pc_power.restart" => PcPower::Restart,
+                "pc_power.shutdown" => PcPower::ShutDown,
+                _ => PcPower::Hibernate,
             };
             ok(host.power_pc(action, argument).map(|()| json!({})))
         }

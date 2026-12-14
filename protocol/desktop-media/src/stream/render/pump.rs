@@ -160,7 +160,13 @@ impl Streaming {
         } else {
             None
         }
-        .map(|host| crate::usb::Panel::new(session.usb_forwarder(host, || {}), settings.usb_auto.clone()));
+        .map(|host| {
+            crate::usb::Panel::new(
+                session.usb_forwarder(host, || {}),
+                settings.usb_auto.clone(),
+                settings.usb_ignored.clone(),
+            )
+        });
         (usb, usb_refused)
     }
 

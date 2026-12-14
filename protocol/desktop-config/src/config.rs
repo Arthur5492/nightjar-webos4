@@ -240,6 +240,9 @@ pub struct Settings {
     /// The USB devices (vendor:product, `usb::auto_key`) attached to the PC whenever they are
     /// plugged in during a stream; ticked per device in the stream controls. Empty by default.
     pub usb_auto: Vec<String>,
+    /// USB devices (vendor:product, `usb::auto_key`) hidden from the stream controls and never
+    /// offered or auto-forwarded (e.g. built-in cameras or network adapters, nightjar#369).
+    pub usb_ignored: Vec<String>,
     /// Clipboard sync: what is copied here goes on the PC's clipboard and the PC's copies come
     /// here, as text, with a Rubylight PC that allows this device its clipboard (0x5508,
     /// stream/clipboard_sync.rs). Off by default.

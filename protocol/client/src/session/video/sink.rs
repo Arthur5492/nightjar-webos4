@@ -144,29 +144,27 @@ impl VideoSink for Sink<'_> {
     fn frame(&mut self, frame: Frame) -> Result<(), Frame> {
         let key_frame = frame.frame_type == FrameType::Idr;
         let after_invalidation = frame.after_invalidation;
-        if key_frame {
-            self.shared.key_frame.store(true, Ordering::Relaxed);
-        }
-        if key_frame || after_invalidation {
-            self.recovery_anchor = Some((key_frame, after_invalidation));
-        }
-        if let Some(direct) = self.direct.as_deref_mut() {
+        let result = if let Some(direct) = self.direct.as_deref_mut() {
             direct.ready.push(frame);
-            return Ok(());
-        }
-        let result = match self.staged.as_deref_mut() {
-            Some(staged) => {
-                let (dropped, result) = self.shared.queue.offer_behind(staged, frame);
-                self.shared.counters.count_chunks_dropped(dropped);
-                result
-            }
-            None => self.shared.queue.offer(frame),
+            Ok(())
+        } else if let Some(staged) = self.staged.as_deref_mut() {
+            let (dropped, result) = self.shared.queue.offer_behind(staged, frame);
+            self.shared.counters.count_chunks_dropped(dropped);
+            result
+        } else {
+            self.shared.queue.offer(frame)
         };
         if result.is_err() {
             self.shared
                 .counters
                 .queue_overflows
                 .fetch_add(1, Ordering::Relaxed);
+        } else if key_frame || after_invalidation {
+            // A refused frame never reaches the decoder and cannot end recovery.
+            if key_frame {
+                self.shared.key_frame.store(true, Ordering::Relaxed);
+            }
+            self.recovery_anchor = Some((key_frame, after_invalidation));
         }
         result
     }
@@ -180,6 +178,14 @@ impl VideoSink for Sink<'_> {
     }
 
     fn signal(&mut self, signal: VideoSignal) {
+        // A confirmed loss or the depacketizer's 120-frame fallback can request
+        // an IDR just before the 500 ms backstop. Send that request immediately
+        // and give it a full response window before asking again.
+        if matches!(signal, VideoSignal::RequestIdr)
+            && self.shared.reanchor_active.load(Ordering::Acquire)
+        {
+            lock(&self.shared.reanchor).keyframe_requested(now_us() / 1000);
+        }
         self.signals.push(signal);
     }
 

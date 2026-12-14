@@ -169,7 +169,7 @@ impl VideoShared {
         }
         let holding = gate.is_holding();
         let overdue_backstop = want_idr && gate.arms() == prev_arms && holding;
-        drop(gate);
+        // Publish under the lock so a concurrent decoder lift cannot be overwritten.
         self.reanchor_active.store(holding, Ordering::Release);
         overdue_backstop
     }
@@ -421,10 +421,18 @@ fn receive_thread(
                     session.log("Video moved to the roam's new socket");
                     socket = next;
                 }
-                // A direct decoder's held key frame request, due with no frame to carry it.
-                if let Some(direct) = direct.as_mut()
-                    && direct.send_held(&shared, &mut signals)
-                {
+                // A lost recovery frame can be the last video a still desktop sends.
+                // Keep the network backstop running on the existing receive timeout.
+                let decoder_requested = direct
+                    .as_mut()
+                    .is_some_and(|d| d.send_held(&shared, &mut signals));
+                if shared.reanchor_active.load(Ordering::Acquire) {
+                    let drops = lock(&shared.stats).frame_drops;
+                    if shared.reanchor_poll(drops, false, None) && !decoder_requested {
+                        signals.push(VideoSignal::RequestIdr);
+                    }
+                }
+                if !signals.is_empty() {
                     route(&control, &mut signals);
                 }
                 if first_data.is_none() && waiting_since.elapsed() >= FIRST_FRAME_TIMEOUT {
@@ -579,6 +587,7 @@ fn receive_batch_stamped<'b>(
                 || !receiver.config().sunshine();
             let mut section_us = None;
             let mut section_ended = signals.iter().any(ends_section);
+            let mut recovery_anchor = None;
             while !section_ended && next < count {
                 let datagram = datagram_at(next);
                 let arrival = arrival_at(next);
@@ -597,7 +606,7 @@ fn receive_batch_stamped<'b>(
                     recovery_anchor: None,
                 };
                 receiver.receive_in_batch(datagram, now, next == count, &mut sink);
-                let recovery_anchor = sink.recovery_anchor;
+                recovery_anchor = sink.recovery_anchor;
                 let drops_after = receiver.stats().frame_drops;
                 if drops_after != drops_before
                     && shared.reanchor_poll(drops_after, reanchor_disabled, recovery_anchor)
@@ -616,8 +625,11 @@ fn receive_batch_stamped<'b>(
                 }
             }
             let stats = receiver.stats();
+            // Advance an expired deadline, but don't ask for another IDR when this
+            // section handed off a repair. Decoder admission still controls the lift.
             if shared.reanchor_active.load(Ordering::Acquire)
                 && shared.reanchor_poll(stats.frame_drops, reanchor_disabled, None)
+                && recovery_anchor.is_none()
             {
                 signals.push(VideoSignal::RequestIdr);
             }

@@ -743,6 +743,10 @@ pub struct Panel {
     auto: Arc<Mutex<Vec<String>>>,
     /// Set when the user changed `auto`, until the settings are saved.
     auto_changed: bool,
+    /// The devices (by [`auto_key`]) hidden from forwarding and never offered or auto-attached.
+    ignored: Arc<Mutex<Vec<String>>>,
+    /// Set when the user changed `ignored`, until the settings are saved.
+    ignored_changed: bool,
     /// Dropped with the panel, which ends the thread that attaches `auto`'s devices.
     auto_thread: Option<std::sync::mpsc::Sender<()>>,
     /// The devices (by [`auto_key`]) whose password prompt was cancelled: the automatic attach
@@ -807,11 +811,15 @@ fn attach_tracked(forwarder: &Forwarder, owner: u64, (route, by_hand): (Route, b
 
 impl Panel {
     /// `auto`: the devices to attach whenever they are plugged in (the `usb_auto` setting).
-    pub fn new(forwarder: Forwarder, auto: Vec<String>) -> Self {
+    /// `ignored`: the devices hidden from forwarding (the `usb_ignored` setting).
+    pub fn new(forwarder: Forwarder, mut auto: Vec<String>, ignored: Vec<String>) -> Self {
+        auto.retain(|k| !ignored.contains(k));
         let mut panel = Self {
             forwarder: Arc::new(forwarder), local: None, error: None, opening: Arc::default(),
             listing: Arc::new(AtomicBool::new(false)), listed: Arc::default(),
-            auto: Arc::new(Mutex::new(auto)), auto_changed: false, auto_thread: None, quiet: Arc::default(),
+            auto: Arc::new(Mutex::new(auto)), auto_changed: false,
+            ignored: Arc::new(Mutex::new(ignored)), ignored_changed: false,
+            auto_thread: None, quiet: Arc::default(),
             owner: crate::usb_arbitration::Registry::global().owner(), usbipd_left: Arc::default(),
             removing_helper: Arc::default(),
         };
@@ -959,9 +967,16 @@ impl Panel {
         }
     }
 
+    pub fn set_ignored_busid(&mut self, busid: &str, on: bool) {
+        if let Some(device) = self.local().iter().find(|d| d.busid == busid).cloned() {
+            self.set_ignored(&device, on);
+        }
+    }
+
     /// Forwards `local` through usbipd-win, as the user asked (Windows has another driver on it).
     pub fn attach_usbipd_busid(&mut self, busid: &str) {
         if let Some(device) = self.local().iter().find(|d| d.busid == busid).cloned() {
+            if self.is_ignored(&device) { return; }
             self.unhush(&device);
             self.start_attach(&device, Route::Usbipd);
         }
@@ -969,6 +984,7 @@ impl Panel {
 
     /// Attaches `local`, as the user asked: its password may be asked for again.
     pub fn attach(&mut self, local: &Local) {
+        if self.is_ignored(local) { return; }
         self.unhush(local);
         self.start_attach(local, Route::Direct);
     }
@@ -1002,9 +1018,27 @@ impl Panel {
         if !self.opening().try_start(&local.busid) { return; }
         // Opening devices (SetupAPI/libusb string reads, WinUSB handles, usbip-host bind) runs off the drawing thread.
         let busid = local.busid.clone();
-        let (forwarder, opening, quiet, local, owner) = (self.forwarder.clone(), self.opening.clone(), self.quiet.clone(), local.clone(), self.owner);
+        let (forwarder, opening, quiet, ignored, local, owner) = (
+            self.forwarder.clone(),
+            self.opening.clone(),
+            self.quiet.clone(),
+            self.ignored.clone(),
+            local.clone(),
+            self.owner,
+        );
         let spawned = std::thread::Builder::new().name("usb-open".into()).spawn(move || {
-            let _ = attach_tracked(&forwarder, owner, (route, true), &opening, &quiet, &local);
+            let key = auto_key(local.vid, local.pid);
+            if attach_tracked(&forwarder, owner, (route, true), &opening, &quiet, &local)
+                && ignored.lock().unwrap_or_else(PoisonError::into_inner).contains(&key)
+            {
+                for active in forwarder
+                    .list()
+                    .into_iter()
+                    .filter(|a| a.is_active() && auto_key(a.vid, a.pid) == key)
+                {
+                    let _ = forwarder.detach(active.request_id);
+                }
+            }
         });
         if let Err(e) = spawned {
             self.opening().finish(&busid);

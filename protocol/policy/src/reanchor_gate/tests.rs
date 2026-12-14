@@ -314,6 +314,30 @@ fn continuous_drops_while_awaiting_still_trigger_overdue_backstop() {
 }
 
 #[test]
+fn an_external_keyframe_request_moves_only_the_retry_deadline() {
+    let mut g = ReanchorGate::new(0);
+    g.keyframe_requested(T);
+    assert!(!g.is_holding());
+    assert_eq!(g.arms(), 0);
+
+    assert!(g.poll(1, T));
+    let request = T + REANCHOR_FREEZE_MAX_MS - 17;
+    g.keyframe_requested(request);
+    assert!(!g.poll(1, request + REANCHOR_FREEZE_MAX_MS - 1));
+    let retry = request + REANCHOR_FREEZE_MAX_MS;
+    assert!(g.poll(1, retry));
+    assert_eq!(g.arms(), 1);
+
+    // A repair in progress keeps both its mark and its longer deadline.
+    assert_eq!(g.on_decoded(POINT, false, retry), GateVerdict::Hold);
+    g.keyframe_requested(retry + 10);
+    let close = retry + RECOVERY_MARK_PATIENCE_MS - 1;
+    assert!(!g.poll(1, close));
+    assert_eq!(g.on_decoded(CLOSE, false, close), GateVerdict::Present);
+    assert_eq!(g.arms(), 1);
+}
+
+#[test]
 fn a_live_mark_stream_pushes_the_deadline_out() {
     let mut g = ReanchorGate::new(0);
     g.arm(T);

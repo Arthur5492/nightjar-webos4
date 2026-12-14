@@ -22,6 +22,7 @@ pub enum HostOption {
     PairOtp,
     Wake,
     Sleep,
+    HibernatePc,
     RestartPc,
     ShutDownPc,
     UpdateHost,
@@ -47,6 +48,7 @@ impl HostOption {
             Self::PairOtp => Icon::Key,
             Self::Wake => Icon::Power,
             Self::Sleep => Icon::Moon,
+            Self::HibernatePc => Icon::Moon,
             Self::RestartPc => Icon::Refresh,
             Self::ShutDownPc => Icon::Power,
             Self::UpdateHost => Icon::Gear,
@@ -77,6 +79,7 @@ impl HostOption {
             Self::PairOtp => en("Pair with one-time PIN"),
             Self::Wake => en("Wake up"),
             Self::Sleep => en("Sleep PC"),
+            Self::HibernatePc => en("Hibernate PC"),
             Self::RestartPc => en("Restart PC"),
             Self::ShutDownPc => en("Shut down PC"),
             Self::UpdateHost => en("Update the PC’s streaming app"),
@@ -118,6 +121,9 @@ pub fn host_options(host: &Host) -> Vec<HostOption> {
     // Only where the PC offers it; listed but not selectable when it does not allow this device.
     if host.sleep_option().is_some() {
         options.push(HostOption::Sleep);
+    }
+    if host.pc_power_option(PcPower::Hibernate).is_some_and(|o| o.is_ok() || host.sleep_option().is_none()) {
+        options.push(HostOption::HibernatePc);
     }
     if host.pc_power_option(PcPower::Restart).is_some() {
         options.push(HostOption::RestartPc);
@@ -397,8 +403,12 @@ impl Launcher {
                     return Some(Dialog::ConfirmSleep { host: id, ask, name, offer: None });
                 }
             }
-            HostOption::RestartPc | HostOption::ShutDownPc => {
-                let action = if option == HostOption::RestartPc { PcPower::Restart } else { PcPower::ShutDown };
+            HostOption::HibernatePc | HostOption::RestartPc | HostOption::ShutDownPc => {
+                let action = match option {
+                    HostOption::HibernatePc => PcPower::Hibernate,
+                    HostOption::RestartPc => PcPower::Restart,
+                    _ => PcPower::ShutDown,
+                };
                 if host.pc_power_option(action) == Some(Ok(())) {
                     self.sleep_asks += 1;
                     let ask = self.sleep_asks;
@@ -539,11 +549,14 @@ impl Launcher {
             }
             (Ok(PcPowerStep::Accepted), PcPower::Restart) => self.sleep_toast(host, trf("{} is restarting", &[&name])),
             (Ok(PcPowerStep::Accepted), PcPower::ShutDown) => self.sleep_toast(host, trf("{} is shutting down", &[&name])),
+            (Ok(PcPowerStep::Accepted), PcPower::Hibernate) => self.sleep_toast(host, trf("{} is hibernating", &[&name])),
             // The PC may still go down: no failure's title.
             (Ok(PcPowerStep::Unconfirmed(said)), PcPower::Restart) => self.sleep_message(host, trf("{} may still restart", &[&name]), said),
             (Ok(PcPowerStep::Unconfirmed(said)), PcPower::ShutDown) => self.sleep_message(host, trf("{} may still shut down", &[&name]), said),
+            (Ok(PcPowerStep::Unconfirmed(said)), PcPower::Hibernate) => self.sleep_message(host, trf("{} may still hibernate", &[&name]), said),
             (Err(e), PcPower::Restart) => self.sleep_message(host, trf("Could not restart {}", &[&name]), e),
             (Err(e), PcPower::ShutDown) => self.sleep_message(host, trf("Could not shut down {}", &[&name]), e),
+            (Err(e), PcPower::Hibernate) => self.sleep_message(host, trf("Could not hibernate {}", &[&name]), e),
         }
     }
 

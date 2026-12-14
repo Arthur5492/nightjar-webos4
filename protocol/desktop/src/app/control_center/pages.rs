@@ -728,6 +728,7 @@ fn show_usb_section(ui: &mut egui::Ui, panel: &mut usb::Panel) {
             usbipd: d.usbipd.available(),
             can_auto: d.can_auto(panel.is_auto(d)),
             auto_on: panel.is_auto(d),
+            ignored: panel.is_ignored(d),
             opening: panel.is_opening(d),
             active: panel.active(d).map(|a| (a.request_id, usb::phase_label(&a.phase))),
         })
@@ -769,6 +770,7 @@ fn show_usb_section(ui: &mut egui::Ui, panel: &mut usb::Panel) {
             UsbUiAction::AttachUsbipd(busid) => panel.attach_usbipd_busid(&busid),
             UsbUiAction::Detach(id) => panel.detach(id),
             UsbUiAction::SetAuto(busid, on) => panel.set_auto_busid(&busid, on),
+            UsbUiAction::SetIgnored(busid, on) => panel.set_ignored_busid(&busid, on),
             UsbUiAction::GiveBackUsbipd => panel.give_back_usbipd(),
             UsbUiAction::RemoveHelper => panel.remove_helper(),
         }
