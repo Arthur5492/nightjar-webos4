@@ -284,6 +284,7 @@ pub(crate) mod wayland {
     use std::collections::VecDeque;
     use std::ffi::{c_char, c_int, c_void, CStr};
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use sdl3_sys::everything::*;
 
@@ -454,7 +455,7 @@ pub(crate) mod wayland {
     /// Non-blocking `wl_display.sync` fence whose `done` callback marks asynchronous setup steps.
     pub(crate) struct SyncFence {
         proxy: *mut Proxy,
-        done: Box<bool>,
+        done: *mut AtomicBool,
     }
 
     impl SyncFence {
@@ -482,18 +483,19 @@ pub(crate) mod wayland {
                 if proxy.is_null() {
                     return None;
                 }
-                let mut done = Box::new(false);
+                let done = Box::into_raw(Box::new(AtomicBool::new(false)));
                 (api.add_listener)(
                     proxy,
                     CALLBACK_LISTENER.0.as_ptr().cast(),
-                    (&mut *done as *mut bool).cast(),
+                    done.cast(),
                 );
                 Some(Self { proxy, done })
             }
         }
 
         pub(crate) fn is_done(&self) -> bool {
-            *self.done
+            // SAFETY: `self.done` stays live until `SyncFence` drops after `destroy` tears down `proxy`.
+            unsafe { (*self.done).load(Ordering::Acquire) }
         }
 
         /// Destroys the callback proxy.
@@ -502,6 +504,14 @@ pub(crate) mod wayland {
         /// `self` was created against `api` and has not been destroyed yet.
         pub(crate) unsafe fn destroy(self, api: &Api) {
             unsafe { (api.destroy)(self.proxy) };
+        }
+    }
+
+    impl Drop for SyncFence {
+        fn drop(&mut self) {
+            // SAFETY: `self.done` was allocated with `Box::into_raw` in `issue` and is freed
+            // once here after `destroy` tears down `self.proxy`.
+            unsafe { drop(Box::from_raw(self.done)) };
         }
     }
 
@@ -574,8 +584,8 @@ pub(crate) mod wayland {
     }
 
     unsafe extern "C" fn sync_done(data: *mut c_void, _callback: *mut Proxy, _serial: u32) {
-        // SAFETY: `data` points to `SyncFence::done`, alive while the proxy is active.
-        unsafe { *data.cast::<bool>() = true };
+        // SAFETY: `data` points to `SyncFence::done`, alive until `SyncFence` drops after `proxy` is destroyed.
+        unsafe { (*data.cast::<AtomicBool>()).store(true, Ordering::Release) };
     }
 
     type GlobalFn = unsafe extern "C" fn(*mut c_void, *mut Proxy, u32, *const c_char, u32);
@@ -863,15 +873,7 @@ pub(crate) mod wayland {
         }
 
         #[cfg(test)]
-        pub(super) fn test_ready_with_presented(
-            frame: u32,
-            ready_us: u64,
-            requested_us: u64,
-            requested_ns: u64,
-            presented_ns: Option<u64>,
-            refresh_ns: u32,
-            flags: u32,
-        ) -> Self {
+        pub(super) fn test_stub_api() -> Api {
             unsafe extern "C" fn noop_marshal(_: *mut Proxy, _: u32, _: *const Interface, _: u32, _: u32) -> *mut Proxy { null_mut() }
             unsafe extern "C" fn noop_add_listener(_: *mut Proxy, _: *const c_void, _: *mut c_void) -> c_int { 0 }
             unsafe extern "C" fn noop_destroy(_: *mut Proxy) {}
@@ -888,14 +890,14 @@ pub(crate) mod wayland {
             unsafe extern "C" fn noop_flush(_: *mut c_void) -> c_int { 0 }
             unsafe extern "C" fn noop_get_fd(_: *mut c_void) -> c_int { -1 }
 
-            // SAFETY: test-only stub pointer, never invoked while `setup == Ready` and `globals.presentation.is_null()`.
+            // SAFETY: test-only stub pointer matching C variadic `MarshalFlags` signature.
             let marshal_flags: MarshalFlags = unsafe {
                 std::mem::transmute::<
                     unsafe extern "C" fn(*mut Proxy, u32, *const Interface, u32, u32) -> *mut Proxy,
                     MarshalFlags,
                 >(noop_marshal)
             };
-            let api = Box::new(Api {
+            Api {
                 marshal_flags,
                 add_listener: noop_add_listener,
                 destroy: noop_destroy,
@@ -914,7 +916,20 @@ pub(crate) mod wayland {
                 get_fd: noop_get_fd,
                 registry_interface: null(),
                 _library: None,
-            });
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn test_ready_with_presented(
+            frame: u32,
+            ready_us: u64,
+            requested_us: u64,
+            requested_ns: u64,
+            presented_ns: Option<u64>,
+            refresh_ns: u32,
+            flags: u32,
+        ) -> Self {
+            let api = Box::new(Self::test_stub_api());
             let slot = 0;
             let free: Vec<usize> = (1..MAX_PENDING).rev().collect();
             let mut slots = vec![
@@ -1109,5 +1124,77 @@ mod tests {
         assert_eq!(glass.last_refresh_ns, Some(16_666_667));
         assert!(glass.stats.line().contains("over 1 presents"), "{}", glass.stats.line());
         assert!(glass.poll(10_100).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sync_fence_survives_moves_before_callback_and_destroy() {
+        use std::ffi::{c_int, c_void};
+        use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+        static LISTENER_FN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+        static LISTENER_DATA: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+        static DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static DUMMY_PROXY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+        unsafe extern "C" fn stub_create_wrapper(_: *mut c_void) -> *mut c_void {
+            (&raw const DUMMY_PROXY).cast_mut().cast()
+        }
+        unsafe extern "C" fn stub_marshal(
+            _: *mut wayland::Proxy,
+            _: u32,
+            _: *const wayland::Interface,
+            _: u32,
+            _: u32,
+        ) -> *mut wayland::Proxy {
+            (&raw const DUMMY_PROXY).cast_mut().cast()
+        }
+        unsafe extern "C" fn stub_add_listener(
+            _: *mut wayland::Proxy,
+            listener: *const c_void,
+            data: *mut c_void,
+        ) -> c_int {
+            LISTENER_FN.store(listener.cast_mut(), Ordering::SeqCst);
+            LISTENER_DATA.store(data, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_destroy(_: *mut wayland::Proxy) {
+            DESTROY_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let mut api = wayland::Feedback::test_stub_api();
+        api.create_wrapper = stub_create_wrapper;
+        // SAFETY: stub signature matches variadic `MarshalFlags` when no extra args are read.
+        api.marshal_flags = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(
+                    *mut wayland::Proxy,
+                    u32,
+                    *const wayland::Interface,
+                    u32,
+                    u32,
+                ) -> *mut wayland::Proxy,
+                wayland::MarshalFlags,
+            >(stub_marshal)
+        };
+        api.add_listener = stub_add_listener;
+        api.destroy = stub_destroy;
+
+        let fence =
+            unsafe { wayland::SyncFence::issue(&api, std::ptr::null_mut(), std::ptr::null_mut()) }
+                .expect("stub SyncFence::issue");
+        // Move the fence through a heap slot (the pattern that retagged `Box<bool>`).
+        let mut slot = Vec::from([fence]);
+        let moved = slot.pop().expect("moved SyncFence");
+        assert!(!moved.is_done());
+        let data = LISTENER_DATA.load(Ordering::SeqCst);
+        let listener = LISTENER_FN.load(Ordering::SeqCst)
+            as *const unsafe extern "C" fn(*mut c_void, *mut wayland::Proxy, u32);
+        unsafe {
+            (*listener)(data, (&raw const DUMMY_PROXY).cast_mut().cast(), 1);
+        }
+        assert!(moved.is_done());
+        unsafe { moved.destroy(&api) };
+        assert_eq!(DESTROY_CALLS.load(Ordering::SeqCst), 1);
     }
 }

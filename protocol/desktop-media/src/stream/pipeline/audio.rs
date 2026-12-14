@@ -148,7 +148,8 @@ impl AudioDecoder {
                 }
                 prev_frame.copy_from_slice(&scratch[(in_frames - 1) * ch..in_frames * ch]);
                 *has_prev = true;
-                *phase -= in_frames as f64;
+                // Clamp on early output truncation so the next packet never extrapolates with frac < 0.
+                *phase = (*phase - in_frames as f64).max(-1.0);
                 if out_frame == 0 && max_out_frames > 0 {
                     pcm[..ch].copy_from_slice(&prev_frame[..ch]);
                     out_frame = 1;
@@ -931,5 +932,38 @@ mod drop_tests {
                 "{src_rate} Hz resampled {total_out_frames} vs expected ~{expected}"
             );
         }
+    }
+
+    #[test]
+    fn resampler_phase_stays_clamped_after_output_truncation() {
+        let mut decoder = AudioDecoder::Pcm { channels: 1 }.with_target_rate(96_000, 48_000);
+        // 100 s16le frames at +0.5 (16384 = 0x4000), fed into a 10-frame buffer to force early truncation.
+        let pkt: Vec<u8> = std::iter::repeat_n([0x00u8, 0x40], 100).flatten().collect();
+        let mut tiny_out = [0.0f32; 10];
+        assert_eq!(decoder.decode(Some(&pkt), &mut tiny_out), 10);
+        if let AudioDecoder::Resample { phase, .. } = &decoder {
+            assert!(
+                *phase >= -1.0,
+                "phase must never fall below -1.0, got {phase}"
+            );
+        }
+        // Next packet steps from 0.25 to 0.75: if phase were < -1.0, interpolation would extrapolate
+        // well outside [0.25, 0.75].
+        let next_pkt: Vec<u8> = (0..100)
+            .flat_map(|i| {
+                let sample = if i == 0 { 8192i16 } else { 24576i16 };
+                sample.to_le_bytes()
+            })
+            .collect();
+        let mut full_out = [0.0f32; 128];
+        let frames = decoder.decode(Some(&next_pkt), &mut full_out) as usize;
+        assert!(frames > 0);
+        assert!(
+            full_out[..frames]
+                .iter()
+                .all(|&s| (0.24..=0.76).contains(&s)),
+            "truncated resampler phase extrapolated out of bounds: {:?}",
+            &full_out[..frames.min(8)]
+        );
     }
 }

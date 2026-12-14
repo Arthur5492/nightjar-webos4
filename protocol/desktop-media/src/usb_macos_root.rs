@@ -266,7 +266,7 @@ fn prompt_failure(code: Option<i32>, stderr: &str) -> String {
 fn prompted(line: &str, text: &str, wanted: &dyn Fn() -> bool) -> Result<(), String> {
     // Another device's prompt may have outlived this stream.
     if !wanted() { return Err(tr("The stream ended.").to_owned()); }
-    answered_inner(ask(line, text), wanted, None)
+    answered(ask(line, text), wanted)
 }
 
 fn prompted_staged(staged: &mut Staged, line: &str, text: &str, wanted: &dyn Fn() -> bool) -> Result<(), String> {

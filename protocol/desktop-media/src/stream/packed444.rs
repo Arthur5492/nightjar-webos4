@@ -584,12 +584,16 @@ impl Reconstruction {
             // Avoid a redundant pre-upload SDL_FlushRenderer here (fill() flushes after drawing)
             // and lock CVPixelBuffer planes directly before falling back to frame.map_to_memory().
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            let (vt_lock, mapped) = if frame.info().kind == media::FRAME_VIDEOTOOLBOX {
-                let pb = frame
-                    .raw_ptr()
-                    .map(|raw| (*raw).data[3].cast::<std::ffi::c_void>())
-                    .filter(|p| !p.is_null());
-                let locked = pb.and_then(|p| super::macos_vt::native::lock_vt444_planes(p));
+            let (vt_lock, mapped_frame) = if frame.info().kind == media::FRAME_VIDEOTOOLBOX {
+                let pb = match frame.raw_ptr() {
+                    Some(raw) => (*raw).data[3].cast::<std::ffi::c_void>(),
+                    None => ptr::null_mut(),
+                };
+                let locked = if pb.is_null() {
+                    None
+                } else {
+                    super::macos_vt::native::lock_vt444_planes(pb)
+                };
                 if locked.is_some() {
                     (locked, None)
                 } else {
@@ -605,10 +609,10 @@ impl Reconstruction {
             let (info, plane_ptrs, plane_strides) = if let Some(ref locked) = vt_lock {
                 (
                     frame.info(),
-                    [locked.plane0.cast::<u8>().cast_const(), locked.plane1.cast::<u8>().cast_const()],
+                    [locked.plane0.cast_const(), locked.plane1.cast_const()],
                     locked.row_bytes,
                 )
-            } else if let Some(ref mem) = mapped {
+            } else if let Some(ref mem) = mapped_frame {
                 let m = mem.info();
                 if !matches!(m.kind, media::FRAME_NV12 | media::FRAME_P010) {
                     return false;

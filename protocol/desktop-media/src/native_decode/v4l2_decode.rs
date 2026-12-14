@@ -26,14 +26,12 @@
 //! session: dropping it streams off both queues, as the driver drops it at stream end.
 //!
 //! A capture-format change mid-stream (resolution or bit depth moving after open) is not
-//! rebuilt under leased pictures and not hidden: this module subscribes to no events, but
-//! every dequeue first compares a `VIDIOC_G_FMT` capture read (size, pixelformat, plane
-//! count and per-plane stride/size) with the format latched at open, and a failed read
-//! fails the dequeue (poll also wakes on `POLLPRI`, where source-change events arrive); a
-//! mismatch is [`V4l2DecodeError::SourceChanged`], and a capture buffer the driver flags
-//! in error fails
-//! the dequeue likewise. The caller refuses the rung visibly (sticky FFmpeg fallback)
-//! instead of decoding garbage or reinitialising silently.
+//! rebuilt under leased pictures and not hidden: the session subscribes to
+//! `V4L2_EVENT_SOURCE_CHANGE` (`POLLPRI`), falls back to re-probing `VIDIOC_G_FMT` on
+//! `EPIPE` / empty `V4L2_BUF_FLAG_LAST` capture dequeues when events are unsubscribed, and
+//! fails with [`V4l2DecodeError::SourceChanged`] on mismatch (and a capture buffer flagged
+//! `V4L2_BUF_FLAG_ERROR` fails the dequeue likewise). The caller refuses the rung visibly
+//! (sticky FFmpeg fallback) instead of decoding garbage or reinitialising silently.
 //!
 //! The pure mapping and queue-accounting parts (fourccs, profile/level control values, capture
 //! buffer counts, DMA-BUF layer layout, [`CaptureLedger`]) are unconditional so they test on any
@@ -77,6 +75,19 @@ pub const DRM_FORMAT_R8: u32 = fourcc(b"R8  ");
 pub const DRM_FORMAT_GR88: u32 = fourcc(b"GR88");
 pub const DRM_FORMAT_R16: u32 = fourcc(b"R16 ");
 pub const DRM_FORMAT_GR32: u32 = fourcc(b"GR32");
+
+/// `V4L2_BUF_FLAG_ERROR` / `V4L2_BUF_FLAG_LAST` (`linux/videodev2.h`).
+pub const BUF_FLAG_ERROR: u32 = 0x0000_0040;
+pub const BUF_FLAG_LAST: u32 = 0x0010_0000;
+
+/// Whether a dequeued capture buffer is an empty `V4L2_BUF_FLAG_LAST` marker
+/// (signals dynamic resolution / source change before `-EPIPE` when events are unsubscribed).
+pub fn is_empty_last_capture_buffer(
+    flags: u32,
+    planes_bytesused: impl IntoIterator<Item = u32>,
+) -> bool {
+    flags & BUF_FLAG_LAST != 0 && planes_bytesused.into_iter().all(|bytes| bytes == 0)
+}
 
 /// OUTPUT queue depth requested at open. The driver may grant fewer; the granted count rules.
 pub const OUTPUT_BUFFERS_REQUESTED: u32 = 8;
@@ -1429,6 +1440,13 @@ mod linux {
             unsafe { ioctl(self.fd(), VIDIOC_QUERYBUF, &mut buffer, op) }
         }
 
+        fn requeue_unleased_capture(&self, state: &mut State, index: u32) {
+            if state.ledger.mark_leased(index).is_ok() {
+                let _ = state.ledger.release(index);
+                let _ = self.qbuf_capture(state, index);
+            }
+        }
+
         fn qbuf_capture(&self, state: &mut State, index: u32) -> Result<()> {
             let planes = &mut state.capture_planes[index as usize];
             for (plane, (offset, length)) in planes.iter_mut().zip(
@@ -2202,15 +2220,11 @@ mod linux {
                     return Err(V4l2DecodeError::PipelineFull);
                 }
 
-                if pfd.revents & libc::POLLPRI != 0 {
-                    let check_fmt = if self.inner.source_change_subscribed {
-                        self.inner.drain_source_change_events()?
-                    } else {
-                        true
-                    };
-                    if check_fmt {
-                        self.inner.check_capture_format()?;
-                    }
+                if pfd.revents & libc::POLLPRI != 0
+                    && self.inner.source_change_subscribed
+                    && self.inner.drain_source_change_events()?
+                {
+                    self.inner.check_capture_format()?;
                 }
 
                 if pfd.revents & libc::POLLIN == 0 {
@@ -2244,6 +2258,10 @@ mod linux {
                         }
                         continue;
                     }
+                    Err(V4l2DecodeError::Io(code, _)) if code == libc::EPIPE => {
+                        self.inner.check_capture_format()?;
+                        return Err(V4l2DecodeError::Io(code, "VIDIOC_DQBUF capture"));
+                    }
                     Err(error) => return Err(error),
                 }
                 let index = buffer.index;
@@ -2270,12 +2288,21 @@ mod linux {
                         "capture buffer index out of range",
                     ));
                 }
-                if buffer.flags & 0x40 != 0 {
+                if buffer.flags & BUF_FLAG_ERROR != 0 {
                     // V4L2_BUF_FLAG_ERROR: hand the buffer straight back and fail visibly.
-                    let _ = state.ledger.mark_leased(index);
-                    let _ = state.ledger.release(index);
-                    let _ = self.inner.qbuf_capture(&mut state, index);
+                    self.inner.requeue_unleased_capture(&mut state, index);
                     return Err(V4l2DecodeError::Io(libc::EIO, "capture buffer error flag"));
+                }
+                if is_empty_last_capture_buffer(
+                    buffer.flags,
+                    planes.iter().map(|plane| plane.bytesused),
+                ) {
+                    self.inner.requeue_unleased_capture(&mut state, index);
+                    self.inner.check_capture_format()?;
+                    if timeout_ms == 0 {
+                        return Err(V4l2DecodeError::Timeout);
+                    }
+                    continue;
                 }
                 if state.ledger.mark_leased(index).is_err() {
                     // The buffer was DQBUF'd out of the driver but the ledger refused the
@@ -3033,5 +3060,13 @@ mod tests {
         assert_eq!(remaining_poll_ms(Some(deadline), deadline, 50), None);
         assert_eq!(remaining_poll_ms(None, now, 0), Some(0));
         assert_eq!(remaining_poll_ms(None, now, -1), Some(-1));
+    }
+
+    #[test]
+    fn empty_last_capture_buffer_requires_last_flag_and_zero_bytesused() {
+        assert!(is_empty_last_capture_buffer(BUF_FLAG_LAST, [0, 0]));
+        assert!(!is_empty_last_capture_buffer(BUF_FLAG_LAST, [4096, 2048]));
+        assert!(!is_empty_last_capture_buffer(BUF_FLAG_LAST, [0, 1]));
+        assert!(!is_empty_last_capture_buffer(0, [0, 0]));
     }
 }

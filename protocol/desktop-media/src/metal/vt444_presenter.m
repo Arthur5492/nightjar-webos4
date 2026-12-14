@@ -37,11 +37,10 @@
 
 @implementation NJVt444Presenter
 - (void)dealloc {
+    // Evicted presenters are drained on the render thread before release; never wait on
+    // command buffers here because ARC may run `dealloc` on Metal's serial completion queue.
     for (int i = 0; i < NJ_RING; i++) {
-        if (inFlight[i]) {
-            [inFlight[i] waitUntilCompleted];
-            inFlight[i] = nil;
-        }
+        inFlight[i] = nil;
         targets[i] = nil;
         if (ring[i]) {
             CFRelease(ring[i]);
@@ -84,56 +83,62 @@ static NSMutableDictionary<NSNumber *, NJVt444Presenter *> *nj_vt444_contexts(vo
     return contexts;
 }
 
+static void nj_vt444_drain(NJVt444Presenter *s) {
+    if (!s) return;
+    for (int i = 0; i < NJ_RING; i++) {
+        id<MTLCommandBuffer> cb = s->inFlight[i];
+        s->inFlight[i] = nil;
+        if (cb) {
+            [cb waitUntilCompleted];
+        }
+    }
+}
+
 static void nj_vt444_evict(NJVt444Presenter *failed) {
     if (!failed || !failed.device) return;
     NSMutableDictionary<NSNumber *, NJVt444Presenter *> *contexts = nj_vt444_contexts();
     NSNumber *key = @(failed.device.registryID);
+    NJVt444Presenter *evicted = nil;
     [nj_vt444_lock lock];
     if (contexts[key] == failed) {
+        evicted = contexts[key];
         [contexts removeObjectForKey:key];
     }
     [nj_vt444_lock unlock];
+    nj_vt444_drain(evicted);
 }
 
-// The context of `device`, made on first use (evicting any previously faulted entry and
-// replacing its queue, behind its in-flight commands, when SDL offers its shared queue later).
+// The context of `device`, made on first use (evicting and draining outside the lock any
+// previously faulted entry or entry whose queue is replaced when SDL offers a different shared queue).
 // Nil when the device has no conversion pipeline or texture cache.
 static NJVt444Presenter *nj_vt444_context_for(id<MTLDevice> device, id<MTLCommandQueue> sharedQueue) {
     if (!device) return nil;
     NSMutableDictionary<NSNumber *, NJVt444Presenter *> *contexts = nj_vt444_contexts();
     NSNumber *key = @(device.registryID);
+    NJVt444Presenter *evicted = nil;
     [nj_vt444_lock lock];
     NJVt444Presenter *ctx = contexts[key];
-    if (ctx && atomic_load(&ctx->gpuError)) {
+    if (ctx && (atomic_load(&ctx->gpuError) || (sharedQueue && ctx.queue != sharedQueue))) {
+        evicted = ctx;
         [contexts removeObjectForKey:key];
         ctx = nil;
     }
     if (!ctx) {
-        ctx = [NJVt444Presenter new];
-        ctx.device = device;
-        ctx.queue = sharedQueue ?: [device newCommandQueue];
-        ctx->sharedQueue = sharedQueue != nil;
-        atomic_init(&ctx->gpuError, false);
-        ctx.convert = nj_vt444_pipeline(device);
+        NJVt444Presenter *made = [NJVt444Presenter new];
+        made.device = device;
+        made.queue = sharedQueue ?: [device newCommandQueue];
+        made->sharedQueue = sharedQueue != nil;
+        atomic_init(&made->gpuError, false);
+        made.convert = nj_vt444_pipeline(device);
         CVMetalTextureCacheRef cache = NULL;
-        if (ctx.convert && CVMetalTextureCacheCreate(NULL, NULL, device, NULL, &cache) == kCVReturnSuccess) {
-            ctx.cache = cache;
-        } else {
-            ctx = nil;
+        if (made.convert && CVMetalTextureCacheCreate(NULL, NULL, device, NULL, &cache) == kCVReturnSuccess) {
+            made.cache = cache;
+            contexts[key] = made;
+            ctx = made;
         }
-        if (ctx) contexts[key] = ctx;
-    } else if (sharedQueue && ctx.queue != sharedQueue) {
-        for (int i = 0; i < NJ_RING; i++) {
-            if (ctx->inFlight[i]) {
-                [ctx->inFlight[i] waitUntilCompleted];
-                ctx->inFlight[i] = nil;
-            }
-        }
-        ctx.queue = sharedQueue;
-        ctx->sharedQueue = YES;
-        atomic_store(&ctx->gpuError, false);
     }
     [nj_vt444_lock unlock];
+    nj_vt444_drain(evicted);
     return ctx;
 }
 
@@ -191,11 +196,8 @@ int nj_vt444_draw(void *metal_layer, void *shared_queue, void *pixel_buffer, con
         }
         // A new size retires the ring behind its queued conversions.
         if ((s->outWidth != 0 || s->outHeight != 0) && (s->outWidth != width || s->outHeight != height)) {
+            nj_vt444_drain(s);
             for (int i = 0; i < NJ_RING; i++) {
-                if (s->inFlight[i]) {
-                    [s->inFlight[i] waitUntilCompleted];
-                    s->inFlight[i] = nil;
-                }
                 if (s->ring[i]) {
                     CFRelease(s->ring[i]);
                     s->ring[i] = NULL;
@@ -210,8 +212,9 @@ int nj_vt444_draw(void *metal_layer, void *shared_queue, void *pixel_buffer, con
         int slot = s->next;
         int result = -1;
         if (s->inFlight[slot]) {
-            [s->inFlight[slot] waitUntilCompleted];
+            id<MTLCommandBuffer> cb = s->inFlight[slot];
             s->inFlight[slot] = nil;
+            [cb waitUntilCompleted];
         }
         for (int i = 0; i < 2; i++) {
             MTLPixelFormat f = i ? (ten ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm)

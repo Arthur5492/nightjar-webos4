@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nightjar_core::usb::{serve as serve_usbip, UsbDevice};
+use rusb::UsbContext;
 
 use super::{ids_text, peer_uid, receive_line, Answer, Layout, Request, UnixTunnel, EXIT_BROKE, EXIT_REFUSED, EXIT_USAGE, SAYS, UNPLUGGED, VERSION};
 
@@ -25,6 +26,9 @@ const REQUEST_WAIT: Duration = Duration::from_secs(3);
 /// row must miss it: one alone may come while the device is only being reset.
 const WATCH: Duration = Duration::from_millis(200);
 pub const WATCH_MISSES: u32 = 2;
+/// Bounded wait per libusb hotplug event-loop iteration so `HotplugWatcher::drop`
+/// never stalls teardown if `interrupt_handle_events` races with loop entry.
+const HOTPLUG_EVENT_POLL: Duration = Duration::from_millis(200);
 
 /// Where what the helper says goes: the connection Nightjar sent with its request, which
 /// Nightjar writes to its log line by line. Nowhere when none came.
@@ -304,7 +308,6 @@ impl Drop for HotplugWatcher {
 /// The device at `request`'s busid through libusb, which as root takes it from macOS's driver,
 /// and whether it is still plugged in, backed by libusb hotplug callbacks when available.
 fn open_through_libusb(request: &Request) -> rusb::Result<(Arc<dyn UsbDevice>, Box<dyn Fn() -> bool + Send>)> {
-    use rusb::UsbContext;
     let (busid, (vid, pid)) = (request.busid.clone(), request.ids);
     let context = rusb::Context::new()?;
     let device = crate::plugged_in(&context.devices()?, &busid, vid, pid).ok_or(rusb::Error::NoDevice)?;
@@ -312,7 +315,11 @@ fn open_through_libusb(request: &Request) -> rusb::Result<(Arc<dyn UsbDevice>, B
     let (bus, address) = (device.bus_number(), device.address());
     let opened = crate::libusb::open_device(&device, &busid, vid, pid)?;
 
-    if rusb::has_hotplug() {
+    // Dedicated libusb context for hotplug events so `usb-helper-hotplug` never shares
+    // `handle_events` with `usb-libusb-events` (`libusb.rs` single-event-thread invariant).
+    if rusb::has_hotplug()
+        && let Ok(hotplug_ctx) = rusb::Context::new()
+    {
         let state = Arc::new(HotplugState::default());
         let handler = DeviceWatchHandler {
             busid: busid.clone(),
@@ -325,23 +332,25 @@ fn open_through_libusb(request: &Request) -> rusb::Result<(Arc<dyn UsbDevice>, B
         if let Ok(registration) = rusb::HotplugBuilder::new()
             .vendor_id(vid)
             .product_id(pid)
-            .register(&context, Box::new(handler))
+            .register(&hotplug_ctx, Box::new(handler))
         {
             let stop = Arc::new(AtomicBool::new(false));
-            let event_ctx = context.clone();
+            let event_ctx = hotplug_ctx.clone();
             let event_stop = Arc::clone(&stop);
             if let Ok(thread) = std::thread::Builder::new()
                 .name("usb-helper-hotplug".into())
                 .spawn(move || {
                     while !event_stop.load(Ordering::Acquire) {
-                        if event_ctx.handle_events(None).is_err() && !event_stop.load(Ordering::Acquire) {
+                        if event_ctx.handle_events(Some(HOTPLUG_EVENT_POLL)).is_err()
+                            && !event_stop.load(Ordering::Acquire)
+                        {
                             std::thread::sleep(Duration::from_millis(50));
                         }
                     }
                 })
             {
                 let watcher = HotplugWatcher {
-                    context,
+                    context: hotplug_ctx,
                     stop,
                     state,
                     _registration: registration,
