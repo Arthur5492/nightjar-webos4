@@ -371,6 +371,41 @@ fn audio_stream_stats_tracks_codec_format_and_resets_cleanly() {
 
     reset_audio_stream_stats();
     assert_eq!(audio_stream_stats(), [0, 0, 0, 0, 0]);
+
+    let hires_pcm = AudioSetup {
+        configuration: AudioConfiguration::SURROUND_71,
+        opus: OpusConfig {
+            sample_rate: 48_000,
+            channel_count: 8,
+            ..OpusConfig::default()
+        },
+        codec: CODEC_PCM,
+        packet_duration_ms: 2,
+        samples_per_frame: 192,
+        pcm_format: Some(rubylight_protocol::audio_ext::PcmFormat {
+            rate_hz: 96_000,
+            bits: 24,
+        }),
+    };
+    assert_eq!(resolved_audio_sample_rate(&hires_pcm), 96_000);
+    record_audio_setup(&hires_pcm);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_PCM), 8, 96_000, 24, 0]
+    );
+
+    let legacy_pcm_default_opus = AudioSetup {
+        configuration: AudioConfiguration::STEREO,
+        opus: OpusConfig::default(),
+        codec: CODEC_PCM,
+        packet_duration_ms: 5,
+        samples_per_frame: 240,
+        pcm_format: None,
+    };
+    assert_eq!(resolved_audio_sample_rate(&legacy_pcm_default_opus), 48_000);
+
+    reset_audio_stream_stats();
+    assert_eq!(audio_stream_stats(), [0, 0, 0, 0, 0]);
 }
 
 #[test]

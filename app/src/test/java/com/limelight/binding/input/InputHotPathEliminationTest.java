@@ -476,4 +476,44 @@ public class InputHotPathEliminationTest {
             }
         }
     }
+
+    @Test
+    public void relativeTouchContextAppliesMotionScaleInTouchDownWithoutDuplicateCompute() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            ComputerDetails details = new ComputerDetails();
+            details.pairState = PairingManager.PairState.PAIRED;
+            details.permission = 0xffffffffL;
+            NvConnection conn = newConnection(details);
+
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            prefs.trackpadSpeed = 120;
+            View view = new View(activity.get());
+            view.layout(0, 0, 1000, 500);
+            TrackpadPointer pointer = new TrackpadPointer(conn, view, null, false, null, null);
+            pointer.setReferenceSize(1920, 1080);
+
+            com.limelight.binding.input.touch.RelativeTouchContext ctx =
+                    new com.limelight.binding.input.touch.RelativeTouchContext(
+                            conn, 0, 1920, 1080, view, prefs, pointer);
+            float[] scaleBuf = ReflectionHelpers.getField(ctx, "scaleBuf");
+            assertNotNull(scaleBuf);
+
+            assertTrue(ctx.touchDownEvent(100, 100, 1000L, true));
+            float[] expected = com.limelight.binding.input.touch.RelativeTouchContext.motionScale(
+                    1920, 1080, 1000, 500, 1.2f, false);
+            assertEquals(expected[0], (float) ReflectionHelpers.getField(ctx, "xFactor"), 1e-6f);
+            assertEquals(expected[1], (float) ReflectionHelpers.getField(ctx, "yFactor"), 1e-6f);
+            assertEquals(expected[0], scaleBuf[0], 1e-6f);
+            assertEquals(expected[1], scaleBuf[1], 1e-6f);
+
+            // Second touch-down reuses the same scaleBuf instance with isotropic scale.
+            ctx.setIsotropic(true);
+            assertTrue(ctx.touchDownEvent(200, 150, 2000L, true));
+            assertSame(scaleBuf, ReflectionHelpers.getField(ctx, "scaleBuf"));
+            float[] expectedIso = com.limelight.binding.input.touch.RelativeTouchContext.motionScale(
+                    1920, 1080, 1000, 500, 1.2f, true);
+            assertEquals(expectedIso[0], (float) ReflectionHelpers.getField(ctx, "xFactor"), 1e-6f);
+            assertEquals(expectedIso[1], (float) ReflectionHelpers.getField(ctx, "yFactor"), 1e-6f);
+        }
+    }
 }

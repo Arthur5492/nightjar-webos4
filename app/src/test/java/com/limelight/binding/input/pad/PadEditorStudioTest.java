@@ -251,4 +251,42 @@ public class PadEditorStudioTest extends ModernControllerHarness {
         assertTrue(controller.isEditing());
         controller.finishEditing(false);
     }
+
+    @Test public void wireCompareAndCachedTouchZoneDrawerMatchSerializedUndoBehavior() {
+        open();
+        PadLayout a = new PadLayout();
+        PadLayout b = a.copy();
+        assertEquals(PadLayoutCodec.WireMatch.SAME, PadLayoutCodec.compareWire(a, b));
+
+        // Discrete edits report DIFFERENT without serialization.
+        b.spec(PadLayout.Control.A).opacity = 50;
+        assertEquals(PadLayoutCodec.WireMatch.DIFFERENT, PadLayoutCodec.compareWire(a, b));
+        b.spec(PadLayout.Control.A).opacity = 100;
+        assertEquals(PadLayoutCodec.WireMatch.SAME, PadLayoutCodec.compareWire(a, b));
+
+        // Sub-epsilon float differences on placed controls fall into MAYBE so exact wire rounding resolves them.
+        b.spec(PadLayout.Control.LB).cx = 0.25000f;
+        b.spec(PadLayout.Control.LB).cy = 0.30000f;
+        PadLayout c = b.copy();
+        c.spec(PadLayout.Control.LB).cx = 0.25001f;
+        assertEquals(PadLayoutCodec.WireMatch.MAYBE, PadLayoutCodec.compareWire(b, c));
+        assertEquals(b.serialize(), c.serialize());
+
+        // Slider reverted to original value clears undo step via compareWire.
+        editor.select(PadLayout.Control.LB);
+        editor.setOpacity(50);
+        assertTrue(editor.canUndo());
+        editor.setOpacity(100);
+        assertFalse(editor.canUndo());
+
+        // Touch zones + custom buttons draw repeatedly using surface's cached TouchZoneDrawer.
+        editor.addTouchZone();
+        editor.addCustomButton();
+        android.graphics.Canvas canvas = new android.graphics.Canvas(
+                android.graphics.Bitmap.createBitmap(800, 480, android.graphics.Bitmap.Config.ARGB_8888));
+        surface.draw(canvas);
+        surface.draw(canvas);
+        assertTrue(editor.canUndo());
+        controller.finishEditing(false);
+    }
 }

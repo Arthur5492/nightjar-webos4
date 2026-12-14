@@ -40,7 +40,12 @@ int Renderer::submit(const uint8_t *data, size_t length, int64_t ptsUs, int64_t 
         std::lock_guard<std::mutex> lock(slotMutex);
         index = reserveDecodeSlot();
     }
-    if (failed) return SUBMIT_ERROR;
+    if (failed) {
+        decodeReady.notify_all();
+        slotReady.notify_all();
+        stopCv.notify_all();
+        return SUBMIT_ERROR;
+    }
     if (index < 0) return SUBMIT_BUSY;
     if (decodeFrame(index, ptsUs, hostPresentationTimeUs)) {
         if (warpNumbered) {
@@ -63,9 +68,13 @@ int Renderer::submit(const uint8_t *data, size_t length, int64_t ptsUs, int64_t 
         }
         return SUBMIT_OK;
     }
-    failed = true;
+    {
+        std::lock_guard<std::mutex> lock(slotMutex);
+        failed = true;
+    }
     decodeReady.notify_all();
     slotReady.notify_all();
+    stopCv.notify_all();
     return SUBMIT_ERROR;
 }
 
@@ -233,6 +242,7 @@ void Renderer::stopWorkers() {
     }
     decodeReady.notify_all();
     slotReady.notify_all();
+    stopCv.notify_all();
     if (completer.joinable()) completer.join();
     if (presenter.joinable()) presenter.join();
     // Completed frames can still be waiting for the presenter when stop
@@ -258,8 +268,12 @@ void Renderer::completionLoop() {
         }
         // The schedule still owns this slot while the waiter is blocked.
         if (!waitForDecode(index)) {
-            failed = true;
+            {
+                std::lock_guard<std::mutex> lock(slotMutex);
+                failed = true;
+            }
             slotReady.notify_all();
+            stopCv.notify_all();
             return;
         }
         timespec completed;
@@ -323,8 +337,12 @@ void Renderer::presentLoop() {
             schedule.finishPresent();
         }
         if (!ok) {
-            failed = true;
+            {
+                std::lock_guard<std::mutex> lock(slotMutex);
+                failed = true;
+            }
             decodeReady.notify_all();
+            stopCv.notify_all();
             return;
         }
     }
@@ -399,7 +417,7 @@ bool Renderer::presentSlot(int index) {
         pacingDiagnostics.record(timing, slot.completedNs, remainingNs,
                                  presentTiming.periodNs(), presentTiming.leadNs());
         if (timing.paced && remainingNs > 0) {
-            slotReady.wait_for(lock, std::chrono::nanoseconds(remainingNs), stopping);
+            stopCv.wait_for(lock, std::chrono::nanoseconds(remainingNs), stopping);
         }
         if (stopping()) {
             pushRelease(slot.ptsUs, 0, false);

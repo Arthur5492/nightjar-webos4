@@ -49,6 +49,20 @@ pub fn reset_audio_stream_stats() {
     AUDIO_BYTES.store(0, Ordering::Relaxed);
 }
 
+fn resolved_audio_sample_rate(setup: &AudioSetup) -> u32 {
+    use rubylight_protocol::audio_ext::CODEC_PCM;
+    if setup.codec == CODEC_PCM
+        && let Some(fmt) = setup.pcm_format
+        && fmt.rate_hz > 0
+    {
+        fmt.rate_hz
+    } else if setup.opus.sample_rate > 0 {
+        setup.opus.sample_rate
+    } else {
+        48_000
+    }
+}
+
 fn record_audio_setup(setup: &AudioSetup) {
     use rubylight_protocol::audio_ext::{CODEC_OPUS, CODEC_PCM};
     let channels = if setup.codec == CODEC_OPUS && setup.opus.channel_count > 0 {
@@ -56,15 +70,7 @@ fn record_audio_setup(setup: &AudioSetup) {
     } else {
         u32::from(setup.configuration.channel_count)
     };
-    let sample_rate = if setup.codec == CODEC_PCM
-        && let Some(fmt) = setup.pcm_format
-    {
-        fmt.rate_hz
-    } else if setup.opus.sample_rate > 0 {
-        setup.opus.sample_rate
-    } else {
-        48_000
-    };
+    let sample_rate = resolved_audio_sample_rate(setup);
     let bit_depth = match setup.codec {
         CODEC_PCM => setup.pcm_format.map_or(16, |fmt| u32::from(fmt.bits)),
         CODEC_OPUS => 16,
@@ -681,13 +687,7 @@ impl AudioRenderer for Audio {
             return Ok(());
         }
         let opus_config = setup.opus;
-        let sample_rate = if matches!(self.mode, AudioMode::Pcm { .. }) {
-            setup
-                .pcm_format
-                .map_or(opus_config.sample_rate, |f| f.rate_hz)
-        } else {
-            opus_config.sample_rate
-        };
+        let sample_rate = resolved_audio_sample_rate(setup);
         let args = [
             configuration,
             bridge::int(sample_rate as i32),

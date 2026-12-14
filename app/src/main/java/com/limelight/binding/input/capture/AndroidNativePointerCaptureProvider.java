@@ -2,6 +2,7 @@ package com.limelight.binding.input.capture;
 
 import android.annotation.TargetApi;
 import android.app.Activity;
+import android.content.pm.PackageManager;
 import android.hardware.input.InputManager;
 import android.os.Build;
 import android.os.Handler;
@@ -18,6 +19,7 @@ import android.view.View;
 public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptureProvider implements InputManager.InputDeviceListener {
     private final InputManager inputManager;
     private final View targetView;
+    private final boolean isChromeOs;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable recapture = () -> onInputDeviceAdded(0);
 
@@ -25,6 +27,8 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
         super(activity, targetView);
         this.inputManager = activity.getSystemService(InputManager.class);
         this.targetView = targetView;
+        PackageManager pm = targetView.getContext().getPackageManager();
+        this.isChromeOs = pm != null && pm.hasSystemFeature("org.chromium.arc.device_management");
     }
 
     public static boolean isCaptureProviderSupported() {
@@ -50,7 +54,7 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
             // Only skip on non ChromeOS devices cause the ChromeOS pointer else
             // gets disabled removing relative mouse capabilities
             // on Chromebooks with touchscreens
-            if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !targetView.getContext().getPackageManager().hasSystemFeature("org.chromium.arc.device_management")) {
+            if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !isChromeOs) {
                 continue;
             }
 
