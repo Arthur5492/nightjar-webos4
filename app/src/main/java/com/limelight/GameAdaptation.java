@@ -424,6 +424,7 @@ final class GameAdaptation {
                         sendFoundationAbrStop(connection);
                         return;
                     }
+                                if (foundationAbr != null) foundationAbr.close();
                     foundationAbr = new com.limelight.nvstream.http.FoundationAbr(initial, maxKbps, SystemClock.uptimeMillis());
                     game.currentBitrate = foundationAbr.currentKbps();
                     LimeLog.info("The PC's automatic bitrate is on: " + game.currentBitrate + " kbps, at most " + maxKbps + " kbps");
@@ -487,8 +488,14 @@ final class GameAdaptation {
             game.qualityAutoBitrate = false;
         }
         game.bitrateHandler.removeCallbacks(game.updateBitrate);
-        if (game.adaptiveBitrate != null) game.adaptiveBitrate.close(); game.adaptiveBitrate = null;
-        if (game.pyroWaveBitrate != null) game.pyroWaveBitrate.close(); game.pyroWaveBitrate = null;
+        if (game.adaptiveBitrate != null) {
+            game.adaptiveBitrate.close();
+            game.adaptiveBitrate = null;
+        }
+        if (game.pyroWaveBitrate != null) {
+            game.pyroWaveBitrate.close();
+            game.pyroWaveBitrate = null;
+        }
         game.adaptiveBitrateRetryAt = 0;
         adaptiveBitrateClaimFailures = 0;
         if (enabled) {
@@ -547,9 +554,15 @@ final class GameAdaptation {
                                 // The bitrate the stream started at (the bitrate setting, after profiles) is the
                                 // ceiling; the built-in floor applies.
                                 int ceiling = Math.max(details.initialEncoderBitrateKbps, applied);
-                                if (controller != null) game.adaptiveBitrate = new AdaptiveBitrateController(ceiling, applied, game.streamFps, now,
-                                        game.prefConfig.width, game.prefConfig.height, adaptiveBitrateCodec());
-                                if (pyroController != null) game.pyroWaveBitrate = new PyroWaveBitrateController(ceiling, applied, game.streamFps, now);
+                                if (controller != null) {
+                                    controller.close();
+                                    game.adaptiveBitrate = new AdaptiveBitrateController(ceiling, applied, game.streamFps, now,
+                                            game.prefConfig.width, game.prefConfig.height, adaptiveBitrateCodec());
+                                }
+                                if (pyroController != null) {
+                                    pyroController.close();
+                                    game.pyroWaveBitrate = new PyroWaveBitrateController(ceiling, applied, game.streamFps, now);
+                                }
                             } else {
                                 if (controller != null) controller.applied(target, applied, now);
                                 if (pyroController != null) pyroController.applied(target, applied, now);

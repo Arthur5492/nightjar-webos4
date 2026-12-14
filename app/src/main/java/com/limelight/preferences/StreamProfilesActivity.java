@@ -125,7 +125,6 @@ public class StreamProfilesActivity extends NightjarActivity {
             footer.setKey("order");
             footer.setSelectable(false);
             screen.addPreference(footer);
-            refresh();
             if (state != null && state.getString(STATE_TEXT_KIND) != null) {
                 reopenText(state.getString(STATE_TEXT_KIND), state.getString(STATE_TEXT_PROFILE),
                         state.getString(STATE_TEXT, ""));

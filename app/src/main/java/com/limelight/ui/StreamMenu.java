@@ -830,8 +830,7 @@ public final class StreamMenu {
             }
         }
         if (radeon != null) {
-            // The panel builds its rows with a sheet's own calls: this sheet only makes them, into the page, and never shows.
-            radeonView = new RadeonPanelView(new ActionSheet(dock.getContext(), "", true), view.addGroup(), radeon::write);
+            radeonView = new RadeonPanelView(view.addGroup(), radeon::write);
             radeon.start(radeonView::show);
         }
     }

@@ -663,6 +663,11 @@ public final class GameInfo {
      * 90 h"), each only when there is something to say. Empty when there is nothing.
      */
     public static List<String> describe(Context context, JSONObject facts) {
+        return describe(context, facts, null);
+    }
+
+    /** Same as {@link #describe(Context, JSONObject)}, reusing pre-parsed {@code precomputed} time-to-beat. */
+    public static List<String> describe(Context context, JSONObject facts, GameInfoModel.TimeToBeat precomputed) {
         List<String> lines = new ArrayList<>();
         if (facts == null) return lines;
         String genres = joined(facts, "genres");
@@ -670,7 +675,7 @@ public final class GameInfo {
         String themes = joined(facts, "themes");
         if (!themes.isEmpty()) lines.add(context.getString(com.limelight.R.string.game_info_themes) + ": " + themes);
         try {
-            GameInfoModel.TimeToBeat t = GameInfoModel.timeToBeat(facts);
+            GameInfoModel.TimeToBeat t = precomputed != null ? precomputed : GameInfoModel.timeToBeat(facts);
             StringBuilder time = new StringBuilder();
             String[] hours = {t.hastily, t.normally, t.completely};
             int[] labels = {com.limelight.R.string.game_info_story, com.limelight.R.string.game_info_extras,

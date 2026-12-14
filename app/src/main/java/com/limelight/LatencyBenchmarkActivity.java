@@ -1,5 +1,6 @@
 package com.limelight;
 
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -214,26 +215,37 @@ public class LatencyBenchmarkActivity extends NightjarActivity implements Choreo
             Intent intent = new Intent(Intent.ACTION_SEND).setType("text/plain")
                     .putExtra(Intent.EXTRA_SUBJECT, getString(R.string.latency_benchmark_share_title))
                     .putExtra(Intent.EXTRA_TEXT, json);
-            startActivity(Intent.createChooser(intent, getString(R.string.latency_benchmark_share)));
+            try {
+                startActivity(Intent.createChooser(intent, getString(R.string.latency_benchmark_share)));
+            } catch (ActivityNotFoundException | SecurityException e) {
+                if (copyResults(json)) {
+                    Toast.makeText(this, R.string.latency_benchmark_copied, Toast.LENGTH_LONG).show();
+                    results.append("\n\n" + getString(R.string.latency_benchmark_copied));
+                }
+            }
         });
         view.findViewById(R.id.device_results_report_form).setOnClickListener(button -> {
             dialog.dismiss();
-            copyResults(json);
-            Toast.makeText(this, R.string.latency_benchmark_paste_hint, Toast.LENGTH_LONG).show();
+            if (copyResults(json)) {
+                Toast.makeText(this, R.string.latency_benchmark_paste_hint, Toast.LENGTH_LONG).show();
+            }
             HelpLauncher.launchUrl(this, DeviceResults.REPORT_FORM_URL);
         });
         view.findViewById(R.id.device_results_copy).setOnClickListener(button -> {
             dialog.dismiss();
-            copyResults(json);
-            // Copying changes nothing on screen: the results line says it copied.
-            results.append("\n\n" + getString(R.string.latency_benchmark_copied));
+            if (copyResults(json)) {
+                // Copying changes nothing on screen: the results line says it copied.
+                results.append("\n\n" + getString(R.string.latency_benchmark_copied));
+            }
         });
         UiHelper.showDialog(this, dialog);
     }
 
-    private void copyResults(String json) {
+    private boolean copyResults(String json) {
         ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard == null) return false;
         clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.latency_benchmark_share_title), json));
+        return true;
     }
 
     @Override protected void onPause() {

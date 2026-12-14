@@ -148,6 +148,12 @@ public class HeroStageView extends View {
             if (readable == null) return null;
             int srcW = readable.getWidth();
             int srcH = readable.getHeight();
+            if (!readable.hasAlpha() && readable.getConfig() != Bitmap.Config.ALPHA_8
+                    && Math.max(srcW, srcH) <= SHARP_MAX_SIDE) {
+                Bitmap reused = readable;
+                readable = null;
+                return reused;
+            }
             float scale = Math.min(1f, SHARP_MAX_SIDE / (float) Math.max(srcW, srcH));
             int dstW = Math.max(1, Math.round(srcW * scale));
             int dstH = Math.max(1, Math.round(srcH * scale));

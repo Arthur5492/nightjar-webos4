@@ -82,7 +82,7 @@ public class MicOnlyService extends Service {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private MicOnlySession session;
-    private NvConnection connection;
+    private volatile NvConnection connection;
     // Where GET /session goes; null without the PC's pinned certificate.
     private HostEndpoint endpoint;
     private String pcName = "";
@@ -159,6 +159,7 @@ public class MicOnlyService extends Service {
         }
         // Another PC, or the same again: the old session closes, the service stays.
         teardown(null);
+        lastMessage = null;
         pcName = intent.getStringExtra(EXTRA_PC_NAME);
         if (pcName == null) pcName = "";
         session = new MicOnlySession();
@@ -297,6 +298,7 @@ public class MicOnlyService extends Service {
         releaseLocks();
         NvConnection closing = connection;
         connection = null;
+        lastMessage = null;
         if (session != null) session.end();
         running = false;
         if (closing != null) {
@@ -568,7 +570,9 @@ public class MicOnlyService extends Service {
 
         @Override
         public void displayMessage(String message) {
-            lastMessage = message;
+            if (connection == owner) {
+                lastMessage = message;
+            }
         }
 
         @Override

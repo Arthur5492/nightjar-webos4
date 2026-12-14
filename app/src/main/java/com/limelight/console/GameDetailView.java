@@ -338,14 +338,15 @@ final class GameDetailView {
     /** Directly binds an IGDB facts JSON object into the modular detail cards (used by async lookup & tests). */
     void applyFacts(org.json.JSONObject facts) {
         lastDetails = GameInfoModel.details(facts);
-        if (factsBinder != null) factsBinder.bind(facts);
+        if (factsBinder != null) factsBinder.bind(facts, lastDetails);
         updateEditorialMetaLine(activity.model);
         if (factsView != null) {
             if (factsBinder != null) {
                 // Modular cards replace the legacy inline facts text block.
                 factsView.setVisibility(View.GONE);
             } else {
-                java.util.List<String> lines = GameInfo.describe(activity, facts);
+                java.util.List<String> lines = GameInfo.describe(activity, facts,
+                        lastDetails == null ? null : lastDetails.timeToBeat);
                 if (!lines.isEmpty()) {
                     factsView.setText(android.text.TextUtils.join("\n", lines));
                     factsView.setVisibility(View.VISIBLE);

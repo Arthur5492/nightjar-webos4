@@ -277,9 +277,15 @@ public abstract class StreamSettingsFragment extends PreferenceFragment {
         // keeps its row (SettingRules.WHEN_ROWS).
         StreamSettings activity = (StreamSettings) getActivity();
         idle.clear();
+        Map<String, ?> snapshot = null;
         for (String key : SettingRules.WHEN_ROWS) {
-            if (!activity.revealed.contains(key) && !SettingRules.whenApplies(context, key, prefs, activity.devices()) &&
-                    !SettingRules.changed(context, key, prefs)) {
+            if (activity.revealed.contains(key) || SettingRules.whenApplies(context, key, prefs, activity.devices())) {
+                continue;
+            }
+            if (snapshot == null && !SettingRules.IGDB_SECRET.equals(key) && prefs.contains(key)) {
+                snapshot = prefs.getAll();
+            }
+            if (!SettingRules.changed(context, key, prefs, snapshot)) {
                 idle.add(key);
             }
         }

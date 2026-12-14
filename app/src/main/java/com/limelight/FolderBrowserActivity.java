@@ -18,6 +18,7 @@ import android.view.Gravity;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.StringRes;
@@ -127,7 +128,14 @@ public final class FolderBrowserActivity extends NightjarActivity {
     }
 
     private void navigateBack() {
-        if (!work.up()) finish();
+        boolean atRoot = work.folder == null;
+        if (!work.up()) {
+            finish();
+            return;
+        }
+        if (atRoot && work.transfer != null) {
+            Toast.makeText(this, R.string.folders_busy, Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void refresh() {

@@ -74,6 +74,7 @@ public final class HostDetailsDialog {
                 .setPositiveButton(R.string.host_details_close, null)
                 .setNeutralButton(R.string.host_details_copy, (d, which) -> {
                     ClipboardManager clipboard = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (clipboard == null) return;
                     clipboard.setPrimaryClip(ClipData.newPlainText(details.name, details.toString()));
                     Toast.makeText(activity, R.string.host_details_copied, Toast.LENGTH_SHORT).show();
                 })

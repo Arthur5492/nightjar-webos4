@@ -560,7 +560,10 @@ final class HostFlowRoutes {
             LimeLog.warning("Pairing failed: " + e.getMessage());
             message = activity.getString(R.string.pair_connection_fix);
         } finally {
-            if (httpHandle > 0) NightjarHttpJni.clientDestroy(httpHandle);
+            if (httpHandle > 0) {
+                actions.clearPairingRequest(generation, httpHandle);
+                NightjarHttpJni.clientDestroy(httpHandle);
+            }
         }
         final boolean paired = success;
         final String failure = message;

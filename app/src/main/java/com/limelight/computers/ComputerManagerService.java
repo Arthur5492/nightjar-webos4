@@ -878,11 +878,39 @@ public class ComputerManagerService extends Service {
             activeVpnNetworks.clear();
             hostManagerLock.notifyAll();
         }
-        if (handle != 0) NightjarHostsJni.hostManagerDestroy(handle);
+        if (handle != 0) {
+            NightjarHostsJni.hostManagerStopPolling(handle);
+        }
         Thread events = eventThread;
         eventThread = null;
         if (events != null) {
             events.interrupt();
+        }
+        if (handle != 0) {
+            Thread destroyThread = new Thread(() -> {
+                if (events != null && events != Thread.currentThread()) {
+                    try {
+                        events.join(500);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                awaitTermination(networkChanges, 200);
+                awaitTermination(internetPlayCalls, 200);
+                awaitTermination(wakeRequests, 200);
+                NightjarHostsJni.hostManagerDestroy(handle);
+            }, "host-manager-destroy");
+            destroyThread.setDaemon(true);
+            destroyThread.start();
+        }
+    }
+
+    private static void awaitTermination(ExecutorService executor, long timeoutMs) {
+        if (executor == null) return;
+        try {
+            executor.awaitTermination(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

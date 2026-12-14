@@ -495,11 +495,12 @@ public final class ClipboardSync {
 
         @Override
         public ClipData readClip() {
-            return manager.getPrimaryClip();
+            return manager == null ? null : manager.getPrimaryClip();
         }
 
         @Override
         public ClipSnapshot readSnapshot(boolean needClip) {
+            if (manager == null) return new ClipSnapshot(null, null);
             ClipData clip = manager.getPrimaryClip();
             if (clip == null) return new ClipSnapshot(null, null);
             String text = (clip.getItemCount() == 0 || clip.getItemAt(0).getText() == null)
@@ -509,6 +510,7 @@ public final class ClipboardSync {
 
         @Override
         public boolean write(String text) {
+            if (manager == null) return false;
             ClipData clip = ClipData.newPlainText(BuildConfig.BRAND_NAME, text);
             PersistableBundle extras = new PersistableBundle();
             extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
@@ -529,6 +531,7 @@ public final class ClipboardSync {
 
         @Override
         public Uri writeImage(File pngFile, Consumer<Uri> beforeSet) {
+            if (manager == null) return null;
             try {
                 Uri uri = ClipboardImages.share(context, pngFile);
                 ClipData clip = ClipData.newUri(context.getContentResolver(), BuildConfig.BRAND_NAME, uri);
@@ -547,6 +550,7 @@ public final class ClipboardSync {
         @Override
         public void listen(Runnable changed) {
             stopListening();
+            if (manager == null) return;
             listener = changed::run;
             manager.addPrimaryClipChangedListener(listener);
         }
@@ -554,7 +558,9 @@ public final class ClipboardSync {
         @Override
         public void stopListening() {
             if (listener != null) {
-                manager.removePrimaryClipChangedListener(listener);
+                if (manager != null) {
+                    manager.removePrimaryClipChangedListener(listener);
+                }
                 listener = null;
             }
         }

@@ -58,6 +58,7 @@ final class HomeHeroStage {
     /** The game the hero follows, and the key of the one whose art is shown. */
     private HomeModel.GameCard wanted;
     private String shownKey;
+    private String clearedKey;
     /** A change of game is waiting out its settle time. */
     private boolean settling;
 
@@ -179,6 +180,7 @@ final class HomeHeroStage {
         wanted = card;
         if (card == null) {
             shownKey = null;
+            clearedKey = null;
             stage.show(null, stage.isShown() && !Motion.reduced(activity));
         }
     }
@@ -226,6 +228,7 @@ final class HomeHeroStage {
             loaders.heroArt().load(rawHost, app, card.source, ready -> {
                 if (wanted != null && wanted.key.equals(targetKey) && ready != null) {
                     shownKey = targetKey;
+                    clearedKey = null;
                     stage.show(ready, stage.isShown() && !Motion.reduced(activity));
                 }
             });
@@ -236,8 +239,9 @@ final class HomeHeroStage {
         if (cover == null) {
             if (loaders == null || !loaders.lacksArt(host, app)) {
                 // Still loading: another game's picture does not stay behind this one's name.
-                if (!card.key.equals(shownKey)) {
+                if (!card.key.equals(clearedKey)) {
                     shownKey = null;
+                    clearedKey = card.key;
                     stage.show(null, animate);
                 }
                 return;
@@ -245,12 +249,15 @@ final class HomeHeroStage {
             cover = NoArtTile.ambientSource(activity, card.title);
         }
         shownKey = card.key;
+        clearedKey = null;
         stage.show(cover, animate);
     }
 
     /** The screen is going away. */
     void destroy() {
         wanted = null;
+        shownKey = null;
+        clearedKey = null;
         handler.removeCallbacks(apply);
         if (form != GlassForm.TELEVISION) list.getViewTreeObserver().removeOnGlobalLayoutListener(onLayout);
         backdrop.setCoverListener(null);

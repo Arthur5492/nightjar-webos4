@@ -147,9 +147,16 @@ final class StreamRateChanges {
         startAutomatic(initialKbps, 0, nowMs);
     }
 
+    private void closeAutomatic() {
+        if (automatic != null) {
+            automatic.close();
+            automatic = null;
+        }
+    }
+
     // limitKbps is this client's cap on the range (see clientLimitKbps), 0 for none.
     void startAutomatic(int initialKbps, int limitKbps, long nowMs) {
-        if (automatic != null) automatic.close();
+        closeAutomatic();
         automatic = new ClientHintBitrateController(initialKbps, limitKbps, nowMs);
         automaticSerial = 0;
     }
@@ -161,8 +168,7 @@ final class StreamRateChanges {
     }
 
     void stopAutomatic() {
-        if (automatic != null) automatic.close();
-        automatic = null;
+        closeAutomatic();
         automaticSerial = 0;
     }
 
@@ -221,7 +227,7 @@ final class StreamRateChanges {
             return new Outcome(Answer.AUTOMATIC, takesBitrate);
         }
         automatic.refused();
-        automatic = null;
+        closeAutomatic();
         return new Outcome(Answer.AUTOMATIC_STOPPED, takesBitrate);
     }
 
@@ -258,7 +264,7 @@ final class StreamRateChanges {
             } else if (automatic != null && serial == automaticSerial) {
                 automaticSerial = 0;
                 automatic.refused();
-                automatic = null;
+                closeAutomatic();
                 expired.add(Answer.AUTOMATIC_NO_ANSWER);
             }
         }

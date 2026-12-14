@@ -202,6 +202,12 @@ public final class HostActions {
         return true;
     }
 
+    synchronized void clearPairingRequest(int generation, long handle) {
+        if (generation == pairingGeneration && pairingRequest instanceof Long active && active == handle) {
+            pairingRequest = null;
+        }
+    }
+
     @VisibleForTesting static boolean refused(int status) { return HostFlowRoutes.refused(status); }
     @VisibleForTesting static int refusalMessage(boolean fromLink, boolean oneTimePin) {
         return HostFlowRoutes.refusalMessage(fromLink, oneTimePin);
