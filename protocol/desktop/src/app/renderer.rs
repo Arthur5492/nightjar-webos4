@@ -996,6 +996,20 @@ impl App {
             self.ending_probes.push(probe);
             self.start_failed(launch, Some(name), None, tr("The graphics driver was reset, which ended the stream. Connect again.").to_owned());
         }
+        if let Some((launch, name)) = release_pending_replace(
+            &mut self.pending_replace,
+            &mut self.launcher.dialog,
+            Some(&mut self.recovery.lost_devices),
+        ) {
+            eprintln!("nightjar: the launch waiting to replace the running app ends on the lost device");
+            self.start_failed(
+                launch,
+                Some(name),
+                None,
+                tr("The graphics driver was reset, which ended the stream. Connect again.")
+                    .to_owned(),
+            );
+        }
         if !self.recovery.remakes.allow(Instant::now()) {
             no_renderer(&format!(
                 "the graphics driver lost its device {} times within {} seconds{why}",
@@ -1279,5 +1293,114 @@ mod hdr_calibration_swapchain_tests {
             None,
             "KMS OpenGL launcher must never rebuild OpenGL -> Vulkan gpu for HDR calibration"
         );
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn release_pending_replace(
+    pending_replace: &mut Option<Box<LaunchPlan>>,
+    dialog: &mut Dialog,
+    lost_devices: Option<&mut Vec<media::DeviceRef>>,
+) -> Option<((u64, i32, bool, LaunchKind), String)> {
+    let plan = pending_replace.take()?;
+    if matches!(dialog, Dialog::ConfirmReplace { .. }) {
+        *dialog = Dialog::None;
+    }
+    if let Some(lost) = lost_devices {
+        lost.push(plan.device.clone());
+    }
+    let kind = LaunchKind::of_plan(plan.join, plan.small_stream_input_only, plan.mic_only);
+    Some(((plan.host_id, plan.app.id, plan.resume, kind), plan.app.name))
+}
+
+#[cfg(test)]
+mod device_loss_tests {
+    use super::*;
+
+    #[test]
+    fn release_pending_replace_drops_plan_dismisses_dialog_and_hands_device_to_flush_list() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>PC</hostname><uniqueid>uid</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state></root>"#;
+        let settings = config::Settings::default();
+        let (pacing, vrr) = stream::present::pacing_for(&settings, false, false);
+        let plan = LaunchPlan {
+            host_id: 42,
+            record: Default::default(),
+            host_name: "PC".into(),
+            info: nightjar_core::http::ServerInfo::parse(xml, 47989).expect("valid xml"),
+            native: None,
+            listed: true,
+            app: nightjar_core::http::App {
+                name: "Elden Ring".into(),
+                id: 99,
+                hdr_supported: false,
+                uuid: String::new(),
+                host_index: None,
+                art_version: String::new(),
+                control: nightjar_core::http::AppControl::None,
+                monitor_resume: false,
+            },
+            resume: false,
+            negotiated_packet_size: 0,
+            join: false,
+            small_stream_input_only: false,
+            mic_only: false,
+            settings,
+            identity: Arc::new(ClientIdentity::generate().expect("identity")),
+            display: Display {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60.0,
+                refresh_reported: true,
+            },
+            hardware: Hardware::None,
+            device: Default::default(),
+            dmabuf: false,
+            kms_planes: false,
+            metal_renderer: false,
+            gpu_renderer: false,
+            gpu_decoder: None,
+            packed_modes: 0,
+            color_decodable: (0, String::new()),
+            base_decodable: stream::color_probe::Base::software(),
+            pacing,
+            vrr,
+            gamepad_mask: 0,
+            playstation_mask: 0,
+            prepared_controllers: String::new(),
+            controllers_from: Default::default(),
+            microphone_muted: false,
+            bitrate_limit_kbps: 0,
+            network: Default::default(),
+            pace: None,
+            host_link_mbps: 0,
+            recovery: None,
+            video_shown: false,
+            confirm_replace: false,
+            display_luminance: None,
+            hdr_calibration: None,
+            bitrate_before_manual: None,
+            resume_bitrate_kbps: None,
+            resume_quality: None,
+        };
+        let mut pending = Some(Box::new(plan));
+        let mut dialog = Dialog::ConfirmReplace {
+            app: "Elden Ring".into(),
+            running: "Desktop".into(),
+        };
+        let mut lost = Vec::new();
+
+        let out = release_pending_replace(&mut pending, &mut dialog, Some(&mut lost));
+        assert!(pending.is_none(), "pending_replace must be cleared before remake_renderer");
+        assert!(matches!(dialog, Dialog::None), "ConfirmReplace prompt must be dismissed");
+        assert_eq!(lost.len(), 1, "lost device handle must be queued for Flush_released");
+        assert_eq!(out, Some(((42, 99, false, LaunchKind::Stream), "Elden Ring".into())));
+
+        // Unrelated dialog stays intact if another dialog was open.
+        let mut other = Dialog::Message {
+            title: "Other".into(),
+            body: "Keep".into(),
+        };
+        assert!(release_pending_replace(&mut pending, &mut other, Some(&mut lost)).is_none());
+        assert!(matches!(other, Dialog::Message { .. }));
     }
 }

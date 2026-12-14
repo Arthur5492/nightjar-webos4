@@ -32,6 +32,12 @@ pub trait Clipboard {
     /// Whether the clipboard currently holds local file references (`CF_HDROP`,
     /// `text/uri-list`, or Finder URLs).
     fn holds_files(&self) -> bool;
+    /// Like [`Self::holds_files`], allowing the OS backend to skip background file-offer probes
+    /// when `files_upload` is disabled.
+    fn holds_files_for_sync(&self, files_upload: bool) -> bool {
+        let _ = files_upload;
+        self.holds_files()
+    }
 
     /// Reads an image currently on the clipboard as PNG bytes, or `Ok(None)` if none.
     fn read_png(&self) -> Result<Option<Vec<u8>>, String> {
@@ -125,6 +131,11 @@ impl Clipboard for Sdl {
     #[cfg(not(windows))]
     fn holds_files(&self) -> bool {
         crate::clipboard_files::has_os_files()
+    }
+
+    #[cfg(not(windows))]
+    fn holds_files_for_sync(&self, files_upload: bool) -> bool {
+        crate::clipboard_files::has_os_files_with_probe(files_upload)
     }
 
     fn text(&self) -> Result<String, String> {
@@ -380,7 +391,7 @@ impl<C: Clipboard> Sync<C> {
             self.last_change_count = Some(count);
         }
         // 1. OS clipboard files.
-        if self.clipboard.holds_files() {
+        if self.clipboard.holds_files_for_sync(self.rules.files_upload()) {
             self.last_pixel_hash = None;
             if !self.rules.files_upload() {
                 eprintln!("nightjar: clipboard sync: copied files stay here; not synced");
@@ -578,7 +589,9 @@ impl<C: Clipboard> Sync<C> {
     pub fn received(&mut self, frame: Frame, now: Instant) -> Step {
         let refused = match self.rules.received(frame, now) {
             Received::Apply(ClipboardItem::Text(text)) => {
-                if self.clipboard.holds_files() && !self.rules.files() {
+                if self.clipboard.holds_files_for_sync(self.rules.files_upload())
+                    && !self.rules.files()
+                {
                     eprintln!(
                         "nightjar: clipboard sync: kept the files copied here instead of the PC's text"
                     );
@@ -1483,5 +1496,41 @@ mod tests {
         assert_eq!(sync.clipboard.reads.get(), initial_reads + 1);
         assert_eq!(sync.changed(now), Step::default());
         assert_eq!(sync.clipboard.reads.get(), initial_reads + 1);
+    }
+
+    #[test]
+    fn holds_files_for_sync_passes_files_upload_capability_flag() {
+        struct ProbeFlagRecorder {
+            seen: std::cell::RefCell<Vec<bool>>,
+            text: String,
+        }
+        impl Clipboard for &ProbeFlagRecorder {
+            fn text(&self) -> Result<String, String> {
+                Ok(self.text.clone())
+            }
+            fn set_text(&mut self, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn holds_files(&self) -> bool {
+                false
+            }
+            fn holds_files_for_sync(&self, files_upload: bool) -> bool {
+                self.seen.borrow_mut().push(files_upload);
+                false
+            }
+        }
+
+        let rec = ProbeFlagRecorder {
+            seen: std::cell::RefCell::new(Vec::new()),
+            text: String::new(),
+        };
+        let (mut sync_off, _) = Sync::start_with_caps(&rec, false, false, false);
+        let _ = sync_off.changed(Instant::now());
+        assert_eq!(*rec.seen.borrow(), vec![false]);
+
+        rec.seen.borrow_mut().clear();
+        let (mut sync_on, _) = Sync::start_with_caps(&rec, false, true, false);
+        let _ = sync_on.changed(Instant::now());
+        assert_eq!(*rec.seen.borrow(), vec![true]);
     }
 }

@@ -184,15 +184,42 @@ fn gamepad_activity_ignores_stick_jitter_and_passive_sensors() {
     jitter.gaxis.axis = SDL_GAMEPAD_AXIS_RIGHTX.0 as u8;
     assert!(!launcher_event_wakes_frame(&jitter, false, false), "right stick does not navigate launcher");
 
-    // Stream wait ignores joystick update-complete, passive sensor noise, and resting stick drift.
-    assert!(!stream_event_wakes_wait(SDL_EVENT_JOYSTICK_UPDATE_COMPLETE, false, true));
-    assert!(!stream_event_wakes_wait(SDL_EVENT_GAMEPAD_UPDATE_COMPLETE, false, true));
-    assert!(!stream_event_wakes_wait(SDL_EVENT_GAMEPAD_SENSOR_UPDATE, false, true));
-    assert!(!stream_event_wakes_wait(SDL_EVENT_GAMEPAD_SENSOR_UPDATE, true, false));
-    assert!(stream_event_wakes_wait(SDL_EVENT_GAMEPAD_SENSOR_UPDATE, true, true));
-    assert!(!stream_event_wakes_wait(SDL_EVENT_GAMEPAD_AXIS_MOTION, false, true));
-    assert!(stream_event_wakes_wait(SDL_EVENT_GAMEPAD_AXIS_MOTION, true, true));
-    assert!(stream_event_wakes_wait(SDL_EVENT_MOUSE_MOTION, false, false));
+    // Stream wait never breaks out on forwarded high-frequency input (1–8 kHz mouse move, clicks,
+    // keys, touch, active gamepad sticks/buttons, gyro); visual overlays/exit wake via needs_redraw.
+    for kind in [
+        SDL_EVENT_JOYSTICK_UPDATE_COMPLETE,
+        SDL_EVENT_GAMEPAD_UPDATE_COMPLETE,
+        SDL_EVENT_GAMEPAD_SENSOR_UPDATE,
+        SDL_EVENT_GAMEPAD_AXIS_MOTION,
+        SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+        SDL_EVENT_GAMEPAD_BUTTON_UP,
+        SDL_EVENT_MOUSE_MOTION,
+        SDL_EVENT_MOUSE_BUTTON_DOWN,
+        SDL_EVENT_MOUSE_BUTTON_UP,
+        SDL_EVENT_MOUSE_WHEEL,
+        SDL_EVENT_KEY_DOWN,
+        SDL_EVENT_KEY_UP,
+        SDL_EVENT_FINGER_MOTION,
+    ] {
+        assert!(!stream_event_wakes_wait(kind), "input event {} must not break stream wait", kind.0);
+    }
+    for kind in [
+        SDL_EVENT_WINDOW_EXPOSED,
+        SDL_EVENT_QUIT,
+        SDL_EVENT_CLIPBOARD_UPDATE,
+        SDL_EVENT_AUDIO_DEVICE_ADDED,
+        SDL_EVENT_RENDER_DEVICE_LOST,
+    ] {
+        assert!(stream_event_wakes_wait(kind), "lifecycle/system event {} must wake stream wait", kind.0);
+    }
+    assert!(
+        !App::stream_wake_after_dispatch(SDL_EVENT_GAMEPAD_BUTTON_DOWN, false, true, false, false),
+        "regular gamepad button press must stay asleep on static stream"
+    );
+    assert!(
+        App::stream_wake_after_dispatch(SDL_EVENT_GAMEPAD_BUTTON_DOWN, true, true, false, false),
+        "Guide press/hold must wake wait loop so guide_tick_mode shortens wait instead of sleeping 500 ms"
+    );
 
     // PadActivity uses per-axis delta so a resting tilted stick with 1-LSB ADC jitter goes idle.
     let mut activity = stream::direct_motion::PadActivity::default();
@@ -621,4 +648,58 @@ fn ui_gamepad_navigation_gate_and_trigger_nav_hysteresis() {
     assert!(triggers.update(2, 0, 20_000));
     triggers.remove_pad(1);
     assert!(triggers.update(1, 0, 20_000));
+}
+
+#[test]
+fn wake_relay_sync_skips_steady_state_ticks_until_inputs_or_worker_wake() {
+    let key = (false, true, Some(0x1234));
+    assert!(App::should_sync_wake_relay(true, None, key, false));
+    assert!(!App::should_sync_wake_relay(false, Some(key), key, false));
+    assert!(App::should_sync_wake_relay(true, Some(key), key, false), "wake_event marks dirty");
+    assert!(App::should_sync_wake_relay(false, Some((false, false, Some(0x1234))), key, false));
+    assert!(App::should_sync_wake_relay(false, Some(key), key, true), "busy leave still polls");
+}
+
+#[test]
+fn join_running_target_resolves_without_loaded_apps_or_reported_running_game() {
+    use std::sync::Arc;
+    use crate::hosts::{Apps, Hosts};
+    use nightjar_desktop_config::config::{HostRecord, Overrides};
+
+    let mut record = HostRecord {
+        unique_id: "uid-join".into(),
+        name: "PC".into(),
+        ..Default::default()
+    };
+    record.save_app_settings(
+        "GAME-UUID",
+        77,
+        serde_json::from_str::<Overrides>(r#"{"fps":120}"#).expect("valid override json"),
+    );
+    let mut hosts = Hosts::without_discovery(vec![record], Arc::new(|| {}));
+    hosts.list[0].apps = Apps::NotLoaded;
+    hosts.list[0].info = None;
+
+    let resolved = launch::join_running_target(&hosts.list[0], 77, Some("GAME-UUID"));
+    assert_eq!(resolved.id, 77);
+    assert_eq!(resolved.uuid, "GAME-UUID");
+
+    // Non-matching CLI app name is ignored if it does not hold overrides.
+    let no_override = launch::join_running_target(&hosts.list[0], 77, Some("Display Name"));
+    assert_eq!(no_override.id, 77);
+    assert_eq!(no_override.uuid, "");
+
+    // Loaded list wins when the app is listed, preserving HDR capability and metadata.
+    let listed = nightjar_core::http::App {
+        name: "Listed Game".into(),
+        id: 77,
+        hdr_supported: true,
+        uuid: "GAME-UUID".into(),
+        host_index: None,
+        art_version: String::new(),
+        control: nightjar_core::http::AppControl::None,
+        monitor_resume: false,
+    };
+    hosts.list[0].apps = Apps::Loaded(Arc::new(vec![listed.clone()]));
+    assert_eq!(launch::join_running_target(&hosts.list[0], 77, Some("GAME-UUID")), listed);
 }

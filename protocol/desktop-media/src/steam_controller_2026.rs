@@ -15,8 +15,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -160,9 +160,6 @@ const MAX_REPORTS_PER_TICK: usize = 32;
 const MAX_QUEUED_INPUT_EVENTS: usize = 128;
 /// Upper bound on queued haptic output writes so slow links never build an unbounded backlog.
 const MAX_QUEUED_HAPTIC_CMDS: usize = 32;
-/// Bounded wait when `arbitrate_hid` asks the worker to close a USB-forwarded HID handle before
-/// signaling `Registry::applied`.
-const WORKER_PAUSE_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// One enumerated SC26 HID interface candidate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1135,8 +1132,8 @@ enum WorkerCmd {
         force_scan: bool,
     },
     UpdateArbitration {
+        seq: u64,
         arbitration: Registry,
-        ack: Option<mpsc::SyncSender<()>>,
     },
     PausePaths(Vec<String>),
     ResumePaths {
@@ -1294,6 +1291,7 @@ struct WorkerShared {
     inbox_wake: Condvar,
     outbox: Mutex<WorkerOutbox>,
     has_events: AtomicBool,
+    arbitration_acked: AtomicU64,
 }
 
 struct WorkerDevice {
@@ -1566,8 +1564,8 @@ fn run_sc26_worker(
                     }
                 }
                 WorkerCmd::UpdateArbitration {
+                    seq,
                     arbitration: reg,
-                    ack,
                 } => {
                     arbitration = reg;
                     let forwarded = arbitration.forwarded();
@@ -1626,8 +1624,8 @@ fn run_sc26_worker(
                             }
                         }
                     }
-                    if let Some(ack) = ack {
-                        let _ = ack.try_send(());
+                    if seq != 0 {
+                        shared.arbitration_acked.fetch_max(seq, Ordering::Release);
                     }
                 }
                 WorkerCmd::PausePaths(paths) => {
@@ -2014,6 +2012,8 @@ enum Sc26Driver {
         ble_keepalive_interval: Duration,
         staged_events: VecDeque<WorkerEvent>,
         pending_reports: VecDeque<WorkerReport>,
+        arbitration_seq: u64,
+        pending_arbitration_seq: Option<u64>,
     },
 }
 
@@ -2090,6 +2090,8 @@ impl Sc26Manager {
                 ble_keepalive_interval,
                 staged_events: VecDeque::new(),
                 pending_reports: VecDeque::new(),
+                arbitration_seq: 0,
+                pending_arbitration_seq: None,
             },
             controllers: Vec::new(),
             paused: Vec::new(),
@@ -3653,7 +3655,13 @@ impl Sc26Manager {
             }
         }
 
-        if let Sc26Driver::Async { worker, .. } = &self.driver {
+        if let Sc26Driver::Async {
+            worker,
+            arbitration_seq,
+            pending_arbitration_seq,
+            ..
+        } = &mut self.driver
+        {
             if let Some(w) = worker.as_ref() {
                 let had_pauses = !pause_paths.is_empty();
                 if had_pauses {
@@ -3668,27 +3676,31 @@ impl Sc26Manager {
                         arbitration: arbitration.clone(),
                     });
                 }
-                // Wait for the worker to apply arbitration against its own `devices` list (and
-                // finish any preceding `CloseAll` / `PausePaths`) before `Registry::applied` lets
-                // `usbipd-win` / `libusb` open the device, even when `self.controllers` has not
-                // yet drained `WorkerEvent::Opened` or `sc26_disabled` was just toggled.
-                let wait_ack = had_pauses || !forwarded.is_empty() || arbitration.any_opening();
-                if wait_ack {
-                    let (tx, rx) = mpsc::sync_channel(1);
+                // Ask the worker to close matching HID handles and confirm asynchronously via
+                // `arbitration_acked`, without blocking the SDL main thread for 250 ms or falsely
+                // reporting `Registry::applied` before handles are actually closed.
+                let need_ack = had_pauses || !forwarded.is_empty() || arbitration.any_opening();
+                if need_ack {
+                    *arbitration_seq += 1;
+                    let seq = *arbitration_seq;
+                    *pending_arbitration_seq = Some(seq);
                     w.send(WorkerCmd::UpdateArbitration {
+                        seq,
                         arbitration: arbitration.clone(),
-                        ack: Some(tx),
                     });
-                    let _ = rx.recv_timeout(WORKER_PAUSE_ACK_TIMEOUT);
                 } else {
+                    *pending_arbitration_seq = None;
                     w.send(WorkerCmd::UpdateArbitration {
+                        seq: 0,
                         arbitration: arbitration.clone(),
-                        ack: None,
                     });
                 }
-            } else if !resume_paths.is_empty() {
-                for path in &resume_paths {
-                    self.paused.retain(|(p, _)| p != path);
+            } else {
+                *pending_arbitration_seq = None;
+                if !resume_paths.is_empty() {
+                    for path in &resume_paths {
+                        self.paused.retain(|(p, _)| p != path);
+                    }
                 }
             }
             return (cancelled_touches, removed);
@@ -3701,6 +3713,45 @@ impl Sc26Manager {
             let _ = self.scan(arbitration, sdl_used_indices, one_player, limit, true);
         }
         (cancelled_touches, removed)
+    }
+
+    /// True while an async `UpdateArbitration` handle-close command is awaiting worker ACK.
+    pub fn has_pending_arbitration(&self) -> bool {
+        matches!(
+            &self.driver,
+            Sc26Driver::Async {
+                worker: Some(_),
+                pending_arbitration_seq: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Non-blockingly polls whether any pending `UpdateArbitration` was acknowledged by
+    /// `nightjar-sc26` after closing matching HID handles. Returns `true` once `Registry::applied`
+    /// may safely advance.
+    pub fn poll_arbitration_applied(&mut self) -> bool {
+        let Sc26Driver::Async {
+            worker,
+            pending_arbitration_seq,
+            ..
+        } = &mut self.driver
+        else {
+            return true;
+        };
+        let Some(seq) = *pending_arbitration_seq else {
+            return true;
+        };
+        let Some(w) = worker.as_ref() else {
+            *pending_arbitration_seq = None;
+            return true;
+        };
+        if w.shared.arbitration_acked.load(Ordering::Acquire) >= seq {
+            *pending_arbitration_seq = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Yields open SC26 HID handles that match active USB-forwarding claims and resumes paused ones
@@ -3762,11 +3813,13 @@ impl Sc26Manager {
             epoch,
             staged_events,
             pending_reports,
+            pending_arbitration_seq,
             ..
         } = &mut self.driver
         {
             *epoch = epoch.wrapping_add(1);
             *scanning = false;
+            *pending_arbitration_seq = None;
             staged_events.clear();
             pending_reports.clear();
             if let Some(w) = worker.as_ref() {
@@ -3788,11 +3841,13 @@ impl Sc26Manager {
             epoch,
             staged_events,
             pending_reports,
+            pending_arbitration_seq,
             ..
         } = &mut self.driver
         {
             *epoch = epoch.wrapping_add(1);
             *scanning = false;
+            *pending_arbitration_seq = None;
             staged_events.clear();
             pending_reports.clear();
             if let Some(mut w) = worker.take() {
@@ -4827,7 +4882,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // USB forwarding arbitration synchronously closes the claimed USB handle on the worker.
+        // USB forwarding arbitration closes the claimed USB handle on the worker without blocking
+        // the main thread and only reports applied after the worker confirms closure.
         let claim = registry.claim(
             registry.owner(),
             usb_arbitration::Forwarded::new(VALVE_VENDOR_ID, SC26_USB_PRODUCT_ID, "1-8"),
@@ -4835,10 +4891,15 @@ mod tests {
         let close_before = state.lock().unwrap().close_count;
         let removed = mgr.arbitrate(&registry, &[], false, 16, Some(&mut q));
         assert_eq!(removed, vec![0]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !mgr.poll_arbitration_applied() {
+            assert!(Instant::now() < deadline, "worker did not ack UpdateArbitration in time");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert_eq!(
             state.lock().unwrap().close_count,
             close_before + 1,
-            "arbitrate must wait for worker to close paused USB handle before Registry::applied"
+            "arbitrate must wait for worker ack before Registry::applied"
         );
         drop(claim);
         let _ = mgr.arbitrate(&registry, &[], false, 16, Some(&mut q));
@@ -4903,13 +4964,19 @@ mod tests {
         );
         assert_eq!(state.lock().unwrap().close_count, 0);
 
-        // Claim the SC26 for USB forwarding and run `arbitrate_hid`: the worker MUST close the
-        // undrained handle synchronously before `arbitrate_hid` returns (before `Registry::applied`).
+        // Claim the SC26 for USB forwarding and run `arbitrate_hid`: it must return immediately
+        // without blocking, and `poll_arbitration_applied` stays false until the worker actually
+        // closes the undrained handle.
         let claim = registry.claim(
             registry.owner(),
             usb_arbitration::Forwarded::new(VALVE_VENDOR_ID, SC26_USB_PRODUCT_ID, "1-9"),
         );
         let _ = mgr.arbitrate_hid(&registry, &[], false, 16);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !mgr.poll_arbitration_applied() {
+            assert!(Instant::now() < deadline, "worker did not ack UpdateArbitration in time");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert_eq!(
             state.lock().unwrap().close_count,
             1,
