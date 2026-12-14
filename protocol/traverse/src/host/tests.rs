@@ -633,3 +633,99 @@ fn active_punching_tunnel_is_protected_against_stale_older_and_unstamped_punches
     assert!(host.is_ended(tag, session1));
     host.stop();
 }
+
+#[test]
+fn poll_device_finds_legacy_record_concurrently_without_waiting_on_dead_bucketed_lookup() {
+    let dht_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    dht_peer
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let dht_addr = dht_peer.local_addr().unwrap();
+
+    let mut cfg = config();
+    cfg.bootstrap = vec![dht_addr.to_string()];
+    let host = HostService::start(cfg).unwrap();
+    let device = Device {
+        id: "a".into(),
+        name: "Phone".into(),
+        secret: [7; 32],
+    };
+    let keys = Keys::new(device.secret);
+    let unix = unix_now();
+    let window = record::window(unix);
+    let client_session = [0x44; 16];
+    let client_record = Record {
+        role: Role::Client,
+        time: unix,
+        session: client_session,
+        peer_session: host.session(),
+        nat: Nat::None,
+        endpoints: vec!["127.0.0.1:49000".parse().unwrap()],
+        ports: None,
+    };
+    let [_, legacy_item] = client_record.items(&keys, window, [2; 12]);
+    let legacy_target = crate::dht::Item::target(&legacy_item.key, &legacy_item.salt);
+
+    let responder = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        for _ in 0..8 {
+            let Ok((len, from)) = dht_peer.recv_from(&mut buf) else {
+                break;
+            };
+            let Some(msg) = crate::bencode::decode(&buf[..len]) else {
+                continue;
+            };
+            let Some(tid) = msg.get(b"t").and_then(crate::bencode::Value::as_bytes) else {
+                continue;
+            };
+            let Some(target) = msg
+                .get(b"a")
+                .and_then(|a| a.get(b"target"))
+                .and_then(crate::bencode::Value::as_bytes)
+            else {
+                continue;
+            };
+            if target == legacy_target {
+                let reply = crate::bencode::Value::dict([
+                    ("t", crate::bencode::Value::bytes(tid)),
+                    ("y", crate::bencode::Value::bytes(*b"r")),
+                    (
+                        "r",
+                        crate::bencode::Value::dict([
+                            ("id", crate::bencode::Value::bytes([6u8; 20])),
+                            ("token", crate::bencode::Value::bytes(*b"tok")),
+                            ("v", crate::bencode::Value::bytes(legacy_item.value.clone())),
+                            ("k", crate::bencode::Value::bytes(legacy_item.key)),
+                            ("seq", crate::bencode::Value::Int(legacy_item.seq)),
+                            ("sig", crate::bencode::Value::bytes(legacy_item.signature)),
+                        ]),
+                    ),
+                ])
+                .encode();
+                let _ = dht_peer.send_to(&reply, from);
+                break;
+            }
+            // Drop bucketed lookup to simulate a missing/blackholed bucketed query.
+        }
+    });
+
+    host.set_devices(vec![device.clone()]);
+    let started = std::time::Instant::now();
+    host.poll_device(&device.id, &keys, unix);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "poll_device serialized or waited on dead bucketed query: {:?}",
+        started.elapsed()
+    );
+    let heard = host
+        .shared
+        .devices
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.device.id == device.id)
+        .and_then(|s| s.heard);
+    assert!(heard.is_some());
+    host.stop();
+    responder.join().unwrap();
+}

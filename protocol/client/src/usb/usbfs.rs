@@ -111,7 +111,7 @@ impl Flight {
         }
     }
 
-    fn reply(&self) -> Reply {
+    fn into_reply(mut self) -> (Completion, Reply) {
         let urb = self.urb.urb();
         let actual = usize::try_from(urb.actual_length).unwrap_or(0);
         let mut reply = Reply {
@@ -130,8 +130,16 @@ impl Flight {
                 let actual = actual.min(self.length as usize);
                 match self.direction {
                     Direction::In => {
-                        reply.data =
-                            self.buffer[skip..(skip + actual).min(self.buffer.len())].to_vec()
+                        let end = (skip + actual).min(self.buffer.len());
+                        if skip == 0 {
+                            self.buffer.truncate(end);
+                        } else if end > skip {
+                            self.buffer.copy_within(skip..end, 0);
+                            self.buffer.truncate(end - skip);
+                        } else {
+                            self.buffer.clear();
+                        }
+                        reply.data = self.buffer;
                     }
                     Direction::Out => reply.sent = actual as u32,
                 }
@@ -159,7 +167,7 @@ impl Flight {
                 reply.error_count = u32::try_from(urb.error_count).unwrap_or(0);
             }
         }
-        reply
+        (self.done, reply)
     }
 }
 
@@ -359,8 +367,8 @@ impl<K: Kernel> UsbfsDevice<K> {
         }
     }
 
-    /// The URB and buffer for `transfer`, or the status it fails with.
-    fn build(&self, transfer: &Transfer) -> Result<(UrbBox, Vec<u8>, Shape), i32> {
+    /// The URB and buffer for `transfer`, moving `transfer`'s OUT payload/iso list when used.
+    fn build(&self, transfer: &mut Transfer) -> Result<(UrbBox, Vec<u8>, Shape), i32> {
         if transfer.is_control() {
             return build_control(transfer);
         }
@@ -401,10 +409,10 @@ impl<K: Kernel> UsbfsDevice<K> {
             raw.kind = URB_ISO;
             raw.flags = URB_ISO_ASAP;
             raw.number_of_packets = transfer.iso.len() as i32;
-            (urb, buffer, Shape::Iso(transfer.iso.clone()))
+            (urb, buffer, Shape::Iso(std::mem::take(&mut transfer.iso)))
         } else {
             let buffer = match transfer.direction {
-                Direction::Out => transfer.data.clone(),
+                Direction::Out => std::mem::take(&mut transfer.data),
                 Direction::In => vec![0; length],
             };
             let mut urb = UrbBox::new(0);
@@ -796,8 +804,8 @@ fn complete<K: Kernel>(inner: &Inner<K>, urb: *mut Urb) {
         }
         (flight, was_control)
     };
-    let reply = flight.reply();
-    flight.done.complete(reply);
+    let (done, reply) = flight.into_reply();
+    done.complete(reply);
     if was_control {
         pump_ep0_queue(inner);
     }
@@ -845,7 +853,7 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
             .map_or(0, |i| i.class)
     }
 
-    fn submit(&self, transfer: Transfer, done: Completion) {
+    fn submit(&self, mut transfer: Transfer, done: Completion) {
         if transfer.is_control() {
             enum Action {
                 QueuedOrSubmitted,
@@ -908,7 +916,7 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
                 return done.complete(Reply::failed(wire::ENODEV));
             }
         }
-        let (urb, buffer, shape) = match self.build(&transfer) {
+        let (urb, buffer, shape) = match self.build(&mut transfer) {
             Ok(built) => built,
             Err(status) => return done.complete(Reply::failed(status)),
         };

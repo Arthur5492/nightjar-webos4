@@ -376,10 +376,54 @@ pub fn lan_destinations(registered: &[Ipv4Addr], interfaces: &[Interface]) -> Ve
     out
 }
 
+fn scoped_v6_addrs(ip: Ipv6Addr, port: u16, interfaces: &[Ipv6Interface]) -> Vec<SocketAddrV6> {
+    let mut out = Vec::new();
+    for interface in interfaces {
+        if !is_lan_v6(interface.ip)
+            || !interface.contains(ip)
+            || (ip.is_unicast_link_local() && interface.scope_id == 0)
+        {
+            continue;
+        }
+        let addr = SocketAddrV6::new(ip, port, 0, interface.scope_id);
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    if out.is_empty() && ip.is_unique_local() {
+        out.push(SocketAddrV6::new(ip, port, 0, 0));
+    }
+    out
+}
+
+/// TCP boot-probe targets for `address`: link-local IPv6 addresses require each matching
+/// interface's `scope_id` because `connect()` with `sin6_scope_id == 0` fails with `EINVAL`.
+pub fn probe_targets(
+    address: IpAddr,
+    port: u16,
+    interfaces_v6: &[Ipv6Interface],
+) -> Vec<SocketAddr> {
+    match address {
+        IpAddr::V4(ip) => vec![SocketAddr::V4(SocketAddrV4::new(ip, port))],
+        IpAddr::V6(ip) if ip.is_unicast_link_local() => scoped_v6_addrs(ip, port, interfaces_v6)
+            .into_iter()
+            .map(SocketAddr::V6)
+            .collect(),
+        IpAddr::V6(ip) => {
+            let scoped = if is_lan_v6(ip) {
+                scoped_v6_addrs(ip, port, interfaces_v6)
+            } else {
+                vec![SocketAddrV6::new(ip, port, 0, 0)]
+            };
+            scoped.into_iter().map(SocketAddr::V6).collect()
+        }
+    }
+}
+
 /// Where an IPv6 burst may go, for a relay that knows its IPv6 interfaces ([`Ipv6Interface`]):
 /// the PC's registered unique-local address as a unicast when the relay is on that site (or
 /// lists no IPv6 interfaces, leaving the route to the OS), its link-local address as a unicast
-/// scoped by the relay interface that contains it, and `ff02::1` scoped by every LAN IPv6
+/// scoped by each relay interface that contains it, and `ff02::1` scoped by every LAN IPv6
 /// interface the relay has. Nothing public, and never an address the request named.
 pub fn lan_destinations_v6(
     unicast: Option<Ipv6Addr>,
@@ -387,17 +431,13 @@ pub fn lan_destinations_v6(
 ) -> Vec<SocketAddrV6> {
     let mut out: Vec<SocketAddrV6> = Vec::new();
     if let Some(ip) = unicast.filter(|ip| is_lan_v6(*ip)) {
-        let scoped = interfaces
-            .iter()
-            .find(|interface| interface.contains(ip))
-            .map(|interface| interface.scope_id);
-        let destination = match (ip.is_unique_local(), scoped) {
-            (true, scope) => Some(SocketAddrV6::new(ip, WOL_PORT, 0, scope.unwrap_or(0))),
-            (false, Some(scope)) => Some(SocketAddrV6::new(ip, WOL_PORT, 0, scope)),
-            (false, None) => None,
-        };
-        if let Some(destination) = destination {
-            out.push(destination);
+        for destination in scoped_v6_addrs(ip, WOL_PORT, interfaces) {
+            if out.len() >= MAX_BURST_DESTINATIONS {
+                break;
+            }
+            if !out.contains(&destination) {
+                out.push(destination);
+            }
         }
     }
     for interface in interfaces {

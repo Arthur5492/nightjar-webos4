@@ -1295,6 +1295,157 @@ fn gf16_clean_gap_invalidates_immediately_and_emits_fec_status() {
     );
 }
 
+#[test]
+fn pyrowave_gf16_envelope_suppresses_early_chunks_and_decodes_cleanly() {
+    use rubylight_protocol::pyrowave::Records;
+
+    // Build a multi-chunk (>16 KiB) PyroWave bitstream with sequence header, two records, and a
+    // PADDING record so `Records::push_frame` exercises multi-packet envelope parsing.
+    let mut bitstream = Vec::new();
+    let header_w0 = 0x8000_0000u32 | 63u32 | (63u32 << 14) | (1u32 << 28);
+    let header_w1 = 2u32;
+    bitstream.extend_from_slice(&header_w0.to_le_bytes());
+    bitstream.extend_from_slice(&header_w1.to_le_bytes());
+
+    let mut rec0 = vec![0u8; 9000];
+    let r0_w0 = (1u32 << 28) | ((9000u32 / 4) << 16);
+    rec0[..4].copy_from_slice(&r0_w0.to_le_bytes());
+    rec0[4..8].copy_from_slice(&(0u32 << 8).to_le_bytes());
+    rec0[8..].fill(0x3C);
+    bitstream.extend_from_slice(&rec0);
+
+    // PADDING record (16 bytes total: u32::MAX, word_count=2, 8 zero bytes).
+    bitstream.extend_from_slice(&u32::MAX.to_le_bytes());
+    bitstream.extend_from_slice(&2u32.to_le_bytes());
+    bitstream.extend_from_slice(&[0u8; 8]);
+
+    let mut rec1 = vec![0u8; 9500];
+    let r1_w0 = (1u32 << 28) | ((9500u32 / 4) << 16);
+    rec1[..4].copy_from_slice(&r1_w0.to_le_bytes());
+    rec1[4..8].copy_from_slice(&(1u32 << 8).to_le_bytes());
+    rec1[8..].fill(0x5A);
+    bitstream.extend_from_slice(&rec1);
+
+    let mut cfg = config(0x01_0000);
+    cfg.packet_size = 1400;
+    cfg.pyrowave_records = true;
+    cfg.early_chunks = true;
+    let mut rx = VideoReceiver::new(cfg);
+    rx.enable_gf16();
+    let mut seq = 1u16;
+    let pkts = gf16_test_frame(&mut seq, 1, &bitstream, 2, 1024, 100, 20);
+    let mut events = Vec::new();
+    for pkt in &pkts {
+        rx.receive(pkt, 50_000, &mut events);
+    }
+
+    assert!(
+        !events.iter().any(|e| matches!(e, VideoEvent::Chunk { .. })),
+        "GF(2^16) PyroWave must not flood Item::Chunk for an already-assembled frame"
+    );
+    let frames = frames(&events);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(&frames[0].data()[..4], &[0, 0, 0, 0]);
+    assert_eq!(frames[0].host_processing_latency, 7);
+
+    let mut records = Records::with_geometry(64, 64, false);
+    let mut pushed = Vec::new();
+    assert!(records.push_frame(frames[0].data(), |slice| {
+        pushed.push(slice.to_vec());
+        true
+    }));
+    assert_eq!(records.loss_percent, 0.0);
+    assert_eq!(pushed.len(), 3);
+    assert_eq!(pushed[1], rec0);
+    assert_eq!(pushed[2], rec1);
+}
+
+#[test]
+fn encrypted_gf16_feedback_pre_drops_beyond_trailing_window_and_counts_unique_shards() {
+    use aes_gcm::aead::generic_array::GenericArray;
+    use aes_gcm::aead::{AeadInPlace, KeyInit};
+    use rubylight_protocol::fec_gf16::{
+        BlockHeader, HEADER_OFFSET, MULTI_FEC_FLAG_GF16, MULTI_FEC_FLAGS_OFFSET, PAYLOAD_OFFSET,
+    };
+
+    let key = [19u8; 16];
+    let cipher = aes_gcm::Aes128Gcm::new(GenericArray::from_slice(&key));
+    let encrypt = |mut pkt: Vec<u8>, n: u64, frame_num: u32| {
+        let mut iv = [0u8; 12];
+        iv[..8].copy_from_slice(&n.to_le_bytes());
+        let tag = cipher
+            .encrypt_in_place_detached(GenericArray::from_slice(&iv), &[], &mut pkt)
+            .unwrap();
+        let mut out = iv.to_vec();
+        out.extend_from_slice(&frame_num.to_le_bytes());
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&pkt);
+        out
+    };
+
+    let mut cfg = config(0x1000);
+    cfg.encryption_key = Some(key);
+    let mut rx = VideoReceiver::new(cfg);
+    rx.enable_gf16();
+    rx.enable_transport_feedback();
+
+    let mut seq = 1u16;
+    let f25 = gf16_test_frame(&mut seq, 25, &h264_idr(), 2, 64, 100, 50);
+    assert!(f25.len() >= 3);
+    let mut events = Vec::new();
+    // Deliver data shards for frame 25, then a duplicate data shard and trailing parity shard.
+    let data_count = usize::from(f25[0][HEADER_OFFSET + 2]);
+    for (i, pkt) in f25.iter().take(data_count).enumerate() {
+        rx.receive(&encrypt(pkt.clone(), i as u64, 25), 1_000, &mut events);
+    }
+    rx.receive(&encrypt(f25[0].clone(), 100, 25), 1_050, &mut events);
+    rx.receive(
+        &encrypt(f25[data_count].clone(), 101, 25),
+        1_100,
+        &mut events,
+    );
+    let fec_block = events
+        .iter()
+        .find_map(|e| match e {
+            VideoEvent::Signal(VideoSignal::FecBlock(b)) if b.frame == 25 => Some(*b),
+            _ => None,
+        })
+        .expect("FecBlock for frame 25");
+    assert_eq!(fec_block.arrived_shards, data_count as u32);
+    assert_eq!(fec_block.missing_shards, 0);
+
+    // Tampered frame 5 (25 - 5 = 20 > ENCRYPTED_FEEDBACK_TRAILING_FRAMES = 16) must drop pre-AEAD.
+    let mut stale = vec![0u8; PAYLOAD_OFFSET + 64];
+    stale[0] = 0x90;
+    stale[20..24].copy_from_slice(&5u32.to_le_bytes());
+    stale[MULTI_FEC_FLAGS_OFFSET] = 0x10 | MULTI_FEC_FLAG_GF16;
+    stale[HEADER_OFFSET..PAYLOAD_OFFSET].copy_from_slice(
+        &BlockHeader {
+            shard_index: 0,
+            data_shards: 1,
+            parity_shards: 0,
+            block_index: 0,
+            block_count: 1,
+        }
+        .encode(),
+    );
+    let mut enc_stale = encrypt(stale.clone(), 200, 5);
+    enc_stale[20] ^= 0xFF;
+    rx.receive(&enc_stale, 2_000, &mut events);
+    assert_eq!(
+        rx.stats().decrypt_failures,
+        0,
+        "frame older than ENCRYPTED_FEEDBACK_TRAILING_FRAMES must drop before AEAD"
+    );
+
+    // Tampered frame 15 (25 - 15 = 10 <= 16) still enters AEAD so valid trailing feedback tallies.
+    stale[20..24].copy_from_slice(&15u32.to_le_bytes());
+    let mut enc_recent = encrypt(stale, 201, 15);
+    enc_recent[20] ^= 0xFF;
+    rx.receive(&enc_recent, 2_100, &mut events);
+    assert_eq!(rx.stats().decrypt_failures, 1);
+}
+
 mod capture_timing;
 mod dolby_vision;
 pub(crate) mod early_chunks;

@@ -625,12 +625,10 @@ impl WakeRelayPeer {
     /// does or when [`crate::wake_relay::BOOT_WAIT_SECONDS`] ran out ([`FINAL_COPIES`] times, as
     /// one lost datagram must not hide the outcome).
     fn watch(&self, enrollment: &Enrollment, tag: [u8; 8], session: [u8; 16], nonce: [u8; 16]) {
-        let Some(target) = enrollment
-            .address
-            .map(|address| SocketAddr::new(address, enrollment.http_port))
-        else {
+        let Some(address) = enrollment.address else {
             return;
         };
+        let http_port = enrollment.http_port;
         let name = enrollment.target_name.clone();
         let watching = self.clone();
         let _ = thread::Builder::new()
@@ -655,7 +653,15 @@ impl WakeRelayPeer {
                     let Some(_) = peer_alive else {
                         return;
                     };
-                    if watching.shared.lan.is_up(target) {
+                    let targets = crate::wake_relay::probe_targets(
+                        address,
+                        http_port,
+                        &watching.shared.lan.interfaces_v6(),
+                    );
+                    if targets
+                        .into_iter()
+                        .any(|target| watching.shared.lan.is_up(target))
+                    {
                         break Status::HostAwake;
                     }
                     if started.elapsed() >= wait {

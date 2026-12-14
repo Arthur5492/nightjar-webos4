@@ -572,7 +572,13 @@ impl VideoReceiver {
     /// Enables GF(2^16) Leopard-RS reassembly for a stream that negotiated `x-rl-video.fecGf16:1`.
     pub fn enable_gf16(&mut self) {
         let gf16 = self.gf16.get_or_insert_with(Gf16Receive::default);
-        gf16.assembler.set_capture_timing(self.config.capture_timing);
+        gf16.assembler
+            .set_capture_timing(self.config.capture_timing);
+        if self.config.pyrowave_records {
+            gf16.assembler.set_pyrowave_records(usize::from(
+                rubylight_protocol::video_packet::MAX_VIDEO_PACKET,
+            ));
+        }
         self.depacketizer.enable_gf16();
     }
 
@@ -674,27 +680,28 @@ impl VideoReceiver {
             // decryption whenever arrival feedback does not need to authenticate and tally them.
             let clear_frame = le32(datagram, 12);
             if let Some(gf16) = self.gf16.as_ref() {
-                if self.feedback.is_none()
-                    && clear_frame != 0
-                    && gf16.assembler.rejects_frame(clear_frame)
-                {
-                    return;
+                if clear_frame != 0 {
+                    let drop_pre_decrypt = if self.feedback.is_none() {
+                        gf16.assembler.rejects_frame(clear_frame)
+                    } else {
+                        gf16.assembler.current_frame().is_some_and(|current| {
+                            is_before32(clear_frame, current)
+                                && current.wrapping_sub(clear_frame)
+                                    > ENCRYPTED_FEEDBACK_TRAILING_FRAMES
+                        })
+                    };
+                    if drop_pre_decrypt {
+                        return;
+                    }
                 }
             } else if clear_frame != 0
                 && is_before32(clear_frame, self.queue.current_frame_number())
                 && (self.feedback.is_none()
-                    || self
-                        .queue
-                        .current_frame_number()
-                        .wrapping_sub(clear_frame)
+                    || self.queue.current_frame_number().wrapping_sub(clear_frame)
                         > ENCRYPTED_FEEDBACK_TRAILING_FRAMES)
             {
                 return;
             }
-        }
-        if self.decryptor.is_none() && self.gf16.is_some() && Self::is_gf16_packet(datagram) {
-            self.receive_gf16(datagram, now_us, sink);
-            return;
         }
         let mut buf = self.pools.packet();
         let len = if let Some(decryptor) = &self.decryptor {
@@ -1044,11 +1051,12 @@ impl VideoReceiver {
                 missing_shards: gf_frame.recovered as u32,
                 unrecovered: false,
             }));
-            self.depacketizer.process_gf16_frame(
+            self.depacketizer.process_gf16_frame_with_envelope(
                 &mut gf_frame,
                 gf16.extra_flags,
                 gf16.first_receive_us,
                 gf16.rtp_timestamp,
+                gf16.assembler.last_frame_enveloped(),
                 &mut io,
             );
             gf16.frame_buf = gf_frame.data;

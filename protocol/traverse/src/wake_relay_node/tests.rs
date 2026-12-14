@@ -737,3 +737,135 @@ fn sources_resolves_lan_unicast_and_limited_broadcast_without_subnet_broadcast()
         vec![Some(Ipv4Addr::new(10, 1, 0, 1)); overlap_burst.packets.len()]
     );
 }
+
+#[test]
+fn watch_probes_link_local_v6_with_interface_scope_id() {
+    struct ScopedLan {
+        probed: Mutex<Vec<SocketAddr>>,
+    }
+    impl Lan for ScopedLan {
+        fn interfaces(&self) -> Vec<Interface> {
+            Vec::new()
+        }
+        fn interfaces_v6(&self) -> Vec<Ipv6Interface> {
+            vec![Ipv6Interface {
+                ip: "fe80::20".parse().unwrap(),
+                prefix: 64,
+                scope_id: 7,
+            }]
+        }
+        fn send(&self, burst: &Burst) -> usize {
+            burst.packets_v6.len()
+        }
+        fn is_up(&self, address: SocketAddr) -> bool {
+            self.probed.lock().unwrap().push(address);
+            matches!(address, SocketAddr::V6(v6) if v6.scope_id() == 7)
+        }
+    }
+
+    let lan = Arc::new(ScopedLan {
+        probed: Mutex::new(Vec::new()),
+    });
+    let peer = WakeRelayPeer::start(
+        RelayConfig {
+            bind: loopback(),
+            stun_servers: Vec::new(),
+            bootstrap: Vec::new(),
+        },
+        lan.clone(),
+    )
+    .unwrap();
+    let mut enrolled = enrollment();
+    let link_local: std::net::Ipv6Addr = "fe80::30".parse().unwrap();
+    enrolled.broadcasts.clear();
+    enrolled.address = Some(IpAddr::V6(link_local));
+    peer.set_enrollments(vec![enrolled]);
+
+    let result = request_wake(request(&peer, 2), &AtomicBool::new(false), &mut |_| {});
+    peer.stop();
+    assert_eq!(result.map(|s| s.status), Ok(Status::HostAwake));
+    assert_eq!(
+        lan.probed.lock().unwrap().as_slice(),
+        &[SocketAddr::V6(std::net::SocketAddrV6::new(
+            link_local, 47989, 0, 7
+        ))]
+    );
+}
+
+#[test]
+fn requester_look_up_finds_legacy_concurrently_without_waiting_on_dead_bucketed() {
+    let dht_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    dht_peer
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let dht_addr = dht_peer.local_addr().unwrap();
+    let node = Node::bind(loopback(), vec![dht_addr.to_string()]).unwrap();
+    let secret = device_secret(&[21; 32], TARGET, &device(), 2);
+    let keys = Keys::new(secret);
+    let unix = unix_now();
+    let window = record::window(unix);
+    let relay_record = Record {
+        role: Role::WakeRelay,
+        time: unix,
+        session: [0x55; 16],
+        peer_session: [0; 16],
+        nat: Nat::None,
+        endpoints: vec!["127.0.0.1:49001".parse().unwrap()],
+        ports: None,
+    };
+    let [_, legacy_item] = relay_record.items(&keys, window, [3; 12]);
+    let legacy_target = crate::dht::Item::target(&legacy_item.key, &legacy_item.salt);
+
+    let responder = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        for _ in 0..8 {
+            let Ok((len, from)) = dht_peer.recv_from(&mut buf) else {
+                break;
+            };
+            let Some(msg) = crate::bencode::decode(&buf[..len]) else {
+                continue;
+            };
+            let Some(tid) = msg.get(b"t").and_then(crate::bencode::Value::as_bytes) else {
+                continue;
+            };
+            let Some(target) = msg
+                .get(b"a")
+                .and_then(|a| a.get(b"target"))
+                .and_then(crate::bencode::Value::as_bytes)
+            else {
+                continue;
+            };
+            if target == legacy_target {
+                let reply = crate::bencode::Value::dict([
+                    ("t", crate::bencode::Value::bytes(tid)),
+                    ("y", crate::bencode::Value::bytes(*b"r")),
+                    (
+                        "r",
+                        crate::bencode::Value::dict([
+                            ("id", crate::bencode::Value::bytes([7u8; 20])),
+                            ("token", crate::bencode::Value::bytes(*b"tok")),
+                            ("v", crate::bencode::Value::bytes(legacy_item.value.clone())),
+                            ("k", crate::bencode::Value::bytes(legacy_item.key)),
+                            ("seq", crate::bencode::Value::Int(legacy_item.seq)),
+                            ("sig", crate::bencode::Value::bytes(legacy_item.signature)),
+                        ]),
+                    ),
+                ])
+                .encode();
+                let _ = dht_peer.send_to(&reply, from);
+                break;
+            }
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let found = requester::look_up(&node, &keys, &AtomicBool::new(false));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "requester look_up waited on dead bucketed query: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(found.map(|r| r.session), Some([0x55; 16]));
+    node.stop();
+    responder.join().unwrap();
+}

@@ -219,6 +219,7 @@ impl Depacketizer {
     fn cleanup_frame_state(&mut self) {
         self.data.clear();
         self.buffers.clear();
+        self.decoding_frame = false;
     }
 
     /// Drops the frame in progress and decides whether recovery needs a key frame or RFI.
@@ -590,12 +591,34 @@ impl Depacketizer {
     }
 
     /// Processes a whole frame reassembled from GF(2^16) FEC blocks.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn process_gf16_frame<S: VideoSink>(
         &mut self,
         gf: &mut crate::fec_gf16::Gf16Frame,
         extra_flags: u8,
         receive_time_us: u64,
         rtp_timestamp: u32,
+        io: &mut Io<S>,
+    ) {
+        self.process_gf16_frame_with_envelope(
+            gf,
+            extra_flags,
+            receive_time_us,
+            rtp_timestamp,
+            false,
+            io,
+        );
+    }
+
+    /// Processes a whole frame reassembled from GF(2^16) FEC blocks, swapping `gf.data` directly
+    /// when `already_enveloped` is set so PyroWave+GF16 avoids extra copies and early-chunk churn.
+    pub(super) fn process_gf16_frame_with_envelope<S: VideoSink>(
+        &mut self,
+        gf: &mut crate::fec_gf16::Gf16Frame,
+        extra_flags: u8,
+        receive_time_us: u64,
+        rtp_timestamp: u32,
+        already_enveloped: bool,
         io: &mut Io<S>,
     ) {
         let frame_index = gf.frame_index;
@@ -644,57 +667,32 @@ impl Depacketizer {
             _ => {}
         }
         if self.records {
-            let data = gf.data.as_slice();
-            let chunk_cap = self.max_packet_bytes.max(16);
-            let total_len = 8 + data.len();
-            let last_rem = total_len % chunk_cap;
-            let last_len = if last_rem == 0 { chunk_cap } else { last_rem };
-            let latency_bytes = gf.host_latency.to_le_bytes();
-            let last_len_bytes = (last_len as u16).to_le_bytes();
-            let nv_header = [
-                1,
-                latency_bytes[0],
-                latency_bytes[1],
-                2,
-                last_len_bytes[0],
-                last_len_bytes[1],
-                0,
-                0,
-            ];
-            let first_take = data.len().min(chunk_cap - 8);
-            let mut first_chunk = std::mem::take(&mut self.pyro_header_buf);
-            first_chunk.clear();
-            first_chunk.reserve(8 + first_take);
-            first_chunk.extend_from_slice(&nv_header);
-            first_chunk.extend_from_slice(&data[..first_take]);
-            let mut first_flags = PYRO_PACKET_FRAME_START | PYRO_PACKET_RECORD_START;
-            if first_take == data.len() {
-                first_flags |= PYRO_PACKET_FRAME_END;
-            }
-            let ok = self.append_pyrowave_packet(&first_chunk, first_flags);
-            if ok && self.early {
-                io.sink.chunk(true, first_flags, &first_chunk);
-            }
-            self.pyro_header_buf = first_chunk;
-            if !ok {
-                self.cleanup_frame_state();
-                return;
-            }
-            let mut offset = first_take;
-            while offset < data.len() {
-                let end = (offset + chunk_cap).min(data.len());
-                let mut flags = PYRO_PACKET_CONTIGUOUS;
-                if end == data.len() {
-                    flags |= PYRO_PACKET_FRAME_END;
-                }
-                if !self.append_pyrowave_packet(&data[offset..end], flags) {
+            if already_enveloped {
+                if gf.data.len() > self.max_frame_bytes {
                     self.cleanup_frame_state();
                     return;
                 }
-                if self.early {
-                    io.sink.chunk(false, flags, &data[offset..end]);
+                self.queue_owned_fragment(&mut gf.data);
+            } else {
+                let chunk_cap = usize::from(rubylight_protocol::video_packet::MAX_VIDEO_PACKET);
+                if crate::fec_gf16::pyrowave_envelope_len(gf.data.len(), chunk_cap)
+                    > self.max_frame_bytes
+                {
+                    self.cleanup_frame_state();
+                    return;
                 }
-                offset = end;
+                crate::fec_gf16::write_pyrowave_envelope(
+                    [gf.data.as_slice()],
+                    0,
+                    gf.data.len(),
+                    gf.host_latency,
+                    chunk_cap,
+                    &mut self.data,
+                );
+                self.buffers.push(FrameBuffer {
+                    kind: BufferType::PicData,
+                    range: 0..self.data.len(),
+                });
             }
             self.frame_type = FrameType::Idr;
             self.waiting_for_idr_frame = false;
@@ -1022,5 +1020,65 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].presentation_time_us, 0);
         assert_eq!(frames[1].presentation_time_us, 16_666);
+    }
+
+    #[test]
+    fn gf16_pyrowave_oversized_frame_clears_decoding_frame() {
+        let mut cfg = av1_config();
+        cfg.pyrowave_records = true;
+        cfg.early_chunks = true;
+        let mut depacketizer = Depacketizer::new(&cfg);
+        let limit = depacketizer.max_frame_bytes();
+        let mut pools = Pools {
+            packet_size: cfg.packet_size,
+            packets: Vec::new(),
+            frames: Vec::new(),
+        };
+        let mut stats = VideoStats::default();
+        let mut events = Vec::new();
+
+        let mut oversized = Gf16Frame {
+            frame_index: 1,
+            frame_type: 2,
+            host_latency: 0,
+            capture_start_host_us: 0,
+            data: vec![0xCC; limit + 64],
+            recovered: 0,
+        };
+        let mut io = Io {
+            sink: &mut events,
+            pools: &mut pools,
+            stats: &mut stats,
+            now_us: 10_000,
+        };
+        depacketizer.process_gf16_frame(&mut oversized, 0, 10_000, 900, &mut io);
+        assert!(!depacketizer.decoding_frame);
+        assert!(emitted_frames(&events).is_empty());
+
+        // Same when already formatted as an envelope before process_gf16_frame_with_envelope.
+        let mut oversized_env = Gf16Frame {
+            frame_index: 2,
+            frame_type: 2,
+            host_latency: 0,
+            capture_start_host_us: 0,
+            data: vec![0; limit + 1],
+            recovered: 0,
+        };
+        let mut io = Io {
+            sink: &mut events,
+            pools: &mut pools,
+            stats: &mut stats,
+            now_us: 20_000,
+        };
+        depacketizer.process_gf16_frame_with_envelope(
+            &mut oversized_env,
+            0,
+            20_000,
+            1_800,
+            true,
+            &mut io,
+        );
+        assert!(!depacketizer.decoding_frame);
+        assert!(emitted_frames(&events).is_empty());
     }
 }

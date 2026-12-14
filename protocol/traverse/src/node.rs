@@ -534,14 +534,15 @@ impl Node {
     }
 
     /// Runs one lookup towards `target`, sending `make(tid)` to each node, and hands every
-    /// reply to `on_reply`.
-    fn lookup(
+    /// reply to `on_reply`, stopping early if `should_stop` returns `true`.
+    fn lookup_until(
         &self,
         target: Id,
         make: impl Fn(Tid) -> Vec<u8>,
         mut on_reply: impl FnMut(&dht::Reply),
+        should_stop: impl Fn() -> bool,
     ) -> Lookup {
-        if self.is_stopped() {
+        if self.is_stopped() || should_stop() {
             return Lookup::new(target, &[], 0);
         }
         let (sender, answers) = mpsc::channel::<DhtAnswer>();
@@ -554,8 +555,10 @@ impl Node {
         let mut lookup = Lookup::new(target, &self.seeds(), first);
         let mut registered: Vec<Tid> = Vec::new();
         let start = self.now();
+        let mut cancelled = false;
         loop {
-            if self.is_stopped() {
+            if self.is_stopped() || should_stop() {
+                cancelled = true;
                 break;
             }
             let now = self.now();
@@ -570,7 +573,11 @@ impl Node {
             for (to, tid) in queries {
                 self.send(to, &make(tid));
             }
-            if lookup.done() || now - start > LOOKUP_DEADLINE || self.is_stopped() {
+            if lookup.done() || now - start > LOOKUP_DEADLINE {
+                break;
+            }
+            if self.is_stopped() || should_stop() {
+                cancelled = true;
                 break;
             }
             match answers.recv_timeout(Duration::from_millis(100)) {
@@ -598,7 +605,7 @@ impl Node {
         let excess = state.known.len().saturating_sub(KEPT_NODES);
         state.known.drain(..excess);
         drop(state);
-        if responsive.is_empty() {
+        if responsive.is_empty() && !cancelled && !self.is_stopped() && !should_stop() {
             // Nothing answered: the kept addresses may be stale, so the next lookup resolves
             // the names again.
             *self.shared.resolved.lock().unwrap() = None;
@@ -608,15 +615,99 @@ impl Node {
 
     /// The newest valid item of `key` and `salt` in the DHT, and the nodes a put should go to.
     pub fn get(&self, key: &[u8; 32], salt: &[u8]) -> (Option<Item>, Vec<(SocketAddr, Vec<u8>)>) {
+        self.get_until(key, salt, || false)
+    }
+
+    /// Like [`Self::get`], stopping early once `should_stop` returns `true`.
+    pub fn get_until(
+        &self,
+        key: &[u8; 32],
+        salt: &[u8],
+        should_stop: impl Fn() -> bool,
+    ) -> (Option<Item>, Vec<(SocketAddr, Vec<u8>)>) {
         let target = Item::target(key, salt);
         let id = self.shared.id;
         let mut newest = Newest::default();
-        let mut lookup = self.lookup(
+        let mut lookup = self.lookup_until(
             target,
             |tid| dht::get(tid, &id, &target, None),
             |reply| newest.offer(reply, salt, key),
+            should_stop,
         );
         (newest.item, lookup.writable())
+    }
+
+    /// Looks up multiple `(key, salt)` targets concurrently via [`Self::get_until`], cancelling
+    /// remaining lookups once `cancel` becomes `true` or `cancels_others(index, &value)` returns
+    /// `true`. Results are returned in the same slot order as `queries`.
+    pub(crate) fn get_concurrent<T: Send>(
+        &self,
+        queries: &[(&[u8; 32], &[u8])],
+        cancel: Option<&AtomicBool>,
+        parse: impl Fn(usize, Item) -> Option<T> + Sync,
+        cancels_others: impl Fn(usize, &T) -> bool + Sync,
+    ) -> Vec<Option<T>> {
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        let found_stop = AtomicBool::new(false);
+        let should_stop = || {
+            found_stop.load(Ordering::Acquire)
+                || cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+        };
+        let run_one = |index: usize, key: &[u8; 32], salt: &[u8]| -> Option<T> {
+            let (item, _) = self.get_until(key, salt, should_stop);
+            let parsed = item.and_then(|item| parse(index, item));
+            if let Some(value) = parsed.as_ref()
+                && cancels_others(index, value)
+            {
+                found_stop.store(true, Ordering::Release);
+            }
+            parsed
+        };
+        let mut results: Vec<Option<T>> = (0..queries.len()).map(|_| None).collect();
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(queries.len().saturating_sub(1));
+            let mut fallback = Vec::new();
+            for (index, &(key, salt)) in queries.iter().enumerate().skip(1) {
+                let run = &run_one;
+                match thread::Builder::new()
+                    .name("dht lookup".into())
+                    .spawn_scoped(scope, move || run(index, key, salt))
+                {
+                    Ok(handle) => handles.push((index, handle)),
+                    Err(_) => fallback.push(index),
+                }
+            }
+            results[0] = run_one(0, queries[0].0, queries[0].1);
+            for index in fallback {
+                if !should_stop() {
+                    results[index] = run_one(index, queries[index].0, queries[index].1);
+                }
+            }
+            for (index, handle) in handles {
+                if let Ok(value) = handle.join() {
+                    results[index] = value;
+                }
+            }
+        });
+        results
+    }
+
+    /// Publishes two items concurrently (for example bucketed + legacy dual-publish) and returns
+    /// `(first_confirmed, second_confirmed)`.
+    pub(crate) fn put_both(&self, first: &Item, second: &Item) -> (usize, usize) {
+        thread::scope(|scope| {
+            let second_put = thread::Builder::new()
+                .name("dht put".into())
+                .spawn_scoped(scope, || self.put(second));
+            let first_confirmed = self.put(first);
+            let second_confirmed = match second_put {
+                Ok(handle) => handle.join().unwrap_or(0),
+                Err(_) => self.put(second),
+            };
+            (first_confirmed, second_confirmed)
+        })
     }
 
     /// Stores `item` on the nodes closest to it; returns how many confirmed.
@@ -1636,5 +1727,157 @@ mod tests {
 
         dht_node.stop();
         node.stop();
+    }
+
+    #[test]
+    fn get_concurrent_cancels_slow_sibling_without_clearing_dns_and_put_both_overlaps() {
+        let dht_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dht_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let dht_addr = dht_peer.local_addr().unwrap();
+        let node = Node::bind("127.0.0.1:0".parse().unwrap(), vec![dht_addr.to_string()]).unwrap();
+        // Pre-populate DNS resolution cache and verify early cancellation leaves it intact.
+        *node.shared.resolved.lock().unwrap() = Some((node.now(), vec![dht_addr]));
+
+        let item_a_key = [11u8; 32];
+        let item_b = Item::sign(&[22u8; 32], b"salt-b".to_vec(), 9, b"fast-b".to_vec());
+        let target_b = Item::target(&item_b.key, &item_b.salt);
+        let expected_b = item_b.clone();
+
+        let responder = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut seen_queries = 0usize;
+            while seen_queries < 6 {
+                let Ok((len, from)) = dht_peer.recv_from(&mut buf) else {
+                    break;
+                };
+                let Some(msg) = crate::bencode::decode(&buf[..len]) else {
+                    continue;
+                };
+                let Some(tid) = msg.get(b"t").and_then(crate::bencode::Value::as_bytes) else {
+                    continue;
+                };
+                let Some(a) = msg.get(b"a") else {
+                    continue;
+                };
+                let Some(target) = a.get(b"target").and_then(crate::bencode::Value::as_bytes)
+                else {
+                    continue;
+                };
+                seen_queries += 1;
+                if target == target_b {
+                    let reply = crate::bencode::Value::dict([
+                        ("t", crate::bencode::Value::bytes(tid)),
+                        ("y", crate::bencode::Value::bytes(*b"r")),
+                        (
+                            "r",
+                            crate::bencode::Value::dict([
+                                ("id", crate::bencode::Value::bytes([4u8; 20])),
+                                ("token", crate::bencode::Value::bytes(*b"tok")),
+                                ("v", crate::bencode::Value::bytes(expected_b.value.clone())),
+                                ("k", crate::bencode::Value::bytes(expected_b.key)),
+                                ("seq", crate::bencode::Value::Int(expected_b.seq)),
+                                ("sig", crate::bencode::Value::bytes(expected_b.signature)),
+                            ]),
+                        ),
+                    ])
+                    .encode();
+                    let _ = dht_peer.send_to(&reply, from);
+                    break;
+                }
+                // Deliberately drop target A to simulate an unreachable/slow lookup.
+            }
+        });
+
+        let started = Instant::now();
+        let queries = [
+            (&item_a_key, b"salt-a".as_slice()),
+            (&item_b.key, item_b.salt.as_slice()),
+        ];
+        let results = node.get_concurrent(&queries, None, |_, item| Some(item), |idx, _| idx == 1);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "get_concurrent waited for cancelled sibling: {elapsed:?}"
+        );
+        assert!(results[0].is_none());
+        assert_eq!(results[1].as_ref().map(|i| &i.value), Some(&item_b.value));
+        assert!(
+            node.shared.resolved.lock().unwrap().is_some(),
+            "cancelled sibling lookup must not clear cached DNS seeds"
+        );
+        node.stop();
+        responder.join().unwrap();
+
+        // Verify put_both dispatches both items' lookups concurrently on the same Node.
+        let put_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        put_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let put_addr = put_peer.local_addr().unwrap();
+        let put_node =
+            Node::bind("127.0.0.1:0".parse().unwrap(), vec![put_addr.to_string()]).unwrap();
+        let first = Item::sign(&[31u8; 32], b"s1".to_vec(), 1, b"v1".to_vec());
+        let second = Item::sign(&[32u8; 32], b"s2".to_vec(), 1, b"v2".to_vec());
+        let responder = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut gets = Vec::new();
+            while gets.len() < 2 {
+                let (len, from) = put_peer.recv_from(&mut buf).unwrap();
+                let msg = crate::bencode::decode(&buf[..len]).unwrap();
+                if msg.get(b"q").and_then(crate::bencode::Value::as_bytes) == Some(b"get_peers") {
+                    continue;
+                }
+                let tid = msg
+                    .get(b"t")
+                    .and_then(crate::bencode::Value::as_bytes)
+                    .unwrap()
+                    .to_vec();
+                gets.push((tid, from));
+            }
+            for (tid, from) in gets {
+                let reply = crate::bencode::Value::dict([
+                    ("t", crate::bencode::Value::bytes(tid)),
+                    ("y", crate::bencode::Value::bytes(*b"r")),
+                    (
+                        "r",
+                        crate::bencode::Value::dict([
+                            ("id", crate::bencode::Value::bytes([5u8; 20])),
+                            ("token", crate::bencode::Value::bytes(*b"tok")),
+                        ]),
+                    ),
+                ])
+                .encode();
+                put_peer.send_to(&reply, from).unwrap();
+            }
+            for _ in 0..2 {
+                let (len, from) = put_peer.recv_from(&mut buf).unwrap();
+                let msg = crate::bencode::decode(&buf[..len]).unwrap();
+                let tid = msg
+                    .get(b"t")
+                    .and_then(crate::bencode::Value::as_bytes)
+                    .unwrap();
+                let reply = crate::bencode::Value::dict([
+                    ("t", crate::bencode::Value::bytes(tid)),
+                    ("y", crate::bencode::Value::bytes(*b"r")),
+                    (
+                        "r",
+                        crate::bencode::Value::dict([(
+                            "id",
+                            crate::bencode::Value::bytes([5u8; 20]),
+                        )]),
+                    ),
+                ])
+                .encode();
+                put_peer.send_to(&reply, from).unwrap();
+            }
+        });
+        let started = Instant::now();
+        let (c1, c2) = put_node.put_both(&first, &second);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!((c1, c2), (1, 1));
+        put_node.stop();
+        responder.join().unwrap();
     }
 }

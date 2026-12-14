@@ -549,3 +549,27 @@ fn concurrent_ep0_control_transfers_are_serialized() {
     drop(driver);
     served.join().unwrap().unwrap();
 }
+
+#[test]
+fn bulk_out_moves_transfer_buffer_without_copy() {
+    let kernel = FakeKernel::new();
+    let device = UsbfsDevice::open(kernel, PATH).unwrap();
+    let data = vec![0x5Au8; 4096];
+    let expected_ptr = data.as_ptr();
+    let mut transfer = Transfer {
+        seqnum: 2,
+        endpoint: 1,
+        direction: Direction::Out,
+        flags: 0,
+        length: 4096,
+        setup: [0; 8],
+        data,
+        iso: Vec::new(),
+        interval: 0,
+        start_frame: 0,
+    };
+    let (_, buffer, _) = device.build(&mut transfer).expect("bulk OUT builds");
+    assert_eq!(buffer.as_ptr(), expected_ptr);
+    assert!(transfer.data.is_empty());
+    device.close();
+}

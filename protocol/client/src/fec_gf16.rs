@@ -280,6 +280,92 @@ pub struct Gf16Frame {
     pub recovered: usize,
 }
 
+/// Byte length of the PyroWave `[0, 0, 0, 0]` records envelope wrapping a `payload_len`-byte
+/// GF(2^16) picture into `chunk_cap`-byte packets.
+pub(crate) fn pyrowave_envelope_len(payload_len: usize, chunk_cap: usize) -> usize {
+    let chunk_cap = chunk_cap.max(16);
+    let first_take = payload_len.min(chunk_cap - 8);
+    let rem = payload_len - first_take;
+    let extra_chunks = rem.div_ceil(chunk_cap);
+    4 + 8 + 8 + first_take + extra_chunks * 8 + rem
+}
+
+/// Writes the PyroWave `[0, 0, 0, 0]` records envelope directly from `slices` (skipping `skip`
+/// leading bytes) into `out` in a single copy pass.
+pub(crate) fn write_pyrowave_envelope<'a>(
+    slices: impl IntoIterator<Item = &'a [u8]>,
+    mut skip: usize,
+    payload_len: usize,
+    host_latency: u16,
+    chunk_cap: usize,
+    out: &mut Vec<u8>,
+) {
+    use rubylight_protocol::pyrowave::{
+        PACKET_CONTIGUOUS, PACKET_FRAME_END, PACKET_FRAME_START, PACKET_RECORD_START,
+    };
+
+    let chunk_cap = chunk_cap.max(16);
+    let total_len = 8 + payload_len;
+    let last_rem = total_len % chunk_cap;
+    let last_len = if last_rem == 0 { chunk_cap } else { last_rem };
+    let latency_bytes = host_latency.to_le_bytes();
+    let last_len_bytes = (last_len as u16).to_le_bytes();
+    let nv_header = [
+        1,
+        latency_bytes[0],
+        latency_bytes[1],
+        2,
+        last_len_bytes[0],
+        last_len_bytes[1],
+        0,
+        0,
+    ];
+    let envelope_len = pyrowave_envelope_len(payload_len, chunk_cap);
+    out.clear();
+    out.reserve(envelope_len);
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let first_take = payload_len.min(chunk_cap - 8);
+    let mut first_flags = PACKET_FRAME_START | PACKET_RECORD_START;
+    if first_take == payload_len {
+        first_flags |= PACKET_FRAME_END;
+    }
+    out.extend_from_slice(&((8 + first_take) as u32).to_le_bytes());
+    out.extend_from_slice(&first_flags.to_le_bytes());
+    out.extend_from_slice(&nv_header);
+
+    let mut chunk_remaining = first_take;
+    let mut payload_left = payload_len;
+    for mut bytes in slices {
+        if payload_left == 0 {
+            break;
+        }
+        if skip >= bytes.len() {
+            skip -= bytes.len();
+            continue;
+        }
+        bytes = &bytes[skip..];
+        skip = 0;
+        while !bytes.is_empty() && payload_left > 0 {
+            if chunk_remaining == 0 {
+                let next_len = payload_left.min(chunk_cap);
+                let mut flags = PACKET_CONTIGUOUS;
+                if next_len == payload_left {
+                    flags |= PACKET_FRAME_END;
+                }
+                out.extend_from_slice(&(next_len as u32).to_le_bytes());
+                out.extend_from_slice(&flags.to_le_bytes());
+                chunk_remaining = next_len;
+            }
+            let take = bytes.len().min(chunk_remaining).min(payload_left);
+            out.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            chunk_remaining -= take;
+            payload_left -= take;
+        }
+    }
+}
+
 /// Puts GF(2^16) frames back together, one at a time: the packets of a newer frame drop the
 /// one in progress, and packets of an older or finished frame are ignored.
 #[derive(Default)]
@@ -290,6 +376,8 @@ pub struct Gf16FrameAssembler {
     finished: bool,
     decoder: Gf16Decoder,
     capture_timing: bool,
+    pyrowave_chunk_cap: usize,
+    last_frame_enveloped: bool,
     /// Frames dropped incomplete because a newer one began.
     pub frames_dropped: u64,
 }
@@ -304,6 +392,18 @@ impl Gf16FrameAssembler {
     /// the 8-byte Moonlight frame header (`x-ml-video.captureTiming:1`).
     pub fn set_capture_timing(&mut self, enabled: bool) {
         self.capture_timing = enabled;
+    }
+
+    /// Formats assembled frames directly into a PyroWave `[0, 0, 0, 0]` records envelope of at
+    /// most `chunk_cap`-byte packets during the single gather copy from FEC blocks.
+    pub(crate) fn set_pyrowave_records(&mut self, chunk_cap: usize) {
+        self.pyrowave_chunk_cap = chunk_cap;
+    }
+
+    /// Whether the most recently returned [`Gf16Frame`] was already formatted as a PyroWave
+    /// records envelope.
+    pub(crate) fn last_frame_enveloped(&self) -> bool {
+        self.last_frame_enveloped
     }
 
     fn recycle_blocks(&mut self) {
@@ -460,24 +560,37 @@ impl Gf16FrameAssembler {
         };
         let payload_len = total - header_len;
         let mut data = std::mem::take(out);
-        data.clear();
-        data.reserve(payload_len);
-        let mut skip = header_len;
-        let mut remaining = payload_len;
-        for block in self.blocks.iter().flatten() {
-            if remaining == 0 {
-                break;
+        if self.pyrowave_chunk_cap > 0 {
+            write_pyrowave_envelope(
+                self.blocks.iter().flatten().map(Block::active_data),
+                header_len,
+                payload_len,
+                host_latency,
+                self.pyrowave_chunk_cap,
+                &mut data,
+            );
+            self.last_frame_enveloped = true;
+        } else {
+            data.clear();
+            data.reserve(payload_len);
+            let mut skip = header_len;
+            let mut remaining = payload_len;
+            for block in self.blocks.iter().flatten() {
+                if remaining == 0 {
+                    break;
+                }
+                let bytes = block.active_data();
+                if skip >= bytes.len() {
+                    skip -= bytes.len();
+                    continue;
+                }
+                let avail = &bytes[skip..];
+                skip = 0;
+                let take = avail.len().min(remaining);
+                data.extend_from_slice(&avail[..take]);
+                remaining -= take;
             }
-            let bytes = block.active_data();
-            if skip >= bytes.len() {
-                skip -= bytes.len();
-                continue;
-            }
-            let avail = &bytes[skip..];
-            skip = 0;
-            let take = avail.len().min(remaining);
-            data.extend_from_slice(&avail[..take]);
-            remaining -= take;
+            self.last_frame_enveloped = false;
         }
         self.finished = true;
         Ok(Some(Gf16Frame {

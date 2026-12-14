@@ -665,3 +665,54 @@ fn unicast_on_shared_lan_wakes_with_limited_broadcast_even_without_matching_subn
     assert_eq!(status(&decision), Some(Status::TargetNotOnLan));
     assert_eq!(bursts(&decision), 0);
 }
+
+#[test]
+fn probe_targets_and_destinations_scope_link_local_v6_per_matching_interface() {
+    let link_local: Ipv6Addr = "fe80::30".parse().unwrap();
+    let interfaces_v6 = [
+        Ipv6Interface {
+            ip: "fd00:1:2::20".parse().unwrap(),
+            prefix: 64,
+            scope_id: 12,
+        },
+        Ipv6Interface {
+            ip: "fe80::20".parse().unwrap(),
+            prefix: 64,
+            scope_id: 0,
+        },
+        Ipv6Interface {
+            ip: "fe80::21".parse().unwrap(),
+            prefix: 64,
+            scope_id: 7,
+        },
+        Ipv6Interface {
+            ip: "fe80::22".parse().unwrap(),
+            prefix: 64,
+            scope_id: 9,
+        },
+    ];
+
+    assert_eq!(
+        probe_targets(IpAddr::V6(link_local), 47989, &interfaces_v6),
+        vec![
+            SocketAddr::V6(SocketAddrV6::new(link_local, 47989, 0, 7)),
+            SocketAddr::V6(SocketAddrV6::new(link_local, 47989, 0, 9)),
+        ]
+    );
+    assert!(probe_targets(IpAddr::V6(link_local), 47989, &[]).is_empty());
+
+    let ula: Ipv6Addr = "fd00:1:2::30".parse().unwrap();
+    assert_eq!(
+        probe_targets(IpAddr::V6(ula), 47989, &interfaces_v6),
+        vec![SocketAddr::V6(SocketAddrV6::new(ula, 47989, 0, 12))]
+    );
+    assert_eq!(
+        probe_targets(IpAddr::V6(ula), 47989, &[]),
+        vec![SocketAddr::V6(SocketAddrV6::new(ula, 47989, 0, 0))]
+    );
+
+    let dests = lan_destinations_v6(Some(link_local), &interfaces_v6);
+    assert!(dests.contains(&SocketAddrV6::new(link_local, WOL_PORT, 0, 7)));
+    assert!(dests.contains(&SocketAddrV6::new(link_local, WOL_PORT, 0, 9)));
+    assert!(!dests.contains(&SocketAddrV6::new(link_local, WOL_PORT, 0, 0)));
+}
