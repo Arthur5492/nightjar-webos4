@@ -121,7 +121,7 @@ impl Streaming {
                     }
                     self.needs_redraw = true;
                 }
-                Notice::PartyAudio(result) => self.party_audio_answered(result),
+                Notice::PartyAudio(answer) => self.party_audio_answered(answer),
                 Notice::NetworkChanged(hint, after_loss) => {
                     // A session without roaming (off, or a host that does not roam) never roams,
                     // but still says whether its connection carries on.
@@ -247,7 +247,29 @@ impl Streaming {
             self.add_toast(notice);
         }
         self.route_microphones(pads);
-        *lock(&self.shared.controller_audio) = pads.pads.iter().filter_map(|p| p.audio.as_ref().map(|audio| Arc::downgrade(&audio.playback))).collect();
+        let audio_count = pads.pads.iter().filter(|p| p.audio.is_some()).count();
+        if audio_count == 0 {
+            if self.shared.controller_audio.has_any() {
+                lock(&self.shared.controller_audio).clear();
+            }
+        } else {
+            let mut sinks = lock(&self.shared.controller_audio);
+            let same = sinks.len() == audio_count
+                && sinks
+                    .iter()
+                    .zip(pads.pads.iter().filter_map(|p| p.audio.as_ref()))
+                    .all(|(existing, audio)| {
+                        std::ptr::eq(std::sync::Weak::as_ptr(existing), Arc::as_ptr(&audio.playback))
+                    });
+            if !same {
+                sinks.clear();
+                sinks.extend(
+                    pads.pads
+                        .iter()
+                        .filter_map(|p| p.audio.as_ref().map(|audio| Arc::downgrade(&audio.playback))),
+                );
+            }
+        }
         self.controller_mouse_active = false;
         if self.settings.controllers && self.facts.role != AppRole::RemoteMonitor && !self.menu_visible && (self.focused || self.settings.background_controllers) {
             // Only while a controller drives the mouse: a pad's mouse sends nothing otherwise, and

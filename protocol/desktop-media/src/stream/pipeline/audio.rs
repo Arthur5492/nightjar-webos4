@@ -289,6 +289,9 @@ pub struct Audio {
     callback: *const Mutex<Playout>,
     /// The no-output-device toast was shown: once per stream, not per reopen attempt.
     no_output_noted: bool,
+    /// Scratch list of upgraded controller headphone sinks, reused across `play` calls so we
+    /// snapshot `shared.controller_audio` before taking the `sink` or `playout` locks.
+    controller_sinks: Vec<Arc<Mutex<crate::controller_audio::Playback>>>,
 }
 
 // SAFETY: SDL audio streams are thread-safe; the pointers are used by the audio thread and
@@ -312,6 +315,7 @@ impl Audio {
             wasapi: None,
             callback: std::ptr::null(),
             no_output_noted: false,
+            controller_sinks: Vec::new(),
         }
     }
 
@@ -505,6 +509,87 @@ impl Audio {
             .audio_sample_rate
             .load(Ordering::Relaxed)
             .max(48_000)
+    }
+
+    fn play_locked(&self, packet: Option<&[u8]>, playout: &Arc<Mutex<Playout>>) {
+        // The output's lock first, as SDL takes it before calling `conceal`.
+        let mut sink = self.sink();
+        let mut playout = lock(playout);
+        playout.set_muted(self.shared.background_muted.load(Ordering::Relaxed));
+        let channels = playout.channels();
+        let bytes_per_sample = 4 * channels as i32;
+        let queued = sink.queued();
+        let fed = playout.packet(packet, (queued / bytes_per_sample) as usize);
+        let counters = &self.shared.counters;
+        let bytes_per_us =
+            f64::from(self.sink_sample_rate().max(1)) * f64::from(bytes_per_sample) / 1_000_000.0;
+        counters.audio_queued_us.store((f64::from(queued) / bytes_per_us) as u64, Ordering::Relaxed);
+        counters.audio_concealed.fetch_add(playout.take_concealed(), Ordering::Relaxed);
+        if playout.take_bursts_started() {
+            eprintln!(
+                "nightjar: audio: packets arrive in late bursts, keeping them to grow the cushion ({:.1} ms queued)",
+                f64::from(queued) / bytes_per_us / 1000.0
+            );
+        }
+        let lead = match fed {
+            Fed::Play { lead, underrun } => {
+                if underrun {
+                    counters.audio_underruns.fetch_add(1, Ordering::Relaxed);
+                }
+                lead
+            }
+            Fed::Dropped => {
+                counters.audio_dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Fed::Trimmed => {
+                counters.audio_dropped.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "nightjar: audio: clock drift, trimmed a packet with {:.1} ms queued",
+                    f64::from(queued) / bytes_per_us / 1000.0
+                );
+                return;
+            }
+            Fed::Failed => return,
+        };
+        let pcm = playout.pcm();
+        if self.shared.audio_haptics_enabled.load(Ordering::Relaxed) && channels > 0 {
+            let active = &pcm[lead * channels..];
+            let frames = active.len() / channels;
+            let mut mono = [0i16; 1920];
+            let max_frames = mono.len().min(frames);
+            for (dst, frame) in mono[..max_frames]
+                .iter_mut()
+                .zip(active.chunks_exact(channels))
+            {
+                let sample = match channels {
+                    1 => frame[0],
+                    2 => (frame[0] + frame[1]) * 0.5,
+                    3 => (frame[0] + frame[1] + frame[2]) / 3.0,
+                    4 => (frame[0] + frame[1] + frame[2] + frame[3]) * 0.25,
+                    _ => {
+                        // Standard Moonlight surround order (5.1/7.1/7.1.4): FL(0), FR(1), C(2), LFE(3)...
+                        (frame[0] + frame[1]) * 0.5 + frame[2] / 3.0 + frame[3] * 1.5
+                    }
+                };
+                *dst = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+            }
+            if max_frames > 0 {
+                let sample_rate = self.haptics_sample_rate();
+                self.shared.audio_haptics_ring.try_push_interleaved(
+                    &mono[..max_frames],
+                    1,
+                    sample_rate,
+                );
+            }
+        }
+        let mut routed = false;
+        for headphones in &self.controller_sinks {
+            routed |= lock(headphones).headphones(&pcm[lead * channels..], channels);
+        }
+        if routed { playout.stop(); sink.clear(); counters.audio_queued_us.store(0, Ordering::Relaxed); return; }
+        if sink.is_none() { return; }
+        sink.put(pcm);
     }
 }
 
@@ -717,89 +802,19 @@ impl AudioRenderer for Audio {
             self.shared.counters.audio_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
         self.maybe_reopen_on_hotplug();
-        let Some(playout) = self.playout.as_ref() else {
+        let Some(playout) = self.playout.as_ref().cloned() else {
             return;
         };
-        // The output's lock first, as SDL takes it before calling `conceal`.
-        let mut sink = self.sink();
-        let mut playout = lock(playout);
-        playout.set_muted(self.shared.background_muted.load(Ordering::Relaxed));
-        let channels = playout.channels();
-        let bytes_per_sample = 4 * channels as i32;
-        let queued = sink.queued();
-        let fed = playout.packet(packet, (queued / bytes_per_sample) as usize);
-        let counters = &self.shared.counters;
-        let bytes_per_us =
-            f64::from(self.sink_sample_rate().max(1)) * f64::from(bytes_per_sample) / 1_000_000.0;
-        counters.audio_queued_us.store((f64::from(queued) / bytes_per_us) as u64, Ordering::Relaxed);
-        counters.audio_concealed.fetch_add(playout.take_concealed(), Ordering::Relaxed);
-        if playout.take_bursts_started() {
-            eprintln!(
-                "nightjar: audio: packets arrive in late bursts, keeping them to grow the cushion ({:.1} ms queued)",
-                f64::from(queued) / bytes_per_us / 1000.0
-            );
-        }
-        let lead = match fed {
-            Fed::Play { lead, underrun } => {
-                if underrun {
-                    counters.audio_underruns.fetch_add(1, Ordering::Relaxed);
-                }
-                lead
-            }
-            Fed::Dropped => {
-                counters.audio_dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Fed::Trimmed => {
-                counters.audio_dropped.fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "nightjar: audio: clock drift, trimmed a packet with {:.1} ms queued",
-                    f64::from(queued) / bytes_per_us / 1000.0
-                );
-                return;
-            }
-            Fed::Failed => return,
-        };
-        let pcm = playout.pcm();
-        if self.shared.audio_haptics_enabled.load(Ordering::Relaxed) && channels > 0 {
-            let active = &pcm[lead * channels..];
-            let frames = active.len() / channels;
-            let mut mono = [0i16; 1920];
-            let max_frames = mono.len().min(frames);
-            for (dst, frame) in mono[..max_frames]
-                .iter_mut()
-                .zip(active.chunks_exact(channels))
-            {
-                let sample = match channels {
-                    1 => frame[0],
-                    2 => (frame[0] + frame[1]) * 0.5,
-                    3 => (frame[0] + frame[1] + frame[2]) / 3.0,
-                    4 => (frame[0] + frame[1] + frame[2] + frame[3]) * 0.25,
-                    _ => {
-                        // Standard Moonlight surround order (5.1/7.1/7.1.4): FL(0), FR(1), C(2), LFE(3)...
-                        (frame[0] + frame[1]) * 0.5 + frame[2] / 3.0 + frame[3] * 1.5
-                    }
-                };
-                *dst = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
-            }
-            if max_frames > 0 {
-                let sample_rate = self.haptics_sample_rate();
-                self.shared.audio_haptics_ring.try_push_interleaved(
-                    &mono[..max_frames],
-                    1,
-                    sample_rate,
-                );
-            }
-        }
-        let mut routed = false;
+        // Snapshot controller sinks before acquiring `sink`/`playout` locks so we never hold
+        // audio playout/stream locks across `shared.controller_audio`.
+        self.controller_sinks.clear();
         if self.shared.controller_audio.has_any() {
-            for headphones in lock(&self.shared.controller_audio).iter().filter_map(std::sync::Weak::upgrade) {
-                routed |= lock(&headphones).headphones(&pcm[lead * channels..], channels);
-            }
+            let guard = lock(&self.shared.controller_audio);
+            self.controller_sinks
+                .extend(guard.iter().filter_map(std::sync::Weak::upgrade));
         }
-        if routed { playout.stop(); sink.clear(); counters.audio_queued_us.store(0, Ordering::Relaxed); return; }
-        if sink.is_none() { return; }
-        sink.put(pcm);
+        self.play_locked(packet, &playout);
+        self.controller_sinks.clear();
     }
 
     fn cleanup(&mut self) {

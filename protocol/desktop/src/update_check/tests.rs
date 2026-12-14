@@ -461,7 +461,7 @@ fn a_server_that_goes_silent_fails_the_download() {
     let (reply, _release) = held_reply(&bytes);
     let fixture = Fixture::start(move |_, _| reply.clone());
     let installer = Installer::new("silent");
-    let net: Arc<dyn Transport> = Arc::new(Native { agent: "Nightjar/test".into(), read_timeout: Duration::from_millis(300) });
+    let net: Arc<dyn Transport> = Arc::new(Native::with_read_timeout("Nightjar/test".into(), Duration::from_millis(300)));
     let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(installer.steps(net, local)));
     updates.update_now();
     assert!(!finish(&mut updates), "Nightjar stays open");
@@ -907,4 +907,36 @@ fn an_automatic_check_inside_twelve_hours_asks_nothing_and_a_due_one_records_its
     wait_until("no due check", || { due.step(); due.found.is_some() });
     assert_eq!(count.gets.load(Ordering::Relaxed), 1);
     assert!(read_last_check(&file) > old, "the due check recorded its time");
+}
+
+#[test]
+fn probe_tries_later_addresses_and_interleaves_families_when_first_fails() {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = live.local_addr().unwrap();
+
+    // Bind and immediately drop a TCP listener so its port refuses connections quickly.
+    let closed_v4 = {
+        let sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap()
+    };
+    let unreach_v6_a = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 1);
+    let unreach_v6_b = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 2);
+
+    // First address(es) unreachable, live IPv4 address comes later: probe must still succeed,
+    // and ordering interleaves IPv4 ahead of a second unreachable IPv6.
+    let ordered = super::order_probe_addresses([unreach_v6_a, unreach_v6_b, closed_v4, live_addr]);
+    assert_eq!(ordered, vec![unreach_v6_a, closed_v4, unreach_v6_b, live_addr]);
+    assert!(super::any_address_reachable(
+        [unreach_v6_a, unreach_v6_b, live_addr],
+        Duration::from_millis(200),
+    ));
+
+    // When every address refuses, returns false.
+    let all_closed = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), closed_v4.port());
+    assert!(!super::any_address_reachable(
+        [unreach_v6_a, all_closed],
+        Duration::from_millis(100),
+    ));
 }

@@ -659,63 +659,7 @@ impl VideoDecoder {
         let frames = std::sync::Arc::new(FramePool::new());
         let sw = SwAv1::with_pool(threads, frames.clone())
             .map_err(|why| format!("FFmpeg has no AV1 software decoder, and rav1d cannot open either: {why}"))?;
-        // SAFETY: Allocations FFmpeg owns from here on, as in `open_for`; a null codec context
-        // is never opened or sent to (every entry point branches to `sw` first).
-        let (context, packet) = unsafe { (avcodec_alloc_context3(ptr::null()), av_packet_alloc()) };
-        if context.is_null() || packet.is_null() {
-            return Err("Could not allocate the video decoder.".into());
-        }
-        Ok(Self {
-            context,
-            found: ptr::null(),
-            extra_hw_frames: 0,
-            packet,
-            pool: ptr::null_mut(),
-            pool_size: 0,
-            lent: None,
-            lent_packets: 0,
-            _format: Box::new(Format {
-                hardware: AV_PIX_FMT_NONE,
-                required: false,
-                software: Default::default(),
-                #[cfg(windows)]
-                bind_textures: false,
-                // Linux and macOS (unix): Vulkan video parameters exist only on unix targets.
-                #[cfg(unix)]
-                vulkan: None,
-            }),
-            name: "rav1d".into(),
-            hardware: Hardware::None,
-            trims_padding: false,
-            // Linux and macOS (unix): dmabuf frame state exists only on unix targets.
-            #[cfg(unix)]
-            dmabuf: None,
-            // Linux and macOS (unix): VAAPI-on-renderer state exists only on unix targets.
-            #[cfg(unix)]
-            vaapi_on_renderer: Err("no FFmpeg decoder".into()),
-            // Linux and macOS (unix): Vulkan map state exists only on unix targets.
-            #[cfg(unix)]
-            vulkan_map: None,
-            // Linux and macOS (unix): CUDA map state exists only on unix targets.
-            #[cfg(unix)]
-            cuda_map: None,
-            // Linux and macOS (unix): CUDA fallback state exists only on unix targets.
-            #[cfg(unix)]
-            cuda_fallback: None,
-            spare: None,
-            sw: Some(SwDecoder::Av1(Box::new(sw))),
-            frames,
-            refused: false,
-            told: false,
-            #[cfg(windows)]
-            d3d11_bridge: None,
-            #[cfg(windows)]
-            d3d11_device: None,
-            #[cfg(windows)]
-            d3d11_removed: D3d11Removal::None,
-            #[cfg(target_os = "linux")]
-            stages: None,
-        })
+        Self::finish_sw("rav1d", SwDecoder::Av1(Box::new(sw)), frames)
     }
 
     /// The libde265 floor as a `VideoDecoder`, for the HEVC software rung when FFmpeg has
@@ -727,63 +671,7 @@ impl VideoDecoder {
         let sw = SwHevc::with_pool(threads, frames.clone()).map_err(|why| {
             format!("FFmpeg has no HEVC software decoder, and libde265 cannot open either: {why}")
         })?;
-        // SAFETY: Allocations FFmpeg owns from here on, as in `open_for`; a null codec context
-        // is never opened or sent to (every entry point branches to `sw` first).
-        let (context, packet) = unsafe { (avcodec_alloc_context3(ptr::null()), av_packet_alloc()) };
-        if context.is_null() || packet.is_null() {
-            return Err("Could not allocate the video decoder.".into());
-        }
-        Ok(Self {
-            context,
-            found: ptr::null(),
-            extra_hw_frames: 0,
-            packet,
-            pool: ptr::null_mut(),
-            pool_size: 0,
-            lent: None,
-            lent_packets: 0,
-            _format: Box::new(Format {
-                hardware: AV_PIX_FMT_NONE,
-                required: false,
-                software: Default::default(),
-                #[cfg(windows)]
-                bind_textures: false,
-                // Linux and macOS (unix): Vulkan video parameters exist only on unix targets.
-                #[cfg(unix)]
-                vulkan: None,
-            }),
-            name: "libde265".into(),
-            hardware: Hardware::None,
-            trims_padding: false,
-            // Linux and macOS (unix): dmabuf frame state exists only on unix targets.
-            #[cfg(unix)]
-            dmabuf: None,
-            // Linux and macOS (unix): VAAPI-on-renderer state exists only on unix targets.
-            #[cfg(unix)]
-            vaapi_on_renderer: Err("no FFmpeg decoder".into()),
-            // Linux and macOS (unix): Vulkan map state exists only on unix targets.
-            #[cfg(unix)]
-            vulkan_map: None,
-            // Linux and macOS (unix): CUDA map state exists only on unix targets.
-            #[cfg(unix)]
-            cuda_map: None,
-            // Linux and macOS (unix): CUDA fallback state exists only on unix targets.
-            #[cfg(unix)]
-            cuda_fallback: None,
-            spare: None,
-            sw: Some(SwDecoder::Hevc(Box::new(sw))),
-            frames,
-            refused: false,
-            told: false,
-            #[cfg(windows)]
-            d3d11_bridge: None,
-            #[cfg(windows)]
-            d3d11_device: None,
-            #[cfg(windows)]
-            d3d11_removed: D3d11Removal::None,
-            #[cfg(target_os = "linux")]
-            stages: None,
-        })
+        Self::finish_sw("libde265", SwDecoder::Hevc(Box::new(sw)), frames)
     }
 
     /// The openh264 floor as a `VideoDecoder`, for the H.264 software rung when FFmpeg has
@@ -795,10 +683,27 @@ impl VideoDecoder {
         let sw = SwH264::with_pool(threads, frames.clone()).map_err(|why| {
             format!("FFmpeg has no H.264 software decoder, and openh264 cannot open either: {why}")
         })?;
+        Self::finish_sw("openh264", SwDecoder::H264(Box::new(sw)), frames)
+    }
+
+    fn finish_sw(
+        name: &str,
+        sw: SwDecoder,
+        frames: std::sync::Arc<FramePool>,
+    ) -> Result<Self, String> {
         // SAFETY: Allocations FFmpeg owns from here on, as in `open_for`; a null codec context
         // is never opened or sent to (every entry point branches to `sw` first).
-        let (context, packet) = unsafe { (avcodec_alloc_context3(ptr::null()), av_packet_alloc()) };
+        let (mut context, mut packet) = unsafe { (avcodec_alloc_context3(ptr::null()), av_packet_alloc()) };
         if context.is_null() || packet.is_null() {
+            // SAFETY: Free whichever partial allocation succeeded before returning the error.
+            unsafe {
+                if !context.is_null() {
+                    avcodec_free_context(&mut context);
+                }
+                if !packet.is_null() {
+                    av_packet_free(&mut packet);
+                }
+            }
             return Err("Could not allocate the video decoder.".into());
         }
         Ok(Self {
@@ -820,7 +725,7 @@ impl VideoDecoder {
                 #[cfg(unix)]
                 vulkan: None,
             }),
-            name: "openh264".into(),
+            name: name.into(),
             hardware: Hardware::None,
             trims_padding: false,
             // Linux and macOS (unix): dmabuf frame state exists only on unix targets.
@@ -839,7 +744,7 @@ impl VideoDecoder {
             #[cfg(unix)]
             cuda_fallback: None,
             spare: None,
-            sw: Some(SwDecoder::H264(Box::new(sw))),
+            sw: Some(sw),
             frames,
             refused: false,
             told: false,

@@ -109,14 +109,48 @@ impl ProbeCache {
     /// Returns the cached probe outcome if complete (`Some`), or invokes `start` once to kick off
     /// the background probe and returns `None` immediately without blocking.
     pub(crate) fn poll_or_start(&self, key: usize, start: impl FnOnce()) -> Option<ProbeOutcome> {
+        self.poll_or_decide(key, start, |done| done.cloned())
+    }
+
+    /// Evaluates `decide` with a borrowed reference to the cached probe outcome (avoiding clones
+    /// on every frame), or invokes `start` once on cache miss and passes `None` to `decide`.
+    pub(crate) fn poll_or_decide<R>(
+        &self,
+        key: usize,
+        start: impl FnOnce(),
+        decide: impl FnOnce(Option<&ProbeOutcome>) -> R,
+    ) -> R {
         let mut state = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, done)) = state.iter().find(|(k, _)| *k == key) {
-            return done.clone();
+            return decide(done.as_ref());
         }
         state.push((key, None));
         drop(state);
         start();
-        None
+        decide(None)
+    }
+
+    /// Evaluates `decide` using a thread-local `(device_key, ProbeOutcome)` cache first so
+    /// steady-state frames avoid locking `cache` or cloning `ProbeOutcome`.
+    #[cfg(any(windows, test))]
+    pub(crate) fn cached_decide(
+        local: &mut Option<(usize, ProbeOutcome)>,
+        cache: &Self,
+        key: usize,
+        start: impl FnOnce(),
+        decide: impl FnOnce(Option<&ProbeOutcome>) -> bool,
+    ) -> bool {
+        if let Some((cached_key, outcome)) = local.as_ref()
+            && *cached_key == key
+        {
+            return decide(Some(outcome));
+        }
+        cache.poll_or_decide(key, start, |probed| {
+            if let Some(outcome) = probed {
+                *local = Some((key, outcome.clone()));
+            }
+            decide(probed)
+        })
     }
 
     /// Returns the cached probe outcome if already finished, without starting a new probe.
@@ -309,39 +343,43 @@ mod windows_impl {
         &CACHE
     }
 
-    /// Returns the cached probe outcome for `device` if ready, or kicks off the probe on a
-    /// background thread and returns `None` immediately without blocking the calling thread.
-    fn start_probe(device: *mut c_void) -> Option<super::ProbeOutcome> {
+    /// Spawns the asynchronous probe for `device` on cache miss; COM `AddRef`/`Release` only runs
+    /// when starting a new probe rather than on cached frames.
+    fn spawn_probe(key: usize, device: *mut c_void) {
         struct Owned(ID3D11Device);
         // SAFETY: D3D11 devices are free-threaded, and the probe thread holds its own reference,
         // so the renderer releasing its device cannot free it under the probe.
         unsafe impl Send for Owned {}
+        // SAFETY: A live device pointer from the renderer, borrowed only for this clone when a new
+        // background probe must start.
+        let Some(owned) = unsafe { ID3D11Device::from_raw_borrowed(&device) }.cloned() else {
+            probe_cache().remember(key, Err("AI enhancement needs the Direct3D 11 renderer".into()));
+            return;
+        };
+        let raw = Owned(owned);
+        let spawned = std::thread::Builder::new().name("nightjar-enhance-probe".into()).spawn(move || {
+            let raw = raw;
+            let result = probe(raw.0.as_raw());
+            if let Err(e) = &result {
+                eprintln!("nightjar: AI enhancement probe: {e}");
+            }
+            probe_cache().remember(key, result);
+        });
+        if let Err(e) = spawned {
+            let msg = format!("cannot start AI enhancement probe thread: {e}");
+            eprintln!("nightjar: AI enhancement probe: {msg}");
+            probe_cache().remember(key, Err(msg));
+        }
+    }
+
+    /// Returns the cached probe outcome for `device` if ready, or kicks off the probe on a
+    /// background thread and returns `None` immediately without blocking the calling thread.
+    fn start_probe(device: *mut c_void) -> Option<super::ProbeOutcome> {
         if device.is_null() {
             return Some(Err("AI enhancement needs the Direct3D 11 renderer".into()));
         }
         let key = device as usize;
-        // SAFETY: A live device pointer from the renderer, borrowed only for this clone if a new
-        // background probe must start.
-        let owned = unsafe { ID3D11Device::from_raw_borrowed(&device) }.cloned();
-        let Some(owned) = owned else {
-            return Some(Err("AI enhancement needs the Direct3D 11 renderer".into()));
-        };
-        probe_cache().poll_or_start(key, move || {
-            let raw = Owned(owned);
-            let spawned = std::thread::Builder::new().name("nightjar-enhance-probe".into()).spawn(move || {
-                let raw = raw;
-                let result = probe(raw.0.as_raw());
-                if let Err(e) = &result {
-                    eprintln!("nightjar: AI enhancement probe: {e}");
-                }
-                probe_cache().remember(key, result);
-            });
-            if let Err(e) = spawned {
-                let msg = format!("cannot start AI enhancement probe thread: {e}");
-                eprintln!("nightjar: AI enhancement probe: {msg}");
-                probe_cache().remember(key, Err(msg));
-            }
-        })
+        probe_cache().poll_or_start(key, || spawn_probe(key, device))
     }
 
     /// `probe` for settings screens: runs once per renderer device on a thread of its own (it loads
@@ -365,17 +403,44 @@ mod windows_impl {
     /// the background probe completes; returns `true` on completed unsupported/error so `enhanced()`
     /// reports the failure visibly once.
     pub fn should_enhance(renderer: *mut SDL_Renderer, source: Source, output: (i32, i32)) -> bool {
+        thread_local! {
+            static PRESENT_PROBE: std::cell::RefCell<Option<(usize, super::ProbeOutcome)>> =
+                const { std::cell::RefCell::new(None) };
+        }
         if output.0 <= 0 || output.1 <= 0 || output.0 > 16384 || output.1 > 16384 { return false; }
         let device = crate::render_device::live_renderer_pointer(renderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
-        let probed = start_probe(device);
-        super::decide_enhance_from_probe(
-            probed.as_ref(),
-            source.hdr(),
-            source.ten_bit,
-            crate::sdl::hdr_available(renderer),
-            source.picture,
-            output,
-        )
+        let hdr_out = crate::sdl::hdr_available(renderer);
+        if device.is_null() {
+            let missing: super::ProbeOutcome = Err("AI enhancement needs the Direct3D 11 renderer".into());
+            return super::decide_enhance_from_probe(
+                Some(&missing),
+                source.hdr(),
+                source.ten_bit,
+                hdr_out,
+                source.picture,
+                output,
+            );
+        }
+        let key = device as usize;
+        PRESENT_PROBE.with(|cell| {
+            let mut local = cell.borrow_mut();
+            super::ProbeCache::cached_decide(
+                &mut local,
+                probe_cache(),
+                key,
+                || spawn_probe(key, device),
+                |probed| {
+                    super::decide_enhance_from_probe(
+                        probed,
+                        source.hdr(),
+                        source.ten_bit,
+                        hdr_out,
+                        source.picture,
+                        output,
+                    )
+                },
+            )
+        })
     }
 
     /// The part of a `texture`-sized video texture AMD's HQ Scaler reads: the picture, rounded up

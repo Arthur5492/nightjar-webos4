@@ -132,6 +132,7 @@ impl StructLayout {
                         sem: (*frame).sem,
                         sem_value: (*frame).sem_value,
                         queue_family: (*frame).queue_family,
+                        #[cfg(test)]
                         internal: (*frame).internal,
                     }
                 }
@@ -145,36 +146,13 @@ impl StructLayout {
                         sem: (*frame).sem,
                         sem_value: (*frame).sem_value,
                         queue_family: (*frame).queue_family,
+                        #[cfg(test)]
                         internal: (*frame).internal,
                     }
                 }
             }
         }
     }
-
-    /// Reads only `frame`'s immutable `internal` pointer (`pthread_mutex_t` header) without
-    /// racing concurrent `sem_value`/`layout`/`access` writes.
-    ///
-    /// # Safety
-    /// `frame` is a live AVVkFrame of this layout.
-    pub(super) unsafe fn internal(self, frame: *const VkFrame) -> *mut c_void {
-        // SAFETY: Caller guarantees `frame` is a live AVVkFrame of this layout.
-        unsafe {
-            match self {
-                Self::V60 => (*frame.cast::<VkFrame60>()).internal,
-                Self::V61 => (*frame.cast::<VkFrame61>()).internal,
-            }
-        }
-    }
-}
-
-/// The linked libavutil's immutable `internal` lock pointer of `frame`.
-///
-/// # Safety
-/// `frame` is a live AVVkFrame of the linked libavutil.
-pub(super) unsafe fn frame_internal(frame: *const VkFrame) -> *mut c_void {
-    // SAFETY: Caller guarantees `frame` is a live AVVkFrame of the linked libavutil.
-    unsafe { StructLayout::linked().internal(frame) }
 }
 
 /// The linked libavutil's fields of `frame` (`StructLayout::fields`).
@@ -283,6 +261,7 @@ pub(super) struct VkFrame60 {
     pub(super) layout: [vk::ImageLayout; 8],
     pub(super) sem: [vk::Semaphore; 8],
     pub(super) sem_value: [u64; 8],
+    #[allow(dead_code, reason = "C ABI field of libavutil's AVVkFrame; unused by our pure-Rust FrameLock")]
     pub(super) internal: *mut c_void,
     pub(super) offset: [isize; 8],
     pub(super) queue_family: [u32; 8],
@@ -303,8 +282,11 @@ pub(super) struct VkFrame61 {
     pub(super) sem_value: [u64; 8],
     pub(super) offset: [isize; 8],
     pub(super) queue_family: [u32; 8],
+    #[allow(dead_code, reason = "C ABI field of libavutil 61's AVVkFrame; preserves exact 536-byte size")]
     pub(super) internal: *mut c_void,
 }
+
+const _: () = assert!(std::mem::size_of::<VkFrame61>() == 536);
 
 /// An `AVVkFrame`'s access flags, 32 bits wide until libavutil 61.
 pub(super) enum Access<'a> {
@@ -353,6 +335,7 @@ pub(super) struct FrameNow {
     pub(super) sem: [vk::Semaphore; 8],
     pub(super) sem_value: [u64; 8],
     pub(super) queue_family: [u32; 8],
+    #[cfg(test)]
     pub(super) internal: *mut c_void,
 }
 

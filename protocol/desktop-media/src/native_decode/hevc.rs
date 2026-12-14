@@ -890,7 +890,7 @@ fn walk_slice_st_ref_pic_set(r: &mut RbspBits<'_>, sps: &CrosSps, st_rps_idx: u3
         }
         r.bit()?; // delta_rps_sign
         r.ue()?; // abs_delta_rps_minus1
-        let ref_idx = st_rps_idx.checked_sub(delta_idx_minus1 + 1)? as usize;
+        let ref_idx = st_rps_idx.checked_sub(delta_idx_minus1.checked_add(1)?)? as usize;
         let reference = sps.short_term_ref_pic_set.get(ref_idx)?;
         for _ in 0..=reference.num_delta_pocs {
             let used = r.bit()? == 1;
@@ -2602,5 +2602,18 @@ mod tests {
         // Trailing bytes only consumed on demand.
         assert_eq!(r.bits(16), Some(0xFFFF));
         assert_eq!(r.bit(), None);
+    }
+
+    #[test]
+    fn hevc_rps_delta_idx_overflow_returns_none() {
+        let sps = CrosSps {
+            num_short_term_ref_pic_sets: 1,
+            ..Default::default()
+        };
+        // 2-byte NAL header + inter=1 bit, then overlong ue(v) (>=32 zero bits + 32 suffix bits ->
+        // saturates to u32::MAX), then delta_rps_sign=1, abs_delta_rps_minus1=ue(0)=1.
+        let payload = [0x02, 0x01, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0];
+        let mut r = RbspBits::new(&payload);
+        assert_eq!(walk_slice_st_ref_pic_set(&mut r, &sps, 1), None);
     }
 }

@@ -4,19 +4,16 @@
 //! across subsequent frames of that surface without re-exporting DMA-BUFs or recreating images.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::*;
-use abi::frame_internal;
 use crate::dmabuf::{self, Descriptor, FramesRef, SurfaceCache, CACHE_LIMIT};
 
 /// Monotonic pool generation assigned to each VA-API surface pool in `SurfaceImports`.
 static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 unsafe extern "C" {
-    /// libavutil/hwcontext_vulkan.h: an AVVkFrame with its internal part (the lock FFmpeg's
-    /// default `lock_frame` takes), freed with `av_free`.
-    fn av_vk_frame_alloc() -> *mut VkFrame;
+    fn av_mallocz(size: usize) -> *mut c_void;
     fn av_free(pointer: *mut c_void);
     fn av_buffer_ref(reference: *const AVBufferRef) -> *mut AVBufferRef;
     /// libavutil/buffer.h (the size a `size_t` since FFmpeg 5); not in the bindings.
@@ -27,6 +24,42 @@ unsafe extern "C" {
         opaque: *mut c_void,
         flags: c_int,
     ) -> *mut AVBufferRef;
+}
+
+/// Pure-Rust lock paired with `AVVulkanFramesContext::{lock_frame, unlock_frame}`, removing
+/// any dependency on libavutil's private `AVVkFrameInternal` layout.
+#[derive(Default)]
+struct FrameLock {
+    locked: Mutex<bool>,
+    released: Condvar,
+}
+
+impl FrameLock {
+    fn acquire(&self) {
+        let mut locked = self.locked.lock().unwrap_or_else(|e| e.into_inner());
+        while *locked {
+            locked = self.released.wait(locked).unwrap_or_else(|e| e.into_inner());
+        }
+        *locked = true;
+    }
+
+    fn release(&self) {
+        let mut locked = self.locked.lock().unwrap_or_else(|e| e.into_inner());
+        *locked = false;
+        self.released.notify_one();
+    }
+
+    fn with<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Guard<'a>(&'a FrameLock);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        self.acquire();
+        let _guard = Guard(self);
+        f()
+    }
 }
 
 struct TransitionSync {
@@ -393,6 +426,8 @@ struct CachedImport {
     /// `SurfaceImports::map` reuses a cached import only when `lent == 0` (avoiding a data race
     /// if FFmpeg emits a duplicate frame of the same `VASurfaceID`, e.g. AV1 `show_existing_frame`).
     lent: AtomicUsize,
+    /// Cross-thread lock for FFmpeg `lock_frame`/`unlock_frame`, `Lent::drop`, and reuse updates.
+    lock: FrameLock,
 }
 
 // SAFETY: The frame is used by one picture at a time: a surface comes back from the decoder,
@@ -504,7 +539,7 @@ impl CachedImport {
                 &plan.planes[..plan.plane_count as usize],
                 usage.as_raw(),
             );
-            let frame = av_vk_frame_alloc();
+            let frame = alloc_frame();
             if frame.is_null() {
                 return Err("FFmpeg cannot allocate a Vulkan frame".into());
             }
@@ -530,6 +565,7 @@ impl CachedImport {
                 diagnostic_fd,
                 pool_id,
                 lent: AtomicUsize::new(0),
+                lock: FrameLock::default(),
             };
             let device = &vulkan.device;
             let mut vkf = frame_fields(frame);
@@ -693,23 +729,20 @@ impl Drop for CachedImport {
     }
 }
 
-/// Frees an AVVkFrame of `av_vk_frame_alloc` as hwcontext_vulkan's `vulkan_free_internal`
-/// does: its internal part begins with the `pthread_mutex_t` the default frame lock takes
-/// (libavutil 59 to 61; the semaphore of 61's DRM export and the CUDA fields after it are never
-/// set on these frames), which is destroyed, then both are freed.
+/// Allocates a zero-initialized `AVVkFrame` sized for the linked libavutil without creating a
+/// private `AVVkFrameInternal` struct; locking uses `CachedImport::lock` via `FramesContext` hooks.
+unsafe fn alloc_frame() -> *mut VkFrame {
+    // SAFETY: `StructLayout::linked().frame_size()` covers the linked libavutil `AVVkFrame`.
+    unsafe { av_mallocz(StructLayout::linked().frame_size()).cast() }
+}
+
+/// Frees an unused `AVVkFrame` allocated by [`alloc_frame`].
 ///
 /// # Safety
-/// `frame` is an unused frame of `av_vk_frame_alloc`.
+/// `frame` is an unused frame of [`alloc_frame`].
 unsafe fn free_frame(frame: *mut VkFrame) {
-    // SAFETY: Caller guarantees `frame` is an unused frame allocated by `av_vk_frame_alloc`.
-    unsafe {
-        let internal = frame_now(frame).internal;
-        if !internal.is_null() {
-            libc::pthread_mutex_destroy(internal.cast());
-            av_free(internal);
-        }
-        av_free(frame.cast());
-    }
+    // SAFETY: Caller guarantees `frame` is an unused frame allocated via `alloc_frame`.
+    unsafe { av_free(frame.cast()) };
 }
 
 /// The kept imports by their AVVkFrame's address (`AVFrame::data[0]` of a frame mapped from one),
@@ -963,19 +996,30 @@ struct Lent {
     import: Arc<CachedImport>,
 }
 
-/// Snapshots `frame`'s `AVVkFrame` synchronization fields under its `internal` mutex so
-/// concurrent render-thread `Queue` / `Planes` updates cannot race a drop-time wait.
-unsafe fn frame_now_locked(frame: *const VkFrame) -> FrameNow {
-    // SAFETY: Caller guarantees `frame` is a live `VkFrame` allocated by `av_vk_frame_alloc`.
-    unsafe {
-        let internal = frame_internal(frame);
-        if internal.is_null() {
-            return frame_now(frame);
-        }
-        libc::pthread_mutex_lock(internal.cast());
-        let now = frame_now(frame);
-        libc::pthread_mutex_unlock(internal.cast());
-        now
+fn import_by_frame(frame: *const VkFrame) -> Option<Arc<CachedImport>> {
+    let key = frame as usize;
+    // Drop the registry guard before locking `import.lock` so `unlock_frame` never deadlocks.
+    registry().lock().unwrap_or_else(|e| e.into_inner()).get(&key)?.upgrade()
+}
+
+/// `AVVulkanFramesContext::lock_frame` hook for frames backed by [`CachedImport`].
+///
+/// # Safety
+/// `frame` may be any `VkFrame` belonging to this frames context (or unregistered, in which case
+/// it is ignored cleanly).
+pub(super) unsafe extern "C" fn lock_frame(_frames: *mut AVHWFramesContext, frame: *mut VkFrame) {
+    if let Some(import) = import_by_frame(frame) {
+        import.lock.acquire();
+    }
+}
+
+/// `AVVulkanFramesContext::unlock_frame` hook paired with [`lock_frame`].
+///
+/// # Safety
+/// `frame` must correspond to a prior [`lock_frame`] call on the same frame.
+pub(super) unsafe extern "C" fn unlock_frame(_frames: *mut AVHWFramesContext, frame: *mut VkFrame) {
+    if let Some(import) = import_by_frame(frame) {
+        import.lock.release();
     }
 }
 
@@ -985,14 +1029,14 @@ impl Drop for Lent {
         unsafe {
             // `Planes` keeps a picture until its copy is done, so this does not wait; a picture
             // freed earlier (its reference could not be kept) waits for the copy, as FFmpeg's
-            // own unmap does, before VA-API may decode into the surface again. Locking `internal`
-            // avoids racing concurrent `sem_value` writes when the same `CachedImport` is also
-            // active in another lent frame (e.g. AV1 `show_existing_frame`).
-            let snapshot = frame_now_locked(self.import.frame);
+            // own unmap does, before VA-API may decode into the surface again. Locking
+            // `import.lock` avoids racing concurrent `sem_value` writes when the same
+            // `CachedImport` is also active in another lent frame (e.g. AV1 `show_existing_frame`).
+            let snapshot = self.import.lock.with(|| frame_now(self.import.frame));
             if !self.import.vulkan.wait(&snapshot) {
                 note("a mapped VAAPI picture's copy did not finish; its surface goes back to the decoder anyway");
             }
-            // Release after `frame_now_locked` and semaphore wait finish so `SurfaceImports::map`
+            // Release after `snapshot` and semaphore wait finish so `SurfaceImports::map`
             // never runs `ready_for_reuse` concurrently with this drop.
             self.import.lent.fetch_sub(1, Ordering::Release);
             av_frame_free(&mut self.source);
@@ -1115,14 +1159,7 @@ impl SurfaceImports {
             // a newly created import keeps its creation layout (GENERAL, SHADER_READ) and an
             // already-lent cached import preserves the active holder's synchronization state.
             if reuse_ready {
-                let internal = frame_internal(import.frame);
-                if !internal.is_null() {
-                    libc::pthread_mutex_lock(internal.cast());
-                }
-                ready_for_reuse(&mut frame_fields(import.frame));
-                if !internal.is_null() {
-                    libc::pthread_mutex_unlock(internal.cast());
-                }
+                import.lock.with(|| ready_for_reuse(&mut frame_fields(import.frame)));
             }
             lend(target, source, frames, import)?;
             Ok(hit)
@@ -1561,5 +1598,46 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<super::ImportDevice>();
         assert_send_sync::<std::sync::Arc<super::ImportDevice>>();
+    }
+
+    #[test]
+    fn alloc_frame_and_frame_lock_work_without_private_internal_mutex() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // `alloc_frame` zero-initializes the frame (`internal == null`) and `free_frame` frees
+        // it cleanly via `av_free` without touching `AVVkFrameInternal`.
+        let frame = unsafe { super::alloc_frame() };
+        assert!(!frame.is_null());
+        let now = unsafe { super::frame_now(frame) };
+        assert!(now.internal.is_null());
+        // Unregistered frames are safely ignored by lock/unlock hooks.
+        unsafe {
+            super::lock_frame(ptr::null_mut(), frame);
+            super::unlock_frame(ptr::null_mut(), frame);
+            super::free_frame(frame);
+        }
+
+        // `FrameLock` enforces strict mutual exclusion across threads for `lock_frame`/`unlock_frame`
+        // pairs without holding `registry()`.
+        let lock = Arc::new(super::FrameLock::default());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let lock = lock.clone();
+            let in_flight = in_flight.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..200 {
+                    lock.with(|| {
+                        let prev = in_flight.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(prev, 0, "FrameLock must exclude concurrent holders");
+                        std::thread::yield_now();
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
     }
 }

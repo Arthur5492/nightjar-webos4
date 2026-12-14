@@ -724,7 +724,7 @@ impl VideoTexture {
     /// The packed 4:4:4 counterpart of `upload_vulkan`: a packed picture mapped into Vulkan (or
     /// Vulkan video's) is copied into planes of its coded size and rebuilt from them into the
     /// target; nothing goes through memory (#80).
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(super) fn draw_packed_planes(
         &mut self,
         renderer: *mut SDL_Renderer,

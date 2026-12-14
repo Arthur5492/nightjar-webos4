@@ -1067,3 +1067,26 @@ fn sc26_suppresses_steam_virtual_gamepad_and_reports_connected_names() {
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
 }
+
+#[test]
+fn motion_restore_respects_forced_xbox_ctype_override() {
+    use crate::gamepad_types::{CTYPE_PS, CTYPE_UNKNOWN, CTYPE_XBOX};
+
+    let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
+    // SAFETY: SDL calls serialized under `TEST_LOCK` on the test thread.
+    unsafe {
+        assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
+        let mut pads = Gamepads::default();
+        let dualsense = virtual_pad(DUALSENSE);
+        pads.added(dualsense).unwrap();
+        let pad = &pads.pads[0];
+
+        assert!(pad.exposes_motion_for(CTYPE_UNKNOWN));
+        assert!(pad.exposes_motion_for(CTYPE_PS));
+        assert!(!pad.exposes_motion_for(CTYPE_XBOX));
+
+        pads.close_all();
+        SDL_DetachVirtualJoystick(dualsense);
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    }
+}

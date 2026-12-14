@@ -150,12 +150,18 @@ impl Connecting {
     ) -> Self {
         #[cfg(target_os = "ios")]
         {
-            let with_mic = plan.settings.microphone && !plan.mic_only;
+            let with_mic = ios_start_uses_mic(
+                &plan.app,
+                plan.small_stream_input_only,
+                plan.settings.microphone,
+                plan.mic_only,
+                plan.microphone_muted,
+            );
             crate::ios_bridge::configure_audio_session(
-                with_mic || plan.mic_only,
+                with_mic,
                 plan.settings.mic_allow_bluetooth,
             );
-            if with_mic || plan.mic_only {
+            if with_mic {
                 crate::ios_bridge::request_mic_permission();
             }
         }
@@ -422,9 +428,58 @@ impl From<&str> for ConnectError {
     }
 }
 
+/// Whether iOS `Connect::start` should configure `AVAudioSession` for recording and prompt for
+/// microphone permission up front (deferred until unmute when starting muted).
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn ios_start_uses_mic(
+    app: &nightjar_policy::http::App,
+    small_stream_input_only: bool,
+    settings_microphone: bool,
+    mic_only: bool,
+    microphone_muted: bool,
+) -> bool {
+    let role = if mic_only {
+        AppRole::InputOnly
+    } else {
+        app.role(small_stream_input_only)
+    };
+    !microphone_muted
+        && role != AppRole::RemoteMonitor
+        && (settings_microphone || mic_only)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nightjar_policy::http::{App, AppControl};
+
+    fn test_app(control: AppControl) -> App {
+        App {
+            name: "Game".into(),
+            id: 1,
+            hdr_supported: false,
+            uuid: String::new(),
+            host_index: None,
+            art_version: String::new(),
+            control,
+            monitor_resume: false,
+        }
+    }
+
+    #[test]
+    fn ios_start_uses_mic_respects_mute_and_role() {
+        let game = test_app(AppControl::None);
+        let monitor = test_app(AppControl::Monitor);
+        assert!(ios_start_uses_mic(&game, false, true, false, false));
+        assert!(
+            !ios_start_uses_mic(&game, false, true, false, true),
+            "muted start defers PlayAndRecord and permission prompt"
+        );
+        assert!(!ios_start_uses_mic(&game, false, false, false, false));
+        assert!(ios_start_uses_mic(&game, false, false, true, false));
+        assert!(!ios_start_uses_mic(&game, false, false, true, true));
+        assert!(!ios_start_uses_mic(&monitor, false, true, false, false));
+    }
 
     /// A previous session still stopping at the deadline refuses the launch instead of
     /// overlapping it, and its teardown handle is handed back to the app.

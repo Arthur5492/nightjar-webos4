@@ -200,20 +200,16 @@ impl VideoTexture {
         )
     }
 
-    /// `ensure` for a texture with an HDR headroom of its own (an HLG picture's), which SDL tone
-    /// maps down to an output with less.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn ensure_with(
-        &mut self,
-        renderer: *mut SDL_Renderer,
+    fn can_reuse(
+        &self,
         format: SDL_PixelFormat,
-        width: i32,
-        height: i32,
+        size: (i32, i32),
         space: SDL_Colorspace,
         white_level: f32,
         texture_headroom: Option<f32>,
         pixel_buffer: *mut c_void,
     ) -> bool {
+        let (width, height) = size;
         // Each VideoToolbox picture has its own backing. A later CPU upload must also
         // replace an imported/pooled texture before writing to it.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -228,7 +224,7 @@ impl VideoTexture {
                 && self.texture_headroom.is_some()
                 && texture_headroom.is_some());
         let white_reusable = self.white_level == white_level || space == SDL_COLORSPACE_SRGB_LINEAR;
-        if reusable
+        reusable
             && !self.texture.is_null()
             && self.format == format
             && self.width == width
@@ -236,7 +232,62 @@ impl VideoTexture {
             && self.colorspace == space
             && white_reusable
             && headroom_reusable
-        {
+    }
+
+    // DMA-BUF NV12 texture import helpers (Linux V4L2/VA-API and Unix DMA-BUF imports).
+    #[cfg(unix)]
+    pub(super) fn ensure_imported_nv12(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        width: i32,
+        height: i32,
+        space: SDL_Colorspace,
+        white_level: f32,
+    ) -> bool {
+        if !self.imported && !self.texture.is_null() {
+            self.destroy();
+        }
+        if self.can_reuse(
+            SDL_PIXELFORMAT_NV12,
+            (width, height),
+            space,
+            white_level,
+            None,
+            std::ptr::null_mut(),
+        ) {
+            return self.ensure(renderer, SDL_PIXELFORMAT_NV12, width, height, space, white_level);
+        }
+        // The hint is read when SDL makes the texture: only textures for imports get it.
+        let hint = c"SDL_RENDER_OPENGL_NV12_RG_SHADER";
+        crate::sdl::set_hint(hint.as_ptr(), c"1");
+        let made = self.ensure(renderer, SDL_PIXELFORMAT_NV12, width, height, space, white_level);
+        // SAFETY: a hint name.
+        unsafe { SDL_ResetHint(hint.as_ptr()) };
+        made
+    }
+
+    /// `ensure` for a texture with an HDR headroom of its own (an HLG picture's), which SDL tone
+    /// maps down to an output with less.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ensure_with(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        format: SDL_PixelFormat,
+        width: i32,
+        height: i32,
+        space: SDL_Colorspace,
+        white_level: f32,
+        texture_headroom: Option<f32>,
+        pixel_buffer: *mut c_void,
+    ) -> bool {
+        if self.can_reuse(
+            format,
+            (width, height),
+            space,
+            white_level,
+            texture_headroom,
+            pixel_buffer,
+        ) {
             if self.texture_headroom != texture_headroom
                 && let Some(headroom) = texture_headroom
             {
@@ -1506,22 +1557,13 @@ impl VideoTexture {
         // The dynamic HDR peaks ride in `meta` (as the other native rungs' do); the
         // peak fields this texture carries are Windows/D3D11-shaped, and the VA-API
         // DMA-BUF import above sets none either.
-        if !self.imported && !self.texture.is_null() {
-            self.destroy();
-        }
-        // The hint is read when SDL makes the texture: only textures for imports get it.
-        let hint = c"SDL_RENDER_OPENGL_NV12_RG_SHADER";
-        crate::sdl::set_hint(hint.as_ptr(), c"1");
-        let made = self.ensure(
+        let made = self.ensure_imported_nv12(
             renderer,
-            SDL_PIXELFORMAT_NV12,
             meta.coded_width,
             meta.coded_height,
             space,
             white_level,
         );
-        // SAFETY: a hint name.
-        unsafe { SDL_ResetHint(hint.as_ptr()) };
         if !made {
             let detail = self
                 .failure
@@ -1654,21 +1696,13 @@ impl VideoTexture {
         self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && route.is_hlg();
         self.centred_chroma = info.centred_chroma;
-        if !self.imported && !self.texture.is_null() {
-            self.destroy();
-        }
-        let hint = c"SDL_RENDER_OPENGL_NV12_RG_SHADER";
-        crate::sdl::set_hint(hint.as_ptr(), c"1");
-        let made = self.ensure(
+        let made = self.ensure_imported_nv12(
             renderer,
-            SDL_PIXELFORMAT_NV12,
             meta.coded_width,
             meta.coded_height,
             space,
             white_level,
         );
-        // SAFETY: a hint name.
-        unsafe { SDL_ResetHint(hint.as_ptr()) };
         if !made {
             let detail = self
                 .failure
@@ -1850,15 +1884,15 @@ impl VideoTexture {
             ];
             // A picture mapped into Vulkan (or Vulkan video's) is rebuilt from its planes; one in
             // memory from a buffer. A new decoder may change which, so the reconstruction goes too.
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             let coded = media::PlanarLayout::of_vulkan(&info);
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             let other_path = packed_path_changed(
                 self.packed.is_some(),
                 coded.is_some(),
                 self.vulkan.is_some(),
             );
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             let other_path = false;
             if other_path
                 || self
@@ -1929,7 +1963,7 @@ impl VideoTexture {
             ) {
                 return false;
             }
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             if let Some(coded) = coded {
                 return self.draw_packed_planes(renderer, source.frame(), coded, &parameters);
             }
@@ -2225,22 +2259,13 @@ impl VideoTexture {
         space: SDL_Colorspace,
         white_level: f32,
     ) -> Result<(), String> {
-        if !self.imported && !self.texture.is_null() {
-            self.destroy();
-        }
-        // The hint is read when SDL makes the texture: only textures for imports get it.
-        let hint = c"SDL_RENDER_OPENGL_NV12_RG_SHADER";
-        crate::sdl::set_hint(hint.as_ptr(), c"1");
-        let made = self.ensure(
+        let made = self.ensure_imported_nv12(
             renderer,
-            SDL_PIXELFORMAT_NV12,
             info.width,
             info.height,
             space,
             white_level,
         );
-        // SAFETY: a hint name.
-        unsafe { SDL_ResetHint(hint.as_ptr()) };
         if !made {
             return Err(self
                 .failure

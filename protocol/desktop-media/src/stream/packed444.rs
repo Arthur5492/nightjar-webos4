@@ -127,7 +127,7 @@ fn decode(hardware: media::Hardware, codec: media::Codec, data: &[u8], ten_bit: 
 /// Draws `frame` into `target` as packing `packing` and reads it back, comparing every sample:
 /// what the stream's presenter does with this renderer.
 fn draw(renderer: *mut SDL_Renderer, frame: &media::Frame, ten_bit: bool, packing: u32) -> Result<(), String> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let info = frame.info();
     // SAFETY: The temporary target and readback surfaces belong to this renderer thread.
     unsafe {
@@ -158,9 +158,9 @@ fn draw(renderer: *mut SDL_Renderer, frame: &media::Frame, ten_bit: bool, packin
             0,
             0,
         ];
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let mapped = media::PlanarLayout::of_vulkan(&info).map(|layout| draw_mapped(renderer, target, frame, layout, &parameters));
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         let mapped: Option<Result<(Reconstruction, ()), String>> = None;
         let mut failed = None;
         let (reconstruction, mut valid, _planes) = match mapped {
@@ -223,7 +223,7 @@ fn draw(renderer: *mut SDL_Renderer, frame: &media::Frame, ten_bit: bool, packin
 
 /// Draws a Vulkan picture (mapped VAAPI or Vulkan video) into `target` from its planes, as the
 /// presenter does; the reconstruction and planes stay alive until the target is read.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 unsafe fn draw_mapped(
     renderer: *mut SDL_Renderer,
     target: *mut SDL_Texture,
@@ -412,7 +412,7 @@ impl Reconstruction {
     /// # Safety
     /// `renderer` is the presenting thread's live GPU renderer, and `textures` live on its device
     /// until this is dropped.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub unsafe fn for_planes(renderer: *mut SDL_Renderer, textures: [*mut SDL_GPUTexture; 2]) -> Result<Self, String> {
         let mut result = Self {
             device: ptr::null_mut(),
@@ -466,7 +466,7 @@ impl Reconstruction {
     }
 
     /// Draws the planes bound in `for_planes`, once the picture is copied into them, into `target`.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub fn draw_planes(&self, renderer: *mut SDL_Renderer, target: *mut SDL_Texture, parameters: &[u32; 12]) -> bool {
         // SAFETY: The live renderer of the presenting thread and objects made on it.
         unsafe { !self.sampler.is_null() && self.fill(renderer, target, parameters) }

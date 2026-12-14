@@ -648,13 +648,13 @@ impl PlanesPass {
             self.give_back_held();
             self.decode_watchdog.clear();
             let Some(Wrapped { planes, sets, states }) = self.wrapped.take() else { return };
+            for state in states.into_iter().filter(|state| !state.is_null()) {
+                SDL_DestroyGPURenderState(state);
+            }
             for texture in sets.into_iter().flatten().filter(|texture| !texture.is_null()) {
                 SDL_ReleaseGPUTexture(self.device, texture);
             }
             let idle = SDL_WaitForGPUIdle(self.device);
-            for state in states.into_iter().filter(|state| !state.is_null()) {
-                SDL_DestroyGPURenderState(state);
-            }
             if !idle {
                 // The views may still be in use: keep the images rather than free them under the GPU.
                 eprintln!("nightjar: the GPU did not go idle after the PyroWave planes ({}), so their images stay allocated", crate::sdl::error());

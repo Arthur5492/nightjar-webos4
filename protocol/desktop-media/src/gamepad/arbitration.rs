@@ -577,7 +577,7 @@ impl Gamepads {
         if self.motion {
             for (id, rates) in restore_motion {
                 let Some(pad) = self.pads.iter().find(|p| p.id == id) else { continue };
-                if pad.refused || !pad.exposes_motion() {
+                if pad.refused || !pad.exposes_motion_for(self.forced_ctype) {
                     continue;
                 }
                 for (slot, sensor, rate) in [

@@ -86,8 +86,8 @@ pub(in crate::stream) fn planar_parameters(
 /// Whether a packed picture takes the other reconstruction than the one made: from planes for a
 /// Vulkan picture (mapped VAAPI or Vulkan video, `vulkan_picture`) where the made one reads memory
 /// (no `planes`), or the reverse, as when a new decoder's map fails.
-// Both Linux and macOS use the Vulkan/Metal plane paths; tested everywhere.
-#[cfg(any(unix, test))]
+// Only Linux uses the Vulkan plane reconstruction path; tested everywhere.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn packed_path_changed(
     reconstruction: bool,
     vulkan_picture: bool,

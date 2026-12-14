@@ -3,20 +3,135 @@
 //! Windows (the system's proxy settings and certificate store, nothing bundled), ureq elsewhere.
 
 use std::io::Read;
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
+#[cfg(not(windows))]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub use nightjar_core::update::net::{Response, Transport, Url};
 
+#[cfg(not(windows))]
+struct Agents {
+    no_redirect: ureq::Agent,
+    follow: ureq::Agent,
+}
+
+#[cfg(not(windows))]
+impl Agents {
+    fn build(agent: &str, read_timeout: Duration, follow: bool) -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .max_redirects(if follow { 5 } else { 0 })
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .user_agent(agent)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_response(Some(Duration::from_secs(15)))
+            .timeout_per_read(Some(read_timeout))
+            .build()
+            .into()
+    }
+
+    fn new(agent: &str, read_timeout: Duration) -> Self {
+        Self {
+            no_redirect: Self::build(agent, read_timeout, false),
+            follow: Self::build(agent, read_timeout, true),
+        }
+    }
+}
+
 pub struct Native {
-    pub agent: String,
+    agent: String,
     /// How long a body may stay silent before the transfer fails.
-    pub read_timeout: Duration,
+    read_timeout: Duration,
+    #[cfg(not(windows))]
+    agents: OnceLock<Agents>,
+    #[cfg(windows)]
+    session: Mutex<Option<Arc<Handle>>>,
 }
 
 impl Native {
     pub fn new(agent: String) -> Self {
-        Self { agent, read_timeout: Duration::from_secs(15) }
+        Self::with_read_timeout(agent, Duration::from_secs(15))
     }
+
+    pub fn with_read_timeout(agent: String, read_timeout: Duration) -> Self {
+        Self {
+            agent,
+            read_timeout,
+            #[cfg(not(windows))]
+            agents: OnceLock::new(),
+            #[cfg(windows)]
+            session: Mutex::new(None),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn client(&self, follow: bool) -> &ureq::Agent {
+        let agents = self.agents.get_or_init(|| Agents::new(&self.agent, self.read_timeout));
+        if follow { &agents.follow } else { &agents.no_redirect }
+    }
+
+    #[cfg(windows)]
+    fn winhttp_session(&self) -> Result<Arc<Handle>, String> {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::Networking::WinHttp::*;
+
+        let mut cached = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = cached.as_ref() {
+            return Ok(Arc::clone(session));
+        }
+        // SAFETY: WinHTTP calls on a freshly opened session handle; strings outlive the calls.
+        let session = unsafe {
+            let raw = WinHttpOpen(
+                &HSTRING::from(self.agent.as_str()),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            );
+            if raw.is_null() {
+                return Err(format!("WinHttpOpen: {}", windows::core::Error::from_thread()));
+            }
+            let session = Arc::new(Handle(raw));
+            WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, self.read_timeout.as_millis() as i32)
+                .map_err(|e| format!("timeouts: {e}"))?;
+            session
+        };
+        *cached = Some(Arc::clone(&session));
+        Ok(session)
+    }
+}
+
+#[cfg(windows)]
+fn winhttp_open_handle(handle: *mut core::ffi::c_void, what: &str) -> Result<Handle, String> {
+    if handle.is_null() {
+        Err(format!("{what}: {}", windows::core::Error::from_thread()))
+    } else {
+        Ok(Handle(handle))
+    }
+}
+
+#[cfg(windows)]
+unsafe fn winhttp_query_u32(request: *mut core::ffi::c_void, query: u32) -> Option<u32> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Networking::WinHttp::{WinHttpQueryHeaders, WINHTTP_QUERY_FLAG_NUMBER};
+
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: Caller passes a valid open WinHTTP request handle.
+    unsafe {
+        WinHttpQueryHeaders(
+            request,
+            query | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut value as *mut u32).cast()),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+        .ok()?;
+    }
+    Some(value)
 }
 
 #[cfg(windows)]
@@ -25,30 +140,19 @@ impl Transport for Native {
         use windows::core::{HSTRING, PCWSTR};
         use windows::Win32::Networking::WinHttp::*;
 
-        fn open(handle: *mut core::ffi::c_void, what: &str) -> Result<Handle, String> {
-            if handle.is_null() { Err(format!("{what}: {}", windows::core::Error::from_thread())) } else { Ok(Handle(handle)) }
-        }
-
+        let session = self.winhttp_session()?;
         // SAFETY: WinHTTP calls on handles owned here; strings and buffers outlive the calls.
         unsafe {
-            let session = open(WinHttpOpen(&HSTRING::from(self.agent.as_str()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0), "WinHttpOpen")?;
-            WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, self.read_timeout.as_millis() as i32).map_err(|e| format!("timeouts: {e}"))?;
-            let connection = open(WinHttpConnect(session.0, &HSTRING::from(url.host.as_str()), url.port, 0), "connect")?;
+            let connection = winhttp_open_handle(WinHttpConnect(session.0, &HSTRING::from(url.host.as_str()), url.port, 0), "connect")?;
             let flags = if url.secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
-            let request = open(WinHttpOpenRequest(connection.0, &HSTRING::from("GET"), &HSTRING::from(url.path.as_str()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags), "request")?;
+            let request = winhttp_open_handle(WinHttpOpenRequest(connection.0, &HSTRING::from("GET"), &HSTRING::from(url.path.as_str()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags), "request")?;
             let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
             WinHttpSetOption(Some(request.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&never)).map_err(|e| format!("redirect policy: {e}"))?;
             let headers: Vec<u16> = if api { "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n" } else { "Accept: application/octet-stream\r\n" }.encode_utf16().collect();
             WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0).map_err(|e| format!("send: {e}"))?;
             WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| format!("response: {e}"))?;
-            let number = |query: u32| -> Option<u32> {
-                let mut value = 0u32;
-                let mut size = std::mem::size_of::<u32>() as u32;
-                WinHttpQueryHeaders(request.0, query | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some((&mut value as *mut u32).cast()), &mut size, std::ptr::null_mut()).ok()?;
-                Some(value)
-            };
-            let status = number(WINHTTP_QUERY_STATUS_CODE).ok_or("no status")?;
-            let length = number(WINHTTP_QUERY_CONTENT_LENGTH).map(u64::from);
+            let status = winhttp_query_u32(request.0, WINHTTP_QUERY_STATUS_CODE).ok_or("no status")?;
+            let length = winhttp_query_u32(request.0, WINHTTP_QUERY_CONTENT_LENGTH).map(u64::from);
             // Release storage addresses are long, signed URLs.
             let mut text = vec![0u16; 8 * 1024];
             let mut size = (text.len() * 2) as u32;
@@ -84,17 +188,12 @@ impl Native {
         use windows::core::{HSTRING, PCWSTR};
         use windows::Win32::Networking::WinHttp::*;
 
-        fn open(handle: *mut core::ffi::c_void, what: &str) -> Result<Handle, String> {
-            if handle.is_null() { Err(format!("{what}: {}", windows::core::Error::from_thread())) } else { Ok(Handle(handle)) }
-        }
-
+        let session = self.winhttp_session()?;
         // SAFETY: WinHTTP calls on handles owned here; strings and buffers outlive the calls.
         unsafe {
-            let session = open(WinHttpOpen(&HSTRING::from(self.agent.as_str()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0), "WinHttpOpen")?;
-            WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, self.read_timeout.as_millis() as i32).map_err(|e| format!("timeouts: {e}"))?;
-            let connection = open(WinHttpConnect(session.0, &HSTRING::from(url.host.as_str()), url.port, 0), "connect")?;
+            let connection = winhttp_open_handle(WinHttpConnect(session.0, &HSTRING::from(url.host.as_str()), url.port, 0), "connect")?;
             let flags = if url.secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
-            let request = open(WinHttpOpenRequest(connection.0, &HSTRING::from(method), &HSTRING::from(url.path.as_str()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags), "request")?;
+            let request = winhttp_open_handle(WinHttpOpenRequest(connection.0, &HSTRING::from(method), &HSTRING::from(url.path.as_str()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags), "request")?;
             let policy = if follow { WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP } else { WINHTTP_OPTION_REDIRECT_POLICY_NEVER }.to_ne_bytes();
             WinHttpSetOption(Some(request.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy)).map_err(|e| format!("redirect policy: {e}"))?;
             let mut lines = String::new();
@@ -117,14 +216,8 @@ impl Native {
             // The error text, not the request: its headers hold keys.
             sent.map_err(|e| format!("send: {}", e.code()))?;
             WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|e| format!("response: {}", e.code()))?;
-            let number = |query: u32| -> Option<u32> {
-                let mut value = 0u32;
-                let mut size = std::mem::size_of::<u32>() as u32;
-                WinHttpQueryHeaders(request.0, query | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some((&mut value as *mut u32).cast()), &mut size, std::ptr::null_mut()).ok()?;
-                Some(value)
-            };
-            let status = number(WINHTTP_QUERY_STATUS_CODE).ok_or("no status")? as u16;
-            let retry_after = number(WINHTTP_QUERY_RETRY_AFTER).map(u64::from);
+            let status = winhttp_query_u32(request.0, WINHTTP_QUERY_STATUS_CODE).ok_or("no status")? as u16;
+            let retry_after = winhttp_query_u32(request.0, WINHTTP_QUERY_RETRY_AFTER).map(u64::from);
             let mut body = Vec::new();
             Body { request, _connection: connection, _session: session }.take(EXCHANGE_LIMIT).read_to_end(&mut body).map_err(|e| format!("read: {}", e.kind()))?;
             Ok(Exchanged { status, retry_after, body })
@@ -133,16 +226,7 @@ impl Native {
 
     #[cfg(not(windows))]
     fn exchange_native(&self, method: &str, url: &Url, headers: &[(String, String)], body: Option<&[u8]>, follow: bool) -> Result<Exchanged, String> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(if follow { 5 } else { 0 })
-            .max_redirects_will_error(false)
-            .http_status_as_error(false)
-            .user_agent(self.agent.as_str())
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_response(Some(Duration::from_secs(15)))
-            .timeout_per_read(Some(self.read_timeout))
-            .build()
-            .into();
+        let agent = self.client(follow);
         let address = format!("{}://{}:{}{}", if url.secure { "https" } else { "http" }, url.host, url.port, url.path);
         let mut builder = ureq::http::Request::builder().method(method).uri(address.as_str());
         for (name, value) in headers {
@@ -169,9 +253,12 @@ impl Native {
 #[cfg(windows)]
 struct Handle(*mut core::ffi::c_void);
 
-// SAFETY: WinHTTP handles may be used from any thread; each of these is used from one at a time.
+// SAFETY: WinHTTP handles may be used from any thread; each of these is used from one at a time,
+// and shared session handles are safe for concurrent WinHttpConnect calls across threads.
 #[cfg(windows)]
 unsafe impl Send for Handle {}
+#[cfg(windows)]
+unsafe impl Sync for Handle {}
 
 #[cfg(windows)]
 impl Drop for Handle {
@@ -186,7 +273,7 @@ impl Drop for Handle {
 struct Body {
     request: Handle,
     _connection: Handle,
-    _session: Handle,
+    _session: Arc<Handle>,
 }
 
 #[cfg(windows)]
@@ -203,16 +290,7 @@ impl Read for Body {
 #[cfg(not(windows))]
 impl Transport for Native {
     fn get(&self, url: &Url, api: bool) -> Result<Response, String> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .http_status_as_error(false)
-            .user_agent(self.agent.as_str())
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_response(Some(Duration::from_secs(15)))
-            .timeout_per_read(Some(self.read_timeout))
-            .build()
-            .into();
+        let agent = self.client(false);
         let address = format!("{}://{}:{}{}", if url.secure { "https" } else { "http" }, url.host, url.port, url.path);
         let mut request = agent.get(&address);
         if api {
@@ -224,5 +302,62 @@ impl Transport for Native {
         let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
         let (status, location, length) = (response.status().as_u16(), header("location"), header("content-length").and_then(|l| l.parse().ok()));
         Ok(Response { status, location, length, body: Box::new(response.into_body().into_reader()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn native_reuses_http_connection_across_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::AcqRel);
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            for reply in ["first", "second"] {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 256];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                    reply.len(),
+                    reply
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+            }
+        });
+
+        let net = Native::new("Nightjar/test".into());
+        let url = Url {
+            secure: false,
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            path: "/a".into(),
+        };
+        let mut body1 = String::new();
+        net.get(&url, false).unwrap().body.read_to_string(&mut body1).unwrap();
+        let mut body2 = String::new();
+        net.get(&url, true).unwrap().body.read_to_string(&mut body2).unwrap();
+        assert_eq!(body1, "first");
+        assert_eq!(body2, "second");
+        assert_eq!(accepts.load(Ordering::Acquire), 1, "expected pooled keep-alive reuse");
+
+        server.join().unwrap();
     }
 }

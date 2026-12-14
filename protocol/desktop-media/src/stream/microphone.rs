@@ -44,6 +44,28 @@ const OPUS_SET_PACKET_LOSS_PERC: i32 = 4014;
 const OPUS_SET_SIGNAL: i32 = 4024;
 const OPUS_SIGNAL_VOICE: i32 = 3001;
 
+/// Fixed-size encoded Opus microphone packet (up to RFC 6716 max 1275 bytes), avoiding
+/// per-frame heap allocations on the real-time capture callback threads.
+#[derive(Clone, Copy)]
+pub struct EncodedPacket {
+    bytes: [u8; 1275],
+    len: usize,
+}
+
+impl std::ops::Deref for EncodedPacket {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl AsRef<[u8]> for EncodedPacket {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 impl Encoder {
     /// A mono VoIP encoder taking 10 ms frames at `rate` (48 kHz from SDL, 16 kHz from Windows'
     /// echo canceller); the PC's decoder runs at 48 kHz whatever rate the packets were made at.
@@ -67,22 +89,22 @@ impl Encoder {
         Ok(encoder)
     }
 
-    fn encode(&mut self, samples: &[f32]) -> Result<Vec<u8>, String> {
-        let mut packet = vec![0; 1275];
+    fn encode(&mut self, samples: &[f32]) -> Result<EncodedPacket, String> {
+        let mut bytes = [0u8; 1275];
         let length = unsafe {
             opus_encode_float(
                 self.0.as_ptr(),
                 samples.as_ptr(),
                 samples.len() as i32,
-                packet.as_mut_ptr(),
-                packet.len() as i32,
+                bytes.as_mut_ptr(),
+                bytes.len() as i32,
             )
         };
         if length < 0 {
             return Err(format!("Microphone encoding failed ({length})."));
         }
-        packet.truncate(length as usize);
-        Ok(packet)
+        let len = (length as usize).min(bytes.len());
+        Ok(EncodedPacket { bytes, len })
     }
 }
 
@@ -94,7 +116,7 @@ impl Drop for Encoder {
 
 struct Capture {
     encoder: Encoder,
-    sender: SyncSender<Vec<u8>>,
+    sender: SyncSender<EncodedPacket>,
     shared: Arc<Shared>,
     failed: bool,
     /// Noise suppression and automatic gain, when either is on (`mic_dsp`).
@@ -497,8 +519,8 @@ pub struct Microphone {
     #[cfg(target_os = "macos")]
     permission: MacosPermission<super::macos_activity::MicrophoneAccessWait>,
     shared: Arc<Shared>,
-    sender: SyncSender<Vec<u8>>,
-    pub packets: Receiver<Vec<u8>>,
+    sender: SyncSender<EncodedPacket>,
+    pub packets: Receiver<EncodedPacket>,
     /// "Microphone gain" in percent, for whichever capture runs.
     gain: u32,
     /// Noise suppression and automatic gain, for whichever capture runs: sonora's on SDL's
@@ -752,7 +774,7 @@ impl Microphone {
     #[cfg(windows)]
     fn start_voice(
         shared: Arc<Shared>,
-        sender: SyncSender<Vec<u8>>,
+        sender: SyncSender<EncodedPacket>,
         gain: u32,
         cleanup: Choice,
         reopen_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -981,6 +1003,8 @@ mod tests {
         let mut decoder = crate::media::OpusDecoder::new(1, 1, 0, &[0]).unwrap();
         let samples: [f32; 160] = std::array::from_fn(|i| (i as f32 * 0.12).sin() * 0.1);
         let packet = encoder.encode(&samples).unwrap();
+        assert!((1..=1275).contains(&packet.len()));
+        assert_eq!(packet.as_ref().len(), packet.len());
         let mut decoded = [0.0; 480];
         assert_eq!(decoder.decode(Some(&packet), &mut decoded), 480);
     }

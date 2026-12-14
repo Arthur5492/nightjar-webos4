@@ -304,18 +304,20 @@ struct ScanShared {
     open_paths: HashSet<PathBuf>,
     pending: Vec<Pad>,
     stop: bool,
+    /// Populated once after initial scan (`Ok(())` when >=1 touchpad opened; `Err(msg)` when empty).
+    initial_outcome: Option<Result<(), String>>,
     /// A hotplug rescan hit PermissionDenied after install succeeded: said once via
-    /// [`Evdev::take_denied_notice`] instead of being silently dropped.
+    /// [`Evdev::take`] instead of being silently dropped.
     denied_pending: bool,
     denied_noted: bool,
 }
 
-/// Scans `/dev/input/event*` for new touchpads outside `known`, returning newly opened pads and
+/// Scans `dir/event*` for new touchpads outside `known`, returning newly opened pads and
 /// whether any candidate failed with `PermissionDenied`.
-fn scan_dir(known: &HashSet<PathBuf>) -> (Vec<Pad>, bool) {
+fn scan_dir(dir: &std::path::Path, known: &HashSet<PathBuf>) -> (Vec<Pad>, bool) {
     let mut found = Vec::new();
     let mut denied = false;
-    let Ok(entries) = std::fs::read_dir("/dev/input") else {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return (found, false);
     };
     for entry in entries.flatten() {
@@ -337,9 +339,27 @@ fn scan_dir(known: &HashSet<PathBuf>) -> (Vec<Pad>, bool) {
     (found, denied)
 }
 
-fn scan_loop(shared: &(Mutex<ScanShared>, Condvar)) {
+fn scan_loop(dir: &std::path::Path, shared: &(Mutex<ScanShared>, Condvar)) {
     let (lock, wake) = shared;
+    let (found, denied) = scan_dir(dir, &HashSet::new());
     let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.stop {
+        return;
+    }
+    if found.is_empty() {
+        guard.initial_outcome = Some(Err(if denied {
+            "Nightjar may not read the touchpad. Add your user to the input group, then sign in again.".into()
+        } else {
+            "no touchpad found".into()
+        }));
+        return;
+    }
+    guard.initial_outcome = Some(Ok(()));
+    for pad in found {
+        if guard.open_paths.insert(pad.path.clone()) {
+            guard.pending.push(pad);
+        }
+    }
     while !guard.stop {
         let (next, _) = wake.wait_timeout(guard, RESCAN).unwrap_or_else(PoisonError::into_inner);
         if next.stop {
@@ -347,7 +367,7 @@ fn scan_loop(shared: &(Mutex<ScanShared>, Condvar)) {
         }
         let known = next.open_paths.clone();
         drop(next);
-        let (found, denied) = scan_dir(&known);
+        let (found, denied) = scan_dir(dir, &known);
         guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.stop {
             return;
@@ -363,8 +383,17 @@ fn scan_loop(shared: &(Mutex<ScanShared>, Condvar)) {
     }
 }
 
-/// The touchpads' evdev devices. Hotplug rescans run on a background thread so drawing never
-/// stalls on `/dev/input` enumeration or `open()`.
+/// Result of polling [`Evdev::take`]: pending events, one-shot initial-scan outcome, and one-shot
+/// hotplug permission-denied notice.
+#[derive(Default)]
+pub struct Take {
+    pub events: Vec<Event>,
+    pub scan_outcome: Option<Result<(), String>>,
+    pub denied_notice: Option<&'static str>,
+}
+
+/// The touchpads' evdev devices. Both initial enumeration and hotplug rescans run on a
+/// background thread so drawing never stalls on `/dev/input` enumeration or `open()`.
 pub struct Evdev {
     pads: Vec<Pad>,
     next_device: usize,
@@ -374,63 +403,40 @@ pub struct Evdev {
 
 impl Evdev {
     pub fn install(_window: *mut SDL_Window) -> Result<Evdev, String> {
-        let (initial, denied) = scan_dir(&HashSet::new());
-        if initial.is_empty() {
-            return Err(if denied {
-                "Nightjar may not read the touchpad. Add your user to the input group, then sign in again.".into()
-            } else {
-                "no touchpad found".into()
-            });
-        }
+        Self::install_in(PathBuf::from("/dev/input"))
+    }
+
+    fn install_in(dir: PathBuf) -> Result<Evdev, String> {
         let shared = Arc::new((Mutex::new(ScanShared::default()), Condvar::new()));
-        let mut evdev = Evdev {
+        let thread_shared = shared.clone();
+        let scanner = std::thread::Builder::new()
+            .name("touchpad-scan".into())
+            .spawn(move || scan_loop(&dir, &thread_shared))
+            .map_err(|e| format!("cannot start touchpad scanner: {e}"))?;
+        Ok(Evdev {
             pads: Vec::new(),
             next_device: 1,
-            shared: shared.clone(),
-            scanner: None,
-        };
-        {
-            let mut guard = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-            for mut pad in initial {
-                guard.open_paths.insert(pad.path.clone());
-                pad.state.device = evdev.next_device;
-                evdev.next_device += 1;
-                eprintln!(
-                    "nightjar: touchpad {} ({} x {} mm)",
-                    pad.path.display(),
-                    pad.state.size_mm.0,
-                    pad.state.size_mm.1
-                );
-                evdev.pads.push(pad);
-            }
-        }
-        if let Ok(handle) = std::thread::Builder::new()
-            .name("touchpad-scan".into())
-            .spawn(move || scan_loop(&shared))
-        {
-            evdev.scanner = Some(handle);
-        }
-        Ok(evdev)
+            shared,
+            scanner: Some(scanner),
+        })
     }
 
-    /// The permission-denied copy to toast once when a hotplug rescan was refused, the same
-    /// words [`Self::install`] refuses with at start: `Some` once per installation. The
-    /// caller (`touchpad.rs`, not owned here) shows it; the log line is said here regardless.
-    pub fn take_denied_notice(&mut self) -> Option<&'static str> {
-        let mut guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.denied_pending && !guard.denied_noted {
-            guard.denied_pending = false;
-            guard.denied_noted = true;
-            eprintln!("nightjar: touchpad hotplug: Nightjar may not read the touchpad. Add your user to the input group, then sign in again.");
-            return Some("Nightjar may not read the touchpad. Add your user to the input group, then sign in again.");
-        }
-        None
-    }
-
-    pub fn take(&mut self) -> Vec<Event> {
-        let arrived = {
+    /// Returns pending device events, any completed initial-scan result, and any hotplug
+    /// permission-denied notice in a single steady-state lock acquisition.
+    pub fn take(&mut self) -> Take {
+        let (arrived, scan_outcome, denied_notice) = {
             let mut guard = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-            std::mem::take(&mut guard.pending)
+            let scan_outcome = guard.initial_outcome.take();
+            let arrived = std::mem::take(&mut guard.pending);
+            let denied_notice = if guard.denied_pending && !guard.denied_noted {
+                guard.denied_pending = false;
+                guard.denied_noted = true;
+                eprintln!("nightjar: touchpad hotplug: Nightjar may not read the touchpad. Add your user to the input group, then sign in again.");
+                Some("Nightjar may not read the touchpad. Add your user to the input group, then sign in again.")
+            } else {
+                None
+            };
+            (arrived, scan_outcome, denied_notice)
         };
         for mut pad in arrived {
             pad.state.device = self.next_device;
@@ -443,12 +449,12 @@ impl Evdev {
             );
             self.pads.push(pad);
         }
-        let mut out = Vec::new();
+        let mut events = Vec::new();
         let mut removed = Vec::new();
-        self.pads.retain_mut(|pad| match pad.read(&mut out) {
+        self.pads.retain_mut(|pad| match pad.read(&mut events) {
             Ok(()) => true,
             Err(()) => {
-                out.push(Event::Removed(pad.state.device));
+                events.push(Event::Removed(pad.state.device));
                 removed.push(pad.path.clone());
                 false
             }
@@ -459,7 +465,7 @@ impl Evdev {
                 guard.open_paths.remove(&path);
             }
         }
-        out
+        Take { events, scan_outcome, denied_notice }
     }
 }
 
@@ -592,5 +598,37 @@ mod tests {
         assert!(!is_touchpad(&[0; ABS_CNT / 8], &[1 << INPUT_PROP_POINTER]));
         // EVIOCGABS(ABS_MT_POSITION_X) as the kernel headers spell it.
         assert_eq!(ioc_read(0x40 + 0x35, 24) as u32, 0x8018_4575);
+    }
+
+    #[test]
+    fn install_scans_async_and_take_combines_outcome_and_denied_notice() {
+        let dir = std::env::temp_dir().join(format!("nightjar-evdev-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Install returns immediately while background scan runs.
+        let mut evdev = Evdev::install_in(dir.clone()).expect("install starts scanner thread");
+        let mut outcome = None;
+        for _ in 0..100 {
+            if let Some(res) = evdev.take().scan_outcome {
+                outcome = Some(res);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(outcome, Some(Err("no touchpad found".to_string())));
+
+        // Flagging denied_pending surfaces once alongside any pending events in a single `take()`.
+        {
+            let mut guard = evdev.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.denied_pending = true;
+        }
+        let first = evdev.take();
+        assert!(first.denied_notice.is_some());
+        let second = evdev.take();
+        assert!(second.denied_notice.is_none());
+
+        drop(evdev);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

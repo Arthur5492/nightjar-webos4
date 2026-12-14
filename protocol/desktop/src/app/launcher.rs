@@ -69,6 +69,15 @@ pub(crate) const fn should_run_launcher_ui(g: LauncherUiGate) -> bool {
     real_update || animation_tick
 }
 
+/// Maps a launcher `SDL_EVENT_KEY_DOWN` keyboard payload to its launcher hotkey action,
+/// ignoring auto-repeated key-down events so holding F11 or F12 does not toggle repeatedly.
+pub(crate) fn launcher_hotkey_action(key: &SDL_KeyboardEvent) -> Option<Action> {
+    if key.repeat {
+        return None;
+    }
+    shortcuts_runtime::key_action(Scope::Launcher, key.scancode, key.r#mod)
+}
+
 /// Visible idle launcher wakeup cadence when waiting for non-animation housekeeping.
 pub(crate) const LAUNCHER_IDLE_VISIBLE_MS: i32 = 250;
 /// Minimized or hidden-to-tray launcher wakeup ceiling (clamped down by host/nav timers).
@@ -393,10 +402,10 @@ impl App {
                 SDL_EVENT_AUDIO_DEVICE_ADDED | SDL_EVENT_AUDIO_DEVICE_REMOVED => {
                     stream::invalidate_audio_device_cache();
                 }
-                SDL_EVENT_KEY_DOWN if !event.key.repeat && shortcuts_runtime::key_action(Scope::Launcher, event.key.scancode, event.key.r#mod) == Some(Action::Screenshot) => {
+                SDL_EVENT_KEY_DOWN if launcher_hotkey_action(&event.key) == Some(Action::Screenshot) => {
                     self.screenshot_requested = true;
                 }
-                SDL_EVENT_KEY_DOWN if shortcuts_runtime::key_action(Scope::Launcher, event.key.scancode, event.key.r#mod) == Some(Action::Fullscreen) => {
+                SDL_EVENT_KEY_DOWN if launcher_hotkey_action(&event.key) == Some(Action::Fullscreen) => {
                     let fullscreen = SDL_GetWindowFlags(self.window) & SDL_WINDOW_FULLSCREEN != 0;
                     SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
                     SDL_SetWindowFullscreen(self.window, !fullscreen);
