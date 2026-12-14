@@ -339,7 +339,10 @@ impl IsoPacket {
 /// The packet descriptors that end a payload carrying `packets` of them; none for the "not
 /// isochronous" marker. None when the payload is too short to hold them.
 pub fn iso_descriptors(payload: &[u8], packets: u32) -> Option<impl Iterator<Item = IsoPacket> + '_> {
-    let start = payload.len().checked_sub(iso_packets(packets) as usize * ISO_PACKET_BYTES)?;
+    let bytes = usize::try_from(iso_packets(packets))
+        .ok()?
+        .checked_mul(ISO_PACKET_BYTES)?;
+    let start = payload.len().checked_sub(bytes)?;
     let (chunks, _) = payload[start..].as_chunks::<ISO_PACKET_BYTES>();
     Some(chunks.iter().map(IsoPacket::decode))
 }
@@ -493,6 +496,9 @@ mod tests {
         assert!(iso_descriptors(&payload, 2).unwrap().eq(packets));
         assert_eq!(iso_descriptors(&payload, NOT_ISO).unwrap().count(), 0);
         assert!(iso_descriptors(&payload[..20], 2).is_none());
+        // Must never wrap `0x1000_0000 * 16 == 0` on 32-bit targets.
+        assert!(iso_descriptors(&payload, 0x1000_0000).is_none());
+        assert!(iso_descriptors(&payload, u32::MAX - 1).is_none());
     }
 
     #[test]

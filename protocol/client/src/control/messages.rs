@@ -359,7 +359,9 @@ impl ClientMessage {
     pub fn is_valid(&self) -> bool {
         match self {
             Self::ServerCommand(bytes) => matches!(bytes.len(), 1 | 4),
-            Self::InvalidateReferenceFrames { first, last } => first <= last,
+            Self::InvalidateReferenceFrames { first, last } => {
+                !super::session::is_before32(*last, *first)
+            }
             Self::Reconfigure(request) => {
                 request.width > 0 && request.height > 0 && request.fps_millihz > 0
             }
@@ -611,5 +613,25 @@ mod tests {
             };
             assert!(!ClientMessage::QuickSuspend(bad).is_valid());
         }
+    }
+
+    #[test]
+    fn invalidate_reference_frames_accepts_u32_wraparound_ranges() {
+        assert!(
+            ClientMessage::InvalidateReferenceFrames {
+                first: u32::MAX,
+                last: 0,
+            }
+            .is_valid()
+        );
+        assert!(ClientMessage::InvalidateReferenceFrames { first: 7, last: 7 }.is_valid());
+        assert!(!ClientMessage::InvalidateReferenceFrames { first: 10, last: 9 }.is_valid());
+        assert!(
+            !ClientMessage::InvalidateReferenceFrames {
+                first: 0,
+                last: u32::MAX,
+            }
+            .is_valid()
+        );
     }
 }

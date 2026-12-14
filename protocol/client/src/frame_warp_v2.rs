@@ -354,17 +354,32 @@ impl V2 {
         if !meta.has(meta_flags::GYRO_TAGGED) || meta.gyro_seq == 0 {
             return None;
         }
+        let first = self.samples.front()?.seq;
+        let len = self.samples.len();
         let expected = meta.gyro_seq.wrapping_add(self.seq_offset);
+        let reach = i64::from(MATCH_REACH);
+        let delta = if expected.wrapping_sub(first) < u32::MAX / 2 {
+            i64::from(expected.wrapping_sub(first))
+        } else {
+            -i64::from(first.wrapping_sub(expected))
+        };
+        let lo = (delta - reach).max(0);
+        let hi = (delta + reach).min(len as i64 - 1);
+        if lo > hi {
+            return None;
+        }
         let mut best: Option<(u32, u32)> = None;
         let mut tie = false;
-        for sample in self.samples.iter().filter(|s| s.tag == meta.gyro_tag) {
+        for sample in self
+            .samples
+            .range(lo as usize..=hi as usize)
+            .filter(|s| s.tag == meta.gyro_tag)
+        {
             let distance = sample
                 .seq
                 .wrapping_sub(expected)
                 .min(expected.wrapping_sub(sample.seq));
-            if distance > MATCH_REACH {
-                continue;
-            }
+            debug_assert!(distance <= MATCH_REACH);
             match best {
                 Some((_, nearest)) if distance > nearest => {}
                 Some((_, nearest)) if distance == nearest => tie = true,

@@ -713,3 +713,28 @@ fn a_frame_that_never_finished_does_not_leak_into_the_next() {
     );
     assert_eq!(early.finish(&mut records, &one, |_| true), Finish::Fallback);
 }
+
+#[test]
+fn early_push_sparse_max_index_does_not_allocate_megabytes() {
+    use super::early::{EarlyPush, Finish};
+    let body = [record(1, 0xff_ffff, 4, 0x42), record(1, 7, 4, 0x43)].concat();
+    let data = container(&packets(header(1, 2), &body, 1400), &[]);
+    let mut records = Records::with_geometry(WIDTH, HEIGHT, false);
+    let mut early = EarlyPush::default();
+
+    early.chunks(&mut records, &data[4..], true, |_| true);
+    assert!(
+        early.pushed_capacity() <= 64,
+        "sparse 24-bit index must not allocate a 2 MiB dense bitset (cap={})",
+        early.pushed_capacity()
+    );
+    let mut final_pushes = Vec::new();
+    assert_eq!(
+        early.finish(&mut records, &data, |p| {
+            final_pushes.push(p.to_vec());
+            true
+        }),
+        Finish::Done
+    );
+    assert_eq!(final_pushes, vec![header(1, 2).to_vec()]);
+}

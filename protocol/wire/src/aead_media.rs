@@ -987,8 +987,7 @@ impl ControlAeadCipher {
             }
             Self::ChaCha20Poly1305 { chacha } => {
                 let iv = Self::v2_iv(seq, origin);
-                let (head, body) = out.split_at_mut(24);
-                chacha.seal_in_place(&iv, &head[..8], body)?
+                chacha.seal_in_place(&iv, &[], &mut out[24..])?
             }
         };
         out[8..24].copy_from_slice(&tag);
@@ -1031,7 +1030,7 @@ impl ControlAeadCipher {
             }
             Self::ChaCha20Poly1305 { chacha } => {
                 let iv = Self::v2_iv(seq, peer_origin);
-                chacha.open_into(&iv, &packet[..8], tag, sealed, scratch)?
+                chacha.open_into(&iv, &[], tag, sealed, scratch)?
             }
         };
         if scratch.len() < 4 {
@@ -1206,7 +1205,9 @@ impl AudioAeadOpener {
 
 /// Gated audio packet crypto preserving legacy Moonlight AES-128-CBC when AEAD is not negotiated.
 pub enum AudioPacketCrypto {
-    Plain,
+    Plain {
+        seq: u16,
+    },
     LegacyCbc {
         cbc: Box<CbcKey>,
         key_id: u32,
@@ -1229,7 +1230,7 @@ impl AudioPacketCrypto {
         exporter_secret: Option<&[u8; 32]>,
     ) -> Self {
         if !encrypted {
-            return Self::Plain;
+            return Self::Plain { seq: 0 };
         }
         match policy {
             SessionCipherPolicy::LegacyMoonlight => Self::LegacyCbc {
@@ -1254,14 +1255,14 @@ impl AudioPacketCrypto {
     /// Seals an audio RTP packet using the negotiated mode.
     pub fn seal_rtp(&mut self, timestamp: u32, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
         match self {
-            Self::Plain => {
+            Self::Plain { seq } => {
                 out.clear();
-                let seq = 0u16;
                 out.extend_from_slice(&[0x80, 97]);
                 out.extend_from_slice(&seq.to_be_bytes());
                 out.extend_from_slice(&timestamp.to_be_bytes());
                 out.extend_from_slice(&0u32.to_be_bytes());
                 out.extend_from_slice(payload);
+                *seq = seq.wrapping_add(1);
                 Ok(())
             }
             Self::LegacyCbc { cbc, key_id, seq } => {
@@ -1289,7 +1290,7 @@ impl AudioPacketCrypto {
             bail!("short RTP audio packet");
         }
         match self {
-            Self::Plain => {
+            Self::Plain { .. } => {
                 out.clear();
                 out.extend_from_slice(&datagram[12..]);
                 Ok(out.as_slice())
@@ -1764,7 +1765,7 @@ mod tests {
             (5, 0x0206, b"input".to_vec())
         );
 
-        // ChaCha20 control isolates directions and authenticates envelope header.
+        // ChaCha20 control isolates directions and matches production ControlCipher empty AAD.
         let chacha_ctl = ControlAeadCipher::for_policy(
             SessionCipherPolicy::AuthenticatedAead(MediaSuite::ChaCha20Poly1305),
             &rikey,
@@ -1779,6 +1780,24 @@ mod tests {
             (11, 0x0200, b"ping".to_vec())
         );
         assert!(chacha_ctl.open(StreamRole::Client, &sealed).is_err());
+
+        // Plain audio RTP packets must advance the RTP sequence number per packet.
+        let mut plain_audio = AudioPacketCrypto::from_policy(
+            SessionCipherPolicy::LegacyMoonlight,
+            false,
+            &rikey,
+            0,
+            None,
+        );
+        let mut pkt = Vec::new();
+        let mut out_plain = Vec::new();
+        for expected_seq in 0..3u16 {
+            plain_audio
+                .seal_rtp(expected_seq as u32 * 5, b"pcm", &mut pkt)
+                .unwrap();
+            assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), expected_seq);
+            assert_eq!(plain_audio.open_rtp(&pkt, &mut out_plain).unwrap(), b"pcm");
+        }
     }
 
     #[test]

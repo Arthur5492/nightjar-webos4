@@ -126,3 +126,37 @@ fn macos_key_caps_and_hotkey_errors_use_macos_names() {
         "Windows or Linux keeps this combination."
     );
 }
+
+#[test]
+fn chord_for_matches_keys_in_across_scopes_and_custom_hotkeys() {
+    isolate_thread_hotkeys_for_test();
+    for scope in [Scope::Launcher, Scope::Stream] {
+        let listed = keys_in(scope);
+        for action in [
+            Action::Help,
+            Action::Move,
+            Action::Select,
+            Action::Back,
+            Action::Options,
+            Action::AddPc,
+            Action::Unstar,
+            Action::ZoomIn,
+            Action::ZoomOut,
+            Action::ZoomReset,
+            Action::Fullscreen,
+            Action::Screenshot,
+            Action::Disconnect,
+            Action::StreamControls,
+            Action::Overlay,
+            Action::Capture,
+        ] {
+            let expected = listed
+                .iter()
+                .find(|b| b.action == action)
+                .and_then(|b| b.chords.first().copied());
+            assert_eq!(chord_for(scope, action), expected, "{scope:?} {action:?}");
+        }
+    }
+    turn_off_hotkey("overlay").unwrap();
+    assert_eq!(chord_for(Scope::Stream, Action::Overlay), None);
+}

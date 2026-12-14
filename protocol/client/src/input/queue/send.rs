@@ -69,12 +69,12 @@ impl InputQueue {
                 return Ok(());
             }
         }
-        self.relative.0 += i32::from(dx);
-        self.relative.1 += i32::from(dy);
         if !self.relative_dirty {
             self.offer(Entry::RelativeMouse)?;
             self.relative_dirty = true;
         }
+        self.relative.0 += i32::from(dx);
+        self.relative.1 += i32::from(dy);
         Ok(())
     }
 

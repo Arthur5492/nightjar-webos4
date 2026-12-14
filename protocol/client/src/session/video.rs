@@ -577,7 +577,9 @@ fn receive_batch_stamped<'b>(
     loop {
         {
             let mut receiver = lock(&shared.receiver);
-            shared.returns.take_into(&mut receiver);
+            if direct.is_none() {
+                shared.returns.take_into(&mut receiver);
+            }
             if let Some(d) = direct.as_deref_mut() {
                 d.settle(&mut receiver, shared, signals);
             }
@@ -654,7 +656,6 @@ fn receive_batch_stamped<'b>(
                 route_signals(signals);
             }
             if next >= count && !d.needs_settle() {
-                d.hand_back_done(shared);
                 break;
             }
             continue;

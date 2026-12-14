@@ -473,6 +473,24 @@ class FlatpakTests(unittest.TestCase):
         )
         self.assertNotIn("LD_PRELOAD", captured["kwargs"]["env"])
 
+        import threading
+        reaped = threading.Event()
+
+        class _WaitProc:
+            pid = 9876
+
+            def wait(self) -> int:
+                reaped.set()
+                return 0
+
+        res_wait = launch_flatpak(
+            install=FlatpakInstall(installed=True, branch="stable"),
+            popen=lambda *args, **kwargs: _WaitProc(),
+            env={"HOME": "/home/deck"},
+        )
+        self.assertTrue(res_wait["ok"])
+        self.assertTrue(reaped.wait(timeout=2.0), "detached child must be reaped")
+
 
 if __name__ == "__main__":
     unittest.main()

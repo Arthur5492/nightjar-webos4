@@ -57,6 +57,20 @@ fn settled_without_results(
     discovering && empty && elapsed >= SEARCH_SETTLED_AFTER
 }
 
+/// How soon macOS should repaint to reveal the Local Network TCC guidance once an empty
+/// discovery runs past [`SEARCH_SETTLED_AFTER`], even when Reduced Motion or High Contrast
+/// keeps the scan pulse still.
+fn macos_settle_repaint_delay(
+    is_macos: bool,
+    no_identity_error: bool,
+    discovering: bool,
+    empty: bool,
+    elapsed: std::time::Duration,
+) -> Option<std::time::Duration> {
+    (is_macos && no_identity_error && discovering && empty && elapsed < SEARCH_SETTLED_AFTER)
+        .then(|| SEARCH_SETTLED_AFTER - elapsed)
+}
+
 /// How to connect under Add PC: its words, which stand in the middle of the link's own height,
 /// keep 12 points clear of Add PC's focus ring (its gap and its width, 7 points in high contrast).
 const LINK_GAP: f32 = 16.0;
@@ -243,8 +257,17 @@ impl Launcher {
         let page = ui.max_rect();
         let middle = page.center().x;
         let dy = -self.page_scrolled;
-        let (words, searching) =
-            self.search_words(view, self.search_elapsed(&ctx, view));
+        let elapsed = self.search_elapsed(&ctx, view);
+        let (words, searching) = self.search_words(view, elapsed);
+        if let Some(delay) = macos_settle_repaint_delay(
+            cfg!(target_os = "macos"),
+            self.identity_error.is_none(),
+            view.hosts.discovering,
+            view.hosts.list.is_empty(),
+            elapsed,
+        ) {
+            ctx.request_repaint_after(delay);
+        }
         let ink = *ON_SURFACE;
         let mut job = egui::text::LayoutJob::simple(
             words.to_owned(),
@@ -498,5 +521,34 @@ mod tests {
         assert_eq!(block_top(screen, 900.0), chrome::PAGE_TOP);
         let top = block_top(screen, 200.0);
         assert!(top > chrome::PAGE_TOP && top + 200.0 < 480.0 - space::M, "{top}");
+    }
+
+    #[test]
+    fn macos_settle_schedules_repaint_while_searching_empty_even_without_pulse_motion() {
+        use std::time::Duration;
+        assert_eq!(
+            macos_settle_repaint_delay(true, true, true, true, Duration::from_secs(3)),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            macos_settle_repaint_delay(true, true, true, true, SEARCH_SETTLED_AFTER),
+            None
+        );
+        assert_eq!(
+            macos_settle_repaint_delay(false, true, true, true, Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(
+            macos_settle_repaint_delay(true, false, true, true, Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(
+            macos_settle_repaint_delay(true, true, false, true, Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(
+            macos_settle_repaint_delay(true, true, true, false, Duration::from_secs(3)),
+            None
+        );
     }
 }

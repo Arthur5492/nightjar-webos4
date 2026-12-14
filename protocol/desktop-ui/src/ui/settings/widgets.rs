@@ -290,7 +290,7 @@ pub(in crate::ui) fn setting_row(
                     // Choosing another value ticks the box, opening a menu and leaving it changes
                     // nothing. Read before the control: a number field consumes the arrow keys that step it.
                     let chose = chosen(ui);
-                    let before = chose.then(|| settings.clone());
+                    let before = chose.then(|| settings.keys_digest(keys));
                     let value = control(ui, settings);
                     name_for_readers(ui, &value, label, description);
                     // The box on the row's last line, beside where its value comes from, however
@@ -299,7 +299,7 @@ pub(in crate::ui) fn setting_row(
                     if room > 0.0 && room.is_finite() {
                         ui.add_space(room);
                     }
-                    let changed = before.as_ref().is_some_and(|before| *settings != *before);
+                    let changed = before.is_some_and(|b| settings.keys_digest(keys) != b);
                     let mut ticked = own || changed;
                     let boxed = layer_box(ui, &mut ticked, box_label);
                     name_for_readers(ui, &boxed, box_label, label);

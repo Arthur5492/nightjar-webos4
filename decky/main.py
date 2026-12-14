@@ -6,8 +6,10 @@ import asyncio
 import logging
 import os
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 # Ensure bundled `py_modules/` is importable when loaded directly by Decky or tests.
 _PLUGIN_DIR = Path(__file__).resolve().parent
@@ -38,12 +40,17 @@ from nightjar_decky.launcher import launch_flatpak  # noqa: E402
 from nightjar_decky.wol import send_wol  # noqa: E402
 
 
+_INSTALL_CACHE_TTL_SECS = 60.0
+
+
 class Plugin:
     """Decky Loader backend methods invoked from the Quick Access Panel UI."""
 
     def __init__(self, *, home: Path | None = None, env: dict[str, str] | None = None) -> None:
         self._home = home
         self._env = env
+        self._install_lock = threading.Lock()
+        self._install_cache: tuple[float, FlatpakInstall] | None = None
 
     async def _main(self) -> None:
         decky.logger.info("Nightjar Decky plugin loaded")
@@ -60,6 +67,14 @@ class Plugin:
         user_home = getattr(decky, "DECKY_USER_HOME", None) or getattr(decky, "HOME", None)
         return Path(user_home) if user_home else Path.home()
 
+    def _config_env(self) -> dict[str, str]:
+        """Lightweight environment for config reads without probing display sockets."""
+        if self._env is not None:
+            return dict(self._env)
+        env = dict(os.environ)
+        env["HOME"] = str(self._effective_home())
+        return env
+
     def _effective_env(self) -> dict[str, str]:
         if self._env is not None:
             return dict(self._env)
@@ -71,7 +86,29 @@ class Plugin:
         )
 
     def _load_config(self) -> ConfigSnapshot:
-        return load_snapshot(home=self._effective_home(), env=self._effective_env())
+        return load_snapshot(home=self._effective_home(), env=self._config_env())
+
+    def _detect_installation_cached(
+        self,
+        env: Mapping[str, str],
+        *,
+        force_refresh: bool = False,
+    ) -> FlatpakInstall:
+        now = time.monotonic()
+        if not force_refresh:
+            with self._install_lock:
+                if self._install_cache is not None:
+                    cached_at, cached = self._install_cache
+                    if cached.installed and now - cached_at < _INSTALL_CACHE_TTL_SECS:
+                        return cached
+        install = detect_installation(env=env)
+        with self._install_lock:
+            self._install_cache = (time.monotonic(), install) if install.installed else None
+        return install
+
+    def _invalidate_install_cache(self) -> None:
+        with self._install_lock:
+            self._install_cache = None
 
     def _find_host(self, snapshot: ConfigSnapshot, host_ref: str) -> PairedHost | None:
         needle = host_ref.strip()
@@ -96,7 +133,10 @@ class Plugin:
 
     def _get_status_sync(self) -> dict[str, Any]:
         snapshot = self._load_config()
-        install: FlatpakInstall = detect_installation(env=self._effective_env())
+        install: FlatpakInstall = self._detect_installation_cached(
+            self._effective_env(),
+            force_refresh=True,
+        )
         probed = probe_hosts(
             snapshot.hosts,
             snapshot.identity,
@@ -159,7 +199,7 @@ class Plugin:
         app_name: str | None = None,
     ) -> dict[str, Any]:
         env = self._effective_env()
-        install = detect_installation(env=env)
+        install = self._detect_installation_cached(env)
         host_ref: str | None = None
         if host_id and host_id.strip():
             snapshot = self._load_config()
@@ -218,7 +258,7 @@ class Plugin:
             target_app = result.running_app_ref
 
         env = self._effective_env()
-        install = detect_installation(env=env)
+        install = self._detect_installation_cached(env)
         launched = launch_flatpak(
             host_ref=host.cli_ref,
             app_ref=target_app,
@@ -232,6 +272,12 @@ class Plugin:
         """Check whether an update is available for Nightjar's Flatpak."""
         return await asyncio.to_thread(check_update, env=self._effective_env())
 
+    def _apply_flatpak_update_sync(self) -> dict[str, Any]:
+        try:
+            return apply_update(env=self._effective_env())
+        finally:
+            self._invalidate_install_cache()
+
     async def apply_flatpak_update(self) -> dict[str, Any]:
         """Install an available Nightjar Flatpak update non-interactively."""
-        return await asyncio.to_thread(apply_update, env=self._effective_env())
+        return await asyncio.to_thread(self._apply_flatpak_update_sync)

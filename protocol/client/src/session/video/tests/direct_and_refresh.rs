@@ -662,8 +662,8 @@ fn direct_submit_routes_signals_before_submit_and_skips_redundant_relock() {
 
     // Single-frame batch of an H.264 P frame (2 data shards, completing on the last datagram)
     // returning `DecodeStatus::Ok`: signals produced during assembly (FrameSeen / FecBlock)
-    // must route BEFORE `submit()`, and the loop must break immediately via `hand_back_done`
-    // without re-locking `shared.receiver`.
+    // must route BEFORE `submit()`, and the loop must break immediately keeping `done` locally
+    // on `Direct` without touching `shared.returns` or re-locking `shared.receiver`.
     let p_frame = host.frame(&crate::video::tests::h264_p(2000), 1);
     assert_eq!(p_frame.len(), 3);
     receive_batch(
@@ -695,12 +695,13 @@ fn direct_submit_routes_signals_before_submit_and_skips_redundant_relock() {
         "urgent signals must route before direct submit: {log:?}"
     );
     assert_eq!(log[first_submit], Order::Submit { unlocked: true });
-    assert!(direct.ready.is_empty() && direct.done.is_empty());
+    assert!(direct.ready.is_empty());
+    assert_eq!(direct.done.len(), 1);
     assert!(
-        shared.returns.pending.load(Ordering::Acquire),
-        "P frame should be handed back via lock-free return queue instead of re-locking receiver"
+        !shared.returns.pending.load(Ordering::Acquire),
+        "P frame must stay on Direct::done without pushing through shared.returns"
     );
-    // Next batch drains the returned frame cleanly.
+    // Next batch settles the locally held frame directly back into receiver.
     let p_frame2 = host.frame(&crate::video::tests::h264_p(2000), 1);
     receive_batch(
         &shared,
@@ -713,6 +714,8 @@ fn direct_submit_routes_signals_before_submit_and_skips_redundant_relock() {
         |signals| signals.clear(),
     );
     assert_eq!(shared.counters.submitted.load(Ordering::Relaxed), 3);
+    assert_eq!(direct.done.len(), 1);
+    assert!(!shared.returns.pending.load(Ordering::Acquire));
 }
 
 #[test]

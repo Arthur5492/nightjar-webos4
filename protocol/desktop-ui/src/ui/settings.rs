@@ -618,7 +618,7 @@ impl Launcher {
         let searching = self.settings_view.searching();
         let open = self.settings_view.section;
         let mut links: Vec<(&str, Response)> = Vec::new();
-        let inherited = self.inherited_settings.clone();
+        let inherited = &self.inherited_settings;
         let overrides = &mut self.edit_overrides;
         let own = match self.screen {
             Screen::HostSettings(_) => en("For this PC"),
@@ -633,7 +633,7 @@ impl Launcher {
         }
         let focus_first = focus_first || self.settings_view.focus_rows;
         let mut rows = Rows {
-            layer: layered.then_some((&inherited, overrides)),
+            layer: layered.then_some((inherited, overrides)),
             sources: &self.inherited_from,
             own,
             words: search_words(&self.settings_view.query),
@@ -688,8 +688,18 @@ impl Launcher {
         let confirm_reset = &mut self.settings_view.confirm_reset;
         let test_pc = &mut self.settings_view.test_pc;
         let game_info_keys = &mut self.game_info_keys;
-        let s = if layered { &mut self.edit_settings } else { &mut self.settings };
-        let before = s.clone();
+        let s = if layered {
+            &mut self.edit_settings
+        } else {
+            &mut self.settings
+        };
+        let (before_window_mode, before_windowed_launcher, before_wake_relay, before_sharp_color) = (
+            s.window_mode,
+            s.windowed_launcher,
+            s.wake_relay,
+            sharp_color(s),
+        );
+        let before_digest = (!self.settings_dirty).then(|| s.digest());
         let (mut reset_all, mut clear_search) = (false, false);
         // A page the rows open: Controller buttons (with the test on or off), Help, About, the
         // latency benchmark.
@@ -800,17 +810,21 @@ impl Launcher {
                 commands.push(Command::SetSignIn(false));
             }
         }
-        if *s != before {
+        if before_digest.is_some_and(|before| s.digest() != before) {
             self.settings_dirty = true;
         }
         // The Window row moves the launcher's own window at once, as Fullscreen moves a stream's;
         // the other rows wait for the page to close. A PC's, game's or profile's Window value is
         // theirs alone and acts when it streams.
-        if !layered && (s.window_mode != before.window_mode || s.windowed_launcher != before.windowed_launcher || s.wake_relay != before.wake_relay) {
+        if !layered
+            && (s.window_mode != before_window_mode
+                || s.windowed_launcher != before_windowed_launcher
+                || s.wake_relay != before_wake_relay)
+        {
             commands.push(Command::SaveSettings);
         }
         // Switching it is how to ask a PC again that refused it before.
-        if sharp_color(s) != sharp_color(&before) {
+        if sharp_color(s) != before_sharp_color {
             commands.push(Command::AskFullChromaAgain);
         }
         if mobile_limit != self.profiles.mobile_limit_kbps {

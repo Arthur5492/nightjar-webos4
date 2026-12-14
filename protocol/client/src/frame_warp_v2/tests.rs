@@ -720,3 +720,47 @@ fn the_envelope_advances_smoothly_across_ramping_targets() {
     );
     assert_eq!(trim.update(0.5, 1_500 * MS), 0.5);
 }
+
+#[test]
+fn find_handles_full_window_reach_boundaries_and_u32_wraparound() {
+    use rubylight_protocol::frame_warp_v2::reading_tag;
+
+    let mut v2 = V2::new(request(true));
+    // Fill a large sample ring (1000 entries within GYRO_HISTORY_US) across a u32 wraparound.
+    v2.gyro_seq = u32::MAX - 499;
+    let mut target_seq = 0u32;
+    let mut target_tag = 0u16;
+    for i in 0..1000u32 {
+        let xyz = noise(i + 10);
+        assert!(v2.note_motion(0, GYRO, xyz, u64::from(i) * 500));
+        if i == 700 {
+            target_seq = v2.gyro_seq;
+            target_tag = reading_tag(xyz);
+        }
+    }
+    assert!(target_seq < 500, "wrapped past u32::MAX: {target_seq}");
+
+    // Within MATCH_REACH (256) of expected finds the wrapped sample.
+    let m = FrameWarpV2Meta {
+        frame: 1,
+        gyro_seq: target_seq.wrapping_sub(200),
+        gyro_tag: target_tag,
+        flags: meta_flags::GYRO_TAGGED,
+        ..meta(1, 1.0)
+    };
+    assert_eq!(v2.find(&m), Some(target_seq));
+
+    // Outside MATCH_REACH (257 away) must not match.
+    let too_far = FrameWarpV2Meta {
+        gyro_seq: target_seq.wrapping_sub(MATCH_REACH + 1),
+        ..m
+    };
+    assert_eq!(v2.find(&too_far), None);
+
+    // Far future expected sequence returns None without scanning or underflowing.
+    let far_future = FrameWarpV2Meta {
+        gyro_seq: target_seq.wrapping_add(10_000),
+        ..m
+    };
+    assert_eq!(v2.find(&far_future), None);
+}

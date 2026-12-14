@@ -95,14 +95,6 @@ impl Direct {
             || (!self.rfi_cleared && !self.decoder.recovers_with_rfi())
     }
 
-    /// Returns submitted frames via the lock-free return queue when no receiver feedback needs
-    /// settling, avoiding a redundant `shared.receiver` lock at the end of a direct-submit batch.
-    pub(super) fn hand_back_done(&mut self, shared: &VideoShared) {
-        for frame in self.done.drain(..) {
-            shared.returns.give(frame);
-        }
-    }
-
     /// Hands the submissions' feedback and frames back to the receiver.
     pub(super) fn settle(
         &mut self,

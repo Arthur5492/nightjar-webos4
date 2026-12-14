@@ -63,7 +63,9 @@ use crate::console::{self, EndAction, GameState, Source};
 use crate::hosts::{Apps, Art, Handed, Host, Hosts, PcPowerStep, Reach, SleepStep, UpdateStep};
 use nightjar_policy::http::PcPower;
 use crate::strings::{en, tr, trf};
-use crate::stream_types::{pyrowave_bitrate_warning, stream_mode, Display};
+use crate::stream_types::{
+    Display, pyrowave_bitrate_warning, stream_mode, stream_mode_default_bitrate,
+};
 use crate::theme::*;
 use cards::*;
 use dialogs::*;

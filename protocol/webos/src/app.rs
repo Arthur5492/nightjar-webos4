@@ -10,7 +10,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Key, Modifiers, PointerButton, Pos2, vec2};
-use nightjar_core::hosts::manager::HostSnapshot;
 use nightjar_core::control::ClientMessage;
 use nightjar_core::session::Interrupt;
 use nightjar_desktop_config::config::{ClassicApps, MouseMode, Settings, Store};
@@ -412,6 +411,7 @@ impl<'a> App<'a> {
         app.pads.set_mappings(app.store.controller_mappings());
         app.model.discovering = true;
         app.model.has_identity = true;
+        app.seed_initial_hosts();
         app.sync_model();
         Ok(app)
     }
@@ -522,16 +522,10 @@ impl<'a> App<'a> {
 
     // ---------------------------------------------------------------- the interface's model
 
-    /// Brings the interface's PCs in line with `hosts.json` and the engine's polling.
-    fn sync_model(&mut self) {
+    /// Seeds `self.model` once from `hosts.json` at startup so later `HostsChanged` refreshes
+    /// update shared fields in memory without re-reading flash on the UI thread.
+    fn seed_initial_hosts(&mut self) {
         let records = self.store.hosts();
-        let snapshots: HashMap<String, HostSnapshot> = self
-            .hosts
-            .snapshots()
-            .into_iter()
-            .map(|s| (s.entry.shared.unique_id.clone(), s))
-            .collect();
-        let mut keep = Vec::new();
         for record in records.into_iter().filter(|r| !r.unique_id.is_empty()) {
             let uuid = record.unique_id.clone();
             let id = match self.ids.get(&uuid) {
@@ -542,9 +536,35 @@ impl<'a> App<'a> {
                     self.next_id
                 }
             };
+            if self.model.get(id).is_none() {
+                let mut host = UiHost::new(id, record);
+                host.set_classic_apps(self.store.classic_apps(&uuid));
+                self.model.list.push(host);
+            }
+        }
+    }
+
+    /// Brings the interface's PCs in line with the engine's in-memory snapshots.
+    fn sync_model(&mut self) {
+        let snapshots = self.hosts.snapshots();
+        let mut keep = Vec::new();
+        for snapshot in snapshots {
+            let uuid = snapshot.entry.shared.unique_id.clone();
+            if uuid.is_empty() {
+                continue;
+            }
+            let id = match self.ids.get(&uuid) {
+                Some(id) => *id,
+                None => {
+                    self.next_id += 1;
+                    self.ids.insert(uuid.clone(), self.next_id);
+                    self.next_id
+                }
+            };
             keep.push(id);
             if self.model.get(id).is_none() {
-                let mut host = UiHost::new(id, record.clone());
+                let record = host_record_from_entry(&snapshot.entry);
+                let mut host = UiHost::new(id, record);
                 // The games Home showed last time, until the PC answers.
                 host.set_classic_apps(self.store.classic_apps(&uuid));
                 self.model.list.push(host);
@@ -552,28 +572,27 @@ impl<'a> App<'a> {
             let Some(host) = self.model.get_mut(id) else {
                 continue;
             };
-            host.record = record;
-            if let Some(snapshot) = snapshots.get(&uuid) {
-                let was_reach = host.reach;
-                host.reach = match snapshot.state {
-                    HostReachState::Online => Reach::Online,
-                    HostReachState::Offline => Reach::Offline,
-                    HostReachState::Unknown => Reach::Unknown,
-                };
-                if was_reach != Reach::Online && host.reach == Reach::Online && !host.art_retry.is_empty() {
-                    let now = Instant::now();
-                    for at in Arc::make_mut(&mut host.art_retry).values_mut() {
-                        *at = now;
-                    }
+            host.record.apply_shared_fields(&snapshot.entry.shared);
+            host.record.set_slots(&snapshot.entry.slots());
+            let was_reach = host.reach;
+            host.reach = match snapshot.state {
+                HostReachState::Online => Reach::Online,
+                HostReachState::Offline => Reach::Offline,
+                HostReachState::Unknown => Reach::Unknown,
+            };
+            if was_reach != Reach::Online && host.reach == Reach::Online && !host.art_retry.is_empty() {
+                let now = Instant::now();
+                for at in Arc::make_mut(&mut host.art_retry).values_mut() {
+                    *at = now;
                 }
-                if let Some(info) = &snapshot.server_info {
-                    let mut info = info.clone();
-                    // What the native API added stays on the serverinfo the poll replaced.
-                    merge_native(&mut info, host.native.capabilities.as_ref());
-                    host.info = Some(info);
-                }
-                host.error = snapshot.unreachable.clone();
             }
+            if let Some(info) = &snapshot.server_info {
+                let mut info = info.clone();
+                // What the native API added stays on the serverinfo the poll replaced.
+                merge_native(&mut info, host.native.capabilities.as_ref());
+                host.info = Some(info);
+            }
+            host.error = snapshot.unreachable.clone();
             host.sync_classic();
         }
         let before = self.model.list.len();
@@ -2555,7 +2574,10 @@ impl<'a> App<'a> {
                         if let Some(running) = self.running.as_mut() {
                             running.bitrate_kbps = kbps;
                         }
-                        self.toast(format!("Bitrate {} Mbps", kbps / 1000));
+                        self.toast(format!(
+                            "Bitrate {}",
+                            nightjar_desktop_ui::stream_overlay_widgets::bitrate_label(kbps)
+                        ));
                     }
                     Err(e) => self.toast(format!("The PC kept its bitrate: {e}")),
                 }
@@ -3485,10 +3507,9 @@ impl<'a> App<'a> {
         let Some(running) = &self.running else {
             return;
         };
-        let payload = if running.one_byte_commands {
-            vec![index as u8]
-        } else {
-            vec![index as u8, 0, 0, 0]
+        let Some(payload) = server_command_payload(index, running.one_byte_commands) else {
+            self.toast("Could not send the command: command index out of range.".to_owned());
+            return;
         };
         let sent = running
             .session
@@ -3712,6 +3733,27 @@ fn tv_decoder_behind_tick(
     throughput_behind || buffer_saturated || submit_stalled
 }
 
+fn host_record_from_entry(
+    entry: &nightjar_core::hosts::HostEntry,
+) -> nightjar_desktop_config::config::HostRecord {
+    let mut record: nightjar_desktop_config::config::HostRecord = serde_json::to_value(entry)
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    record.apply_shared_fields(&entry.shared);
+    record.set_slots(&entry.slots());
+    record
+}
+
+fn server_command_payload(index: usize, one_byte: bool) -> Option<Vec<u8>> {
+    let cmd = u8::try_from(index).ok()?;
+    Some(if one_byte {
+        vec![cmd]
+    } else {
+        vec![cmd, 0, 0, 0]
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3927,5 +3969,38 @@ mod tests {
             now + Duration::from_millis(12)
         ));
         assert!(repaint_at.is_none());
+    }
+
+    #[test]
+    fn server_command_payload_guards_u8_range() {
+        assert_eq!(server_command_payload(0, true), Some(vec![0]));
+        assert_eq!(server_command_payload(255, false), Some(vec![255, 0, 0, 0]));
+        assert_eq!(server_command_payload(256, true), None);
+        assert_eq!(server_command_payload(256, false), None);
+    }
+
+    #[test]
+    fn host_record_from_entry_preserves_shared_and_extra_fields() {
+        let mut entry = nightjar_core::hosts::HostEntry::default();
+        entry.shared.unique_id = "pc-1".to_owned();
+        entry.shared.name = "LivingRoom".to_owned();
+        entry.shared.quit_on_leave.insert("id:42".to_owned());
+        entry.extra.insert(
+            "app_settings".to_owned(),
+            serde_json::json!({ "id:42": { "hdr": true } }),
+        );
+        entry
+            .extra
+            .insert("custom_flag".to_owned(), serde_json::json!(true));
+        let record = host_record_from_entry(&entry);
+        assert_eq!(record.unique_id, "pc-1");
+        assert_eq!(record.name, "LivingRoom");
+        assert!(record.quits_on_leave("", 42));
+        assert!(
+            record
+                .app_settings("", 42)
+                .is_some_and(|o| o.apply(&Settings::default()).hdr)
+        );
+        assert_eq!(record.extra.get("custom_flag"), Some(&serde_json::json!(true)));
     }
 }

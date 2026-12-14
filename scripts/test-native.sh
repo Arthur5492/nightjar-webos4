@@ -44,7 +44,8 @@ for mode in plain sanitized; do
         -o "$out/elf_soname_patcher"
     "$out/elf_soname_patcher" "$out/libanb09sample.so"
 done
+target_dir="${CARGO_TARGET_DIR:-protocol/target}"
 c++ -std=c++17 -O2 "${sanitize[@]}" "$tests/pyrowave_frame_test.cpp" \
-    protocol/target/release/librubylight_protocol.a -o "$out/pyrowave_frame"
+    "$target_dir/release/librubylight_protocol.a" -o "$out/pyrowave_frame"
 "$out/pyrowave_frame"
 bash protocol/tests/differential.sh

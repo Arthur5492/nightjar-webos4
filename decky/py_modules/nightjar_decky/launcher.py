@@ -4,12 +4,32 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 from typing import Any, Callable, Mapping
 
 from ._compat import shlex_join
 from .flatpak import FlatpakInstall, build_launch_argv, clean_subprocess_env
 
 PopenFactory = Callable[..., Any]
+
+
+def _reap_child(proc: Any) -> None:
+    """Wait on a detached child process in a daemon thread so it never lingers as a zombie."""
+    wait = getattr(proc, "wait", None)
+    if not callable(wait):
+        return
+
+    def _wait() -> None:
+        try:
+            wait()
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=_wait,
+        name="nightjar-flatpak-reap",
+        daemon=True,
+    ).start()
 
 
 def launch_flatpak(
@@ -73,6 +93,8 @@ def launch_flatpak(
             "command": shlex_join(argv),
             "error": str(exc),
         }
+
+    _reap_child(proc)
 
     return {
         "ok": True,

@@ -153,11 +153,36 @@ fn a_saved_close_game_button_reads_quit_game() {
     assert_eq!(crate::stream_menu::ASSIGNABLE.iter().filter(|(_, name)| *name == "Quit game").count(), 1, "one Quit game in the list");
     // The list highlights it too.
     let mut s = Settings::default();
-    s.stream_menu_buttons.insert(Hotkey::Lb, "close_game".to_owned());
+    s.stream_menu_buttons
+        .insert(Hotkey::Lb, "close_game".to_owned());
     s.stream_menu_buttons.insert(Hotkey::Y, "overlay".to_owned());
     assert_eq!(stream_menu_button_choice(&s, Hotkey::Lb).as_deref(), Some("quit_game"));
     assert_eq!(stream_menu_button_choice(&s, Hotkey::Y).as_deref(), Some("overlay"));
     assert_eq!(stream_menu_button_choice(&s, Hotkey::X), None);
+}
+
+#[test]
+fn stream_menu_button_leaves_legacy_map_untouched_when_closed() {
+    let ctx = egui::Context::default();
+    crate::theme::own_palette();
+    crate::theme::apply(&ctx);
+    let mut s = Settings::default();
+    s.stream_menu_buttons
+        .insert(Hotkey::Lb, "close_game".to_owned());
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        stream_menu_button(ui, &mut s, Hotkey::Lb);
+        stream_menu_button(ui, &mut s, Hotkey::X);
+    });
+    output.textures_delta.clear();
+    assert_eq!(
+        s.stream_menu_buttons.get(&Hotkey::Lb).map(String::as_str),
+        Some("close_game")
+    );
+    assert!(!s.stream_menu_buttons.contains_key(&Hotkey::X));
 }
 
 #[cfg(test)]

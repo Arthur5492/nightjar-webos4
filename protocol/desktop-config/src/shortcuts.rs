@@ -579,14 +579,30 @@ fn hotkey_bindings_of(bound: &[Bound]) -> Vec<KeyBinding> {
 pub fn keys_in(scope: Scope) -> Vec<KeyBinding> {
     let mut list: Vec<KeyBinding> = KEYS.iter().filter(|b| b.scope.covers(scope)).cloned().collect();
     if scope == Scope::Stream {
-        list.extend(hotkey_bindings_of(&hotkeys()));
+        read_hotkeys(|state| list.extend(hotkey_bindings_of(&state.bound)));
     }
     list
 }
 
 /// The first chord for `action` in `scope`, for a hint beside a menu entry.
 pub fn chord_for(scope: Scope, action: Action) -> Option<Chord> {
-    keys_in(scope).into_iter().find(|b| b.action == action).and_then(|b| b.chords.first().copied())
+    if let Some(binding) = KEYS
+        .iter()
+        .find(|b| b.scope.covers(scope) && b.action == action)
+    {
+        return binding.chords.first().copied();
+    }
+    if scope != Scope::Stream {
+        return None;
+    }
+    read_hotkeys(|state| {
+        state
+            .bound
+            .iter()
+            .find(|b| Action::from_hotkey(b.id) == Some(action))
+            .and_then(|b| b.keys.iter().chain(&b.old).next())
+            .map(|keys| Chord::of_keys(keys))
+    })
 }
 
 /// A controller button by its place, as SDL names them; the names on it follow the controller.
