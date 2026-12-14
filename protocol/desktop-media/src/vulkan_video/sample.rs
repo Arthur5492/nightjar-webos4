@@ -27,9 +27,9 @@ use crate::native_decode::vk_decode::{OutputLease, PictureSlot};
 use super::device::plane_format;
 use super::imports::{ImportRef, import_of};
 use super::sample_state::{
-    WRAPPED_LIMIT, acquire_stage, native_cache_has_room, native_eviction_keys,
+    SamplingMode, WRAPPED_LIMIT, acquire_stage, native_cache_has_room, native_eviction_keys,
     native_sampled_acquire_barrier, native_sampled_release_barrier, native_vk_barrier_families,
-    native_vk_family_sampleable, native_vk_sampleable, plane_view_aspects,
+    native_vk_family_sampleable, native_vk_sampleable, other_sampling_held, plane_view_aspects,
     should_evict_native_generation, vk_video_family_sampleable, vk_video_sources,
 };
 use super::*;
@@ -90,16 +90,16 @@ struct NativePicture {
 }
 
 /// One of the queue's turns: the barriers that acquire a picture, those that release one (with the
-/// fence that tells when its release is done) and the picture the slot's turn is about.
+/// fence that tells when its release is done) and the picture metadata the slot's turn is about.
 struct Slot {
     acquire: vk::CommandBuffer,
     release: vk::CommandBuffer,
     fence: vk::Fence,
     frame: *mut VkFrame,
-    /// The native Vulkan picture this slot sampled (`NativeQueue` only): held until the
-    /// slot's release fence has finished (cleared by `wait`), so the picture's output
-    /// image cannot be decoded into again while the presenter may still read it.
-    lease: Option<Arc<OutputLease>>,
+    /// Metadata of the native Vulkan picture this slot sampled (`NativeQueue` only). The
+    /// `Arc<OutputLease>` itself is owned solely by `Sampled<Arc<OutputLease>>` so `collect()`
+    /// and `finish()` return the pool slot as soon as the release fence finishes.
+    native_picture: Option<NativePicture>,
 }
 
 /// What `Planes` keeps to sample pictures in place.
@@ -771,8 +771,7 @@ fn native_sampled_release(
 
 /// The renderer's queue as a sampled native Vulkan picture uses it (`NativeQueue` mirrors
 /// `VkQueue`: the same flush, slot waits and fences, with the acquire and release above
-/// in place of the FFmpeg frame's, and the picture's lease kept in its slot until the
-/// wait for its release fence drops it).
+/// in place of the FFmpeg frame's; `Sampled<Arc<OutputLease>>` owns the lease lifetime).
 struct NativeQueue<'a> {
     device: &'a ash::Device,
     queue: vk::Queue,
@@ -782,8 +781,6 @@ struct NativeQueue<'a> {
     slots: &'a mut Vec<Slot>,
     /// The picture about to be shown, for `acquire`; `None` when only releasing.
     incoming: Option<NativePicture>,
-    /// The incoming picture's lease, kept in its slot on a successful acquire.
-    incoming_lease: Option<Arc<OutputLease>>,
 }
 
 impl SampleGpu for NativeQueue<'_> {
@@ -809,9 +806,7 @@ impl SampleGpu for NativeQueue<'_> {
             )
         } {
             Ok(()) => {
-                // The release is done: the slot's lease may go, freeing the output
-                // image for the session's ring.
-                self.slots[slot].lease = None;
+                self.slots[slot].native_picture = None;
                 Ok(())
             }
             Err(vk::Result::TIMEOUT) => Err(format!(
@@ -839,8 +834,8 @@ impl SampleGpu for NativeQueue<'_> {
             .semaphore(incoming.semaphore)
             .value(incoming.value)
             .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)];
-        // SAFETY: `incoming` is the live leased picture of a session on this device; the
-        // presenter holds its `OutputLease` (in `incoming_lease`, then in the slot).
+        // SAFETY: `incoming` is the live leased picture of a session on this device;
+        // `Sampled<Arc<OutputLease>>` holds its `OutputLease` across both shown and release.
         let result = unsafe {
             submit_barriers(
                 self.device,
@@ -856,27 +851,20 @@ impl SampleGpu for NativeQueue<'_> {
             )
         };
         if result.is_ok() {
-            self.slots[slot].lease = self.incoming_lease.clone();
+            self.slots[slot].native_picture = Some(incoming);
         }
         result
     }
 
     fn release(&mut self, slot: usize) -> Result<(), String> {
-        let Some(lease) = self.slots[slot].lease.clone() else {
+        let Some(picture) = self.slots[slot].native_picture else {
             return Err("the picture to release was never acquired".into());
-        };
-        let picture = NativePicture {
-            image: lease.image(),
-            semaphore: lease.semaphore(),
-            value: lease.semaphore_value(),
-            queue_family: lease.queue_family(),
-            sharing_mode: lease.sharing_mode(),
         };
         let families =
             native_vk_barrier_families(picture.sharing_mode, picture.queue_family, self.family);
         let barrier = native_sampled_release(picture, [families[2], families[3]]);
-        // SAFETY: The picture of a lease the presenter still holds in this slot; its
-        // release fence is waited before the lease (in the slot) is dropped.
+        // SAFETY: `Sampled<Arc<OutputLease>>` keeps the picture's `OutputLease` alive until its
+        // release fence finishes (`collect` or `finish`).
         unsafe {
             submit_barriers(
                 self.device,
@@ -995,13 +983,16 @@ impl Planes {
                 return Ok(None);
             }
             let held = HeldFrame(held);
-            // A sampled Vulkan-video picture shown so far goes back to its decoder first; the
-            // swap below would otherwise release only the VA-API one.
-            if self
-                .sampling
-                .as_ref()
-                .is_some_and(|s| s.vk_state.held() > 0)
-                && !self.end_sampling()
+            // Any sampled Vulkan-video or native-Vulkan picture shown so far goes back first;
+            // the swap below would otherwise release only the VA-API one.
+            if self.sampling.as_ref().is_some_and(|s| {
+                other_sampling_held(
+                    SamplingMode::Vaapi,
+                    s.state.held(),
+                    s.vk_state.held(),
+                    s.native_state.held(),
+                )
+            }) && !self.end_sampling()
             {
                 return Ok(None);
             }
@@ -1115,8 +1106,16 @@ impl Planes {
                 return None;
             }
             let held = HeldFrame(held);
-            // A sampled VA-API picture shown so far goes back to VA-API first.
-            if self.sampling.as_ref().is_some_and(|s| s.state.held() > 0) && !self.end_sampling() {
+            // Any sampled VA-API or native-Vulkan picture shown so far goes back first.
+            if self.sampling.as_ref().is_some_and(|s| {
+                other_sampling_held(
+                    SamplingMode::FfmpegVulkan,
+                    s.state.held(),
+                    s.vk_state.held(),
+                    s.native_state.held(),
+                )
+            }) && !self.end_sampling()
+            {
                 return None;
             }
             let Planes {
@@ -1280,8 +1279,16 @@ impl Planes {
                         .into(),
                 );
             };
-            // A sampled VA-API picture shown so far goes back to VA-API first.
-            if self.sampling.as_ref().is_some_and(|s| s.state.held() > 0) && !self.end_sampling() {
+            // Any sampled VA-API or FFmpeg Vulkan-video picture shown so far goes back first.
+            if self.sampling.as_ref().is_some_and(|s| {
+                other_sampling_held(
+                    SamplingMode::NativeVulkan,
+                    s.state.held(),
+                    s.vk_state.held(),
+                    s.native_state.held(),
+                )
+            }) && !self.end_sampling()
+            {
                 return Err("an earlier sampled picture could not be given back".into());
             }
             let Planes {
@@ -1318,7 +1325,6 @@ impl Planes {
                     queue_family: lease.queue_family(),
                     sharing_mode: lease.sharing_mode(),
                 }),
-                incoming_lease: Some(Arc::clone(lease)),
             };
             match sampling.native_state.show(&mut gpu, Arc::clone(lease)) {
                 Ok(()) => {
@@ -1620,7 +1626,7 @@ impl Planes {
                     release: pair[1],
                     fence,
                     frame: ptr::null_mut(),
-                    lease: None,
+                    native_picture: None,
                 });
             }
             Ok(())
@@ -1995,7 +2001,6 @@ impl Planes {
                 renderer: sampling.renderer,
                 slots: &mut sampling.native_slots,
                 incoming: None,
-                incoming_lease: None,
             };
             match sampling.native_state.finish(&mut gpu) {
                 Ok(()) => {}
@@ -2005,6 +2010,9 @@ impl Planes {
                     ));
                     done = false;
                 }
+            }
+            for slot in &mut sampling.native_slots {
+                slot.native_picture = None;
             }
         }
         done

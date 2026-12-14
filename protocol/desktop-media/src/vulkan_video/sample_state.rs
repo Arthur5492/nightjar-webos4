@@ -603,6 +603,31 @@ pub(super) fn should_evict_pool(current: Option<u64>, incoming: u64) -> bool {
     current.is_some_and(|prev| prev != incoming)
 }
 
+/// Which of the three mutually-exclusive sampling state machines is about to show a picture.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SamplingMode {
+    Vaapi,
+    FfmpegVulkan,
+    NativeVulkan,
+}
+
+/// Whether switching to `target` finds an active held picture in *either* of the other two
+/// sampling state machines so `end_sampling()` releases it before proceeding.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn other_sampling_held(
+    target: SamplingMode,
+    vaapi_held: usize,
+    vk_held: usize,
+    native_held: usize,
+) -> bool {
+    match target {
+        SamplingMode::Vaapi => vk_held > 0 || native_held > 0,
+        SamplingMode::FfmpegVulkan => vaapi_held > 0 || native_held > 0,
+        SamplingMode::NativeVulkan => vaapi_held > 0 || vk_held > 0,
+    }
+}
+
 /// Surfaces/images whose pictures are wrapped as SDL textures at most, per cache; a stream's
 /// pool has a few dozen at the most.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -762,5 +787,79 @@ mod acquire_tests {
             all,
             "a decode image: its decode access changes nothing"
         );
+    }
+
+    #[test]
+    fn other_sampling_held_checks_both_other_modes_on_every_transition() {
+        assert!(!other_sampling_held(SamplingMode::Vaapi, 2, 0, 0));
+        assert!(other_sampling_held(SamplingMode::Vaapi, 0, 1, 0));
+        assert!(other_sampling_held(SamplingMode::Vaapi, 0, 0, 1));
+
+        assert!(!other_sampling_held(SamplingMode::FfmpegVulkan, 0, 2, 0));
+        assert!(other_sampling_held(SamplingMode::FfmpegVulkan, 1, 0, 0));
+        assert!(other_sampling_held(SamplingMode::FfmpegVulkan, 0, 0, 1));
+
+        assert!(!other_sampling_held(SamplingMode::NativeVulkan, 0, 0, 2));
+        assert!(other_sampling_held(SamplingMode::NativeVulkan, 1, 0, 0));
+        assert!(other_sampling_held(SamplingMode::NativeVulkan, 0, 1, 0));
+    }
+
+    #[test]
+    fn sampled_releases_picture_immediately_when_finished_without_wait_wraparound() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct Token(Arc<AtomicUsize>);
+        impl Drop for Token {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        struct FenceGpu {
+            finished_slots: [bool; 3],
+        }
+        impl SampleGpu for FenceGpu {
+            fn flush(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn wait(&mut self, slot: usize) -> Result<(), String> {
+                self.finished_slots[slot] = true;
+                Ok(())
+            }
+            fn finished(&self, slot: usize) -> bool {
+                self.finished_slots[slot]
+            }
+            fn acquire(&mut self, _slot: usize) -> Result<(), String> {
+                Ok(())
+            }
+            fn release(&mut self, slot: usize) -> Result<(), String> {
+                self.finished_slots[slot] = false;
+                Ok(())
+            }
+        }
+
+        let dropped_0 = Arc::new(AtomicUsize::new(0));
+        let mut gpu = FenceGpu {
+            finished_slots: [true, true, true],
+        };
+        let mut sampled = Sampled::new(3);
+        sampled
+            .show(&mut gpu, Arc::new(Token(dropped_0.clone())))
+            .unwrap();
+        // Frame 1 replaces frame 0 on slot 0 (which hasn't finished releasing yet).
+        sampled
+            .show(&mut gpu, Arc::new(Token(Arc::new(AtomicUsize::new(0)))))
+            .unwrap();
+        assert_eq!(dropped_0.load(Ordering::Relaxed), 0);
+        // Mark slot 0's release finished before slot 0 wraps around: showing on slot 2
+        // runs collect(), dropping frame 0 immediately without waiting for slot 0's wrap.
+        gpu.finished_slots[0] = true;
+        sampled
+            .show(&mut gpu, Arc::new(Token(Arc::new(AtomicUsize::new(0)))))
+            .unwrap();
+        assert_eq!(dropped_0.load(Ordering::Relaxed), 1);
+        sampled.finish(&mut gpu).unwrap();
+        assert_eq!(sampled.held(), 0);
     }
 }

@@ -51,9 +51,11 @@
 //!    walk's result is cross-checked against cros's own tile list, and a mismatch is an
 //!    error. A standalone tile-group OBU with no preceding frame header in the access unit
 //!    is rejected rather than reaching the divide-by-zero.
-//! 5. Frame OBUs (`frame_header_obu` + embedded tile group as one OBU) are probe-parsed on
-//!    a *clone* of the cros parser first, so the tile walk knows `header_bytes` and the
-//!    tile grid before the real parser touches the tile bytes.
+//! 5. Frame OBUs (`frame_header_obu` + embedded tile group as one OBU) parse the frame
+//!    header via `cros.parse_frame_header_obu(&obu)` first, so the tile walk knows
+//!    `header_bytes` and the tile grid before `cros` touches the tile bytes. With
+//!    `seen_frame_header` now set, the subsequent `cros.parse_obu(obu)` reuses the
+//!    parsed header and validates/consumes the tile group in place without cloning `CrosParser`.
 //!
 //! 6. Known residual class (not guarded, deliberately; deferred, not fixed here): cros's
 //!    global-motion shear setup computes `w = warp_params[3] * warp_params[4]` in `i32`
@@ -96,9 +98,10 @@
 //! fallback behaviour on crafted streams is the stated residual risk of enabling the
 //! native AV1 rung.
 //!
-//! State hygiene: each access unit is parsed on a clone of the parser and committed only on
-//! success, so a corrupt or truncated unit cannot desynchronise sequence/reference state
-//! for the next one. Residual risk, stated plainly (as in `hevc.rs`): cros-codecs 0.0.6 is
+//! State hygiene: structural validation (`walk_obus_into` and single-picture OBU checks)
+//! runs before mutating `cros`, so refused multi-picture units and guard failures leave
+//! sequence/reference state untouched; mid-AU `cros` errors clear any partial
+//! `seen_frame_header` flag before returning `Err`. Residual risk, stated plainly (as in `hevc.rs`): cros-codecs 0.0.6 is
 //! not hardened against every crafted header — a few entropy-parameter readers
 //! (subexp/global-motion) rely on bounded-symbol arguments that hold for the values the
 //! syntax can signal but were not fuzz-proven one by one. The bundled clips and Rubylight's
@@ -174,14 +177,15 @@ const PRIMARY_REF_NONE: u32 = 7;
 /// Reference slots tracked (AV1 `NUM_REF_FRAMES`).
 const NUM_REF_FRAMES: usize = 8;
 /// Stateful AV1 parser: sequence state (inside the cros parser) and the reference-slot
-/// order-hint mirror carry across access units. Parses on a clone and commits on success,
-/// so an `Err` leaves the parser exactly as before the access unit.
+/// order-hint mirror carry across access units, reusing an internal OBU walk scratch buffer.
 #[derive(Clone)]
 pub struct Av1Parser {
     cros: CrosParser,
     params: Option<Av1SeqParams>,
     /// Tracked order hint per reference slot; the last picture refreshed into the slot.
     slot_order_hints: [Option<u32>; NUM_REF_FRAMES],
+    /// Reused per-AU OBU index table to avoid per-frame `Vec` allocations.
+    obus_scratch: Vec<WalkedObu>,
 }
 
 impl Default for Av1Parser {
@@ -190,6 +194,7 @@ impl Default for Av1Parser {
             cros: CrosParser::default(),
             params: None,
             slot_order_hints: [None; NUM_REF_FRAMES],
+            obus_scratch: Vec::new(),
         }
     }
 }
@@ -204,6 +209,7 @@ impl std::fmt::Debug for Av1Parser {
 }
 
 /// One OBU located by the structural pre-validation walk.
+#[derive(Clone)]
 struct WalkedObu {
     obu_type: u8,
     /// Whole OBU (header + size field + payload) in AU coordinates.
@@ -239,42 +245,80 @@ impl Av1Parser {
     /// `Malformed` here, exactly as before multi-picture support, so existing callers
     /// never silently drop the trailing pictures: use the multi entry point for those.
     /// Malformed input returns `Err` (never panics on the paths the tests exercise; see
-    /// the module header for the guard design and its stated limits). On `Err` the
-    /// parser state is unchanged.
+    /// the module header for the guard design and its stated limits). Structural
+    /// pre-validation and multi-picture rejections leave parser state untouched.
     pub fn parse_access_unit(&mut self, au: &[u8]) -> Result<Av1PictureInfo, ParseError> {
-        let obus = walk_obus(au)?;
-        let mut work = self.clone();
-        let mut pictures = work.parse_inner(au, &obus)?;
-        if pictures.len() != 1 {
-            return Err(ParseError::Malformed(
-                "more than one picture in the access unit".into(),
-            ));
-        }
-        *self = work;
-        Ok(pictures.remove(0))
+        let mut obus = std::mem::take(&mut self.obus_scratch);
+        let result = (|| {
+            walk_obus_into(au, &mut obus)?;
+            let mut picture_starts = 0usize;
+            for obu in &obus {
+                if obu.obu_type == 3 || obu.obu_type == 6 {
+                    picture_starts += 1;
+                    if picture_starts > 1 {
+                        return Err(ParseError::Malformed(
+                            "more than one picture in the access unit".into(),
+                        ));
+                    }
+                }
+            }
+            let mut pictures = self.parse_inner_checked(au, &obus)?;
+            if pictures.len() != 1 {
+                return Err(ParseError::Malformed(
+                    "more than one picture in the access unit".into(),
+                ));
+            }
+            Ok(pictures.remove(0))
+        })();
+        self.obus_scratch = obus;
+        result
     }
 
     /// Parses one low-overhead OBU access unit into every picture it carries, in decode
     /// order. Encoders with picture reordering pack hidden reference frames and
     /// `show_existing_frame` headers presenting them into a single access unit; each
     /// picture gets the sequence parameters in force when it completes (a sequence
-    /// header between pictures applies to the later ones). On `Err` the parser state
-    /// is unchanged.
+    /// header between pictures applies to the later ones).
     pub fn parse_access_unit_multi(
         &mut self,
         au: &[u8],
     ) -> Result<Vec<Av1PictureInfo>, ParseError> {
-        let obus = walk_obus(au)?;
-        let mut work = self.clone();
-        let pictures = work.parse_inner(au, &obus)?;
-        *self = work;
-        Ok(pictures)
+        let mut obus = std::mem::take(&mut self.obus_scratch);
+        let result = (|| {
+            walk_obus_into(au, &mut obus)?;
+            self.parse_inner_checked(au, &obus)
+        })();
+        self.obus_scratch = obus;
+        result
+    }
+
+    fn parse_inner_checked(
+        &mut self,
+        au: &[u8],
+        obus: &[WalkedObu],
+    ) -> Result<Vec<Av1PictureInfo>, ParseError> {
+        let mut opened_header = false;
+        let result = self.parse_inner(au, obus, &mut opened_header);
+        if result.is_err() && opened_header {
+            self.clear_incomplete_frame_header();
+        }
+        result
+    }
+
+    fn clear_incomplete_frame_header(&mut self) {
+        // A Temporal Delimiter OBU clears `cros.seen_frame_header` without altering
+        // `sequence_header` or `ref_info`, preventing a mid-AU failure from leaking a stale
+        // `last_frame_header` into the next access unit if it omits a temporal delimiter.
+        if let Ok(ObuAction::Process(td)) = self.cros.read_obu(&[0x12, 0x00]) {
+            let _ = self.cros.parse_obu(td);
+        }
     }
 
     fn parse_inner(
         &mut self,
         au: &[u8],
         obus: &[WalkedObu],
+        opened_header: &mut bool,
     ) -> Result<Vec<Av1PictureInfo>, ParseError> {
         let mut pending: Option<CrosFrameHeader> = None;
         let mut pending_header_range: Option<Range<usize>> = None;
@@ -344,6 +388,9 @@ impl Av1Parser {
                     if self.params.is_none() {
                         return Err(ParseError::MissingParameterSets);
                     }
+                    // `cros.parse_frame_header_obu` sets `seen_frame_header = true` before
+                    // parsing completes, so mark `opened_header` before calling into `cros`.
+                    *opened_header = true;
                     let fh = match self.cros.parse_obu(obu) {
                         Ok(ParsedObu::FrameHeader(fh)) => fh,
                         Ok(_) => {
@@ -355,6 +402,7 @@ impl Av1Parser {
                     };
                     pending_snapshot = self.slot_order_hints;
                     if fh.show_existing_frame {
+                        *opened_header = false;
                         self.cros
                             .ref_frame_update(&fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
@@ -379,12 +427,17 @@ impl Av1Parser {
                     if self.params.is_none() {
                         return Err(ParseError::MissingParameterSets);
                     }
-                    // Probe on a clone: learn header_bytes + tile grid, walk the tile
-                    // group ourselves, and only then let the real parser at the bytes.
-                    let mut probe = self.cros.clone();
-                    let probed = probe
+                    // Parse just the header on `self.cros` first to learn `header_bytes`
+                    // + tile grid, walk the tile group ourselves, and then let `parse_obu`
+                    // reuse `seen_frame_header`/`last_frame_header` to parse the tile group.
+                    // `cros.parse_frame_header_obu` sets `seen_frame_header = true` up front,
+                    // so mark `opened_header` before calling it.
+                    *opened_header = true;
+                    let probed = self
+                        .cros
                         .parse_frame_header_obu(&obu)
                         .map_err(|e| ParseError::Malformed(brief(e)))?;
+                    *opened_header = !probed.show_existing_frame;
                     let header_bytes = probed.header_bytes;
                     let payload = &au[walked.payload_range.clone()];
                     let tg_data = payload.get(header_bytes..).ok_or_else(|| {
@@ -410,6 +463,7 @@ impl Av1Parser {
                     ));
                     let fh = frame_obu.header;
                     if walk.tg_end + 1 == walk_tiles_total(&probed.tile_info) {
+                        *opened_header = false;
                         self.cros
                             .ref_frame_update(&fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
@@ -454,6 +508,7 @@ impl Av1Parser {
                         walked.payload_range.start,
                     ));
                     if walk.tg_end + 1 == total_tiles {
+                        *opened_header = false;
                         let fh = pending.take().expect("checked above");
                         let header_range = pending_header_range
                             .take()
@@ -536,8 +591,8 @@ fn brief(error: String) -> String {
 /// The structural OBU walk: every OBU in the access unit must fit, carry a clean header
 /// and a sized payload, and (for sequence headers) pass the sequence pre-scan guards.
 /// Runs before any cros call on this access unit (see the module header).
-fn walk_obus(au: &[u8]) -> Result<Vec<WalkedObu>, ParseError> {
-    let mut obus = Vec::new();
+fn walk_obus_into(au: &[u8], obus: &mut Vec<WalkedObu>) -> Result<(), ParseError> {
+    obus.clear();
     let mut pos = 0usize;
     while pos < au.len() {
         let start = pos;
@@ -608,6 +663,13 @@ fn walk_obus(au: &[u8]) -> Result<Vec<WalkedObu>, ParseError> {
         });
         pos = payload_end;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn walk_obus(au: &[u8]) -> Result<Vec<WalkedObu>, ParseError> {
+    let mut obus = Vec::new();
+    walk_obus_into(au, &mut obus)?;
     Ok(obus)
 }
 
@@ -1598,5 +1660,65 @@ mod tests {
             matches!(parser.parse_access_unit(&au), Err(ParseError::Malformed(_))),
             "tile group without a frame header must be refused before the divide"
         );
+    }
+
+    #[test]
+    fn corrupt_frame_obu_clears_incomplete_frame_header_without_cloning() {
+        let clip = crate::mp4::read(AV1_CLIP).unwrap();
+        let mut parser = Av1Parser::new();
+        let au0_info = parser
+            .parse_access_unit(&clip.samples[0])
+            .expect("AU0 parses");
+        assert_eq!(au0_info.frame.order_hint, 0);
+
+        // Extract AU1's uncompressed frame header and wrap it as a standalone FrameHeader
+        // OBU (type 3, no trailing_one_bit), so `cros.parse_frame_header_obu` sets
+        // `seen_frame_header = true` before failing at trailing_bits — leaving
+        // `last_frame_header` stale at AU0 unless `clear_incomplete_frame_header` runs.
+        let au1_info = {
+            let mut tmp = Av1Parser::new();
+            tmp.parse_access_unit(&clip.samples[0])
+                .expect("reference AU0 parses");
+            tmp.parse_access_unit(&clip.samples[1])
+                .expect("reference AU1 parses")
+        };
+        let au1_obus = walk_obus(&clip.samples[1]).expect("AU1 walks");
+        let au1_frame = au1_obus
+            .iter()
+            .find(|o| o.obu_type == 6)
+            .expect("AU1 carries a Frame OBU");
+        let bad_payload = &clip.samples[1][au1_frame.payload_range.start
+            ..au1_frame.payload_range.start + au1_info.frame.header_bytes];
+        assert!(bad_payload.len() < 128);
+        let mut incomplete_hdr = vec![0x1A, bad_payload.len() as u8]; // FrameHeader OBU, has_size_field=1
+        incomplete_hdr.extend_from_slice(bad_payload);
+
+        assert!(
+            matches!(
+                parser.parse_access_unit(&incomplete_hdr),
+                Err(ParseError::Malformed(_))
+            ),
+            "FrameHeader OBU without trailing_one_bit must fail after setting seen_frame_header"
+        );
+
+        // Feed AU1's complete Frame OBU (still order_hint 1), then AU2's Frame OBU *without*
+        // a Temporal Delimiter: `seen_frame_header` must have been cleared on Err, so AU1
+        // and AU2 each parse their own headers cleanly instead of reusing a stale header.
+        let bare_frame_au1 = &clip.samples[1][au1_frame.range.clone()];
+        let recovered_1 = parser
+            .parse_access_unit(bare_frame_au1)
+            .expect("AU1 without TD parses cleanly after incomplete-picture failure");
+        assert_eq!(recovered_1.frame.order_hint, 1);
+
+        let au2_obus = walk_obus(&clip.samples[2]).expect("AU2 walks");
+        let au2_frame = au2_obus
+            .iter()
+            .find(|o| o.obu_type == 6)
+            .expect("AU2 carries a Frame OBU");
+        let bare_frame_au2 = &clip.samples[2][au2_frame.range.clone()];
+        let recovered_2 = parser
+            .parse_access_unit(bare_frame_au2)
+            .expect("AU2 without TD parses cleanly after recovery");
+        assert_eq!(recovered_2.frame.order_hint, 2);
     }
 }

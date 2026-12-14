@@ -343,8 +343,19 @@ const PROP_SIGNED_RANGE: u32 = 2 << 6;
 
 pub const ATOMIC_PAGE_FLIP_ASYNC: u32 = 0x02;
 pub const ATOMIC_TEST_ONLY: u32 = 0x0100;
+pub const ATOMIC_NONBLOCK: u32 = 0x0200;
 pub const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
 const FB_MODIFIERS: u32 = 1 << 1;
+
+/// Ensures `ATOMIC_NONBLOCK` is always paired with `ATOMIC_PAGE_FLIP_ASYNC`, as required by the
+/// Linux kernel's `drm_mode_atomic_ioctl` (`-EINVAL` otherwise).
+pub const fn effective_atomic_flags(flags: u32) -> u32 {
+    if (flags & ATOMIC_PAGE_FLIP_ASYNC) != 0 {
+        flags | ATOMIC_NONBLOCK
+    } else {
+        flags
+    }
+}
 
 /// Whether an ioctl failure is worth an immediate retry: only an interrupted call. A
 /// persistent `EAGAIN` returned as an error instead of spinning here, so a stuck device
@@ -435,6 +446,17 @@ pub struct Framebuffer {
     handles: Vec<u32>,
     /// The handles live on the card's private import descriptor, so removal closes them there.
     on_prime: bool,
+}
+
+#[cfg(test)]
+impl Framebuffer {
+    pub(crate) fn test_dummy(id: u32) -> Self {
+        Self {
+            id,
+            handles: Vec::new(),
+            on_prime: false,
+        }
+    }
 }
 
 /// A dumb buffer mapped into memory.
@@ -921,9 +943,9 @@ impl Card {
         let _ = ioctl(self.fd, DESTROY_DUMB, &mut destroy);
     }
 
-    /// One atomic commit of `sets` (object, property, value), with `flags` (TEST_ONLY,
-    /// ALLOW_MODESET, PAGE_FLIP_ASYNC). Blocking: it returns once the commit is on the screen,
-    /// as a V-Sync present returns.
+    /// One atomic commit of `sets` (object, property, value), with `flags` (`TEST_ONLY`,
+    /// `NONBLOCK`, `ALLOW_MODESET`, `PAGE_FLIP_ASYNC`). Without `NONBLOCK`, it blocks until the
+    /// commit is on the screen, as a V-Sync present returns.
     pub fn commit(&self, sets: &[(u32, u32, u64)], flags: u32) -> std::io::Result<()> {
         self.commit_with(&mut plan::AtomicBuffers::default(), sets, flags)
     }
@@ -933,7 +955,7 @@ impl Card {
     pub fn commit_with(&self, buffers: &mut plan::AtomicBuffers, sets: &[(u32, u32, u64)], flags: u32) -> std::io::Result<()> {
         buffers.fill(sets);
         let mut atomic = Atomic {
-            flags,
+            flags: effective_atomic_flags(flags),
             count_objs: buffers.objects().len() as u32,
             objs_ptr: buffers.objects().as_ptr() as u64,
             count_props_ptr: buffers.counts().as_ptr() as u64,
@@ -957,5 +979,19 @@ mod tests {
         assert!(worth_retrying(&interrupted));
         assert!(!worth_retrying(&again), "a persistent EAGAIN must surface as an error, not spin");
         assert!(!worth_retrying(&other));
+    }
+
+    #[test]
+    fn async_page_flip_always_includes_atomic_nonblock() {
+        assert_eq!(ATOMIC_NONBLOCK, 0x0200);
+        assert_eq!(
+            effective_atomic_flags(ATOMIC_PAGE_FLIP_ASYNC),
+            ATOMIC_NONBLOCK | ATOMIC_PAGE_FLIP_ASYNC
+        );
+        assert_eq!(
+            effective_atomic_flags(ATOMIC_ALLOW_MODESET),
+            ATOMIC_ALLOW_MODESET
+        );
+        assert_eq!(effective_atomic_flags(0), 0);
     }
 }

@@ -19,7 +19,7 @@
 use std::ffi::CStr;
 use std::fmt;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -333,6 +333,11 @@ impl RingTracker {
     /// Submits recorded but not yet fence-confirmed.
     pub(super) fn outstanding_len(&self) -> usize {
         self.outstanding.len()
+    }
+
+    /// Whether `Session::drop` must wait on the timeline semaphore or auxiliary fence.
+    pub(super) fn drop_should_wait_timeline(signalled: u64) -> bool {
+        signalled > 0
     }
 
     /// The ring slot the next submit takes.
@@ -1714,20 +1719,126 @@ fn std_level_idc(level_idc: u32) -> Option<u32> {
     })
 }
 
+/// Destination sink for packed Vulkan Video bitstream bytes without an intermediate heap `Vec<u8>`.
+pub(super) trait BitstreamSink {
+    fn byte_len(&self) -> usize;
+    fn append(&mut self, bytes: &[u8]) -> Option<()>;
+}
+
+impl BitstreamSink for Vec<u8> {
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Option<()> {
+        self.extend_from_slice(bytes);
+        Some(())
+    }
+}
+
+/// Host-visible mapped GPU staging buffer written once per decode submission.
+pub(super) struct MappedSlice<'a> {
+    ptr: *mut u8,
+    capacity: usize,
+    written: usize,
+    _lifetime: std::marker::PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> MappedSlice<'a> {
+    /// Wrap a host-mapped staging buffer of `capacity` bytes.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to `capacity` host-visible writable bytes that remain valid and unaliased
+    /// for `'a` while no GPU command reads from this ring slot.
+    pub(super) unsafe fn new(ptr: *mut u8, capacity: usize) -> Self {
+        Self {
+            ptr,
+            capacity,
+            written: 0,
+            _lifetime: std::marker::PhantomData,
+        }
+    }
+
+    /// Zero any alignment padding between `self.written` and `padded`.
+    pub(super) fn zero_pad(self, padded: usize) {
+        if padded > self.written && padded <= self.capacity {
+            // SAFETY: constructor guarantees `capacity` writable, exclusively borrowed bytes at `ptr`.
+            unsafe {
+                ptr::write_bytes(self.ptr.add(self.written), 0, padded - self.written);
+            }
+        }
+    }
+}
+
+impl BitstreamSink for MappedSlice<'_> {
+    fn byte_len(&self) -> usize {
+        self.written
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Option<()> {
+        let end = self.written.checked_add(bytes.len())?;
+        if end > self.capacity {
+            return None;
+        }
+        if !bytes.is_empty() {
+            // SAFETY: `end <= self.capacity` and `self` exclusively owns the mapped range.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(self.written), bytes.len());
+            }
+        }
+        self.written = end;
+        Some(())
+    }
+}
+
+/// Total Annex-B packed length (`4 + slice.len()` per slice) while bounds-checking each range.
+pub(super) fn annex_b_slices_len<'a>(
+    au: &[u8],
+    ranges: impl IntoIterator<Item = &'a std::ops::Range<usize>>,
+) -> Option<usize> {
+    let mut total = 0usize;
+    for range in ranges {
+        let slice = au.get(range.clone())?;
+        total = total.checked_add(4)?.checked_add(slice.len())?;
+    }
+    Some(total)
+}
+
+/// Round `packed_len` up to `min_alignment`; returns `Some(Err(padded))` if over `capacity`.
+pub(super) fn padded_bitstream_size(
+    packed_len: usize,
+    min_alignment: u64,
+    capacity: usize,
+) -> Option<std::result::Result<usize, usize>> {
+    let alignment = usize::try_from(min_alignment).ok()?.max(1);
+    let padded = packed_len.checked_next_multiple_of(alignment)?;
+    if padded > capacity {
+        Some(Err(padded))
+    } else {
+        Some(Ok(padded))
+    }
+}
+
 /// Appends one access unit's slices to `out` as Annex-B NAL units (fresh start codes,
 /// emulation-prevention bytes inside the copied ranges preserved) and returns each slice's
 /// offset in `out`. This is the bitstream-buffer layout the H.264 decode info points at:
 /// `pSliceOffsets` are exactly these offsets into the `VkBuffer` the bytes are copied to.
-fn pack_slice_ranges(au: &[u8], info: &PictureInfo, out: &mut Vec<u8>) -> Result<Vec<u32>> {
+fn pack_slice_ranges(
+    au: &[u8],
+    info: &PictureInfo,
+    out: &mut impl BitstreamSink,
+) -> Result<Vec<u32>> {
     let mut offsets = Vec::with_capacity(info.slices.len());
     for slice in &info.slices {
-        let start = u32::try_from(out.len()).map_err(|_| VkDecodeError::Overflow)?;
+        let start = u32::try_from(out.byte_len()).map_err(|_| VkDecodeError::Overflow)?;
         offsets.push(start);
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(
+        out.append(&[0, 0, 0, 1]).ok_or(VkDecodeError::Overflow)?;
+        out.append(
             au.get(slice.nal_range.clone())
                 .ok_or(VkDecodeError::Overflow)?,
-        );
+        )
+        .ok_or(VkDecodeError::Overflow)?;
     }
     Ok(offsets)
 }
@@ -1771,8 +1882,9 @@ pub struct Session {
     commands: vk::CommandBuffer,
     copy_pool: vk::CommandPool,
     copy_commands: vk::CommandBuffer,
-    /// The auxiliary path's fence (see `commands`).
+    /// The auxiliary path's fence (see `commands`), plus whether a submit on it is in flight.
     fence: vk::Fence,
+    fence_in_flight: AtomicBool,
     /// The fully-async decode ring (filled by `open_decode_ring` at open):
     /// one command buffer, fence and bitstream buffer per in-flight slot, so
     /// `decode_picture` acknowledges submits without a per-picture CPU wait.
@@ -2765,6 +2877,7 @@ impl Session {
                 copy_pool,
                 copy_commands,
                 fence,
+                fence_in_flight: AtomicBool::new(false),
                 ring: Vec::new(),
                 tracker: RingTracker::new(),
                 dpb_images: Vec::new(),
@@ -3036,9 +3149,7 @@ impl Session {
                 self.device.end_command_buffer(commands)?;
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-                self.device.reset_fences(&[self.fence])?;
-                self.submit2(self.queue, &[submit], self.fence)?;
-                self.wait_fence()?;
+                self.submit_sync_fence(self.queue, submit)?;
             }
             Ok(())
         }
@@ -3292,32 +3403,41 @@ impl Session {
                  a new video session is needed",
             ));
         }
-        // Pack the slices into the staging buffer and copy them to GPU-visible memory.
-        let mut packed: Vec<u8> = Vec::with_capacity(self.bitstream_capacity.min(1 << 20));
-        let slice_offsets = pack_slice_ranges(au, info, &mut packed)?;
-        // Pad the bitstream range to the driver's size alignment (zeros past the slices).
-        let alignment = self.min_bitstream_size_alignment;
-        let padded = packed.len().div_ceil(alignment as usize) * alignment as usize;
-        if padded > self.bitstream_capacity {
-            return unsupported(format!(
-                "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
-                self.bitstream_capacity
-            ));
-        }
+        // Validate packed + aligned bitstream size before claiming a ring slot, then pack
+        // directly into the host-visible staging buffer with no intermediate heap allocation.
+        let packed_len = annex_b_slices_len(au, info.slices.iter().map(|s| &s.nal_range))
+            .ok_or(VkDecodeError::Overflow)?;
+        let padded = match padded_bitstream_size(
+            packed_len,
+            self.min_bitstream_size_alignment,
+            self.bitstream_capacity,
+        ) {
+            Some(Ok(padded)) => padded,
+            Some(Err(padded)) => {
+                return unsupported(format!(
+                    "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
+                    self.bitstream_capacity
+                ));
+            }
+            None => return Err(VkDecodeError::Overflow),
+        };
         // Claim the next ring slot before touching its bitstream buffer: the
         // health poll (and, at ring wrap, the one bounded fence wait) proves
         // the GPU is done reading that slot's previous access unit.
         let ring_slot = self.begin_decode_submit()?;
-        // SAFETY: the staging buffer is ours, host-visible and coherent, and this call is
-        // the only writer; the copy finishes before the submit below. Its slot's
-        // previous submit confirmed above, so no GPU work reads it now.
-        unsafe {
-            let mapped = self.ring[ring_slot].bitstream_mapped;
-            ptr::copy_nonoverlapping(packed.as_ptr(), mapped, packed.len());
-            if padded > packed.len() {
-                ptr::write_bytes(mapped.add(packed.len()), 0, padded - packed.len());
-            }
-        }
+        let slice_offsets = {
+            // SAFETY: the staging buffer is `self.bitstream_capacity` bytes of host-visible,
+            // coherent memory; `begin_decode_submit` above proved no GPU work reads this slot.
+            let mut mapped = unsafe {
+                MappedSlice::new(
+                    self.ring[ring_slot].bitstream_mapped,
+                    self.bitstream_capacity,
+                )
+            };
+            let offsets = pack_slice_ranges(au, info, &mut mapped)?;
+            mapped.zero_pad(padded);
+            offsets
+        };
         // Reserve a free output slot before the DPB mutates: a [`VkDecodeError::PipelineFull`]
         // return must leave no trace (the next access unit still finds its references), and
         // a leased image is never a decode target. The lease owns the taken slot from here;
@@ -3601,9 +3721,7 @@ impl Session {
             self.device.end_command_buffer(commands)?;
             let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
             let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-            self.device.reset_fences(&[self.fence])?;
-            self.submit2(self.queue, &[submit], self.fence)?;
-            self.wait_fence()?;
+            self.submit_sync_fence(self.queue, submit)?;
             Ok(())
         }
     }
@@ -3748,6 +3866,23 @@ impl Session {
         }
     }
 
+    /// Resets `self.fence`, submits `submit` on `queue`, tracks in-flight status, and waits
+    /// on completion so `Drop` never blocks on an unsubmitted fence.
+    unsafe fn submit_sync_fence(
+        &self,
+        queue: vk::Queue,
+        submit: vk::SubmitInfo2<'_>,
+    ) -> Result<()> {
+        // SAFETY: Caller guarantees `queue` and `submit` are valid on `self.device`.
+        unsafe {
+            self.device.reset_fences(&[self.fence])?;
+            self.fence_in_flight.store(false, Ordering::Release);
+            self.submit2(queue, &[submit], self.fence)?;
+            self.fence_in_flight.store(true, Ordering::Release);
+            self.wait_fence()
+        }
+    }
+
     /// Waits for the submission fence (per-submit completion, distinct from the timeline
     /// semaphore the caller also waits on to prove the signalled value arrived).
     fn wait_fence(&self) -> Result<()> {
@@ -3757,7 +3892,10 @@ impl Session {
                 .device
                 .wait_for_fences(&[self.fence], true, WAIT.as_nanos() as u64)
             {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    self.fence_in_flight.store(false, Ordering::Release);
+                    Ok(())
+                }
                 Err(vk::Result::TIMEOUT) => Err(VkDecodeError::FenceTimeout),
                 Err(e) => Err(VkDecodeError::Vulkan(e)),
             }
@@ -3924,9 +4062,7 @@ impl Session {
                 device.end_command_buffer(commands)?;
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-                device.reset_fences(&[self.fence])?;
-                self.submit2(queue, &[submit], self.fence)?;
-                self.wait_fence()
+                self.submit_sync_fence(queue, submit)
             };
             let copy = vk::ImageCopy {
                 src_subresource: vk::ImageSubresourceLayers {
@@ -4911,15 +5047,13 @@ impl Drop for Session {
         // submit path: an unbounded device_wait_idle here would hang Drop forever on
         // a wedged GPU (the failure mode this module exists next to) — on timeout we
         // proceed and destroy anyway; a wedged device is lost either way.
-        let _ = self.wait_timeline(self.signalled);
-        let _ = self.wait_fence();
-        for slot in &self.ring {
-            // SAFETY: plain Vulkan call on this session's ring fence.
-            let _ = unsafe {
-                self.device
-                    .wait_for_fences(&[slot.fence], true, WAIT.as_nanos() as u64)
-            };
+        if RingTracker::drop_should_wait_timeline(self.signalled) {
+            let _ = self.wait_timeline(self.signalled);
         }
+        if self.fence_in_flight.load(Ordering::Acquire) {
+            let _ = self.wait_fence();
+        }
+        let _ = self.drain_ring();
         unsafe {
             // Ring slots (bitstream buffer/fence per slot; command buffers
             // freed together below). The open-time bitstream fields were
@@ -5050,6 +5184,21 @@ mod tests {
         // All remaining signal, in order: confirmation catches up fully.
         assert_eq!(tracker.advance(&[true, true, true]), 4);
         assert_eq!(tracker.outstanding_len(), 0);
+        assert!(tracker.outstanding_slots().is_empty());
+        assert!(!RingTracker::drop_should_wait_timeline(0));
+        assert!(RingTracker::drop_should_wait_timeline(1));
+    }
+
+    #[test]
+    fn ring_tracker_outstanding_slots_excludes_never_submitted_slots() {
+        let mut tracker = RingTracker::new();
+        assert!(tracker.outstanding_slots().is_empty());
+        tracker.record_submit(1, tracker.next_slot());
+        assert_eq!(tracker.outstanding_slots(), vec![0]);
+        tracker.record_submit(2, tracker.next_slot());
+        assert_eq!(tracker.outstanding_slots(), vec![0, 1]);
+        tracker.advance(&[true]);
+        assert_eq!(tracker.outstanding_slots(), vec![1]);
     }
 
     #[test]
@@ -6494,5 +6643,48 @@ mod tests {
             }
         }
         (hashes.len() == count).then_some(hashes)
+    }
+
+    #[test]
+    fn mapped_slice_packs_annex_b_with_tail_padding_and_overflow_guard() {
+        let (au, info) = first_picture();
+        let mut expected = Vec::new();
+        let expected_offsets = pack_slice_ranges(&au, &info, &mut expected).unwrap();
+        let packed_len = annex_b_slices_len(&au, info.slices.iter().map(|s| &s.nal_range))
+            .expect("annex_b_slices_len succeeds");
+        assert_eq!(packed_len, expected.len());
+
+        let Ok(padded) = padded_bitstream_size(packed_len, 256, packed_len + 512).unwrap() else {
+            panic!("expected padded size within capacity");
+        };
+        assert_eq!(padded % 256, 0);
+        assert!(padded >= packed_len);
+
+        let mut staging = vec![0xAAu8; padded + 16];
+        let offsets = {
+            // SAFETY: `staging` owns writable memory of length `padded + 16`.
+            let mut mapped = unsafe { MappedSlice::new(staging.as_mut_ptr(), padded) };
+            let offsets = pack_slice_ranges(&au, &info, &mut mapped).unwrap();
+            assert_eq!(mapped.byte_len(), expected.len());
+            mapped.zero_pad(padded);
+            offsets
+        };
+        assert_eq!(offsets, expected_offsets);
+        assert_eq!(&staging[..expected.len()], &expected[..]);
+        assert!(staging[expected.len()..padded].iter().all(|&b| b == 0));
+        assert!(staging[padded..].iter().all(|&b| b == 0xAA));
+
+        // Too-small capacity reports overflow without mutating tail or panicking.
+        let mut tiny = [0x55u8; 4];
+        // SAFETY: `tiny` owns 4 writable bytes.
+        let mut tiny_mapped = unsafe { MappedSlice::new(tiny.as_mut_ptr(), tiny.len()) };
+        assert!(matches!(
+            pack_slice_ranges(&au, &info, &mut tiny_mapped),
+            Err(VkDecodeError::Overflow)
+        ));
+        assert!(matches!(
+            padded_bitstream_size(packed_len, 256, packed_len - 1),
+            Some(Err(_))
+        ));
     }
 }

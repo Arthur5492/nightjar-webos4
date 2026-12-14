@@ -210,7 +210,7 @@ impl HevcParser {
     /// panics on the paths the tests exercise; see the module header for the guard
     /// design and its stated limits).
     pub fn parse_access_unit(&mut self, au: &[u8]) -> Result<HevcPictureInfo, ParseError> {
-        prevalidate(au)?;
+        let has_sei_or_rpu = prevalidate(au)?;
         let mut cursor = Cursor::new(au);
         let mut first: Option<FirstSlice> = None;
         let mut slices: Vec<HevcSliceInfo> = Vec::new();
@@ -575,7 +575,11 @@ impl HevcParser {
             max_num_reorder_pics: u32::from(params.max_num_reorder_pics[sublayer]),
             max_latency_increase_plus1: u32::from(params.max_latency_increase_plus1[sublayer]),
             slices,
-            sei: hdr::sei_metadata(Codec::Hevc, au),
+            sei: if has_sei_or_rpu {
+                hdr::sei_metadata(Codec::Hevc, au)
+            } else {
+                Default::default()
+            },
         })
     }
 
@@ -606,18 +610,24 @@ impl HevcParser {
 /// The pre-validation scan: every NAL in the unit must carry a full 2-byte header,
 /// VPS/SPS `max_sub_layers_minus1` must fit the parser's fixed sub-layer arrays, and
 /// a PPS's tile counts must fit cros's `[19]`/`[21]` tile-width/height arrays.
+/// Returns whether any prefix-SEI (type 39) or Dolby Vision RPU (type 62) NAL exists so
+/// the caller can skip the HDR SEI scan on normal SDR frames.
 /// Runs before any cros call on this access unit (see the module header).
-fn prevalidate(au: &[u8]) -> Result<(), ParseError> {
+fn prevalidate(au: &[u8]) -> Result<bool, ParseError> {
+    let mut has_sei_or_rpu = false;
     for unit in framing::nal_units(au) {
         if unit.payload.len() < 2 {
             return Err(ParseError::Malformed(
                 "HEVC NAL unit shorter than its 2-byte header".into(),
             ));
         }
+        if matches!(framing::hevc_nal_type(unit.payload), Some(39 | 62)) {
+            has_sei_or_rpu = true;
+        }
         validate_sub_layer_count(unit.payload)?;
         validate_pps_tile_counts(unit.payload)?;
     }
-    Ok(())
+    Ok(has_sei_or_rpu)
 }
 
 /// `max_sub_layers_minus1` is the 3-bit field right after the VPS id (SPS: bits 4..7
@@ -673,35 +683,52 @@ fn validate_sub_layer_count(payload: &[u8]) -> Result<(), ParseError> {
 /// Minimal RBSP bit reader for the PPS tile-count pre-scan below: emulation prevention
 /// is stripped up front, and every read returns `None` past the end of the RBSP (the
 /// caller then passes the NAL through so cros returns its own truncated-stream error).
-struct RbspBits {
-    bytes: Vec<u8>,
+/// Streams bits on demand past the 2-byte NAL header while stripping `00 00 03`
+/// emulation-prevention bytes, avoiding whole-slice heap allocation and full-payload scans.
+struct RbspBits<'a> {
+    bytes: &'a [u8],
     pos: usize,
+    zeros: u8,
+    cur: u8,
+    bits_left: u8,
 }
 
-impl RbspBits {
-    fn new(payload: &[u8]) -> Self {
-        let mut bytes = Vec::with_capacity(payload.len().saturating_sub(2));
-        let mut zeros = 0u8;
-        for &byte in payload.get(2..).unwrap_or(&[]) {
-            if zeros >= 2 && byte == 3 {
-                zeros = 0;
+impl<'a> RbspBits<'a> {
+    fn new(payload: &'a [u8]) -> Self {
+        Self {
+            bytes: payload.get(2..).unwrap_or(&[]),
+            pos: 0,
+            zeros: 0,
+            cur: 0,
+            bits_left: 0,
+        }
+    }
+
+    fn next_rbsp_byte(&mut self) -> Option<u8> {
+        while self.pos < self.bytes.len() {
+            let byte = self.bytes[self.pos];
+            self.pos += 1;
+            if self.zeros >= 2 && byte == 3 {
+                self.zeros = 0;
                 continue;
             }
-            bytes.push(byte);
-            zeros = if byte == 0 {
-                zeros.saturating_add(1)
+            self.zeros = if byte == 0 {
+                self.zeros.saturating_add(1)
             } else {
                 0
             };
+            return Some(byte);
         }
-        Self { bytes, pos: 0 }
+        None
     }
 
     fn bit(&mut self) -> Option<u32> {
-        let byte = *self.bytes.get(self.pos / 8)?;
-        let value = (byte >> (7 - (self.pos % 8))) & 1;
-        self.pos += 1;
-        Some(u32::from(value))
+        if self.bits_left == 0 {
+            self.cur = self.next_rbsp_byte()?;
+            self.bits_left = 8;
+        }
+        self.bits_left -= 1;
+        Some(u32::from((self.cur >> self.bits_left) & 1))
     }
 
     fn bits(&mut self, count: usize) -> Option<u32> {
@@ -850,7 +877,7 @@ fn ceil_log2(value: u32) -> usize {
 /// per referenced position, the explicit branch one Exp-Golomb delta and one
 /// used bit per entry. `None` when the RBSP ends first or the referenced set
 /// cannot be resolved — the caller fails closed.
-fn walk_slice_st_ref_pic_set(r: &mut RbspBits, sps: &CrosSps, st_rps_idx: u32) -> Option<()> {
+fn walk_slice_st_ref_pic_set(r: &mut RbspBits<'_>, sps: &CrosSps, st_rps_idx: u32) -> Option<()> {
     let inter = if st_rps_idx != 0 {
         r.bit()? == 1
     } else {
@@ -2556,5 +2583,24 @@ mod tests {
             }
             other => panic!("AU without a first segment must refuse, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rbsp_bits_streams_past_epb_and_stops_at_header_prefix() {
+        // 2-byte NAL header + RBSP bytes containing `00 00 03 00` emulation prevention,
+        // `ue(0)` = 1, `ue(2)` = 011, then trailing garbage bytes that should never be needed.
+        // Byte 2: 0x00, Byte 3: 0x00, Byte 4: 0x03 (EPB), Byte 5: 0x00, Byte 6: 0b1_011_0000 (0xB0)
+        let payload = [0x02, 0x01, 0x00, 0x00, 0x03, 0x00, 0xB0, 0xFF, 0xFF];
+        let mut r = RbspBits::new(&payload);
+        assert_eq!(r.bits(8), Some(0x00));
+        assert_eq!(r.bits(8), Some(0x00));
+        // EPB 0x03 after 0x00 0x00 must be skipped cleanly, yielding 0x00 then 0xB0.
+        assert_eq!(r.bits(8), Some(0x00));
+        assert_eq!(r.ue(), Some(0));
+        assert_eq!(r.ue(), Some(2));
+        assert_eq!(r.bits(4), Some(0));
+        // Trailing bytes only consumed on demand.
+        assert_eq!(r.bits(16), Some(0xFFFF));
+        assert_eq!(r.bit(), None);
     }
 }

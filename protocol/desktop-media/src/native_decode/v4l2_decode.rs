@@ -249,6 +249,71 @@ pub struct DmabufLayer {
     pub pitch: u32,
 }
 
+/// Combines a capture buffer's base [`PlaneLayout`] (recorded from `QUERYBUF`/`S_FMT`) with
+/// the per-dequeue `v4l2_plane::data_offset` reported by `VIDIOC_DQBUF`. Drivers that place
+/// luma or chroma after an alignment header inside a DMABUF report a non-zero `data_offset`.
+/// Returns `None` if `offset` would reach or exceed the plane's allocation size.
+pub fn lease_plane_layout(base: PlaneLayout, data_offset: u32) -> Option<PlaneLayout> {
+    let offset = base.offset.checked_add(data_offset)?;
+    (offset < base.size).then_some(PlaneLayout {
+        offset,
+        stride: base.stride,
+        size: base.size,
+    })
+}
+
+/// Parses a `/dev` entry name like `"video19"` into its numeric node index (`19`).
+pub fn parse_video_device_index(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("video")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+/// Lists all `/dev/video*` device paths in `dir`, ordered numerically by node index so drivers
+/// registered above `/dev/video15` (e.g. Raspberry Pi `/dev/video19`, Qualcomm `/dev/video32`)
+/// are discovered alongside low-numbered nodes.
+pub fn video_device_paths_in(dir: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u32, String)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            let index = parse_video_device_index(text)?;
+            Some((index, entry.path().to_string_lossy().into_owned()))
+        })
+        .collect();
+    found.sort_by(|(idx_a, path_a), (idx_b, path_b)| {
+        idx_a.cmp(idx_b).then_with(|| path_a.cmp(path_b))
+    });
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Computes the next `poll(2)` timeout in milliseconds from a deadline and current time.
+/// Returns `None` once a positive-timeout deadline has expired.
+pub fn remaining_poll_ms(
+    deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+    initial_timeout_ms: i32,
+) -> Option<i32> {
+    if initial_timeout_ms < 0 {
+        return Some(-1);
+    }
+    if initial_timeout_ms == 0 {
+        return Some(0);
+    }
+    let deadline = deadline?;
+    if now >= deadline {
+        return None;
+    }
+    let rem_ms = deadline.duration_since(now).as_millis();
+    Some(rem_ms.clamp(1, i32::MAX as u128) as i32)
+}
+
 /// The two layers (`R8`/`GR88` for NV12, `R16`/`GR32` for P010) of a picture whose capture
 /// planes are `planes`, at the driver's aligned height `format_height`. One plane means both
 /// layers share object 0, chroma right after the luma rows; two or more planes are separate
@@ -718,6 +783,7 @@ mod linux {
     const MEMORY_MMAP: u32 = 1;
     const FIELD_NONE: u32 = 1;
     const CAP_STREAMING: u32 = 0x0400_0000;
+    const V4L2_EVENT_SOURCE_CHANGE: u32 = 5;
 
     pub const CID_MPEG_VIDEO_H264_PROFILE: u32 = 0x0099_0900 + 363;
     pub const CID_MPEG_VIDEO_H264_LEVEL: u32 = 0x0099_0900 + 359;
@@ -924,6 +990,48 @@ mod linux {
         controls: *mut ExtControl,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct EventSubscription {
+        event_type: u32,
+        id: u32,
+        flags: u32,
+        reserved: [u32; 5],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union EventPayload {
+        src_change_changes: u32,
+        align_u64: [u64; 8],
+        data: [u8; 64],
+    }
+
+    impl Default for EventPayload {
+        fn default() -> Self {
+            Self { data: [0; 64] }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Event {
+        event_type: u32,
+        u: EventPayload,
+        pending: u32,
+        sequence: u32,
+        timestamp: Timespec,
+        id: u32,
+        reserved: [u32; 8],
+    }
+
     // The ioctl numbers this module issues (nr from linux/videodev2.h).
     const VIDIOC_QUERYCAP: u32 = ioc(2, 0, std::mem::size_of::<Capability>());
     const VIDIOC_ENUM_FMT: u32 = iowr(2, std::mem::size_of::<Fmtdesc>());
@@ -940,6 +1048,8 @@ mod linux {
     const VIDIOC_S_CTRL: u32 = iowr(28, std::mem::size_of::<Control>());
     const VIDIOC_G_EXT_CTRLS: u32 = iowr(71, std::mem::size_of::<ExtControls>());
     const VIDIOC_S_EXT_CTRLS: u32 = iowr(72, std::mem::size_of::<ExtControls>());
+    const VIDIOC_DQEVENT: u32 = ioc(2, 89, std::mem::size_of::<Event>());
+    const VIDIOC_SUBSCRIBE_EVENT: u32 = ioc(1, 90, std::mem::size_of::<EventSubscription>());
 
     // Sizes/offsets the kernel headers fix (linux test module asserts the rest).
     const _: () = {
@@ -953,6 +1063,8 @@ mod linux {
         assert!(VIDIOC_STREAMON == 0x4004_5612);
         assert!(VIDIOC_G_CTRL == 0xC008_561B);
         assert!(VIDIOC_S_EXT_CTRLS == 0xC020_5648);
+        assert!(VIDIOC_DQEVENT == 0x8088_5659);
+        assert!(VIDIOC_SUBSCRIBE_EVENT == 0x4020_565A);
     };
 
     fn errno() -> i32 {
@@ -1086,10 +1198,11 @@ mod linux {
         classify(file.as_fd(), path)
     }
 
-    /// Every decoder node among `/dev/video0..16` offering `codec` decoded as `capture`.
+    /// Every decoder node among `/dev/video*` offering `codec` decoded as `capture`.
     pub fn probe_all(codec: Codec, capture: u32) -> Vec<DeviceInfo> {
-        (0..16)
-            .filter_map(|index| probe_device(&format!("/dev/video{index}")).ok())
+        video_device_paths_in(std::path::Path::new("/dev"))
+            .into_iter()
+            .filter_map(|path| probe_device(&path).ok())
             .filter(|info| info.offers(codec, capture))
             .collect()
     }
@@ -1099,7 +1212,7 @@ mod linux {
         match probe_all(codec, capture).into_iter().next() {
             Some(info) => Ok(info.path),
             None => unsupported(format!(
-                "no V4L2 M2M decoder for {codec:?} -> fourcc {capture:#010x} among /dev/video0..16"
+                "no V4L2 M2M decoder for {codec:?} -> fourcc {capture:#010x} among /dev/video*"
             )),
         }
     }
@@ -1142,8 +1255,9 @@ mod linux {
         capture: u32,
         capture_height: u32,
         /// The capture format the driver granted at open ([`validated_capture_format`]);
-        /// a dequeue whose `VIDIOC_G_FMT` differs is a source change (see module header).
+        /// checked via `VIDIOC_G_FMT` when `V4L2_EVENT_SOURCE_CHANGE` fires.
         expected_capture: CaptureFormatSnapshot,
+        source_change_subscribed: bool,
         num_planes: usize,
         outputs: Vec<OutputBuffer>,
         captures: Vec<CaptureBuffer>,
@@ -1161,6 +1275,65 @@ mod linux {
     impl Inner {
         fn fd(&self) -> BorrowedFd<'_> {
             self.file.as_fd()
+        }
+
+        fn subscribe_source_change(&self) -> bool {
+            let mut sub = EventSubscription {
+                event_type: V4L2_EVENT_SOURCE_CHANGE,
+                ..Default::default()
+            };
+            // SAFETY: `sub` is a live v4l2_event_subscription for VIDIOC_SUBSCRIBE_EVENT on this fd.
+            unsafe {
+                ioctl(
+                    self.fd(),
+                    VIDIOC_SUBSCRIBE_EVENT,
+                    &mut sub,
+                    "VIDIOC_SUBSCRIBE_EVENT",
+                )
+            }
+            .is_ok()
+        }
+
+        fn drain_source_change_events(&self) -> Result<bool> {
+            let mut saw_source_change = false;
+            loop {
+                let mut event = Event::default();
+                // SAFETY: `event` is a live v4l2_event for VIDIOC_DQEVENT on this fd.
+                match unsafe { ioctl(self.fd(), VIDIOC_DQEVENT, &mut event, "VIDIOC_DQEVENT") } {
+                    Ok(()) => {
+                        if event.event_type == V4L2_EVENT_SOURCE_CHANGE {
+                            saw_source_change = true;
+                        }
+                        if event.pending == 0 {
+                            break;
+                        }
+                    }
+                    Err(V4l2DecodeError::Io(code, _))
+                        if code == libc::ENOENT || code == libc::EAGAIN =>
+                    {
+                        break;
+                    }
+                    Err(V4l2DecodeError::Io(code, _)) if code == libc::EINTR => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(saw_source_change)
+        }
+
+        fn check_capture_format(&self) -> Result<()> {
+            let mut fmt = Format {
+                buf_type: BUF_TYPE_CAPTURE_MPLANE,
+                ..Default::default()
+            };
+            // SAFETY: `fmt` is a live v4l2_format for VIDIOC_G_FMT on this fd.
+            unsafe { ioctl(self.fd(), VIDIOC_G_FMT, &mut fmt, "VIDIOC_G_FMT capture") }?;
+            if capture_format_changed(
+                &self.expected_capture,
+                &capture_format_snapshot(&fmt.pix_mp),
+            ) {
+                return Err(V4l2DecodeError::SourceChanged);
+            }
+            Ok(())
         }
 
         fn stream(&self, buf_type: u32, on: bool) -> Result<()> {
@@ -1641,6 +1814,7 @@ mod linux {
                 generation: next_session_generation(),
                 capture_height: coded_height,
                 expected_capture: CaptureFormatSnapshot::default(),
+                source_change_subscribed: false,
                 params,
                 capture,
                 num_planes: 1,
@@ -1649,6 +1823,7 @@ mod linux {
                 state: Mutex::new(State::default()),
                 io_lock: Mutex::new(()),
             };
+            inner.source_change_subscribed = inner.subscribe_source_change();
 
             let sizeimage = (u64::from(coded_width) * u64::from(coded_height) * 2)
                 .clamp(1 << 16, 64 << 20) as u32;
@@ -1949,7 +2124,13 @@ mod linux {
         /// leased), so the caller drains what is ready after each queued access unit
         /// instead of blocking the decoder thread through the reorder delay.
         pub fn try_next_picture(&self) -> Result<Option<DecodedPicture>> {
-            match self.dequeue(0) {
+            self.wait_next_picture(0)
+        }
+
+        /// Waits up to `timeout_ms` for a finished capture buffer and leases it, returning
+        /// `Ok(None)` when no picture finished in time or every capture buffer is leased.
+        pub fn wait_next_picture(&self, timeout_ms: i32) -> Result<Option<DecodedPicture>> {
+            match self.dequeue(timeout_ms.max(0)) {
                 Ok(picture) => Ok(Some(picture)),
                 Err(V4l2DecodeError::Timeout | V4l2DecodeError::PipelineFull) => Ok(None),
                 Err(error) => Err(error),
@@ -1957,181 +2138,212 @@ mod linux {
         }
 
         fn dequeue(&self, timeout_ms: i32) -> Result<DecodedPicture> {
-            let _guard = self
-                .inner
-                .io_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.ledger.in_driver_count() == 0 {
-                return Err(V4l2DecodeError::PipelineFull);
-            }
-            let mut pfd = libc::pollfd {
-                fd: self.inner.fd().as_raw_fd(),
-                // POLLPRI too: that is where a source-change event wakes the fd (this
-                // module subscribes to no events; the G_FMT check below is the detection).
-                events: libc::POLLIN | libc::POLLPRI,
-                revents: 0,
-            };
-            // SAFETY: `pfd` is a live pollfd for this session's fd. EINTR retries the
-            // wait instead of failing a dequeue a signal merely interrupted.
-            let rc = loop {
-                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                if rc < 0 && errno() == libc::EINTR {
-                    continue;
-                }
-                break rc;
-            };
-            if rc == 0 {
-                return Err(V4l2DecodeError::Timeout);
-            }
-            if rc < 0 {
-                return Err(V4l2DecodeError::Io(errno(), "poll capture queue"));
-            }
-            if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                return Err(V4l2DecodeError::Io(libc::EIO, "poll capture queue"));
-            }
-            // Source-change detection before the DQBUF hands out a buffer: the capture
-            // format read back (including plane count and per-plane stride/size) must
-            // still be the one latched at open. A failed G_FMT fails the dequeue with
-            // that I/O error instead of silently skipping the check.
-            let mut fmt = Format {
-                buf_type: BUF_TYPE_CAPTURE_MPLANE,
-                ..Default::default()
-            };
-            // SAFETY: `fmt` is a live v4l2_format for VIDIOC_G_FMT on this fd.
-            unsafe {
-                ioctl(
-                    self.inner.fd(),
-                    VIDIOC_G_FMT,
-                    &mut fmt,
-                    "VIDIOC_G_FMT capture",
-                )
-            }?;
-            if capture_format_changed(
-                &self.inner.expected_capture,
-                &capture_format_snapshot(&fmt.pix_mp),
-            ) {
-                return Err(V4l2DecodeError::SourceChanged);
-            }
-            if pfd.revents & libc::POLLIN == 0 {
-                // Woken without a finished buffer (a priority event): nothing to lease yet.
-                return Err(V4l2DecodeError::Timeout);
-            }
-
+            let deadline = (timeout_ms > 0).then(|| {
+                std::time::Instant::now()
+                    + std::time::Duration::from_millis(u64::from(timeout_ms as u32))
+            });
             let mut planes = vec![Plane::default(); self.inner.num_planes];
-            let mut buffer = Buffer {
-                buf_type: BUF_TYPE_CAPTURE_MPLANE,
-                memory: MEMORY_MMAP,
-                length: planes.len() as u32,
-                ..Default::default()
-            };
-            buffer.set_planes(planes.as_mut_ptr());
-            // SAFETY: `buffer`/`planes` are live for VIDIOC_DQBUF on this fd.
-            match unsafe {
-                ioctl(
-                    self.inner.fd(),
-                    VIDIOC_DQBUF,
-                    &mut buffer,
-                    "VIDIOC_DQBUF capture",
-                )
-            } {
-                Ok(()) => {}
-                Err(V4l2DecodeError::Io(code, _)) if code == libc::EAGAIN => {
+
+            loop {
+                {
+                    let state = self
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if state.ledger.in_driver_count() == 0 {
+                        return Err(V4l2DecodeError::PipelineFull);
+                    }
+                }
+
+                let Some(wait_ms) =
+                    remaining_poll_ms(deadline, std::time::Instant::now(), timeout_ms)
+                else {
+                    return Err(V4l2DecodeError::Timeout);
+                };
+
+                let mut pfd = libc::pollfd {
+                    fd: self.inner.fd().as_raw_fd(),
+                    events: libc::POLLIN | libc::POLLPRI,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` is a live pollfd for this session's fd. Never hold `io_lock` or
+                // `state` across `poll(2)` so presenter lease drops can requeue capture buffers
+                // concurrently without stalling or deadlocking for up to 5 seconds.
+                let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                if rc < 0 {
+                    let err = errno();
+                    if err == libc::EINTR {
+                        if timeout_ms == 0 {
+                            return Err(V4l2DecodeError::Timeout);
+                        }
+                        continue;
+                    }
+                    return Err(V4l2DecodeError::Io(err, "poll capture queue"));
+                }
+                if rc == 0 {
                     return Err(V4l2DecodeError::Timeout);
                 }
-                Err(error) => return Err(error),
-            }
-            let index = buffer.index;
-            if index as usize >= self.inner.captures.len() {
-                // `qbuf_capture` cannot requeue this buffer: it indexes
-                // `captures`/`capture_planes` by `index`, which the driver just handed
-                // us out of range (calling it would panic). Best-effort raw QBUF of the
-                // dequeued buffer itself instead, so the driver's ring does not shrink;
-                // the error below still drops the session to the FFmpeg fallback.
-                for plane in planes.iter_mut() {
-                    plane.bytesused = 0;
+                if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    return Err(V4l2DecodeError::Io(libc::EIO, "poll capture queue"));
                 }
-                // SAFETY: `buffer`/`planes` are live for VIDIOC_QBUF on this fd.
-                let _ = unsafe {
+
+                let _guard = self
+                    .inner
+                    .io_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.ledger.in_driver_count() == 0 {
+                    return Err(V4l2DecodeError::PipelineFull);
+                }
+
+                if pfd.revents & libc::POLLPRI != 0 {
+                    let check_fmt = if self.inner.source_change_subscribed {
+                        self.inner.drain_source_change_events()?
+                    } else {
+                        true
+                    };
+                    if check_fmt {
+                        self.inner.check_capture_format()?;
+                    }
+                }
+
+                if pfd.revents & libc::POLLIN == 0 {
+                    if timeout_ms == 0 {
+                        return Err(V4l2DecodeError::Timeout);
+                    }
+                    continue;
+                }
+
+                planes.fill(Plane::default());
+                let mut buffer = Buffer {
+                    buf_type: BUF_TYPE_CAPTURE_MPLANE,
+                    memory: MEMORY_MMAP,
+                    length: planes.len() as u32,
+                    ..Default::default()
+                };
+                buffer.set_planes(planes.as_mut_ptr());
+                // SAFETY: `buffer`/`planes` are live for VIDIOC_DQBUF on this fd.
+                match unsafe {
                     ioctl(
                         self.inner.fd(),
-                        VIDIOC_QBUF,
+                        VIDIOC_DQBUF,
                         &mut buffer,
-                        "VIDIOC_QBUF capture",
+                        "VIDIOC_DQBUF capture",
                     )
-                };
-                return Err(V4l2DecodeError::Io(
-                    libc::EIO,
-                    "capture buffer index out of range",
-                ));
-            }
-            if buffer.flags & 0x40 != 0 {
-                // V4L2_BUF_FLAG_ERROR: hand the buffer straight back and fail visibly.
-                let _ = state.ledger.mark_leased(index);
-                let _ = state.ledger.release(index);
-                let _ = self.inner.qbuf_capture(&mut state, index);
-                return Err(V4l2DecodeError::Io(libc::EIO, "capture buffer error flag"));
-            }
-            if state.ledger.mark_leased(index).is_err() {
-                // The buffer was DQBUF'd out of the driver but the ledger refused the
-                // lease. Only a `Free` buffer (no live lease owns it) is requeued
-                // best-effort so the driver's ring does not shrink. A `Leased` buffer is
-                // never released or requeued here: its live lease keeps owning the
-                // picture, and handing it back would let the driver overwrite a frame
-                // still on screen. Either way the failure is visible to the caller.
-                if mark_leased_failure_action(state.ledger.state(index))
-                    == MarkLeasedFailureAction::Requeue
-                {
-                    let _ = self.inner.qbuf_capture(&mut state, index);
-                }
-                return Err(V4l2DecodeError::Io(-1, "capture ledger"));
-            }
-
-            let mut lease_planes: Vec<LeasePlane> =
-                Vec::with_capacity(self.inner.captures[index as usize].export_fds.len());
-            for (plane, layout) in self.inner.captures[index as usize]
-                .export_fds
-                .iter()
-                .zip(&self.inner.captures[index as usize].layouts)
-            {
-                // SAFETY: `plane` is this session's own exported DMA-BUF fd.
-                let dup = unsafe { libc::dup(*plane) };
-                if dup < 0 {
-                    for leased in &lease_planes {
-                        // SAFETY: dup made just above for this lease.
-                        unsafe { libc::close(leased.fd) };
+                } {
+                    Ok(()) => {}
+                    Err(V4l2DecodeError::Io(code, _)) if code == libc::EAGAIN => {
+                        if timeout_ms == 0 {
+                            return Err(V4l2DecodeError::Timeout);
+                        }
+                        continue;
                     }
-                    // Requeue before returning (mirroring the error-flag path above):
-                    // the buffer was DQBUF'd out of the driver, and releasing the ledger
-                    // slot without QBUF would shrink the ring permanently.
+                    Err(error) => return Err(error),
+                }
+                let index = buffer.index;
+                if index as usize >= self.inner.captures.len() {
+                    // `qbuf_capture` cannot requeue this buffer: it indexes
+                    // `captures`/`capture_planes` by `index`, which the driver just handed
+                    // us out of range (calling it would panic). Best-effort raw QBUF of the
+                    // dequeued buffer itself instead, so the driver's ring does not shrink;
+                    // the error below still drops the session to the FFmpeg fallback.
+                    for plane in planes.iter_mut() {
+                        plane.bytesused = 0;
+                    }
+                    // SAFETY: `buffer`/`planes` are live for VIDIOC_QBUF on this fd.
+                    let _ = unsafe {
+                        ioctl(
+                            self.inner.fd(),
+                            VIDIOC_QBUF,
+                            &mut buffer,
+                            "VIDIOC_QBUF capture",
+                        )
+                    };
+                    return Err(V4l2DecodeError::Io(
+                        libc::EIO,
+                        "capture buffer index out of range",
+                    ));
+                }
+                if buffer.flags & 0x40 != 0 {
+                    // V4L2_BUF_FLAG_ERROR: hand the buffer straight back and fail visibly.
+                    let _ = state.ledger.mark_leased(index);
                     let _ = state.ledger.release(index);
                     let _ = self.inner.qbuf_capture(&mut state, index);
-                    return Err(V4l2DecodeError::Io(errno(), "dup exported fd"));
+                    return Err(V4l2DecodeError::Io(libc::EIO, "capture buffer error flag"));
                 }
-                lease_planes.push(LeasePlane {
-                    fd: dup,
-                    layout: *layout,
+                if state.ledger.mark_leased(index).is_err() {
+                    // The buffer was DQBUF'd out of the driver but the ledger refused the
+                    // lease. Only a `Free` buffer (no live lease owns it) is requeued
+                    // best-effort so the driver's ring does not shrink. A `Leased` buffer is
+                    // never released or requeued here: its live lease keeps owning the
+                    // picture, and handing it back would let the driver overwrite a frame
+                    // still on screen. Either way the failure is visible to the caller.
+                    if mark_leased_failure_action(state.ledger.state(index))
+                        == MarkLeasedFailureAction::Requeue
+                    {
+                        let _ = self.inner.qbuf_capture(&mut state, index);
+                    }
+                    return Err(V4l2DecodeError::Io(-1, "capture ledger"));
+                }
+
+                let mut lease_planes: Vec<LeasePlane> =
+                    Vec::with_capacity(self.inner.captures[index as usize].export_fds.len());
+                for ((plane_fd, base_layout), dq_plane) in self.inner.captures[index as usize]
+                    .export_fds
+                    .iter()
+                    .zip(&self.inner.captures[index as usize].layouts)
+                    .zip(&planes)
+                {
+                    let Some(layout) = lease_plane_layout(*base_layout, dq_plane.data_offset)
+                    else {
+                        for leased in &lease_planes {
+                            // SAFETY: dup made just above for this lease.
+                            unsafe { libc::close(leased.fd) };
+                        }
+                        let _ = state.ledger.release(index);
+                        let _ = self.inner.qbuf_capture(&mut state, index);
+                        return Err(V4l2DecodeError::Io(
+                            libc::EIO,
+                            "capture plane data_offset out of range",
+                        ));
+                    };
+                    // SAFETY: `plane_fd` is this session's own exported DMA-BUF fd.
+                    let dup = unsafe { libc::dup(*plane_fd) };
+                    if dup < 0 {
+                        for leased in &lease_planes {
+                            // SAFETY: dup made just above for this lease.
+                            unsafe { libc::close(leased.fd) };
+                        }
+                        // Requeue before returning (mirroring the error-flag path above):
+                        // the buffer was DQBUF'd out of the driver, and releasing the ledger
+                        // slot without QBUF would shrink the ring permanently.
+                        let _ = state.ledger.release(index);
+                        let _ = self.inner.qbuf_capture(&mut state, index);
+                        return Err(V4l2DecodeError::Io(errno(), "dup exported fd"));
+                    }
+                    lease_planes.push(LeasePlane { fd: dup, layout });
+                }
+                // The lease being handed out is this buffer's first live lease.
+                if let Some(count) = state.lease_counts.get_mut(index as usize) {
+                    *count = count.saturating_add(1);
+                }
+
+                return Ok(DecodedPicture {
+                    lease: OutputLease {
+                        inner: std::sync::Arc::clone(&self.inner),
+                        index,
+                        planes: lease_planes,
+                        generation: self.inner.generation,
+                        timestamp_us: buffer.timestamp_us(),
+                    },
                 });
             }
-            // The lease being handed out is this buffer's first live lease.
-            if let Some(count) = state.lease_counts.get_mut(index as usize) {
-                *count = count.saturating_add(1);
-            }
-
-            Ok(DecodedPicture {
-                lease: OutputLease {
-                    inner: std::sync::Arc::clone(&self.inner),
-                    index,
-                    planes: lease_planes,
-                    generation: self.inner.generation,
-                    timestamp_us: buffer.timestamp_us(),
-                },
-            })
         }
     }
 
@@ -2183,6 +2395,8 @@ mod linux {
             assert_eq!(size_of::<ExtControl>(), 20);
             assert_eq!(size_of::<ExtControls>(), 32);
             assert_eq!(size_of::<Timecode>(), 16);
+            assert_eq!(size_of::<EventSubscription>(), 32);
+            assert_eq!(size_of::<Event>(), 136);
         }
 
         #[test]
@@ -2198,6 +2412,8 @@ mod linux {
             assert_eq!(offset_of!(PixFormatMplane, num_planes), 180);
             assert_eq!(offset_of!(ExtControls, controls), 24);
             assert_eq!(offset_of!(Exportbuffer, fd), 16);
+            assert_eq!(offset_of!(Event, u), 8);
+            assert_eq!(offset_of!(Event, pending), 72);
         }
     }
 }
@@ -2736,5 +2952,86 @@ mod tests {
 
         assert!(dmabuf_descriptor(fourcc(b"YUYV"), &one, 1920, 1080, 1088).is_none());
         assert!(dmabuf_descriptor(PIX_FMT_NV12, &[], 1920, 1080, 1088).is_none());
+    }
+
+    #[test]
+    fn lease_plane_layout_propagates_dqbuf_data_offset() {
+        let base = PlaneLayout {
+            offset: 0,
+            stride: 2048,
+            size: 2048 * 1088 * 3 / 2 + 4096,
+        };
+        let shifted = lease_plane_layout(base, 4096).unwrap();
+        assert_eq!(shifted.offset, 4096);
+        assert_eq!(shifted.stride, 2048);
+        assert_eq!(shifted.size, base.size);
+        let layers = dmabuf_layers(PIX_FMT_NV12, &[shifted], 1088).unwrap();
+        assert_eq!(layers[0].offset, 4096);
+        assert_eq!(layers[1].offset, 4096 + 2048 * 1088);
+        assert_eq!(lease_plane_layout(base, base.size), None);
+    }
+
+    #[test]
+    fn video_node_enumeration_finds_high_numbered_nodes_in_numeric_order() {
+        assert_eq!(parse_video_device_index("video0"), Some(0));
+        assert_eq!(parse_video_device_index("video19"), Some(19));
+        assert_eq!(parse_video_device_index("video32"), Some(32));
+        assert_eq!(parse_video_device_index("video"), None);
+        assert_eq!(parse_video_device_index("video-1"), None);
+        assert_eq!(parse_video_device_index("media0"), None);
+
+        let unique = format!(
+            "nightjar-v4l2-probe-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "video32",
+            "video2",
+            "video19",
+            "video10",
+            "video0",
+            "media0",
+            "v4l-subdev0",
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let paths = video_device_paths_in(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<&str> = paths
+            .iter()
+            .map(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec!["video0", "video2", "video10", "video19", "video32"]
+        );
+    }
+
+    #[test]
+    fn remaining_poll_ms_tracks_deadline_across_retries() {
+        let now = std::time::Instant::now();
+        let deadline = now + std::time::Duration::from_millis(50);
+        assert_eq!(remaining_poll_ms(Some(deadline), now, 50), Some(50));
+        assert_eq!(
+            remaining_poll_ms(
+                Some(deadline),
+                now + std::time::Duration::from_millis(20),
+                50
+            ),
+            Some(30)
+        );
+        assert_eq!(remaining_poll_ms(Some(deadline), deadline, 50), None);
+        assert_eq!(remaining_poll_ms(None, now, 0), Some(0));
+        assert_eq!(remaining_poll_ms(None, now, -1), Some(-1));
     }
 }

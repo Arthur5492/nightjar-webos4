@@ -203,12 +203,68 @@ struct Engaged {
     vrr_on: bool,
 }
 
+/// Retains the previous scanned-out framebuffer and picture across a `DRM_MODE_ATOMIC_NONBLOCK`
+/// async flip until a subsequent blocking commit completes or another non-blocking commit is
+/// accepted by the kernel (proving the earlier flip finished).
+struct AsyncRetention<P> {
+    pending: bool,
+    prev_fb: u32,
+    prev_on_screen: Option<P>,
+    prev_retired: Vec<Framebuffer>,
+}
+
+impl<P> Default for AsyncRetention<P> {
+    fn default() -> Self {
+        Self {
+            pending: false,
+            prev_fb: 0,
+            prev_on_screen: None,
+            prev_retired: Vec::new(),
+        }
+    }
+}
+
+impl<P> AsyncRetention<P> {
+    fn finish_commit(
+        &mut self,
+        nonblock: bool,
+        outgoing_fb: u32,
+        retired: &mut Vec<Framebuffer>,
+    ) -> Vec<Framebuffer> {
+        let mut ready_to_remove = std::mem::take(&mut self.prev_retired);
+        if nonblock {
+            self.prev_retired = std::mem::take(retired);
+            self.prev_fb = outgoing_fb;
+            self.pending = true;
+        } else {
+            ready_to_remove.append(retired);
+            self.prev_fb = 0;
+            self.prev_on_screen = None;
+            self.pending = false;
+        }
+        ready_to_remove
+    }
+
+    fn keep(&mut self, on_screen: &mut Option<P>, picture: P) {
+        self.prev_on_screen = if self.pending { on_screen.take() } else { None };
+        *on_screen = Some(picture);
+    }
+
+    fn release_all(&mut self) -> Vec<Framebuffer> {
+        self.pending = false;
+        self.prev_fb = 0;
+        self.prev_on_screen = None;
+        std::mem::take(&mut self.prev_retired)
+    }
+}
+
 pub struct Scanout {
     card: Card,
     output: plan::Output,
     wishes: Wishes,
     async_cap: bool,
     async_failed: bool,
+    async_retention: AsyncRetention<Pending>,
     commit_times: plan::CommitTimes,
     /// What a picture's commit is made of and handed the kernel as, kept from commit to commit.
     commit_sets: Vec<(u32, u32, u64)>,
@@ -267,7 +323,7 @@ impl Scanout {
             mode.refresh_hz(),
             if async_cap { "available" } else { "unavailable" }
         );
-        Ok(Self { card, output, wishes, async_cap, async_failed: false, commit_times: plan::CommitTimes::default(), commit_sets: Vec::new(), commit_buffers: plan::AtomicBuffers::default(), canvas, overlay_renderer, canvas_dirty: None, engaged: None, off: None })
+        Ok(Self { card, output, wishes, async_cap, async_failed: false, async_retention: AsyncRetention::default(), commit_times: plan::CommitTimes::default(), commit_sets: Vec::new(), commit_buffers: plan::AtomicBuffers::default(), canvas, overlay_renderer, canvas_dirty: None, engaged: None, off: None })
     }
 
     /// The planes show the stream.
@@ -323,6 +379,7 @@ impl Scanout {
             let pool = unsafe { crate::dmabuf::FramesRef::of(export.frames()) };
             return self.engage(layout, fb, (key, generation, pool), visible, (hdr, color), viewport);
         }
+        let prev_fb = self.async_retention.prev_fb;
         let card = &self.card;
         let engaged = self.engaged.as_mut().expect("engaged");
         // A new pool (a new stream mode, a decoder made again): its surfaces are other buffers.
@@ -345,7 +402,9 @@ impl Scanout {
             let (id, rect) = (fb.id, picture_rect(&engaged.snapshot.mode, &layout, visible, viewport));
             // What the cache puts out may still be on the screen: removed after the next commit.
             let (shown, next) = (engaged.shown_fb, engaged.next_fb);
-            let out = engaged.fbs.insert(key, (fb, layout), |(fb, _)| fb.id == shown || fb.id == next);
+            let out = engaged.fbs.insert(key, (fb, layout), |(fb, _)| {
+                fb.id == shown || fb.id == next || (prev_fb != 0 && fb.id == prev_fb)
+            });
             engaged.retired.extend(out.into_iter().map(|(fb, _)| fb));
             (id, rect)
         };
@@ -487,7 +546,7 @@ impl Scanout {
     }
 
     fn commit_inner(&mut self) -> Result<(), String> {
-        let Self { card, output, wishes, engaged, async_cap, async_failed, commit_times, off, commit_sets: sets, commit_buffers, .. } = self;
+        let Self { card, output, wishes, engaged, async_cap, async_failed, async_retention, commit_times, off, commit_sets: sets, commit_buffers, .. } = self;
         if off.is_some() {
             return Ok(());
         }
@@ -534,29 +593,42 @@ impl Scanout {
         }
         let may_tear = plan::may_tear(wishes.tearing, engaged.vrr_on, wishes.tear_free);
         let tear = plan::async_flip(may_tear, *async_cap && !*async_failed, engaged.layout.video_on_primary(engaged.snapshot.planes.iter().map(|(p, _)| p)), only_fb);
-        let flags = if tear { drm::ATOMIC_PAGE_FLIP_ASYNC } else if allow_modeset { drm::ATOMIC_ALLOW_MODESET } else { 0 };
+        let flags = commit_flags(tear, allow_modeset);
         let began = std::time::Instant::now();
         let committed = match card.commit_with(commit_buffers, sets, flags) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok((flags & drm::ATOMIC_NONBLOCK) != 0),
             Err(e) if tear => {
-                eprintln!("nightjar: kms: the card refused an async flip ({e}); pictures wait for the refresh from here");
-                *async_failed = true;
-                card.commit_with(commit_buffers, sets, 0).map_err(|e| format!("the card refused a picture: {e}"))
+                match classify_async_error(&e) {
+                    AsyncFallback::TransientBusy => {}
+                    AsyncFallback::Unsupported => {
+                        eprintln!(
+                            "nightjar: kms: the card refused an async flip ({e}); pictures wait for the refresh from here"
+                        );
+                        *async_failed = true;
+                    }
+                }
+                card.commit_with(commit_buffers, sets, 0)
+                    .map(|()| false)
+                    .map_err(|e| format!("the card refused a picture: {e}"))
             }
             Err(e) => Err(format!("the card refused a commit: {e}")),
         };
-        if let Err(why) = committed {
-            if let Some(blob) = pending_hdr_blob {
-                card.destroy_blob(blob);
+        let used_nonblock = match committed {
+            Ok(nonblock) => nonblock,
+            Err(why) => {
+                if let Some(blob) = pending_hdr_blob {
+                    card.destroy_blob(blob);
+                }
+                return Err(why);
             }
-            return Err(why);
-        }
+        };
         commit_times.add(began.elapsed());
         if engaged.props_dirty
             && let Some(old) = atomic::retire_hdr_blob(&mut engaged.hdr_blob, pending_hdr_blob)
         {
             card.destroy_blob(old);
         }
+        let outgoing_fb = engaged.shown_fb;
         engaged.shown_fb = engaged.next_fb;
         engaged.shown_rect = Some(engaged.rect);
         engaged.props_dirty = false;
@@ -566,8 +638,8 @@ impl Scanout {
             }
             engaged.overlay.shown = show;
         }
-        // The old pool's framebuffers are off the screen now.
-        for fb in engaged.retired.drain(..) {
+        // Framebuffers retired by a non-blocking flip stay intact until the flip completes.
+        for fb in async_retention.finish_commit(used_nonblock, outgoing_fb, &mut engaged.retired) {
             card.remove_fb(fb);
         }
         Ok(())
@@ -576,7 +648,7 @@ impl Scanout {
     /// The picture just committed stays out of the decoder's pool until another replaces it.
     pub fn keep(&mut self, picture: Pending) {
         if let Some(engaged) = self.engaged.as_mut() {
-            engaged.on_screen = Some(picture);
+            self.async_retention.keep(&mut engaged.on_screen, picture);
         }
     }
 
@@ -628,7 +700,34 @@ impl Scanout {
         eprintln!("nightjar: kms: {} framebuffers made for {} pictures", engaged.fbs_made, engaged.fbs_made + engaged.fbs_reused);
         // Off the screen now: the decoder may have its surface back.
         engaged.on_screen = None;
+        for fb in self.async_retention.release_all() {
+            self.card.remove_fb(fb);
+        }
         Self::release(&self.card, engaged);
+    }
+}
+
+fn commit_flags(tear: bool, allow_modeset: bool) -> u32 {
+    if tear {
+        drm::ATOMIC_NONBLOCK | drm::ATOMIC_PAGE_FLIP_ASYNC
+    } else if allow_modeset {
+        drm::ATOMIC_ALLOW_MODESET
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsyncFallback {
+    TransientBusy,
+    Unsupported,
+}
+
+fn classify_async_error(error: &std::io::Error) -> AsyncFallback {
+    if error.raw_os_error() == Some(libc::EBUSY) {
+        AsyncFallback::TransientBusy
+    } else {
+        AsyncFallback::Unsupported
     }
 }
 

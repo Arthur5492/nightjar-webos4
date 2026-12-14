@@ -81,6 +81,7 @@ use std::ffi::CStr;
 use std::fmt;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
 use vk::native::{
@@ -95,16 +96,17 @@ use vk::native::{
 
 use super::types::{Av1FrameInfo, Av1FrameType, Av1PictureInfo, Av1SeqParams};
 use super::vk_decode::{
-    DECODE_RING_DEPTH, DecodeRingSlot, DecodedPicture, DeviceGuard, DeviceOwnership, FreeList,
-    OpenSource, OutputLease, OutputMode, PictureSlot, Probe, RingTracker, SemaphoreGuard,
-    SessionOpenGuard, SessionOpenParts, SharedDevice, SlotPool, ValidationDiagnostic,
-    VkDecodeError, WAIT, align_up_usize, begin_reference_slots, color_range, copy_queue_family,
-    describe_component_mapping, destroy_instance_with_validation, dpb_format_features_ok,
-    dpb_slot_cap, find_memory_type, format_optimal_features, layered_dpb_required,
-    make_bitstream_buffer, make_decode_ring, next_session_generation, output_format_features_ok,
-    output_image_count, output_usage_with_storage, plane0_bytes_per_sample, plane0_staging_format,
-    probe_device_general, probe_formats_for_profile, query_output_sharing_families,
-    readback_post_copy_barrier, readback_pre_copy_barrier, vk_validation_extension_listed,
+    BitstreamSink, DECODE_RING_DEPTH, DecodeRingSlot, DecodedPicture, DeviceGuard, DeviceOwnership,
+    FreeList, MappedSlice, OpenSource, OutputLease, OutputMode, PictureSlot, Probe, RingTracker,
+    SemaphoreGuard, SessionOpenGuard, SessionOpenParts, SharedDevice, SlotPool,
+    ValidationDiagnostic, VkDecodeError, WAIT, align_up_usize, begin_reference_slots, color_range,
+    copy_queue_family, describe_component_mapping, destroy_instance_with_validation,
+    dpb_format_features_ok, dpb_slot_cap, find_memory_type, format_optimal_features,
+    layered_dpb_required, make_bitstream_buffer, make_decode_ring, next_session_generation,
+    output_format_features_ok, output_image_count, output_usage_with_storage,
+    padded_bitstream_size, plane0_bytes_per_sample, plane0_staging_format, probe_device_general,
+    probe_formats_for_profile, query_output_sharing_families, readback_post_copy_barrier,
+    readback_pre_copy_barrier, vk_validation_extension_listed,
 };
 
 /// Device extensions an owned AV1 session is created with.
@@ -1138,20 +1140,41 @@ struct PackedAv1 {
     frame_header_offset: u32,
 }
 
-fn pack_av1_bitstream(au: &[u8], info: &Av1PictureInfo, out: &mut Vec<u8>) -> Result<PackedAv1> {
+/// Total byte length `pack_av1_bitstream` will append while bounds-checking OBU ranges.
+fn av1_packed_len(au: &[u8], info: &Av1PictureInfo) -> Option<usize> {
+    let header_range = &info.frame.header_obu_range;
+    let mut total = au.get(header_range.clone())?.len();
+    let embedded = info.tile_groups.len() == 1
+        && info.tile_groups[0].obu_range.start >= header_range.start
+        && info.tile_groups[0].obu_range.end <= header_range.end;
+    if !embedded {
+        for group in &info.tile_groups {
+            total = total.checked_add(au.get(group.obu_range.clone())?.len())?;
+        }
+    }
+    Some(total)
+}
+
+fn pack_av1_bitstream(
+    au: &[u8],
+    info: &Av1PictureInfo,
+    out: &mut impl BitstreamSink,
+) -> Result<PackedAv1> {
     let header_range = info.frame.header_obu_range.clone();
     let header_bytes = au
         .get(header_range.clone())
         .ok_or(VkAv1DecodeError::Overflow)?;
-    let frame_header_offset = u32::try_from(out.len()).map_err(|_| VkAv1DecodeError::Overflow)?;
-    out.extend_from_slice(header_bytes);
+    let frame_header_offset =
+        u32::try_from(out.byte_len()).map_err(|_| VkAv1DecodeError::Overflow)?;
+    out.append(header_bytes).ok_or(VkAv1DecodeError::Overflow)?;
     // Frame-OBU form: the single tile group's range sits inside the header
     // OBU, so nothing more is packed â€” tile offsets address the OBU itself.
     let embedded = info.tile_groups.len() == 1
         && info.tile_groups[0].obu_range.start >= header_range.start
         && info.tile_groups[0].obu_range.end <= header_range.end;
-    let mut tile_offsets = Vec::new();
-    let mut tile_sizes = Vec::new();
+    let tile_count: usize = info.tile_groups.iter().map(|group| group.tiles.len()).sum();
+    let mut tile_offsets = Vec::with_capacity(tile_count);
+    let mut tile_sizes = Vec::with_capacity(tile_count);
     let mut expect_index: u32 = 0;
     for group in &info.tile_groups {
         // Where this group's bytes sit in the packed buffer and in the AU:
@@ -1160,11 +1183,12 @@ fn pack_av1_bitstream(au: &[u8], info: &Av1PictureInfo, out: &mut Vec<u8>) -> Re
         let (packed_base, au_base) = if embedded {
             (frame_header_offset as usize, header_range.start)
         } else {
-            let base = out.len();
-            out.extend_from_slice(
+            let base = out.byte_len();
+            out.append(
                 au.get(group.obu_range.clone())
                     .ok_or(VkAv1DecodeError::Overflow)?,
-            );
+            )
+            .ok_or(VkAv1DecodeError::Overflow)?;
             (base, group.obu_range.start)
         };
         for tile in &group.tiles {
@@ -1429,8 +1453,9 @@ pub struct Session {
     commands: vk::CommandBuffer,
     copy_pool: vk::CommandPool,
     copy_commands: vk::CommandBuffer,
-    /// The auxiliary path's fence (see `commands`).
+    /// The auxiliary path's fence (see `commands`), plus whether a submit on it is in flight.
     fence: vk::Fence,
+    fence_in_flight: AtomicBool,
     /// The fully-async decode ring (see the H.264 session's).
     ring: Vec<DecodeRingSlot>,
     /// In-flight accounting for `ring` (see `vk_decode::RingTracker`).
@@ -2346,6 +2371,7 @@ impl Session {
                 copy_pool,
                 copy_commands,
                 fence,
+                fence_in_flight: AtomicBool::new(false),
                 ring: Vec::new(),
                 tracker: RingTracker::new(),
                 dpb_images: Vec::new(),
@@ -2631,9 +2657,7 @@ impl Session {
                 self.device.end_command_buffer(commands)?;
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-                self.device.reset_fences(&[self.fence])?;
-                self.submit2(self.queue, &[submit], self.fence)?;
-                self.wait_fence()?;
+                self.submit_sync_fence(self.queue, submit)?;
             }
             Ok(())
         }
@@ -2875,30 +2899,39 @@ impl Session {
         }
         check_picture_submittable(info, au.len())?;
         let std_picture = OwnedStdAv1Picture::build(info)?;
-        // Pack the header/tile data into the staging buffer and copy it out.
-        let mut packed: Vec<u8> = Vec::with_capacity(self.bitstream_capacity.min(1 << 20));
-        let packed_pic = pack_av1_bitstream(au, info, &mut packed)?;
-        let alignment = self.min_bitstream_size_alignment;
-        let padded = packed.len().div_ceil(alignment as usize) * alignment as usize;
-        if padded > self.bitstream_capacity {
-            return unsupported(format!(
-                "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
-                self.bitstream_capacity
-            ));
-        }
+        // Validate packed + aligned bitstream size before claiming a ring slot, then pack
+        // directly into host-visible staging memory with no intermediate heap allocation.
+        let packed_len = av1_packed_len(au, info).ok_or(VkAv1DecodeError::Overflow)?;
+        let padded = match padded_bitstream_size(
+            packed_len,
+            self.min_bitstream_size_alignment,
+            self.bitstream_capacity,
+        ) {
+            Some(Ok(padded)) => padded,
+            Some(Err(padded)) => {
+                return unsupported(format!(
+                    "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
+                    self.bitstream_capacity
+                ));
+            }
+            None => return Err(VkAv1DecodeError::Overflow),
+        };
         // Claim the next ring slot before touching its bitstream buffer (see
         // the H.264 session): poll, and bounded-wait only at ring wrap.
         let ring_slot = self.begin_decode_submit()?;
-        // SAFETY: the staging buffer is ours, host-visible and coherent, and
-        // this call is the only writer; the copy finishes before the submit
-        // below. Its slot's previous submit confirmed above.
-        unsafe {
-            let mapped = self.ring[ring_slot].bitstream_mapped;
-            ptr::copy_nonoverlapping(packed.as_ptr(), mapped, packed.len());
-            if padded > packed.len() {
-                ptr::write_bytes(mapped.add(packed.len()), 0, padded - packed.len());
-            }
-        }
+        let packed_pic = {
+            // SAFETY: the staging buffer is `self.bitstream_capacity` bytes of host-visible,
+            // coherent memory; `begin_decode_submit` above proved no GPU work reads this slot.
+            let mut mapped = unsafe {
+                MappedSlice::new(
+                    self.ring[ring_slot].bitstream_mapped,
+                    self.bitstream_capacity,
+                )
+            };
+            let pic = pack_av1_bitstream(au, info, &mut mapped)?;
+            mapped.zero_pad(padded);
+            pic
+        };
         if self.mode != OutputMode::Distinct {
             return unsupported(
                 "coincident DPB output cannot be leased; distinct output images are required",
@@ -3217,9 +3250,7 @@ impl Session {
             if signal.is_some() {
                 submit = submit.signal_semaphore_infos(&signals);
             }
-            device.reset_fences(&[self.fence])?;
-            self.submit2(queue, &[submit], self.fence)?;
-            self.wait_fence()
+            self.submit_sync_fence(queue, submit)
         }
     }
 
@@ -3344,9 +3375,7 @@ impl Session {
             self.device.end_command_buffer(commands)?;
             let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
             let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-            self.device.reset_fences(&[self.fence])?;
-            self.submit2(self.queue, &[submit], self.fence)?;
-            self.wait_fence()?;
+            self.submit_sync_fence(self.queue, submit)?;
             Ok(())
         }
     }
@@ -3486,6 +3515,23 @@ impl Session {
         }
     }
 
+    /// Resets `self.fence`, submits `submit` on `queue`, tracks in-flight status, and waits
+    /// on completion so `Drop` never blocks on an unsubmitted fence.
+    unsafe fn submit_sync_fence(
+        &self,
+        queue: vk::Queue,
+        submit: vk::SubmitInfo2<'_>,
+    ) -> Result<()> {
+        // SAFETY: Caller guarantees `queue` and `submit` are valid on `self.device`.
+        unsafe {
+            self.device.reset_fences(&[self.fence])?;
+            self.fence_in_flight.store(false, Ordering::Release);
+            self.submit2(queue, &[submit], self.fence)?;
+            self.fence_in_flight.store(true, Ordering::Release);
+            self.wait_fence()
+        }
+    }
+
     /// Waits for the submission fence (per-submit completion).
     fn wait_fence(&self) -> Result<()> {
         // SAFETY: plain Vulkan call on this session's fence.
@@ -3494,7 +3540,10 @@ impl Session {
                 .device
                 .wait_for_fences(&[self.fence], true, WAIT.as_nanos() as u64)
             {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    self.fence_in_flight.store(false, Ordering::Release);
+                    Ok(())
+                }
                 Err(vk::Result::TIMEOUT) => Err(VkAv1DecodeError::FenceTimeout),
                 Err(e) => Err(VkAv1DecodeError::Vulkan(e)),
             }
@@ -3662,9 +3711,7 @@ impl Session {
                 device.end_command_buffer(commands)?;
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-                device.reset_fences(&[self.fence])?;
-                self.submit2(queue, &[submit], self.fence)?;
-                self.wait_fence()
+                self.submit_sync_fence(queue, submit)
             };
             let copy = vk::ImageCopy {
                 src_subresource: vk::ImageSubresourceLayers {
@@ -3763,15 +3810,13 @@ impl Drop for Session {
         // SAFETY: every handle below was made by this session and is freed
         // exactly once, in reverse creation order (the HEVC session's Drop,
         // adapted).
-        let _ = self.wait_timeline(self.signalled);
-        let _ = self.wait_fence();
-        for slot in &self.ring {
-            // SAFETY: plain Vulkan call on this session's ring fence.
-            let _ = unsafe {
-                self.device
-                    .wait_for_fences(&[slot.fence], true, WAIT.as_nanos() as u64)
-            };
+        if RingTracker::drop_should_wait_timeline(self.signalled) {
+            let _ = self.wait_timeline(self.signalled);
         }
+        if self.fence_in_flight.load(Ordering::Acquire) {
+            let _ = self.wait_fence();
+        }
+        let _ = self.drain_ring();
         unsafe {
             // Ring slots (see the H.264 session's Drop).
             let ring_commands: Vec<vk::CommandBuffer> =
@@ -7838,5 +7883,28 @@ mod tests {
             }
         }
         (hashes.len() == count).then_some(hashes)
+    }
+
+    #[test]
+    fn mapped_slice_packs_av1_bitstream_with_tail_padding() {
+        let (au, info) = first_picture();
+        let mut expected = Vec::new();
+        let expected_pic = pack_av1_bitstream(&au, &info, &mut expected).unwrap();
+        let packed_len = av1_packed_len(&au, &info).expect("av1_packed_len succeeds");
+        assert_eq!(packed_len, expected.len());
+        let padded = padded_bitstream_size(packed_len, 256, packed_len + 512)
+            .unwrap()
+            .unwrap();
+        let mut staging = vec![0xCCu8; padded + 12];
+        // SAFETY: `staging` owns writable bytes covering `padded + 12`.
+        let mut mapped = unsafe { MappedSlice::new(staging.as_mut_ptr(), padded) };
+        let pic = pack_av1_bitstream(&au, &info, &mut mapped).unwrap();
+        mapped.zero_pad(padded);
+        assert_eq!(pic.frame_header_offset, expected_pic.frame_header_offset);
+        assert_eq!(pic.tile_offsets, expected_pic.tile_offsets);
+        assert_eq!(pic.tile_sizes, expected_pic.tile_sizes);
+        assert_eq!(&staging[..expected.len()], &expected[..]);
+        assert!(staging[expected.len()..padded].iter().all(|&b| b == 0));
+        assert!(staging[padded..].iter().all(|&b| b == 0xCC));
     }
 }

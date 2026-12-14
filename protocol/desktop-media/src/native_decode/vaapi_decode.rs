@@ -3348,7 +3348,8 @@ mod linux {
             let pic = build_h264_picture_params(info, curr, &refs)?;
             let iq = build_h264_iq_matrix(info)?;
             let inner = &self.inner;
-            let mut slice_buffers: Vec<(VaSliceParamsH264, Vec<u8>)> = Vec::new();
+            let mut slice_buffers: Vec<(VaSliceParamsH264, &[u8])> =
+                Vec::with_capacity(info.slices.len());
             for (index, slice) in info.slices.iter().enumerate() {
                 let (span_start, code_len) =
                     slice_data_span_in(au, slice.nal_range.start, slice.nal_range.end).ok_or(
@@ -3363,20 +3364,20 @@ mod linux {
                     code_len as u32,
                     (data.len() - code_len) as u32,
                 )?;
-                slice_buffers.push((slice_params, data.to_vec()));
+                slice_buffers.push((slice_params, data));
             }
-            let mut specs: Vec<(u32, *mut c_void, usize)> = vec![
-                (
-                    VA_PICTURE_PARAMETER_BUFFER_TYPE,
-                    &pic as *const VaPictureParamsH264 as *mut c_void,
-                    std::mem::size_of::<VaPictureParamsH264>(),
-                ),
-                (
-                    VA_IQ_MATRIX_BUFFER_TYPE,
-                    &iq as *const VaIqMatrixH264 as *mut c_void,
-                    std::mem::size_of::<VaIqMatrixH264>(),
-                ),
-            ];
+            let mut specs: Vec<(u32, *mut c_void, usize)> =
+                Vec::with_capacity(2 + slice_buffers.len() * 2);
+            specs.push((
+                VA_PICTURE_PARAMETER_BUFFER_TYPE,
+                &pic as *const VaPictureParamsH264 as *mut c_void,
+                std::mem::size_of::<VaPictureParamsH264>(),
+            ));
+            specs.push((
+                VA_IQ_MATRIX_BUFFER_TYPE,
+                &iq as *const VaIqMatrixH264 as *mut c_void,
+                std::mem::size_of::<VaIqMatrixH264>(),
+            ));
             for (slice_params, data) in &slice_buffers {
                 specs.push((
                     VA_SLICE_PARAMETER_BUFFER_TYPE,
@@ -3434,7 +3435,8 @@ mod linux {
                 None
             };
             let inner = &self.inner;
-            let mut slice_buffers: Vec<(VaSliceParamsHevc, Vec<u8>)> = Vec::new();
+            let mut slice_buffers: Vec<(VaSliceParamsHevc, &[u8])> =
+                Vec::with_capacity(info.slices.len());
             for (index, slice) in info.slices.iter().enumerate() {
                 let (span_start, code_len) =
                     slice_data_span_in(au, slice.nal_range.start, slice.nal_range.end).ok_or(
@@ -3449,13 +3451,15 @@ mod linux {
                     code_len as u32,
                     (data.len() - code_len) as u32,
                 )?;
-                slice_buffers.push((slice_params, data.to_vec()));
+                slice_buffers.push((slice_params, data));
             }
-            let mut specs: Vec<(u32, *mut c_void, usize)> = vec![(
+            let mut specs: Vec<(u32, *mut c_void, usize)> =
+                Vec::with_capacity(3 + slice_buffers.len() * 2);
+            specs.push((
                 VA_PICTURE_PARAMETER_BUFFER_TYPE,
                 &pic as *const VaPictureParamsHevc as *mut c_void,
                 std::mem::size_of::<VaPictureParamsHevc>(),
-            )];
+            ));
             if let Some(iq) = &iq {
                 specs.push((
                     VA_IQ_MATRIX_BUFFER_TYPE,
@@ -4890,6 +4894,7 @@ mod linux_gpu_tests {
             pub begin_picture_calls: usize,
             pub end_picture_calls: usize,
             pub terminate_calls: usize,
+            pub slice_data_ptrs: Vec<usize>,
             pub events: Vec<&'static str>,
             next_id: u32,
         }
@@ -4924,6 +4929,7 @@ mod linux_gpu_tests {
                     begin_picture_calls: s.begin_picture_calls,
                     end_picture_calls: s.end_picture_calls,
                     terminate_calls: s.terminate_calls,
+                    slice_data_ptrs: s.slice_data_ptrs.clone(),
                     events: s.events.clone(),
                     next_id: s.next_id,
                 }
@@ -5117,12 +5123,15 @@ mod linux_gpu_tests {
         unsafe extern "C" fn create_buffer(
             _display: *mut c_void,
             _context: u32,
-            _kind: u32,
+            kind: u32,
             _size: c_uint,
             _num: c_uint,
-            _data: *mut c_void,
+            data: *mut c_void,
             buf: *mut u32,
         ) -> c_int {
+            if kind == super::super::VA_SLICE_DATA_BUFFER_TYPE {
+                STATE.with(|cell| cell.borrow_mut().slice_data_ptrs.push(data as usize));
+            }
             let id = next_id();
             unsafe { *buf = id };
             0
@@ -5319,5 +5328,28 @@ mod linux_gpu_tests {
             "vaEndPicture must run before vaDestroyBuffer: {:?}",
             st.events
         );
+    }
+
+    #[test]
+    fn decode_passes_borrowed_slice_pointers_without_heap_copy() {
+        let (params, au, info) = mock_h264_session_params();
+        let dummy_display = 0x1234usize as *mut std::ffi::c_void;
+        mock_va::reset(|_| {});
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let session =
+            VaapiSession::open_with_vtable(&mock_va::VTABLE, dummy_display, file, "mock", params)
+                .unwrap();
+
+        let _pic = session.decode_h264(&au, &info).unwrap();
+        let st = mock_va::snapshot();
+        assert!(!st.slice_data_ptrs.is_empty());
+        let start = au.as_ptr() as usize;
+        let end = start + au.len();
+        for ptr in st.slice_data_ptrs {
+            assert!(
+                (start..end).contains(&ptr),
+                "slice data pointer {ptr:#x} should borrow directly from au [{start:#x}..{end:#x})"
+            );
+        }
     }
 }
