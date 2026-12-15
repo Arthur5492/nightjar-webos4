@@ -64,6 +64,7 @@ import com.limelight.preferences.EmulatedControllerPolicy;
 import com.limelight.preferences.HdrFormatChoice;
 import com.limelight.preferences.ControllersChoice;
 import com.limelight.preferences.GlPreferences;
+import com.limelight.preferences.AppStreamSettings;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.preferences.StreamLayers;
 import com.limelight.preferences.StreamScreen;
@@ -139,11 +140,18 @@ final class GameStreamUiSetup {
             try { startNetwork = StreamLayers.Network.valueOf(seenNetwork); }
             catch (IllegalArgumentException ignored) {}
         }
+        game.appName = game.getIntent().getStringExtra(Game.EXTRA_APP_NAME);
+        int appId = game.getIntent().getIntExtra(Game.EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID);
+        boolean appSupportsHdr = game.getIntent().getBooleanExtra(Game.EXTRA_APP_HDR, false);
+        game.app = new NvApp(game.appName != null ? game.appName : "app", appId, appSupportsHdr);
+        game.app.setAppUuid(game.getIntent().getStringExtra(Game.EXTRA_APP_UUID));
+        game.app.setMonitorResume(game.getIntent().getBooleanExtra(Game.EXTRA_MONITOR_RESUME, false));
+        game.app.setSmallStreamInputOnly(game.getIntent().getBooleanExtra(Game.EXTRA_SMALL_STREAM_INPUT_ONLY, false));
+        HostCapabilities cachedCaps = HostCapabilityCache.load(game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID));
+        game.app.setHostCapabilities(cachedCaps);
         game.prefConfig = PreferenceConfiguration.readPreferences(
-                game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID),
-                HostCapabilityCache.load(game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID)),
-                game.getIntent().getStringExtra(Game.EXTRA_APP_UUID),
-                game.getIntent().getIntExtra(Game.EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID), startNetwork,
+                game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID), cachedCaps,
+                AppStreamSettings.profileUuid(game.app), AppStreamSettings.profileId(game.app), startNetwork,
                 startNetwork == null ? null : StreamScreen.from(game.getIntent()));
         if (DualScreen.isSecond(game.getIntent())) {
             DualScreen.configureSecond(game.prefConfig, game.getWindowManager().getDefaultDisplay());
@@ -251,22 +259,13 @@ final class GameStreamUiSetup {
             game.messages.alert(R.string.conn_metered, Toast.LENGTH_LONG);
         }
 
-        game.appName = game.getIntent().getStringExtra(Game.EXTRA_APP_NAME);
         game.pcName = game.getIntent().getStringExtra(Game.EXTRA_PC_NAME);
         String host = game.getIntent().getStringExtra(Game.EXTRA_HOST);
         int port = game.getIntent().getIntExtra(Game.EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
         int httpsPort = game.getIntent().getIntExtra(Game.EXTRA_HTTPS_PORT, 0);
-        int appId = game.getIntent().getIntExtra(Game.EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID);
         String uniqueId = game.getIntent().getStringExtra(Game.EXTRA_UNIQUEID);
-        boolean appSupportsHdr = game.getIntent().getBooleanExtra(Game.EXTRA_APP_HDR, false);
         byte[] derCertData = game.getIntent().getByteArrayExtra(Game.EXTRA_SERVER_CERT);
 
-        game.app = new NvApp(game.appName != null ? game.appName : "app", appId, appSupportsHdr);
-        game.app.setAppUuid(game.getIntent().getStringExtra(Game.EXTRA_APP_UUID));
-        game.app.setMonitorResume(game.getIntent().getBooleanExtra(Game.EXTRA_MONITOR_RESUME, false));
-        game.app.setSmallStreamInputOnly(game.getIntent().getBooleanExtra(Game.EXTRA_SMALL_STREAM_INPUT_ONLY, false));
-        HostCapabilities cachedCaps = HostCapabilityCache.load(game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID));
-        game.app.setHostCapabilities(cachedCaps);
         boolean mediaStream = game.app.getRole() != NvApp.Role.INPUT_ONLY && !game.app.isControlAction();
         game.videoOutput.startInWindowShape(cachedCaps, mediaStream);
 

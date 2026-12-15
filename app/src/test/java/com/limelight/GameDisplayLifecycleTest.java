@@ -225,10 +225,15 @@ public class GameDisplayLifecycleTest {
 
     @Test public void displayDismissedBeforeConnectionSetupCannotStartAReplacementStream() {
         RecordingGame game = Robolectric.buildActivity(RecordingGame.class).get();
-        game.setIntent(new Intent().putExtra(OUTPUT_DISPLAY, 5));
+        Intent intent = new Intent().putExtra(OUTPUT_DISPLAY, 5);
+        com.limelight.preferences.StreamScreen.putForOutputDisplay(game, null, intent);
+        intent.putExtra("StreamScreen", "external:Xiaomi TV").putExtra("StreamScreenName", "Xiaomi TV");
+        game.setIntent(intent);
         ReflectionHelpers.setField(game, "foreground", true);
         ReflectionHelpers.callInstanceMethod(game.videoOutput, "returnVideoToDevice");
         assertFalse(game.getIntent().hasExtra(OUTPUT_DISPLAY));
+        assertEquals(com.limelight.preferences.StreamScreen.BUILT_IN,
+                com.limelight.preferences.StreamScreen.from(game.getIntent()).id);
         assertEquals(Arrays.asList("finish"), game.events);
         assertNull(org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
     }

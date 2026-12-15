@@ -665,6 +665,7 @@ public class HostStreamSettings extends NightjarActivity {
             row(stream, "pacing", R.string.title_frame_pacing, this::showPacing);
             row(stream, "yuv444", R.string.title_sharp_color, () -> showSwitch("yuv444", R.string.title_sharp_color));
             row(stream, "full_range", R.string.title_full_range, () -> showSwitch("full_range", R.string.title_full_range));
+            row(stream, "vulkan_render", R.string.title_vulkan_render, () -> showSwitch("vulkan_render", R.string.title_vulkan_render));
             if (activity.showsEnhancement(HostCapabilities.RTX_HDR)) {
                 row(stream, "rtx_hdr", R.string.title_rtx_hdr, () -> showEnhancement(HostStreamProfile.Field.RTX_HDR, R.string.title_rtx_hdr));
             }
@@ -704,6 +705,8 @@ public class HostStreamSettings extends NightjarActivity {
             PreferenceCategory audio = category(screen, R.string.settings_section_audio);
             row(audio, "host_audio", R.string.title_checkbox_host_audio,
                     () -> showSwitch("host_audio", R.string.title_checkbox_host_audio));
+            row(audio, "mute_audio", R.string.title_checkbox_mute_audio,
+                    () -> showSwitch("mute_audio", R.string.title_checkbox_mute_audio));
             PreferenceCategory controller = category(screen, R.string.settings_section_controller);
             row(controller, "emulated_controller", R.string.title_list_emulated_controller, this::showEmulatedController);
             if (pc) {

@@ -3,6 +3,8 @@ package com.limelight.preferences;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import com.limelight.nvstream.http.NvApp;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -15,6 +17,15 @@ public final class AppStreamSettings {
     private static final String PREFERENCES = "AppStreamSettings";
 
     private AppStreamSettings() {}
+
+    /** Monitor and Resume share one local profile. Never write it under the generic Resume tile ID. */
+    public static String profileUuid(NvApp app) {
+        return app.getRole() == NvApp.Role.REMOTE_MONITOR ? "role:remote-monitor" : app.getAppUuid();
+    }
+
+    public static int profileId(NvApp app) {
+        return app.getRole() == NvApp.Role.REMOTE_MONITOR ? 0 : app.getAppId();
+    }
 
     static List<String> keys(String pcUuid, String appUuid, int appId) {
         List<String> keys = new ArrayList<>();

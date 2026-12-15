@@ -124,11 +124,20 @@ final class HostStreamProfileSummary {
                 summary(activity, HostStreamProfile.Field.UPSCALING, own.upscalingMode != null, upscalingText(activity, config)));
         fragment.findPreference("sharpness").setSummary(summary(activity, HostStreamProfile.Field.SHARPNESS,
                 own.upscalingSharpness != null, activity.getString(R.string.upscaling_sharpness_value, config.upscalingSharpness)));
-        fragment.findPreference("sharpness").setEnabled(config.upscalingMode == UpscalingPolicy.Mode.FSR1 ||
-                config.upscalingMode == UpscalingPolicy.Mode.SGSR1);
+        boolean vulkanDisablesUpscaling = config.vulkanRender
+                && config.videoFormat != PreferenceConfiguration.FormatOption.FORCE_PYROWAVE;
+        fragment.findPreference("sharpness").setEnabled(!vulkanDisablesUpscaling
+                && (config.upscalingMode == UpscalingPolicy.Mode.FSR1 ||
+                    config.upscalingMode == UpscalingPolicy.Mode.SGSR1));
         for (String key : new String[] {"hdr", "yuv444", "full_range"}) {
             fragment.findPreference(key).setSummary(summary(activity, switchField(key),
                     switchOverride(activity, key) != null, switchText(activity, key, switchValue(config, key))));
+        }
+        Preference vulkanRender = fragment.findPreference("vulkan_render");
+        if (vulkanRender != null) {
+            vulkanRender.setSummary(summary(activity, HostStreamProfile.Field.VULKAN_RENDER,
+                    own.vulkanRender != null, onOff(activity, config.vulkanRender))
+                    + "\n" + activity.getString(R.string.summary_vulkan_render));
         }
         Preference hdrFormat = fragment.findPreference("hdr_format");
         if (hdrFormat != null) {
@@ -188,6 +197,12 @@ final class HostStreamProfileSummary {
         fragment.findPreference("reset").setSummary(own.isEmpty() ?
                 activity.getString(pc ? R.string.host_profile_status_global : R.string.layers_status_empty) :
                 activity.getString(pc ? R.string.host_profile_status_custom : R.string.layers_status_custom));
+        Preference muteAudio = fragment.findPreference("mute_audio");
+        if (muteAudio != null) {
+            muteAudio.setSummary(summary(activity, HostStreamProfile.Field.MUTE_AUDIO,
+                    own.muteAudio != null, onOff(activity, config.muteAudio))
+                    + "\n" + activity.getString(R.string.summary_checkbox_mute_audio));
+        }
         Preference hostAudio = fragment.findPreference("host_audio");
         if (hostAudio != null) {
             hostAudio.setSummary(summary(activity, HostStreamProfile.Field.PLAY_HOST_AUDIO,
@@ -264,6 +279,8 @@ final class HostStreamProfileSummary {
             case "virtual": return HostStreamProfile.Field.VIRTUAL_DISPLAY;
             case "yuv444": return HostStreamProfile.Field.YUV444;
             case "host_audio": return HostStreamProfile.Field.PLAY_HOST_AUDIO;
+            case "mute_audio": return HostStreamProfile.Field.MUTE_AUDIO;
+            case "vulkan_render": return HostStreamProfile.Field.VULKAN_RENDER;
             default: return HostStreamProfile.Field.FULL_RANGE;
         }
     }
@@ -290,8 +307,11 @@ final class HostStreamProfileSummary {
     static String upscalingText(HostStreamSettings activity, PreferenceConfiguration config) {
         String upscaling = activity.getResources().getStringArray(R.array.upscaling_names)[config.upscalingMode.ordinal()];
         if (config.upscalingMode != UpscalingPolicy.Mode.OFF) {
-            if (config.enableHdr) upscaling += "\n" + activity.getString(R.string.upscaling_hdr);
-            else if (config.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE) {
+            if (config.vulkanRender && config.videoFormat != PreferenceConfiguration.FormatOption.FORCE_PYROWAVE) {
+                upscaling += "\n" + activity.getString(R.string.vulkan_overrides_upscaling);
+            } else if (config.enableHdr) {
+                upscaling += "\n" + activity.getString(R.string.upscaling_hdr);
+            } else if (config.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE) {
                 upscaling += "\n" + activity.getString(R.string.upscaling_pyrowave);
             }
         }
@@ -304,6 +324,8 @@ final class HostStreamProfileSummary {
             case "virtual": return config.virtualDisplay;
             case "yuv444": return config.enableYuv444;
             case "host_audio": return config.playHostAudio;
+            case "mute_audio": return config.muteAudio;
+            case "vulkan_render": return config.vulkanRender;
             default: return config.fullRange;
         }
     }
@@ -315,6 +337,8 @@ final class HostStreamProfileSummary {
             case "virtual": return own.virtualDisplay;
             case "yuv444": return own.yuv444;
             case "host_audio": return own.playHostAudio;
+            case "mute_audio": return own.muteAudio;
+            case "vulkan_render": return own.vulkanRender;
             default: return own.fullRange;
         }
     }
@@ -326,6 +350,8 @@ final class HostStreamProfileSummary {
             case "virtual": own.virtualDisplay = value; break;
             case "yuv444": own.yuv444 = value; break;
             case "host_audio": own.playHostAudio = value; break;
+            case "mute_audio": own.muteAudio = value; break;
+            case "vulkan_render": own.vulkanRender = value; break;
             default: own.fullRange = value; break;
         }
     }

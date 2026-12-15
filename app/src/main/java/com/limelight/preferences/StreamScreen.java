@@ -54,6 +54,42 @@ public final class StreamScreen {
         intent.putExtra(EXTRA_ID, id).putExtra(EXTRA_NAME, name);
     }
 
+    /** Clears any stored screen from a stream's intent. */
+    public static void clearFrom(Intent intent) {
+        intent.removeExtra(EXTRA_ID);
+        intent.removeExtra(EXTRA_NAME);
+    }
+
+    /**
+     * Updates a stream intent's screen when switching video output or undocking ({@code display == null} or the
+     * default display targets the device's built-in screen; an external display targets its named screen).
+     */
+    public static void putForOutputDisplay(Context context, Display display, Intent intent) {
+        StreamScreen screen = display == null || display.getDisplayId() == Display.DEFAULT_DISPLAY
+                ? builtInOf(context)
+                : external(display.getName());
+        if (screen != null) {
+            screen.putInto(intent);
+        } else {
+            clearFrom(intent);
+        }
+    }
+
+    /** The device's built-in screen (panel-specific on hinge-sensor foldables, generic {@link #BUILT_IN} elsewhere). */
+    public static StreamScreen builtInOf(Context context) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    && context != null
+                    && context.getPackageManager() != null
+                    && context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE)) {
+                return builtInPanel(PreferenceResolution.nativeResolution(context));
+            }
+            return builtIn();
+        } catch (RuntimeException e) {
+            return builtIn();
+        }
+    }
+
     /** The screen {@link #putInto} kept in the intent; null for none. */
     public static StreamScreen from(Intent intent) {
         String id = intent.getStringExtra(EXTRA_ID);
@@ -101,12 +137,7 @@ public final class StreamScreen {
                     if (screen != null) return screen;
                 }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-                    && context.getPackageManager() != null
-                    && context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE)) {
-                return builtInPanel(PreferenceResolution.nativeResolution(context));
-            }
-            return builtIn();
+            return builtInOf(context);
         } catch (RuntimeException e) {
             return null;
         }

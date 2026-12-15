@@ -12,6 +12,7 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.HostDisplayChoice;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.preferences.StreamScreen;
 import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.ui.PictureInPicturePolicy;
 import com.limelight.ui.StreamOrientation;
@@ -246,6 +247,7 @@ final class GameVideoOutput {
                 }
                 game.externalPresentation = null; game.renderView = game.streamView;
                 game.getIntent().removeExtra(EXTRA_OUTPUT_DISPLAY);
+                StreamScreen.putForOutputDisplay(game, null, game.getIntent());
                 game.messages.alert(R.string.desktop_display_unavailable, Toast.LENGTH_LONG);
             }
         }
@@ -278,11 +280,13 @@ final class GameVideoOutput {
         if (game.outputSwitchPending || game.isFinishing() || game.isDestroyed()) return;
         game.outputSwitchPending = true;
         game.getIntent().removeExtra(EXTRA_OUTPUT_DISPLAY);
+        StreamScreen.putForOutputDisplay(game, null, game.getIntent());
         if (game.foreground && game.conn != null) game.streamRecovery.reconnectStream();
         else {
             game.streamRecovery.rememberStreamForResume(true);
             if (game.stoppedStreamResumeIntent != null) {
                 game.stoppedStreamResumeIntent.removeExtra(EXTRA_OUTPUT_DISPLAY);
+                StreamScreen.putForOutputDisplay(game, null, game.stoppedStreamResumeIntent);
                 game.displayedFailureDialog = true;
                 game.streamConnection.stopConnection();
             } else game.finish();
@@ -340,6 +344,7 @@ final class GameVideoOutput {
                 || (display.getFlags() & Display.FLAG_PRESENTATION) == 0) return;
         LimeLog.info("External display " + displayId + " appeared: switching the stream's output to it");
         game.outputSwitchPending = true;
+        StreamScreen.putForOutputDisplay(game, display, game.getIntent());
         game.streamRecovery.reconnectStream();
     }
 
@@ -531,9 +536,11 @@ final class GameVideoOutput {
                 .setItems(labels, (dialog, which) -> {
                     int id = which == 0 ? Display.DEFAULT_DISPLAY : displays[which - 1].getDisplayId();
                     if (id == game.getIntent().getIntExtra(EXTRA_OUTPUT_DISPLAY, Display.DEFAULT_DISPLAY)) return;
+                    Display chosen = which == 0 ? null : displays[which - 1];
                     game.streamMenuAction = () -> {
                         game.outputSwitchPending = true;
                         game.getIntent().putExtra(EXTRA_OUTPUT_DISPLAY, id);
+                        StreamScreen.putForOutputDisplay(game, chosen, game.getIntent());
                         game.streamRecovery.reconnectStream();
                     };
                 }).setNegativeButton(android.R.string.cancel, null).create());
