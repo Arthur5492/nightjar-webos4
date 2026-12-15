@@ -105,6 +105,7 @@ struct App {
     wake_relay_synced: Option<(bool, bool, Option<usize>)>,
     wake_relay_dirty: bool,
     streaming: Option<(Streaming, TimerResolution)>,
+    loop_times: LoopTimes,
     /// Session-lock observer for the running stream (started in `begin_stream`); while
     /// the desktop is locked the pump mutes microphone and playback.
     session_lock: Option<stream::session_lock::SessionLock>,
@@ -1030,6 +1031,7 @@ fn init_app_inner(
         wake_relay_synced: None,
         wake_relay_dirty: true,
         streaming: None,
+        loop_times: LoopTimes::default(),
         session_lock: None,
         session_locked: false,
         lock_mic_was_muted: false,

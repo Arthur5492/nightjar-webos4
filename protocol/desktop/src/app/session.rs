@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod loop_times;
+pub(crate) use loop_times::LoopTimes;
 mod runtime;
 pub(crate) use runtime::{PendingEnd, StreamDiskIo, TimerResolution};
 use runtime::{REASON_WAIT, save_stream_settings};
@@ -365,6 +367,7 @@ impl App {
                 wishes,
             );
         }
+        self.loop_times = LoopTimes::default();
         self.streaming = Some((streaming, TimerResolution::begin()));
         self.start_second_screen(&settings);
     }
@@ -720,6 +723,7 @@ impl App {
     }
 
     pub(crate) fn stream_frame(&mut self) {
+        let turn_start = Instant::now();
         // A second screen that fails during the stream says so on it; the launcher's frames
         // only run again once the stream has ended.
         self.second_screen_step();
@@ -864,7 +868,13 @@ impl App {
             }
             other => other,
         };
+        let request = match wait {
+            stream::Wait::Now => Duration::ZERO,
+            stream::Wait::For(d) => d,
+        };
+        let before_events = Instant::now();
         self.wait_stream_events(wait, menu_frame, menu_visible, pad_active, direct_pad_us);
+        let after_events = Instant::now();
         // A held D-pad or stick steps the stream menu again, as in the launcher.
         if self.streaming.as_ref().is_some_and(|(s, _)| s.menu_visible) {
             if self.repeat_navigation()
@@ -1050,6 +1060,7 @@ impl App {
         let gui_overlay = &mut self.gui_overlay;
         let mut released_textures = false;
         let overlay = &mut self.overlay;
+        let before_present = Instant::now();
         streaming.present(renderer, |s, renderer| {
             // The overlay draws into a display plane's own renderer while the planes show the
             // stream (`kms_scanout`): the gui's textures move to the renderer it draws with.
@@ -1081,6 +1092,19 @@ impl App {
                 }
             }
         });
+        if let Some(report) = self.loop_times.observe(
+            [
+                turn_start,
+                before_events,
+                after_events,
+                before_present,
+                Instant::now(),
+            ],
+            request,
+            streaming.replaced_pictures(),
+        ) {
+            eprintln!("{report}");
+        }
         if released_textures {
             reset_launcher_textures(&mut self.hosts, &mut self.launcher, &self.gui.ctx);
         }

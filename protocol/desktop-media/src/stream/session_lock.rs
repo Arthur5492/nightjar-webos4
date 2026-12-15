@@ -269,9 +269,10 @@ fn poll_logind_locked(sync: &LockSync) {
                 continue;
             }
         };
-        let path = if let Some(path) = session_path.clone() {
-            path
-        } else {
+        let path = loop {
+            if let Some(path) = session_path.clone() {
+                break path;
+            }
             let found = (|| -> zbus::Result<String> {
                 let _busy = DbusCallGuard::enter(sync);
                 let manager = Proxy::new(
@@ -292,6 +293,22 @@ fn poll_logind_locked(sync: &LockSync) {
                             "nightjar: session lock: finding this process's logind session (GetSessionByPID) keeps failing ({error}); lock muting unavailable until it succeeds (still retrying)"
                         );
                     }
+                    // A Gamescope process may never belong to a logind session.
+                    // This is a valid reply from a healthy bus. Keep the connection
+                    // and check less often after the initial startup retries.
+                    if matches!(&error, zbus::Error::MethodError(name, ..)
+                        if name.as_str() == "org.freedesktop.login1.NoSessionForPID")
+                    {
+                        let delay = if first_gen_failures >= FIRST_GENERATION_LOG_FAILURES {
+                            std::time::Duration::from_secs(60)
+                        } else {
+                            std::time::Duration::from_secs(1)
+                        };
+                        if sleep_unless_stopped(sync, delay) {
+                            break 'generations;
+                        }
+                        continue;
+                    }
                     if rebuild_backoff_sleep(sync, &mut backoff) {
                         break 'generations;
                     }
@@ -299,7 +316,7 @@ fn poll_logind_locked(sync: &LockSync) {
                 }
             };
             session_path = Some(path.clone());
-            path
+            break path;
         };
         let session = {
             let _busy = DbusCallGuard::enter(sync);

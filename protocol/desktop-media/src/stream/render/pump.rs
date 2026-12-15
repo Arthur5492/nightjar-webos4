@@ -170,6 +170,11 @@ impl Streaming {
         (usb, usb_refused)
     }
 
+    /// Lifetime counter for correlating replacements with main-loop stalls.
+    pub fn replaced_pictures(&self) -> u64 {
+        self.shared.counters.replaced.load(Ordering::Relaxed)
+    }
+
     /// Moves decoded pictures into the pacer; sends a clock sync probe when due.
     pub fn pump(&mut self) {
         // The keyboard hook keeps the shell's keys only while this loop runs.

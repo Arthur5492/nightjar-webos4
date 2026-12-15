@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+mod steam_overlay;
+
 /// Now on the session clock (`nightjar_core::session::now_us`), in nanoseconds, the clock
 /// `stream::phase::timing` reports vblanks on.
 pub(crate) fn session_now_ns() -> i64 {
@@ -506,6 +509,8 @@ pub(crate) fn decode_saved_flatpak_preload(saved: Option<&str>) -> Option<Option
 /// POSIX). Returns diagnostic lines to print once the log pipe is open.
 pub(crate) fn prepare_process_env() -> Vec<String> {
     let mut notes = Vec::new();
+    #[cfg(target_os = "linux")]
+    steam_overlay::prepare(&mut notes);
     // Restore the original LD_PRELOAD if the Flatpak SteamOS Gamescope launcher preloaded the
     // host C++ runtime solely for this process, so child processes never inherit it.
     #[cfg(target_os = "linux")]
