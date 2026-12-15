@@ -186,6 +186,8 @@ pub struct Av1Parser {
     params: Option<Av1SeqParams>,
     /// Tracked order hint per reference slot; the last picture refreshed into the slot.
     slot_order_hints: [Option<u32>; NUM_REF_FRAMES],
+    /// Tracked `current_frame_id` per reference slot for `expectedFrameId[8]` reconstruction.
+    slot_frame_ids: [u32; NUM_REF_FRAMES],
     /// Reused per-AU OBU index table to avoid per-frame `Vec` allocations.
     obus_scratch: Vec<WalkedObu>,
 }
@@ -196,6 +198,7 @@ impl Default for Av1Parser {
             cros: CrosParser::default(),
             params: None,
             slot_order_hints: [None; NUM_REF_FRAMES],
+            slot_frame_ids: [0; NUM_REF_FRAMES],
             obus_scratch: Vec::new(),
         }
     }
@@ -339,6 +342,7 @@ impl Av1Parser {
         let mut pending: Option<CrosFrameHeader> = None;
         let mut pending_header_range: Option<Range<usize>> = None;
         let mut pending_snapshot: [Option<u32>; NUM_REF_FRAMES] = [None; NUM_REF_FRAMES];
+        let mut pending_frame_ids: [u32; NUM_REF_FRAMES] = [0; NUM_REF_FRAMES];
         let mut pictures: Vec<Av1PictureInfo> = Vec::new();
         let mut tile_groups: Vec<Av1TileGroupInfo> = Vec::new();
 
@@ -397,6 +401,7 @@ impl Av1Parser {
                             }
                             self.params = Some(params);
                             self.slot_order_hints = [None; NUM_REF_FRAMES];
+                            self.slot_frame_ids = [0; NUM_REF_FRAMES];
                         }
                         Ok(_) => {
                             return Err(ParseError::Malformed(
@@ -443,13 +448,24 @@ impl Av1Parser {
                         Err(e) => return Err(ParseError::Malformed(brief(e))),
                     };
                     pending_snapshot = self.slot_order_hints;
+                    pending_frame_ids = self.slot_frame_ids;
                     if fh.show_existing_frame {
                         *opened_header = false;
                         self.cros
                             .ref_frame_update(&fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
-                        let frame = map_frame_info(&fh, &pending_snapshot, walked.range.clone());
+                        let frame_ids_present = self
+                            .params
+                            .as_ref()
+                            .is_some_and(|p| p.frame_id_numbers_present_flag);
+                        let frame = map_frame_info(
+                            &fh,
+                            &pending_snapshot,
+                            &pending_frame_ids,
+                            frame_ids_present,
+                            walked.range.clone(),
+                        );
                         pictures
                             .push(self.completed_picture(frame, std::mem::take(&mut tile_groups))?);
                     } else {
@@ -487,6 +503,7 @@ impl Av1Parser {
                     })?;
                     let walk = walk_tile_group(tg_data, &probed.tile_info)?;
                     let snapshot = self.slot_order_hints;
+                    let frame_ids_snapshot = self.slot_frame_ids;
                     let frame_obu = match self.cros.parse_obu(obu) {
                         Ok(ParsedObu::Frame(frame)) => frame,
                         Ok(_) => {
@@ -510,13 +527,24 @@ impl Av1Parser {
                             .ref_frame_update(&fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
-                        let frame = map_frame_info(&fh, &snapshot, walked.range.clone());
+                        let frame_ids_present = self
+                            .params
+                            .as_ref()
+                            .is_some_and(|p| p.frame_id_numbers_present_flag);
+                        let frame = map_frame_info(
+                            &fh,
+                            &snapshot,
+                            &frame_ids_snapshot,
+                            frame_ids_present,
+                            walked.range.clone(),
+                        );
                         pictures
                             .push(self.completed_picture(frame, std::mem::take(&mut tile_groups))?);
                     } else {
                         pending_header_range = Some(walked.range.clone());
                         pending = Some(fh);
                         pending_snapshot = snapshot;
+                        pending_frame_ids = frame_ids_snapshot;
                     }
                 }
                 4 => {
@@ -559,7 +587,17 @@ impl Av1Parser {
                             .ref_frame_update(&fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
-                        let frame = map_frame_info(&fh, &pending_snapshot, header_range);
+                        let frame_ids_present = self
+                            .params
+                            .as_ref()
+                            .is_some_and(|p| p.frame_id_numbers_present_flag);
+                        let frame = map_frame_info(
+                            &fh,
+                            &pending_snapshot,
+                            &pending_frame_ids,
+                            frame_ids_present,
+                            header_range,
+                        );
                         pictures
                             .push(self.completed_picture(frame, std::mem::take(&mut tile_groups))?);
                     }
@@ -617,9 +655,15 @@ impl Av1Parser {
         if fh.show_existing_frame && fh.frame_type != CrosFrameType::KeyFrame {
             return;
         }
+        let refreshed_frame_id = if fh.show_existing_frame {
+            self.slot_frame_ids[fh.frame_to_show_map_idx as usize]
+        } else {
+            fh.current_frame_id
+        };
         for slot in 0..NUM_REF_FRAMES {
             if (fh.refresh_frame_flags >> slot) & 1 != 0 {
                 self.slot_order_hints[slot] = Some(fh.order_hint);
+                self.slot_frame_ids[slot] = refreshed_frame_id;
             }
         }
     }
@@ -1178,6 +1222,8 @@ fn map_seq_params(seq: &CrosSequence) -> Av1SeqParams {
 fn map_frame_info(
     fh: &CrosFrameHeader,
     slot_snapshot: &[Option<u32>; NUM_REF_FRAMES],
+    slot_frame_ids: &[u32; NUM_REF_FRAMES],
+    frame_id_numbers_present: bool,
     header_obu_range: Range<usize>,
 ) -> Av1FrameInfo {
     let primary_ref_slot = if fh.primary_ref_frame != PRIMARY_REF_NONE {
@@ -1191,6 +1237,18 @@ fn map_frame_info(
     } else {
         fh.order_hint
     };
+    let mut expected_frame_id = [0u32; NUM_REF_FRAMES];
+    if frame_id_numbers_present
+        && !fh.show_existing_frame
+        && !matches!(
+            fh.frame_type,
+            CrosFrameType::KeyFrame | CrosFrameType::IntraOnlyFrame
+        )
+    {
+        for i in 0..7 {
+            expected_frame_id[i] = slot_frame_ids[fh.ref_frame_idx[i] as usize];
+        }
+    }
     let ti = &fh.tile_info;
     Av1FrameInfo {
         frame_type: match fh.frame_type {
@@ -1212,6 +1270,7 @@ fn map_frame_info(
         ref_order_hint: fh.ref_order_hint,
         slot_order_hints: *slot_snapshot,
         order_hints: fh.order_hints,
+        expected_frame_id,
         render_width: fh.render_width,
         render_height: fh.render_height,
         frame_width: fh.frame_width,

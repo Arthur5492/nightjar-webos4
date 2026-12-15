@@ -286,13 +286,6 @@ fn open_params(params: &Av1SeqParams) -> Result<(vk::Extent2D, u32)> {
     {
         return bad("AV1 max_frame_width_minus_1/max_frame_height_minus_1 out of u16 range");
     }
-    if params.frame_id_numbers_present_flag {
-        return bad(
-            "AV1 frame_id_numbers_present_flag: expectedFrameId[8] is computed locally \
-             by cros-codecs and not exposed on its frame header, so frame-id streams \
-             are refused rather than zero-guessed",
-        );
-    }
     Ok((
         vk::Extent2D {
             width: params.max_frame_width,
@@ -581,12 +574,6 @@ impl OwnedStdAv1Picture {
     fn build(info: &Av1PictureInfo) -> Result<Box<Self>> {
         let frame = &info.frame;
         let params = &info.params;
-        if params.frame_id_numbers_present_flag {
-            return bad(
-                "AV1 frame_id_numbers_present_flag: expectedFrameId[8] is not exposed \
-                 by cros-codecs (refused here too, not just at open)",
-            );
-        }
         let tile = &frame.tile_info;
         let u16_array = |values: &[u32], why: &'static str| -> Result<Vec<u16>> {
             values.iter().map(|&value| u16_of(value, why)).collect()
@@ -912,9 +899,7 @@ impl OwnedStdAv1Picture {
                 coded_denom,
                 reserved2: [0; 3],
                 OrderHints: order_hints_u8(frame),
-                // Frame-id sequences refused above; without them the spec
-                // value is all-zero.
-                expectedFrameId: [0; 8],
+                expectedFrameId: frame.expected_frame_id,
                 pTileInfo: ptr::null(),
                 pQuantization: ptr::null(),
                 pSegmentation: ptr::null(),

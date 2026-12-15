@@ -1316,10 +1316,18 @@ fn refusals_name_the_unmirrored_or_unrepresentable_field() {
     );
     let mut frame_ids = info.params.clone();
     frame_ids.frame_id_numbers_present_flag = true;
-    assert!(matches!(
-        open_params(&frame_ids),
-        Err(VkAv1DecodeError::BadParams(why)) if why.contains("expectedFrameId")
-    ));
+    assert!(
+        open_params(&frame_ids).is_ok(),
+        "frame_id_numbers_present_flag streams are accepted using tracked expectedFrameId"
+    );
+    let mut with_ids = info.clone();
+    with_ids.params.frame_id_numbers_present_flag = true;
+    with_ids.frame.expected_frame_id = [42, 41, 40, 39, 38, 37, 36, 0];
+    let built_ids = OwnedStdAv1Picture::build(&with_ids).expect("frame-id picture builds");
+    assert_eq!(
+        built_ids.picture.expectedFrameId,
+        [42, 41, 40, 39, 38, 37, 36, 0]
+    );
 
     // Timing flag/data mismatch refuses at params build.
     let mut timing = info.params.clone();
