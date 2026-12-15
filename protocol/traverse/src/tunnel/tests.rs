@@ -731,6 +731,9 @@ fn media_receive_error_backoff_distinguishes_timeouts_and_fatal_errors() {
 #[test]
 fn burst_of_mixed_size_media_datagrams_through_tunnel_all_arrive_intact() {
     let service = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // 96 mixed-size datagrams up to 9 KiB (~236 KiB total) exceed Windows' default 64 KiB
+    // loopback UDP receive buffer when the burst runs under heavy parallel test load.
+    let _ = socket2::SockRef::from(&service).set_recv_buffer_size(2 << 20);
     service
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -806,10 +809,11 @@ fn burst_of_mixed_size_media_datagrams_through_tunnel_all_arrive_intact() {
     let receiver = thread::spawn(move || {
         let mut seen = vec![false; expected.len()];
         let mut malformed = 0usize;
+        let mut timed_out = false;
         let mut buffer = vec![0u8; 65_536];
         for _ in 0..expected.len() {
             let Ok((length, _)) = service.recv_from(&mut buffer) else {
-                malformed += 1;
+                timed_out = true;
                 break;
             };
             if length < 4 {
@@ -826,16 +830,21 @@ fn burst_of_mixed_size_media_datagrams_through_tunnel_all_arrive_intact() {
             }
             seen[index] = true;
         }
-        (seen.iter().filter(|seen| **seen).count(), malformed)
+        (seen.iter().filter(|seen| **seen).count(), malformed, timed_out)
     });
 
     let client = UdpSocket::bind((local, 0)).unwrap();
+    let _ = socket2::SockRef::from(&client).set_send_buffer_size(2 << 20);
     for payload in &payloads {
         client.send_to(payload, (local, ports.video)).unwrap();
     }
-    let (received, malformed) = receiver.join().unwrap();
+    let (received, malformed, timed_out) = receiver.join().unwrap();
     assert_eq!(malformed, 0, "malformed or duplicate media datagrams");
-    assert_eq!(received, payloads.len(), "missing media datagrams in burst");
+    assert!(
+        !timed_out && received == payloads.len(),
+        "missing media datagrams in burst (received {received}/{}, timed_out={timed_out})",
+        payloads.len()
+    );
 
     device.close("burst test over");
     host.close("burst test over");

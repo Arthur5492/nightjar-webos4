@@ -5,6 +5,8 @@ import android.os.Build;
 import android.os.PerformanceHintManager;
 import android.os.Process;
 
+import androidx.annotation.RequiresApi;
+
 import com.limelight.LimeLog;
 
 import java.util.concurrent.TimeUnit;
@@ -93,11 +95,12 @@ final class DecoderPerformanceHints implements AutoCloseable {
         this.sessionFactory = factory;
         this.ownThreadId = threadId;
         this.targetDurationNs = initialTargetNs;
-        if (factory != null) {
+        if (factory != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             startOwner();
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.S)
     private void startOwner() {
         Thread thread = new Thread(this::ownerLoop, "Video - ADPF Hints");
         thread.setDaemon(true);
@@ -108,6 +111,7 @@ final class DecoderPerformanceHints implements AutoCloseable {
         thread.start();
     }
 
+    @RequiresApi(Build.VERSION_CODES.S)
     private void ownerLoop() {
         PerformanceHintManager.Session session = null;
         try {
@@ -170,6 +174,7 @@ final class DecoderPerformanceHints implements AutoCloseable {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.S)
     private void reportOnOwner(PerformanceHintManager.Session session, long durationNs, int frameRate) {
         try {
             if (frameRate > 0) {
@@ -185,6 +190,7 @@ final class DecoderPerformanceHints implements AutoCloseable {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.S)
     private PerformanceHintManager.Session applySubmitThreads(
             PerformanceHintManager.Session session, int first, int second, int third, boolean newSet) {
         int[] threads = threadList(ownThreadId, first, second, third);
