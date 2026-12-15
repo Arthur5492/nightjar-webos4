@@ -97,6 +97,7 @@ public class RustEngineJniParityTest {
             case "JIntArray": case "jintArray": return "[I";
             case "JLongArray": case "jlongArray": return "[J";
             case "JFloatArray": case "jfloatArray": return "[F";
+            case "JObjectArray": case "jobjectArray": return "[L";
             case "JObject": case "jobject": return "L";
             default: throw new AssertionError("unknown JNI type in the Rust bridge: " + rustType);
         }
@@ -174,10 +175,11 @@ public class RustEngineJniParityTest {
         return exports;
     }
 
-    /** Object types other than String and arrays are all "L" on the Rust side. */
+    /** JNI erases the component class of an object array, but still distinguishes primitive arrays. */
     private static boolean sameType(String javaDescriptor, String rustDescriptor) {
         return javaDescriptor.equals(rustDescriptor)
-                || (rustDescriptor.equals("L") && javaDescriptor.startsWith("L"));
+                || (rustDescriptor.equals("L") && javaDescriptor.startsWith("L"))
+                || (rustDescriptor.equals("[L") && javaDescriptor.startsWith("[L"));
     }
 
     /** The first mismatch between a Java method and a Rust export, or null. */
@@ -589,6 +591,13 @@ public class RustEngineJniParityTest {
         assertEquals(Arrays.asList("jint", "JString", "jboolean"), demo.types);
         assertEquals(Arrays.asList("a", "b", "c"), demo.names);
         assertEquals("J", demo.returns);
+    }
+
+    @Test public void objectArrayParametersStayDistinctFromObjectsAndPrimitiveArrays() {
+        String array = jniDescriptor("JObjectArray");
+        assertTrue(sameType(descriptor(String[].class), array));
+        assertFalse(sameType(descriptor(String.class), array));
+        assertFalse(sameType(descriptor(byte[].class), array));
     }
 
     @Test public void aSwappedOrReorderedParameterIsReported() throws Exception {
