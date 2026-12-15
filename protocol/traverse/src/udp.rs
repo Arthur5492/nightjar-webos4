@@ -337,11 +337,18 @@ mod mmsg {
         iov_len: usize,
     }
 
+    // Bionic's 32-bit ABI defines `socklen_t` as `i32` (64-bit Android and Linux use `u32`),
+    // matching `socket2::SockAddrStorage::size_of`, `SockAddr::len` and `SockAddr::new`.
+    #[cfg(all(target_os = "android", target_pointer_width = "32"))]
+    type SockLen = i32;
+    #[cfg(not(all(target_os = "android", target_pointer_width = "32")))]
+    type SockLen = u32;
+
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct MsgHdr {
         msg_name: *mut c_void,
-        msg_namelen: u32,
+        msg_namelen: SockLen,
         msg_iov: *mut IoVec,
         msg_iovlen: usize,
         msg_control: *mut c_void,
