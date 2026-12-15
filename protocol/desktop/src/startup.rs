@@ -644,6 +644,9 @@ pub(crate) fn init_sdl() -> Result<(), String> {
     // Advertise controller sensor/rumble capabilities without switching Bluetooth pads into
     // high-rate enhanced HID reports until motion or effects actually need them (Nightjar #179).
     sdl::set_hint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, c"auto");
+    if gamepad::should_disable_sdl_steam_hidapi() {
+        sdl::set_hint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, c"0");
+    }
     sdl::set_hint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, c"0"); // Adaptive polling via PadPoll.
     sdl::set_hint(SDL_HINT_MOUSE_RELATIVE_MODE_CENTER, c"1");
     // The second screen's window opens beside the first stream without taking its keyboard and mouse.

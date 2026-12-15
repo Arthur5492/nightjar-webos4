@@ -200,6 +200,48 @@ class PluginAsyncTests(unittest.TestCase):
                 asyncio.run(plugin.launch_host("pc-uuid-1"))
                 self.assertEqual(mock_detect.call_count, 2)
 
+    def test_get_launch_spec_and_managed_shortcut_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            settings_dir = Path(tmp) / "plugin-settings"
+            self._write_sample_config(home)
+            plugin = decky_main.Plugin(
+                home=home,
+                env={"HOME": str(home)},
+                settings_dir=settings_dir,
+            )
+            snapshot = plugin._load_config()
+            fake_install = FlatpakInstall(installed=True, version="7.8.3", branch="stable")
+            fake_probe = HostProbeResult(
+                host=snapshot.hosts[0],
+                online=True,
+                paired_live=True,
+                running_app_id=7,
+                running_app_name="Hollow Knight",
+                running_app_uuid="app-uuid-7",
+                active_address="127.0.0.1",
+                transport="https",
+                apps=(),
+            )
+
+            with (
+                mock.patch.object(decky_main, "detect_installation", return_value=fake_install),
+                mock.patch.object(decky_main, "probe_host", return_value=fake_probe),
+            ):
+                saved = asyncio.run(plugin.set_managed_shortcut_id(2774512345))
+                self.assertEqual(saved, {"ok": True, "app_id": 2774512345})
+
+                launch_spec = asyncio.run(plugin.get_launch_spec("pc-uuid-1", "Hollow Knight", False))
+                self.assertTrue(launch_spec["ok"])
+                self.assertEqual(launch_spec["managed_app_id"], 2774512345)
+                self.assertEqual(launch_spec["shortcut_name"], "Nightjar (Decky)")
+                self.assertIn("stream pc-uuid-1 'Hollow Knight'", launch_spec["launch_options"])
+
+                resume_spec = asyncio.run(plugin.get_launch_spec("pc-uuid-1", None, True))
+                self.assertTrue(resume_spec["ok"])
+                self.assertTrue(resume_spec["resumed_directly"])
+                self.assertIn("stream pc-uuid-1 app-uuid-7", resume_spec["launch_options"])
+
 
 if __name__ == "__main__":
     unittest.main()

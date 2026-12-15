@@ -1090,3 +1090,53 @@ fn motion_restore_respects_forced_xbox_ctype_override() {
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
 }
+
+#[test]
+fn sdl_steam_hidapi_disabled_when_sc26_or_steam_input_owns_controller() {
+    use super::super::should_disable_sdl_steam_hidapi_for;
+
+    assert!(should_disable_sdl_steam_hidapi_for(true, false, false, None, None));
+    assert!(should_disable_sdl_steam_hidapi_for(false, true, false, None, None));
+    assert!(should_disable_sdl_steam_hidapi_for(false, false, true, None, None));
+    assert!(!should_disable_sdl_steam_hidapi_for(false, false, false, None, None));
+    assert!(!should_disable_sdl_steam_hidapi_for(true, true, true, Some("1"), None));
+    assert!(should_disable_sdl_steam_hidapi_for(true, false, false, Some(""), None));
+    assert!(!should_disable_sdl_steam_hidapi_for(
+        false,
+        true,
+        true,
+        None,
+        Some("0"),
+    ));
+}
+
+#[test]
+fn steam_virtual_gamepad_guid_matches_even_when_usb_id_rewritten() {
+    use super::super::is_steam_virtual_gamepad_guid_info;
+
+    assert!(is_steam_virtual_gamepad_guid_info(0x28de, 0x11ff, 1, false));
+    assert!(is_steam_virtual_gamepad_guid_info(0x28de, 0x11ff, 0, true));
+    assert!(is_steam_virtual_gamepad_guid_info(0x045e, 0x028e, 0, true));
+    assert!(!is_steam_virtual_gamepad_guid_info(0x045e, 0x028e, 0, false));
+    assert!(!is_steam_virtual_gamepad_guid_info(0x28de, 0x1302, 0, false));
+    assert!(!is_steam_virtual_gamepad_guid_info(0x28de, 0x1205, 0, false));
+
+    let _sdl = crate::sdl::TEST_LOCK.lock().unwrap();
+    // SAFETY: SDL calls serialized under `TEST_LOCK` on the test thread.
+    unsafe {
+        assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", crate::sdl::error());
+        let pad_id = virtual_pad(XBOX);
+        let mut pads = Gamepads::default();
+        pads.added(pad_id).unwrap();
+        assert_eq!(pads.pads.len(), 1);
+        // Simulate virtualgamepadinfo.txt replacing usb_id with physical SC26/Deck VID/PID while
+        // the underlying pad was flagged via GUID as Steam Virtual Gamepad.
+        pads.pads[0].usb_id = (0x28de, 0x1302);
+        assert!(!pads.pads[0].is_steam_virtual());
+        pads.pads[0].steam_virtual = true;
+        assert!(pads.pads[0].is_steam_virtual());
+        pads.close_all();
+        SDL_DetachVirtualJoystick(pad_id);
+        SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    }
+}

@@ -215,10 +215,79 @@ pub(crate) fn sc26_direct_hid_allowed() -> bool {
     )
 }
 
+/// Pure decision for whether Nightjar should disable SDL's Steam HIDAPI drivers (`SDL_HIDAPI_DriverSteam`
+/// and `SDL_HIDAPI_DriverSteamTriton`) via `SDL_HINT_JOYSTICK_HIDAPI_STEAM=0`.
+///
+/// Unlike legacy Steam Controller 1 (`SDL_hidapi_steam.c`), SDL3's `SDL_hidapi_steam_triton.c` enables
+/// itself whenever `SDL_HINT_JOYSTICK_HIDAPI` is on:
+/// - When [`sc26_direct_hid_allowed`] is true, Nightjar owns SC26 directly via `Sc26Manager`; disabling
+///   SDL's Steam HIDAPI driver stops SDL from opening `/dev/hidraw*` and clearing Lizard Mode itself.
+/// - When Steam Input / Gamescope is active (unless the user explicitly disabled `Steam Virtual Gamepad`
+///   via `SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0`), disabling SDL's Steam HIDAPI driver stops
+///   SDL from opening a second `Pad` alongside `Steam Virtual Gamepad` and causing double menu input
+///   (`nightjar#298`).
+pub(crate) fn should_disable_sdl_steam_hidapi_for(
+    direct_allowed: bool,
+    gamescope: bool,
+    in_steam: bool,
+    env_hidapi_steam: Option<&str>,
+    env_allow_virtual: Option<&str>,
+) -> bool {
+    if env_hidapi_steam.is_some_and(|v| !v.trim().is_empty()) {
+        return false;
+    }
+    let allow_virtual = !matches!(env_allow_virtual.map(str::trim), Some("0"));
+    direct_allowed || ((gamescope || in_steam) && allow_virtual)
+}
+
+/// Returns whether Nightjar should set `SDL_HINT_JOYSTICK_HIDAPI_STEAM=0` before `SDL_Init`.
+pub fn should_disable_sdl_steam_hidapi() -> bool {
+    #[cfg(target_os = "linux")]
+    let gamescope = crate::handheld::gamescope();
+    #[cfg(not(target_os = "linux"))]
+    let gamescope = false;
+    let direct_allowed = sc26_direct_hid_allowed();
+    let in_steam = launched_in_steam();
+    let env_hidapi_steam = std::env::var("SDL_JOYSTICK_HIDAPI_STEAM").ok();
+    let env_allow_virtual = std::env::var("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD").ok();
+    should_disable_sdl_steam_hidapi_for(
+        direct_allowed,
+        gamescope,
+        in_steam,
+        env_hidapi_steam.as_deref(),
+        env_allow_virtual.as_deref(),
+    )
+}
+
 /// Returns whether `(vid, pid)` is Steam Input's virtual gamepad (`28de:11ff`).
 pub(crate) fn is_steam_virtual_gamepad(vid: u16, pid: u16) -> bool {
     vid == steam_deck_imu::VALVE_VENDOR_ID
         && pid == steam_deck_imu::STEAM_VIRTUAL_GAMEPAD_PRODUCT_ID
+}
+
+/// Returns whether an SDL joystick GUID's underlying `(vid, pid, version)` identifies Steam
+/// Input's virtual gamepad (`28de:11ff`, or Xbox 360 v0 on macOS). Unlike
+/// `SDL_GetGamepadVendorForID` / `SDL_GetGamepadProductForID`, SDL's GUID retains `28de:11ff`
+/// even when Steam's `virtualgamepadinfo.txt` substitutes the physical controller's VID/PID
+/// (`nightjar#298`).
+pub(crate) fn is_steam_virtual_gamepad_guid_info(
+    vid: u16,
+    pid: u16,
+    version: u16,
+    is_macos: bool,
+) -> bool {
+    is_steam_virtual_gamepad(vid, pid)
+        || (is_macos && vid == 0x045e && pid == 0x028e && version == 0)
+}
+
+fn is_steam_virtual_gamepad_id(id: SDL_JoystickID) -> bool {
+    let (mut vid, mut pid, mut version) = (0u16, 0u16, 0u16);
+    // SAFETY: read-only SDL query by joystick instance id before or during open.
+    unsafe {
+        let guid = SDL_GetGamepadGUIDForID(id);
+        SDL_GetJoystickGUIDInfo(guid, &mut vid, &mut pid, &mut version, std::ptr::null_mut());
+    }
+    is_steam_virtual_gamepad_guid_info(vid, pid, version, cfg!(target_os = "macos"))
 }
 
 /// Windows: checks whether a local Steam client process is currently running on this PC by
@@ -407,7 +476,12 @@ impl Gamepads {
         // SAFETY: read-only SDL query by joystick instance id before opening.
         let (pre_vid, pre_pid) =
             unsafe { (SDL_GetGamepadVendorForID(id), SDL_GetGamepadProductForID(id)) };
-        if nightjar_policy::sc26_hid::is_sc26(pre_vid, pre_pid) && sc26_direct_hid_allowed() {
+        let steam_virtual =
+            is_steam_virtual_gamepad(pre_vid, pre_pid) || is_steam_virtual_gamepad_id(id);
+        if !steam_virtual
+            && nightjar_policy::sc26_hid::is_sc26(pre_vid, pre_pid)
+            && sc26_direct_hid_allowed()
+        {
             // Claimed directly by the SC26 HID driver so SDL does not open a duplicate handle.
             // Keep Lizard Mode untouched when controllers are disabled.
             if !self.sc26_disabled {
@@ -423,7 +497,7 @@ impl Gamepads {
             }
             return Ok(());
         }
-        if is_steam_virtual_gamepad(pre_vid, pre_pid) && self.suppresses_steam_virtual_gamepad() {
+        if steam_virtual && self.suppresses_steam_virtual_gamepad() {
             eprintln!(
                 "nightjar: controller {}: ignoring Steam Virtual Gamepad (28de:11ff) while physical Steam Controller HID is active",
                 id.0
@@ -491,6 +565,7 @@ impl Gamepads {
             raw_buttons: 0,
             raw_axes: [0; 6],
             usb_id: (vendor, product),
+            steam_virtual,
             c_down: false,
             mouse: crate::controller_mouse::Mouse::default(),
             touchpad: crate::controller_mouse::Touchpad::default(),

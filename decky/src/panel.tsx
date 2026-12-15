@@ -6,11 +6,14 @@ import { ButtonItem, Field, PanelSection, PanelSectionRow } from "@decky/ui";
 import {
   applyFlatpakUpdate,
   checkFlatpakUpdate,
+  getLaunchSpec,
   getStatus,
   launchHost,
   resumeGame,
+  setManagedShortcutId,
   wakeHost,
 } from "./backend";
+import { launchViaSteamShortcut } from "./steam";
 import type {
   FlatpakUpdateCheckResponse,
   HostStatus,
@@ -97,11 +100,38 @@ export function NightjarPanel() {
     void refresh(false);
   }, [refresh]);
 
+  const launchWithSteamOrFallback = async (
+    hostId: string | null,
+    appRef: string | null,
+    resume: boolean,
+  ): Promise<{ ok: boolean; error: string | null }> => {
+    const spec = await getLaunchSpec(hostId, appRef, resume);
+    if (!spec.ok) {
+      return { ok: false, error: spec.error };
+    }
+    const steam = await launchViaSteamShortcut(spec, async (appId) => {
+      const saved = await setManagedShortcutId(appId);
+      if (!saved.ok) throw new Error("Could not save the Nightjar shortcut ID.");
+    });
+    if (steam.launched) {
+      return { ok: true, error: null };
+    }
+    if (steam.error) {
+      return { ok: false, error: steam.error };
+    }
+    if (resume && hostId) {
+      const res = await resumeGame(hostId, appRef);
+      return { ok: res.ok, error: res.error };
+    }
+    const res = await launchHost(hostId, appRef);
+    return { ok: res.ok, error: res.error };
+  };
+
   const handleOpenNightjar = async (hostId?: string | null, appRef?: string | null, _label?: string) => {
     const key = `launch:${hostId ?? "home"}:${appRef ?? ""}`;
     setBusyKey(key);
     try {
-      const res = await launchHost(hostId ?? null, appRef ?? null);
+      const res = await launchWithSteamOrFallback(hostId ?? null, appRef ?? null, false);
       if (!res.ok) {
         notify("Nightjar Launch Failed", res.error ?? "Could not start Nightjar Flatpak");
       }
@@ -116,7 +146,7 @@ export function NightjarPanel() {
     const key = `resume:${host.cli_ref}`;
     setBusyKey(key);
     try {
-      const res = await resumeGame(host.cli_ref, host.running_app_ref);
+      const res = await launchWithSteamOrFallback(host.cli_ref, host.running_app_ref, true);
       if (!res.ok) {
         notify("Resume Failed", res.error ?? "Could not resume stream");
       }

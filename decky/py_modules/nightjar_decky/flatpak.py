@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import subprocess
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ try:
 except ImportError:
     pwd = None  # type: ignore[assignment]
 
+from ._compat import shlex_join
 from .config import FLATPAK_APP_ID
 
 CommandRunner = Callable[[Sequence[str], Mapping[str, str], float], subprocess.CompletedProcess[str]]
@@ -515,6 +517,33 @@ def build_launch_argv(
         else:
             argv.extend(["--host", clean_host])
     return argv
+
+
+def build_steam_shortcut_spec(
+    host_ref: str | None = None,
+    app_ref: str | None = None,
+    *,
+    branch: str | None = None,
+    flatpak_bin: str | None = None,
+    shortcut_name: str = "Nightjar (Decky)",
+) -> dict[str, Any]:
+    """Build Steam non-Steam shortcut fields preserving selected PC/game arguments."""
+    resolved_exe = flatpak_bin or shutil.which("flatpak") or "/usr/bin/flatpak"
+    argv = build_launch_argv(
+        host_ref=host_ref,
+        app_ref=app_ref,
+        branch=branch,
+        flatpak_bin=resolved_exe,
+    )
+    start_dir = os.path.dirname(resolved_exe) or "/usr/bin"
+    return {
+        "shortcut_name": shortcut_name,
+        "exe": resolved_exe,
+        "start_dir": start_dir,
+        "launch_options": shlex_join(argv[1:]),
+        "argv": argv,
+        "command": shlex_join(argv),
+    }
 
 
 def _clean_cli_arg(value: str | None) -> str | None:

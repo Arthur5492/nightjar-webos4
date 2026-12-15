@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -16,6 +17,7 @@ from nightjar_decky.flatpak import (
     apply_update,
     build_launch_argv,
     build_session_env,
+    build_steam_shortcut_spec,
     check_update,
     clean_subprocess_env,
     detect_installation,
@@ -23,7 +25,13 @@ from nightjar_decky.flatpak import (
     parse_flatpak_info,
     parse_remote_updates,
 )
-from nightjar_decky.launcher import launch_flatpak
+from nightjar_decky.launcher import (
+    MANAGED_SHORTCUT_NAME,
+    launch_flatpak,
+    load_managed_shortcut_id,
+    prepare_steam_launch,
+    save_managed_shortcut_id,
+)
 
 SAMPLE_FLATPAK_INFO = """Nightjar - Stream games from your PC
 
@@ -490,6 +498,42 @@ class FlatpakTests(unittest.TestCase):
         )
         self.assertTrue(res_wait["ok"])
         self.assertTrue(reaped.wait(timeout=2.0), "detached child must be reaped")
+
+    def test_build_steam_shortcut_spec_and_managed_id_persistence(self) -> None:
+        spec = build_steam_shortcut_spec(
+            host_ref="Desktop PC",
+            app_ref="Hollow Knight",
+            branch="stable",
+            flatpak_bin="/usr/bin/flatpak",
+        )
+        self.assertEqual(spec["shortcut_name"], MANAGED_SHORTCUT_NAME)
+        self.assertEqual(spec["exe"], "/usr/bin/flatpak")
+        self.assertEqual(spec["start_dir"], "/usr/bin")
+        self.assertEqual(
+            spec["launch_options"],
+            f"run --branch=stable {FLATPAK_APP_ID} stream 'Desktop PC' 'Hollow Knight'",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_dir = Path(tmp) / "settings"
+            self.assertIsNone(load_managed_shortcut_id(settings_dir))
+            self.assertFalse(save_managed_shortcut_id(settings_dir, 0))
+            self.assertTrue(save_managed_shortcut_id(settings_dir, 3141592653))
+            self.assertEqual(load_managed_shortcut_id(settings_dir), 3141592653)
+
+            prepared = prepare_steam_launch(
+                host_ref="Desktop PC",
+                app_ref="Hollow Knight",
+                install=FlatpakInstall(installed=True, branch="stable"),
+                settings_dir=settings_dir,
+                flatpak_bin="/usr/bin/flatpak",
+            )
+            self.assertTrue(prepared["ok"])
+            self.assertEqual(prepared["managed_app_id"], 3141592653)
+            self.assertEqual(prepared["launch_options"], spec["launch_options"])
+
+            self.assertTrue(save_managed_shortcut_id(settings_dir, None))
+            self.assertIsNone(load_managed_shortcut_id(settings_dir))
 
 
 if __name__ == "__main__":
