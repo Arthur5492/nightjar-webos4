@@ -260,6 +260,14 @@ final class PadEditor extends FrameLayout {
         changed();
     }
 
+    void setSelectedControlDragAim(boolean dragAim) {
+        if (selected == null || !selected.supportsDragAim()) return;
+        if (draft.spec(selected).dragAim == dragAim) return;
+        checkpoint(null);
+        draft.setDragAim(selected, dragAim);
+        changed();
+    }
+
     /** Whether Done keeps the layout for the connected controller alone (#154). */
     boolean forController() {
         return forController && controllerName != null;
