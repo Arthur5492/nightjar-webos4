@@ -1275,7 +1275,17 @@ impl Decoder {
                 self.installed_us = session::now_us();
                 return Ok(());
             }
-            if native_on && !self.v4l2_refused && setup.chroma_packing == 0 && !chroma444 {
+            let vk_gpu_present = matches!(self.hardware, Hardware::Auto(gpu, _) | Hardware::Vulkan(gpu) if !gpu.is_null());
+            let vk_next = vk_direct::rung_eligible(
+                native_on,
+                native_codec,
+                ten_bit,
+                chroma444,
+                setup.chroma_packing,
+                self.vk_refused,
+                vk_direct::presenter_wired() && vk_gpu_present,
+            );
+            if native_on && !self.v4l2_refused && !vk_next && setup.chroma_packing == 0 && !chroma444 {
                 if native_codec == NativeCodec::Av1 {
                     eprintln!(
                         "nightjar: native V4L2 decoder requested but AV1 is not supported by it (H.264/HEVC only); falling back to FFmpeg"

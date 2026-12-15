@@ -140,10 +140,16 @@ impl VaapiMap {
     }
 
     /// Maps the VAAPI picture `source` into `target`, an empty frame, as a Vulkan picture.
+    /// Returns the timestamp right after `vaSyncSurface` completed when the kept-import
+    /// path ran so decode-stage telemetry separates GPU decode wait from Vulkan mapping.
     ///
     /// # Safety
     /// `source` must be a live VAAPI frame and `target` an empty one.
-    pub unsafe fn map(&mut self, source: *const AVFrame, target: *mut AVFrame) -> Result<(), String> {
+    pub unsafe fn map(
+        &mut self,
+        source: *const AVFrame,
+        target: *mut AVFrame,
+    ) -> Result<Option<std::time::Instant>, String> {
         unsafe extern "C" {
             fn av_buffer_ref(reference: *const AVBufferRef) -> *mut AVBufferRef;
         }
@@ -166,11 +172,16 @@ impl VaapiMap {
             // Whether the surface's kept import served the picture, when one of ours mapped it.
             #[allow(unused_mut)]
             let mut cached = None;
+            #[allow(unused_mut)]
+            let mut synced_at = None;
             #[cfg(target_os = "linux")]
             if let Some(imports) = self.imports.as_mut() {
                 let ten_bit = interleaved.map_or(shape.2 == AV_PIX_FMT_P010LE, |(_, ten)| ten);
                 match imports.map(source, target, self.frames, ten_bit, interleaved.is_some()) {
-                    Ok(hit) => cached = Some(hit),
+                    Ok((hit, synced)) => {
+                        cached = Some(hit);
+                        synced_at = Some(synced);
+                    }
                     Err(why) => {
                         // `target` is empty again; drop custom `lock_frame`/`unlock_frame` hooks and
                         // recreate `self.frames` with FFmpeg's defaults before fallback mapping.
@@ -215,7 +226,7 @@ impl VaapiMap {
                 MAPPED_PICTURES.0.fetch_add(1, Relaxed);
                 MAPPED_PICTURES.1.fetch_add(u64::from(hit), Relaxed);
             }
-            Ok(())
+            Ok(synced_at)
         }
     }
 }

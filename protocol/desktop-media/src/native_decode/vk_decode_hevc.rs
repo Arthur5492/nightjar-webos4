@@ -2718,6 +2718,7 @@ impl Session {
                 queue_family,
                 copy_family,
                 &mem_props,
+                &profile,
                 bitstream_capacity,
                 probe.min_bitstream_size_alignment,
                 &mut open_guard,
@@ -2796,16 +2797,11 @@ impl Session {
                 output_create_flags: output_props.image_create_flags
                     | vk::ImageCreateFlags::MUTABLE_FORMAT
                     | vk::ImageCreateFlags::EXTENDED_USAGE,
-                // Distinct DPB images are reference slots *and* the setup-slot
-                // reconstruction target, so they carry DPB|DST (the format
-                // itself was probed with the DPB usage alone, because a
-                // combined DPB|DST usage query is refused by some drivers ÔÇö
-                // see `vk_decode::probe_formats_for_profile`).
+                // Distinct DPB images are dedicated reference/setup slots
+                // (`VIDEO_DECODE_DPB_KHR`, matching the DPB-only format probe
+                // and FFmpeg `libavcodec/vulkan_decode.c:1406-1407`).
                 dpb_usage_flags: match mode {
-                    OutputMode::Distinct => {
-                        vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-                            | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
-                    }
+                    OutputMode::Distinct => vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR,
                     // Coincide images are also the output and presented picture.
                     OutputMode::Coincide => {
                         dpb_props.image_usage_flags
@@ -2840,7 +2836,7 @@ impl Session {
             };
             // The async decode ring before the first-use reset (see the
             // H.264 session's open).
-            session.open_decode_ring(&mem_props)?;
+            session.open_decode_ring(&mem_props, &profile)?;
             // First-use reset on the decode queue before any decode (FFmpeg
             // `decode_reset`; see `vk_decode::Session::open_inner`).
             session.reset_video_session()?;
@@ -3197,7 +3193,11 @@ impl Session {
     }
 
     /// Builds the async decode ring at open (see the H.264 session's).
-    fn open_decode_ring(&mut self, mem_props: &vk::PhysicalDeviceMemoryProperties) -> Result<()> {
+    fn open_decode_ring(
+        &mut self,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        profile: &vk::VideoProfileInfoKHR<'_>,
+    ) -> Result<()> {
         // SAFETY: this session's device/pool/mem_props pair; the returned
         // slots are freed by `Drop`.
         self.ring = unsafe {
@@ -3205,6 +3205,7 @@ impl Session {
                 &self.device,
                 self.pool,
                 mem_props,
+                profile,
                 self.bitstream_capacity,
                 (
                     &mut self.bitstream_buffer,

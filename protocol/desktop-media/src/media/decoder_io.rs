@@ -485,7 +485,8 @@ impl VideoDecoder {
                         return Received::Error;
                     };
                     match map.map(raw.as_ptr(), mapped_raw.as_ptr()) {
-                        Ok(()) => {
+                        Ok(synced_at) => {
+                            *synced = synced_at;
                             // The mapped picture holds the surface; the decoded frame is empty
                             // again for the next `receive`.
                             av_frame_unref(raw.as_ptr());

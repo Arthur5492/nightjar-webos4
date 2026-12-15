@@ -168,6 +168,10 @@ unsafe fn make_picture_image(
         // to pick their decode paths, and an unprofiled image is undefined there.
         let mut profile_list =
             vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
+        // Single-allocation bind (`bind_image_memory2` offset 0 below) cannot
+        // bind a DISJOINT multi-planar image (`VUID-vkBindImageMemory2-pBindInfos-02858`);
+        // strip DISJOINT consistently so every picture pool allocates packed.
+        let create_flags = create_flags & !vk::ImageCreateFlags::DISJOINT;
         let mut info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
@@ -595,12 +599,16 @@ impl QueueSubmitCtx<'_> {
                 "the probed DPB picture format does not report VIDEO_DECODE_DPB usage",
             );
         }
-        // Reference/setup-slot views carry DPB|DST in both modes: the DPB bit
-        // for the reference binding (VUID 07245), the DST bit because the
-        // setup slot is the reconstruction target — matching the DPB image
-        // usage exactly.
-        let dpb_view_usage =
-            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
+        // Reference/setup-slot views match the DPB image's usage: DPB-only in
+        // Distinct mode (`VUID-VkVideoBeginCodingInfoKHR-slotIndex-07245`),
+        // and DPB|DST in Coincide mode where the same image is also the output.
+        let dpb_view_usage = match params.mode {
+            OutputMode::Distinct => vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR,
+            OutputMode::Coincide => {
+                vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+                    | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+            }
+        };
         let layered = is_layered(params.layered_dpb, params.mode);
         // SAFETY: Caller guarantees all handles belong to `self.device`; the
         // layout transition is fenced and waited here.
@@ -1218,6 +1226,7 @@ pub(super) unsafe fn open_decode_ring(
     device: &ash::Device,
     pool: vk::CommandPool,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
+    profile: &vk::VideoProfileInfoKHR<'_>,
     bitstream_capacity: usize,
     legacy_handles: (&mut vk::Buffer, &mut vk::DeviceMemory, &mut *mut u8),
 ) -> Result<Vec<DecodeRingSlot>> {
@@ -1226,9 +1235,9 @@ pub(super) unsafe fn open_decode_ring(
         std::mem::replace(legacy_handles.1, vk::DeviceMemory::null()),
         std::mem::replace(legacy_handles.2, ptr::null_mut()),
     );
-    // SAFETY: Caller guarantees `device`, `pool`, `mem_props`, and `legacy`
+    // SAFETY: Caller guarantees `device`, `pool`, `mem_props`, `profile`, and `legacy`
     // belong to the same live device; the returned slots are owned by the caller.
-    unsafe { make_decode_ring(device, pool, mem_props, bitstream_capacity, legacy) }
+    unsafe { make_decode_ring(device, pool, mem_props, profile, bitstream_capacity, legacy) }
 }
 
 /// Non-blocking health poll: probes every outstanding ring fence and advances
@@ -1810,6 +1819,7 @@ pub(super) unsafe fn create_session_queue_objects(
     queue_family: u32,
     copy_family: u32,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
+    profile: &vk::VideoProfileInfoKHR<'_>,
     bitstream_capacity: usize,
     min_bitstream_size_alignment: u64,
     open_guard: &mut SessionOpenGuard,
@@ -1885,7 +1895,7 @@ pub(super) unsafe fn create_session_queue_objects(
             align_up_usize(bitstream_capacity, min_bitstream_size_alignment as usize)
                 .ok_or(VkDecodeError::Overflow)?;
         let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
-            make_bitstream_buffer(device, mem_props, aligned_capacity)?;
+            make_bitstream_buffer(device, mem_props, profile, aligned_capacity)?;
         open_guard.record_bitstream(bitstream_buffer, bitstream_memory, bitstream_mapped);
         Ok(aligned_capacity)
     }

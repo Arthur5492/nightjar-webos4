@@ -111,7 +111,10 @@ unsafe fn shared_device(gpu: *mut c_void, codec: Codec) -> Result<SharedDevice, 
             device,
             physical_device: sdl.physical_device,
             video_queue_family: None,
-            copy_queue_family: None,
+            // SDL created its own graphics/present queue on `sdl.family`; passing it
+            // avoids `copy_queue_family` picking a transfer-only family SDL never enabled
+            // (`VUID-vkGetDeviceQueue-queueFamilyIndex-00384`).
+            copy_queue_family: Some(sdl.family),
             queue_lock: sdl.lock.cast(),
             get_instance_proc_addr,
         })
@@ -758,17 +761,27 @@ impl VkDirect {
                         return Err(message);
                     }
                     Err(DecodeFail::StaleDpb(message)) => {
-                        if self.awaiting_idr
-                            && !rebuilt
+                        if !rebuilt
                             && !submitted_any
                             && parsed_is_keyframe(parsed, frame.frame_type)
                         {
                             eprintln!(
-                                "nightjar: native Vulkan video stale DPB on recovery keyframe ({message}); rebuilding session once"
+                                "nightjar: native Vulkan video stale DPB on keyframe ({message}); rebuilding session once"
                             );
                             self.reset_for_rebuild();
                             rebuilt = true;
                             continue 'attempt;
+                        }
+                        if !self.awaiting_idr && !parsed_is_keyframe(parsed, frame.frame_type) {
+                            eprintln!(
+                                "nightjar: native Vulkan video missing reference ({message}); requesting IDR"
+                            );
+                            self.awaiting_idr = true;
+                            self.shared
+                                .counters
+                                .decode_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Ok(DecodeStatus::NeedIdr);
                         }
                         self.shared
                             .counters

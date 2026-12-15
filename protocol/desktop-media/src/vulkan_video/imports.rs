@@ -1145,11 +1145,11 @@ impl SurfaceImports {
         frames: *mut AVBufferRef,
         ten_bit: bool,
         interleaved: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, std::time::Instant), String> {
         // SAFETY: Caller guarantees `source`, `target`, and `frames` are live FFmpeg objects as documented.
         unsafe {
             // Syncs the surface: the decode is done before any copy reads it.
-            let export = dmabuf::export(source, &self.decline)?;
+            let (export, synced_at) = dmabuf::export_timed(source, &self.decline)?;
             let generation = export.generation();
             // Another pool or size: its surfaces are other buffers. The old imports go once no
             // mapped frame uses them.
@@ -1196,7 +1196,7 @@ impl SurfaceImports {
                 import.lock.with(|| ready_for_reuse(&mut frame_fields(import.frame)));
             }
             lend(target, source, frames, import)?;
-            Ok(hit)
+            Ok((hit, synced_at))
         }
     }
 }

@@ -397,6 +397,7 @@ pub(super) unsafe fn make_decode_ring(
     device: &ash::Device,
     pool: vk::CommandPool,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
+    profile: &vk::VideoProfileInfoKHR<'_>,
     bitstream_capacity: usize,
     legacy_bitstream: (vk::Buffer, vk::DeviceMemory, *mut u8),
 ) -> Result<Vec<DecodeRingSlot>> {
@@ -448,7 +449,7 @@ pub(super) unsafe fn make_decode_ring(
             Vec::with_capacity(DECODE_RING_DEPTH - 1);
         if failure.is_none() {
             for _ in 1..DECODE_RING_DEPTH {
-                match make_bitstream_buffer(device, mem_props, bitstream_capacity) {
+                match make_bitstream_buffer(device, mem_props, profile, bitstream_capacity) {
                     Ok(bitstream) => bitstreams.push(bitstream),
                     Err(e) => {
                         failure = Some(e);
@@ -2368,6 +2369,7 @@ impl Session {
                 queue_family,
                 copy_family,
                 &mem_props,
+                &profile,
                 bitstream_capacity,
                 probe.min_bitstream_size_alignment,
                 &mut open_guard,
@@ -2451,17 +2453,11 @@ impl Session {
                 output_create_flags: output_props.image_create_flags
                     | vk::ImageCreateFlags::MUTABLE_FORMAT
                     | vk::ImageCreateFlags::EXTENDED_USAGE,
-                // Distinct DPB images are reference slots *and* the setup-slot
-                // reconstruction target, so they carry DPB|DST (both verified
-                // in the format's optimal-tiling features above; the format
-                // itself was probed with the DPB usage alone, because a
-                // combined DPB|DST usage query is refused by some drivers —
-                // see `probe_formats_for_profile`).
+                // Distinct DPB images are dedicated reference/setup slots
+                // (`VIDEO_DECODE_DPB_KHR`, matching the DPB-only format probe
+                // and FFmpeg `libavcodec/vulkan_decode.c:1406-1407`).
                 dpb_usage_flags: match mode {
-                    OutputMode::Distinct => {
-                        vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-                            | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
-                    }
+                    OutputMode::Distinct => vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR,
                     // Coincide images are also the output and presented picture
                     // (FFmpeg `libavcodec/vulkan_decode.c:1053-1056`).
                     OutputMode::Coincide => {
@@ -2502,7 +2498,7 @@ impl Session {
             // The async decode ring (command buffers, fences, per-slot
             // bitstream buffers) before the first-use reset: its slot 0 takes
             // the open-time bitstream buffer above.
-            session.open_decode_ring(&mem_props)?;
+            session.open_decode_ring(&mem_props, &profile)?;
             // First-use reset on the decode queue before any decode (FFmpeg
             // `decode_reset`, `libavcodec/vulkan_decode.c:1468-1472` calls it
             // at session init): begin/control(RESET)/end, submitted and waited.
@@ -2873,7 +2869,11 @@ impl Session {
     /// open-time bitstream buffer moves into slot 0, the other slots allocate
     /// their own. On failure the session's `Drop` frees whatever exists (the
     /// ring allocation destroys its own partial work, legacy handles nulled).
-    fn open_decode_ring(&mut self, mem_props: &vk::PhysicalDeviceMemoryProperties) -> Result<()> {
+    fn open_decode_ring(
+        &mut self,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        profile: &vk::VideoProfileInfoKHR<'_>,
+    ) -> Result<()> {
         // SAFETY: this session's device/pool/mem_props pair; the returned
         // slots are freed by `Drop`.
         self.ring = unsafe {
@@ -2881,6 +2881,7 @@ impl Session {
                 &self.device,
                 self.pool,
                 mem_props,
+                profile,
                 self.bitstream_capacity,
                 (
                     &mut self.bitstream_buffer,
@@ -3862,17 +3863,23 @@ pub(super) unsafe fn probe_formats_for_profile(
 pub(super) unsafe fn make_bitstream_buffer(
     device: &ash::Device,
     mem_props: &vk::PhysicalDeviceMemoryProperties,
+    profile: &vk::VideoProfileInfoKHR<'_>,
     capacity: usize,
 ) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
-    // SAFETY: Caller guarantees the device/mem_props pairing.
+    // SAFETY: Caller guarantees the device/mem_props/profile pairing.
     unsafe {
+        // VUID-VkBufferCreateInfo-usage-04813: a buffer with VIDEO_DECODE_SRC_KHR
+        // must chain a VkVideoProfileListInfoKHR containing the decode profile.
+        let mut profile_list =
+            vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
         let buffer = device.create_buffer(
             &vk::BufferCreateInfo::default()
                 .size(capacity as u64)
                 .usage(
                     vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR | vk::BufferUsageFlags::TRANSFER_DST,
                 )
-                .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .push_next(&mut profile_list),
             None,
         )?;
         let requirements = device.get_buffer_memory_requirements(buffer);

@@ -358,19 +358,22 @@ fn frame_type_raw(frame_type: Av1FrameType) -> u8 {
     }
 }
 
-/// The std `OrderHints[8]`: the low byte of each tracked slot hint in the
-/// pre-refresh snapshot (`None` â€” never refreshed â€” reads 0).
+/// The std `OrderHints[8]`: the low byte of each named AV1 reference's order
+/// hint (`INTRA_FRAME = 0`, `LAST_FRAME = 1`..`ALTREF_FRAME = 7`).
 fn order_hints_u8(frame: &Av1FrameInfo) -> [u8; 8] {
-    std::array::from_fn(|slot| frame.slot_order_hints[slot].map_or(0, |hint| hint as u8))
+    std::array::from_fn(|name| frame.order_hints[name] as u8)
 }
 
-/// A frame's `ref_frame_sign_bias[8]` packed as a bitmask (bit per reference
-/// name), stored on the refreshed slot entry at `apply_refresh`.
+/// A frame's `ref_frame_sign_bias[8]` packed as a bitmask (bit per AV1
+/// reference name: bit 0 `INTRA_FRAME` stays 0, bits 1..=7 are
+/// `LAST_FRAME..ALTREF_FRAME`), stored on the refreshed slot entry at
+/// `apply_refresh`.
 fn sign_bias_mask(frame: &Av1FrameInfo) -> u8 {
     frame
         .ref_frame_sign_bias
         .iter()
         .enumerate()
+        .skip(1)
         .fold(
             0u8,
             |mask, (name, &bias)| if bias { mask | (1 << name) } else { mask },
@@ -700,6 +703,17 @@ impl OwnedStdAv1Picture {
                 }
                 Ok(out)
             };
+            // `cros-codecs` expands coded secondary CDEF strength `3` to `4`
+            // (parser.rs:2654-2666); Vulkan `StdVideoAV1CDEF` expects the raw
+            // 2-bit bitstream syntax element (0..=3).
+            let to_sec_u8s = |values: &[u32; 8], why: &'static str| -> Result<[u8; 8]> {
+                let mut out = [0u8; 8];
+                for (slot, &value) in out.iter_mut().zip(values.iter()) {
+                    let coded = if value == 4 { 3 } else { value };
+                    *slot = u8_of(coded, why)?;
+                }
+                Ok(out)
+            };
             StdVideoAV1CDEF {
                 cdef_damping_minus_3: u8_of(
                     damping_minus_3,
@@ -710,7 +724,7 @@ impl OwnedStdAv1Picture {
                     &frame.cdef.cdef_y_pri_strength,
                     "AV1 cdef_y_pri_strength exceeds u8",
                 )?,
-                cdef_y_sec_strength: to_u8s(
+                cdef_y_sec_strength: to_sec_u8s(
                     &frame.cdef.cdef_y_sec_strength,
                     "AV1 cdef_y_sec_strength exceeds u8",
                 )?,
@@ -718,7 +732,7 @@ impl OwnedStdAv1Picture {
                     &frame.cdef.cdef_uv_pri_strength,
                     "AV1 cdef_uv_pri_strength exceeds u8",
                 )?,
-                cdef_uv_sec_strength: to_u8s(
+                cdef_uv_sec_strength: to_sec_u8s(
                     &frame.cdef.cdef_uv_sec_strength,
                     "AV1 cdef_uv_sec_strength exceeds u8",
                 )?,
@@ -824,15 +838,20 @@ impl OwnedStdAv1Picture {
             unsafe { std::mem::zeroed::<StdVideoAV1FilmGrain>() }
         };
         let coded_denom = if frame.use_superres {
-            u8_of(
-                frame
-                    .superres_denom
-                    .checked_sub(8)
-                    .ok_or(VkAv1DecodeError::BadParams(
-                        "AV1 superres_denom below 8 (coded_denom cannot be built)",
-                    ))?,
-                "AV1 coded_denom exceeds u8",
-            )?
+            // `cros-codecs` adds `SUPERRES_DENOM_MIN = 9` (parser.rs:1540);
+            // the 3-bit bitstream syntax element `coded_denom` is `0..=7`.
+            let coded = frame
+                .superres_denom
+                .checked_sub(9)
+                .ok_or(VkAv1DecodeError::BadParams(
+                    "AV1 superres_denom below 9 (coded_denom cannot be built)",
+                ))?;
+            if coded > 7 {
+                return Err(VkAv1DecodeError::BadParams(
+                    "AV1 coded_denom exceeds 3-bit range (0..=7)",
+                ));
+            }
+            coded as u8
         } else {
             0
         };
@@ -1278,6 +1297,12 @@ impl Av1SlotMirror {
     }
 
     pub fn resolve_ref_names(&self, frame: &Av1FrameInfo) -> [i32; 7] {
+        if matches!(
+            frame.frame_type,
+            Av1FrameType::KeyFrame | Av1FrameType::IntraOnlyFrame
+        ) {
+            return [-1; 7];
+        }
         std::array::from_fn(|name| {
             self.dpb_of(frame.ref_frame_indices[name] as usize)
                 .map_or(-1, |dpb| dpb as i32)
@@ -1353,6 +1378,21 @@ impl Av1SlotMirror {
                 });
             }
         }
+    }
+
+    /// When `show_existing_frame` presents a stored keyframe, AV1 refreshes
+    /// every reference slot with that keyframe (mirroring `av1.rs:576-584`).
+    pub fn apply_show_existing_keyframe(&mut self, slot_idx: usize) -> bool {
+        let Some(entry) = self.entry(slot_idx).cloned() else {
+            return false;
+        };
+        if entry.frame_type != frame_type_raw(Av1FrameType::KeyFrame) {
+            return false;
+        }
+        for slot in &mut self.slots {
+            *slot = Some(entry.clone());
+        }
+        true
     }
 
     /// The tracked entry behind AV1 slot `slot` (reference-info building).
@@ -1854,6 +1894,7 @@ impl Session {
                 queue_family,
                 copy_family,
                 &mem_props,
+                &profile,
                 bitstream_capacity,
                 probe.min_bitstream_size_alignment,
                 &mut open_guard,
@@ -1951,15 +1992,12 @@ impl Session {
                 output_create_flags: output_props.image_create_flags
                     | vk::ImageCreateFlags::MUTABLE_FORMAT
                     | vk::ImageCreateFlags::EXTENDED_USAGE,
-                // Distinct DPB images are reference slots *and* the setup-slot
-                // reconstruction target, so they carry DPB|DST (the format
-                // itself was probed with the DPB usage alone, because a
-                // combined DPB|DST usage query is refused by some drivers ÔÇö
-                // see `vk_decode::probe_formats_for_profile`).
+                // Distinct DPB images are dedicated reference/setup slots
+                // (`VIDEO_DECODE_DPB_KHR`, matching the DPB-only format probe
+                // and FFmpeg `libavcodec/vulkan_decode.c:1406-1407`).
                 dpb_usage_flags: match mode {
                     OutputMode::Distinct => {
-                        let mut usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
-                            | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
+                        let mut usage = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
                         if dpb_transfer_src {
                             usage |= vk::ImageUsageFlags::TRANSFER_SRC;
                         }
@@ -2013,7 +2051,7 @@ impl Session {
             };
             // The async decode ring before the first-use reset (see the
             // H.264 session's open).
-            session.open_decode_ring(&mem_props)?;
+            session.open_decode_ring(&mem_props, &profile)?;
             // First-use reset on the decode queue before any decode (FFmpeg
             // `decode_reset`; see `vk_decode::Session::open_inner`).
             session.reset_video_session()?;
@@ -2478,6 +2516,25 @@ impl Session {
         let lease = Arc::clone(lease);
         let output_image = lease.image();
         let semaphore_value = lease.semaphore_value();
+        // Displaying an existing keyframe refreshes all 8 logical reference
+        // slots to that entry (AV1 spec §6.8.2); release any displaced leases.
+        if self
+            .slot_mirror
+            .apply_show_existing_keyframe(info.frame.frame_to_show_map_idx as usize)
+        {
+            let named = slot_dpb_names(&self.slot_mirror);
+            let retained_indices: Vec<usize> = self
+                .retained_dst
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, retained)| retained.is_some().then_some(idx))
+                .collect();
+            for stale_dpb in retained_dpbs_to_release(&named, &retained_indices) {
+                if let Some(retained) = self.retained_dst.get_mut(stale_dpb) {
+                    *retained = None;
+                }
+            }
+        }
         if info.frame.render_width > 0 && info.frame.render_height > 0 {
             self.display = (info.frame.render_width, info.frame.render_height);
         }
@@ -2567,7 +2624,11 @@ impl Session {
     }
 
     /// Builds the async decode ring at open (see the H.264 session's).
-    fn open_decode_ring(&mut self, mem_props: &vk::PhysicalDeviceMemoryProperties) -> Result<()> {
+    fn open_decode_ring(
+        &mut self,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        profile: &vk::VideoProfileInfoKHR<'_>,
+    ) -> Result<()> {
         // SAFETY: this session's device/pool/mem_props pair; the returned
         // slots are freed by `Drop`.
         self.ring = unsafe {
@@ -2575,6 +2636,7 @@ impl Session {
                 &self.device,
                 self.pool,
                 mem_props,
+                profile,
                 self.bitstream_capacity,
                 (
                     &mut self.bitstream_buffer,

@@ -706,13 +706,38 @@ fn sign_bias_masks_pass_whole_to_active_and_setup_infos() {
     // biases differ entirely.
     assert_eq!(build_reference_info(entry).RefFrameSignBias, mask);
     let mut later = info.frame.clone();
-    later.ref_frame_sign_bias = [true, false, false, false, false, false, false, false];
-    // The setup slot carries the current (later) frame's whole mask.
+    // LAST_FRAME (reference name 1) set; bit 0 (INTRA_FRAME) is always cleared.
+    later.ref_frame_sign_bias = [true, true, false, false, false, false, false, false];
+    // The setup slot carries the current (later) frame's whole mask (bits 1..=7 only).
     assert_eq!(
         build_setup_reference_info(&later).RefFrameSignBias,
-        0b0000_0001
+        0b0000_0010
     );
     assert_eq!(build_setup_reference_info(&frame).RefFrameSignBias, mask);
+
+    // OrderHints[8] must carry named reference hints (`frame.order_hints`), not raw slots.
+    let mut named = info.frame.clone();
+    named.slot_order_hints = [Some(10), Some(11), Some(12), Some(13), Some(14), Some(15), Some(16), Some(17)];
+    named.order_hints = [0, 16, 15, 14, 13, 12, 11, 10];
+    assert_eq!(order_hints_u8(&named), [0, 16, 15, 14, 13, 12, 11, 10]);
+
+    // Intra / key frames must not bind inter references even when slot 0 is populated.
+    let mut intra = info.frame.clone();
+    intra.frame_type = Av1FrameType::KeyFrame;
+    intra.ref_frame_indices = [0; 7];
+    assert_eq!(mirror.resolve_ref_names(&intra), [-1; 7]);
+    assert!(mirror.reference_dpbs(&intra).is_empty());
+
+    // Showing an existing keyframe refreshes all 8 logical slots to that DPB entry.
+    let mut kf = info.frame.clone();
+    kf.frame_type = Av1FrameType::KeyFrame;
+    kf.refresh_frame_flags = 0b0000_0001; // slot 0 only
+    let mut show_mirror = Av1SlotMirror::new(4);
+    show_mirror.apply_refresh(&kf, 3);
+    assert!(show_mirror.apply_show_existing_keyframe(0));
+    for slot in 0..8 {
+        assert_eq!(show_mirror.dpb_of(slot), Some(3));
+    }
 }
 
 #[test]
@@ -968,7 +993,12 @@ fn slot_mirror_refresh_and_resolution_follow_the_parser_snapshots() {
         assert_eq!(mirror.dpb_of(slot), Some(dpb0), "slot {slot}");
         assert_eq!(mirror.order_hint_of(slot), Some(0), "slot {slot}");
     }
-    assert_eq!(mirror.resolve_ref_names(&key.frame), [dpb0 as i32; 7]);
+    assert_eq!(
+        mirror.resolve_ref_names(&key.frame),
+        [-1; 7],
+        "keyframe never binds inter references"
+    );
+    assert_eq!(mirror.resolve_ref_names(&inter.frame), [dpb0 as i32; 7]);
 
     // Inter (clip AU1): every name resolves to the keyframe image; the
     // clip refreshes a subset â€” tweak to refresh slot 0 only and check

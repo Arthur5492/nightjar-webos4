@@ -47,10 +47,11 @@ impl App {
         );
         // Without V-Sync the GPU renderer tears where it can (`prefers_immediate`); the property
         // holds for the stream, so the VRR pacing's later interval changes follow it too.
-        // A VRR stream without Tear-free VRR accepts tearing (`wl_scanout::vrr_tearing`).
+        // Tear-free VRR (`MAILBOX`) is the default on Wayland; `NIGHTJAR_WAYLAND_VRR_TEARING=1`
+        // opts into tearing `IMMEDIATE` under VRR (`wl_scanout::vrr_tearing`).
         #[cfg(target_os = "linux")]
         sdl::set_vrr_tearing(stream::wl_scanout::vrr_tearing(
-            true,
+            false,
             stream::wl_scanout::env_on(stream::wl_scanout::VRR_TEARING_ENV),
         ));
         // "HDR brightness follows the desktop": an installed description follows it in place.

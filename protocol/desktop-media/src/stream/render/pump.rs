@@ -211,6 +211,14 @@ impl Streaming {
         }
         let mut frames = std::mem::take(&mut self.taken_frames);
         std::mem::swap(&mut *lock(&self.shared.frames), &mut frames);
+        if !frames.is_empty()
+            && (self.pacer.mode == PacingMode::HostTimes || self.pacer.host_grid())
+        {
+            // Observe the live compressed decode queue once for the whole drained batch so a
+            // render-thread stall draining several ready pictures does not count one sample
+            // multiple times and falsely trip `decoder_behind`.
+            self.pacer.observe_decode_queue(self.session.decode_queue_len());
+        }
         for mut decoded in frames.drain(..) {
             let coded = decoded
                 .picture
@@ -257,11 +265,6 @@ impl Streaming {
             }
             self.last_arrival = Some((decoded.rtp, decoded.receive_us));
             self.doctor.arrived(decoded.number, decoded.rtp, decoded.host_latency, decoded.receive_us, self.facts.fps.max(0) as u32);
-            // Frames still waiting to be decoded: a queue that stays non-empty makes this
-            // picture's lateness the backlog's.
-            if self.pacer.mode == PacingMode::HostTimes || self.pacer.host_grid() {
-                self.pacer.set_decode_queue(self.session.decode_queue_len());
-            }
             self.pacer.accept(decoded);
         }
         self.taken_frames = frames;
@@ -370,6 +373,9 @@ impl Streaming {
 
     /// Whether a display plane may still take the pictures (`kms_scanout`).
     pub(super) fn kms_usable(&self) -> bool {
+        if lut::gates_direct_paths(self.lut.is_active()) {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         return self.kms.as_ref().is_some_and(kms_scanout::Scanout::usable);
         #[cfg(not(target_os = "linux"))]
@@ -380,6 +386,9 @@ impl Streaming {
     /// renderer, as before, with a notice the first time the planes give up.
     #[cfg(target_os = "linux")]
     pub(super) fn scan_out(&mut self, decoded: &pipeline::Decoded) -> bool {
+        if lut::gates_direct_paths(self.lut.is_active()) {
+            return false;
+        }
         let Some(kms) = self.kms.as_mut().filter(|kms| kms.usable()) else { return false };
         let (scaling, top) = (self.settings.video_scaling, self.settings.align_video_top);
         let result = match self.texture.scanout_hdr(decoded) {

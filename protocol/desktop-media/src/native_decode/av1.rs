@@ -210,6 +210,18 @@ impl std::fmt::Debug for Av1Parser {
     }
 }
 
+/// Parsed `timing_info()` from a sequence header that sets `timing_info_present_flag`,
+/// paired with the payload bit range `[6..end)` covering `timing_info()` and the
+/// trailing `decoder_model_info_present_flag` bit (always `0`, since guard 2 rejects `1`).
+/// `cros-codecs` 0.0.6 calls `read_bits::<u32>(32)` inside `parse_timing_info`, which its
+/// own `BitReader` rejects (`> 31 bits`); we strip those bits before handing the OBU to
+/// `cros` and restore the exact parsed `Av1TimingInfo` onto `Av1SeqParams`.
+#[derive(Clone, Debug)]
+struct ScannedTimingInfo {
+    timing: Av1TimingInfo,
+    strip_bits: Range<usize>,
+}
+
 /// One OBU located by the structural pre-validation walk.
 #[derive(Clone)]
 struct WalkedObu {
@@ -218,6 +230,8 @@ struct WalkedObu {
     range: Range<usize>,
     /// Payload only, in AU coordinates.
     payload_range: Range<usize>,
+    /// Present for sequence headers that signal `timing_info_present_flag = 1`.
+    timing_override: Option<ScannedTimingInfo>,
 }
 
 /// The tile-group walk result (offsets relative to the tile-group data start).
@@ -329,9 +343,30 @@ impl Av1Parser {
         let mut tile_groups: Vec<Av1TileGroupInfo> = Vec::new();
 
         for walked in obus {
+            let rewritten_seq;
+            let (obu_slice, expected_len) = if walked.obu_type == 1 {
+                if let Some(scanned) = &walked.timing_override {
+                    rewritten_seq = strip_sequence_header_timing(
+                        &au[walked.range.clone()],
+                        walked.payload_range.start - walked.range.start,
+                        scanned.strip_bits.clone(),
+                    )?;
+                    (rewritten_seq.as_slice(), rewritten_seq.len())
+                } else {
+                    (
+                        &au[walked.range.start..],
+                        walked.range.end - walked.range.start,
+                    )
+                }
+            } else {
+                (
+                    &au[walked.range.start..],
+                    walked.range.end - walked.range.start,
+                )
+            };
             let obu = match self
                 .cros
-                .read_obu(&au[walked.range.start..])
+                .read_obu(obu_slice)
                 .map_err(|e| ParseError::Malformed(brief(e)))?
             {
                 ObuAction::Process(obu) => obu,
@@ -339,7 +374,7 @@ impl Av1Parser {
                 // walked length (not cros's header-only drop length) advances us.
                 ObuAction::Drop(_) => continue,
             };
-            if obu.bytes_used != walked.range.end - walked.range.start {
+            if obu.bytes_used != expected_len {
                 return Err(ParseError::Malformed(
                     "cros and the OBU walk disagree on an OBU length".into(),
                 ));
@@ -355,7 +390,12 @@ impl Av1Parser {
                     }
                     match self.cros.parse_obu(obu) {
                         Ok(ParsedObu::SequenceHeader(seq)) => {
-                            self.params = Some(map_seq_params(&seq));
+                            let mut params = map_seq_params(&seq);
+                            if let Some(scanned) = &walked.timing_override {
+                                params.timing_info_present_flag = true;
+                                params.timing_info = Some(scanned.timing.clone());
+                            }
+                            self.params = Some(params);
                             self.slot_order_hints = [None; NUM_REF_FRAMES];
                         }
                         Ok(_) => {
@@ -655,13 +695,16 @@ fn walk_obus_into(au: &[u8], obus: &mut Vec<WalkedObu>) -> Result<(), ParseError
                 "AV1 OBU size overruns the access unit".into(),
             ));
         }
-        if obu_type == 1 {
-            scan_sequence_header(&au[payload_start..payload_end])?;
-        }
+        let timing_override = if obu_type == 1 {
+            scan_sequence_header(&au[payload_start..payload_end])?
+        } else {
+            None
+        };
         obus.push(WalkedObu {
             obu_type,
             range: start..payload_end,
             payload_range: payload_start..payload_end,
+            timing_override,
         });
         pos = payload_end;
     }
@@ -705,7 +748,7 @@ impl<'a> BitScan<'a> {
         Ok(())
     }
 
-    fn skip_uvlc(&mut self) -> Result<(), ParseError> {
+    fn read_uvlc(&mut self) -> Result<u32, ParseError> {
         let mut leading_zeroes = 0usize;
         loop {
             if self.read(1)? != 0 {
@@ -718,19 +761,26 @@ impl<'a> BitScan<'a> {
                 ));
             }
         }
-        self.skip(leading_zeroes)
+        if leading_zeroes >= 32 {
+            return Ok(u32::MAX);
+        }
+        let value = self.read(leading_zeroes)?;
+        Ok(value.wrapping_add((1u32 << leading_zeroes) - 1))
     }
 }
 
 /// The sequence-header pre-scan: rejects decoder-model sequences (guard 2) and maximum
-/// frame dimensions that would overflow cros's fixed tile arrays (guard 3). Reads only the
-/// syntax up to `use_128x128_superblock`, which is all the guards need.
-fn scan_sequence_header(payload: &[u8]) -> Result<(), ParseError> {
+/// frame dimensions that would overflow cros's fixed tile arrays (guard 3), and extracts
+/// `timing_info()` so `cros-codecs` 0.0.6's 31-bit reader limit on the 32-bit timing
+/// fields can be bypassed without losing timing metadata. Reads only the syntax up to
+/// `use_128x128_superblock`, which is all the guards need.
+fn scan_sequence_header(payload: &[u8]) -> Result<Option<ScannedTimingInfo>, ParseError> {
     let mut r = BitScan::new(payload);
     r.read(3)?; // seq_profile
     r.read(1)?; // still_picture
     let reduced_still_picture_header = r.read(1)? == 1;
     let (max_frame_width_minus_1, max_frame_height_minus_1);
+    let mut timing_override = None;
     if reduced_still_picture_header {
         r.read(5)?; // operating_points[0].seq_level_idx
         let width_bits_minus_1 = r.read(4)?;
@@ -739,12 +789,16 @@ fn scan_sequence_header(payload: &[u8]) -> Result<(), ParseError> {
         max_frame_height_minus_1 = r.read(usize::try_from(height_bits_minus_1).unwrap_or(0) + 1)?;
     } else {
         if r.read(1)? == 1 {
-            // timing_info_present_flag
-            r.skip(32)?; // num_units_in_display_tick
-            r.skip(32)?; // time_scale
-            if r.read(1)? == 1 {
-                r.skip_uvlc()?; // num_ticks_per_picture_minus_1
-            }
+            // timing_info_present_flag (bit 5 of payload).
+            let strip_start = r.pos;
+            let num_units_in_display_tick = r.read(32)?;
+            let time_scale = r.read(32)?;
+            let equal_picture_interval = r.read(1)? == 1;
+            let num_ticks_per_picture_minus_1 = if equal_picture_interval {
+                r.read_uvlc()?
+            } else {
+                0
+            };
             if r.read(1)? == 1 {
                 // decoder_model_info_present_flag: cros indexes an empty Vec with the
                 // buffer-removal times of such streams (module header, guard 2).
@@ -752,6 +806,16 @@ fn scan_sequence_header(payload: &[u8]) -> Result<(), ParseError> {
                     "AV1 sequence signals decoder model info (parser panic guard)".into(),
                 ));
             }
+            let strip_end = r.pos;
+            timing_override = Some(ScannedTimingInfo {
+                timing: Av1TimingInfo {
+                    num_units_in_display_tick,
+                    time_scale,
+                    equal_picture_interval,
+                    num_ticks_per_picture_minus_1,
+                },
+                strip_bits: strip_start..strip_end,
+            });
         }
         let initial_display_delay_present = r.read(1)?;
         let operating_points_cnt_minus_1 = r.read(5)?;
@@ -783,7 +847,82 @@ fn scan_sequence_header(payload: &[u8]) -> Result<(), ParseError> {
             "AV1 max frame dimensions exceed the tile-array panic guard".into(),
         ));
     }
-    Ok(())
+    Ok(timing_override)
+}
+
+/// Rewrites a sequence-header OBU with `timing_info_present_flag` cleared and the
+/// `[strip_bits.start..strip_bits.end)` `timing_info() + decoder_model_info_present_flag`
+/// bits removed so `cros-codecs` 0.0.6 can parse the remaining sequence syntax without
+/// hitting its 31-bit reader limit. Outside `parse_timing_info`, `cros` only inspects
+/// `timing_info` when `decoder_model_info_present_flag` is set (already refused by guard 2).
+fn strip_sequence_header_timing(
+    obu: &[u8],
+    payload_offset: usize,
+    strip_bits: Range<usize>,
+) -> Result<Vec<u8>, ParseError> {
+    let header_len = if obu.first().is_some_and(|&b| b & 0x04 != 0) {
+        2
+    } else {
+        1
+    };
+    let payload = obu
+        .get(payload_offset..)
+        .ok_or_else(|| ParseError::Malformed("AV1 sequence header payload offset out of range".into()))?;
+    let last_nz = payload
+        .iter()
+        .rposition(|&b| b != 0)
+        .ok_or_else(|| ParseError::Malformed("AV1 sequence header missing trailing_one_bit".into()))?;
+    let trailing_one_bit = last_nz * 8 + (7 - payload[last_nz].trailing_zeros() as usize);
+    if strip_bits.start != 6 || strip_bits.end > trailing_one_bit {
+        return Err(ParseError::Malformed(
+            "truncated AV1 sequence header after timing_info".into(),
+        ));
+    }
+
+    let mut new_payload = Vec::with_capacity(payload.len());
+    let mut cur_byte = 0u8;
+    let mut bits_in_byte = 0u8;
+    let mut push_bit = |bit: u8| {
+        cur_byte = (cur_byte << 1) | (bit & 1);
+        bits_in_byte += 1;
+        if bits_in_byte == 8 {
+            new_payload.push(cur_byte);
+            cur_byte = 0;
+            bits_in_byte = 0;
+        }
+    };
+    let bit_at = |pos: usize| (payload[pos / 8] >> (7 - (pos % 8))) & 1;
+
+    // seq_profile (3), still_picture (1), reduced_still_picture_header (1)
+    for pos in 0..5 {
+        push_bit(bit_at(pos));
+    }
+    // timing_info_present_flag = 0
+    push_bit(0);
+    // Everything after decoder_model_info_present_flag through trailing_one_bit.
+    for pos in strip_bits.end..=trailing_one_bit {
+        push_bit(bit_at(pos));
+    }
+    if bits_in_byte > 0 {
+        new_payload.push(cur_byte << (8 - bits_in_byte));
+    }
+
+    let mut out = Vec::with_capacity(header_len + 5 + new_payload.len());
+    out.extend_from_slice(&obu[..header_len]);
+    let mut size = new_payload.len();
+    loop {
+        let mut byte = (size & 0x7F) as u8;
+        size >>= 7;
+        if size != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if size == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&new_payload);
+    Ok(out)
 }
 
 /// Total tiles in the grid (checked; the caller validated the grid via the header parse).
@@ -1072,6 +1211,7 @@ fn map_frame_info(
         ref_frame_indices: fh.ref_frame_idx,
         ref_order_hint: fh.ref_order_hint,
         slot_order_hints: *slot_snapshot,
+        order_hints: fh.order_hints,
         render_width: fh.render_width,
         render_height: fh.render_height,
         frame_width: fh.frame_width,
@@ -1142,7 +1282,18 @@ fn map_frame_info(
             u8::try_from(fh.skip_mode_frame[1]).unwrap_or(u8::MAX),
         ],
         superres_denom: fh.superres_denom,
-        ref_frame_sign_bias: fh.ref_frame_sign_bias,
+        // `cros-codecs` stores `ref_frame_sign_bias[i]` for `i in 0..7` (LAST_FRAME..ALTREF_FRAME).
+        // Shift into AV1 / Vulkan reference-name indices: 0 = INTRA_FRAME (false), 1..=7 = LAST..ALTREF.
+        ref_frame_sign_bias: [
+            false,
+            fh.ref_frame_sign_bias[0],
+            fh.ref_frame_sign_bias[1],
+            fh.ref_frame_sign_bias[2],
+            fh.ref_frame_sign_bias[3],
+            fh.ref_frame_sign_bias[4],
+            fh.ref_frame_sign_bias[5],
+            fh.ref_frame_sign_bias[6],
+        ],
         delta_q_present: fh.quantization_params.delta_q_present,
         delta_q_res: fh.quantization_params.delta_q_res,
         diff_uv_delta: fh.quantization_params.diff_uv_delta,
@@ -1784,5 +1935,109 @@ mod tests {
             .parse_access_unit(bare_frame_au2)
             .expect("AU2 without TD parses cleanly after recovery");
         assert_eq!(recovered_2.frame.order_hint, 2);
+    }
+
+    #[test]
+    fn sequence_header_with_timing_info_parses_and_preserves_32bit_fields() {
+        // Real AMD AMF AV1 streams set `timing_info_present_flag = 1` with 32-bit
+        // `num_units_in_display_tick` and `time_scale`, which `cros-codecs` 0.0.6's
+        // 31-bit reader rejects. Inject `timing_info` into the real AV1 clip's AU0
+        // sequence header (both equal_picture_interval=false and =true) and verify
+        // the full AU0 + AU1 parse cleanly and preserve exact 32-bit timing values.
+        let clip = crate::mp4::read(AV1_CLIP).unwrap();
+        let au0 = &clip.samples[0];
+        let obus = walk_obus(au0).expect("clip AU0 walks");
+        let seq_obu = obus.iter().find(|o| o.obu_type == 1).expect("AU0 has seq");
+        let orig_payload = &au0[seq_obu.payload_range.clone()];
+        let last_nz = orig_payload.iter().rposition(|&b| b != 0).unwrap();
+        let orig_trailing_one = last_nz * 8 + (7 - orig_payload[last_nz].trailing_zeros() as usize);
+
+        let build_au_with_timing = |ticks: u32,
+                                    scale: u32,
+                                    equal: bool,
+                                    ticks_per_pic_m1: u32,
+                                    decoder_model: bool|
+         -> Vec<u8> {
+            let mut w = BitWriter::default();
+            let bit_at = |pos: usize| u32::from((orig_payload[pos / 8] >> (7 - (pos % 8))) & 1);
+            // seq_profile(3), still_picture(1), reduced_still_picture_header(1)=0
+            for pos in 0..5 {
+                w.write_bits(bit_at(pos), 1);
+            }
+            assert_eq!(bit_at(4), 0, "fixture uses full sequence header");
+            assert_eq!(bit_at(5), 0, "fixture starts without timing_info");
+            w.write_bits(1, 1); // timing_info_present_flag = 1
+            w.write_bits(ticks, 32);
+            w.write_bits(scale, 32);
+            w.write_bits(u32::from(equal), 1);
+            if equal {
+                // Encode uvlc(ticks_per_pic_m1): for small values v = ticks_per_pic_m1 + 1.
+                let v = ticks_per_pic_m1 + 1;
+                let leading = 31 - v.leading_zeros();
+                for _ in 0..leading {
+                    w.write_bits(0, 1);
+                }
+                w.write_bits(1, 1);
+                if leading > 0 {
+                    w.write_bits(v - (1 << leading), leading);
+                }
+            }
+            w.write_bits(u32::from(decoder_model), 1); // decoder_model_info_present_flag
+            for pos in 6..=orig_trailing_one {
+                w.write_bits(bit_at(pos), 1);
+            }
+            let new_payload = w.finish();
+            let mut au = Vec::new();
+            au.extend_from_slice(&au0[..seq_obu.range.start]);
+            au.push(au0[seq_obu.range.start]); // OBU header byte (has_size_field=1)
+            assert!(new_payload.len() < 128);
+            au.push(new_payload.len() as u8);
+            au.extend_from_slice(&new_payload);
+            au.extend_from_slice(&au0[seq_obu.range.end..]);
+            au
+        };
+
+        // Case 1: equal_picture_interval = false, typical AMF 1/120000 timing.
+        let au_case1 = build_au_with_timing(1, 120_000, false, 0, false);
+        let mut p1 = Av1Parser::new();
+        let pic1 = p1
+            .parse_access_unit(&au_case1)
+            .expect("timing_info (equal=false) parses");
+        assert!(pic1.params.timing_info_present_flag);
+        assert_eq!(
+            pic1.params.timing_info,
+            Some(Av1TimingInfo {
+                num_units_in_display_tick: 1,
+                time_scale: 120_000,
+                equal_picture_interval: false,
+                num_ticks_per_picture_minus_1: 0,
+            })
+        );
+        p1.parse_access_unit(&clip.samples[1])
+            .expect("following inter frame still parses");
+
+        // Case 2: equal_picture_interval = true with MSB-set 32-bit values and non-zero uvlc.
+        let au_case2 = build_au_with_timing(0x8000_0001, 0xFFFF_FFFE, true, 5, false);
+        let mut p2 = Av1Parser::new();
+        let pic2 = p2
+            .parse_access_unit(&au_case2)
+            .expect("timing_info (equal=true, MSB set) parses");
+        assert_eq!(
+            pic2.params.timing_info,
+            Some(Av1TimingInfo {
+                num_units_in_display_tick: 0x8000_0001,
+                time_scale: 0xFFFF_FFFE,
+                equal_picture_interval: true,
+                num_ticks_per_picture_minus_1: 5,
+            })
+        );
+
+        // Case 3: decoder_model_info_present_flag = 1 is still refused by guard 2.
+        let au_case3 = build_au_with_timing(1, 60_000, false, 0, true);
+        let mut p3 = Av1Parser::new();
+        assert!(
+            matches!(p3.parse_access_unit(&au_case3), Err(ParseError::Malformed(_))),
+            "decoder_model_info_present_flag must remain rejected"
+        );
     }
 }
