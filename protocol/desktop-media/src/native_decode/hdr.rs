@@ -3,18 +3,12 @@
 //! provider `0x003C`, application 4) peak in nits, and the Dolby Vision RPU summary
 //! (`vdr_rpu_profile`, base-layer full-range flag, L1 `max_pq`, `source_max_pq`).
 //!
-//! The walks deliberately mirror the two in-tree references so both decode paths report the
-//! same numbers: `media::Frame::hdr10_plus_peak` semantics (FFmpeg stores MaxSCL as the
-//! rational `raw/100000`; the mapping `10000 * num/den` makes the raw 17-bit value worth
-//! `raw / 10` nits — see `stream/direct.rs`'s MaxSCL test) and the VideoToolbox submit path's
-//! stateless SEI/RPU walk in `stream/macos_vt.rs` (`hdr10_plus_peak_from_sei`,
-//! `dolby_vision_from_rpu`), whose Dolby Vision walk is mirrored here field for field. The
-//! HDR10+ T.35 walk below is the single source both paths share: `stream/macos_vt.rs`
-//! imports [`hdr10_plus_peak_from_t35`] and [`RbspReader`] from this module instead of
-//! carrying a second copy.
+//! The native HEVC validator and VideoToolbox framer feed the same SEI/RPU reader as
+//! they walk each access unit. HDR10+ MaxSCL follows `media::Frame::hdr10_plus_peak`:
+//! FFmpeg stores `raw/100000`, so a 10000-nit PQ peak gives `raw / 10` nits.
 //! All scans are bounded: a truncated or malformed message yields `None` for that piece,
 //! never a partial peak and never a panic, so a picture without dynamic metadata decodes
-//! exactly as before. AV1 metadata OBUs are deferred with the AV1 parser (Phase 2).
+//! exactly as before. AV1 metadata OBUs have their own reader below.
 
 use super::framing::nal_units;
 use super::types::Codec;
@@ -41,10 +35,26 @@ pub struct DolbyVisionRaw {
     pub source_max_pq: u16,
 }
 
+impl SeiMetadata {
+    /// Consume one HEVC NAL during an existing Annex-B walk. Keep the first
+    /// valid message of each kind even when other messages are truncated.
+    pub(crate) fn observe_hevc(&mut self, payload: &[u8]) {
+        match super::framing::hevc_nal_type(payload) {
+            Some(39) if self.hdr10_plus_peak.is_none() => {
+                self.hdr10_plus_peak = payload.get(2..).and_then(hdr10_plus_peak_from_sei_payload);
+            }
+            Some(62) if self.dolby_vision.is_none() => {
+                self.dolby_vision = payload.get(2..).and_then(dolby_vision_from_rpu_payload);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Extracts HDR10+ and Dolby Vision metadata from one access unit by scanning its NAL
 /// headers (bounded; stops as soon as both pieces for this codec are found). HEVC reads
 /// prefix-SEI type 39 and RPU type 62; H.264 reads SEI type 6 for HDR10+ only; AV1 yields
-/// nothing until its parser lands.
+/// nothing here because it uses OBUs.
 pub fn sei_metadata(codec: Codec, au: &[u8]) -> SeiMetadata {
     let mut found = SeiMetadata::default();
     match codec {
@@ -53,24 +63,7 @@ pub fn sei_metadata(codec: Codec, au: &[u8]) -> SeiMetadata {
                 if found.hdr10_plus_peak.is_some() && found.dolby_vision.is_some() {
                     break;
                 }
-                let Some(nal_type) = super::framing::hevc_nal_type(unit.payload) else {
-                    continue;
-                };
-                match nal_type {
-                    39 if found.hdr10_plus_peak.is_none() => {
-                        found.hdr10_plus_peak = unit
-                            .payload
-                            .get(2..)
-                            .and_then(hdr10_plus_peak_from_sei_payload);
-                    }
-                    62 if found.dolby_vision.is_none() => {
-                        found.dolby_vision = unit
-                            .payload
-                            .get(2..)
-                            .and_then(dolby_vision_from_rpu_payload);
-                    }
-                    _ => {}
-                }
+                found.observe_hevc(unit.payload);
             }
         }
         Codec::H264 => {
@@ -165,8 +158,7 @@ fn t35_skip(reader: &mut RbspReader<'_>, end: usize, count: usize) -> Option<()>
 /// set, then the first window's three 17-bit MaxSCL values. FFmpeg stores MaxSCL as
 /// `raw/100000` and `hdr10_plus_peak` maps it back with `10000 * num/den`, i.e.
 /// `raw / 10` here; `media::Frame::hdr10_plus_peak` behaviour is mirrored exactly
-/// (window 0 only, a zero peak is no peak). Shared with `stream/macos_vt.rs`, which
-/// imports this function and [`RbspReader`] rather than carrying a second copy.
+/// (window 0 only, a zero peak is no peak).
 pub(crate) fn hdr10_plus_peak_from_t35(reader: &mut RbspReader<'_>, end: usize) -> Option<f32> {
     const HEADER: [u8; 6] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
     for want in HEADER {
@@ -239,7 +231,6 @@ fn skip_ue_coef(reader: &mut RbspReader<'_>, fixed: bool, denom_bits: u32) -> Op
 /// display-management data, and its version-1 extension blocks. Anything this stateless
 /// walk cannot do — a `use_prev_vdr_rpu` frame, compressed DM above level 1, an unsupported
 /// `rpu_format`, a mapping method past polynomial/MMR — yields `None`, never a guessed peak.
-/// This mirrors `stream/macos_vt.rs::dolby_vision_from_rpu` field for field.
 pub fn dolby_vision_from_rpu_payload(payload: &[u8]) -> Option<DolbyVisionRaw> {
     let mut reader = RbspReader::new(payload);
     if reader.byte()? != 25 {
@@ -515,7 +506,7 @@ fn dolby_vision_from_rpu_body(reader: &mut RbspReader<'_>) -> Option<DolbyVision
 }
 
 /// One SEI payloadType/payloadSize run starting from its first byte (0xFF bytes count 255
-/// each, the final byte adds its value). Shared with `stream/macos_vt.rs`.
+/// each, the final byte adds its value).
 pub(crate) fn sei_varlen(reader: &mut RbspReader<'_>, first: u8) -> Option<u32> {
     let mut value = 0u32;
     let mut cur = first;
@@ -530,8 +521,7 @@ pub(crate) fn sei_varlen(reader: &mut RbspReader<'_>, first: u8) -> Option<u32> 
 }
 
 /// MSB-first bit reader over an RBSP byte stream (emulation-prevention bytes skipped on the
-/// fly), returning `None` past the end so malformed SEI/RPU payloads stop the walk. Shared
-/// with `stream/macos_vt.rs` (its SEI/RPU walks read through this type).
+/// fly), returning `None` past the end so malformed SEI/RPU payloads stop the walk.
 pub(crate) struct RbspReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -845,6 +835,23 @@ mod tests {
             sei_metadata(Codec::H264, &h264_sei_au([4000, 9000, 2500])).hdr10_plus_peak,
             Some(900.0)
         );
+    }
+
+    #[test]
+    fn hevc_validation_collects_metadata_and_still_checks_later_nals() {
+        let clip = crate::mp4::read(crate::latency_bench::HEVC_CLIP).unwrap();
+        let hdr = hevc_sei_au([4000, 9000, 2500]);
+        let mut au = vec![0, 0, 0, 1];
+        au.extend_from_slice(nal_units(&hdr).next().unwrap().payload);
+        au.extend_from_slice(&clip.samples[0]);
+        let mut parser = crate::native_decode::HevcParser::new();
+        let info = parser.parse_access_unit(&au).unwrap();
+        assert_eq!(info.sei.hdr10_plus_peak, Some(900.0));
+        let next = parser.parse_access_unit(&clip.samples[1]).unwrap();
+        assert_eq!(next.sei.hdr10_plus_peak, None);
+
+        au.extend_from_slice(&[0, 0, 1, 0x26]); // truncated two-byte HEVC header
+        assert!(parser.parse_access_unit(&au).is_err());
     }
 
     #[test]

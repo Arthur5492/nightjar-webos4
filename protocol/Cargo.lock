@@ -1753,6 +1753,7 @@ dependencies = [
  "image",
  "libc",
  "libloading",
+ "memchr",
  "nightjar-core",
  "nightjar-desktop-config",
  "nightjar-desktop-usb",

@@ -276,24 +276,44 @@ pub struct SliceH264Short {
 /// `(offset, length)` range inside them.
 pub type PackedH264Slices = (Vec<u8>, Vec<(u32, u32)>);
 
-fn plan_h264_slices(au: &[u8], info: &PictureInfo) -> Result<(usize, Vec<(u32, u32)>)> {
-    let mut total: usize = 0;
-    let mut ranges = Vec::with_capacity(info.slices.len());
-    for slice in &info.slices {
-        let nal = au
-            .get(slice.nal_range.clone())
-            .ok_or(D3d12DecodeError::Overflow)?;
+/// Validate NAL ranges and write either the public packing offsets or DXVA's
+/// typed short entries directly into the caller's storage. No intermediate
+/// offsets vector is needed on the live decode path.
+fn plan_slices<T: From<(u32, u32)>>(
+    au: &[u8],
+    ranges: impl ExactSizeIterator<Item = std::ops::Range<usize>>,
+    prefix_len: usize,
+    entries: &mut Vec<T>,
+) -> Result<usize> {
+    entries.clear();
+    entries.reserve(ranges.len());
+    let mut total = 0usize;
+    for range in ranges {
+        let nal = au.get(range).ok_or(D3d12DecodeError::Overflow)?;
         let start = u32::try_from(total).map_err(|_| D3d12DecodeError::Overflow)?;
-        let nal_len = 4usize
+        let nal_len = prefix_len
             .checked_add(nal.len())
             .ok_or(D3d12DecodeError::Overflow)?;
         let len = u32::try_from(nal_len).map_err(|_| D3d12DecodeError::Overflow)?;
         total = total
             .checked_add(nal_len)
             .ok_or(D3d12DecodeError::Overflow)?;
-        ranges.push((start, len));
+        entries.push((start, len).into());
     }
-    Ok((total, ranges))
+    Ok(total)
+}
+
+fn plan_h264_slices<T: From<(u32, u32)>>(
+    au: &[u8],
+    info: &PictureInfo,
+    entries: &mut Vec<T>,
+) -> Result<usize> {
+    plan_slices(
+        au,
+        info.slices.iter().map(|s| s.nal_range.clone()),
+        4,
+        entries,
+    )
 }
 
 fn write_h264_slices_into(au: &[u8], info: &PictureInfo, dst: &mut [u8]) -> usize {
@@ -309,7 +329,8 @@ fn write_h264_slices_into(au: &[u8], info: &PictureInfo, dst: &mut [u8]) -> usiz
 }
 
 pub fn pack_h264_slices(au: &[u8], info: &PictureInfo) -> Result<PackedH264Slices> {
-    let (total, ranges) = plan_h264_slices(au, info)?;
+    let mut ranges = Vec::new();
+    let total = plan_h264_slices(au, info, &mut ranges)?;
     let mut packed = vec![0u8; total];
     write_h264_slices_into(au, info, &mut packed);
     Ok((packed, ranges))
@@ -318,14 +339,17 @@ pub fn pack_h264_slices(au: &[u8], info: &PictureInfo) -> Result<PackedH264Slice
 /// Builds the `DXVA_Slice_H264_Short` array for `pack_h264_slices` output. `wBadSliceChopping`
 /// stays 0: Phase-1 slice ranges are whole NAL units, never chopped.
 pub fn build_h264_slice_control(ranges: &[(u32, u32)]) -> Vec<SliceH264Short> {
-    ranges
-        .iter()
-        .map(|&(offset, len)| SliceH264Short {
+    ranges.iter().copied().map(SliceH264Short::from).collect()
+}
+
+impl From<(u32, u32)> for SliceH264Short {
+    fn from((offset, len): (u32, u32)) -> Self {
+        Self {
             bs_nal_unit_data_location: offset,
             slice_bytes_in_buffer: len,
             w_bad_slice_chopping: 0,
-        })
-        .collect()
+        }
+    }
 }
 
 /// Pure `DXVA_PicParams_H264` builder: `info` is Phase 1's picture, `all_refs` every DPB
@@ -596,28 +620,17 @@ pub struct SliceHevcShort {
 /// `(offset, length)` range inside them.
 pub type PackedHevcSlices = (Vec<u8>, Vec<(u32, u32)>);
 
-/// Appends one access unit's slice segments to a fresh buffer as Annex-B NAL units
-/// (fresh 3-byte start codes, emulation-prevention bytes inside the copied ranges
-/// preserved — the DXVA2 `dxva2_hevc.c` packing) and returns each slice's
-/// `(offset, length)` in that buffer, the start code included.
-fn plan_hevc_slices(au: &[u8], info: &HevcPictureInfo) -> Result<(usize, Vec<(u32, u32)>)> {
-    let mut total: usize = 0;
-    let mut ranges = Vec::with_capacity(info.slices.len());
-    for slice in &info.slices {
-        let nal = au
-            .get(slice.nal_range.clone())
-            .ok_or(D3d12DecodeError::Overflow)?;
-        let start = u32::try_from(total).map_err(|_| D3d12DecodeError::Overflow)?;
-        let nal_len = 3usize
-            .checked_add(nal.len())
-            .ok_or(D3d12DecodeError::Overflow)?;
-        let len = u32::try_from(nal_len).map_err(|_| D3d12DecodeError::Overflow)?;
-        total = total
-            .checked_add(nal_len)
-            .ok_or(D3d12DecodeError::Overflow)?;
-        ranges.push((start, len));
-    }
-    Ok((total, ranges))
+fn plan_hevc_slices<T: From<(u32, u32)>>(
+    au: &[u8],
+    info: &HevcPictureInfo,
+    entries: &mut Vec<T>,
+) -> Result<usize> {
+    plan_slices(
+        au,
+        info.slices.iter().map(|s| s.nal_range.clone()),
+        3,
+        entries,
+    )
 }
 
 fn write_hevc_slices_into(au: &[u8], info: &HevcPictureInfo, dst: &mut [u8]) -> usize {
@@ -632,8 +645,12 @@ fn write_hevc_slices_into(au: &[u8], info: &HevcPictureInfo, dst: &mut [u8]) -> 
     offset
 }
 
+/// Packs one access unit as Annex-B NAL units (fresh 3-byte start codes,
+/// emulation-prevention bytes preserved, as in DXVA2's `dxva2_hevc.c`) and
+/// returns each slice's (offset, length) including its start code.
 pub fn pack_hevc_slices(au: &[u8], info: &HevcPictureInfo) -> Result<PackedHevcSlices> {
-    let (total, ranges) = plan_hevc_slices(au, info)?;
+    let mut ranges = Vec::new();
+    let total = plan_hevc_slices(au, info, &mut ranges)?;
     let mut packed = vec![0u8; total];
     write_hevc_slices_into(au, info, &mut packed);
     Ok((packed, ranges))
@@ -642,14 +659,17 @@ pub fn pack_hevc_slices(au: &[u8], info: &HevcPictureInfo) -> Result<PackedHevcS
 /// Builds the `DXVA_Slice_HEVC_Short` array for [`pack_hevc_slices`] output.
 /// `wBadSliceChopping` stays 0: Phase-1 slice ranges are whole NAL units, never chopped.
 pub fn build_hevc_slice_control(ranges: &[(u32, u32)]) -> Vec<SliceHevcShort> {
-    ranges
-        .iter()
-        .map(|&(offset, len)| SliceHevcShort {
+    ranges.iter().copied().map(SliceHevcShort::from).collect()
+}
+
+impl From<(u32, u32)> for SliceHevcShort {
+    fn from((offset, len): (u32, u32)) -> Self {
+        Self {
             bs_nal_unit_data_location: offset,
             slice_bytes_in_buffer: len,
             w_bad_slice_chopping: 0,
-        })
-        .collect()
+        }
+    }
 }
 
 /// Whether the HEVC decode arguments carry a `DXVA_Qmatrix_HEVC`: the SDK's D3D12VA path
@@ -1705,7 +1725,8 @@ pub fn build_av1_pic_params(
 /// per raster tile pointing into it. Tiles must arrive in raster order — the driver's
 /// slice-control array addresses them by position — and every tile range must sit in
 /// its tile group. Pure.
-fn plan_av1_tiles(au: &[u8], info: &Av1PictureInfo) -> Result<(usize, Vec<DxvaTileAv1>)> {
+fn plan_av1_tiles(au: &[u8], info: &Av1PictureInfo, tiles: &mut Vec<DxvaTileAv1>) -> Result<usize> {
+    tiles.clear();
     let expected_tiles = info
         .frame
         .tile_info
@@ -1714,7 +1735,7 @@ fn plan_av1_tiles(au: &[u8], info: &Av1PictureInfo) -> Result<(usize, Vec<DxvaTi
         .ok_or(D3d12DecodeError::Overflow)?;
     let mut total: usize = 0;
     let tile_count = info.tile_groups.iter().map(|group| group.tiles.len()).sum();
-    let mut tiles = Vec::with_capacity(tile_count);
+    tiles.reserve(tile_count);
     let mut expect_index: u32 = 0;
     for group in &info.tile_groups {
         let group_bytes = au
@@ -1732,7 +1753,10 @@ fn plan_av1_tiles(au: &[u8], info: &Av1PictureInfo) -> Result<(usize, Vec<DxvaTi
                 ));
             }
             expect_index += 1;
-            if tile.range.start < group.obu_range.start || tile.range.end > group.obu_range.end {
+            if tile.range.start < group.obu_range.start
+                || tile.range.start > tile.range.end
+                || tile.range.end > group.obu_range.end
+            {
                 return Err(D3d12DecodeError::BadParams(
                     "AV1 tile range lies outside its tile-group data",
                 ));
@@ -1758,7 +1782,7 @@ fn plan_av1_tiles(au: &[u8], info: &Av1PictureInfo) -> Result<(usize, Vec<DxvaTi
             "AV1 tile groups do not cover the frame's tile grid",
         ));
     }
-    Ok((total, tiles))
+    Ok(total)
 }
 
 fn write_av1_tiles_into(au: &[u8], info: &Av1PictureInfo, dst: &mut [u8]) -> usize {
@@ -1772,7 +1796,8 @@ fn write_av1_tiles_into(au: &[u8], info: &Av1PictureInfo, dst: &mut [u8]) -> usi
 }
 
 pub fn pack_av1_tiles(au: &[u8], info: &Av1PictureInfo) -> Result<PackedAv1Tiles> {
-    let (total, tiles) = plan_av1_tiles(au, info)?;
+    let mut tiles = Vec::new();
+    let total = plan_av1_tiles(au, info, &mut tiles)?;
     let mut packed = vec![0u8; total];
     write_av1_tiles_into(au, info, &mut packed);
     Ok(PackedAv1Tiles { packed, tiles })
@@ -2725,31 +2750,12 @@ mod session_impl {
         }
     }
 
-    /// The slice-control argument: H.264/HEVC short slice arrays (one entry per NAL)
-    /// or the AV1 `DXVA_Tile_AV1` array (one entry per raster tile).
-    enum ControlArg {
-        H264(Vec<SliceH264Short>),
-        Hevc(Vec<SliceHevcShort>),
-        Av1(Vec<DxvaTileAv1>),
-    }
-
-    impl ControlArg {
-        fn as_argument(&mut self) -> (*mut std::ffi::c_void, u32) {
-            match self {
-                Self::H264(entries) => (
-                    entries.as_mut_ptr().cast(),
-                    (entries.len() * std::mem::size_of::<SliceH264Short>()) as u32,
-                ),
-                Self::Hevc(entries) => (
-                    entries.as_mut_ptr().cast(),
-                    (entries.len() * std::mem::size_of::<SliceHevcShort>()) as u32,
-                ),
-                Self::Av1(entries) => (
-                    entries.as_mut_ptr().cast(),
-                    (entries.len() * std::mem::size_of::<DxvaTileAv1>()) as u32,
-                ),
-            }
-        }
+    /// The typed control array lives in SubmitScratch until recording completes.
+    fn control_argument<T>(entries: &mut [T]) -> (*mut std::ffi::c_void, u32) {
+        (
+            entries.as_mut_ptr().cast(),
+            std::mem::size_of_val(entries) as u32,
+        )
     }
 
     enum BitstreamSource<'a> {
@@ -2813,6 +2819,10 @@ mod session_impl {
     /// and refilled per picture so every backing pointer passed to `DecodeFrame`/`ResourceBarrier`
     /// stays put until the command list is closed.
     struct SubmitScratch {
+        // Only the active codec's vector ever allocates.
+        h264_slices: Vec<SliceH264Short>,
+        hevc_slices: Vec<SliceHevcShort>,
+        av1_tiles: Vec<DxvaTileAv1>,
         texture_slots: Vec<usize>,
         ref_resources: Vec<Option<ID3D12Resource>>,
         ref_subresources: Vec<u32>,
@@ -2828,6 +2838,9 @@ mod session_impl {
     impl SubmitScratch {
         fn new(capacity: usize) -> Self {
             Self {
+                h264_slices: Vec::new(),
+                hevc_slices: Vec::new(),
+                av1_tiles: Vec::new(),
                 texture_slots: reference_texture_slots(capacity),
                 ref_resources: Vec::with_capacity(capacity),
                 ref_subresources: vec![0; capacity],
@@ -2852,8 +2865,7 @@ mod session_impl {
         unpadded: usize,
         padded: usize,
         pic_params: Box<PicParamsArg>,
-        aux: Option<Box<AuxArg>>,
-        control: Box<ControlArg>,
+        aux: Option<AuxArg>,
         output_index: usize,
         reference_slots: Vec<usize>,
         transient_index: Option<usize>,
@@ -3669,7 +3681,7 @@ mod session_impl {
             }
             // Validate slices and compute padded staging size (256-byte size alignment)
             // without allocating or copying into a temporary buffer.
-            let (unpadded, ranges) = plan_h264_slices(au, info)?;
+            let unpadded = plan_h264_slices(au, info, &mut self.scratch.h264_slices)?;
             let padded = unpadded
                 .checked_next_multiple_of(256)
                 .ok_or(D3d12DecodeError::Overflow)?;
@@ -3715,14 +3727,12 @@ mod session_impl {
                 self.feedback,
             )?;
             let qmatrix = build_h264_qmatrix(info)?;
-            let slice_control = build_h264_slice_control(&ranges);
             let prepared = PreparedPicture {
                 source: BitstreamSource::H264 { au, info },
                 unpadded,
                 padded,
                 pic_params: Box::new(PicParamsArg::H264(pic_params)),
-                aux: Some(Box::new(AuxArg::H264(Box::new(qmatrix)))),
-                control: Box::new(ControlArg::H264(slice_control)),
+                aux: Some(AuxArg::H264(Box::new(qmatrix))),
                 output_index,
                 reference_slots,
                 transient_index: Some(transient_index),
@@ -3786,7 +3796,7 @@ mod session_impl {
             if poisoned_blocks(*poisoned, info.is_idr) {
                 return Err(D3d12DecodeError::Poisoned);
             }
-            let (unpadded, ranges) = plan_hevc_slices(au, info)?;
+            let unpadded = plan_hevc_slices(au, info, &mut self.scratch.hevc_slices)?;
             let padded = unpadded
                 .checked_next_multiple_of(256)
                 .ok_or(D3d12DecodeError::Overflow)?;
@@ -3833,9 +3843,7 @@ mod session_impl {
                     let slot = staged.apply(info, &refs).map_err(hevc_error)?;
                     let pic_params = build_hevc_pic_params(info, &refs, slot, capacity, feedback)?;
                     let aux = if hevc_uses_qmatrix(&info.params) {
-                        Some(Box::new(AuxArg::Hevc(Box::new(build_hevc_qmatrix(
-                            &info.params,
-                        )?))))
+                        Some(AuxArg::Hevc(Box::new(build_hevc_qmatrix(&info.params)?)))
                     } else {
                         None
                     };
@@ -3843,14 +3851,12 @@ mod session_impl {
                 }
                 _ => unreachable!("state matched HEVC above"),
             };
-            let control = build_hevc_slice_control(&ranges);
             let prepared = PreparedPicture {
                 source: BitstreamSource::Hevc { au, info },
                 unpadded,
                 padded,
                 pic_params: Box::new(PicParamsArg::Hevc(pic_params)),
                 aux,
-                control: Box::new(ControlArg::Hevc(control)),
                 output_index: slot_index,
                 reference_slots,
                 transient_index,
@@ -3917,7 +3923,7 @@ mod session_impl {
             if poisoned_blocks(*poisoned, key_frame) {
                 return Err(D3d12DecodeError::Poisoned);
             }
-            let (unpadded, tiles) = plan_av1_tiles(au, info)?;
+            let unpadded = plan_av1_tiles(au, info, &mut self.scratch.av1_tiles)?;
             let padded = unpadded
                 .checked_next_multiple_of(256)
                 .ok_or(D3d12DecodeError::Overflow)?;
@@ -3969,7 +3975,6 @@ mod session_impl {
                 padded,
                 pic_params: Box::new(PicParamsArg::Av1(pic_params)),
                 aux: None,
-                control: Box::new(ControlArg::Av1(tiles)),
                 output_index: setup_dpb,
                 reference_slots: reference_dpbs,
                 transient_index,
@@ -4051,7 +4056,6 @@ mod session_impl {
                 padded,
                 mut pic_params,
                 mut aux,
-                mut control,
                 output_index,
                 reference_slots,
                 transient_index,
@@ -4097,6 +4101,9 @@ mod session_impl {
             let cmd = self.acquire_decode_command()?;
             let list = &cmd.typed;
             let SubmitScratch {
+                h264_slices,
+                hevc_slices,
+                av1_tiles,
                 texture_slots,
                 ref_resources,
                 ref_subresources,
@@ -4234,7 +4241,11 @@ mod session_impl {
                 );
                 arguments += 1;
             }
-            let (control_data, control_size) = control.as_argument();
+            let (control_data, control_size) = match source {
+                BitstreamSource::H264 { .. } => control_argument(h264_slices),
+                BitstreamSource::Hevc { .. } => control_argument(hevc_slices),
+                BitstreamSource::Av1 { .. } => control_argument(av1_tiles),
+            };
             frame_argument(
                 &mut input.FrameArguments[arguments],
                 mf::D3D12_VIDEO_DECODE_ARGUMENT_TYPE_SLICE_CONTROL,

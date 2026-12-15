@@ -1328,11 +1328,23 @@ fn mirror_refreshed_slots(mirror: &Av1SlotMirror) -> [u8; 8] {
 #[test]
 fn av1_tile_packing_addresses_every_tile() {
     let pictures = av1_clip_pictures();
+    let mut tiles = Vec::new();
     for (au, info) in &pictures {
         if info.frame.show_existing_frame {
             continue;
         }
         let packed = pack_av1_tiles(au, info).unwrap();
+        tiles.push(DxvaTileAv1::default());
+        let previous = tiles.as_ptr();
+        let capacity = tiles.capacity();
+        assert_eq!(
+            plan_av1_tiles(au, info, &mut tiles).unwrap(),
+            packed.packed.len()
+        );
+        assert_eq!(tiles.len(), packed.tiles.len());
+        if tiles.len() <= capacity {
+            assert_eq!(previous, tiles.as_ptr(), "reuse the existing tile array");
+        }
         let expected: Vec<u8> = info
             .tile_groups
             .iter()
@@ -1350,7 +1362,7 @@ fn av1_tile_packing_addresses_every_tile() {
             .tile_groups
             .iter()
             .flat_map(|group| group.tiles.iter())
-            .zip(&packed.tiles)
+            .zip(&tiles)
         {
             let entry = *entry;
             let at = entry.data_offset as usize;
@@ -1365,6 +1377,28 @@ fn av1_tile_packing_addresses_every_tile() {
             assert_eq!(entry.anchor_frame, 0xFF);
         }
     }
+}
+
+#[test]
+fn av1_tile_planning_rejects_reversed_ranges_and_reuses_scratch_after_error() {
+    let (au, mut info) = av1_clip_pictures().remove(0);
+    let mut tiles = Vec::new();
+    let range = &mut info.tile_groups[0].tiles[0].range;
+    let valid = range.clone();
+    std::mem::swap(&mut range.start, &mut range.end);
+    assert!(matches!(
+        plan_av1_tiles(&au, &info, &mut tiles),
+        Err(D3d12DecodeError::BadParams(_))
+    ));
+    info.tile_groups[0].tiles[0].range = valid;
+    plan_av1_tiles(&au, &info, &mut tiles).unwrap();
+    assert_eq!(
+        tiles.len(),
+        info.tile_groups
+            .iter()
+            .map(|g| g.tiles.len())
+            .sum::<usize>()
+    );
 }
 
 #[test]
@@ -1946,8 +1980,15 @@ fn zero_copy_slice_planners_match_pack_outputs() {
         .parse_access_unit(Codec::H264, &h264[0])
         .expect("H.264 AU");
     let (expected_h264, expected_h264_ranges) = pack_h264_slices(&h264[0], &h264_info).unwrap();
-    let (len_h264, ranges_h264) = plan_h264_slices(&h264[0], &h264_info).unwrap();
+    let mut h264_entries = vec![SliceH264Short::default(); h264_info.slices.len() + 1];
+    let previous = h264_entries.as_ptr();
+    let len_h264 = plan_h264_slices(&h264[0], &h264_info, &mut h264_entries).unwrap();
     assert_eq!(len_h264, expected_h264.len());
+    assert_eq!(previous, h264_entries.as_ptr());
+    let ranges_h264: Vec<_> = h264_entries
+        .iter()
+        .map(|s| (s.bs_nal_unit_data_location, s.slice_bytes_in_buffer))
+        .collect();
     assert_eq!(ranges_h264, expected_h264_ranges);
     let mut buf_h264 = vec![0xAAu8; len_h264];
     assert_eq!(
@@ -1962,8 +2003,15 @@ fn zero_copy_slice_planners_match_pack_outputs() {
     let mut hevc_parser = crate::native_decode::HevcParser::new();
     let hevc_info = hevc_parser.parse_access_unit(&hevc[0]).expect("HEVC AU");
     let (expected_hevc, expected_hevc_ranges) = pack_hevc_slices(&hevc[0], &hevc_info).unwrap();
-    let (len_hevc, ranges_hevc) = plan_hevc_slices(&hevc[0], &hevc_info).unwrap();
+    let mut hevc_entries = vec![SliceHevcShort::default(); hevc_info.slices.len() + 1];
+    let previous = hevc_entries.as_ptr();
+    let len_hevc = plan_hevc_slices(&hevc[0], &hevc_info, &mut hevc_entries).unwrap();
     assert_eq!(len_hevc, expected_hevc.len());
+    assert_eq!(previous, hevc_entries.as_ptr());
+    let ranges_hevc: Vec<_> = hevc_entries
+        .iter()
+        .map(|s| (s.bs_nal_unit_data_location, s.slice_bytes_in_buffer))
+        .collect();
     assert_eq!(ranges_hevc, expected_hevc_ranges);
     let mut buf_hevc = vec![0xAAu8; len_hevc];
     assert_eq!(

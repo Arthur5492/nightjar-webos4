@@ -12,8 +12,8 @@ use nightjar_core::video::{Frame, FrameType};
 
 use super::super::macos_vt::native::{RetainedPixelBuffer, VtSession};
 use super::super::macos_vt::{
-    VtCodec, VtDolbyVision, VtFrameMeta, VtPixelFormat, extract_dynamic_metadata,
-    is_vt_session_invalidated, parameter_set_key, select_pixel_format, vt_actual_format_matches,
+    VtCodec, VtDolbyVision, VtFrameMeta, VtPixelFormat, is_vt_session_invalidated,
+    parameter_set_key, select_pixel_format, vt_actual_format_matches,
 };
 use super::ffmpeg::IN_FLIGHT_LIMIT;
 use super::native_common::{
@@ -205,10 +205,9 @@ impl VtDirect {
         self.next_seq = self.next_seq.saturating_add(1).max(1);
         let seq = self.next_seq;
         let started = session::now_us();
-        // Dynamic HDR metadata rides the same AU this thread is about to submit (bounded
-        // NAL scan in extract_dynamic_metadata); the sink matches it back by sequence.
-        let dynamic = extract_dynamic_metadata(self.codec, frame.data());
-        {
+        // Register only samples that reach the bridge, and release the lock
+        // before any synchronous or asynchronous output callback can run.
+        let result = session.decode_with_metadata(frame.data(), seq, |dynamic| {
             let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if flight.len() >= IN_FLIGHT_LIMIT {
                 flight.pop_front();
@@ -227,23 +226,12 @@ impl VtDirect {
                     dolby_vision: dynamic.dolby_vision,
                 },
             ));
-        }
-        match session.decode(frame.data(), seq) {
-            Ok(true) => {
+        });
+        match result {
+            Ok(_) => {
+                // Parameter-set-only and delimiter-only units still arm the
+                // stall clock so a pictureless stream cannot freeze forever.
                 arm_stall_since(&mut self.stall_since_us, started);
-                Ok(DecodeStatus::Ok)
-            }
-            Ok(false) => {
-                // Parameter-set-only AU (or temporal delimiter only): remove the placeholder
-                // in-flight entry and continue cleanly without requesting an IDR. Arm the
-                // stall clock like the Ok(true) path, though: a stream that becomes
-                // parameter-set-only pictures must still trip the 1.5 s bound and fall
-                // back instead of freezing forever.
-                arm_stall_since(&mut self.stall_since_us, started);
-                let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                if flight.back().is_some_and(|&(s, _)| s == seq) {
-                    flight.pop_back();
-                }
                 Ok(DecodeStatus::Ok)
             }
             Err(err) => {

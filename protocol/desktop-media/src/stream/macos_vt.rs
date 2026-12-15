@@ -1,4 +1,4 @@
-//! Direct VideoToolbox hardware decode path for macOS: Annex-B to AVCC/HVCC/AV1 framing,
+//! Direct VideoToolbox hardware decode path for macOS and iOS: Annex-B to AVCC/HVCC/AV1 framing,
 //! parameter-set extraction, zero-reorder output queue (`depth <= 1`), pixel-format selection
 //! (4:2:0 and 4:4:4, 8-bit and 10-bit), and the `VTDecompressionSession` FFI bridge.
 //!
@@ -7,9 +7,7 @@
 
 use std::sync::OnceLock;
 
-// The HDR10+ T.35 walk (and the RBSP reader it runs on) is single-sourced in
-// `native_decode::hdr`, shared with the native-decoder paths instead of copied here.
-use crate::native_decode::hdr::{RbspReader, hdr10_plus_peak_from_t35, sei_varlen};
+use crate::native_decode::{Codec, SeiMetadata, framing::nal_units, hdr};
 
 /// Environment switch to disable the direct VideoToolbox decode path (`=0`).
 pub const VT_DIRECT_ENV: &str = "NIGHTJAR_MACOS_VT_DIRECT";
@@ -536,66 +534,14 @@ pub struct AnnexBUnit<'a> {
     pub payload: &'a [u8],
 }
 
-/// Zero-allocation Annex-B NAL unit scanner (`0x000001` / `0x00000001` start codes) returning the
-/// number of start codes found.
-fn for_each_annex_b_unit<'a>(
-    bitstream: &'a [u8],
-    mut visit: impl FnMut(&'a [u8]) -> Result<(), &'static str>,
-) -> Result<usize, &'static str> {
-    let mut count = 0usize;
-    let mut payload_start: Option<usize> = None;
-    let mut i = 0usize;
-    while i + 2 < bitstream.len() {
-        let sc_len = if bitstream[i] == 0 && bitstream[i + 1] == 0 {
-            if bitstream[i + 2] == 1 {
-                3
-            } else if i + 3 < bitstream.len() && bitstream[i + 2] == 0 && bitstream[i + 3] == 1 {
-                4
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        if sc_len > 0 {
-            if let Some(start) = payload_start {
-                let mut end = i;
-                // Trim Annex-B trailing_zero_8bits padding between NAL units.
-                while end > start && bitstream[end - 1] == 0 {
-                    end -= 1;
-                }
-                if start < end {
-                    visit(&bitstream[start..end])?;
-                }
-            }
-            count += 1;
-            payload_start = Some(i + sc_len);
-            i += sc_len;
-            continue;
-        }
-        i += 1;
-    }
-    if let Some(start) = payload_start {
-        let mut end = bitstream.len();
-        while end > start && bitstream[end - 1] == 0 {
-            end -= 1;
-        }
-        if start < end {
-            visit(&bitstream[start..end])?;
-        }
-    }
-    Ok(count)
-}
-
 /// Splits an Annex-B H.264/HEVC bitstream (`0x000001` or `0x00000001` start codes) into raw NAL
 /// payloads with start codes stripped and empty units ignored.
 pub fn split_annex_b(bitstream: &[u8]) -> Vec<AnnexBUnit<'_>> {
-    let mut units = Vec::new();
-    let _ = for_each_annex_b_unit(bitstream, |payload| {
-        units.push(AnnexBUnit { payload });
-        Ok(())
-    });
-    units
+    nal_units(bitstream)
+        .map(|unit| AnnexBUnit {
+            payload: unit.payload,
+        })
+        .collect()
 }
 
 /// Extracted H.264 parameter sets (`SPS` = NAL type 7, `PPS` = NAL type 8).
@@ -615,7 +561,7 @@ impl H264ParameterSets {
 /// Extracts H.264 SPS (7) and PPS (8) NAL units from an Annex-B access unit.
 pub fn extract_h264_parameter_sets(bitstream: &[u8]) -> H264ParameterSets {
     let mut sets = H264ParameterSets::default();
-    for unit in split_annex_b(bitstream) {
+    for unit in nal_units(bitstream) {
         match unit.payload[0] & 0x1F {
             7 => sets.sps.push(unit.payload.to_vec()),
             8 => sets.pps.push(unit.payload.to_vec()),
@@ -643,7 +589,7 @@ impl HevcParameterSets {
 /// Extracts HEVC VPS (32), SPS (33), and PPS (34) NAL units from an Annex-B access unit.
 pub fn extract_hevc_parameter_sets(bitstream: &[u8]) -> HevcParameterSets {
     let mut sets = HevcParameterSets::default();
-    for unit in split_annex_b(bitstream) {
+    for unit in nal_units(bitstream) {
         let nal_type = (unit.payload[0] >> 1) & 0x3F;
         match nal_type {
             32 => sets.vps.push(unit.payload.to_vec()),
@@ -664,40 +610,48 @@ pub fn annex_b_to_length_prefixed_au_into(
     strip_param_sets: bool,
     out: &mut Vec<u8>,
 ) -> Result<bool, &'static str> {
+    frame_annex_b(codec, bitstream, strip_param_sets, out, None)
+}
+
+/// Read dynamic metadata while framing the sample for VideoToolbox. Standalone
+/// framing callers can omit it.
+fn frame_annex_b(
+    codec: VtCodec,
+    bitstream: &[u8],
+    strip_param_sets: bool,
+    out: &mut Vec<u8>,
+    mut sei: Option<&mut SeiMetadata>,
+) -> Result<bool, &'static str> {
     if codec == VtCodec::Av1 {
         return Err("AV1 uses raw OBU framing rather than 4-byte length-prefixed NAL units");
     }
     out.clear();
     out.reserve(bitstream.len());
-    let mut saw_stripped = false;
     let mut saw_unit = false;
-    let count = for_each_annex_b_unit(bitstream, |payload| {
+    for unit in nal_units(bitstream) {
         saw_unit = true;
+        let payload = unit.payload;
         let is_param = match codec {
             VtCodec::H264 => matches!(payload[0] & 0x1F, 7..=9),
-            VtCodec::Hevc => matches!((payload[0] >> 1) & 0x3F, 32..=35),
-            VtCodec::Av1 => false,
+            VtCodec::Hevc => {
+                if let Some(metadata) = sei.as_deref_mut() {
+                    metadata.observe_hevc(payload);
+                }
+                matches!((payload[0] >> 1) & 0x3F, 32..=35)
+            }
+            VtCodec::Av1 => unreachable!(),
         };
         if strip_param_sets && is_param {
-            saw_stripped = true;
-            return Ok(());
+            continue;
         }
         let len = u32::try_from(payload.len()).map_err(|_| "NAL unit exceeds u32::MAX bytes")?;
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(payload);
-        Ok(())
-    })?;
-    if count == 0 || !saw_unit {
+    }
+    if !saw_unit {
         return Err("no Annex-B NAL start codes in access unit");
     }
-    if out.is_empty() {
-        return if saw_stripped {
-            Ok(false)
-        } else {
-            Err("access unit contained no decodable NAL units")
-        };
-    }
-    Ok(true)
+    Ok(!out.is_empty())
 }
 
 /// Converts an Annex-B H.264 or HEVC access unit into 4-byte big-endian length-prefixed AVCC/HVCC
@@ -717,7 +671,7 @@ pub fn annex_b_to_length_prefixed_au(
 }
 
 /// Converts an Annex-B H.264 or HEVC access unit into 4-byte big-endian length-prefixed AVCC/HVCC
-/// sample data, stripping in-band parameter sets and AUD/SEI prefixes when `strip_param_sets` is
+/// sample data, stripping in-band parameter sets and AUDs when `strip_param_sets` is
 /// set so `VTDecompressionSessionDecodeFrame` sees clean VCL slices.
 pub fn annex_b_to_length_prefixed(
     codec: VtCodec,
@@ -737,329 +691,96 @@ pub struct VtDynamicMetadata {
     pub dolby_vision: Option<VtDolbyVision>,
 }
 
-/// Sentinel stopping [`for_each_annex_b_unit`] once both dynamic-metadata pieces are found.
-const DYNAMIC_SCAN_DONE: &str = "vt-dynamic-metadata-scan-done";
+impl From<SeiMetadata> for VtDynamicMetadata {
+    fn from(sei: SeiMetadata) -> Self {
+        Self {
+            hdr10_plus_peak: sei.hdr10_plus_peak,
+            dolby_vision: sei.dolby_vision.map(|dv| {
+                VtDolbyVision::of(
+                    dv.vdr_rpu_profile,
+                    u8::from(dv.bl_video_full_range_flag),
+                    dv.l1_max_pq,
+                    dv.source_max_pq,
+                )
+            }),
+        }
+    }
+}
 
-/// Extracts HDR10+ and Dolby Vision dynamic metadata from one access unit on the submit-side
-/// thread (where the AU already passes for framing), allocation-free: a bounded scan of NAL
-/// headers until both pieces are found or the AU ends. HEVC only: HDR10+ from a prefix-SEI
-/// `user_data_registered_itu_t_t35` message (terminal provider `0x003C`, application 4) and
-/// Dolby Vision from the type-62 RPU NAL. AV1 carries HDR10+/DV in T.35 metadata OBUs and
-/// H.264 SEI differs; those stay `None` here rather than guessing at OBU parsing. Malformed or
-/// truncated messages yield `None` for that piece instead of an error: a picture without
-/// dynamic metadata must decode exactly as before.
+/// Standalone HEVC metadata query. Live submissions fold this into sample framing.
 pub fn extract_dynamic_metadata(codec: VtCodec, bitstream: &[u8]) -> VtDynamicMetadata {
-    let mut found = VtDynamicMetadata::default();
-    if codec != VtCodec::Hevc {
-        return found;
-    }
-    let _ = for_each_annex_b_unit(bitstream, |payload| {
-        if found.hdr10_plus_peak.is_some() && found.dolby_vision.is_some() {
-            return Err(DYNAMIC_SCAN_DONE);
-        }
-        if payload.len() < 2 {
-            return Ok(());
-        }
-        let nal_type = (payload[0] >> 1) & 0x3F;
-        if nal_type == 39 && found.hdr10_plus_peak.is_none() {
-            found.hdr10_plus_peak = hdr10_plus_peak_from_sei(payload);
-        } else if nal_type == 62 && found.dolby_vision.is_none() {
-            found.dolby_vision = dolby_vision_from_rpu(&payload[2..]);
-        }
-        Ok(())
-    });
-    found
-}
-
-/// First window's largest MaxSCL of an HDR10+ SEI NAL payload (after the 2-byte NAL header),
-/// in nits. FFmpeg stores MaxSCL as a rational `raw/100000` of the 10000-nit PQ peak, and
-/// `media::Frame::hdr10_plus_peak` maps it back with `10000 * num/den`, i.e. `raw / 10` here.
-fn hdr10_plus_peak_from_sei(payload: &[u8]) -> Option<f32> {
-    // After the 2-byte HEVC NAL header.
-    let mut reader = RbspReader::new(payload.get(2..)?);
-    loop {
-        let first = reader.byte()?;
-        if first == 0x80 {
-            return None; // rbsp_trailing_bits: no HDR10+ message in this SEI
-        }
-        let payload_type = sei_varlen(&mut reader, first)?;
-        let size_first = reader.byte()?;
-        let payload_size = sei_varlen(&mut reader, size_first)?;
-        if payload_type == 4 {
-            // user_data_registered_itu_t_t35: HDR10+ is country US, provider 0x003C,
-            // provider-oriented code 0x0001, application identifier 4.
-            let start = reader.consumed;
-            // Bound every T.35 read to this message's declared payload end, so a
-            // truncated or short payload can never borrow bits from the next message.
-            let end = start.checked_add((payload_size as usize).checked_mul(8)?)?;
-            if let Some(peak) = hdr10_plus_peak_from_t35(&mut reader, end) {
-                return Some(peak);
-            }
-            // Not HDR10+ (or malformed): resync at this message's end.
-            if reader.consumed > end {
-                return None;
-            }
-            reader.skip(end - reader.consumed)?;
-        } else {
-            reader.skip((payload_size as usize).checked_mul(8)?)?;
-        }
+    match codec {
+        VtCodec::Hevc => hdr::sei_metadata(Codec::Hevc, bitstream).into(),
+        _ => VtDynamicMetadata::default(),
     }
 }
 
-/// Skips one reshaping coefficient exactly as FFmpeg's `get_se_coef` reads it: Exp-Golomb
-/// integer plus `coef_log2_denom` fraction bits (fixed point), or one 32-bit float.
-fn skip_se_coef(reader: &mut RbspReader<'_>, fixed: bool, denom_bits: u32) -> Option<()> {
-    if fixed {
-        reader.se()?;
-        reader.bits(denom_bits)?;
-    } else {
-        reader.bits(32)?;
+/// CoreMedia copies these bytes during submission. AV1 usually needs only a
+/// borrowed slice, while H.264 and HEVC need their start codes rewritten.
+pub(super) fn prepare_sample<'a>(
+    codec: VtCodec,
+    bitstream: &'a [u8],
+    scratch: &'a mut Vec<u8>,
+) -> Result<(&'a [u8], VtDynamicMetadata), &'static str> {
+    if codec == VtCodec::Av1 {
+        let bytes = av1_sample(bitstream, scratch).unwrap_or(scratch);
+        return Ok((bytes, VtDynamicMetadata::default()));
     }
-    Some(())
-}
-
-/// Same walk for FFmpeg's `get_ue_coef` (NLQ parameters).
-fn skip_ue_coef(reader: &mut RbspReader<'_>, fixed: bool, denom_bits: u32) -> Option<()> {
-    if fixed {
-        reader.ue()?;
-        reader.bits(denom_bits)?;
-    } else {
-        reader.bits(32)?;
-    }
-    Some(())
-}
-
-/// [`VtDolbyVision`] from one HEVC RPU payload (after the 2-byte NAL header), walking only
-/// the fields FFmpeg's `ff_dovi_rpu_parse` needs to reach L1 and the source maximum: the
-/// `0x19` prefix byte, type-2 header, reshaping mapping (skipped by count), display-management
-/// data, and its version-1 extension blocks. Anything this stateless walk cannot do — a
-/// `use_prev_vdr_rpu` frame, compressed DM above level 1, an unsupported `rpu_format`, a
-/// mapping method past polynomial/MMR — yields `None`, never a guessed peak.
-fn dolby_vision_from_rpu(payload: &[u8]) -> Option<VtDolbyVision> {
-    let mut reader = RbspReader::new(payload);
-    if reader.byte()? != 25 {
-        return None; // RPU NAL prefix byte
-    }
-    if reader.bits(6)? != 2 {
-        return None; // rpu_type
-    }
-    if reader.bits(11)? & 0x700 != 0 {
-        return None; // rpu_format: only the format FFmpeg parses here
-    }
-    let profile = reader.bits(4)? as u8;
-    reader.bits(4)?; // vdr_rpu_level
-    if reader.bit()? == 0 {
-        return None; // vdr_seq_info_present_flag: FFmpeg rejects RPUs without it
-    }
-    reader.bit()?; // chroma_resampling_explicit_filter_flag (no filter idc follows)
-    let (fixed, denom_bits) = match reader.bits(2)? {
-        0 => {
-            let denom = reader.ue()?;
-            if !(13..=32).contains(&denom) {
-                return None;
-            }
-            (true, denom)
-        }
-        1 => (false, 32),
-        _ => return None,
-    };
-    reader.bits(2)?; // vdr_rpu_normalized_idc
-    let bl_full_range = reader.bit()? as u8;
-    let bl_bit_depth_minus8 = reader.ue()?;
-    if bl_bit_depth_minus8 > 8 {
-        return None;
-    }
-    let el_bit_depth_minus8 = reader.ue()? & 0xFF;
-    if el_bit_depth_minus8 > 8 {
-        return None;
-    }
-    if reader.ue()? > 8 {
-        return None; // vdr_bit_depth_minus8
-    }
-    let bl_bit_depth = bl_bit_depth_minus8 + 8;
-    let el_bit_depth = el_bit_depth_minus8 + 8;
-    reader.bit()?; // spatial_resampling_filter_flag
-    let dm_compression = reader.bits(3)?;
-    if dm_compression > 1 {
-        return None;
-    }
-    reader.bit()?; // el_spatial_resampling_filter_flag
-    let disable_residual = reader.bit()?;
-    let dm_present = reader.bit()?;
-    if reader.bit()? == 1 {
-        // use_prev_vdr_rpu_flag: the mapping lives in an earlier RPU; a stateless
-        // per-frame extractor cannot reuse it, so this frame carries no DV summary.
-        return None;
-    }
-
-    // rpu_data_mapping: walked by count, values discarded.
-    reader.ue()?; // vdr_rpu_id
-    reader.ue()?; // mapping_color_space
-    reader.ue()?; // mapping_chroma_format_idc
-    let mut num_pivots = [0u32; 3];
-    for slot in &mut num_pivots {
-        let minus2 = reader.ue()?;
-        if minus2 >= 32 {
-            return None; // bounded walk: implausible pivot count
-        }
-        *slot = minus2 + 2;
-        reader.skip((*slot * bl_bit_depth) as usize)?;
-    }
-    let use_nlq = disable_residual == 0;
-    if use_nlq {
-        if reader.bits(3)? != 0 {
-            return None; // nlq_method_idc: only linear deadzone is walked
-        }
-        reader.skip((2 * bl_bit_depth) as usize)?;
-    }
-    if reader.ue()? > 0xFFFE || reader.ue()? > 0xFFFE {
-        return None; // num_x/y_partitions_minus1 (FFmpeg validates the +1 sums)
-    }
-    for pivots in num_pivots {
-        for _ in 0..pivots - 1 {
-            match reader.ue()? {
-                0 => {
-                    // Polynomial: order, coefficients.
-                    let order_minus1 = reader.ue()?;
-                    if order_minus1 > 1 {
-                        return None;
-                    }
-                    if order_minus1 == 0 && reader.bit()? == 1 {
-                        return None; // linear interpolation: FFmpeg rejects it here too
-                    }
-                    for _ in 0..=order_minus1 + 1 {
-                        skip_se_coef(&mut reader, fixed, denom_bits)?;
-                    }
-                }
-                1 => {
-                    // MMR: order, constant, coefficients.
-                    let order_minus1 = reader.bits(2)?;
-                    if order_minus1 > 2 {
-                        return None;
-                    }
-                    skip_se_coef(&mut reader, fixed, denom_bits)?;
-                    for _ in 0..order_minus1 + 1 {
-                        for _ in 0..7 {
-                            skip_se_coef(&mut reader, fixed, denom_bits)?;
-                        }
-                    }
-                }
-                _ => return None,
-            }
-        }
-    }
-    if use_nlq {
-        for _ in 0..3 {
-            reader.skip(el_bit_depth as usize)?;
-            skip_ue_coef(&mut reader, fixed, denom_bits)?;
-            skip_ue_coef(&mut reader, fixed, denom_bits)?;
-            skip_ue_coef(&mut reader, fixed, denom_bits)?;
-        }
-    }
-
-    let mut source_max_pq = 0u16;
-    let mut l1_max_pq: Option<u16> = None;
-    if dm_present == 1 {
-        let affected = reader.ue()?;
-        if affected != reader.ue()? {
-            return None; // affected_dm_metadata_id != current_dm_metadata_id
-        }
-        reader.ue()?; // scene_refresh_flag
-        if dm_compression == 0 {
-            reader.skip(9 * 16 + 3 * 32 + 9 * 16)?; // ycc_to_rgb, offsets, rgb_to_lms
-            reader.skip(16 + 16 + 16 + 32)?; // signal_eotf and its parameters
-            if !(8..=16).contains(&reader.bits(5)?) {
-                return None; // signal_bit_depth
-            }
-            reader.skip(2 + 2 + 2)?; // signal_color_space, chroma_format, full_range
-            reader.skip(12)?; // source_min_pq
-            source_max_pq = reader.bits(12)? as u16;
-            reader.skip(10)?; // source_diagonal
-        }
-        // Version-1 extension blocks: ue(byte length), u8 level, payload. Only L1's
-        // maximum PQ (12 bits after its minimum) is taken; other blocks skip by length.
-        let num_ext_blocks = reader.ue()?;
-        if num_ext_blocks > 64 {
-            return None; // bounded walk
-        }
-        reader.align();
-        for _ in 0..num_ext_blocks {
-            let block_len = reader.ue()? as usize;
-            let level = reader.bits(8)?;
-            let start = reader.consumed;
-            let block_bits = block_len.checked_mul(8)?;
-            if level == 1 {
-                if block_bits >= 36 {
-                    reader.skip(12)?; // min_pq
-                    l1_max_pq = Some(reader.bits(12)? as u16);
-                }
-                break;
-            }
-            let end = start.checked_add(block_bits)?;
-            if reader.consumed > end {
-                return None;
-            }
-            reader.skip(end - reader.consumed)?;
-        }
-    }
-    Some(VtDolbyVision::of(
-        profile,
-        bl_full_range,
-        l1_max_pq,
-        source_max_pq,
-    ))
+    let mut sei = SeiMetadata::default();
+    frame_annex_b(codec, bitstream, true, scratch, Some(&mut sei))?;
+    Ok((scratch, sei.into()))
 }
 
 /// Strips `OBU_TEMPORAL_DELIMITER` (`obu_type == 2`) OBUs from an AV1 temporal unit into a
 /// reusable `out` scratch buffer before wrapping in a CoreMedia `CMSampleBuffer`.
 pub fn strip_av1_temporal_delimiters_into(obu_stream: &[u8], out: &mut Vec<u8>) {
+    if let Some(bytes) = av1_sample(obu_stream, out) {
+        out.clear();
+        out.extend_from_slice(bytes);
+    }
+}
+
+/// Return a borrowed sample when contiguous. Only delimiters between payloads
+/// require gathering into `out` (None). Malformed streams pass through intact.
+fn av1_sample<'a>(stream: &'a [u8], out: &mut Vec<u8>) -> Option<&'a [u8]> {
     out.clear();
-    out.reserve(obu_stream.len());
-    let mut offset = 0usize;
-    while offset < obu_stream.len() {
-        let header = obu_stream[offset];
-        if header & 0x80 != 0 {
-            out.clear();
-            out.extend_from_slice(obu_stream);
-            return;
+    let mut run = stream.len()..stream.len();
+    let mut offset = 0;
+    while offset < stream.len() {
+        let header = stream[offset];
+        let mut cursor = offset + 1 + usize::from(header & 0x04 != 0);
+        if header & 0x80 != 0 || cursor > stream.len() {
+            return Some(stream);
         }
-        let obu_type = (header >> 3) & 0x0F;
-        let has_extension = (header & 0x04) != 0;
-        let has_size = (header & 0x02) != 0;
-        let mut cursor = offset + 1;
-        if has_extension {
-            if cursor >= obu_stream.len() {
-                out.clear();
-                out.extend_from_slice(obu_stream);
-                return;
-            }
-            cursor += 1;
-        }
-        let payload_len = if has_size {
-            let Some((len, used)) = read_leb128(&obu_stream[cursor..]) else {
-                out.clear();
-                out.extend_from_slice(obu_stream);
-                return;
+        let end = if header & 0x02 != 0 {
+            let Some((len, used)) = read_leb128(&stream[cursor..]) else {
+                return Some(stream);
             };
             cursor += used;
-            len
+            let Some(end) = cursor.checked_add(len).filter(|&end| end <= stream.len()) else {
+                return Some(stream);
+            };
+            end
         } else {
-            obu_stream.len() - cursor
+            stream.len()
         };
-        let Some(end) = cursor.checked_add(payload_len) else {
-            out.clear();
-            out.extend_from_slice(obu_stream);
-            return;
-        };
-        if end > obu_stream.len() {
-            out.clear();
-            out.extend_from_slice(obu_stream);
-            return;
-        }
-        if obu_type != 2 {
-            out.extend_from_slice(&obu_stream[offset..end]);
+        if (header >> 3) & 0x0F != 2 {
+            if run.end == offset {
+                run.end = end;
+            } else {
+                // Only commit the previous run once another payload follows.
+                // Leading and trailing delimiters need no copy.
+                out.extend_from_slice(&stream[run]);
+                run = offset..end;
+            }
         }
         offset = end;
+    }
+    if out.is_empty() {
+        Some(&stream[run])
+    } else {
+        out.extend_from_slice(&stream[run]);
+        None
     }
 }
 
@@ -1463,9 +1184,9 @@ pub mod native {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        VtCodec, VtColorInfo, VtPixelFormat, ZeroReorderQueue, annex_b_to_length_prefixed_au_into,
+        VtCodec, VtColorInfo, VtDynamicMetadata, VtPixelFormat, ZeroReorderQueue,
         extract_av1c_config, extract_h264_parameter_sets, extract_hevc_parameter_sets,
-        is_vt_session_invalidated, strip_av1_temporal_delimiters_into,
+        is_vt_session_invalidated, prepare_sample,
     };
 
     /// Failure submitting an access unit to `VTDecompressionSessionDecodeFrame`.
@@ -1928,30 +1649,26 @@ pub mod native {
         /// Returns `Ok(false)` when the access unit carried only stripped parameter sets /
         /// temporal delimiters and did not submit a picture.
         pub fn decode(&mut self, bitstream: &[u8], pts_us: u64) -> Result<bool, VtDecodeError> {
-            match self.codec {
-                VtCodec::Av1 => {
-                    strip_av1_temporal_delimiters_into(bitstream, &mut self.scratch);
-                    if self.scratch.is_empty() {
-                        return Ok(false);
-                    }
-                }
-                VtCodec::H264 | VtCodec::Hevc => {
-                    let has_vcl = annex_b_to_length_prefixed_au_into(
-                        self.codec,
-                        bitstream,
-                        true,
-                        &mut self.scratch,
-                    )
-                    .map_err(VtDecodeError::Bitstream)?;
-                    if !has_vcl {
-                        return Ok(false);
-                    }
-                }
+            self.decode_with_metadata(bitstream, pts_us, |_| {})
+        }
+
+        /// Publish the matching metadata just before submission: VideoToolbox can
+        /// deliver the output callback before `nj_vt_decode` returns.
+        pub(crate) fn decode_with_metadata(
+            &mut self,
+            bitstream: &[u8],
+            pts_us: u64,
+            before_submit: impl FnOnce(VtDynamicMetadata),
+        ) -> Result<bool, VtDecodeError> {
+            let (bytes, metadata) = prepare_sample(self.codec, bitstream, &mut self.scratch)
+                .map_err(VtDecodeError::Bitstream)?;
+            if bytes.is_empty() {
+                return Ok(false);
             }
-            // SAFETY: `self.raw` is a live session and `self.scratch` stays alive across the call.
-            let status = unsafe {
-                nj_vt_decode(self.raw, self.scratch.as_ptr(), self.scratch.len(), pts_us)
-            };
+            before_submit(metadata);
+            // SAFETY: the session and sample are live through the call. The bridge
+            // copies the sample into its own CMBlockBuffer before async decoding.
+            let status = unsafe { nj_vt_decode(self.raw, bytes.as_ptr(), bytes.len(), pts_us) };
             if status != 0 {
                 return Err(VtDecodeError::Status(status));
             }

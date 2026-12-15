@@ -248,7 +248,7 @@ impl HevcParser {
     /// panics on the paths the tests exercise; see the module header for the guard
     /// design and its stated limits).
     pub fn parse_access_unit(&mut self, au: &[u8]) -> Result<HevcPictureInfo, ParseError> {
-        let has_sei_or_rpu = prevalidate(au)?;
+        let sei = prevalidate(au)?;
         let mut cursor = Cursor::new(au);
         let mut first: Option<FirstSlice> = None;
         let mut slices: Vec<HevcSliceInfo> = Vec::new();
@@ -613,11 +613,7 @@ impl HevcParser {
             max_num_reorder_pics: u32::from(params.max_num_reorder_pics[sublayer]),
             max_latency_increase_plus1: u32::from(params.max_latency_increase_plus1[sublayer]),
             slices,
-            sei: if has_sei_or_rpu {
-                hdr::sei_metadata(Codec::Hevc, au)
-            } else {
-                Default::default()
-            },
+            sei,
         })
     }
 
@@ -648,24 +644,21 @@ impl HevcParser {
 /// The pre-validation scan: every NAL in the unit must carry a full 2-byte header,
 /// VPS/SPS `max_sub_layers_minus1` must fit the parser's fixed sub-layer arrays, and
 /// a PPS's tile counts must fit cros's `[19]`/`[21]` tile-width/height arrays.
-/// Returns whether any prefix-SEI (type 39) or Dolby Vision RPU (type 62) NAL exists so
-/// the caller can skip the HDR SEI scan on normal SDR frames.
+/// Collect HDR metadata during validation so HDR pictures need no extra scan.
 /// Runs before any cros call on this access unit (see the module header).
-fn prevalidate(au: &[u8]) -> Result<bool, ParseError> {
-    let mut has_sei_or_rpu = false;
+fn prevalidate(au: &[u8]) -> Result<hdr::SeiMetadata, ParseError> {
+    let mut sei = hdr::SeiMetadata::default();
     for unit in framing::nal_units(au) {
         if unit.payload.len() < 2 {
             return Err(ParseError::Malformed(
                 "HEVC NAL unit shorter than its 2-byte header".into(),
             ));
         }
-        if matches!(framing::hevc_nal_type(unit.payload), Some(39 | 62)) {
-            has_sei_or_rpu = true;
-        }
+        sei.observe_hevc(unit.payload);
         validate_sub_layer_count(unit.payload)?;
         validate_pps_tile_counts(unit.payload)?;
     }
-    Ok(has_sei_or_rpu)
+    Ok(sei)
 }
 
 /// `max_sub_layers_minus1` is the 3-bit field right after the VPS id (SPS: bits 4..7

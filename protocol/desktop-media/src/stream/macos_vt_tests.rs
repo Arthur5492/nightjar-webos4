@@ -7,8 +7,9 @@ use crate::stream::macos_vt::{
     VtCodec, VtColorInfo, VtDolbyVision, VtFrameMeta, VtPixelFormat, VtPresentRoute,
     ZeroReorderQueue, annex_b_to_length_prefixed, direct_eligible, extract_av1c_config,
     extract_dynamic_metadata, extract_h264_parameter_sets, extract_hevc_parameter_sets,
-    parameter_set_key, select_pixel_format, split_annex_b, vt_actual_format_matches,
-    vt_direct_wanted, vt_present_route, vt_rung_admits, vt444_kernel_parameters,
+    parameter_set_key, prepare_sample, select_pixel_format, split_annex_b,
+    vt_actual_format_matches, vt_direct_wanted, vt_present_route, vt_rung_admits,
+    vt444_kernel_parameters,
 };
 use crate::stream::phase::Phase;
 
@@ -91,6 +92,51 @@ impl BitWriter {
         obu.extend_from_slice(&payload);
         obu
     }
+}
+
+#[test]
+fn av1_borrows_contiguous_samples_and_gathers_only_split_payloads() {
+    let mut scratch = Vec::new();
+    let frame = [0x32, 2, 0xab, 0xcd];
+    let prefixed = [0x12, 0, 0x16, 0, 0, 0x32, 2, 0xab, 0xcd];
+    let surrounded = [0x12, 0, 0x32, 2, 0xab, 0xcd, 0x12, 0, 0x12, 0];
+    for (input, expected) in [
+        (&frame[..], &frame[..]),
+        (&prefixed, &prefixed[5..]),
+        (&prefixed[..5], &prefixed[5..5]),
+        (&surrounded, &surrounded[2..6]),
+    ] {
+        let (bytes, _) = prepare_sample(VtCodec::Av1, input, &mut scratch).unwrap();
+        assert_eq!(bytes, expected);
+        assert_eq!(bytes.as_ptr(), expected.as_ptr());
+        assert_eq!(scratch.capacity(), 0);
+    }
+
+    let split = [0x0a, 1, 0x55, 0x12, 0, 0x32, 2, 0xab, 0xcd];
+    let (bytes, _) = prepare_sample(VtCodec::Av1, &split, &mut scratch).unwrap();
+    assert_eq!(bytes, [0x0a, 1, 0x55, 0x32, 2, 0xab, 0xcd]);
+    // A bad final OBU after a gap must restore even the delimiters.
+    for tail in [&[0x80][..], &[0x36], &[0x32, 0x80], &[0x32, 2, 0xab]] {
+        let malformed = [&split[..], tail].concat();
+        let (bytes, _) = prepare_sample(VtCodec::Av1, &malformed, &mut scratch).unwrap();
+        assert_eq!(bytes, malformed);
+    }
+}
+
+#[test]
+fn sample_preparation_resets_metadata_and_skips_header_only_frames() {
+    let mut scratch = Vec::new();
+    let mut hdr = hevc_hdr10plus_sei_au([9200, 100, 100]);
+    hdr.extend(hevc_hdr10plus_sei_au([5000, 100, 100]));
+    let (_, metadata) = prepare_sample(VtCodec::Hevc, &hdr, &mut scratch).unwrap();
+    assert_eq!(metadata.hdr10_plus_peak, Some(920.0));
+    let (bytes, metadata) =
+        prepare_sample(VtCodec::Hevc, &[0, 0, 1, 2, 1, 3], &mut scratch).unwrap();
+    assert_eq!(bytes, [0, 0, 0, 3, 2, 1, 3]);
+    assert_eq!(metadata, Default::default());
+    let (bytes, _) = prepare_sample(VtCodec::H264, &[0, 0, 1, 0x67, 1], &mut scratch).unwrap();
+    assert!(bytes.is_empty());
+    assert!(prepare_sample(VtCodec::Hevc, &[0, 0, 1], &mut scratch).is_err());
 }
 
 #[test]
@@ -538,6 +584,55 @@ fn cadisplaylink_latch_feeds_phase_lock_reports_for_issue_116() {
         "120 Hz period: {:?}",
         report.period_ns
     );
+}
+
+#[test]
+fn promotion_phase_tracks_actual_cadence_on_a_120_hz_panel() {
+    let mut phase = Phase::default();
+    let mut now_us = 1_000_000;
+    for (hz, expected_ns) in [
+        (120, 8_333_333),
+        (60, 16_666_667),
+        (80, 12_500_000),
+        (120, 8_333_333),
+    ] {
+        let mut last_report = None;
+        for frame in 0..hz {
+            now_us += 1_000_000 / hz;
+            let now = now_us as f64 / 1e6;
+            // Alternating rounding errors must not continually reset SlackWindow.
+            let jitter = if frame % 2 == 0 { 1e-9 } else { -1e-9 };
+            let latch = DisplayLatch {
+                timestamp_secs: now,
+                target_timestamp_secs: now + 1.0 / hz as f64 + jitter,
+                duration_secs: 1.0 / 120.0,
+            };
+            let timing = PromotionPacer::phase_timing(latch, now, now_us);
+            assert_eq!(timing, Some((now_us as i64, expected_ns)));
+            if let Some(report) = phase.sample(now_us - 1500, now_us, timing, 0) {
+                last_report = Some(report.period_ns);
+            }
+        }
+        assert_eq!(last_report, Some(expected_ns as u32));
+    }
+}
+
+#[test]
+fn display_link_keeps_the_nominal_fallback_but_rejects_bad_samples() {
+    let latch = DisplayLatch {
+        timestamp_secs: 1.0,
+        target_timestamp_secs: 1.0,
+        duration_secs: 1.0 / 60.0,
+    };
+    assert_eq!(latch.to_phase_timing(1.0, 1000), Some((1000, 16_666_667)));
+    assert_eq!(latch.to_phase_timing(1.2, 1000), None);
+    for target_timestamp_secs in [0.99, 1.0001, 1.25, f64::NAN] {
+        let bad = DisplayLatch {
+            target_timestamp_secs,
+            ..latch
+        };
+        assert_eq!(bad.to_phase_timing(1.0, 1000), None);
+    }
 }
 
 #[test]
@@ -1065,4 +1160,11 @@ fn dolby_vision_rpu_extracts_l1_peak_and_marks_profile5_ipt() {
     let found = extract_dynamic_metadata(VtCodec::Hevc, &both);
     assert_eq!(found.hdr10_plus_peak, Some(940.0));
     assert!(found.dolby_vision.is_some());
+    let mut scratch = Vec::new();
+    let (bytes, metadata) = prepare_sample(VtCodec::Hevc, &both, &mut scratch).unwrap();
+    assert_eq!(metadata, found);
+    assert_eq!(
+        bytes,
+        annex_b_to_length_prefixed(VtCodec::Hevc, &both, true).unwrap()
+    );
 }

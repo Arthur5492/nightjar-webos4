@@ -228,7 +228,7 @@ impl PeakTracker {
 type Planes = [Option<ID3D11ShaderResourceView>; 2];
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Constants {
     picture: [f32; 2],
     texture: [f32; 2],
@@ -317,6 +317,10 @@ pub struct Direct {
     compute: ID3D11ComputeShader,
     sampler: [Option<ID3D11SamplerState>; 1],
     constants: [Option<ID3D11Buffer>; 1],
+    /// Contents of this pass's private buffer after the last executed command list.
+    uploaded: Option<Constants>,
+    #[cfg(test)]
+    constant_writes: usize,
     histogram: ID3D11Buffer,
     histogram_view: ID3D11UnorderedAccessView,
     /// Read-back copies of the histogram, measured in turn and read once the GPU is done.
@@ -413,6 +417,9 @@ impl Direct {
                 compute: compute.unwrap(),
                 sampler: [sampler],
                 constants: [constants],
+                uploaded: None,
+                #[cfg(test)]
+                constant_writes: 0,
                 histogram,
                 histogram_view: histogram_view.unwrap(),
                 staging,
@@ -434,6 +441,7 @@ impl Direct {
 
     /// Forgets the stream's measured peak and views (a new picture stream follows).
     pub fn reset(&mut self) {
+        self.uploaded = None;
         self.generation = self.generation.wrapping_add(1);
         self.tracker = PeakTracker::default();
         self.source = None;
@@ -602,14 +610,16 @@ impl Direct {
             let pq = picture.transfer == Transfer::Pq;
             let measure = pq && tone.dolby_vision.is_none() && tone.hdr10_plus.is_none()
                 && tone.static_peak.is_none_or(|s| tonemap_factors(s, tone.white_nits, output.headroom).is_some());
-            let hlg = hlg_display(output.headroom, tone.white_nits);
-            let (peak, white, source) = match picture.transfer {
+            let (peak, white, source, hlg) = match picture.transfer {
                 Transfer::Pq => {
                     let (peak, source) = content_peak(tone.dolby_vision, tone.hdr10_plus, self.tracker.value(), tone.static_peak);
-                    (peak, tone.white_nits, source)
+                    (peak, tone.white_nits, source, [0.0; 2])
                 }
-                Transfer::Hlg => (Some(hlg.peak), hlg.white, PeakSource::Hlg),
-                Transfer::Sdr => (None, tone.white_nits, PeakSource::None),
+                Transfer::Hlg => {
+                    let display = hlg_display(output.headroom, tone.white_nits);
+                    (Some(display.peak), display.white, PeakSource::Hlg, [display.peak, display.gamma])
+                }
+                Transfer::Sdr => (None, tone.white_nits, PeakSource::None, [0.0; 2]),
             };
             if picture.transfer != Transfer::Sdr && self.source != Some(source) {
                 let peak = peak.map_or(String::new(), |peak| format!(", peak {peak:.0} nits"));
@@ -626,20 +636,26 @@ impl Direct {
                 sdr_white: white.max(1e-3),
                 color_scale: output.color_scale,
                 tonemap: factors.map_or([0.0; 2], |(a, b)| [a, b]),
-                hlg: [hlg.peak, hlg.gamma],
+                hlg,
                 warp: warp.row(mask.is_some()),
                 warp_lens: warp.lens_row(),
                 warp_v2: warp.v2_row(),
             };
             let c = &self.deferred;
             c.ClearState();
-            let cb = self.constants[0].as_ref().unwrap();
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            c.Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).map_err(|e| format!("Map constants: {e}"))?;
-            std::ptr::copy_nonoverlapping(std::ptr::from_ref(&constants).cast::<u8>(), mapped.pData.cast::<u8>(), std::mem::size_of::<Constants>());
-            c.Unmap(cb, 0);
-            let free = free_staging_slot(&self.pending, self.staging.len());
-            let measured = if let (true, Some(slot)) = (measure && !self.histogram_disabled, free) {
+            // ClearState drops bindings, not buffer contents. Rebind every draw,
+            // but only discard and rewrite when the shader inputs changed.
+            let changed = self.uploaded.as_ref() != Some(&constants);
+            if changed {
+                self.uploaded = None;
+                let cb = self.constants[0].as_ref().unwrap();
+                super::d3d11::write_cb(c, cb, &constants).map_err(|e| format!("Map constants: {e}"))?;
+                #[cfg(test)]
+                { self.constant_writes += 1; }
+            }
+            let measured = if measure && !self.histogram_disabled
+                && let Some(slot) = free_staging_slot(&self.pending, self.staging.len())
+            {
                 c.ClearUnorderedAccessViewUint(&self.histogram_view, &[0; 4]);
                 c.CSSetShader(&self.compute, None);
                 c.CSSetShaderResources(0, Some(&planes));
@@ -678,8 +694,11 @@ impl Direct {
                 context.ExecuteCommandList(&commands, true);
                 executed = true;
             });
-            if executed && let Some(slot) = measured {
-                self.pending.push_back((slot, self.generation));
+            // A failed bridge wait can skip the closure. A recorded write alone
+            // must never let a later command list skip its upload.
+            if executed {
+                if changed { self.uploaded = Some(constants); }
+                if let Some(slot) = measured { self.pending.push_back((slot, self.generation)); }
             }
             Ok(())
         }
@@ -704,14 +723,14 @@ impl Direct {
         }
         // SAFETY: caller guarantees `renderer` is the live D3D11 renderer on this thread.
         unsafe {
-            let properties = SDL_GetRendererProperties(renderer);
-            let swapchain_raw = SDL_GetPointerProperty(properties, SDL_PROP_RENDERER_D3D11_SWAPCHAIN_POINTER, std::ptr::null_mut());
             // Never cache the back-buffer RTV across frames or flushes: DXGI `ResizeBuffers`
             // (which SDL3 may run inside `SDL_PollEvent` on resize, HDR, fullscreen, or DPI
             // transitions, or inside `SDL_FlushRenderer`) fails with `DXGI_ERROR_INVALID_CALL`
             // while any COM reference to buffer 0 survives. Acquire transiently after flush and
             // drop immediately after `draw_warped`.
             if !SDL_FlushRenderer(renderer) { return Err(format!("SDL_FlushRenderer: {}", crate::sdl::error())); }
+            let properties = SDL_GetRendererProperties(renderer);
+            let swapchain_raw = SDL_GetPointerProperty(properties, SDL_PROP_RENDERER_D3D11_SWAPCHAIN_POINTER, std::ptr::null_mut());
             let swapchain = windows::Win32::Graphics::Dxgi::IDXGISwapChain::from_raw_borrowed(&swapchain_raw).ok_or("the renderer has no swap chain")?;
             let buffer = swapchain.GetBuffer::<ID3D11Texture2D>(0).map_err(|e| format!("the back buffer: {e}"))?;
             let mut target = None;
@@ -957,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_draw_retains_no_back_buffer_references_after_return() {
+    fn direct_draw_reuses_only_submitted_constants_and_releases_the_back_buffer() {
         use windows::Win32::Foundation::HMODULE;
         use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
 
@@ -1034,7 +1053,21 @@ mod tests {
                 centred_chroma: false,
             };
             let output = Output { linear: true, color_scale: 1.0, headroom: 1.0 };
-            pass.draw(&rtv, [0.0, 0.0, 16.0, 16.0], &picture, output, Tone::default(), |f| f()).unwrap();
+            let viewport = [0.0, 0.0, 16.0, 16.0];
+            for _ in 0..2 {
+                pass.draw(&rtv, viewport, &picture, output, Tone::default(), |f| f()).unwrap();
+            }
+            assert_eq!(pass.constant_writes, 1, "same inputs only need one map");
+
+            let brighter = Output { color_scale: 2.0, ..output };
+            pass.draw(&rtv, viewport, &picture, brighter, Tone::default(), |_| {}).unwrap();
+            assert!(pass.uploaded.is_none(), "a skipped submission never commits its constants");
+            pass.draw(&rtv, viewport, &picture, brighter, Tone::default(), |f| f()).unwrap();
+            assert_eq!(pass.constant_writes, 3, "retry the unexecuted write");
+            assert_eq!(pass.uploaded.unwrap().color_scale, 2.0);
+            pass.reset();
+            pass.draw(&rtv, viewport, &picture, brighter, Tone::default(), |f| f()).unwrap();
+            assert_eq!(pass.constant_writes, 4, "a new stream starts with a fresh upload");
             drop(rtv);
             pass.context.Flush();
 
