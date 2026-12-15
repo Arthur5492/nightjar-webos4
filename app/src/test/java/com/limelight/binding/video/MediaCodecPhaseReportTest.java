@@ -154,7 +154,7 @@ public class MediaCodecPhaseReportTest {
                 long next = sync + period - 700_000;
                 switch (mode) {
                     case 0: renderer.vsyncPacer.resetPacingOnRecovery(); break;
-                    case 1: renderer.outputHasArrSupport = true; break;
+                    case 1: renderer.outputHasArrSupport = true; renderer.prefs.vrr = true; break;
                     case 2: renderer.prefs.vrr = true; break;
                     case 3: renderer.refreshSlotsEnabled = false; break;
                     case 4: renderer.vsyncPacer.doFrame(sync); break;
@@ -365,7 +365,7 @@ public class MediaCodecPhaseReportTest {
                 long latch = sync + INTERVAL_NS - DEADLINE_NS;
                 long ready = latch - (i % 2 == 0 ? 100_000 : 700_000);
                 renderer.outputHasArrSupport = window == 0;
-                renderer.prefs.vrr = window == 1;
+                renderer.prefs.vrr = window == 0 || window == 1;
                 renderer.refreshSlotsEnabled = window != 2;
                 if (window == 3) renderer.vsyncPacer.doFrame(sync);
                 else renderer.onFrameTimeline(sync, sync + INTERVAL_NS, latch);
@@ -437,9 +437,16 @@ public class MediaCodecPhaseReportTest {
 
             ReflectionHelpers.setField(renderer, "outputHasArrSupport", true);
             report(renderer, VSYNC_NS + 5_000_000L);
-            assertTrue("adaptive refresh has no fixed latch", SlackBridge.slacks.isEmpty());
+            assertEquals("VRR off pins a fixed refresh on an ARR panel (nightjar#382)",
+                    Collections.singletonList(3_000_000L - MediaCodecDecoderRenderer.SCHEDULED_LATCH_ROOM_NS), SlackBridge.slacks);
             SlackBridge.slacks.clear();
             SlackBridge.intervals.clear();
+            renderer.prefs.vrr = true;
+            report(renderer, VSYNC_NS + 5_000_000L);
+            assertTrue("active ARR with VRR on has no fixed latch", SlackBridge.slacks.isEmpty());
+            SlackBridge.slacks.clear();
+            SlackBridge.intervals.clear();
+            renderer.prefs.vrr = false;
             ReflectionHelpers.setField(renderer, "outputHasArrSupport", false);
 
             ReflectionHelpers.setField(renderer, "upscaler", unconstructed(GlesUpscaler.class));
@@ -522,9 +529,36 @@ public class MediaCodecPhaseReportTest {
             assertEquals("VRR on: nothing holds", 1, heldRefreshes(renderer));
             prefs.vrr = false;
             ReflectionHelpers.setField(renderer, "outputHasArrSupport", true);
-            assertEquals("ARR refreshes when a frame comes", 1, heldRefreshes(renderer));
+            assertEquals("ARR panel with VRR off pins fixed 120 Hz and holds 2 refreshes (nightjar#382)",
+                    2, heldRefreshes(renderer));
             prefs.vrr = true;
-            assertEquals("and VRR chosen", 1, heldRefreshes(renderer));
+            assertEquals("active ARR with VRR on holds nothing", 1, heldRefreshes(renderer));
+        }
+    }
+
+    @Test public void arrPanelWithVrrOffProtectsFastPanelCollisionsWhileVrrOnStandsAside() {
+        long period = 8_333_333L;
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(120_000);
+            renderer.vsyncIntervalNs = period;
+            renderer.refreshSlotsEnabled = true;
+            renderer.outputHasArrSupport = true;
+            renderer.prefs.vrr = false;
+
+            renderer.onFrameTimeline(VSYNC_NS, VSYNC_NS + 2 * period, VSYNC_NS + period);
+            long first = VSYNC_NS + 2_000_000L;
+            assertEquals(first, renderer.vsyncPacer.latencyDisplayNs(first));
+            // Second frame arrives just past the nominal deadline on a 120 Hz ARR panel with VRR off:
+            // latch recovery must still protect the previous buffer with an explicit turn (nightjar#382).
+            long colliding = VSYNC_NS + period + 40_000L;
+            long protectedStamp = renderer.vsyncPacer.latencyDisplayNs(colliding);
+            assertNotEquals("VRR off on an ARR panel must run 1:1 latch recovery", colliding, protectedStamp);
+
+            // With VRR on, active ARR stands aside and leaves release immediate.
+            renderer.prefs.vrr = true;
+            long vrrStamp = renderer.vsyncPacer.latencyDisplayNs(colliding + period);
+            assertEquals("VRR on must skip fixed-grid latch recovery on ARR panels", colliding + period, vrrStamp);
         }
     }
 

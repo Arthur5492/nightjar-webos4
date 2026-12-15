@@ -382,8 +382,8 @@ final class MediaCodecVsyncPacer {
     }
 
     void updateDisplayTiming() {
-        // ARR is a property of the active output mode, not the saved VRR preference.
-        // A fold or mode change can invalidate a fixed-refresh latch estimate.
+        // ARR capability belongs to the active output mode; a fold or mode change always
+        // invalidates the previous fixed-refresh latch estimate until a fresh vsync arrives.
         boolean arrSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
                 r.streamDisplay.hasArrSupport();
         float physicalRefreshRate = r.streamDisplay.getMode().getRefreshRate();
@@ -676,9 +676,15 @@ final class MediaCodecVsyncPacer {
         return choreographerThreads.isEmpty();
     }
 
-    /** Whether the stream's screen is timed as adaptive (DisplayFrameRatePolicy.adaptiveInUse). Under vsyncMonitor. */
+    /**
+     * Whether the stream's screen is currently timed as adaptive (ARR). With VRR off, Nightjar
+     * pins a fixed display mode and votes the fixed refresh rate ({@code useArr = false},
+     * {@code powerSavingsBalanced = false}, {@code CHANGE_FRAME_RATE_ALWAYS}), so ARR-capable
+     * panels run fixed-refresh timing (phase lock, latch recovery, display-queue watch, and
+     * Fractional V-Sync) unless VRR is on (nightjar#382). Under vsyncMonitor.
+     */
     boolean adaptiveInUse() {
-        return DisplayFrameRatePolicy.adaptiveInUse(r.outputHasArrSupport, r.prefs.vrr, false);
+        return DisplayFrameRatePolicy.adaptiveInUse(r.outputHasArrSupport, r.prefs.vrr, true);
     }
 
     /** How often the game presents: the measured content rate once steady, else the stream's. */
@@ -752,7 +758,7 @@ final class MediaCodecVsyncPacer {
             intervalNs = r.vsyncIntervalNs;
             if (liveDeadline && r.refreshSlotsEnabled && r.outputVsyncAvailable &&
                     fpsMilliHz >= 1000 && fpsMilliHz <= 1_000_000 &&
-                    !r.prefs.vrr && !r.outputHasArrSupport && r.upscaler == null && r.vulkanRenderer == null &&
+                    !r.prefs.vrr && !adaptiveInUse() && r.upscaler == null && r.vulkanRenderer == null &&
                     AvSyncOffset.appliedOffsetMs() == 0) {
                 long frameNs = cachedFrameIntervalNs(fpsMilliHz);
                 long leadNs = r.vsyncPresentationDeadlineNs;

@@ -94,12 +94,8 @@ final class SettingRules {
                 return prefs.getBoolean("checkbox_mute_audio", false) ? unusedWith(context, R.string.title_checkbox_mute_audio) : null;
             case FRACTIONAL_VSYNC:
                 // Adaptive refresh and the pacings that place frames themselves hold nothing
-                // (fractionalVsyncApplies), nor does a screen that refreshes when a frame comes
-                // (MediaCodecDecoderRenderer.heldRefreshes); the row names what takes over.
+                // (fractionalVsyncApplies); with VRR off, ARR panels pin a fixed mode (nightjar#382).
                 if (vrrOn(context, prefs)) return unusedWith(context, R.string.title_vrr);
-                if (DisplayFrameRatePolicy.adaptiveInUse(DisplayFrameRatePolicy.arrScreen(context), false, false)) {
-                    return context.getString(R.string.tag_unused_adaptive_screen);
-                }
                 // The Vulkan renderer uses its own FramePacer (without checkbox_fractional_vsync),
                 // and Frame Warp shows a held frame at the next refresh once the PC's model is locked
                 // (GlesUpscaler.drawFrame): neither reads Fractional V-Sync.

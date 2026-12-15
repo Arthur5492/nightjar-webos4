@@ -211,9 +211,13 @@ public class MediaCodecFramePacingTest {
         int vrrTrims = runCadenceGuardResidencyCase(true, false);
         assertEquals("VRR must skip mismatched-refresh cadence trimming", 0, vrrTrims);
 
-        // Android 16 ARR active (outputHasArrSupport && !arrFixedTiming) stands aside as well.
-        int arrTrims = runCadenceGuardResidencyCase(false, true);
-        assertEquals("ARR must skip mismatched-refresh cadence trimming", 0, arrTrims);
+        // VRR off on an Android 16 ARR panel pins a fixed display mode (nightjar#382): trims like fixed refresh.
+        int arrVrrOffTrims = runCadenceGuardResidencyCase(false, true);
+        assertEquals("ARR panel with VRR off uses fixed timing and should trim sustained residency debt", 1, arrVrrOffTrims);
+
+        // Active Android 16 ARR (VRR on + ARR panel) stands aside from mismatched-refresh residency trimming.
+        int arrVrrOnTrims = runCadenceGuardResidencyCase(true, true);
+        assertEquals("active ARR with VRR on must skip mismatched-refresh cadence trimming", 0, arrVrrOnTrims);
     }
 
     private static int runCadenceGuardResidencyCase(boolean vrr, boolean arrSupported) throws Exception {
@@ -257,7 +261,7 @@ public class MediaCodecFramePacingTest {
                     info.presentationTimeUs = ptsUs;
                     renderer.framePresenter.releaseNewestOutput(i, ptsUs, info, clockNs);
                 }
-                if (vrr || arrSupported) {
+                if (vrr) {
                     assertTrue("adaptive refresh must not drop frames via cadence_residency", result.dropped.isEmpty());
                 } else {
                     assertEquals("fixed mismatched refresh should drop exactly one frame", 1, result.dropped.size());
