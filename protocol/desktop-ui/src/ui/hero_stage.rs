@@ -291,14 +291,16 @@ impl Launcher {
         let has_cover = game.is_some_and(|g| g.artwork.cover.is_some());
         // Request wide hero art whenever host advertises hero artwork OR SteamGridDB art is enabled
         // (works offline too so cached hero textures land immediately).
-        request_hero_art(view, hero.host, hero.app, commands);
+        if self.settings.home_artwork {
+            request_hero_art(view, hero.host, hero.app, commands);
+        }
         // Full-bleed hero banner extends behind floating chrome from y = page_top down past the
         // hero foot so the obsidian dissolve melts seamlessly into the cover shelves below.
         let art_stage = Rect::from_x_y_ranges(
             at.stage.x_range(),
             under.page_top..=at.stage.bottom() + FOOT + 48.0,
         );
-        let art = self.hero_art(ui.ctx(), view, hero, has_cover, art_stage, window);
+        let art = self.hero_art(ui.ctx(), view, hero, has_cover, art_stage, at);
         ui.painter().set(under.slot, Shape::Vec(art));
 
         let played = played_line(entry, sources, &self.recents, game, source, view.hosts);
@@ -354,7 +356,7 @@ impl Launcher {
                 "hero-cover".into(),
             );
         }
-        if has_cover {
+        if self.settings.home_artwork && has_cover {
             request_cover(ui, view, hero.host, hero.app, &detail, commands);
         }
         #[cfg(test)]
@@ -365,9 +367,8 @@ impl Launcher {
         });
     }
 
-    /// Crisp full-bleed widescreen key art behind the hero: priority is SteamGridDB / host hero
-    /// art, then a crisp upper-third focal crop of the cover art, then the tile gradient when no
-    /// artwork exists.
+    /// Prefer a wide banner. Keep portrait artwork whole beside the title when it fits,
+    /// and use the tile gradient when there is no artwork.
     fn hero_art(
         &self,
         ctx: &egui::Context,
@@ -375,8 +376,14 @@ impl Launcher {
         hero: &Hero,
         has_cover: bool,
         stage: Rect,
-        window: Rect,
+        at: Placed,
     ) -> Vec<Shape> {
+        if !self.settings.home_artwork {
+            #[cfg(test)]
+            ctx.data_mut(|d| d.insert_temp(art_id(), Option::<bool>::None));
+            return Vec::new();
+        }
+        let window = ctx.content_rect();
         let look = look();
         let host = view.hosts.list.iter().find(|h| h.id == hero.host);
         let app_i32 = hero.app as i32;
@@ -425,11 +432,9 @@ impl Launcher {
                 );
                 art::hero_banner_shapes(banner, texture, size, look, shown, false)
             }
-            // Portrait art: its baked blurred wash masked in the art rect, never a full-bleed
-            // slice of the cover; with no wash registered the page's ambient carries it.
-            Some(art::Source::Hero(texture, _size)) => {
+            Some(art::Source::Hero(texture, size)) => {
                 let ambient_id = host.and_then(|h| h.ambient.get(&app_i32)).map(|t| t.id());
-                match crate::ambient::hero_wash_texture(
+                let mut shapes = match crate::ambient::hero_wash_texture(
                     ctx,
                     &format!("hero-wash-{texture:?}"),
                     texture,
@@ -444,7 +449,19 @@ impl Launcher {
                         shown,
                     ),
                     None => Vec::new(),
+                };
+                // The colour wash alone can look blank. Fit the original poster in the
+                // space left by the title without changing the controls or scroll height.
+                let room = at.stage.right() - at.words.max - 32.0;
+                if room >= 96.0 && size.x > 0.0 && size.y > 0.0 && look != Look::HighContrast {
+                    let scale = (room / size.x).min((at.stage.height() - 12.0) / size.y);
+                    let center = pos2(at.stage.right() - room * 0.5, at.stage.center().y);
+                    let rect = Rect::from_center_size(center, size * scale);
+                    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+                    glass::image(&mut shapes, ctx, rect, t::RADIUS_COVER, texture, uv,
+                        Color32::WHITE.gamma_multiply(shown));
                 }
+                shapes
             }
             Some(source) => art::shapes(&art::place(stage, window), &source, look, shown),
             None => Vec::new(),

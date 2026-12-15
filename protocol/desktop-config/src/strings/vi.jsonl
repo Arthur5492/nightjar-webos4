@@ -2174,3 +2174,5 @@
 ["{} is hibernating", "{} đang vào chế độ ngủ đông"]
 ["{} may still hibernate", "{} vẫn có thể đang vào chế độ ngủ đông"]
 ["Could not hibernate {}", "Không thể cho {} ngủ đông"]
+["Home artwork", "Ảnh nền Trang chủ"]
+["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "Hiển thị ảnh nền của trò chơi nổi bật phía sau Trang chủ. Tắt để dùng nền trơn; ảnh bìa ô và trang trò chơi không thay đổi."]

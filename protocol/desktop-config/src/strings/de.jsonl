@@ -2174,3 +2174,5 @@
 ["{} is hibernating", "{} wechselt in den Ruhezustand"]
 ["{} may still hibernate", "{} wechselt möglicherweise noch in den Ruhezustand"]
 ["Could not hibernate {}", "{} konnte nicht in den Ruhezustand versetzt werden"]
+["Home artwork", "Start-Hintergrundbild"]
+["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "Zeigt Artwork des hervorgehobenen Spiels hinter Start. Ausschalten für einen schlichten Hintergrund; Kachelcover und Spielseiten bleiben unverändert."]

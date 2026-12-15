@@ -2174,3 +2174,5 @@
 ["{} is hibernating", "{} を休止状態にしています"]
 ["{} may still hibernate", "{} は休止状態になる可能性があります"]
 ["Could not hibernate {}", "{} を休止状態にできませんでした"]
+["Home artwork", "ホームのアートワーク"]
+["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "ホームの背面に注目ゲームのアートワークを表示します。オフにすると無地の背景になりますが、タイルのカバーやゲームページはそのままです。"]

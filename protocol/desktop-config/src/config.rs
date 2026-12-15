@@ -333,6 +333,9 @@ pub struct Settings {
     pub control_center_scale: u32,
     /// Brighter text, black surfaces and thicker outlines and focus rings.
     pub high_contrast: bool,
+    /// Show the featured game's hero artwork and ambient backdrop behind Home (Android's
+    /// `checkbox_home_artwork`). Does not affect tile covers or game detail pages.
+    pub home_artwork: bool,
     /// "Show debug settings" (Android's `checkbox_show_debug_settings`): the settings list shows the
     /// Debug section. It shows anyway while a Debug setting is not at its default. Not a per-PC or
     /// per-game override.

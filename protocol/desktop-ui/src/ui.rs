@@ -705,8 +705,8 @@ impl Launcher {
         use backdrop::Want;
         match self.screen {
             Screen::Home => match &self.hero {
-                Some(hero) => home::ambient_for(view, hero.host, hero.app, &hero.title),
-                None => Want::Stage,
+                Some(hero) if self.settings.home_artwork => home::ambient_for(view, hero.host, hero.app, &hero.title),
+                _ => Want::Stage,
             },
             Screen::Game { host, app } => {
                 let game = sources.iter().find(|s| s.id == host).and_then(|s| s.library).and_then(|l| l.games.iter().find(|g| g.app_id == app));

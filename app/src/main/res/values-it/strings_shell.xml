@@ -86,4 +86,6 @@
     <string name="host_hibernate_accepted">%1$s è in ibernazione</string>
     <string name="host_hibernate_refused_title">Impossibile ibernare %1$s</string>
     <string name="host_hibernate_unconfirmed_title">%1$s potrebbe comunque ibernarsi</string>
+    <string name="title_home_artwork">Sfondo Home</string>
+    <string name="summary_home_artwork">Mostra lo sfondo del gioco in evidenza dietro Home. Disattivalo per uno sfondo semplice; le copertine e le pagine dei giochi restano invariate.</string>
 </resources>

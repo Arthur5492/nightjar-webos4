@@ -86,4 +86,6 @@
     <string name="host_hibernate_accepted">%1$s está hibernando</string>
     <string name="host_hibernate_refused_title">No se pudo hibernar %1$s</string>
     <string name="host_hibernate_unconfirmed_title">%1$s podría seguir hibernando</string>
+    <string name="title_home_artwork">Fondo de Inicio</string>
+    <string name="summary_home_artwork">Muestra el arte del juego destacado detrás de Inicio. Desactívalo para un fondo liso; las carátulas y páginas de juegos no cambian.</string>
 </resources>

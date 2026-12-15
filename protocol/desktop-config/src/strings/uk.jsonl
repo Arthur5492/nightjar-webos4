@@ -2174,3 +2174,5 @@
 ["{} is hibernating", "{} переходить у режим гібернації"]
 ["{} may still hibernate", "{} усе ще може перейти в гібернацію"]
 ["Could not hibernate {}", "Не вдалося перевести {} у режим гібернації"]
+["Home artwork", "Фон на Головній"]
+["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "Показує фонове зображення виділеної гри на Головній. Вимкніть для чистого фону; обкладинки плиток і сторінки ігор залишаються без змін."]

@@ -86,4 +86,6 @@
     <string name="host_hibernate_accepted">%1$s переходит в режим гибернации</string>
     <string name="host_hibernate_refused_title">Не удалось перевести %1$s в режим гибернации</string>
     <string name="host_hibernate_unconfirmed_title">%1$s всё ещё может перейти в гибернацию</string>
+    <string name="title_home_artwork">Фон на Главной</string>
+    <string name="summary_home_artwork">Показывает фоновую графику выделенной игры на Главной. Отключите для чистого фона; обложки плиток и страницы игр не изменятся.</string>
 </resources>

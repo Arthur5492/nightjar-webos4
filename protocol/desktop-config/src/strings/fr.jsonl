@@ -2174,3 +2174,5 @@
 ["{} is hibernating", "{} passe en veille prolongée"]
 ["{} may still hibernate", "{} peut encore passer en veille prolongée"]
 ["Could not hibernate {}", "Impossible de mettre {} en veille prolongée"]
+["Home artwork", "Illustration d’accueil"]
+["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "Affiche l’illustration du jeu mis en avant derrière Accueil. Désactivez-la pour un fond uni ; les jaquettes et pages de jeu restent inchangées."]

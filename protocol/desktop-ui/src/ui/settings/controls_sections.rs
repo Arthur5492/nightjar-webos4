@@ -523,6 +523,9 @@ pub(super) fn draw_controls_sections(
             }
             response
         });
+        setting_row(ui, s, rows, &["home_artwork"], "Home artwork", "Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", |ui, s| {
+            toggle(ui, &mut s.home_artwork)
+        });
         setting_row(ui, s, rows, &["show_debug_settings"], "Show debug settings", "Reveal the Debug section for troubleshooting and benchmarking. Any changed Debug setting stays visible even when off.", |ui, s| {
             toggle(ui, &mut s.show_debug_settings)
         });

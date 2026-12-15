@@ -86,4 +86,6 @@
     <string name="host_hibernate_accepted">%1$s passe en veille prolongée</string>
     <string name="host_hibernate_refused_title">Impossible de mettre %1$s en veille prolongée</string>
     <string name="host_hibernate_unconfirmed_title">%1$s peut encore passer en veille prolongée</string>
+    <string name="title_home_artwork">Illustration d’accueil</string>
+    <string name="summary_home_artwork">Affiche l’illustration du jeu mis en avant derrière Accueil. Désactivez-la pour un fond uni ; les jaquettes et pages de jeu restent inchangées.</string>
 </resources>

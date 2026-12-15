@@ -99,4 +99,6 @@
     <string name="host_hibernate_accepted">%1$s is hibernating</string>
     <string name="host_hibernate_refused_title">Couldn’t hibernate %1$s</string>
     <string name="host_hibernate_unconfirmed_title">%1$s may still hibernate</string>
+    <string name="title_home_artwork">Home artwork</string>
+    <string name="summary_home_artwork">Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.</string>
 </resources>

@@ -3835,6 +3835,16 @@ desktop_key = "home_card_size"
 advice = "Enable to fit more games in the library grid."
 
 [[android_setting]]
+key = "checkbox_home_artwork"
+category = "category_ui_settings"
+tier = "more"
+kind = "bool"
+xml_default = "true"
+scope = "global"
+desktop_key = "home_artwork"
+advice = "On by default. Shows the featured game's hero artwork and ambient wash behind Home without affecting tile covers or game detail pages. Turn off for a clean theme background without switching to High contrast. Applies immediately and stays separate from stream profiles."
+
+[[android_setting]]
 key = "checkbox_show_debug_settings"
 category = "category_ui_settings"
 tier = "more"
@@ -5007,6 +5017,14 @@ default_expr = "false"
 scope = "global"
 override_allowed = false
 android_key = "checkbox_high_contrast"
+
+[[desktop_setting]]
+key = "home_artwork"
+rust_type = "bool"
+default_expr = "true"
+scope = "global"
+override_allowed = false
+android_key = "checkbox_home_artwork"
 
 [[desktop_setting]]
 key = "show_debug_settings"

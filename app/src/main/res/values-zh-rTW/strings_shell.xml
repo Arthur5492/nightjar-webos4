@@ -86,4 +86,6 @@
     <string name="host_hibernate_accepted">%1$s 正在進入休眠</string>
     <string name="host_hibernate_refused_title">無法讓 %1$s 進入休眠</string>
     <string name="host_hibernate_unconfirmed_title">%1$s 仍可能會進入休眠</string>
+    <string name="title_home_artwork">首頁背景圖</string>
+    <string name="summary_home_artwork">在首頁背景顯示精選遊戲的美術圖。關閉後改為素色背景，磚塊封面與遊戲頁面維持不變。</string>
 </resources>

@@ -2174,3 +2174,5 @@
 ["{} is hibernating", "{} está hibernando"]
 ["{} may still hibernate", "{} ainda pode hibernar"]
 ["Could not hibernate {}", "Não foi possível hibernar {}"]
+["Home artwork", "Arte da tela inicial"]
+["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "Mostra a arte do jogo em destaque atrás do Início. Desative para um fundo liso; as capas dos blocos e as páginas de jogos não mudam."]

@@ -337,6 +337,7 @@ settings_fields!(
     bool settings_more_open,
     bool setup_card_seen,
     bool high_contrast,
+    bool home_artwork,
     bool show_debug_settings,
     bool check_updates,
     bool wake_relay,

@@ -1146,6 +1146,11 @@
             android:key="checkbox_small_icon_mode"
             android:title="@string/title_checkbox_small_icon_mode"
             android:dialogMessage="@string/summary_checkbox_small_icon_mode" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_home_artwork"
+            android:title="@string/title_home_artwork"
+            android:dialogMessage="@string/summary_home_artwork"
+            android:defaultValue="true" />
         <!-- Lists the Debug section (StreamSettings.debugListed); a changed Debug setting lists it anyway. -->
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_show_debug_settings"

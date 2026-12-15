@@ -2174,3 +2174,5 @@
 ["{} is hibernating", "{} 正在休眠"]
 ["{} may still hibernate", "{} 仍可能会休眠"]
 ["Could not hibernate {}", "无法让 {} 休眠"]
+["Home artwork", "主页背景图"]
+["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "在主页背景中显示精选游戏的艺术图。关闭后改为纯色背景，磁贴封面和游戏详情页保持不变。"]

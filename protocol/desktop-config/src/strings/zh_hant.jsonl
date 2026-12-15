@@ -2174,3 +2174,5 @@
 ["{} is hibernating", "{} 正在進入休眠"]
 ["{} may still hibernate", "{} 仍可能會進入休眠"]
 ["Could not hibernate {}", "無法讓 {} 進入休眠"]
+["Home artwork", "首頁背景圖"]
+["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "在首頁背景顯示精選遊戲的美術圖。關閉後改為素色背景，磚塊封面與遊戲頁面維持不變。"]
