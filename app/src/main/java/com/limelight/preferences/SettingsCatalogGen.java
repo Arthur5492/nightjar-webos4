@@ -187,6 +187,7 @@ public class SettingsCatalogGen {
     static final String UPSCALING_SHARPNESS_PREF_STRING = "upscaling_sharpness";
     static final String RETIRED_GL_RENDER_PREF_STRING = "checkbox_gl_render";
     static final String VULKAN_RENDER_PREF_STRING = "checkbox_vulkan_render";
+    static final String VULKAN_FRONT_BUFFER_PREF_STRING = "checkbox_vulkan_front_buffer";
     static final String DEBUG_HDR_HLG_ONLY_PREF_STRING = "debug_hdr_hlg_only";
     static final String DEFAULT_RESOLUTION = "1280x720";
     static final String DEFAULT_FPS = "60";

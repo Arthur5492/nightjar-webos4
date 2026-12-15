@@ -33,6 +33,25 @@ public class UnusedSettingTagsTest {
         return SettingRules.unusedReason(RuntimeEnvironment.getApplication(), key, prefs);
     }
 
+    @Test @Config(sdk = 30)
+    public void frontBufferNamesTheSettingThatPreventsDirectDrawing() {
+        String key = PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING;
+        assertEquals("Not used without Render through Vulkan", reason(key));
+        prefs.edit().putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, true).commit();
+        assertNull(reason(key));
+        prefs.edit().putString("frame_pacing", "balanced").commit();
+        assertEquals("Not used without Lowest latency", reason(key));
+        prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
+        assertEquals("Not used with Variable refresh rate", reason(key));
+        prefs.edit().putString("video_format", "forcepyrowave")
+                .putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false).commit();
+        assertEquals("Not used with Variable refresh rate", reason(key));
+        prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, false).commit();
+        assertEquals("Not used without Lowest latency", reason(key));
+        prefs.edit().remove("frame_pacing").commit();
+        assertNull(reason(key));
+    }
+
     @Test
     public void thermalProtectionNamesTheTwoItActsThrough() {
         assertEquals("Not used without Adaptive bitrate or Adaptive quality",

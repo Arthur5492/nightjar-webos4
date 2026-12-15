@@ -3,6 +3,7 @@
 // Adapted from MoreOrLessSoftware/moonlight-android (see SOURCE).
 
 #include "vulkan_renderer_internal.h"
+#include "../shared_present.h"
 
 namespace vkr {
 
@@ -17,6 +18,13 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
         return false;
     }
     const int64_t startNs = nowNs();
+    // HDR10+ updates travel on a queued buffer. Keep them attached to the
+    // right picture even if the stream first starts sending them mid-session.
+    if (hasSharedPresentExt_ && hdrActive_ && frame->hdr10Plus) {
+        ALOGW("HDR10+ requires per-frame presents, using normal presentation");
+        hasSharedPresentExt_ = false;
+        swapchainDirty_ = true;
+    }
     if (!ensureSwapchain()) {
         if (!outputWindowEmpty_) {
             noteFailure("creating the swapchain", VK_ERROR_INITIALIZATION_FAILED, kFatalFailures * 3);
@@ -113,7 +121,9 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
         return acquired;
     };
     const int64_t acquireStartNs = nowNs();
-    result = acquireImage();
+    // The single shared image is index zero. Android may have resized or
+    // retired the surface since its first present, even while the game paused.
+    result = sharedImagePresented_ ? vk_.vkGetSwapchainStatusKHR(device_, swapchain_) : acquireImage();
     const int64_t acquireWaitNs = nowNs() - acquireStartNs;
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
         swapchainDirty_ = true;
@@ -128,7 +138,8 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
         // A timeout is the compositor not taking frames (the screen is off, say), not a failure
         if (result != VK_TIMEOUT && result != VK_NOT_READY) {
-            ALOGE("vkAcquireNextImageKHR failed: %d", result);
+            ALOGE("Swapchain acquire/status failed: %d", result);
+            if (sharedImage_ && result != VK_ERROR_DEVICE_LOST) hasSharedPresentExt_ = false;
             swapchainDirty_ = true;
             noteFailure("acquiring a swapchain image", result, kFatalFailures);
         }
@@ -139,6 +150,8 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     }
 
     const int64_t acquiredNs = nowNs();
+    const auto draw = SwapchainDraw::plan(sharedImage_ != VK_NULL_HANDLE, sharedImagePresented_, decoderWait);
+    const VkResult imageStatus = result;
 
     // Evaluate LUT eligibility and pipeline readiness AFTER image acquisition (and any out-of-date
     // swapchain/render-pass rebuild that may have destroyed pipelines or changed outputHdr_).
@@ -253,6 +266,10 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
         vk_.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestampPool_, kTimestampsPerFrame * slot);
     }
 
+    if (draw.transitionToShared) {
+        beginSharedPresent(vk_.vkCmdPipelineBarrier, cmd, sharedImage_);
+    }
+
     // Take the decoder's buffer from the foreign (non-Vulkan) queue family
     VkImageMemoryBarrier acquire {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     acquire.srcAccessMask = 0;
@@ -343,18 +360,20 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     const VkPipelineStageFlags waitStages[2] = {waitStage, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
 
     VkSubmitInfo submit {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.waitSemaphoreCount = decoderWait ? 2 : 1;
-    submit.pWaitSemaphores = waitSemaphores;
-    submit.pWaitDstStageMask = waitStages;
+    submit.waitSemaphoreCount = draw.waitCount;
+    submit.pWaitSemaphores = waitSemaphores + draw.firstWait;
+    submit.pWaitDstStageMask = waitStages + draw.firstWait;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    submit.signalSemaphoreCount = 1;
+    submit.signalSemaphoreCount = draw.signalCount;
     submit.pSignalSemaphores = &renderDone_[imageIndex];
 
     vk_.vkResetFences(device_, 1, &fences_[slot]);
     decodeSemGuard.active = false;
+    int64_t presentCallNs = 0;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
+        if (draw.inPlace) presentCallNs = nowNs();
         result = vk_.vkQueueSubmit(queue_, 1, &submit, fences_[slot]);
     }
     if (result != VK_SUCCESS) {
@@ -433,9 +452,12 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
             }
         }
     }
-    passHdr10Plus(*frame, useLut);
-    int64_t presentCallNs = 0;
-    {
+    if (draw.inPlace) {
+        // vkQueueSubmit is the handoff. Keep the surface status for the
+        // rotation/resize check below, and report no invented scanout time.
+        result = imageStatus;
+    } else {
+        passHdr10Plus(*frame, useLut);
         std::lock_guard<std::mutex> lock(queueMutex_);
         presentCallNs = nowNs();
         result = vk_.vkQueuePresentKHR(queue_, &present);
@@ -447,6 +469,7 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
                          (fenceWaited ? fencedNs - fenceWaitNs : 0));
 
     const bool shown = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+    if (draw.transitionToShared && shown) sharedImagePresented_ = true;
     if (warpApi_ && shown) {
         warpDrawn_.note(warpCode, warpOut, warpSeq);
         // A present for a later vsync is asked for half a vsync ahead of it (PresentScheduler)
@@ -519,6 +542,7 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     }
     else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
         ALOGE("vkQueuePresentKHR failed: %d", result);
+        if (sharedImage_ && result != VK_ERROR_DEVICE_LOST) hasSharedPresentExt_ = false;
         swapchainDirty_ = true;
         noteFailure("presenting a frame", result, kFatalFailures);
     }
@@ -531,7 +555,7 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
 }
 
 void VulkanRenderer::collectPresentTimings() {
-    if (!hasDisplayTimingExt_ || !swapchain_) {
+    if (!hasDisplayTimingExt_ || !swapchain_ || frontBuffer_) {
         return;
     }
     uint32_t count = 0;

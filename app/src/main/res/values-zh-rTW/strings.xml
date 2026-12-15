@@ -367,7 +367,7 @@
     <string name="upscaling_sharpness_value">%1$d%%</string>
     <string name="upscaling_direct">關閉 (直接輸出)</string>
     <string name="title_vulkan_render">透過 Vulkan 算繪</string>
-    <string name="summary_vulkan_render">透過 Vulkan 算繪串流視訊以相容外部影格生成疊加層。會增加輕微延遲並停用放大銳化。</string>
+    <string name="summary_vulkan_render">開啟 Vulkan 以使用相容的影格生成疊加層或試用前置緩衝區。開啟後會停用放大銳化，並可能增加延遲。</string>
     <string name="vulkan_render_fallback">未使用 Vulkan 算繪。%1$s</string>
     <string name="vulkan_reason_pyrowave">PyroWave 影片不使用它。</string>
     <string name="vulkan_reason_api">它需要 Android 10 或更新版本。</string>
@@ -744,4 +744,7 @@
     <string name="decoder_cpu_warmup_balanced">平衡</string>
     <string name="decoder_cpu_warmup_strong">強力</string>
     <string name="decoder_cpu_warmup_sustained">持續執行（耗電量高）</string>
+    <string name="title_vulkan_front_buffer">Vulkan 前置緩衝區</string>
+    <string name="summary_vulkan_front_buffer">在「最低延遲」模式下，使用 PyroWave 或「透過 Vulkan 算繪」可直接繪製到目前顯示的影像上。如果畫面撕裂或使用影格生成覆蓋層，請關閉此選項。</string>
+    <string name="vulkan_front_buffer_unavailable">此串流無法使用前置緩衝區，已改用標準 Vulkan 呈現方式。</string>
 </resources>

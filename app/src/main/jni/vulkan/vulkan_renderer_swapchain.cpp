@@ -15,14 +15,22 @@ bool VulkanRenderer::ensureSwapchain() {
     if (!surface_) {
         return false;
     }
-    if (!createSwapchain()) {
-        return false;
+    bool triedShared = false;
+    if (!createSwapchain(triedShared)) {
+        // A driver can advertise the mode but reject the swapchain, its image,
+        // the render pass or views. Retry once with ordinary presentation.
+        if (!triedShared || wedged_ || deviceLost_ || quit_) {
+            return false;
+        }
+        ALOGW("Front buffer setup failed, using normal presentation");
+        hasSharedPresentExt_ = false;
+        if (!createSwapchain(triedShared)) return false;
     }
     swapchainDirty_ = false;
     return true;
 }
 
-bool VulkanRenderer::createSwapchain() {
+bool VulkanRenderer::createSwapchain(bool& triedShared) {
     // Only a window found empty below keeps failures from counting; any other failure does
     const bool wasEmpty = outputWindowEmpty_;
     outputWindowEmpty_ = false;
@@ -135,26 +143,36 @@ bool VulkanRenderer::createSwapchain() {
     info.clipped = VK_TRUE;
     info.oldSwapchain = swapchain_;
 
-    // Nothing may still use the old swapchain's images when we destroy them
-    waitIdle();
+    // Only a rebuild has old images or a render pass still in use.
+    if (swapchain_) waitIdle();
     if (wedged_ || deviceLost_ || quit_) {
         return false;
     }
 
+    triedShared = shared;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkResult result = vk_.vkCreateSwapchainKHR(device_, &info, nullptr, &swapchain);
     destroySwapchain();
-    if (result != VK_SUCCESS && shared) {
-        // The driver offered the mode but refused it: the normal swapchain from now on
-        ALOGW("Front buffer swapchain refused (%d); using the normal swapchain", result);
-        hasSharedPresentExt_ = false;
-        return createSwapchain();
-    }
     if (result != VK_SUCCESS) {
         ALOGE("vkCreateSwapchainKHR failed: %d", result);
         return false;
     }
     swapchain_ = swapchain;
+    uint32_t count = 0;
+    if (vk_.vkGetSwapchainImagesKHR(device_, swapchain_, &count, nullptr) != VK_SUCCESS || count == 0) {
+        return false;
+    }
+    std::vector<VkImage> images(count);
+    if (vk_.vkGetSwapchainImagesKHR(device_, swapchain_, &count, images.data()) != VK_SUCCESS) {
+        return false;
+    }
+    if (shared) {
+        if (count != 1) {
+            ALOGW("Shared swapchain returned %u images", count);
+            return false;
+        }
+        sharedImage_ = images.front();
+    }
     surfaceFormat_ = chosen;
     presentMode_ = presentMode;
     extent_ = extent;
@@ -201,10 +219,13 @@ bool VulkanRenderer::createSwapchain() {
         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         color.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        color.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        // The first draw transitions the shared image explicitly. From then on
+        // even the subpass must leave it in SHARED_PRESENT while it is displayed.
+        color.initialLayout = shared ? VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR : VK_IMAGE_LAYOUT_UNDEFINED;
         color.finalLayout = finalLayout;
 
-        VkAttachmentReference ref {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference ref {0, shared ? VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR :
+                                              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         VkSubpassDescription subpass {};
         subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         subpass.colorAttachmentCount = 1;
@@ -236,10 +257,6 @@ bool VulkanRenderer::createSwapchain() {
         renderPassFinalLayout_ = finalLayout;
     }
 
-    uint32_t count = 0;
-    vk_.vkGetSwapchainImagesKHR(device_, swapchain_, &count, nullptr);
-    std::vector<VkImage> images(count);
-    vk_.vkGetSwapchainImagesKHR(device_, swapchain_, &count, images.data());
     // A driver may cap the swapchain below the images asked for: no longer delay than it holds
     const int delayCap =
             PresentScheduler::maxDelayFor(imageCount, count, caps.minImageCount, deviceApiLevel(), presentAhead_);
@@ -332,6 +349,8 @@ bool VulkanRenderer::createSwapchain() {
 }
 
 void VulkanRenderer::destroySwapchain() {
+    sharedImage_ = VK_NULL_HANDLE;
+    sharedImagePresented_ = false;
     for (VkFramebuffer fb : framebuffers_) {
         vk_.vkDestroyFramebuffer(device_, fb, nullptr);
     }

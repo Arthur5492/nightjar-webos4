@@ -367,7 +367,7 @@
     <string name="upscaling_sharpness_value">%1$d%%</string>
     <string name="upscaling_direct">Tắt (xuất trực tiếp)</string>
     <string name="title_vulkan_render">Kết xuất qua Vulkan</string>
-    <string name="summary_vulkan_render">Kết xuất video luồng qua Vulkan cho các lớp tạo khung hình ngoài tương thích. Thêm chút độ trễ và tắt nâng cấp độ phân giải.</string>
+    <string name="summary_vulkan_render">Bật Vulkan để dùng lớp phủ tạo khung hình tương thích hoặc thử bộ đệm trước. Tùy chọn này tắt tính năng nâng độ phân giải và có thể làm tăng độ trễ.</string>
     <string name="vulkan_render_fallback">Không dùng kết xuất Vulkan. %1$s</string>
     <string name="vulkan_reason_pyrowave">Video PyroWave không dùng nó.</string>
     <string name="vulkan_reason_api">Cần Android 10 trở lên.</string>
@@ -744,4 +744,7 @@
     <string name="decoder_cpu_warmup_balanced">Cân bằng</string>
     <string name="decoder_cpu_warmup_strong">Mạnh</string>
     <string name="decoder_cpu_warmup_sustained">Liên tục (tốn nhiều pin)</string>
+    <string name="title_vulkan_front_buffer">Bộ đệm trước Vulkan</string>
+    <string name="summary_vulkan_front_buffer">Ở chế độ “Độ trễ thấp nhất”, PyroWave hoặc “Kết xuất qua Vulkan” cho phép vẽ trực tiếp lên hình ảnh đang hiển thị. Tắt nếu thấy xé hình hoặc dùng lớp phủ tạo khung hình.</string>
+    <string name="vulkan_front_buffer_unavailable">Luồng này không dùng được bộ đệm trước. Đang dùng cách hiển thị Vulkan thông thường.</string>
 </resources>

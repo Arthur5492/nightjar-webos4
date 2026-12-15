@@ -42,7 +42,7 @@ struct RendererConfig {
     bool tenBit = false;       // The stream is 10-bit
     int hdrTransfer = 0;       // Its HDR: kHdrTransferPq or kHdrTransferHlg (output_format.h)
     float displayRefreshHz = 60.0f;
-    bool frontBuffer = false;    // A front buffer aligned to the scan, where the device has one
+    bool frontBuffer = false;    // Draw on arrival into a shared image where supported
     std::string codec;           // h264, hevc or av1, for pacer traces
     std::string decoderName;     // The MediaCodec decoder, for pacer traces
     std::string traceDirectory;  // Where pacer traces go when enabled (see PacerTrace)
@@ -218,7 +218,7 @@ public:
     bool reportsPresentTimes() const { return hasDisplayTimingExt_; }
 
     // How each frame ended up, as triples of the frame's host timestamp (what it was queued to the
-    // decoder with), the time vkQueuePresentKHR was called for it and the time it reached the
+    // decoder with), the time it was queued (GPU submit for in-place draws) and the time it reached the
     // screen, both on our clock, oldest first. A screen time of 0 means the frame never reached
     // the screen (the pacer dropped or replaced it, or the compositor did; the queue time is then
     // 0 too), and kNoScanout that the screen could not tell. Returns the number of triples written
@@ -323,6 +323,7 @@ private:
     // Returns true when onImageAvailable() should presentNewest() directly after draining the reader.
     bool enqueueFrame(FramePtr frame);
     void wake(uint32_t flags);
+    bool drawsWithoutVsync() const;
     bool canParkVsync();
 
     // showVsyncNs is the vsync the frame is shown for (the current one if 0); ahead marks a
@@ -344,7 +345,7 @@ private:
     // Queues a present report; presentNs 0 for a frame that was not shown
     void reportPresent(int64_t hostPtsNs, int64_t queuedNs, int64_t presentNs);
     bool ensureSwapchain();
-    bool createSwapchain();
+    bool createSwapchain(bool& triedShared);
     // Draws nothing while the output window has no size (during a rotation or a window change)
     bool outputWindowEmpty_ = false;
     void destroySwapchain();
@@ -408,7 +409,7 @@ private:
     bool hasDisplayTimingExt_ = false;
     // VkPhysicalDeviceProperties::vendorID of the device in use, for ycbcrComponents
     uint32_t vendorId_ = 0;
-    // Front-buffer rendering, asked for with adb shell setprop debug.moonlight.front_buffer 1: a
+    // Front-buffer rendering, opted into in Settings or with debug.moonlight.front_buffer 1: a
     // single swapchain image the display reads from as we draw into it
     // (VK_KHR_shared_presentable_image), shown on arrival without waiting for the compositor to
     // take a new buffer. Frames tear where the display is reading as they're drawn. Requested is
@@ -426,6 +427,9 @@ private:
     std::atomic<bool> gpuDecodeWait_ {false};
     std::atomic<bool> frontBuffer_ {false};
     std::atomic<bool> frontBufferUnavailable_ {false};
+    // The continuous-refresh image stays acquired until the swapchain is retired.
+    VkImage sharedImage_ = VK_NULL_HANDLE;
+    bool sharedImagePresented_ = false;
     VkImageLayout renderPassFinalLayout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     // VK_KHR_global_priority or VK_EXT_global_priority if the device has either, and whether
     // our queues got high priority with it (createDevice())

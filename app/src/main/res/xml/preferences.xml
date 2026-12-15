@@ -1230,6 +1230,11 @@
             android:title="@string/title_vulkan_render"
             android:dialogMessage="@string/summary_vulkan_render"
             android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_vulkan_front_buffer"
+            android:title="@string/title_vulkan_front_buffer"
+            android:dialogMessage="@string/summary_vulkan_front_buffer"
+            android:defaultValue="false" />
     </PreferenceCategory>
 
     <!-- Debug: settings whose default is right for nearly everyone, kept for troubleshooting. -->

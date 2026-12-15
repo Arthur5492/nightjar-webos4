@@ -233,6 +233,7 @@ struct VulkanLoader {
     CustomDriverLibrary *custom;
     PFN_vkGetInstanceProcAddr GetInstanceProcAddr = nullptr;
     PFN_vkSetHdrMetadataEXT SetHdrMetadataEXT = nullptr;
+    PFN_vkGetSwapchainStatusKHR GetSwapchainStatusKHR = nullptr;
     PFN_vkGetPastPresentationTimingGOOGLE GetPastPresentationTimingGOOGLE = nullptr;
     PFN_vkGetRefreshCycleDurationGOOGLE GetRefreshCycleDurationGOOGLE = nullptr;
     // Vulkan 1.2; absent on 1.1 drivers, which use fences for decode completion.
@@ -299,6 +300,8 @@ struct VulkanLoader {
 #undef X
         WaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(GetDeviceProcAddr(device, "vkWaitSemaphores"));
         SetHdrMetadataEXT = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(GetDeviceProcAddr(device, "vkSetHdrMetadataEXT"));
+        GetSwapchainStatusKHR = reinterpret_cast<PFN_vkGetSwapchainStatusKHR>(
+            GetDeviceProcAddr(device, "vkGetSwapchainStatusKHR"));
         GetPastPresentationTimingGOOGLE = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
             GetDeviceProcAddr(device, "vkGetPastPresentationTimingGOOGLE"));
         GetRefreshCycleDurationGOOGLE = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
@@ -335,6 +338,7 @@ inline int64_t nowNs() {
 
 inline const char *presentModeName(VkPresentModeKHR mode) {
     switch (mode) {
+        case VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR: return "FRONT_BUFFER";
         case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMMEDIATE";
         case VK_PRESENT_MODE_MAILBOX_KHR: return "MAILBOX";
         case VK_PRESENT_MODE_FIFO_KHR: return "FIFO";

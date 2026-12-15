@@ -49,15 +49,18 @@ public class NativeDecodeSwitchesTest {
     @Test
     public void thePyroWavePreacquireSettingIsRetiredAndThePropertyStillOverridesIt() throws Exception {
         String renderer = read("src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java");
-        assertTrue(renderer.contains("prefs.upscalingMode, prefs.upscalingSharpness, context, false,\n" +
-                "                    false)"));
+        assertTrue(renderer.replaceAll("\\s+", " ").contains(
+                "prefs.upscalingMode, prefs.upscalingSharpness, context, false, false, " +
+                "MediaCodecVulkanHelper.wantsFrontBuffer(prefs, true)"));
         String pyroWave = read("src/main/java/com/limelight/binding/video/PyroWaveDecoderRenderer.java");
-        assertTrue(pyroWave.contains("Context context, boolean maxClocks, boolean preacquire) {"));
-        assertTrue(pyroWave.contains("SgsrConstants.edgeSharpness(sharpness), preacquire,"));
-        assertTrue(pyroWave.contains("float edgeSharpness, boolean preacquire,"));
+        assertTrue(pyroWave.contains("Context context, boolean maxClocks, boolean preacquire, boolean frontBuffer) {"));
+        assertTrue(pyroWave.contains("SgsrConstants.edgeSharpness(sharpness), preacquire, frontBuffer,"));
+        assertTrue(pyroWave.contains("float edgeSharpness, boolean preacquire, boolean frontBuffer,"));
         String nativeSource = readSources("src/main/jni/pyrowave-renderer", "pyrowave_");
-        assertTrue(nativeSource.contains("jfloat edgeSharpness, jboolean preacquire,"));
-        assertTrue(nativeSource.contains("upscale, edgeSharpness, preacquire)) {"));
+        assertTrue(nativeSource.contains("jfloat edgeSharpness, jboolean preacquire, jboolean frontBuffer,"));
+        assertTrue(nativeSource.contains("upscale, edgeSharpness, preacquire, frontBuffer)"));
+        assertTrue(nativeSource.contains("frontBuffer = requestFrontBuffer && pacingMode == 0;"));
+        assertTrue(nativeSource.contains("preacquireImages = requested && framePacingMode == 0 && !frontBuffer;"));
         assertTrue(nativeSource.contains("configurePreacquire(preacquireSetting);"));
         assertTrue(nativeSource.contains("__system_property_get(\"debug.nightjar.pyro_preacquire\", value);"));
         assertTrue(nativeSource.contains(

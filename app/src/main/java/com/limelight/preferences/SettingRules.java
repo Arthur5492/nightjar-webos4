@@ -58,7 +58,8 @@ final class SettingRules {
     /** The switches whose summary says why they do nothing ({@link #unusedReason}); they have no other summary. */
     static final java.util.Set<String> TAGGED_SWITCHES = new java.util.HashSet<>(java.util.Arrays.asList(
             PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING,
-            "checkbox_onscreen_own_player", "checkbox_audio_passthrough", FRACTIONAL_VSYNC));
+            "checkbox_onscreen_own_player", "checkbox_audio_passthrough", FRACTIONAL_VSYNC,
+            PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING));
 
     /**
      * Why a row does nothing with the other settings as they are, or null. A setting that works only in some setups
@@ -92,6 +93,16 @@ final class SettingRules {
             case "checkbox_audio_passthrough":
                 // NvConnection.audioPassthroughCodecs: muted audio asks for nothing to pass through.
                 return prefs.getBoolean("checkbox_mute_audio", false) ? unusedWith(context, R.string.title_checkbox_mute_audio) : null;
+            case PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING:
+                if (android.os.Build.VERSION.SDK_INT < VideoRendererChoice.MIN_SDK) {
+                    return context.getString(R.string.vulkan_reason_api);
+                }
+                if (!pyroWaveChosen(prefs) && !prefs.getBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false)) {
+                    return context.getString(R.string.tag_unused_without, context.getString(R.string.title_vulkan_render));
+                }
+                if (vrrOn(context, prefs)) return unusedWith(context, R.string.title_vrr);
+                return FramePacingChoice.LATENCY.equals(FramePacingChoice.read(prefs)) ? null :
+                        context.getString(R.string.tag_unused_without, context.getString(R.string.pacing_latency));
             case FRACTIONAL_VSYNC:
                 // Adaptive refresh and the pacings that place frames themselves hold nothing
                 // (fractionalVsyncApplies); with VRR off, ARR panels pin a fixed mode (nightjar#382).

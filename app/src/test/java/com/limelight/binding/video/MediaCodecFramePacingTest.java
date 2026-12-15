@@ -323,7 +323,48 @@ public class MediaCodecFramePacingTest {
         return new MediaCodecDecoderRenderer(activity, prefs, null, 0, false, false, "", null);
     }
 
+    @Test public void burstSkipsTwoAlreadyDecodedPicturesBeforeTheSurfaceOrVulkanHandoff() throws Exception {
+        for (boolean vulkan : new boolean[]{false, true}) {
+            Result result = runQueue(FRAME_PACING_MIN_LATENCY, new long[]{2, 1, 0}, true, false, vulkan);
+            assertEquals(Arrays.asList(0, 1), result.dropped);
+            assertEquals(Collections.singletonList(2), result.rendered);
+            assertEquals(3, result.outputs);
+            assertTrue(result.formatRead);
+            assertEquals("Vulkan keeps the decoder PTS, direct output is due now",
+                    vulkan ? 0L : QueuedCodec.clockNs, result.timestampNs);
+        }
+    }
+
+    @Test public void aLoneLatencyOutputNeedsNoSecondCodecCallEvenAfterAReset() throws Exception {
+        for (boolean vulkan : new boolean[]{false, true}) {
+            for (int base : new int[]{0, 3}) {
+                Result single = runQueue(FRAME_PACING_MIN_LATENCY, new long[]{0}, false, false, vulkan, base);
+                assertEquals(1, single.dequeues);
+                assertEquals(Collections.singletonList(0), single.rendered);
+            }
+        }
+    }
+
+    @Test public void vulkanLeavesPacedOutputsAlone() throws Exception {
+        for (int mode : new int[]{FRAME_PACING_BALANCED, FRAME_PACING_CAP_FPS, FRAME_PACING_MAX_SMOOTHNESS}) {
+            Result paced = runQueue(mode, new long[]{2, 1, 0}, false, false, true);
+            assertEquals(1, paced.dequeues);
+            assertTrue(paced.dropped.isEmpty());
+            assertEquals(Collections.singletonList(0), paced.rendered);
+        }
+    }
+
     private static Result runQueue(int mode, long[] agesMs, boolean formatChange, boolean stopOnDrop) throws Exception {
+        return runQueue(mode, agesMs, formatChange, stopOnDrop, false);
+    }
+
+    private static Result runQueue(int mode, long[] agesMs, boolean formatChange, boolean stopOnDrop,
+                                   boolean vulkan) throws Exception {
+        return runQueue(mode, agesMs, formatChange, stopOnDrop, vulkan, 0);
+    }
+
+    private static Result runQueue(int mode, long[] agesMs, boolean formatChange, boolean stopOnDrop,
+                                   boolean vulkan, int base) throws Exception {
         try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
             ShadowSystemClock.advanceBy(Duration.ofSeconds(2));
             MediaCodecDecoderRenderer renderer = renderer(activity.get(), mode);
@@ -332,6 +373,9 @@ public class MediaCodecFramePacingTest {
             // counted back from it, so a slow scheduler never ages a frame or cuts a drain short.
             long clockNs = System.nanoTime();
             renderer.testClockNs = clockNs;
+            renderer.decoderDepthBase = base;
+            renderer.numFramesIn = base + agesMs.length;
+            if (vulkan) renderer.vulkanRenderer = new VulkanRendererBridge(0);
             Result result = new Result();
             QueuedCodec.clockNs = clockNs;
             QueuedCodec.renderer = renderer;
@@ -347,6 +391,7 @@ public class MediaCodecFramePacingTest {
                 Thread thread = ReflectionHelpers.getField(renderer, "rendererThread");
                 thread.join(5000);
                 assertFalse("Renderer did not finish its output turn", thread.isAlive());
+                result.outputs = renderer.numFramesOut;
                 return result;
             } finally {
                 renderer.stop();
@@ -359,6 +404,8 @@ public class MediaCodecFramePacingTest {
         final List<Integer> dropped = new ArrayList<>();
         final List<Integer> rendered = new ArrayList<>();
         int dequeues;
+        int outputs;
+        long timestampNs;
         boolean formatRead;
     }
 
@@ -405,6 +452,7 @@ public class MediaCodecFramePacingTest {
         }
 
         @Implementation public void releaseOutputBuffer(int index, long timestampNs) {
+            result.timestampNs = timestampNs;
             result.rendered.add(index);
             ReflectionHelpers.setField(renderer, "stopping", true);
         }

@@ -284,14 +284,9 @@ VulkanRenderer::VulkanRenderer(const NdkApi* ndk, const RendererConfig& config)
              config.displayRefreshHz > 1.0f ? static_cast<int64_t>(1e9 / config.displayRefreshHz) : 16'666'667,
              static_cast<JitterBuffer>(config.jitterBuffer)) {
     char value[PROP_VALUE_MAX] = {};
-    // The setting asks for a front buffer aligned to the scan; to force a mode either way,
-    // adb shell setprop debug.moonlight.front_buffer 0 (off), 1 (drawn on arrival, tearing) or 2.
-    // The setting only takes it for host frame timing, which paces the front buffer's draws, and
-    // lowest latency, which shows frames on arrival anyway. The other modes pick a frame at each
-    // vsync, which a front buffer would bypass by drawing every frame as it arrives.
-    const bool frontBufferMode = pacer_.mode() == PacingMode::HostTimed || pacer_.mode() == PacingMode::MinLatency;
-    frontBufferRequested_ = config.frontBuffer && frontBufferMode;
-    frontBufferAligned_ = frontBufferRequested_;
+    // The opt-in draws on arrival. The diagnostic override also supports aligning
+    // to the scan: 0 off, 1 on arrival, 2 aligned.
+    frontBufferRequested_ = config.frontBuffer && pacer_.mode() == PacingMode::MinLatency;
     if (__system_property_get("debug.moonlight.front_buffer", value) > 0) {
         frontBufferRequested_ = atoi(value) != 0;
         frontBufferAligned_ = atoi(value) == 2;
@@ -584,6 +579,17 @@ bool VulkanRenderer::createDevice() {
     else if (highPriorityQueue_) {
         ALOGI("High priority GPU queue (%s)", globalPriorityExt_);
     }
+    if (result != VK_SUCCESS && hasSharedPresentExt_) {
+        ALOGW("Device refused shared presentation (%d), retrying without it", result);
+        hasSharedPresentExt_ = false;
+        auto& extensions = deviceSetup_.extensions;
+        extensions.erase(std::remove_if(extensions.begin(), extensions.end(), [](const char* name) {
+            return strcmp(name, VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME) == 0;
+        }), extensions.end());
+        deviceSetup_.info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+        deviceSetup_.info.ppEnabledExtensionNames = extensions.data();
+        result = vk_.vkCreateDevice(physicalDevice_, &deviceSetup_.info, nullptr, &device);
+    }
     if (result != VK_SUCCESS) {
         ALOGE("vkCreateDevice failed: %d", result);
         return false;
@@ -597,6 +603,10 @@ bool VulkanRenderer::createDevice() {
         return false;
     }
     device_ = device;
+    if (hasSharedPresentExt_ && !vk_.vkGetSwapchainStatusKHR) {
+        ALOGW("Cannot check shared swapchain status, using normal presentation");
+        hasSharedPresentExt_ = false;
+    }
     if (!vk_.vkSetHdrMetadataEXT) {
         hasHdrMetadataExt_ = false;
     }

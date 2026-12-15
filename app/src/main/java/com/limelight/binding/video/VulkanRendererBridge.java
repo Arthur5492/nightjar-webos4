@@ -283,8 +283,7 @@ public class VulkanRendererBridge {
      * @param traceDirectory where frame pacing traces are written when switched on with
      *                       {@code adb shell setprop debug.moonlight.pacer_trace 1}, or null
      * @param hlg the stream's HDR is HLG rather than PQ
-     * @param frontBuffer draw into a front buffer the display reads directly, timed to each scan,
-     *                    where the device has one
+     * @param frontBuffer draw directly into a shared image on arrival where supported (may tear)
      * @param frameWarpApi MoonBridge.frameWarpApi(): draw Frame Warp with the table at this address, or 0 not to
      */
     public static VulkanRendererBridge create(Surface output, int streamWidth, int streamHeight, int streamFps,
@@ -669,7 +668,7 @@ public class VulkanRendererBridge {
 
     /**
      * How frames ended up since the last call. out gets triples of the timestamp a frame was queued
-     * to the decoder with (microseconds), the time vkQueuePresentKHR was called for it and the time
+     * to the decoder with (microseconds), the queue time (GPU submit for in-place draws) and the time
      * it reached the screen (both on the System.nanoTime() clock); the result is the number of
      * triples. A screen time of 0 means the frame never reached the screen (the queue time is 0
      * too), and {@link #NO_SCANOUT} that the screen could not tell.

@@ -119,7 +119,12 @@ void VulkanRenderer::onImageAvailable() {
     if (presentDirect) {
         // Direct on-arrival present after draining back-to-back images (avoids 1-3+ ms eventfd wakeup).
         std::lock_guard<std::mutex> renderLock(renderMutex_);
-        if (!renderStopped_) presentNewest();
+        if (!renderStopped_) {
+            presentNewest();
+            // The draw may have invalidated the surface or fallen back to a
+            // queued mode. Resume callbacks for rebuilds and timing reports.
+            if (vsyncParked_.load() && !drawsWithoutVsync()) wake(kWakeVsync);
+        }
     }
 }
 
@@ -145,10 +150,10 @@ bool VulkanRenderer::enqueueFrame(FramePtr frame) {
         std::lock_guard<std::mutex> renderLock(renderMutex_);
         if (!renderStopped_) presentAhead();
     } else if (presentOnArrival_) {
-        if (!frontBufferAligned_) presentDirect = true;
+        if (!frontBufferAligned_ || !frontBuffer_) presentDirect = true;
         else wake(kWakeFrame);
     }
-    if (vsyncParked_.load(std::memory_order_relaxed)) wake(kWakeVsync);
+    if (!presentDirect && vsyncParked_.load(std::memory_order_relaxed)) wake(kWakeVsync);
     return presentDirect;
 }
 
@@ -175,6 +180,14 @@ void VulkanRenderer::renderThreadMain() {
         ndk_->AChoreographer_registerRefreshRateCallback(choreographer_, &VulkanRenderer::onRefreshRateThunk, this);
         refreshRateCallbackRegistered_ = true;
     }
+    // In Lowest latency, learn the surface's on-arrival mode while MediaCodec
+    // starts. Otherwise even the first mailbox or shared frame waits for vsync
+    // and pays for swapchain creation. Leave HDR format choice to the stream.
+    if (!config_.tenBit && pacer_.mode() == PacingMode::MinLatency && !frontBufferAligned_) {
+        std::lock_guard<std::mutex> renderLock(renderMutex_);
+        if (!quit_ && !renderStopped_) ensureSwapchain();  // A not-yet-sized window retries on draw.
+    }
+
     ndk_->AChoreographer_postFrameCallback64(choreographer_, &VulkanRenderer::onVsyncThunk, this);
 
     if (frontBufferAligned_) {
@@ -219,6 +232,7 @@ void VulkanRenderer::onRefreshRateThunk(int64_t vsyncPeriodNanos, void* data) {
     std::lock_guard<std::mutex> lock(self->mutex_);
     self->trace_.period(vsyncPeriodNanos);
     self->pacer_.setVsyncPeriod(vsyncPeriodNanos);
+    self->offsetPeriodNs_ = self->pacer_.vsyncPeriodNs();
 }
 
 int VulkanRenderer::onWakeThunk(int fd, int, void* data) {
@@ -486,11 +500,21 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
     ndk_->AChoreographer_postFrameCallback64(choreographer_, &VulkanRenderer::onVsyncThunk, this);
 }
 
+// Under renderMutex_. Continuous refresh scans the image without app work.
+// A direct draw on the reader thread checks the surface even while parked.
+bool VulkanRenderer::drawsWithoutVsync() const {
+    // Keep sampling intervals on older devices without refresh rate notifications.
+    return sharedImagePresented_ && !frontBufferAligned_ && !warpApi_ && !swapchainDirty_ &&
+           ndk_->AChoreographer_registerRefreshRateCallback && !traceRecording_.load(std::memory_order_relaxed) &&
+           pendingPresents_.empty();
+}
+
 // Whether the vsync callbacks can stop until the next frame arrives: no frame waiting, no present
 // still to be reported, and none of the work that runs at every vsync (keep-alive, frame warp,
 // aligned draws, a swapchain to rebuild), and no new frame shown for
 // kKeepAliveAfterNs (the stream has paused).
 bool VulkanRenderer::canParkVsync() {
+    if (drawsWithoutVsync()) return true;
     if (keepAliveNs_ > 0 || warpApi_ || swapchainDirty_ || !alignedDraws_.empty() || quit_) {
         return false;
     }
@@ -552,8 +576,10 @@ void VulkanRenderer::keepAlive() {
 // only while the view turns.
 bool VulkanRenderer::warpRefresh(int64_t vsyncNs) {
     // Without a time to present it at, a FIFO swapchain would show it ahead of the next new frame
-    // presented for the same vsync, a vsync late; a front buffer is not presented again
-    if (!warpApi_ || !current_ || swapchainDirty_ || frontBuffer_ || !(hasDisplayTimingExt_ || presentOnArrival_) ||
+    // presented for the same vsync, a vsync late. An on-arrival front buffer can
+    // redraw in place, while an aligned one must wait for its scheduled draw.
+    if (!warpApi_ || !current_ || swapchainDirty_ || (frontBuffer_ && frontBufferAligned_) ||
+            !(hasDisplayTimingExt_ || presentOnArrival_) ||
             lastPresentNs_ >= vsyncNs || warpDueNs_ > vsyncNs + currentPeriodNs_ / 4) {
         return false;
     }

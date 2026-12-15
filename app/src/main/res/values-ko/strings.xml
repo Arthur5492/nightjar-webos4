@@ -367,7 +367,7 @@
     <string name="upscaling_sharpness_value">%1$d%%</string>
     <string name="upscaling_direct">사용 안함(직접 출력)</string>
     <string name="title_vulkan_render">Vulkan으로 렌더링</string>
-    <string name="summary_vulkan_render">호환되는 외부 프레임 생성 오버레이를 위해 Vulkan으로 스트림 영상을 렌더링합니다. 약간의 지연이 추가되고 업스케일링이 비활성화됩니다.</string>
+    <string name="summary_vulkan_render">호환되는 프레임 생성 오버레이를 사용하거나 전면 버퍼를 시험하려면 Vulkan을 켜세요. 업스케일링이 꺼지고 지연 시간이 늘어날 수 있습니다.</string>
     <string name="vulkan_render_fallback">Vulkan 렌더링을 사용하지 않습니다. %1$s</string>
     <string name="vulkan_reason_pyrowave">PyroWave 영상에서는 사용되지 않습니다.</string>
     <string name="vulkan_reason_api">Android 10 이상이 필요합니다.</string>
@@ -744,4 +744,7 @@
     <string name="decoder_cpu_warmup_balanced">균형</string>
     <string name="decoder_cpu_warmup_strong">강하게</string>
     <string name="decoder_cpu_warmup_sustained">지속 실행(배터리 소모 높음)</string>
+    <string name="title_vulkan_front_buffer">Vulkan 전면 버퍼</string>
+    <string name="summary_vulkan_front_buffer">‘최저 지연 시간’에서 PyroWave 또는 ‘Vulkan으로 렌더링’을 사용하면 표시 중인 이미지에 직접 그립니다. 화면이 찢어지거나 프레임 생성 오버레이를 사용한다면 끄세요.</string>
+    <string name="vulkan_front_buffer_unavailable">이 스트림에서는 전면 버퍼를 사용할 수 없어 기본 Vulkan 표시 방식을 사용합니다.</string>
 </resources>

@@ -303,6 +303,11 @@ void VulkanRenderer::releaseOutput() {
         }
     }
     if (surface_) {
+        // A surviving SurfaceView can go straight back to MediaCodec. Restore
+        // its queue after retiring the image, while Vulkan still owns the window.
+        if (frontBuffer_ && outputWindow_ && !nwds::restoreBufferQueue(outputWindow_)) {
+            ALOGW("Could not restore the window queue after front-buffer rendering");
+        }
         vk_.vkDestroySurfaceKHR(instance_, surface_, nullptr);
         surface_ = VK_NULL_HANDLE;
     }

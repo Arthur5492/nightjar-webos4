@@ -5,6 +5,24 @@
 
 namespace vkr {
 
+// Acquisition and presentation are paired. A continuous-refresh image remains
+// acquired after its first successful present. Further draws only wait for the
+// decoder, never for a new WSI signal, and have no present to consume a signal.
+// The submit arrays contain [image acquired, decoder ready], in that order.
+struct SwapchainDraw {
+    bool inPlace;
+    bool transitionToShared;
+    uint32_t firstWait;
+    uint32_t waitCount;
+    uint32_t signalCount;
+
+    static SwapchainDraw plan(bool shared, bool presented, bool decoderWait) {
+        const bool update = shared && presented;
+        const uint32_t wsi = update ? 0u : 1u;
+        return {update, shared && !presented, update ? 1u : 0u, wsi + (decoderWait ? 1u : 0u), wsi};
+    }
+};
+
 // Decides how many vsyncs after a present its image should reach the screen.
 //
 // The compositor takes a presented image at its next deadline, which on some devices falls only

@@ -745,15 +745,22 @@ final class MediaCodecVsyncPacer {
         }
     }
 
+    long latencyDisplayNs(long releaseNs) {
+        return latencyDisplayNs(releaseNs, false);
+    }
+
     /**
      * At 1:1 even a host accepting phase reports can have no spare picture to steer.
      * Keep reporting unpaced readiness, including when two outputs need separate turns.
      */
-    long latencyDisplayNs(long releaseNs) {
+    long latencyDisplayNs(long releaseNs, boolean caughtUp) {
         int fpsMilliHz = r.streamFrameRateMilliHz;
         long vsyncNs, intervalNs, recoveryLeadNs = 0;
         boolean fast = false, restart = false;
         synchronized (r.vsyncMonitor) {
+            // A decoded burst has already shed its stale frames. Start a fresh
+            // turn, retaining the previous timestamp floor in fastDisplayNs.
+            if (caughtUp) resetLatencySamples();
             vsyncNs = r.vsyncTimeNs;
             intervalNs = r.vsyncIntervalNs;
             if (liveDeadline && r.refreshSlotsEnabled && r.outputVsyncAvailable &&

@@ -9,7 +9,7 @@ namespace pyrowave_renderer {
 bool Renderer::create(ANativeWindow *nativeWindow, int streamWidth, int streamHeight, int frameRate, float displayRefreshRate,
             float topRefreshRate, int pacingMode,
             bool fullChroma, bool tenBitOutput, bool fullRangeOutput, bool stretchOutput, int upscale, float sharpness,
-            bool preacquireSetting) {
+            bool preacquireSetting, bool requestFrontBuffer) {
     window = nativeWindow;
     upscaleMode = upscale;
     stretch = stretchOutput;
@@ -35,9 +35,10 @@ bool Renderer::create(ANativeWindow *nativeWindow, int streamWidth, int streamHe
     submissionDiagnostics.configure();
     presentationDiagnostics.configure(submissionDiagnostics.isEnabled());
     pacingDiagnostics.configure(submissionDiagnostics.isEnabled());
+    frontBuffer = requestFrontBuffer && pacingMode == 0;
+    if (!apiVersionSupported() || !createInstanceAndSurface() || !createDevice() || !createSwapchain()) return false;
     configurePreacquire(preacquireSetting);
-    return apiVersionSupported() && createInstanceAndSurface() && createDevice() &&
-           createSwapchain() && checkDecoderLimits() && createDecoder() && createPlanes() &&
+    return checkDecoderLimits() && createDecoder() && createPlanes() &&
            createPipeline() && createUpscaler() && createFrameResources() && warmUpDecoder() &&
            startWorkers();
 }
@@ -79,6 +80,8 @@ bool Renderer::createInstanceAndSurface() {
     }
     if (tenBit && !colorspace) return false;
     if (colorspace) instanceExtensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+    frontBuffer = frontBuffer && hasExtension(extensions, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+    if (frontBuffer) instanceExtensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     instanceInfo.enabledExtensionCount = uint32_t(instanceExtensions.size());
     instanceInfo.ppEnabledExtensionNames = instanceExtensions.data();
     if (!check(vk.CreateInstance(&instanceInfo, nullptr, &instance), "vkCreateInstance")) {
@@ -238,6 +241,8 @@ bool Renderer::createDevice() {
             deviceExtensions.push_back(VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
         }
     }
+    frontBuffer = frontBuffer && hasExtension(extensions, VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME);
+    if (frontBuffer) deviceExtensions.push_back(VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME);
     if (displayTimingSupported) deviceExtensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     // KHR present_id + present_wait provide no timestamp, and can signal for replaced images.
     // Sampling CLOCK_MONOTONIC after a wait would invent a per-frame presentation time.
@@ -277,7 +282,7 @@ bool Renderer::createDevice() {
     }
     if (tenBit && vk.SetHdrMetadataEXT == nullptr) LOGI("HDR metadata unavailable; HDR is signalled without it");
     displayTimingSupported = displayTimingSupported && vk.GetPastPresentationTimingGOOGLE != nullptr;
-    LOGI("Actual presentation timestamps: %s", displayTimingSupported ? "VK_GOOGLE_display_timing" : "unavailable");
+    frontBuffer = frontBuffer && vk.GetSwapchainStatusKHR != nullptr;
     // PyroWave's backend uses queue 0. Prefer a separate higher-priority
     // render queue from the same family, so no ownership transfers are needed.
     vk.GetDeviceQueue(device, queueFamily, 0, &decodeQueue);
@@ -521,6 +526,10 @@ void Renderer::destroy() {
         }
     }
     if (instance != VK_NULL_HANDLE) {
+        // The next stream may reconnect MediaCodec directly to this same Surface.
+        if (presentMode.load() == VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR && !nwds::restoreBufferQueue(window)) {
+            LOGW("Could not restore the Android buffer queue after shared presentation");
+        }
         if (surface != VK_NULL_HANDLE) vk.DestroySurfaceKHR(instance, surface, nullptr);
         vk.DestroyInstance(instance, nullptr);
         instance = VK_NULL_HANDLE;

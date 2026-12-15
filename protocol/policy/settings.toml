@@ -1635,6 +1635,12 @@ type = "String"
 value = "checkbox_vulkan_render"
 
 [[android_const]]
+name = "VULKAN_FRONT_BUFFER_PREF_STRING"
+vis = "package"
+type = "String"
+value = "checkbox_vulkan_front_buffer"
+
+[[android_const]]
 name = "DEBUG_HDR_HLG_ONLY_PREF_STRING"
 vis = "package"
 type = "String"
@@ -3953,7 +3959,16 @@ tier = "more"
 kind = "bool"
 xml_default = "false"
 scope = "global"
-advice = "Presents H.264, HEVC and AV1 through Vulkan with its own frame pacing, for frame-generation overlays that hook Vulkan. It adds a render pass, so some latency, and needs Android 10 and a GPU with Vulkan 1.1. If it cannot be used (PyroWave, Android 9 or older, no Vulkan support, 4:4:4 video, or it fails to start) the stream uses direct output and a message says why. While it is on, client-side upscaling is off. If it stops working during a stream, the stream ends with a message that names it; turn this switch off to go back. Leave it off unless you need such an overlay."
+advice = "Enable Vulkan for compatible overlays or front-buffer rendering with H.264, HEVC and AV1 on Android 10 or later with Vulkan 1.1. It disables upscaling and can add latency."
+
+[[android_setting]]
+key = "checkbox_vulkan_front_buffer"
+category = "category_advanced_compatibility"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+advice = "Choose Lowest latency and turn off VRR to draw straight into the displayed image on supported devices. Enable Render through Vulkan unless you use PyroWave. Leave this off if you see tearing or need an overlay that relies on per-frame presents."
 
 [[android_setting]]
 key = "more_advanced"

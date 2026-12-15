@@ -3,13 +3,14 @@
 // PyroWave frame/chunk submission, decode worker, present worker and draw command recording.
 
 #include "pyrowave_renderer_internal.h"
+#include "../shared_present.h"
 
 namespace pyrowave_renderer {
 
 int Renderer::submit(const uint8_t *data, size_t length, int64_t ptsUs, int64_t hostPresentationTimeUs,
            int64_t vsyncNs, int64_t intervalNs) {
     if (failed) return SUBMIT_ERROR;
-    {
+    if (needsDisplayClock()) {
         SubmissionDiagnostics::Stage timing(submissionDiagnostics, SubmissionDiagnostics::CLOCK);
         // The presenter alone updates the scheduler. Copy the display callback's
         // timestamps without calling into Vulkan or waiting for presentation here.
@@ -361,6 +362,69 @@ void Renderer::presentLoop() {
     }
 }
 
+// ImageHold owns the acquire fence. Once the shared image is on screen there is
+// no new acquire, but Android may still retire the surface between two draws.
+PyroAcquire Renderer::takeDrawImage(uint32_t *imageIndex, uint64_t timeoutNs) {
+    if (sharedPresented) {
+        *imageIndex = 0;
+        const VkResult status = vk.GetSwapchainStatusKHR(device, swapchain);
+        if (status == VK_SUCCESS || status == VK_SUBOPTIMAL_KHR) return PyroAcquire::READY;
+        if (status == VK_ERROR_OUT_OF_DATE_KHR) return PyroAcquire::OUT_OF_DATE;
+        check(status, "vkGetSwapchainStatusKHR");
+        return PyroAcquire::FAILED;
+    }
+    return imageHold.take(imageIndex,
+            [this, timeoutNs](uint32_t *image) { return acquireImage(image, timeoutNs); },
+            [this] { return settleAcquireFence(); });
+}
+
+// Both new pictures and Frame Warp redraws wait for the decoder and signal the
+// slot fence. Only draws with a matching present may signal a binary semaphore.
+bool Renderer::submitDraw(Slot &slot, uint32_t imageIndex, VkPresentTimeGOOGLE &presentTime,
+                          VkResult &presented, int64_t *submittedNs, int64_t *releasedNs) {
+    const uint32_t signalCount = sharedPresented ? 0 : 1;
+    VkTimelineSemaphoreSubmitInfo timelineInfo = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    timelineInfo.waitSemaphoreValueCount = 1;
+    timelineInfo.pWaitSemaphoreValues = &slot.decodeValue;
+    const uint64_t binarySignalValue = 0;
+    timelineInfo.signalSemaphoreValueCount = signalCount;
+    timelineInfo.pSignalSemaphoreValues = &binarySignalValue;
+    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    VkSubmitInfo submitInfo = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    if (!legacySync) {
+        submitInfo.pNext = &timelineInfo;
+        submitInfo.waitSemaphoreCount = 1;
+        submitInfo.pWaitSemaphores = &decodeTimeline;
+        submitInfo.pWaitDstStageMask = &waitStage;
+    }
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &slot.drawCommandBuffer;
+    submitInfo.signalSemaphoreCount = signalCount;
+    submitInfo.pSignalSemaphores = &renderDone[imageIndex];
+    if (!check(vk.ResetFences(device, 1, &slot.drawFence), "reset draw fence")) return false;
+    VkPresentInfoKHR presentInfo = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    presentInfo.waitSemaphoreCount = 1;
+    presentInfo.pWaitSemaphores = &renderDone[imageIndex];
+    presentInfo.swapchainCount = 1;
+    presentInfo.pSwapchains = &swapchain;
+    presentInfo.pImageIndices = &imageIndex;
+    VkPresentTimesInfoGOOGLE presentTimes = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
+    if (displayTimingSupported) {
+        if (++nextPresentId == 0) ++nextPresentId;
+        presentTime.presentID = nextPresentId;
+        presentTimes.swapchainCount = 1;
+        presentTimes.pTimes = &presentTime;
+        presentInfo.pNext = &presentTimes;
+    }
+    std::lock_guard<std::mutex> lock(queueCount == 2 ? renderQueueMutex : decodeQueueMutex);
+    if (submittedNs) *submittedNs = nowNs();
+    if (!check(vk.QueueSubmit(queue, 1, &submitInfo, slot.drawFence), "vkQueueSubmit")) return false;
+    if (releasedNs) *releasedNs = nowNs();
+    presented = sharedPresented ? VK_SUCCESS : vk.QueuePresentKHR(queue, &presentInfo);
+    if (frontBuffer && (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)) sharedPresented = true;
+    return true;
+}
+
 // Runs on the present thread, which owns the swapchain.
 bool Renderer::presentSlot(int index) {
     if (!applyPendingHdr()) return false;
@@ -375,14 +439,11 @@ bool Renderer::presentSlot(int index) {
             return true;
         }
     }
-    pollRenderedFrames();
-    refreshDisplayClock();
+    if (displayTimingSupported) pollRenderedFrames();
+    if (needsDisplayClock()) refreshDisplayClock();
     uint32_t imageIndex = 0;
     const uint64_t beforeAcquire = nowUs();
-    // The image taken ahead after the last present, else a fresh one (image_hold.h).
-    const PyroAcquire acquired = imageHold.take(&imageIndex,
-            [this](uint32_t *image) { return acquireImage(image, ACQUIRE_TIMEOUT_NS); },
-            [this] { return settleAcquireFence(); });
+    const PyroAcquire acquired = takeDrawImage(&imageIndex, ACQUIRE_TIMEOUT_NS);
     if (acquired == PyroAcquire::OUT_OF_DATE) {
         dropSlot(index);
         return recreateSwapchain();
@@ -420,18 +481,16 @@ bool Renderer::presentSlot(int index) {
     const FrameWarpApi *warp = warpApi.load(std::memory_order_acquire);
     int32_t warpMask = FrameWarpCells::kEmpty;
     if (!recordDraw(index, imageIndex, warp, &warpMask)) return false;
-    VkCommandBuffer cmd = slot.drawCommandBuffer;
-
     // Acquire and record before waiting so that work does not consume the learned
     // compositor lead. The wait releases slotMutex; decoding can keep progressing.
     {
         std::unique_lock<std::mutex> lock(slotMutex);
         const auto stopping = [this] { return stopPresenter || failed; };
-        const int64_t remainingNs = timing.submitNs - nowNs();
-        pacingDiagnostics.record(timing, slot.completedNs, remainingNs,
-                                 presentTiming.periodNs(), presentTiming.leadNs());
-        if (timing.paced && remainingNs > 0) {
-            stopCv.wait_for(lock, std::chrono::nanoseconds(remainingNs), stopping);
+        if (timing.paced) {
+            const int64_t remainingNs = timing.submitNs - nowNs();
+            pacingDiagnostics.record(timing, slot.completedNs, remainingNs,
+                                     presentTiming.periodNs(), presentTiming.leadNs());
+            if (remainingNs > 0) stopCv.wait_for(lock, std::chrono::nanoseconds(remainingNs), stopping);
         }
         if (stopping()) {
             pushRelease(slot.ptsUs, 0, false);
@@ -445,56 +504,17 @@ bool Renderer::presentSlot(int index) {
     uint32_t warpSeq = 0;
     if (warp != nullptr) warpCode = setWarpShift(index, warp, warpMask, warpOut, &warpSeq);
 
-    VkTimelineSemaphoreSubmitInfo timelineInfo = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-    timelineInfo.waitSemaphoreValueCount = 1;
-    timelineInfo.pWaitSemaphoreValues = &slot.decodeValue;
-    const uint64_t binarySignalValue = 0;
-    timelineInfo.signalSemaphoreValueCount = 1;
-    timelineInfo.pSignalSemaphoreValues = &binarySignalValue;
-    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    VkSubmitInfo submitInfo = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    if (!legacySync) {
-        submitInfo.pNext = &timelineInfo;
-        submitInfo.waitSemaphoreCount = 1;
-        submitInfo.pWaitSemaphores = &decodeTimeline;
-        submitInfo.pWaitDstStageMask = &waitStage;
-    }
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &cmd;
-    submitInfo.signalSemaphoreCount = 1;
-    submitInfo.pSignalSemaphores = &renderDone[imageIndex];
-    if (!check(vk.ResetFences(device, 1, &slot.drawFence), "reset draw fence")) return false;
-    VkPresentInfoKHR presentInfo = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    presentInfo.waitSemaphoreCount = 1;
-    presentInfo.pWaitSemaphores = &renderDone[imageIndex];
-    presentInfo.swapchainCount = 1;
-    presentInfo.pSwapchains = &swapchain;
-    presentInfo.pImageIndices = &imageIndex;
-    if (++nextPresentId == 0) ++nextPresentId;
-    VkPresentTimeGOOGLE presentTime = {nextPresentId, uint64_t(timing.desiredPresentNs)};
-    VkPresentTimesInfoGOOGLE presentTimes = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
-    if (displayTimingSupported) {
-        presentTimes.swapchainCount = 1;
-        presentTimes.pTimes = &presentTime;
-        presentInfo.pNext = &presentTimes;
-    }
-    timespec released;
-    VkResult presented = VK_SUCCESS;
-    int64_t submittedNs;
-    {
-        std::lock_guard<std::mutex> lock(queueCount == 2 ? renderQueueMutex : decodeQueueMutex);
-        submittedNs = nowNs();
-        if (!check(vk.QueueSubmit(queue, 1, &submitInfo, slot.drawFence), "vkQueueSubmit")) return false;
-        clock_gettime(CLOCK_MONOTONIC, &released);
-        presented = vk.QueuePresentKHR(queue, &presentInfo);
-    }
+    VkPresentTimeGOOGLE presentTime = {0, uint64_t(timing.desiredPresentNs)};
+    VkResult presented;
+    int64_t submittedNs = 0, releasedNs;
+    if (!submitDraw(slot, imageIndex, presentTime, presented,
+                    displayTimingSupported ? &submittedNs : nullptr, &releasedNs)) return false;
     const int64_t ptsUs = slot.ptsUs;
     const bool shown = presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR;
     if (warp != nullptr) {
         warpSlots[index].generation = warpSlots[index].writing;
         if (shown) warpShown(index, warpOut, warpCode, warpSeq, timing.paced ? timing.targetNs : 0, true);
     }
-    const int64_t releasedNs = int64_t(released.tv_sec) * 1000000000LL + released.tv_nsec;
     pushRelease(ptsUs, shown ? releasedNs : 0, shown);
     if (shown) checkHlgWindow();
     uint64_t frameEnd = nowUs();
@@ -539,6 +559,9 @@ bool Renderer::recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *wa
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (!check(vk.ResetCommandBuffer(cmd, 0), "reset render command buffer") ||
         !check(vk.BeginCommandBuffer(cmd, &beginInfo), "begin render command buffer")) return false;
+    if (frontBuffer && !sharedPresented) {
+        beginSharedPresent(vk.CmdPipelineBarrier, cmd, swapchainImages[imageIndex]);
+    }
     // The submit's timeline wait makes decoder writes visible across queues.
     // Both queues are in the same family, so no ownership transfer is needed.
     // With legacySync there is one queue, and the decode completion wait precedes this draw on it.

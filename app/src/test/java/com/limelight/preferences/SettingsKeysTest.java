@@ -421,6 +421,7 @@ public class SettingsKeysTest {
         reads.put("list_decoder_cpu_warmup", new Read("off", "strong", c -> c.decoderCpuWarmup));
         reads.put("checkbox_fractional_vsync", new Read(true, false, c -> c.fractionalVsync));
         reads.put("checkbox_vulkan_render", new Read(false, true, c -> c.vulkanRender));
+        reads.put("checkbox_vulkan_front_buffer", new Read(false, true, c -> c.vulkanFrontBuffer));
         reads.put("checkbox_unlock_fps", new Read(false, true, c -> c.unlockFps));
         reads.put("checkbox_client_roaming", new Read(true, false, c -> c.clientRoaming));
         reads.put("checkbox_roaming_metered", new Read(false, true, c -> c.roamingMetered));

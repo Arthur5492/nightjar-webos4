@@ -274,14 +274,14 @@ public final class PyroWaveDecoderRenderer {
     boolean setup(Surface surface, int format, int width, int height, int fps, float displayRefreshRate,
                   float topRefreshRate, int pacingMode, boolean fullRange, boolean stretch,
                   UpscalingPolicy.Mode upscaling, int sharpness,
-                  Context context, boolean maxClocks, boolean preacquire) {
+                  Context context, boolean maxClocks, boolean preacquire, boolean frontBuffer) {
         DecoderPerformanceHints hintsToAwait;
         boolean result;
         synchronized (nativeLock) {
             synchronized (this) {
                 hintsToAwait = cleanupLocked(null);
                 result = setupLocked(surface, format, width, height, fps, displayRefreshRate, topRefreshRate,
-                        pacingMode, fullRange, stretch, upscaling, sharpness, context, maxClocks, preacquire);
+                        pacingMode, fullRange, stretch, upscaling, sharpness, context, maxClocks, preacquire, frontBuffer);
             }
         }
         if (hintsToAwait != null) hintsToAwait.awaitClosed();
@@ -291,7 +291,7 @@ public final class PyroWaveDecoderRenderer {
     private boolean setupLocked(Surface surface, int format, int width, int height, int fps, float displayRefreshRate,
                                 float topRefreshRate, int pacingMode, boolean fullRange, boolean stretch,
                                 UpscalingPolicy.Mode upscaling, int sharpness,
-                                Context context, boolean maxClocks, boolean preacquire) {
+                                Context context, boolean maxClocks, boolean preacquire, boolean frontBuffer) {
         if (!LIBRARY_LOADED || surface == null || !surface.isValid()) return false;
         driverContext = context.getApplicationContext();
         customDriver = GpuDriverStore.isSupported() ? GpuDriverStore.selected(context) : null;
@@ -310,7 +310,7 @@ public final class PyroWaveDecoderRenderer {
                 handle = nativeCreate(surface, width, height, fps, displayRefreshRate, topRefreshRate, pacingMode,
                         (format & MoonBridge.VIDEO_FORMAT_MASK_YUV444) != 0,
                         (format & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0, fullRange, stretch,
-                        upscaleMode(upscaling), SgsrConstants.edgeSharpness(sharpness), preacquire,
+                        upscaleMode(upscaling), SgsrConstants.edgeSharpness(sharpness), preacquire, frontBuffer,
                         customDriver != null ? context.getApplicationInfo().nativeLibraryDir : null,
                         customDriver != null ? customDriver.directory.getAbsolutePath() + File.separator : null,
                         customDriver != null ? customDriver.libraryName : null);
@@ -527,6 +527,10 @@ public final class PyroWaveDecoderRenderer {
 
     synchronized boolean hasMaxClocks() {
         return maxClocksContext != null;
+    }
+
+    synchronized boolean isFrontBufferActive() {
+        return handle != 0 && nativeIsFrontBufferActive(handle);
     }
 
     synchronized String getPresentMode() {
@@ -761,7 +765,7 @@ public final class PyroWaveDecoderRenderer {
     private static native long nativeCreate(Surface surface, int width, int height, int fps, float displayRefreshRate,
                                            float topRefreshRate, int pacingMode,
                                            boolean chroma444, boolean tenBit, boolean fullRange, boolean stretch,
-                                           int upscale, float edgeSharpness, boolean preacquire,
+                                           int upscale, float edgeSharpness, boolean preacquire, boolean frontBuffer,
                                            String hooks, String directory, String name);
     private static native String nativeGetDriver(long handle);
     private static native int nativeGetUpscalingReason(long handle);
@@ -778,6 +782,7 @@ public final class PyroWaveDecoderRenderer {
     private static native int nativePollRenderedFrames(long handle, long[] out);
     private static native int nativeGetLastGpuDecodeUs(long handle);
     private static native float[] nativeGetWaits(long handle);
+    private static native boolean nativeIsFrontBufferActive(long handle);
     private static native String nativeGetPresentMode(long handle);
     private static native void nativeSubmitChunks(long handle, byte[] data, int length, boolean first);
     private static native void nativeSubmitChunksDirect(long handle, ByteBuffer data, int length, boolean first);

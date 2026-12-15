@@ -12,6 +12,7 @@ import android.widget.Toast;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.StreamMessages;
 
 /**
@@ -70,6 +71,7 @@ final class MediaCodecVulkanHelper {
     volatile VulkanRendererBridge handedBackVulkan;
     // The Vulkan notice (why it is unused, or that it replaces the upscaler) is shown once per stream
     private boolean vulkanNoticeShown;
+    private boolean frontBufferNoticeShown;
     // Frame Warp (docs/frame-warp.md): this stream's renderer, Vulkan or the GLES presenter, draws the shift.
     // False with the setting off, and then none of the Frame Warp code below runs.
     volatile boolean frameWarp;
@@ -92,6 +94,9 @@ final class MediaCodecVulkanHelper {
         if (vulkan == null) return;
         String fatal = vulkan.getFatalReason();
         if (fatal != null) failVulkan(fatal);
+        if (fatal == null && wantsFrontBuffer(r.prefs, false) && vulkan.isFrontBufferUnavailable()) {
+            notifyFrontBufferUnavailable();
+        }
         logVulkanDiagnostics(vulkan);
         r.colorLut.pollVulkanDomainAndStatus(vulkan);
         handBackToneMappedHdr(vulkan);
@@ -443,6 +448,21 @@ final class MediaCodecVulkanHelper {
         notifyFrameWarp(r.context.getString(R.string.frame_warp_unavailable, r.context.getString(reason)));
     }
 
+    void notifyFrontBufferUnavailable() {
+        if (!frontBufferNoticeShown) {
+            frontBufferNoticeShown = true;
+            showNotice(r.context.getString(R.string.vulkan_front_buffer_unavailable));
+        }
+    }
+
+    // Evaluate the final stream settings. A renderer chosen automatically for full
+    // range, Frame Warp or a LUT must never opt a stream into tearing.
+    static boolean wantsFrontBuffer(PreferenceConfiguration prefs, boolean pyroWave) {
+        // PyroWave always draws through Vulkan, independently of the MediaCodec switch.
+        return (pyroWave || prefs.vulkanRender) && prefs.vulkanFrontBuffer && !prefs.vrr &&
+                prefs.framePacing == PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
+    }
+
     VulkanRendererBridge createVulkanRenderer() {
         VulkanRendererBridge.setAppContext(r.context);
         VulkanRendererBridge renderer = VulkanRendererBridge.create(r.renderTarget,
@@ -452,7 +472,7 @@ final class MediaCodecVulkanHelper {
                 (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0,
                 r.getStreamTransfer() == MediaFormat.COLOR_TRANSFER_HLG,
                 r.outputDisplay.getMode().getRefreshRate(),
-                vulkanCodecName(), r.videoDecoder.getName(), null, false,
+                vulkanCodecName(), r.videoDecoder.getName(), null, wantsFrontBuffer(r.prefs, false),
                 frameWarp ? MoonBridge.frameWarpApi() : 0);
         if (renderer != null && frameWarp && !renderer.drawsFrameWarp()) {
             declineFrameWarp(R.string.frame_warp_reason_renderer);
@@ -462,8 +482,8 @@ final class MediaCodecVulkanHelper {
                     r.getStreamTransfer());
             r.vulkanHdr10PlusNoted = null;
             vulkanPresentReports = renderer.reportsPresentTimes();
-            LimeLog.info("Using Vulkan renderer; the screen " + (vulkanPresentReports ?
-                    "reports when frames are shown" : "does not report when frames are shown"));
+            LimeLog.info("Using Vulkan renderer, presentation timing " +
+                    (vulkanPresentReports ? "supported for queued frames" : "unavailable"));
             renderer.setVsyncOffset(r.outputDisplay.getAppVsyncOffsetNanos());
             renderer.setAdaptiveRefresh(r.vsyncPacer.holdsNothingForVrr());
             // A 10-bit stream starts in HDR10 before the PC's HDR report arrives, as the decoder is
@@ -655,8 +675,8 @@ final class MediaCodecVulkanHelper {
     }
 
     void handOutputToVulkan(int lastIndex, long lastPtsUs) {
-        // The Vulkan renderer paces and drops frames itself, so hand each
-        // one over as soon as it is decoded. It counts those it presents.
+        // Vulkan owns the presentation clock. The boolean overload preserves the
+        // decoder timestamp used to associate the image with its metadata.
         r.frameLatencyStats.onOutputReleased(lastIndex, System.nanoTime(), true,
                 vulkanPresentReports);
         r.videoDecoder.releaseOutputBuffer(lastIndex, true);

@@ -49,7 +49,8 @@ public class AdvancedOptionsTest {
     private static final String LEGACY_UNLOCK = "developer_options";
     /** The controls Advanced shows with its More row open. */
     private static final String[] ADVANCED_CONTROLS = {
-            "checkbox_phone_performance_hints", "list_hevc_low_latency_mode", "checkbox_vulkan_render"
+            "checkbox_phone_performance_hints", "list_hevc_low_latency_mode", "checkbox_vulkan_render",
+            "checkbox_vulkan_front_buffer"
     };
 
     private static SharedPreferences prefs() {

@@ -107,6 +107,16 @@ public class SettingsMigrationsAndChoicesTest {
     }
 
     @Test
+    public void aDecoderCrashResetClearsTheFrontBufferOptInWithVulkan() {
+        SharedPreferences p = prefs();
+        p.edit().putBoolean("checkbox_vulkan_render", true)
+                .putBoolean("checkbox_vulkan_front_buffer", true).commit();
+        PreferenceConfiguration.resetStreamingSettings(RuntimeEnvironment.getApplication());
+        assertFalse(p.contains("checkbox_vulkan_render"));
+        assertFalse(p.contains("checkbox_vulkan_front_buffer"));
+    }
+
+    @Test
     public void renderThroughOpenGlUsersMoveToVulkanOnce() {
         SharedPreferences p = prefs();
         p.edit().putBoolean("checkbox_gl_render", true).commit();

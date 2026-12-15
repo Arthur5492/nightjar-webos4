@@ -367,7 +367,7 @@
     <string name="upscaling_sharpness_value">%1$d %%</string>
     <string name="upscaling_direct">Désactivée (sortie directe)</string>
     <string name="title_vulkan_render">Rendu via Vulkan</string>
-    <string name="summary_vulkan_render">Affiche la vidéo du flux via Vulkan pour les superpositions externes de génération d’images compatibles. Ajoute une légère latence et désactive la mise à l’échelle.</string>
+    <string name="summary_vulkan_render">Activez Vulkan pour les superpositions de génération d’images compatibles ou pour essayer le tampon frontal. Cela désactive la mise à l’échelle et peut augmenter la latence.</string>
     <string name="vulkan_render_fallback">Le rendu Vulkan n’est pas utilisé. %1$s</string>
     <string name="vulkan_reason_pyrowave">La vidéo PyroWave ne l’utilise pas.</string>
     <string name="vulkan_reason_api">Il nécessite Android 10 ou version ultérieure.</string>
@@ -744,4 +744,7 @@
     <string name="decoder_cpu_warmup_balanced">Équilibré</string>
     <string name="decoder_cpu_warmup_strong">Fort</string>
     <string name="decoder_cpu_warmup_sustained">En continu (forte consommation)</string>
+    <string name="title_vulkan_front_buffer">Tampon frontal Vulkan</string>
+    <string name="summary_vulkan_front_buffer">En mode « Latence minimale », PyroWave ou « Rendu via Vulkan » dessinent directement dans l’image affichée. Désactivez cette option en cas de déchirement ou si vous utilisez une surcouche de génération d’images.</string>
+    <string name="vulkan_front_buffer_unavailable">Tampon frontal indisponible pour ce flux. Vulkan utilise l’affichage standard.</string>
 </resources>

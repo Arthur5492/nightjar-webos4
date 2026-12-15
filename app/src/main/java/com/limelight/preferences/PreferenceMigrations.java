@@ -66,6 +66,7 @@ final class PreferenceMigrations {
                 .remove(UNLOCK_FPS_STRING)
                 .remove(FULL_RANGE_PREF_STRING)
                 .remove(VULKAN_RENDER_PREF_STRING)
+                .remove(VULKAN_FRONT_BUFFER_PREF_STRING)
                 .remove(UPSCALING_PREF_STRING)
                 .remove(UPSCALING_SHARPNESS_PREF_STRING)
                 .remove(FRAME_WARP_PREF_STRING)

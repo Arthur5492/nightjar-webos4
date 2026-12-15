@@ -52,6 +52,25 @@ static void presentLate(PresentScheduler& scheduler, int count) {
 }
 
 int main() {
+    // Both queued modes acquire and signal on every draw. Continuous refresh
+    // only does so on its first draw, including after a surface rebuild.
+    for (bool decoderWait : {false, true}) {
+        const auto first = SwapchainDraw::plan(true, false, decoderWait);
+        assert(!first.inPlace && first.transitionToShared);
+        assert(first.firstWait == 0 && first.waitCount == (decoderWait ? 2u : 1u));
+        assert(first.signalCount == 1);
+        const auto redraw = SwapchainDraw::plan(true, true, decoderWait);
+        assert(redraw.inPlace && !redraw.transitionToShared);
+        assert(redraw.firstWait == 1 && redraw.waitCount == (decoderWait ? 1u : 0u));
+        assert(redraw.signalCount == 0);
+        for (bool presented : {false, true}) {
+            const auto queued = SwapchainDraw::plan(false, presented, decoderWait);
+            assert(!queued.inPlace && !queued.transitionToShared);
+            assert(queued.firstWait == 0 && queued.waitCount == (decoderWait ? 2u : 1u));
+            assert(queued.signalCount == 1);
+        }
+    }
+
     for (int release : {11, 12, 13, 14, 15, 16}) {
         for (uint32_t kept : {1u, 2u}) {
             // Frames shown at their vsync ask for 3 images: a cap of 2 on every release and

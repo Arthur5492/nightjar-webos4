@@ -492,7 +492,7 @@
     <string name="upscaling_sharpness_value">%1$d%%</string>
     <string name="upscaling_direct">Off (direct output)</string>
     <string name="title_vulkan_render">Render through Vulkan</string>
-    <string name="summary_vulkan_render">Render stream video via Vulkan for compatible external frame-generation overlays. Adds slight latency and disables upscaling.</string>
+    <string name="summary_vulkan_render">Use Vulkan for compatible frame-generation overlays or to try the front buffer. It disables upscaling and can add latency.</string>
     <string name="vulkan_render_fallback">Vulkan rendering is not used. %1$s</string>
     <string name="vulkan_reason_pyrowave">PyroWave video does not use it.</string>
     <string name="vulkan_reason_api">It needs Android 10 or later.</string>
@@ -799,4 +799,7 @@
     <string name="decoder_cpu_warmup_balanced">Balanced</string>
     <string name="decoder_cpu_warmup_strong">Strong</string>
     <string name="decoder_cpu_warmup_sustained">Sustained (high battery use)</string>
+    <string name="title_vulkan_front_buffer">Vulkan front buffer</string>
+    <string name="summary_vulkan_front_buffer">In Lowest latency, PyroWave or Render through Vulkan can draw straight into the displayed image. Turn this off if you see tearing or use a frame-generation overlay.</string>
+    <string name="vulkan_front_buffer_unavailable">Front buffer unavailable for this stream. Using standard Vulkan presentation.</string>
 </resources>

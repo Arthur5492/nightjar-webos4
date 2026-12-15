@@ -326,8 +326,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             if (stopping) return false;
             boolean ready = pyroWaveRenderer.setup(renderTarget, candidate, width, height, fps, displayRefreshRate,
                     topRefreshRate, pyroWavePacing, prefs.fullRange, prefs.stretchVideo,
-                    prefs.upscalingMode, prefs.upscalingSharpness, context, false,
-                    false) && !stopping;
+                    prefs.upscalingMode, prefs.upscalingSharpness, context, false, false,
+                    MediaCodecVulkanHelper.wantsFrontBuffer(prefs, true)) && !stopping;
             if (!ready) LimeLog.warning("PyroWave surface not created for format " + Integer.toHexString(candidate));
             return ready;
         });
@@ -496,6 +496,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
             if ((format & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0) {
                 result = pyroWaveRenderer.getFormat() == format ? 0 : -1;
+                if (result == 0 && MediaCodecVulkanHelper.wantsFrontBuffer(prefs, true) &&
+                        !pyroWaveRenderer.isFrontBufferActive()) {
+                    vulkanHelper.notifyFrontBufferUnavailable();
+                }
                 if (result == 0 && vulkanHelper.frameWarp && !pyroWaveRenderer.setFrameWarp(MoonBridge.frameWarpApi())) {
                     vulkanHelper.declineFrameWarp(R.string.frame_warp_reason_renderer);
                 }

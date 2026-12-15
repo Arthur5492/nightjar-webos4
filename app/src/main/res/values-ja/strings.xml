@@ -367,7 +367,7 @@
     <string name="upscaling_sharpness_value">%1$d%%</string>
     <string name="upscaling_direct">オフ（直接出力）</string>
     <string name="title_vulkan_render">Vulkanで描画</string>
-    <string name="summary_vulkan_render">対応する外部フレーム生成オーバーレイ向けに Vulkan でストリーム映像を描画します。わずかに遅延が増え、アップスケーリングが無効になります。</string>
+    <string name="summary_vulkan_render">対応するフレーム生成オーバーレイを使う場合やフロントバッファを試す場合に Vulkan を有効にします。アップスケーリングが無効になり、遅延が増えることがあります。</string>
     <string name="vulkan_render_fallback">Vulkan描画は使われません。%1$s</string>
     <string name="vulkan_reason_pyrowave">PyroWaveの映像では使われません。</string>
     <string name="vulkan_reason_api">Android 10以降が必要です。</string>
@@ -744,4 +744,7 @@
     <string name="decoder_cpu_warmup_balanced">バランス</string>
     <string name="decoder_cpu_warmup_strong">強</string>
     <string name="decoder_cpu_warmup_sustained">連続（バッテリー消費大）</string>
+    <string name="title_vulkan_front_buffer">Vulkan フロントバッファ</string>
+    <string name="summary_vulkan_front_buffer">「最小遅延」では、PyroWave または「Vulkanで描画」で表示中の画像に直接描画します。画面のちらつきやずれが生じる場合や、フレーム生成用のオーバーレイを使う場合はオフにしてください。</string>
+    <string name="vulkan_front_buffer_unavailable">このストリームではフロントバッファを利用できないため、通常の Vulkan 表示を使います。</string>
 </resources>

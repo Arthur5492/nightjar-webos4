@@ -367,7 +367,7 @@
     <string name="upscaling_sharpness_value">%1$d%%</string>
     <string name="upscaling_direct">Вимкнено (прямий вивід)</string>
     <string name="title_vulkan_render">Рендеринг через Vulkan</string>
-    <string name="summary_vulkan_render">Рендерити відео потоку через Vulkan для сумісних зовнішніх оверлеїв генерації кадрів. Додає невелику затримку й вимикає масштабування.</string>
+    <string name="summary_vulkan_render">Увімкніть Vulkan для сумісних накладок із генерацією кадрів або щоб випробувати передній буфер. Це вимикає масштабування й може збільшити затримку.</string>
     <string name="vulkan_render_fallback">Рендеринг через Vulkan не використовується. %1$s</string>
     <string name="vulkan_reason_pyrowave">Відео PyroWave його не використовує.</string>
     <string name="vulkan_reason_api">Потрібен Android 10 або новіший.</string>
@@ -744,4 +744,7 @@
     <string name="decoder_cpu_warmup_balanced">Збалансований</string>
     <string name="decoder_cpu_warmup_strong">Сильний</string>
     <string name="decoder_cpu_warmup_sustained">Постійно (швидкий розряд батареї)</string>
+    <string name="title_vulkan_front_buffer">Передній буфер Vulkan</string>
+    <string name="summary_vulkan_front_buffer">У режимі «Найменша затримка» PyroWave або «Рендеринг через Vulkan» дають змогу малювати прямо на видимому зображенні. Вимкніть, якщо бачите розриви зображення або використовуєте накладку для генерації кадрів.</string>
+    <string name="vulkan_front_buffer_unavailable">Передній буфер недоступний для цього потоку. Використовується звичайне виведення Vulkan.</string>
 </resources>

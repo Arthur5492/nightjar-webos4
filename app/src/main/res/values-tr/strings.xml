@@ -367,7 +367,7 @@
     <string name="upscaling_sharpness_value">%%%1$d</string>
     <string name="upscaling_direct">Kapalı (doğrudan çıkış)</string>
     <string name="title_vulkan_render">Vulkan ile işle</string>
-    <string name="summary_vulkan_render">Uyumlu harici kare oluşturma katmanları için akış videosunu Vulkan üzerinden işler. Hafif gecikme ekler ve ölçek yükseltmeyi devre dışı bırakır.</string>
+    <string name="summary_vulkan_render">Uyumlu kare oluşturma katmanlarını kullanmak veya ön tamponu denemek için Vulkan’ı açın. Bu, çözünürlük yükseltmeyi kapatır ve gecikmeyi artırabilir.</string>
     <string name="vulkan_render_fallback">Vulkan ile işleme kullanılmıyor. %1$s</string>
     <string name="vulkan_reason_pyrowave">PyroWave videosu bunu kullanmaz.</string>
     <string name="vulkan_reason_api">Android 10 veya üstü gerekir.</string>
@@ -744,4 +744,7 @@
     <string name="decoder_cpu_warmup_balanced">Dengeli</string>
     <string name="decoder_cpu_warmup_strong">Güçlü</string>
     <string name="decoder_cpu_warmup_sustained">Sürekli (yüksek pil tüketimi)</string>
+    <string name="title_vulkan_front_buffer">Vulkan ön tamponu</string>
+    <string name="summary_vulkan_front_buffer">“En düşük gecikme” modunda PyroWave veya “Vulkan ile işle” ile doğrudan ekrandaki görüntüye çizim yapılır. Görüntüde yırtılma olursa veya kare üretimi için bir katman kullanıyorsanız kapatın.</string>
+    <string name="vulkan_front_buffer_unavailable">Bu yayın için ön tampon kullanılamıyor. Standart Vulkan sunumu kullanılıyor.</string>
 </resources>

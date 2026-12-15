@@ -367,7 +367,7 @@
     <string name="upscaling_sharpness_value">%1$d%%</string>
     <string name="upscaling_direct">关闭（直接输出）</string>
     <string name="title_vulkan_render">通过 Vulkan 渲染</string>
-    <string name="summary_vulkan_render">通过 Vulkan 渲染串流视频以兼容外部插帧浮层。会增加轻微延迟并禁用超分缩放。</string>
+    <string name="summary_vulkan_render">开启 Vulkan 以使用兼容的插帧浮层或尝试前缓冲区。开启后会禁用超分缩放，并可能增加延迟。</string>
     <string name="vulkan_render_fallback">未使用 Vulkan 渲染。%1$s</string>
     <string name="vulkan_reason_pyrowave">PyroWave 视频不使用它。</string>
     <string name="vulkan_reason_api">它需要 Android 10 或更高版本。</string>
@@ -744,4 +744,7 @@
     <string name="decoder_cpu_warmup_balanced">平衡</string>
     <string name="decoder_cpu_warmup_strong">强力</string>
     <string name="decoder_cpu_warmup_sustained">持续运行（高耗电）</string>
+    <string name="title_vulkan_front_buffer">Vulkan 前缓冲区</string>
+    <string name="summary_vulkan_front_buffer">在“最低延迟”模式下，使用 PyroWave 或“通过 Vulkan 渲染”可直接绘制到当前显示的图像上。如果出现画面撕裂或使用帧生成叠加层，请关闭此选项。</string>
+    <string name="vulkan_front_buffer_unavailable">此串流无法使用前缓冲区，已改用标准 Vulkan 呈现方式。</string>
 </resources>

@@ -222,6 +222,25 @@ public class MediaCodecPhaseReportTest {
         }
     }
 
+    @Test public void drainedBurstTakesTheCurrentTurnEvenWhenItArrivesHalfARefreshLater() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            long period = 8_333_333L;
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            renderer.setStreamFrameRateMilliHz(120_000);
+            renderer.vsyncIntervalNs = period;
+            renderer.refreshSlotsEnabled = true;
+            renderer.onFrameTimeline(VSYNC_NS, VSYNC_NS + 2 * period, VSYNC_NS + period);
+            long first = VSYNC_NS + 100_000L;
+            assertEquals(first, renderer.vsyncPacer.latencyDisplayNs(first));
+            long newest = VSYNC_NS + period / 2;
+            assertEquals(newest, renderer.vsyncPacer.latencyDisplayNs(newest, true));
+
+            long held = renderer.vsyncPacer.latencyDisplayNs(newest + period / 3);
+            assertTrue(held > newest + period);
+            assertEquals(held + 1, renderer.vsyncPacer.latencyDisplayNs(newest + period / 2, true));
+        }
+    }
+
     @Test public void fastPanelBurstRestartAfterAHeldTurnDoesNotReverseTimestamp() {
         try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
             for (int rate : new int[] {120_000, 144_000}) {

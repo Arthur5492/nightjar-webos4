@@ -18,7 +18,7 @@ public:
     bool create(ANativeWindow *nativeWindow, int streamWidth, int streamHeight, int frameRate,
                 float displayRefreshRate, float topRefreshRate, int pacingMode,
                 bool fullChroma, bool tenBitOutput, bool fullRangeOutput, bool stretchOutput,
-                int upscale, float sharpness, bool preacquireSetting);
+                int upscale, float sharpness, bool preacquireSetting, bool requestFrontBuffer);
     int submit(const uint8_t *data, size_t length, int64_t ptsUs, int64_t hostPresentationTimeUs,
                int64_t vsyncNs, int64_t intervalNs);
     void pushChunks(const uint8_t *data, size_t length, bool first);
@@ -80,6 +80,7 @@ public:
     std::atomic<uint32_t> lastEarlyFallbacks{0};
     std::atomic<float> lastRecordLossPercent{0.0f};
     bool displayTimingSupported = false;
+    bool frontBuffer = false;  // Negotiated before starting workers, fixed for the render pass.
     // Filled by completion/presentation workers, drained by nativePollRenderedFrames.
     std::mutex eventsMutex;
     std::vector<jlong> completedFrames;  // (ptsUs, completionNs), published before release
@@ -149,6 +150,9 @@ private:
     void completionLoop();
     void presentLoop();
     bool presentSlot(int index);
+    PyroAcquire takeDrawImage(uint32_t *imageIndex, uint64_t timeoutNs);
+    bool submitDraw(Slot &slot, uint32_t imageIndex, VkPresentTimeGOOGLE &presentTime,
+                    VkResult &presented, int64_t *submittedNs = nullptr, int64_t *releasedNs = nullptr);
     bool recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *warp, int32_t *warpMask);
 
     bool warpRedraws() const;
@@ -262,6 +266,10 @@ private:
     bool settleAcquireFence();
     void configurePreacquire(bool setting);
     bool createPresentClock(float topRefreshRate);
+    // Front-buffer draws run on arrival. Only Frame Warp needs the display phase between them.
+    bool needsDisplayClock() const {
+        return !frontBuffer || warpApi.load(std::memory_order_acquire) != nullptr;
+    }
     void refreshDisplayClock();
     void dropSlot(int index);
     void pushRelease(int64_t ptsUs, int64_t releaseNs, bool shown);
@@ -418,6 +426,7 @@ private:
     // Present thread, or teardown after it ended: the image between acquire and present.
     PyroWaveImageHold imageHold;
     bool preacquireImages = false;
+    bool sharedPresented = false;  // Present thread, reset on each swapchain creation.
 
     // This command buffer only initializes plane layouts before workers start.
     // SDK-owned per-pass GPU timings are logged; completion times remain in CSV.

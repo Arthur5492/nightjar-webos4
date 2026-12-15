@@ -271,6 +271,7 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public UpscalingPolicy.Mode upscalingMode = UpscalingPolicy.Mode.OFF;
     public int upscalingSharpness = 50;
     public boolean vulkanRender;
+    public boolean vulkanFrontBuffer;
     public boolean debugHdrHlgOnly;
 
     public static boolean isNativeResolution(int width, int height) {
