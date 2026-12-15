@@ -116,6 +116,8 @@ const COMPUTE_INDEX: &CStr = c"SDL.gpu.device.vulkan.compute_queue_index";
 pub const FEATURES_PROPERTY: &CStr = c"nightjar.pyrowave.vulkan_features";
 /// Wraps a VkImage as an SDL GPU texture (the same patch).
 pub const TEXTURE_IMAGE_PROPERTY: &CStr = c"SDL.gpu.texture.create.vulkan.image";
+/// Selects which plane aspect (`COLOR` or `PLANE_0..2`) a wrapped Vulkan image's view samples (the same patch).
+pub const TEXTURE_IMAGE_ASPECT_PROPERTY: &CStr = c"SDL.gpu.texture.create.vulkan.image_aspect";
 
 /// The subgroup operations the decoder's shaders use (pyrowave.h).
 const SUBGROUP_OPS: vk::SubgroupFeatureFlags = vk::SubgroupFeatureFlags::from_raw(

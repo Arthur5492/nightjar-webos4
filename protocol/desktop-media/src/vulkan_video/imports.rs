@@ -135,10 +135,17 @@ impl ImportDevice {
         }
     }
 
-    /// Whether the driver imports a DMA-BUF of `modifier` as a `format` image with `usage` (the
-    /// copy reads it as TRANSFER_SRC; sampling needs SAMPLED), as hwcontext_vulkan asks before
-    /// its own import; creating one it does not would be undefined.
-    unsafe fn check_importable(&self, format: vk::Format, modifier: u64, usage: vk::ImageUsageFlags) -> Result<(), String> {
+    /// Whether the driver imports a DMA-BUF of `modifier` as a `format` image with `usage` and
+    /// `flags` (the copy reads it as TRANSFER_SRC; sampling needs SAMPLED plus `MUTABLE_FORMAT`
+    /// for multi-planar per-plane views), as hwcontext_vulkan asks before its own import; creating
+    /// one it does not would be undefined.
+    unsafe fn check_importable(
+        &self,
+        format: vk::Format,
+        modifier: u64,
+        usage: vk::ImageUsageFlags,
+        flags: vk::ImageCreateFlags,
+    ) -> Result<(), String> {
         let mut drm = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
             .drm_format_modifier(modifier)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
@@ -149,6 +156,7 @@ impl ImportDevice {
             .ty(vk::ImageType::TYPE_2D)
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
             .usage(usage)
+            .flags(flags)
             .push_next(&mut external)
             .push_next(&mut drm);
         let mut external_properties = vk::ExternalImageFormatProperties::default();
@@ -372,6 +380,26 @@ impl Drop for ImportDevice {
     }
 }
 
+/// Candidate `VkImageCreateFlags` for sampling a combined VA-API import in place: creating
+/// single-plane views (`R8`/`R8G8` or `R16`/`R16G16`) of a multi-planar image requires
+/// `MUTABLE_FORMAT` (`VUID-VkImageViewCreateInfo-image-01583`/`01762`), with `EXTENDED_USAGE`
+/// preferred when supported and never `DISJOINT` (the combined import binds one DMA-BUF object).
+fn combined_sampled_create_flags(plane_count: u32) -> &'static [vk::ImageCreateFlags] {
+    const MULTIPLANE: [vk::ImageCreateFlags; 2] = [
+        vk::ImageCreateFlags::from_raw(
+            vk::ImageCreateFlags::MUTABLE_FORMAT.as_raw()
+                | vk::ImageCreateFlags::EXTENDED_USAGE.as_raw(),
+        ),
+        vk::ImageCreateFlags::MUTABLE_FORMAT,
+    ];
+    const SINGLE_PLANE: [vk::ImageCreateFlags; 1] = [vk::ImageCreateFlags::empty()];
+    if plane_count > 1 {
+        &MULTIPLANE
+    } else {
+        &SINGLE_PLANE
+    }
+}
+
 /// The Vulkan format of the ONE combined image for a surface whose exported layers are
 /// `layer_formats` (DRM fourccs, in layer order): the multiplane combo FFmpeg's
 /// `vk_formats_list` (hwcontext_vulkan.c) names for the layers' software format —
@@ -500,14 +528,27 @@ impl CachedImport {
                 combined_format(&layer_formats)?
             };
             // Sampled in place only for 4:2:0 when the driver takes the combined format with
-            // SAMPLED usage and lists the descriptor modifier for it, at the layers' plane
-            // count, with the sampled tiling feature (`modifier_plan`, which never samples an
-            // Intel-tiled surface in place — routing keyed off the descriptor modifier, as
-            // before): a surface it does not (and all interleaved 4:4:4 surfaces) is copied from.
-            let sampled = !interleaved
+            // SAMPLED usage and the required mutable-format flags for per-plane views, and lists
+            // the descriptor modifier for it, at the layers' plane count, with the sampled tiling
+            // feature (`modifier_plan`, which never samples an Intel-tiled surface in place —
+            // routing keyed off the descriptor modifier, as before): a surface it does not (and
+            // all interleaved 4:4:4 surfaces) is copied from.
+            let sampled_flags = if !interleaved
                 && sample
-                && vulkan.check_importable(format, plan.modifier, vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED).is_ok()
-                && vulkan.modifier_plan(format, plan.modifier, plan.plane_count, true).is_ok_and(|kind| kind == dmabuf::CombinedImportKind::Sample);
+                && vulkan
+                    .modifier_plan(format, plan.modifier, plan.plane_count, true)
+                    .is_ok_and(|kind| kind == dmabuf::CombinedImportKind::Sample)
+            {
+                let sampled_usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED;
+                combined_sampled_create_flags(plan.plane_count)
+                    .iter()
+                    .copied()
+                    .find(|&flags| vulkan.check_importable(format, plan.modifier, sampled_usage, flags).is_ok())
+            } else {
+                None
+            };
+            let sampled = sampled_flags.is_some();
+            let create_flags = sampled_flags.unwrap_or_else(vk::ImageCreateFlags::empty);
             let usage = if sampled {
                 vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED
             } else {
@@ -518,7 +559,7 @@ impl CachedImport {
             // refused here (visible in the log, then FFmpeg maps the picture) instead of
             // becoming an image that reads as garbage.
             vulkan.modifier_plan(format, plan.modifier, plan.plane_count, false)?;
-            vulkan.check_importable(format, plan.modifier, vk::ImageUsageFlags::TRANSFER_SRC)?;
+            vulkan.check_importable(format, plan.modifier, vk::ImageUsageFlags::TRANSFER_SRC, vk::ImageCreateFlags::empty())?;
             let layouts: Vec<vk::SubresourceLayout> = plan.planes[..plan.plane_count as usize]
                 .iter()
                 .map(|&(offset, pitch)| vk::SubresourceLayout { offset, size: 0, row_pitch: pitch, array_pitch: 0, depth_pitch: 0 })
@@ -578,6 +619,7 @@ impl CachedImport {
             let mut external = vk::ExternalMemoryImageCreateInfo::default()
                 .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             let info = vk::ImageCreateInfo::default()
+                .flags(create_flags)
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(format)
                 .extent(vk::Extent3D { width, height, depth: 1 })
@@ -636,21 +678,13 @@ impl CachedImport {
             vkf.mem[0] = memory;
             vkf.size[0] = requirements.size as usize;
             *vkf.flags |= vulkan.memory_types[kind as usize];
-            // One bind per memory plane at offset 0 (the plane layouts carry the offsets),
-            // as FFmpeg binds a multi-plane layer's planes; a one-plane image binds plainly.
-            let bound = match plan.plane_count {
-                1 => device.bind_image_memory(image, memory, 0),
-                2 => {
-                    let mut plane0 = vk::BindImagePlaneMemoryInfo::default().plane_aspect(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT);
-                    let mut plane1 = vk::BindImagePlaneMemoryInfo::default().plane_aspect(vk::ImageAspectFlags::MEMORY_PLANE_1_EXT);
-                    device.bind_image_memory2(&[
-                        vk::BindImageMemoryInfo::default().image(image).memory(memory).memory_offset(0).push_next(&mut plane0),
-                        vk::BindImageMemoryInfo::default().image(image).memory(memory).memory_offset(0).push_next(&mut plane1),
-                    ])
-                }
-                _ => Err(vk::Result::ERROR_FEATURE_NOT_PRESENT),
-            };
-            bound.map_err(|e| format!("the surface's imported memory cannot be bound ({e})"))?;
+            // The combined image is non-disjoint (single DMA-BUF object, plane offsets carried in
+            // `pPlaneLayouts`, dedicated allocation when preferred), so bind it once at offset 0:
+            // `VkBindImagePlaneMemoryInfo` is only valid with `VK_IMAGE_CREATE_DISJOINT_BIT`
+            // (`VUID-VkBindImageMemoryInfo-pNext-01618` / `01631`).
+            device
+                .bind_image_memory(image, memory, 0)
+                .map_err(|e| format!("the surface's imported memory cannot be bound ({e})"))?;
             #[cfg(test)]
             eprintln!(
                 "nightjar-diag: VAAPI import: allocation_size={} memory_type={kind} types={:#x} fd_type_bits={:#x} image_type_bits={:#x} dedicated_prefers={} dedicated_requires={}",
@@ -1639,5 +1673,27 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
+    }
+
+    #[test]
+    fn combined_sampled_create_flags_require_mutable_format_for_multiplane_only() {
+        let two_plane = super::combined_sampled_create_flags(2);
+        assert_eq!(two_plane.len(), 2);
+        assert!(
+            two_plane[0].contains(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE),
+            "multi-plane sampled imports prefer MUTABLE_FORMAT | EXTENDED_USAGE"
+        );
+        assert!(
+            two_plane[1] == vk::ImageCreateFlags::MUTABLE_FORMAT,
+            "multi-plane fallback still requires MUTABLE_FORMAT for per-plane views"
+        );
+        assert!(
+            two_plane.iter().all(|f| !f.contains(vk::ImageCreateFlags::DISJOINT)),
+            "single-object combined imports are non-disjoint"
+        );
+        assert!(
+            super::combined_sampled_create_flags(1) == [vk::ImageCreateFlags::empty()],
+            "single-plane imports need no multi-plane view flags"
+        );
     }
 }

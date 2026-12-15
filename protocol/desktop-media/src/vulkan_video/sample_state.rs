@@ -414,6 +414,13 @@ pub(super) fn plane_view_aspects(separate: bool) -> [vk::ImageAspectFlags; 2] {
     }
 }
 
+/// The aspects a combined VA-API import's plane views are made with: `PLANE_0` and `PLANE_1`
+/// for a two-plane multi-planar image (`NV12`/`P010`), or `COLOR` for a one-plane image.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn import_plane_view_aspects(plane_count: u32) -> [vk::ImageAspectFlags; 2] {
+    plane_view_aspects(plane_count != 2)
+}
+
 /// How many images a Vulkan-video picture is made of: one multi-planar image, or one per plane.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn vk_video_sources(separate: bool) -> usize {

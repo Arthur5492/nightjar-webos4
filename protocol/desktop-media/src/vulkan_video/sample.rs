@@ -27,10 +27,11 @@ use crate::native_decode::vk_decode::{OutputLease, PictureSlot};
 use super::device::plane_format;
 use super::imports::{ImportRef, import_of};
 use super::sample_state::{
-    SamplingMode, WRAPPED_LIMIT, acquire_stage, native_cache_has_room, native_eviction_keys,
-    native_sampled_acquire_barrier, native_sampled_release_barrier, native_vk_barrier_families,
-    native_vk_family_sampleable, native_vk_sampleable, other_sampling_held, plane_view_aspects,
-    should_evict_native_generation, vk_video_family_sampleable, vk_video_sources,
+    SamplingMode, WRAPPED_LIMIT, acquire_stage, import_plane_view_aspects, native_cache_has_room,
+    native_eviction_keys, native_sampled_acquire_barrier, native_sampled_release_barrier,
+    native_vk_barrier_families, native_vk_family_sampleable, native_vk_sampleable,
+    other_sampling_held, plane_view_aspects, should_evict_native_generation,
+    vk_video_family_sampleable, vk_video_sources,
 };
 use super::*;
 
@@ -1471,8 +1472,52 @@ impl Planes {
         }
     }
 
+    /// Wraps `image` as an SDL sampler texture whose Vulkan image view targets `aspect`
+    /// (`COLOR` for single-plane images, `PLANE_0`/`PLANE_1` for multi-planar images — omitting
+    /// the aspect on a multi-planar image makes SDL create a `COLOR` view that aliases plane 0's
+    /// luma as chroma on drivers such as Mesa RADV).
+    unsafe fn wrap_plane_texture(
+        &self,
+        image: vk::Image,
+        aspect: vk::ImageAspectFlags,
+        plane: usize,
+        width: u32,
+        height: u32,
+    ) -> *mut SDL_GPUTexture {
+        // SAFETY: Caller guarantees `self.gpu` is live and `image` belongs to `self.gpu`'s Vulkan device.
+        unsafe {
+            let props = SDL_CreateProperties();
+            SDL_SetNumberProperty(
+                props,
+                TEXTURE_IMAGE_PROPERTY.as_ptr(),
+                image.as_raw() as i64,
+            );
+            SDL_SetNumberProperty(
+                props,
+                TEXTURE_IMAGE_ASPECT_PROPERTY.as_ptr(),
+                aspect.as_raw() as i64,
+            );
+            let texture = SDL_CreateGPUTexture(
+                self.gpu,
+                &SDL_GPUTextureCreateInfo {
+                    r#type: SDL_GPU_TEXTURETYPE_2D,
+                    format: self.sdl_format(plane),
+                    usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                    width,
+                    height,
+                    layer_count_or_depth: 1,
+                    num_levels: 1,
+                    sample_count: SDL_GPU_SAMPLECOUNT_1,
+                    props,
+                },
+            );
+            SDL_DestroyProperties(props);
+            texture
+        }
+    }
+
     /// The textures wrapping a native session's one multi-planar output image (viewed by
-    /// SDL with each plane's format), made on first use and kept by image handle together
+    /// SDL with each plane's format and aspect), made on first use and kept by image handle together
     /// with the lease's slot handle, which keeps that image allocation alive for as long
     /// as the textures wrapping it are cached (see `NativeWrapped`) without holding the
     /// slot out of the session's pool; none (with the reason noted once) when the
@@ -1512,32 +1557,13 @@ impl Planes {
             }
             return None;
         };
+        let aspects = plane_view_aspects(false);
         // SAFETY: Caller guarantees `self.gpu` is live and `image` belongs to `self.gpu`'s Vulkan device.
         unsafe {
             let mut textures = [ptr::null_mut(); 2];
             for (plane, texture) in textures.iter_mut().enumerate() {
                 let (width, height) = self.plane_size(plane);
-                let props = SDL_CreateProperties();
-                SDL_SetNumberProperty(
-                    props,
-                    TEXTURE_IMAGE_PROPERTY.as_ptr(),
-                    image.as_raw() as i64,
-                );
-                *texture = SDL_CreateGPUTexture(
-                    self.gpu,
-                    &SDL_GPUTextureCreateInfo {
-                        r#type: SDL_GPU_TEXTURETYPE_2D,
-                        format: self.sdl_format(plane),
-                        usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                        width,
-                        height,
-                        layer_count_or_depth: 1,
-                        num_levels: 1,
-                        sample_count: SDL_GPU_SAMPLECOUNT_1,
-                        props,
-                    },
-                );
-                SDL_DestroyProperties(props);
+                *texture = self.wrap_plane_texture(image, aspects[plane], plane, width, height);
             }
             if textures.iter().any(|texture| texture.is_null()) {
                 let error = crate::sdl::error();
@@ -1669,31 +1695,12 @@ impl Planes {
                 return None;
             }
             let held = HeldFrame(held);
+            let aspects = plane_view_aspects(separate);
             let mut textures = [ptr::null_mut(); 2];
-            for plane in 0..2 {
+            for (plane, texture) in textures.iter_mut().enumerate() {
                 let (width, height) = self.plane_size(plane);
                 let image = if separate { images[plane] } else { images[0] };
-                let props = SDL_CreateProperties();
-                SDL_SetNumberProperty(
-                    props,
-                    TEXTURE_IMAGE_PROPERTY.as_ptr(),
-                    image.as_raw() as i64,
-                );
-                textures[plane] = SDL_CreateGPUTexture(
-                    self.gpu,
-                    &SDL_GPUTextureCreateInfo {
-                        r#type: SDL_GPU_TEXTURETYPE_2D,
-                        format: self.sdl_format(plane),
-                        usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                        width,
-                        height,
-                        layer_count_or_depth: 1,
-                        num_levels: 1,
-                        sample_count: SDL_GPU_SAMPLECOUNT_1,
-                        props,
-                    },
-                );
-                SDL_DestroyProperties(props);
+                *texture = self.wrap_plane_texture(image, aspects[plane], plane, width, height);
             }
             if textures.iter().any(|texture| texture.is_null()) {
                 let error = crate::sdl::error();
@@ -1828,39 +1835,21 @@ impl Planes {
                 return None;
             }
         }
+        let aspects = import_plane_view_aspects(import.plane_count());
         let mut textures = [ptr::null_mut(); 2];
         // SAFETY: Caller guarantees `self.gpu` is live and `import`'s image belongs to `self.gpu`'s Vulkan device.
         unsafe {
             for (plane, texture) in textures.iter_mut().enumerate() {
                 let (width, height) = layer_extent(plane, import.size().0, import.size().1);
-                let props = SDL_CreateProperties();
-                SDL_SetNumberProperty(
-                    props,
-                    TEXTURE_IMAGE_PROPERTY.as_ptr(),
-                    image.as_raw() as i64,
-                );
-                *texture = SDL_CreateGPUTexture(
-                    self.gpu,
-                    &SDL_GPUTextureCreateInfo {
-                        r#type: SDL_GPU_TEXTURETYPE_2D,
-                        format: self.sdl_format(plane),
-                        usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                        width,
-                        height,
-                        layer_count_or_depth: 1,
-                        num_levels: 1,
-                        sample_count: SDL_GPU_SAMPLECOUNT_1,
-                        props,
-                    },
-                );
-                SDL_DestroyProperties(props);
+                *texture = self.wrap_plane_texture(image, aspects[plane], plane, width, height);
                 // Presenter trace (test builds): which image each plane texture is
                 // bound to, at what size — the sampled draw reads through these SDL
                 // textures, not through the import handle directly.
                 #[cfg(test)]
                 eprintln!(
-                    "nightjar-diag: presenter sampled wrap plane {plane}: image {:#x} -> texture {:p} size {width}x{height}",
+                    "nightjar-diag: presenter sampled wrap plane {plane}: image {:#x} aspect {:#x} -> texture {:p} size {width}x{height}",
                     image.as_raw(),
+                    aspects[plane].as_raw(),
                     *texture,
                 );
             }

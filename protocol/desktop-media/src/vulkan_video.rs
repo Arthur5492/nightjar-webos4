@@ -51,7 +51,9 @@ use crate::media::Codec;
 #[cfg(test)]
 use crate::media::Pictures;
 #[cfg(target_os = "linux")]
-use crate::stream::pyrowave_sdk::zero_copy::{self, SdlVulkan, TEXTURE_IMAGE_PROPERTY};
+use crate::stream::pyrowave_sdk::zero_copy::{
+    self, SdlVulkan, TEXTURE_IMAGE_ASPECT_PROPERTY, TEXTURE_IMAGE_PROPERTY,
+};
 #[cfg(test)]
 use crate::stream::pyrowave_sdk::zero_copy::Chain;
 

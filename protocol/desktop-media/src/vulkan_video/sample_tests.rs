@@ -754,3 +754,48 @@ fn native_swap_barriers_combine_acquire_and_release() {
     assert_eq!(barriers[1].src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
     assert_eq!(barriers[1].dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
 }
+
+#[test]
+fn multiplane_wrapped_textures_select_per_plane_vulkan_aspects() {
+    use super::sample_state::{import_plane_view_aspects, plane_view_aspects};
+
+    assert!(
+        import_plane_view_aspects(2) == [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1],
+        "two-plane combined VA-API imports must wrap PLANE_0 and PLANE_1, never COLOR"
+    );
+    assert!(
+        import_plane_view_aspects(1) == [vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR],
+        "single-plane imports wrap COLOR"
+    );
+    assert!(
+        plane_view_aspects(false) == [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1],
+        "multi-planar Vulkan video images must wrap PLANE_0 and PLANE_1"
+    );
+    assert!(
+        plane_view_aspects(true) == [vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR],
+        "separate single-plane images wrap COLOR"
+    );
+}
+
+#[test]
+fn sdl_vulkan_interop_patch_honors_wrapped_image_plane_aspect() {
+    let patch = include_str!("../../../vendor/sdl3-src/patches/vulkan-interop.patch");
+    let prop = crate::stream::pyrowave_sdk::zero_copy::TEXTURE_IMAGE_ASPECT_PROPERTY
+        .to_str()
+        .unwrap();
+    assert!(
+        patch.contains("SDL_PROP_GPU_TEXTURE_CREATE_VULKAN_IMAGE_ASPECT_NUMBER"),
+        "vulkan-interop.patch must define the wrapped Vulkan image aspect property"
+    );
+    assert!(
+        patch.contains(prop),
+        "vulkan-interop.patch must match TEXTURE_IMAGE_ASPECT_PROPERTY ({prop})"
+    );
+    assert!(
+        patch.contains("VK_IMAGE_ASPECT_PLANE_0_BIT")
+            && patch.contains("VK_IMAGE_ASPECT_PLANE_1_BIT")
+            && patch.contains("VK_IMAGE_ASPECT_PLANE_2_BIT")
+            && patch.contains("texture->aspectFlags = (VkImageAspectFlags)aspectProp;"),
+        "vulkan-interop.patch must accept PLANE_0..2 and apply them to texture->aspectFlags"
+    );
+}
