@@ -776,7 +776,7 @@ impl App {
             }
             // SAFETY: a live window.
             let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
-            streaming.audio_follows_focus(focused && !locked_now);
+            streaming.set_session_locked(locked_now, focused);
         }
         let sc26_events = self.pads.take_sc26_events();
         let sc26_opened_menu =
@@ -875,6 +875,11 @@ impl App {
         let before_events = Instant::now();
         self.wait_stream_events(wait, menu_frame, menu_visible, pad_active, direct_pad_us);
         let after_events = Instant::now();
+        // Service due 250 Hz controller-mouse ticks immediately after event waiting, before any
+        // presentation or render pass can delay packet transmission.
+        if let Some((streaming, _)) = self.streaming.as_mut() {
+            streaming.tick_controller_mouse(&mut self.pads);
+        }
         // A held D-pad or stick steps the stream menu again, as in the launcher.
         if self.streaming.as_ref().is_some_and(|(s, _)| s.menu_visible) {
             if self.repeat_navigation()

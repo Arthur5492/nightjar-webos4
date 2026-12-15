@@ -153,6 +153,20 @@ pub(crate) unsafe fn sync_and_export_surface(
 /// `frame` is a live `AV_PIX_FMT_VAAPI` frame with its frames context, which outlives the
 /// export (the export goes with the frame).
 pub unsafe fn export(frame: *const AVFrame, decline: &Arc<AtomicBool>) -> Result<Export, String> {
+    // SAFETY: Caller upholds the `export_timed` safety contract.
+    unsafe { export_timed(frame, decline).map(|(export, _)| export) }
+}
+
+/// Like [`export`], also returning the monotonic instant right after `vaSyncSurface` completes so
+/// decode stage telemetry can separate GPU-decode synchronization from DMA-BUF export/hand-off.
+///
+/// # Safety
+/// `frame` is a live `AV_PIX_FMT_VAAPI` frame with its frames context, which outlives the
+/// export (the export goes with the frame).
+pub unsafe fn export_timed(
+    frame: *const AVFrame,
+    decline: &Arc<AtomicBool>,
+) -> Result<(Export, std::time::Instant), String> {
     // SAFETY: Caller guarantees `frame` is a live `AV_PIX_FMT_VAAPI` frame with its frames context.
     unsafe {
         let frame = &*frame;
@@ -165,12 +179,13 @@ pub unsafe fn export(frame: *const AVFrame, decline: &Arc<AtomicBool>) -> Result
         let display = *device.hwctx.cast::<*mut c_void>();
         let surface = frame.data[3] as usize as c_uint;
         sync_surface(display, surface)?;
+        let synced_at = std::time::Instant::now();
         let generation = Generation { frames: (*frame.hw_frames_ctx).data as usize, width: frame.width.max(0) as u32, height: frame.height.max(0) as u32 };
         let export = Export { display, surface, frames: frame.hw_frames_ctx, generation, exported: std::cell::OnceCell::new(), decline: decline.clone() };
         if !caching() {
             export.descriptor()?;
         }
-        Ok(export)
+        Ok((export, synced_at))
     }
 }
 

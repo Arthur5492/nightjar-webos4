@@ -526,16 +526,21 @@ impl Audio {
             f64::from(self.sink_sample_rate().max(1)) * f64::from(bytes_per_sample) / 1_000_000.0;
         counters.audio_queued_us.store((f64::from(queued) / bytes_per_us) as u64, Ordering::Relaxed);
         counters.audio_concealed.fetch_add(playout.take_concealed(), Ordering::Relaxed);
-        if playout.take_bursts_started() {
-            eprintln!(
-                "nightjar: audio: packets arrive in late bursts, keeping them to grow the cushion ({:.1} ms queued)",
-                f64::from(queued) / bytes_per_us / 1000.0
-            );
-        }
+        let bursts_started = playout.take_bursts_started();
         let lead = match fed {
             Fed::Play { lead, underrun } => {
                 if underrun {
                     counters.audio_underruns.fetch_add(1, Ordering::Relaxed);
+                }
+                if bursts_started {
+                    let target_lead_ms = (lead as f64) * 1000.0 / f64::from(self.sink_sample_rate().max(1));
+                    eprintln!(
+                        "nightjar: audio: packets arrive in late bursts, keeping them to grow the cushion ({:.1} ms queued before feed, target lead {:.1} ms, concealed {}, underruns {})",
+                        f64::from(queued) / bytes_per_us / 1000.0,
+                        target_lead_ms,
+                        counters.audio_concealed.load(Ordering::Relaxed),
+                        counters.audio_underruns.load(Ordering::Relaxed),
+                    );
                 }
                 lead
             }

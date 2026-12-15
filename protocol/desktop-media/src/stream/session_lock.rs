@@ -232,6 +232,74 @@ fn first_generation_failed(consecutive: &mut u32) -> bool {
     *consecutive == FIRST_GENERATION_LOG_FAILURES
 }
 
+/// Current effective UID on Linux without unsafe FFI, via `/proc/self`.
+#[cfg(target_os = "linux")]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+}
+
+/// Validates a non-empty `XDG_SESSION_ID` value before calling `logind.Manager.GetSession`.
+#[cfg(any(target_os = "linux", test))]
+fn valid_xdg_session_id(raw: Option<&str>) -> Option<&str> {
+    let id = raw?.trim();
+    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+        return None;
+    }
+    Some(id)
+}
+
+/// Resolves the logind session object path for this process:
+/// 1. `Manager.GetSessionByPID(pid)`
+/// 2. Validated `XDG_SESSION_ID` -> `Manager.GetSession(id)` (verified to belong to `current_uid()`)
+/// 3. `Manager.GetUser(uid)` -> `User.Display` graphical session object path
+#[cfg(target_os = "linux")]
+fn resolve_logind_session(connection: &zbus::blocking::Connection, pid: u32) -> zbus::Result<String> {
+    use zbus::blocking::Proxy;
+    let manager = Proxy::new(
+        connection,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )?;
+    match manager.call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSessionByPID", &(pid,)) {
+        Ok(path) => return Ok(path.as_str().to_owned()),
+        Err(ref err)
+            if matches!(err, zbus::Error::MethodError(name, ..)
+                if name.as_str() == "org.freedesktop.login1.NoSessionForPID") => {}
+        Err(err) => return Err(err),
+    }
+
+    let uid = current_uid();
+    let xdg_id = std::env::var("XDG_SESSION_ID").ok();
+    if let Some(session_id) = valid_xdg_session_id(xdg_id.as_deref())
+        && let Ok(path) = manager.call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSession", &(session_id,))
+    {
+        let owned_by_user = uid.is_none_or(|expected| {
+            Proxy::new(connection, "org.freedesktop.login1", path.as_str(), "org.freedesktop.login1.Session")
+                .and_then(|session| session.get_property::<(u32, zbus::zvariant::OwnedObjectPath)>("User"))
+                .is_ok_and(|(session_uid, _)| session_uid == expected)
+        });
+        if owned_by_user {
+            return Ok(path.as_str().to_owned());
+        }
+    }
+
+    if let Some(uid) = uid
+        && let Ok(user_path) = manager.call::<_, _, zbus::zvariant::OwnedObjectPath>("GetUser", &(uid,))
+        && let Ok(user) = Proxy::new(connection, "org.freedesktop.login1", user_path.as_str(), "org.freedesktop.login1.User")
+        && let Ok((display_id, display_path)) = user.get_property::<(String, zbus::zvariant::OwnedObjectPath)>("Display")
+        && !display_id.is_empty()
+        && display_path.as_str() != "/"
+    {
+        return Ok(display_path.as_str().to_owned());
+    }
+
+    // Re-return the original NoSessionForPID error so caller keeps its 60 s idle cadence.
+    let path: zbus::zvariant::OwnedObjectPath = manager.call("GetSessionByPID", &(pid,))?;
+    Ok(path.as_str().to_owned())
+}
+
 /// Linux: polls the session's `LockedHint` (logind) until `stop`, reusing one system-bus
 /// connection for every poll on it and rebuilding that connection (with backoff) only
 /// after an error. `PrepareForSleep` is not subscribed: `LockedHint` covers locking, and
@@ -273,18 +341,10 @@ fn poll_logind_locked(sync: &LockSync) {
             if let Some(path) = session_path.clone() {
                 break path;
             }
-            let found = (|| -> zbus::Result<String> {
+            let found = {
                 let _busy = DbusCallGuard::enter(sync);
-                let manager = Proxy::new(
-                    &connection,
-                    "org.freedesktop.login1",
-                    "/org/freedesktop/login1",
-                    "org.freedesktop.login1.Manager",
-                )?;
-                let path: zbus::zvariant::OwnedObjectPath =
-                    manager.call("GetSessionByPID", &(pid,))?;
-                Ok(path.as_str().to_owned())
-            })();
+                resolve_logind_session(&connection, pid)
+            };
             let path = match found {
                 Ok(path) => path,
                 Err(error) => {
@@ -347,8 +407,11 @@ fn poll_logind_locked(sync: &LockSync) {
                     first_gen_failures = 0;
                     backoff = std::time::Duration::from_secs(1);
                 }
-                // The connection/generation is suspect: end it and rebuild below.
-                Err(_) => break,
+                // The connection or cached session object path is suspect: invalidate both and rebuild.
+                Err(_) => {
+                    session_path = None;
+                    break;
+                }
             }
             if sleep_unless_stopped(sync, std::time::Duration::from_secs(1)) {
                 break 'generations;
@@ -366,6 +429,16 @@ fn poll_logind_locked(sync: &LockSync) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_xdg_session_id_accepts_clean_ids_and_rejects_empty_or_malformed() {
+        assert_eq!(valid_xdg_session_id(Some("2")), Some("2"));
+        assert_eq!(valid_xdg_session_id(Some(" c12-graphical_1 ")), Some("c12-graphical_1"));
+        assert_eq!(valid_xdg_session_id(None), None);
+        assert_eq!(valid_xdg_session_id(Some("")), None);
+        assert_eq!(valid_xdg_session_id(Some("   ")), None);
+        assert_eq!(valid_xdg_session_id(Some("../bad/path")), None);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

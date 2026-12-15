@@ -194,11 +194,19 @@ impl Streaming {
         }
     }
 
-    /// "Mute in background": the stream's sound is silenced while the window is not `focused`,
-    /// and comes back when it is. The audio keeps playing, as silence, so it stays in step.
+    /// "Mute in background" and session-lock muting: silences playback while the OS session is
+    /// locked (regardless of `mute_on_focus_loss` or window focus) or while unfocused with
+    /// `mute_on_focus_loss` enabled. Audio keeps playing as silence so it stays in step.
     pub fn audio_follows_focus(&self, focused: bool) {
-        let muted = self.settings.mute_on_focus_loss && !focused;
+        let muted = audio_should_mute(self.session_locked, self.settings.mute_on_focus_loss, focused);
         self.shared.background_muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Updates session-lock mute state independently of `mute_on_focus_loss`, and re-evaluates
+    /// playback mute against the current window focus.
+    pub fn set_session_locked(&mut self, locked: bool, focused: bool) {
+        self.session_locked = locked;
+        self.audio_follows_focus(focused);
     }
 
     /// Handles one SDL event while streaming.
@@ -1138,4 +1146,21 @@ mod mic_only_tests {
             Some(KeyInput { code: 0x5C, modifiers: modifier::META, flags: 0 })
         );
     }
+
+    #[test]
+    fn session_lock_mutes_independently_of_focus_loss_setting() {
+        // Default mute_on_focus_loss = false: locked session must still mute even if focused.
+        assert!(audio_should_mute(true, false, true));
+        assert!(audio_should_mute(true, false, false));
+        assert!(!audio_should_mute(false, false, false));
+        assert!(!audio_should_mute(false, false, true));
+        // With mute_on_focus_loss = true: unlocking restores focus-based muting.
+        assert!(audio_should_mute(true, true, true));
+        assert!(audio_should_mute(false, true, false));
+        assert!(!audio_should_mute(false, true, true));
+    }
+}
+
+fn audio_should_mute(session_locked: bool, mute_on_focus_loss: bool, focused: bool) -> bool {
+    session_locked || (mute_on_focus_loss && !focused)
 }

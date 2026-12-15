@@ -210,6 +210,7 @@ trait OsOps {
         h: u32,
         x: u32,
         y: u32,
+        hidpi: Option<(&[u8], u32, u32)>,
     ) -> Result<*mut SDL_Cursor, String>;
     fn set_cursor(&mut self, cursor: *mut SDL_Cursor);
     fn destroy_cursor(&mut self, cursor: *mut SDL_Cursor);
@@ -229,6 +230,7 @@ impl OsOps for SdlOsOps {
         h: u32,
         x: u32,
         y: u32,
+        hidpi: Option<(&[u8], u32, u32)>,
     ) -> Result<*mut SDL_Cursor, String> {
         // SAFETY: `pixels` holds `w * h * 4` RGBA32 bytes and outlives `surface`, which is
         // destroyed right after `SDL_CreateColorCursor` copies its pixels.
@@ -244,10 +246,41 @@ impl OsOps for SdlOsOps {
         if surface.is_null() {
             return Err(crate::sdl::error());
         }
-        // SAFETY: `surface` is a live `SDL_Surface` backed by `pixels` on the main SDL thread.
+        // On HiDPI logical-point backends (Wayland, macOS), attach the higher-resolution source
+        // image as an SDL alternate surface so the compositor renders a crisp native-DPI cursor
+        // while keeping `(w, h)` as the logical pointer extent.
+        let mut alt_copy: Vec<u8> = Vec::new();
+        let alt_surface = if let Some((alt_pixels, aw, ah)) = hidpi.filter(|&(_, aw, ah)| aw > w || ah > h) {
+            alt_copy.extend_from_slice(alt_pixels);
+            // SAFETY: `alt_copy` holds `aw * ah * 4` RGBA32 bytes and outlives `alt_surface`.
+            let alt = unsafe {
+                SDL_CreateSurfaceFrom(
+                    aw as i32,
+                    ah as i32,
+                    SDL_PIXELFORMAT_RGBA32,
+                    alt_copy.as_mut_ptr().cast(),
+                    (aw * 4) as i32,
+                )
+            };
+            if !alt.is_null() {
+                // SAFETY: both `surface` and `alt` are live SDL surfaces on the main thread.
+                unsafe {
+                    let _ = SDL_AddSurfaceAlternateImage(surface, alt);
+                }
+            }
+            alt
+        } else {
+            std::ptr::null_mut()
+        };
+        // SAFETY: `surface` (and any alternate image) is live and backed by slices until destroyed below.
         let cursor = unsafe { SDL_CreateColorCursor(surface, x as i32, y as i32) };
-        // SAFETY: `surface` was created above and is no longer needed after cursor creation.
-        unsafe { SDL_DestroySurface(surface) };
+        // SAFETY: destroy `surface` before `alt_surface` and before `pixels`/`alt_copy` drop.
+        unsafe {
+            SDL_DestroySurface(surface);
+            if !alt_surface.is_null() {
+                SDL_DestroySurface(alt_surface);
+            }
+        }
         if cursor.is_null() {
             return Err(crate::sdl::error());
         }
@@ -294,7 +327,14 @@ fn remake_os_with(
 ) -> Result<(), String> {
     let target @ (w, h, x, y) = sprite.size_at(factor);
     let mut pixels = scale(&sprite.source, w, h);
-    let cursor = ops.create_cursor(pixels.as_mut(), w, h, x, y)?;
+    let hidpi = os_cursor_in_points().then(|| {
+        (
+            sprite.source.as_raw().as_slice(),
+            sprite.source.width(),
+            sprite.source.height(),
+        )
+    });
+    let cursor = ops.create_cursor(pixels.as_mut(), w, h, x, y, hidpi)?;
     let old = std::mem::replace(&mut sprite.cursor, cursor);
     sprite.made = target;
     sprite.failed_target = None;
@@ -1080,6 +1120,7 @@ mod tests {
             h: u32,
             x: u32,
             y: u32,
+            _hidpi: Option<(&[u8], u32, u32)>,
         ) -> Result<*mut SDL_Cursor, String> {
             if self.fail {
                 self.log.push(Op::Create { w, h, x, y, ptr: 0 });

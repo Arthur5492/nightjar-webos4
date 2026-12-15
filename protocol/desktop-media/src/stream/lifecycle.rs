@@ -405,6 +405,7 @@ impl Streaming {
             audio_status: ([0; 16], Instant::now() - Duration::from_secs(1)),
             controller_mouse_active: false,
             controller_mouse_next_tick: None,
+            session_locked: false,
             guide_menu: false,
             guide_waiting: false,
             host_audio: Default::default(),

@@ -245,12 +245,13 @@ pub struct VideoDecoder {
     /// picture on (DMA-BUF export, Vulkan map, copy to memory), summed up in the log when it
     /// closes after a stream's worth of pictures. Linux only.
     #[cfg(target_os = "linux")]
-    pub(super) stages: Option<Box<Stages<3>>>,
+    pub(super) stages: Option<Box<Stages<4>>>,
 }
 
-/// The stages of `VideoDecoder::stages`.
+/// The stages of `VideoDecoder::stages` (`sync` isolates synchronous `vaSyncSurface` GPU-decode wait
+/// from DMA-BUF export/mapping in `hand-off`).
 #[cfg(target_os = "linux")]
-pub(super) const DECODE_STAGES: [&str; 3] = ["send", "receive", "hand-off"];
+pub(super) const DECODE_STAGES: [&str; 4] = ["send", "receive", "sync", "hand-off"];
 
 // An AVCodecContext moves between threads but is only accessed by its decoder thread.
 unsafe impl Send for VideoDecoder {}
@@ -869,7 +870,7 @@ impl Drop for VideoDecoder {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some(summary) = self.stages.as_ref().and_then(|stages| stage_summary(stages)) {
-            eprintln!("nightjar: {} decode stages {summary} (CPU time)", self.name);
+            eprintln!("nightjar: {} decode stages {summary} (wall time; sync waits for GPU decode)", self.name);
         }
         unsafe {
             avcodec_free_context(&mut self.context);

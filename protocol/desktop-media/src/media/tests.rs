@@ -541,16 +541,16 @@ fn decode_stages_bill_no_poll_to_a_picture_and_drop_a_failed_one() {
     let mut stages = Stages::new(DECODE_STAGES);
     let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(50)).unwrap();
     // Polls that find no picture (EAGAIN) and a failed hand-off add nothing to the next picture.
-    time_receive(&mut stages, &Received::None, long_ago, None);
+    time_receive(&mut stages, &Received::None, long_ago, None, None);
     stages.add(0, long_ago);
-    time_receive(&mut stages, &Received::Error, long_ago, Some(long_ago));
+    time_receive(&mut stages, &Received::Error, long_ago, Some(long_ago), None);
     assert_eq!(stages.frames(), 0, "a failed picture is not kept");
     let now = std::time::Instant::now();
     let frame = Frame::new(NonNull::new(unsafe { av_frame_alloc() }).unwrap());
-    time_receive(&mut stages, &Received::Frame(frame), now, Some(now));
+    time_receive(&mut stages, &Received::Frame(frame), now, Some(now), Some(now));
     assert_eq!(stages.frames(), 1);
     let summary = stages.summary().unwrap();
-    assert!(summary.contains("send 0.00/0.00, receive 0.00/0.00"), "{summary}");
+    assert!(summary.contains("send 0.00/0.00, receive 0.00/0.00, sync 0.00/0.00"), "{summary}");
 }
 
 #[cfg(target_os = "linux")]
@@ -563,7 +563,7 @@ fn decode_stages_are_summed_up_for_a_stream_not_a_probe() {
         stages.commit();
     }
     let summary = stage_summary(&stages).unwrap();
-    assert!(summary.ends_with("send 0.00/0.00, receive 0.00/0.00, hand-off 0.00/0.00"), "{summary}");
+    assert!(summary.ends_with("send 0.00/0.00, receive 0.00/0.00, sync 0.00/0.00, hand-off 0.00/0.00"), "{summary}");
     let software = VideoDecoder::open(Codec::H264, Hardware::None, 1, false).unwrap();
     assert!(software.stages.is_none(), "software decoding is not timed");
 }

@@ -402,16 +402,22 @@ impl VideoDecoder {
         #[cfg(target_os = "linux")]
         let started = std::time::Instant::now();
         let mut decoded = None;
-        let received = self.receive_picture(&mut decoded);
+        let mut synced = None;
+        let received = self.receive_picture(&mut decoded, &mut synced);
         #[cfg(target_os = "linux")]
         if let Some(stages) = self.stages.as_mut() {
-            time_receive(stages, &received, started, decoded);
+            time_receive(stages, &received, started, decoded, synced);
         }
         received
     }
 
-    /// `receive`, setting `decoded` once FFmpeg has handed over a picture.
-    fn receive_picture(&mut self, decoded: &mut Option<std::time::Instant>) -> Received {
+    /// `receive`, setting `decoded` once FFmpeg has handed over a picture and `synced` once a
+    /// synchronous GPU-decode barrier (`vaSyncSurface`) completes.
+    fn receive_picture(
+        &mut self,
+        decoded: &mut Option<std::time::Instant>,
+        synced: &mut Option<std::time::Instant>,
+    ) -> Received {
         // The rav1d floor (AV1 software rung, no FFmpeg decoder): the same seam, its receive.
         if let Some(sw) = &mut self.sw {
             let received = sw.receive();
@@ -453,8 +459,13 @@ impl VideoDecoder {
                 // Linux and macOS (unix): export VAAPI surface as DMA-BUF when OpenGL import is active.
                 #[cfg(unix)]
                 if let Some(decline) = self.dmabuf.as_ref().filter(|d| !d.load(std::sync::atomic::Ordering::Relaxed)) {
-                    match crate::dmabuf::export(raw.as_ptr(), decline) {
-                        Ok(export) => {
+                    #[cfg(target_os = "linux")]
+                    let exported = crate::dmabuf::export_timed(raw.as_ptr(), decline);
+                    #[cfg(not(target_os = "linux"))]
+                    let exported = crate::dmabuf::export(raw.as_ptr(), decline).map(|e| (e, std::time::Instant::now()));
+                    match exported {
+                        Ok((export, synced_at)) => {
+                            *synced = Some(synced_at);
                             frame.dmabuf = Some(Box::new(export));
                             return Received::Frame(frame);
                         }
@@ -581,14 +592,26 @@ pub(super) fn copy_or_drop_map<M>(map: &mut Option<M>, fallback: &mut Option<Str
 }
 
 /// Times a `receive` that `started` and got `received`, FFmpeg handing over its picture at
-/// `decoded`: a picture adds FFmpeg's receive and the hand-off, a poll that finds none (EAGAIN)
-/// adds nothing to the next picture, and a failed receive or hand-off drops the picture's stages.
+/// `decoded` and any synchronous GPU-decode wait (`vaSyncSurface`) finishing at `synced`:
+/// a picture adds FFmpeg's receive, GPU sync wait, and the remaining hand-off; a poll that finds
+/// none (EAGAIN) adds nothing to the next picture, and a failed receive or hand-off drops it.
 #[cfg(target_os = "linux")]
-pub(super) fn time_receive(stages: &mut Stages<3>, received: &Received, started: std::time::Instant, decoded: Option<std::time::Instant>) {
+pub(super) fn time_receive(
+    stages: &mut Stages<4>,
+    received: &Received,
+    started: std::time::Instant,
+    decoded: Option<std::time::Instant>,
+    synced: Option<std::time::Instant>,
+) {
     match (received, decoded) {
         (Received::Frame(_), Some(at)) => {
             stages.add_between(1, started, at);
-            stages.add(2, at);
+            if let Some(sync_at) = synced {
+                stages.add_between(2, at, sync_at);
+                stages.add(3, sync_at);
+            } else {
+                stages.add(3, at);
+            }
             stages.commit();
         }
         (Received::None, _) => {}
@@ -598,6 +621,6 @@ pub(super) fn time_receive(stages: &mut Stages<3>, received: &Received, started:
 
 /// The decode stages' summary once they cover a stream's worth of pictures, not a probe's.
 #[cfg(target_os = "linux")]
-pub(super) fn stage_summary(stages: &Stages<3>) -> Option<String> {
+pub(super) fn stage_summary(stages: &Stages<4>) -> Option<String> {
     (stages.frames() >= crate::stream::stage_times::SUMMARY_FRAMES).then(|| stages.summary()).flatten()
 }
