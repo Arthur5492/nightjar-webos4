@@ -141,7 +141,7 @@ pub fn remake_renderer(window: *mut SDL_Window, linear: bool, kind: &str, patien
         }
         if !made.is_null() {
             // SAFETY: the renderer just made, nothing on it.
-            unsafe { destroy_renderer(made) };
+            let _ = unsafe { destroy_renderer(made) };
         }
         // SAFETY: on the main thread. A window that stops answering for 5 s is "not responding".
         unsafe {
@@ -168,15 +168,57 @@ pub fn renderer_linear(renderer: *mut SDL_Renderer) -> bool {
     space == i64::from(SDL_COLORSPACE_SRGB_LINEAR.0)
 }
 
+/// Reclaims any deferred timed-out native Vulkan decode sessions attached to `renderer`'s shared
+/// GPU device. Returns `true` when the device has no unresolved deferred decode resources and is
+/// safe to destroy.
+///
+/// # Safety
+/// `renderer` is live.
+pub unsafe fn reclaim_renderer_device(renderer: *mut SDL_Renderer) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let gpu = renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER)
+            .cast::<SDL_GPUDevice>();
+        if !gpu.is_null() {
+            // SAFETY: `renderer` is live per our caller contract, so its GPU device is live too.
+            if let Ok(sdl) =
+                unsafe { crate::stream::pyrowave_sdk::zero_copy::SdlVulkan::of_device(gpu) }
+            {
+                return crate::native_decode::reclaim_deferred_vulkan_device(sdl.device);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = renderer;
+    true
+}
+
 /// Destroys `renderer` and forgets the cached swapchain answers, so a renderer made later at the
 /// same address asks its swapchain again.
 ///
+/// Returns `true` when `renderer` was destroyed, or `false` when deferred Vulkan decode cleanup on
+/// its shared GPU device could not confirm quiescence and `renderer` was intentionally preserved so
+/// live Vulkan child handles are not orphaned under a destroyed `VkDevice`.
+///
 /// # Safety
-/// `renderer` is live and not used after this.
-pub unsafe fn destroy_renderer(renderer: *mut SDL_Renderer) {
+/// `renderer` is live and not used after this when it returns `true`.
+#[must_use]
+pub unsafe fn destroy_renderer(renderer: *mut SDL_Renderer) -> bool {
+    // Reclaim any deferred timed-out native Vulkan decode sessions attached to
+    // this renderer's shared GPU device BEFORE SDL calls `vkDestroyDevice`
+    // (Vulkan VUID-vkDestroyDevice-device-05137).
+    // SAFETY: `renderer` is live per our caller contract.
+    if !unsafe { reclaim_renderer_device(renderer) } {
+        eprintln!(
+            "nightjar sdl: deferred Vulkan decode cleanup on renderer device could not confirm \
+             quiescence; preserving renderer/VkDevice to avoid destroying live child handles"
+        );
+        return false;
+    }
     super::hdr::forget_swapchain_answers();
     // SAFETY: the caller's.
-    unsafe { SDL_DestroyRenderer(renderer) }
+    unsafe { SDL_DestroyRenderer(renderer) };
+    true
 }
 
 /// The last renderer's output decision on Linux (`make_renderer`); None on Windows.
@@ -325,7 +367,7 @@ unsafe fn hdr_output(window: *mut SDL_Window, props: SDL_PropertiesID, renderer:
             }
             // SDL reads the window's HDR state when it makes the renderer.
             if plan.rebuild {
-                crate::sdl::destroy_renderer(renderer);
+                let _ = crate::sdl::destroy_renderer(renderer);
                 set_renderer_sdr_white(window, handheld::renderer_sdr_white(gamescope, output == Output::Pq));
                 if output == Output::Pq {
                     super::gpu_present::set_pq_present(props, true);
@@ -344,7 +386,7 @@ unsafe fn hdr_output(window: *mut SDL_Window, props: SDL_PropertiesID, renderer:
             }
             // A desktop's PQ that could not be made: scRGB where it is offered, not SDR.
             if let (Err(_), Some(next)) = (decision, handheld::fallback(output, offered)) {
-                if !renderer.is_null() { crate::sdl::destroy_renderer(renderer); }
+                if !renderer.is_null() { let _ = crate::sdl::destroy_renderer(renderer); }
                 #[cfg(target_os = "linux")]
                 super::gpu_present::forget_pass_through(window);
                 set_renderer_sdr_white(window, handheld::renderer_sdr_white(gamescope, next == Output::Pq));
@@ -354,7 +396,7 @@ unsafe fn hdr_output(window: *mut SDL_Window, props: SDL_PropertiesID, renderer:
             }
         }
         if decision.is_err() {
-            if !renderer.is_null() { crate::sdl::destroy_renderer(renderer); }
+            if !renderer.is_null() { let _ = crate::sdl::destroy_renderer(renderer); }
             #[cfg(target_os = "linux")]
             super::gpu_present::forget_pass_through(window);
             renderer = std::ptr::null_mut();
@@ -443,7 +485,7 @@ pub fn create_renderer_for(window: *mut SDL_Window, gpu: bool, pyrowave: bool, v
                 }
                 let why = if renderer.is_null() { super::error() } else { format!("it draws with {:?}", renderer_name(renderer)) };
                 // SAFETY: Made above, unused.
-                if !renderer.is_null() { unsafe { crate::sdl::destroy_renderer(renderer) }; }
+                if !renderer.is_null() { let _ = unsafe { crate::sdl::destroy_renderer(renderer) }; }
                 let extensions: Vec<_> = video.names().iter().map(|name| name.to_string_lossy()).collect();
                 zero_copy::note(&format!("the GPU renderer cannot be made with the Vulkan features {:?} and the video extensions {extensions:?} ({why}), so PyroWave GPU decoding will read its planes back and Vulkan video is not used", request.features().names()));
             }

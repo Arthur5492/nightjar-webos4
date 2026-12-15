@@ -49,6 +49,7 @@ fn a_link_cannot_add_arguments_and_errors_do_not_repeat_it() {
     }
 }
 
+// Linux and macOS (POSIX/unix): construct non-UTF-8 OsString bytes via OsStringExt.
 #[cfg(unix)]
 #[test]
 fn a_link_that_is_not_text_is_refused_without_being_repeated() {

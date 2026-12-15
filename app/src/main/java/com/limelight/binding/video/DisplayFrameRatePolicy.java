@@ -14,6 +14,10 @@ import com.limelight.nvstream.jni.NightjarPolicyJni;
 
 import java.util.List;
 
+/**
+ * Display refresh-rate, Android ARR/VRR eligibility, content-rate voting, and window display-mode
+ * selection policy backed by {@link NightjarPolicyJni}.
+ */
 public final class DisplayFrameRatePolicy {
     public static boolean useAdaptiveRefreshRate(int sdk, boolean vrr, boolean arrSupported) {
         return NightjarPolicyJni.displayIntGate(0, sdk, arrSupported ? 1 : 0, 0, 0, 0, 0, vrr, 0f) == 1;

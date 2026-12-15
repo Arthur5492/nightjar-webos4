@@ -269,6 +269,7 @@ impl PlanesPass {
     /// # Safety
     /// `renderer` must be the live SDL GPU renderer of the calling thread, and `textures` live
     /// textures of its device that outlive the pass.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub unsafe fn for_vulkan(renderer: *mut SDL_Renderer, textures: [*mut SDL_GPUTexture; 2]) -> Result<Self, String> {
         // SAFETY: Caller guarantees `renderer` and `textures` are live and `textures` outlive the pass.
         unsafe {
@@ -289,11 +290,13 @@ impl PlanesPass {
     }
 
     /// The next draws read the planes `vulkan_video::Planes::copy` copied into (what `for_vulkan` bound).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn use_copy(&mut self) {
         self.sampled_active = ptr::null_mut();
     }
 
     /// Whether the pass is currently bound to draw a VA-API picture sampled in place.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn is_sampling(&self) -> bool {
         !self.sampled_active.is_null()
     }
@@ -303,6 +306,7 @@ impl PlanesPass {
     ///
     /// # Safety
     /// No in-flight GPU work may still reference the render states' textures.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub unsafe fn clear_sampled_states(&mut self) {
         self.sampled_active = ptr::null_mut();
         for (_, (state, _)) in self.sampled_states.drain() {
@@ -317,6 +321,7 @@ impl PlanesPass {
     ///
     /// # Safety
     /// As `draw_bound`, and `textures` live textures of the renderer's device that outlive the pass.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub unsafe fn draw_sampled_textures(&mut self, renderer: *mut SDL_Renderer, target: *mut SDL_Texture, textures: [*mut SDL_GPUTexture; 2], parameters: &[u32; 8]) -> Result<(), String> {
         let key = textures[0] as usize;
         // SAFETY: Caller guarantees `renderer`, `target`, and `textures` are live and outlive the pass.

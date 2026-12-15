@@ -1,3 +1,5 @@
+//! Hardware-decoded packed 4:4:4 chroma probe fixtures and readback verification.
+
 use crate::media;
 use sdl3_sys::everything::*;
 use std::ptr;

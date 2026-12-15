@@ -234,8 +234,8 @@ impl VideoTexture {
             && headroom_reusable
     }
 
-    // DMA-BUF NV12 texture import helpers (Linux V4L2/VA-API and Unix DMA-BUF imports).
-    #[cfg(unix)]
+    // Linux DMA-BUF NV12 texture import helper (V4L2, VA-API, and FFmpeg VA-API DMA-BUF imports).
+    #[cfg(target_os = "linux")]
     pub(super) fn ensure_imported_nv12(
         &mut self,
         renderer: *mut SDL_Renderer,
@@ -907,7 +907,6 @@ impl VideoTexture {
         };
         if planes_mode_mismatch(self.planes_mode, PlanesMode::SemiPlanar) {
             self.planes = None;
-            self.vulkan = None;
             self.planes_mode = None;
             self.planes_invalidated = true;
         }
@@ -1767,7 +1766,7 @@ impl VideoTexture {
         setup: nightjar_core::session::VideoSetup,
         mut source: FrameSource<'_>,
     ) -> bool {
-        // A picture whose conversion never ran is not counted.
+        // Linux and macOS/iOS (unix): drop open PyroWave stage timing if conversion never ran.
         #[cfg(unix)]
         if std::mem::take(&mut self.pyrowave_stages_open) {
             self.pyrowave_stages.reset();
@@ -1989,10 +1988,11 @@ impl VideoTexture {
         if let Some(layout) = media::PlanarLayout::of(&info) {
             return self.upload_planar(renderer, &info, layout, white_level);
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if let Some(layout) = media::PlanarLayout::of_vulkan(&info) {
             return self.upload_vulkan(renderer, source.frame(), &info, layout, white_level);
         }
+        // Linux (VAAPI/NV12/P010) and macOS/iOS (VideoToolbox/NV12/P010) HLG plane-shader route.
         #[cfg(unix)]
         if hlg_through_planes(&info, crate::sdl::renderer_is(renderer, "gpu")) {
             return self.upload_hlg(renderer, source.frame(), &info, white_level);
@@ -2106,7 +2106,7 @@ impl VideoTexture {
                 media::FRAME_NV12 | media::FRAME_P010 => {
                     self.upload_nv(renderer, &info, space, white_level)
                 }
-                #[cfg(unix)]
+                #[cfg(target_os = "linux")]
                 media::FRAME_DMABUF => {
                     self.upload_dmabuf(renderer, &mut source, &info, space, white_level)
                 }
@@ -2137,7 +2137,7 @@ impl VideoTexture {
         white_level: f32,
     ) -> bool {
         // A texture made for imports reads its chroma as red-green, uploads are luminance-alpha.
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if self.imported {
             self.destroy();
         }
@@ -2156,7 +2156,7 @@ impl VideoTexture {
     /// Imports a VAAPI picture's DMA-BUFs into the NV12 texture. When that cannot be done it says
     /// why once and maps the picture to memory instead, and the decoder maps the stream's next
     /// ones itself.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn upload_dmabuf(
         &mut self,
         renderer: *mut SDL_Renderer,
@@ -2208,6 +2208,7 @@ impl VideoTexture {
     /// Draws an HLG NV12, P010, VAAPI, or VideoToolbox picture with the plane shader
     /// (`hlg_through_planes`). Hardware surfaces are mapped to memory for this picture alone so a
     /// PQ or SDR picture after it keeps zero-copy import.
+    // Linux (VAAPI/NV12/P010) and macOS/iOS (VideoToolbox/NV12/P010) HLG plane-shader upload.
     #[cfg(unix)]
     fn upload_hlg(
         &mut self,
@@ -2250,7 +2251,7 @@ impl VideoTexture {
         self.upload_planar(renderer, &info, layout, white_level)
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(super) fn import(
         &mut self,
         renderer: *mut SDL_Renderer,

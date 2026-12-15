@@ -301,14 +301,10 @@ fn wait_for_route(
 
 pub(super) fn tells_host_wireless(
     setting: bool,
-    family: nightjar_core::http::Family,
+    host_supports_wireless_hint: bool,
     wireless: bool,
 ) -> bool {
-    core_preflight::tells_host_wireless(
-        setting,
-        family == nightjar_core::http::Family::Rubylight,
-        wireless,
-    )
+    core_preflight::tells_host_wireless(setting, host_supports_wireless_hint, wireless)
 }
 
 pub(super) fn hint_env(name: &str) -> Option<u32> {

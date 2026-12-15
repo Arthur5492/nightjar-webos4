@@ -191,7 +191,7 @@ pub(super) unsafe fn pq_renderer(window: *mut SDL_Window, props: SDL_PropertiesI
                 }
                 let why = if renderer.is_null() { super::error() } else { "the swapchain is not HDR10".to_owned() };
                 if !renderer.is_null() {
-                    crate::sdl::destroy_renderer(renderer);
+                    let _ = crate::sdl::destroy_renderer(renderer);
                 }
                 SDL_ClearProperty(window_props, PASS_THROUGH_PROPERTY.as_ptr());
                 why

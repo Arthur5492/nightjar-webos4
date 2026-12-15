@@ -396,10 +396,12 @@ impl App {
         {
             self.renderer_device()
         }
+        // Linux (Vulkan) and macOS (Metal) share SDL's GPU device for the decoder probe's plane shader.
         #[cfg(unix)]
         {
             crate::sdl::renderer_pointer(self.renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER)
         }
+        // Platforms other than Windows and Unix have no plane shader probe device.
         #[cfg(not(any(windows, unix)))]
         {
             std::ptr::null_mut()
@@ -735,6 +737,7 @@ impl App {
         // on a decoder without it; anything else that needs the renderer refuses the stream.
         self.kms_notes.clear();
         self.switch_for_stream(&settings);
+        // Linux and macOS (unix): check whether the SDL_GPU renderer is available for requested stream features.
         #[cfg(unix)]
         let packed_without_gpu = {
             // Straight to the display the GPU renderer could not be made: what needs it plays
@@ -775,6 +778,7 @@ impl App {
                 }
             }
         };
+        // Non-Unix platforms (Windows) use D3D11 directly rather than switching to SDL's GPU renderer.
         #[cfg(not(unix))]
         let packed_without_gpu = false;
         self.hdr_note = false;

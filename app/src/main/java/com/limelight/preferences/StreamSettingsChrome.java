@@ -29,7 +29,7 @@ import com.limelight.ui.AppTheme;
 import com.limelight.ui.GlassForm;
 import com.limelight.ui.GlassHost;
 import com.limelight.ui.NavigationDialogBuilder;
-import com.limelight.ui.NightSkyView;
+import com.limelight.ui.StageView;
 import com.limelight.ui.ShellBar;
 import com.limelight.ui.VideoScaling;
 import com.limelight.utils.ProblemReport;
@@ -82,10 +82,7 @@ final class StreamSettingsChrome {
             ((ViewGroup) activity.findViewById(R.id.settings_bottom_row)).addView(search, params);
             activity.findViewById(R.id.settings_chrome).setVisibility(View.GONE);
         }
-        NightSkyView sky = activity.findViewById(R.id.settings_sky);
-        // A rail and a pane fill the screen: the moon would stand behind the rows' text. A phone's stands over its title.
-        if (form != GlassForm.PHONE) sky.setMoonShown(false);
-        sky.setMoonAtEnd();
+        StageView sky = activity.findViewById(R.id.settings_sky);
         host.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if (r - l != or - ol || b - t != ob - ot) host.setAmbient(sky.bake(r - l, b - t), false, 0);
         });
@@ -99,7 +96,6 @@ final class StreamSettingsChrome {
         android.content.res.Resources res = activity.fullSizeContext().getResources();
         float density = res.getDisplayMetrics().density;
         GlassForm form = chrome != null ? chrome.form() : GlassForm.of(activity);
-        ((NightSkyView) activity.findViewById(R.id.settings_sky)).setSafeTop(top);
         View frame = activity.findViewById(R.id.settings_frame);
         if (form == GlassForm.PHONE) {
             frame.setPadding(left, top + Math.round(24 * density), right, 0);

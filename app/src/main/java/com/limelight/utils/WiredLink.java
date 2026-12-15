@@ -106,12 +106,12 @@ public final class WiredLink {
 
     /**
      * Whether to send the wireless-route hint: the setting is on, the route is Wi-Fi or cellular
-     * and the host says it is Rubylight, the only host that reads it.
+     * and the host supports the wireless-route RTSP hint.
      */
     public static boolean tellsHostWireless(boolean setting,
-                                            com.limelight.nvstream.http.HostCapabilities.Family family,
+                                            boolean hostSupportsWirelessHint,
                                             boolean wireless) {
-        return setting && wireless && family == com.limelight.nvstream.http.HostCapabilities.Family.RUBYLIGHT;
+        return setting && wireless && hostSupportsWirelessHint;
     }
 
     /** Both hints toward {@code host} from one name lookup and one route list. */

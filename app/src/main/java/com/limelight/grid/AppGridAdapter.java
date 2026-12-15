@@ -34,6 +34,10 @@ import java.text.Normalizer;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+/**
+ * Grid adapter rendering a host's app library with search filtering, hidden-app toggling,
+ * sorting, playtime metadata, and cached box-art loading.
+ */
 @SuppressWarnings("unchecked")
 public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     private static final int ART_WIDTH_PX = 300;

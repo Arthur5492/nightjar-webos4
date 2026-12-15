@@ -24,6 +24,10 @@ import com.limelight.utils.UiHelper;
 import java.util.Locale;
 
 // Based on a Stack Overflow example: http://stackoverflow.com/questions/1974193/slider-on-my-preferencescreen
+/**
+ * Numeric slider {@link DialogPreference} supporting linear or logarithmic scales, preset chips,
+ * D-pad stepping, and throttled haptic ticks.
+ */
 public class SeekBarPreference extends DialogPreference
 {
     private static final String ANDROID_SCHEMA_URL = "http://schemas.android.com/apk/res/android";

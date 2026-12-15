@@ -149,6 +149,7 @@ impl Drop for Guard {
     }
 }
 
+// Linux and macOS (POSIX/unix): stderr pipe and dup2 redirection backend.
 #[cfg(unix)]
 mod sys {
     use std::io;

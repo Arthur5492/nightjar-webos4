@@ -271,6 +271,7 @@ fn a_setup_that_ends_at_once_with_a_failure_keeps_nightjar_open() {
     // A real program that refuses the setup's arguments.
     #[cfg(windows)]
     std::fs::copy(std::env::var_os("SystemRoot").map(PathBuf::from).unwrap().join("System32\\where.exe"), &part).unwrap();
+    // POSIX (Linux and macOS): executable shell script that exits immediately with status 3.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -340,6 +341,7 @@ fn the_replacement_is_whole_and_runnable_or_not_at_all() {
     let dir = folder("replace");
     let target = dir.join("Nightjar.AppImage");
     std::fs::write(&target, b"old").unwrap();
+    // POSIX (Linux and macOS): set non-default executable mode bits to verify preservation.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -352,6 +354,7 @@ fn the_replacement_is_whole_and_runnable_or_not_at_all() {
     replace_file(&part, &target).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"new");
     assert!(!part.exists());
+    // POSIX (Linux and macOS): verify replacement preserved target's 0o750 mode bits.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

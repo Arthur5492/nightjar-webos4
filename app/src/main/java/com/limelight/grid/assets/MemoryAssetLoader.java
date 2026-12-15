@@ -7,6 +7,10 @@ import com.limelight.LimeLog;
 import java.lang.ref.SoftReference;
 import java.util.concurrent.ConcurrentHashMap;
 
+/**
+ * In-memory {@link LruCache} with soft-reference eviction backing for decoded app box-art
+ * bitmaps and memory-pressure trimming.
+ */
 public class MemoryAssetLoader {
     // Covers decode at 300x450, an eighth larger than the old 300x400, so the budget is an eighth larger too.
     private static final int maxMemory = (int) (Runtime.getRuntime().maxMemory() / 1024);

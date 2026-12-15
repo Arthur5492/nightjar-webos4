@@ -251,6 +251,7 @@ fn identity_store_protects_corrupt_files_and_imports_legacy_credentials() {
     assert_eq!(loaded.unique_id, "0123456789abcdef");
     assert_eq!(loaded.certificate_der, legacy.certificate_der());
     assert!(loaded.persisted);
+    // POSIX/Unix (Linux, Android, macOS, iOS): verify persisted identity.json has 0o600 mode bits.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

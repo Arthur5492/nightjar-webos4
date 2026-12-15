@@ -1,3 +1,5 @@
+//! Desktop microphone capture, DSP/echo-cancellation integration, and Opus encoding.
+
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
@@ -71,6 +73,7 @@ impl Encoder {
     /// echo canceller); the PC's decoder runs at 48 kHz whatever rate the packets were made at.
     fn new(rate: i32) -> Result<Self, String> {
         let mut error = 0;
+        // SAFETY: `&mut error` is a valid writable out-pointer for the duration of the FFI call.
         let raw = unsafe { opus_encoder_create(rate, 1, 2048, &mut error) };
         let encoder = NonNull::new(raw)
             .map(Self)
@@ -81,6 +84,8 @@ impl Encoder {
             (OPUS_SET_INBAND_FEC, 1),
             (OPUS_SET_PACKET_LOSS_PERC, PACKET_LOSS_PERCENT),
         ] {
+            // SAFETY: `encoder.0` is a live `OpusEncoder` and every `OPUS_SET_*` request takes a
+            // single `i32` (`opus_int32`) variadic argument matching libopus's ABI.
             let result = unsafe { opus_encoder_ctl(encoder.0.as_ptr(), request, value) };
             if result != 0 {
                 return Err(format!("Microphone encoder setting {request} failed ({result})."));
@@ -91,6 +96,8 @@ impl Encoder {
 
     fn encode(&mut self, samples: &[f32]) -> Result<EncodedPacket, String> {
         let mut bytes = [0u8; 1275];
+        // SAFETY: `self.0` is a live mono `OpusEncoder`; `samples` and `bytes` are valid buffers
+        // for their passed lengths.
         let length = unsafe {
             opus_encode_float(
                 self.0.as_ptr(),
@@ -110,6 +117,7 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
+        // SAFETY: `self.0` was allocated by `opus_encoder_create` and is freed once on drop.
         unsafe { opus_encoder_destroy(self.0.as_ptr()) };
     }
 }
@@ -161,6 +169,7 @@ unsafe extern "C" fn record(userdata: *mut c_void, stream: *mut SDL_AudioStream,
     let bytes = std::mem::size_of_val(&samples) as i32;
     // SAFETY: `stream` is the live SDL audio stream passed to this callback.
     while unsafe { SDL_GetAudioStreamAvailable(stream) } >= bytes {
+        // SAFETY: `stream` is live and `samples` is a writable buffer of `bytes` bytes.
         let result = if unsafe { SDL_GetAudioStreamData(stream, samples.as_mut_ptr().cast(), bytes) } != bytes
         {
             Err(format!(
@@ -1004,6 +1013,8 @@ impl Microphone {
             channels: 1,
             freq: 48000,
         };
+        // SAFETY: `spec` is valid for the call; `capture` is heap-pinned in a `Box` stored in
+        // `self._capture` and outlives `stream` because `Drop` destroys `stream` first.
         let stream = unsafe {
             SDL_OpenAudioDeviceStream(
                 device,
@@ -1022,6 +1033,7 @@ impl Microphone {
         })?;
         // Kept before resuming: Drop destroys the stream whatever happens next.
         (self.stream, self._capture) = (Some(stream), Some(capture));
+        // SAFETY: `stream` is a live non-null `SDL_AudioStream` opened above.
         if !unsafe { SDL_ResumeAudioStreamDevice(stream.as_ptr()) } {
             return Err(format!(
                 "Could not start the microphone: {}",
@@ -1035,6 +1047,8 @@ impl Microphone {
 impl Drop for Microphone {
     fn drop(&mut self) {
         if let Some(stream) = self.stream {
+            // SAFETY: `stream` is owned by `self`; destroying it drains any active `record`
+            // callback before `self._capture` is dropped.
             unsafe { SDL_DestroyAudioStream(stream.as_ptr()) };
         }
     }

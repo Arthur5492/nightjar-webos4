@@ -1,3 +1,5 @@
+//! Remote cursor shape caching, debounced hiding, and overlay sprite rendering.
+
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -89,6 +91,7 @@ impl OverlaySprite {
         if !self.texture.is_null() || self.width == 0 || self.height == 0 {
             return self.texture;
         }
+        // SAFETY: caller guarantees `renderer` is a live `SDL_Renderer` on the main thread.
         let tex = unsafe {
             SDL_CreateTexture(
                 renderer,
@@ -101,6 +104,8 @@ impl OverlaySprite {
         if tex.is_null() {
             return std::ptr::null_mut();
         }
+        // SAFETY: `tex` is a live `SDL_Texture` of `width * height` RGBA32 pixels and `self.rgba`
+        // holds `width * height * 4` bytes.
         unsafe {
             SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
             if !SDL_UpdateTexture(
@@ -203,6 +208,8 @@ impl OsOps for SdlOsOps {
         x: u32,
         y: u32,
     ) -> Result<*mut SDL_Cursor, String> {
+        // SAFETY: `pixels` holds `w * h * 4` RGBA32 bytes and outlives `surface`, which is
+        // destroyed right after `SDL_CreateColorCursor` copies its pixels.
         let surface = unsafe {
             SDL_CreateSurfaceFrom(
                 w as i32,
@@ -215,7 +222,9 @@ impl OsOps for SdlOsOps {
         if surface.is_null() {
             return Err(crate::sdl::error());
         }
+        // SAFETY: `surface` is a live `SDL_Surface` backed by `pixels` on the main SDL thread.
         let cursor = unsafe { SDL_CreateColorCursor(surface, x as i32, y as i32) };
+        // SAFETY: `surface` was created above and is no longer needed after cursor creation.
         unsafe { SDL_DestroySurface(surface) };
         if cursor.is_null() {
             return Err(crate::sdl::error());
@@ -426,9 +435,11 @@ impl Cursor {
             return self.apply_overlay(shape);
         }
         match shape {
-            CursorShape::Hide => unsafe {
-                self.hide_at = hide_due(self.hide_at, SDL_CursorVisible(), Instant::now());
-            },
+            CursorShape::Hide => {
+                // SAFETY: querying SDL cursor visibility on the main thread.
+                let visible = unsafe { SDL_CursorVisible() };
+                self.hide_at = hide_due(self.hide_at, visible, Instant::now());
+            }
             CursorShape::Default => {
                 self.default_cursor();
             }
@@ -787,6 +798,7 @@ impl Cursor {
             return true;
         }
         self.hide_at = None;
+        // SAFETY: restoring SDL's default cursor and visibility on the main thread.
         unsafe {
             SDL_SetCursor(SDL_GetDefaultCursor());
             SDL_ShowCursor();
@@ -862,6 +874,7 @@ impl Cursor {
                 self.overlay_hidden = true;
                 return true;
             }
+            // SAFETY: hiding SDL's OS cursor on the main thread.
             unsafe { SDL_HideCursor() };
         }
         false

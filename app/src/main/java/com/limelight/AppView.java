@@ -45,6 +45,10 @@ import android.widget.Toast;
 
 import org.xmlpull.v1.XmlPullParserException;
 
+/**
+ * Per-host game library activity displaying paired PC apps, search, running-game controls,
+ * and cached box art.
+ */
 public class AppView extends NightjarActivity implements AdapterFragmentCallbacks {
     final AppViewChrome viewChrome = new AppViewChrome(this);
     private final AppViewMenu viewMenu = new AppViewMenu(this);

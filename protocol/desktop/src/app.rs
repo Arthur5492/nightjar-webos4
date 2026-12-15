@@ -239,6 +239,7 @@ impl App {
         for probe in std::mem::take(&mut self.ending_probes) {
             checks_stopped &= probe.finish_until(deadline);
         }
+        checks_stopped &= stream::pyrowave_mode::settings_probe_finish_until(deadline);
         let (renderer, window) = (self.renderer, self.window);
         // A session that stops from here on (a teardown, a launch ending into a reconnect) parks no
         // decoder for the reconnect: the renderer's device is going.
@@ -264,12 +265,18 @@ impl App {
             if checks_stopped && teardowns_joined && stream::decoder_cache::clear(deadline) {
                 // SAFETY: tearing down what run() created, with nothing else using it any more.
                 unsafe {
-                    crate::sdl::destroy_renderer(renderer);
-                    SDL_DestroyWindow(window);
+                    let destroyed = crate::sdl::destroy_renderer(renderer);
+                    if destroyed {
+                        SDL_DestroyWindow(window);
+                    }
                     // A controller's Bluetooth audio, dropped with the pads above, may still be
                     // inside a write on its own HID handle.
                     nightjar_desktop_media::dualsense_bt_audio::settle(deadline.saturating_duration_since(Instant::now()));
-                    SDL_Quit();
+                    if destroyed {
+                        SDL_Quit();
+                    } else {
+                        eprintln!("nightjar: deferred Vulkan decode cleanup on the renderer's GPU device did not settle; the window and SDL stay until the process exits");
+                    }
                 }
             }
         });

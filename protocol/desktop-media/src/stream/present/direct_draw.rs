@@ -6,6 +6,7 @@ use super::*;
 impl VideoTexture {
     /// Where the plane pass draws a picture: nowhere yet while the planes can go straight into the
     /// back buffer (`draw_direct`), else the texture.
+    // Linux and macOS/iOS (unix): shared SDL_GPU deferred plane presentation target.
     #[cfg(unix)]
     pub(super) fn planes_target(&self) -> *mut SDL_Texture {
         if self.direct_planes_failed {
@@ -16,12 +17,14 @@ impl VideoTexture {
     }
 
     /// Notes a picture the plane pass drew into `target` with `parameters`.
+    // Linux and macOS/iOS (unix): record pending SDL_GPU planar draw parameters.
     #[cfg(unix)]
     pub(super) fn planes_drawn(&mut self, target: *mut SDL_Texture, parameters: [u32; 8]) {
         self.planes_pending = target.is_null().then_some(parameters);
     }
 
     /// Draws the copied planes into the texture, once per picture.
+    // Linux and macOS/iOS (unix): materialize deferred SDL_GPU planar draw into the video texture.
     #[cfg(unix)]
     pub(super) fn draw_pending_planes(
         &mut self,
@@ -41,6 +44,7 @@ impl VideoTexture {
 
     /// The deferred draw of a PyroWave picture's planes goes to its "passes" stage, once, and
     /// completes the picture's stage times (`upload_planes` leaves them open).
+    // Linux and macOS/iOS (unix): close deferred PyroWave stage timing after SDL_GPU plane draw.
     #[cfg(unix)]
     pub(super) fn passes_drawn(&mut self, step: std::time::Instant) {
         if std::mem::take(&mut self.pyrowave_stages_open) {
@@ -112,6 +116,7 @@ impl VideoTexture {
     /// converted and scaled in one pass, and returns true; false for SDL to draw `texture` (an
     /// upscaler's output, a picture that is not planes, or after a failure, which is logged once).
     /// The pass does what SDL's draw of the RGBA64F texture would: its tone map and colour scale.
+    // Linux (Vulkan) and macOS/iOS (Metal): direct SDL_GPU planar presentation into back buffer.
     #[cfg(unix)]
     pub fn draw_direct(
         &mut self,
@@ -561,6 +566,7 @@ impl VideoTexture {
 /// Frame Warp for the plane pass's draw of a picture at its own size (`draw_direct`): its shift in
 /// whole pixels, as on Windows (`draw_planes_direct`), since a fractional one would filter the
 /// codes the pass converts afterwards.
+// Linux and macOS/iOS (unix): shared Frame Warp pixel-snapping for direct SDL_GPU plane draws.
 #[cfg(unix)]
 pub(super) fn unix_direct_warp(
     warp: &super::super::frame_warp::WarpDraw,

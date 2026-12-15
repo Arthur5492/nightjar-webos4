@@ -1,3 +1,5 @@
+//! Touch and stylus/pen event tracking and Moonlight input packet translation.
+
 use std::collections::HashMap;
 
 use nightjar_core::input::{packets::touch_event, InputQueue};

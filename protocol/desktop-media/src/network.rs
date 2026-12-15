@@ -1,3 +1,5 @@
+//! Per-host route, link medium, speed, and VPN heuristics for stream network classification.
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -132,6 +134,8 @@ fn interface_toward(addr: SocketAddr) -> Option<Interface> {
     use windows::Win32::NetworkManagement::IpHelper::{GetBestInterfaceEx, GetIfEntry2, MIB_IF_ROW2};
     use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6};
     let mut index = 0u32;
+    // SAFETY: `SOCKADDR_IN`/`SOCKADDR_IN6` are POD structs zero-initialized before populating
+    // family and address fields; `GetBestInterfaceEx` inspects `sa_family` and writes `&mut index`.
     let status = unsafe {
         match addr {
             SocketAddr::V4(v4) => {
@@ -150,8 +154,10 @@ fn interface_toward(addr: SocketAddr) -> Option<Interface> {
         }
     };
     if status != 0 { return None; }
+    // SAFETY: `MIB_IF_ROW2` is a plain-old-data Win32 struct where all-zeros is valid.
     let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
     row.InterfaceIndex = index;
+    // SAFETY: `row` is initialized with `InterfaceIndex` for `GetIfEntry2` to populate.
     if unsafe { GetIfEntry2(&mut row) }.0 != 0 { return None; }
     // All ones means the adapter does not report a speed.
     let mbps = if row.ReceiveLinkSpeed == u64::MAX { 0 } else { (row.ReceiveLinkSpeed / 1_000_000).min(u32::MAX as u64) as u32 };
@@ -183,6 +189,7 @@ fn interface_of_address<'a>(local: IpAddr, addresses: impl IntoIterator<Item = (
 #[cfg(not(windows))]
 fn interface_addresses() -> Result<Vec<(String, IpAddr)>, String> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `&mut head` is a valid out-pointer populated by `getifaddrs` and freed below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err(format!("getifaddrs failed: {}", std::io::Error::last_os_error()));
     }
@@ -195,20 +202,25 @@ fn interface_addresses() -> Result<Vec<(String, IpAddr)>, String> {
         if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
             continue;
         }
+        // SAFETY: `ifa.ifa_addr` was checked non-null and stays valid until `freeifaddrs`.
         let address = match i32::from(unsafe { (*ifa.ifa_addr).sa_family }) {
             libc::AF_INET => {
+                // SAFETY: `sa_family == AF_INET`, so `ifa.ifa_addr` points to a `sockaddr_in`.
                 let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
                 IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))
             }
             libc::AF_INET6 => {
+                // SAFETY: `sa_family == AF_INET6`, so `ifa.ifa_addr` points to a `sockaddr_in6`.
                 let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
                 IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr))
             }
             _ => continue,
         };
+        // SAFETY: `ifa.ifa_name` was checked non-null and is a NUL-terminated string valid until `freeifaddrs`.
         let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
         found.push((name, address));
     }
+    // SAFETY: `head` was returned by a successful `getifaddrs` call above and is freed once.
     unsafe { libc::freeifaddrs(head) };
     Ok(found)
 }
@@ -786,7 +798,8 @@ fn told(_asks: Sender<Ask>) -> Option<Box<dyn std::any::Any>> {
 fn read() -> Result<Network, String> {
     use windows::Networking::Connectivity::{NetworkInformation, NetworkCostType};
     use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-    // Each query runs on a fresh worker; balance its WinRT apartment on every return path.
+    // SAFETY: Each `read()` call balances its own successful `RoInitialize` with a matching
+    // `RoUninitialize` before returning, including nested calls on the persistent watcher thread.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| e.to_string())?;
     let result = (|| -> windows::core::Result<Network> {
         let profile = NetworkInformation::GetInternetConnectionProfile().or_else(|_| {
@@ -810,6 +823,7 @@ fn read() -> Result<Network, String> {
             error: None,
         })
     })();
+    // SAFETY: balances the `RoInitialize` call above on the same worker thread.
     unsafe { RoUninitialize(); }
     result.map_err(|e| e.to_string())
 }

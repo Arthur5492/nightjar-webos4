@@ -1,3 +1,5 @@
+//! GPU wavelet reconstruction shader pipeline and probe for PyroWave frames.
+
 use std::ptr;
 use std::time::Instant;
 use sdl3_sys::everything::*;

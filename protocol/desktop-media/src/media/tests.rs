@@ -18,6 +18,7 @@ fn a_d3d11_444_surface_has_a_full_chroma_layout_of_its_depth() {
     #[cfg(unix)]
     assert_eq!(PlanarLayout::of(&info(FRAME_YUV444P16, 1)),
         Some(PlanarLayout { width: 64, height: 32, chroma444: true, ten_bit: true }));
+    // Non-Unix platforms (Windows) do not accept FRAME_YUV444P16 in PlanarLayout::of.
     #[cfg(not(unix))]
     assert_eq!(PlanarLayout::of(&info(FRAME_YUV444P16, 1)), None);
 }
@@ -693,7 +694,7 @@ fn each_picture_format_has_the_kind_the_presenter_draws() {
     assert_eq!(frame_kind(AV_PIX_FMT_D3D11, Some(AV_PIX_FMT_YUV444P), false), (4, 0));
     assert_eq!(frame_kind(AV_PIX_FMT_D3D11, Some(AV_PIX_FMT_Y210LE), false), (4, 0), "4:2:2 is not streamed");
     assert_eq!(frame_kind(AV_PIX_FMT_RGBA, None, false), (4, 0));
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         assert_eq!(frame_kind(AV_PIX_FMT_VULKAN, Some(AV_PIX_FMT_NV12), false), (FRAME_VULKAN, 0));
         assert_eq!(frame_kind(AV_PIX_FMT_VULKAN, Some(AV_PIX_FMT_P010LE), false), (FRAME_VULKAN, 1));

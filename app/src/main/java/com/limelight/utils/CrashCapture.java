@@ -22,6 +22,10 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 
+/**
+ * Captures uncaught Java exceptions and Android 11+ native crash exits to redacted local files
+ * and prompts the user to review or share reports on next launch.
+ */
 public final class CrashCapture implements Application.ActivityLifecycleCallbacks {
     private final Context context;
     private final File directory;

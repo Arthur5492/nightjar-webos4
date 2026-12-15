@@ -17,7 +17,7 @@ A native SteamOS Quick Access Panel plugin for [Decky Loader](https://decky.xyz/
 
 ## Build
 
-Requires Node.js 18+ and npm:
+Requires Node.js 22.18+ or 23.6+ (for `npm test`) and npm:
 
 ```bash
 cd client/decky

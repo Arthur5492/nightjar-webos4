@@ -12,9 +12,11 @@ import android.view.MotionEvent;
 import android.view.View;
 
 
-// We extend AndroidPointerIconCaptureProvider because we want to also get the
-// pointer icon hiding behavior over our stream view just in case pointer capture
-// is unavailable on this system (ex: DeX, ChromeOS)
+/**
+ * Android O+ native pointer capture provider delivering relative mouse axes on the stream view.
+ * Extends {@link AndroidPointerIconCaptureProvider} to retain pointer-icon hiding when native
+ * pointer capture is unavailable (such as DeX or ChromeOS).
+ */
 @TargetApi(Build.VERSION_CODES.O)
 public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptureProvider implements InputManager.InputDeviceListener {
     private final InputManager inputManager;

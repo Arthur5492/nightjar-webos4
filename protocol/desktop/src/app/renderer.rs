@@ -119,6 +119,7 @@ impl UnixHdrCalibrationSwapchain {
 }
 
 /// Why `rebuild_renderer` did not make the renderer asked for.
+// Linux and macOS (unix): renderer switch failure reasons shared by both platforms.
 #[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Rebuild {
@@ -129,6 +130,7 @@ pub(crate) enum Rebuild {
     Failed(String),
 }
 
+// Linux and macOS (unix): human-readable text for Rebuild errors.
 #[cfg(unix)]
 impl Rebuild {
     pub(crate) fn text(&self) -> &str {
@@ -142,6 +144,7 @@ impl Rebuild {
 impl RendererState {
     /// What a stream that asked for the GPU renderer is told when the switch was refused. Only a
     /// renderer that could not be made is remembered (`gpu_failed`); a busy device is not.
+    // Linux and macOS (unix): records GPU renderer creation failures (tested on Unix).
     #[cfg(unix)]
     pub(crate) fn rebuild_refused(&mut self, error: &Rebuild) -> String {
         if let Rebuild::Failed(why) = error {
@@ -771,12 +774,14 @@ impl App {
         }
     }
 
-    /// Makes Linux's renderer again on the same window, as the GPU renderer (`gpu`) or OpenGL, with
-    /// nothing streaming or launching on it: what the GUI made on the old one goes first and comes
-    /// back on the new one, and what run() took from the renderer is taken again. `hdr`: for an HDR
-    /// stream (`display_hdr`: a display has HDR on). When the renderer asked for cannot be made, one
-    /// of the old kind is (the GPU renderer once more without Vulkan video's options, never OpenGL in
-    /// its place), and the error says why; with none at all Nightjar ends, loudly.
+    /// Makes the Unix (Linux/macOS) renderer again on the same window, as the GPU renderer (`gpu`)
+    /// or OpenGL/Metal, with nothing streaming or launching on it: what the GUI made on the old
+    /// one goes first and comes back on the new one, and what run() took from the renderer is
+    /// taken again. `hdr`: for an HDR stream (`display_hdr`: a display has HDR on). When the
+    /// renderer asked for cannot be made, one of the old kind is (the GPU renderer once more
+    /// without Vulkan video's options, never OpenGL/Metal in its place), and the error says why;
+    /// with none at all Nightjar ends, loudly.
+    // Linux (gpu/opengl) and macOS (gpu/metal) share dynamic renderer rebuild on the live window.
     #[cfg(unix)]
     fn rebuild_renderer(&mut self, gpu: bool, hdr: bool, display_hdr: bool, vulkan_video: bool, reason: &str) -> Result<(), Rebuild> {
         // A session still stopping on this renderer's GPU device keeps it: the caller says the
@@ -796,11 +801,23 @@ impl App {
         // And for the latency benchmark's decoders, which may decode on the old device.
         self.latency_bench.finish();
         self.launcher.latency_bench = self.latency_bench.state();
+        // Reclaim any timed-out native Vulkan decode sessions parked on this renderer's device
+        // before releasing KMS calibration or GUI resources; if quiescence cannot be confirmed,
+        // keep the existing renderer intact and defer the switch.
+        // SAFETY: `self.renderer` is live on the main thread.
+        if !unsafe { crate::sdl::reclaim_renderer_device(self.renderer) } {
+            return Err(Rebuild::Busy(tr("A start that has ended is still using the graphics card, so it cannot be switched yet. The change is kept and applied when that start stops; if it does not stop, restart Nightjar.").to_owned()));
+        }
         let _ = self.teardown_kms_hdr_calibration();
         self.hdr_cal_painter.release();
         self.gui.release_renderer();
         // SAFETY: the renderer run() made, its textures freed, with no stream or launch using it.
-        unsafe { crate::sdl::destroy_renderer(self.renderer) };
+        if !unsafe { crate::sdl::destroy_renderer(self.renderer) } {
+            // The renderer was preserved; restore released GUI state so it keeps drawing.
+            self.gui.renderer_changed();
+            reset_launcher_textures(&mut self.hosts, &mut self.launcher, &self.gui.ctx);
+            return Err(Rebuild::Busy(tr("A start that has ended is still using the graphics card, so it cannot be switched yet. The change is kept and applied when that start stops; if it does not stop, restart Nightjar.").to_owned()));
+        }
         if hdr {
             sdl::set_hdr_asked(true);
         }
@@ -823,7 +840,7 @@ impl App {
             // SDL's own fallback is OpenGL: from the GPU renderer, the GPU renderer once more, plainly.
             if !made.is_null() {
                 // SAFETY: the renderer just made, nothing on it yet.
-                unsafe { crate::sdl::destroy_renderer(made) };
+                let _ = unsafe { crate::sdl::destroy_renderer(made) };
             }
             made = sdl::create_renderer_with(self.window, true, false);
             if !made.is_null() && sdl::renderer_name(made) == "gpu" {
@@ -1043,7 +1060,7 @@ impl App {
         }
         // SAFETY: the renderer run() made, its gui textures freed. No stream runs in the launcher's
         // frame, and a launch or a decoder still on the old device holds that device itself.
-        unsafe { crate::sdl::destroy_renderer(old) };
+        let _ = unsafe { crate::sdl::destroy_renderer(old) };
         // The old swap chain stays on the window, which then takes no new one, while anything
         // else holds its device (a launch's `LaunchPlan::device`, its decoder, or an ended stream):
         // Direct3D destroys it at the device's next flush. Taking `lost_devices` drops our own

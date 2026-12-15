@@ -13,6 +13,10 @@ import com.limelight.R;
 
 import java.util.ArrayList;
 
+/**
+ * Base {@link BaseAdapter} handling layout inflation, view recycling resets, and item storage
+ * shared by the PC and app grid adapters.
+ */
 public abstract class GenericGridAdapter<T> extends BaseAdapter {
     protected final Context context;
     private int layoutId;

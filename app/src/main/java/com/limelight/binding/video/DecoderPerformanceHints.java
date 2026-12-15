@@ -9,6 +9,10 @@ import com.limelight.LimeLog;
 
 import java.util.concurrent.atomic.AtomicLong;
 
+/**
+ * Android ADPF {@link PerformanceHintManager} session wrapper reporting video decode and submit
+ * thread work durations to the system scheduler.
+ */
 final class DecoderPerformanceHints implements AutoCloseable {
     /** debug.nightjar.submit_adpf: the submit thread joins the renderer's session; overrides the Debug setting (on by default). */
     static final String SUBMIT_SWITCH = "submit_adpf";

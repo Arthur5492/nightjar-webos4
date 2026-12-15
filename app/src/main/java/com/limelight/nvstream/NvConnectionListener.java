@@ -2,6 +2,10 @@ package com.limelight.nvstream;
 
 import com.limelight.nvstream.http.LaunchConfirmation;
 
+/**
+ * Callback interface receiving stream startup stages, connection lifecycle events, network
+ * roaming transitions, and host control notifications.
+ */
 public interface NvConnectionListener {
     void stageStarting(String stage);
     void stageComplete(String stage);

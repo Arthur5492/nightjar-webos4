@@ -5,7 +5,7 @@
     android:id="@+id/glass_host" android:layout_width="match_parent" android:layout_height="match_parent">
     <FrameLayout android:id="@+id/settings_content" android:layout_width="match_parent" android:layout_height="match_parent"
         android:clipChildren="false" android:clipToPadding="false">
-        <com.limelight.ui.NightSkyView android:id="@+id/settings_sky" android:layout_width="match_parent" android:layout_height="match_parent"
+        <com.limelight.ui.StageView android:id="@+id/settings_sky" android:layout_width="match_parent" android:layout_height="match_parent"
             android:importantForAccessibility="no" />
         <com.limelight.ui.ContentFrame android:layout_width="match_parent" android:layout_height="match_parent">
             <LinearLayout android:id="@+id/settings_frame"

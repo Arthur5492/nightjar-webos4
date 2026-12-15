@@ -575,10 +575,11 @@ impl Decoder {
         #[cfg(target_os = "linux")]
         eprintln!("nightjar: video path: {}, pictures {}", decoder.hardware.label(), decoder.route());
         *lock(&self.shared.decoder_name) = decoder.name.clone();
-        let from_memory = packed_from_memory(setup, mapped || matches!(decoder.hardware, Hardware::Vulkan(_)));
+        let on_gpu = mapped || matches!(decoder.hardware, Hardware::Vulkan(_));
+        let from_memory = packed_from_memory(setup, on_gpu);
         if let Some((width, height)) = from_memory {
             eprintln!("nightjar: full chroma (packed 4:4:4): each {width}x{height} picture is copied through memory and rebuilt on the GPU");
-        } else if setup.chroma_packing != 0 {
+        } else if setup.chroma_packing != 0 && on_gpu {
             eprintln!("nightjar: full chroma (packed 4:4:4): pictures are rebuilt on the GPU from its Vulkan images");
         }
         *lock(&self.shared.packed_from_memory) = from_memory;

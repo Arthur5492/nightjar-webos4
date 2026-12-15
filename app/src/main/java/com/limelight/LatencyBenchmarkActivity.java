@@ -30,6 +30,10 @@ import com.limelight.utils.LatencyBenchmarkStats;
 import com.limelight.ui.TopAppBar;
 import com.limelight.utils.UiHelper;
 
+/**
+ * On-device latency benchmark activity measuring Choreographer frame pacing, handler timer
+ * jitter, audio bursts, and video decoder timings.
+ */
 public class LatencyBenchmarkActivity extends NightjarActivity implements Choreographer.FrameCallback {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private LatencyBenchmarkStats stats = new LatencyBenchmarkStats();

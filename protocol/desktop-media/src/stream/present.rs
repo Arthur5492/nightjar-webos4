@@ -94,6 +94,7 @@ pub(super) enum PlanesMode {
     PyroWave,
     Planar,
     SemiPlanar,
+    #[cfg(any(target_os = "linux", test))]
     Vulkan,
 }
 
@@ -116,6 +117,7 @@ pub struct VideoTexture {
     /// PyroWave decoded on the GPU: converts the decoder's planes into the texture.
     #[cfg(windows)]
     planes: Option<super::d3d11::PlanesPass>,
+    // Linux (Vulkan) and macOS/iOS (Metal) share SDL_GPU planar presentation.
     #[cfg(unix)]
     planes: Option<super::planes_gpu::PlanesPass>,
     /// Active plane-pass mode (`PlanesMode`), cleared whenever `planes` is dropped.
@@ -128,18 +130,21 @@ pub struct VideoTexture {
     #[cfg(unix)]
     planes_invalidated: bool,
     /// Vulkan video pictures' planes, copied on the GPU, which `planes` draws (dropped after it).
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     vulkan: Option<crate::vulkan_video::Planes>,
     /// The current picture's planes, copied for `planes` and not yet drawn, with the parameters to
     /// draw them with: `draw_direct` draws them into the back buffer, `sdl_texture` into the
     /// texture when something reads it (an upscaler, or SDL after a failed direct draw).
+    // Linux and macOS/iOS (unix): pending SDL_GPU planar draw parameters.
     #[cfg(unix)]
     planes_pending: Option<[u32; 8]>,
     /// A PyroWave picture's stage times wait for its deferred conversion (`passes_drawn`).
+    // Linux and macOS/iOS (unix): deferred SDL_GPU PyroWave stage timing flag.
     #[cfg(unix)]
     pyrowave_stages_open: bool,
     /// Drawing the planes into the back buffer failed: they go through the texture for the rest
     /// of the stream.
+    // Linux and macOS/iOS (unix): sticky fallback from direct SDL_GPU planar draw to texture.
     #[cfg(unix)]
     direct_planes_failed: bool,
     /// This frame is video only (`VideoOnly`): the plane pass writes PQ into the window's target.
@@ -178,12 +183,14 @@ pub struct VideoTexture {
     destroy_epoch: u64,
     /// The texture's planes are imported DMA-BUFs (`crate::dmabuf`): its NV12 shader reads the
     /// chroma plane as red-green, where uploaded chroma is luminance-alpha.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     imported: bool,
+    // Linux (EGL DMA-BUF importer) and macOS/iOS (VideoToolbox texture cache slot).
     #[cfg(unix)]
     importer: Option<crate::dmabuf::Importer>,
     /// The picture whose surface the imported texture samples, kept from the decoder until the
     /// next picture replaces it.
+    // Linux (DMA-BUF VAAPI frame) and macOS/iOS (FFmpeg VideoToolbox frame).
     #[cfg(unix)]
     held: Option<media::Frame>,
     /// Retained `CVPixelBufferRef` and metadata from the direct Apple VideoToolbox decoder, kept
@@ -202,7 +209,7 @@ pub struct VideoTexture {
     #[cfg(target_os = "linux")]
     held_vaapi: Option<crate::native_decode::VaapiOutputLease>,
     /// A picture could not be imported: the stream's pictures are mapped to memory from then on.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     dmabuf_declined: bool,
     /// The pass that draws D3D11VA pictures into the back buffer, for the device it was made on.
     #[cfg(windows)]
@@ -233,6 +240,7 @@ pub struct VideoTexture {
     direct_planes_said: bool,
     /// The display does not place the stream's pictures one texel to one pixel, so they go through
     /// the video texture, which was logged.
+    // Windows (D3D11) and Unix (Linux/macOS/iOS SDL_GPU) direct plane draw scaling notice.
     #[cfg(any(windows, unix))]
     direct_planes_scaled_said: bool,
     /// The current picture came from D3D11VA, and its HDR10+ peak in nits.
@@ -281,6 +289,7 @@ impl Default for VideoTexture {
             packed: None,
             pyrowave: None,
             pyrowave_format: None,
+            // Windows (D3D11) and Unix (Linux/macOS/iOS SDL_GPU) planar presentation pass.
             #[cfg(any(windows, unix))]
             planes: None,
             // Linux and macOS (unix): plane-pass mode tracking.
@@ -289,12 +298,15 @@ impl Default for VideoTexture {
             // Linux and macOS (unix): plane-pass invalidation guard.
             #[cfg(unix)]
             planes_invalidated: false,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             vulkan: None,
+            // Linux and macOS/iOS (unix): pending SDL_GPU planar draw parameters.
             #[cfg(unix)]
             planes_pending: None,
+            // Linux and macOS/iOS (unix): deferred SDL_GPU PyroWave stage timing flag.
             #[cfg(unix)]
             pyrowave_stages_open: false,
+            // Linux and macOS/iOS (unix): sticky fallback from direct SDL_GPU planar draw.
             #[cfg(unix)]
             direct_planes_failed: false,
             #[cfg(target_os = "linux")]
@@ -320,10 +332,12 @@ impl Default for VideoTexture {
             hdr_metadata: None,
             hdr_stream: false,
             destroy_epoch: 0,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             imported: false,
+            // Linux (EGL DMA-BUF importer) and macOS/iOS (VideoToolbox texture cache slot).
             #[cfg(unix)]
             importer: None,
+            // Linux (DMA-BUF VAAPI frame) and macOS/iOS (FFmpeg VideoToolbox frame).
             #[cfg(unix)]
             held: None,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -332,7 +346,7 @@ impl Default for VideoTexture {
             held_v4l2: None,
             #[cfg(target_os = "linux")]
             held_vaapi: None,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             dmabuf_declined: false,
             #[cfg(windows)]
             direct: None,
@@ -350,6 +364,7 @@ impl Default for VideoTexture {
             direct_planes_failed: false,
             #[cfg(windows)]
             direct_planes_said: false,
+            // Windows (D3D11) and Unix (Linux/macOS/iOS SDL_GPU) direct plane draw scaling notice.
             #[cfg(any(windows, unix))]
             direct_planes_scaled_said: false,
             #[cfg(windows)]
@@ -580,6 +595,7 @@ impl VideoTexture {
         self.converted
     }
 
+    // Linux and macOS/iOS (unix): materialize pending SDL_GPU planar draws into the texture.
     #[cfg(unix)]
     pub fn sdl_texture(&mut self, renderer: *mut SDL_Renderer) -> *mut SDL_Texture {
         if let Err(error) = self.draw_pending_planes(renderer) {
@@ -591,6 +607,7 @@ impl VideoTexture {
         self.texture
     }
 
+    // Platforms other than Windows and Unix have no deferred plane pass to materialize.
     #[cfg(not(any(windows, unix)))]
     pub fn sdl_texture(&mut self, _renderer: *mut SDL_Renderer) -> *mut SDL_Texture {
         self.texture
@@ -784,6 +801,7 @@ impl VideoTexture {
         // While the pass that reads it is still there: the set goes back behind its last draw.
         #[cfg(windows)]
         self.finish_direct();
+        // Windows (D3D11) and Unix (Linux/macOS/iOS SDL_GPU) planar presentation pass.
         #[cfg(any(windows, unix))]
         {
             self.planes = None;
@@ -828,8 +846,9 @@ impl VideoTexture {
             dolby_vision_ipt_said: self.dolby_vision_ipt_said,
             logged_failure: self.logged_failure.take(),
             pyrowave_stages: stages,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             dmabuf_declined: self.dmabuf_declined,
+            // Linux and macOS/iOS (unix): keep sticky direct-plane fallback across texture resets.
             #[cfg(unix)]
             direct_planes_failed: self.direct_planes_failed,
             #[cfg(target_os = "linux")]
@@ -846,6 +865,7 @@ impl VideoTexture {
             direct_planes_failed: self.direct_planes_failed,
             #[cfg(windows)]
             direct_planes_said: self.direct_planes_said,
+            // Windows (D3D11) and Unix (Linux/macOS/iOS SDL_GPU) direct plane draw scaling notice.
             #[cfg(any(windows, unix))]
             direct_planes_scaled_said: self.direct_planes_scaled_said,
             ..Self::default()
@@ -858,6 +878,7 @@ impl VideoTexture {
 /// (`pass_format`, its parameters: a change of shape makes a new pass, whose images never held
 /// them), so the last good picture stays on screen and SDL never draws the texture the planes
 /// were never drawn into.
+// Used on Unix (Linux and macOS/iOS) and in cross-platform tests; Windows uses DirectPlanes.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn planes_after_upload(
     uploaded: bool,

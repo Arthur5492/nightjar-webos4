@@ -31,6 +31,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
+/**
+ * Manages imported Adreno/Mali Vulkan GPU driver packages, ELF/manifest validation, active
+ * selection, and crash-fallback tracking.
+ */
 public final class GpuDriverStore {
     static final long MAX_ARCHIVE_BYTES = 128L * 1024 * 1024;
     static final long MAX_UNPACKED_BYTES = 256L * 1024 * 1024;

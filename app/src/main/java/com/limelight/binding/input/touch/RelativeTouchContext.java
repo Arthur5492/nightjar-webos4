@@ -9,6 +9,10 @@ import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.input.MouseButtonPacket;
 import com.limelight.preferences.PreferenceConfiguration;
 
+/**
+ * Trackpad-style {@link TouchContext} converting finger deltas, taps, drags, and two-finger
+ * gestures into relative mouse movement, clicks, and scrolling.
+ */
 public class RelativeTouchContext implements TouchContext {
     private int lastTouchX = 0;
     private int lastTouchY = 0;

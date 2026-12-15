@@ -562,6 +562,8 @@ mod platform {
         // in `run_tray_thread` until after `GetMessageW` exits on this exact thread.
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
         if !ptr.is_null() {
+            // SAFETY: `ptr` was checked non-null and points to the live `WindowState` owned by
+            // `run_tray_thread` until after `GetMessageW` exits on this thread.
             let win_state = unsafe { &*ptr };
             let state = &win_state.shared;
             if msg == WM_TRAYICON {
@@ -573,6 +575,7 @@ mod platform {
                         return LRESULT(0);
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        // SAFETY: `hwnd` is our live tray window on the tray thread and `state` is borrowed from its `WindowState`.
                         unsafe { show_context_menu(hwnd, state) };
                         return LRESULT(0);
                     }
@@ -585,6 +588,7 @@ mod platform {
                 {
                     write_tip(&mut nid.szTip, &copy.tooltip);
                     nid.uFlags = NIF_TIP;
+                    // SAFETY: `nid` is a valid initialized `NOTIFYICONDATAW` for our live tray icon.
                     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, nid) };
                     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 }
@@ -593,24 +597,30 @@ mod platform {
                 if let Ok(mut nid_guard) = win_state.nid.try_borrow_mut()
                     && let Some(nid) = nid_guard.take()
                 {
+                    // SAFETY: `nid` is the registered `NOTIFYICONDATAW` for our live tray icon.
                     let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
                 }
+                // SAFETY: `hwnd` is our tray window being closed on its owning thread.
                 let _ = unsafe { DestroyWindow(hwnd) };
+                // SAFETY: posts `WM_QUIT` to this tray thread's message queue to exit `GetMessageW`.
                 unsafe { PostQuitMessage(0) };
                 return LRESULT(0);
             } else if state.taskbar_created != 0 && msg == state.taskbar_created {
                 if let Ok(nid_guard) = win_state.nid.try_borrow()
                     && let Some(nid) = nid_guard.as_ref()
                 {
+                    // SAFETY: `nid` is our initialized `NOTIFYICONDATAW` being re-registered after Explorer restart.
                     let _ = unsafe { Shell_NotifyIconW(NIM_ADD, nid) };
                 }
                 return LRESULT(0);
             }
         }
+        // SAFETY: forwards unhandled window messages to the default Win32 window procedure.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
+        // SAFETY: creates a Win32 popup menu handle on the tray thread, destroyed before return.
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
@@ -626,6 +636,8 @@ mod platform {
             });
         let show_w = wide_null(&copy.show);
         let quit_w = wide_null(&copy.quit);
+        // SAFETY: `menu` is a live HMENU created above, `hwnd` is the tray window on this thread,
+        // and every wide string buffer stays alive across its `AppendMenuW` call.
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, PCWSTR(show_w.as_ptr()));
             let _ = SetMenuDefaultItem(menu, CMD_SHOW as u32, 0);
@@ -758,13 +770,16 @@ mod platform {
             if tray.is_null() {
                 return Err(crate::sdl::error());
             }
+            // SAFETY: `tray` is a live non-null `SDL_Tray` created on the main thread above.
             let menu = unsafe { SDL_CreateTrayMenu(tray) };
             if menu.is_null() {
+                // SAFETY: `tray` was created above and is cleaned up on menu creation failure.
                 unsafe { SDL_DestroyTray(tray) };
                 return Err(crate::sdl::error());
             }
             let mut callbacks = Vec::with_capacity(2);
             let show_c = CString::new(copy.show.as_str()).unwrap_or_default();
+            // SAFETY: `menu` is a live `SDL_TrayMenu` and `show_c` is a NUL-terminated C string.
             let show_entry =
                 unsafe { SDL_InsertTrayEntryAt(menu, -1, show_c.as_ptr(), SDL_TRAYENTRY_BUTTON) };
             if !show_entry.is_null() {
@@ -773,6 +788,8 @@ mod platform {
                     tx: tx.clone(),
                     waker: waker.clone(),
                 }));
+                // SAFETY: `show_entry` is non-null; `ptr` is owned by `callbacks` and reclaimed
+                // only after `SDL_DestroyTray`.
                 unsafe {
                     SDL_SetTrayEntryCallback(show_entry, Some(on_entry), ptr.cast::<c_void>())
                 };
@@ -780,6 +797,7 @@ mod platform {
             }
             let wake_entry = if let Some(wake) = &copy.wake_relay {
                 let wake_c = CString::new(wake.as_str()).unwrap_or_default();
+                // SAFETY: `menu` is a live `SDL_TrayMenu` and `wake_c` is a NUL-terminated C string.
                 unsafe {
                     SDL_InsertTrayEntryAt(
                         menu,
@@ -791,10 +809,12 @@ mod platform {
             } else {
                 std::ptr::null_mut()
             };
+            // SAFETY: `menu` is a live `SDL_TrayMenu`; a null label inserts a separator entry.
             unsafe {
                 let _ = SDL_InsertTrayEntryAt(menu, -1, std::ptr::null(), SDL_TrayEntryFlags(0));
             }
             let quit_c = CString::new(copy.quit.as_str()).unwrap_or_default();
+            // SAFETY: `menu` is a live `SDL_TrayMenu` and `quit_c` is a NUL-terminated C string.
             let quit_entry =
                 unsafe { SDL_InsertTrayEntryAt(menu, -1, quit_c.as_ptr(), SDL_TRAYENTRY_BUTTON) };
             if !quit_entry.is_null() {
@@ -803,6 +823,8 @@ mod platform {
                     tx,
                     waker,
                 }));
+                // SAFETY: `quit_entry` is non-null; `ptr` is owned by `callbacks` and reclaimed
+                // only after `SDL_DestroyTray`.
                 unsafe {
                     SDL_SetTrayEntryCallback(quit_entry, Some(on_entry), ptr.cast::<c_void>())
                 };

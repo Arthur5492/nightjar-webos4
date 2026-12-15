@@ -40,6 +40,10 @@ import java.net.UnknownHostException;
 import java.security.cert.CertificateEncodingException;
 import java.util.List;
 
+/**
+ * Static helpers for resolving host addresses and web UI URLs, building game launch or shortcut
+ * intents, and quitting running host applications.
+ */
 public class ServerHelper {
     public static final String CONNECTION_TEST_SERVER = "android.conntest.moonlight-stream.org";
 

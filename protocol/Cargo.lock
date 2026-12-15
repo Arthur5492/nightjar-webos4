@@ -1717,7 +1717,6 @@ dependencies = [
  "nightjar-desktop-media",
  "nightjar-desktop-ui",
  "nightjar-policy",
- "objc2",
  "objc2-app-kit",
  "rubylight-protocol",
  "rubylight-traverse",
@@ -1787,7 +1786,6 @@ dependencies = [
  "nightjar-policy",
  "rubylight-native-api",
  "rubylight-protocol",
- "serde",
  "serde_json",
 ]
 
@@ -1827,7 +1825,6 @@ dependencies = [
  "nightjar-policy",
  "rubylight-native-api",
  "rubylight-protocol",
- "serde",
  "serde_json",
 ]
 

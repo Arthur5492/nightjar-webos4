@@ -14,6 +14,10 @@ import android.window.OnBackInvokedDispatcher;
 
 import com.limelight.utils.SpinnerDialog;
 
+/**
+ * In-app {@link WebView} activity for help documentation pages with predictive back navigation
+ * and external browser fallback.
+ */
 public class HelpActivity extends NightjarActivity {
 
     private SpinnerDialog loadingDialog;

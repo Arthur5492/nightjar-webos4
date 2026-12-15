@@ -568,6 +568,7 @@ pub fn replace_file(part: &Path, target: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(part);
         return Err(format!("{}: {e}", target.display()));
     }
+    // POSIX (Linux and macOS): fsync parent directory so the atomic rename is durable on disk.
     #[cfg(unix)]
     if let Some(dir) = target.parent() {
         // The rename reaches the disk; the new file itself already has (download).
@@ -576,6 +577,7 @@ pub fn replace_file(part: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// POSIX (Linux and macOS): preserve target executable mode bits on the replacement binary.
 #[cfg(unix)]
 fn make_runnable_like(part: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -583,6 +585,7 @@ fn make_runnable_like(part: &Path, target: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(part, std::fs::Permissions::from_mode(mode))
 }
 
+// Non-Unix platforms (Windows) have no POSIX mode bits; just verify the target exists.
 #[cfg(not(unix))]
 fn make_runnable_like(_: &Path, target: &Path) -> std::io::Result<()> {
     std::fs::metadata(target).map(drop)

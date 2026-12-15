@@ -30,7 +30,8 @@ pub fn os_reduces_motion() -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn os_reduces_motion() -> bool {
-    // AppKit exposes this display preference without asking for accessibility control.
+    // SAFETY: `NSWorkspace::sharedWorkspace()` returns the shared AppKit singleton and
+    // `accessibilityDisplayShouldReduceMotion` is a read-only display preference query.
     unsafe { objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() }
 }
 
@@ -136,9 +137,7 @@ fn note_missing_font(lang_name: &str, install: &str) {
     }
 }
 
-/// Takes the queued missing-font notice, once. The launcher shows it as a toast when it
-/// drains it (the drain call site is the app worker's to add).
-#[allow(dead_code)]
+/// Takes the queued missing-font notice, once, so the launcher can show it as a toast.
 pub fn take_missing_font_notice() -> Option<String> {
     MISSING_FONT_NOTICE.lock().ok().and_then(|mut slot| slot.take())
 }

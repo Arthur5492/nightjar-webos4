@@ -1098,7 +1098,7 @@ fn a_lost_renderer_is_made_again_on_the_same_window_in_its_colorspace() {
             assert!(!old.is_null(), "{}", sdl::error());
             let kind = sdl::renderer_name(old);
             assert_eq!(kind, "direct3d11");
-            sdl::destroy_renderer(old);
+            assert!(sdl::destroy_renderer(old));
             let made = sdl::remake_renderer(window, linear, &kind, Duration::from_secs(2));
             assert!(!made.is_null(), "{}", sdl::error());
             assert_eq!(sdl::renderer_name(made), kind);
@@ -1119,7 +1119,7 @@ fn a_lost_renderer_is_made_again_on_the_same_window_in_its_colorspace() {
                 !sdl::renderer_pointer(made, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER).is_null(),
                 "a device to decode on"
             );
-            sdl::destroy_renderer(made);
+            assert!(sdl::destroy_renderer(made));
         }
         // A device still held elsewhere (a launch's, its decoder's) keeps the old swap chain on the
         // window until that device is flushed; without the flush SDL fell to "direct3d" here.
@@ -1129,7 +1129,7 @@ fn a_lost_renderer_is_made_again_on_the_same_window_in_its_colorspace() {
             old,
             SDL_PROP_RENDERER_D3D11_DEVICE_POINTER,
         ));
-        sdl::destroy_renderer(old);
+        assert!(sdl::destroy_renderer(old));
         held.flush_released();
         // No patience: the first try is kept, whatever it is.
         let made = sdl::remake_renderer(window, false, "direct3d11", Duration::ZERO);
@@ -1139,7 +1139,7 @@ fn a_lost_renderer_is_made_again_on_the_same_window_in_its_colorspace() {
             "direct3d11",
             "the held device's swap chain left the window"
         );
-        sdl::destroy_renderer(made);
+        assert!(sdl::destroy_renderer(made));
         drop(held);
         SDL_DestroyWindow(window);
         SDL_Quit();
@@ -1413,6 +1413,7 @@ fn macos_relaunch_detects_app_bundle_and_bounds_wait() {
 
 /// A device still in use is not a renderer failure: only the stream that asked is refused, and the
 /// GPU renderer stays on offer for the next one.
+// Linux and macOS (unix): RendererState::rebuild_refused and Rebuild are compiled on Unix.
 #[test]
 #[cfg(unix)]
 fn a_busy_switch_does_not_mark_the_gpu_renderer_failed() {

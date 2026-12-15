@@ -1,3 +1,5 @@
+//! Gamepad-emulated mouse cursor and controller touchpad pointer/scrolling translation.
+
 use std::time::{Duration, Instant};
 
 use nightjar_core::input::{packets::{button, mouse_button}, InputQueue};

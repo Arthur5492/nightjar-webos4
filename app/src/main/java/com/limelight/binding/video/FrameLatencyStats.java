@@ -8,6 +8,10 @@ import java.io.Writer;
 import java.util.ArrayList;
 import java.util.Locale;
 
+/**
+ * Sliding-window per-frame video latency tracker computing queue, decode, display-wait, host,
+ * and presentation percentiles, FPS rates, and live CSV traces.
+ */
 class FrameLatencyStats {
     static final int WINDOW_SIZE = 600;
     // Cover the five-second callback timeout at the maximum 1000 FPS stream rate.

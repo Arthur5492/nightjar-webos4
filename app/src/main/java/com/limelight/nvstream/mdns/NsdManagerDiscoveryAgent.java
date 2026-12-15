@@ -21,6 +21,10 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
+/**
+ * Android 14+ {@link MdnsDiscoveryAgent} using platform {@link NsdManager} service-info callbacks
+ * and default-network tracking to discover hosts.
+ */
 @TargetApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 public class NsdManagerDiscoveryAgent extends MdnsDiscoveryAgent {
     private static final String SERVICE_TYPE = "_nvstream._tcp";

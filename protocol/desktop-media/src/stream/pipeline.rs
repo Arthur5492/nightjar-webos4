@@ -31,6 +31,7 @@ mod d3d12_direct;
 mod ffmpeg;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod macos_vt_direct;
+mod native_common;
 mod shared;
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod vk_direct;

@@ -19,6 +19,10 @@ import java.util.ArrayList;
 import java.util.Locale;
 import java.util.Map;
 
+/**
+ * Formats compact, micro, statistics, and debug performance-overlay text, stream health badges,
+ * and host hardware metrics for display over a stream.
+ */
 public final class PerformanceOverlay {
     /** One line: rendered FPS, network round trip and frame loss behind a health dot. The default. */
     public static final String MODE_COMPACT = "compact";

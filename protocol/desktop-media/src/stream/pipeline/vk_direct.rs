@@ -26,26 +26,27 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use nightjar_core::sdp::COLOR_RANGE_FULL;
 use nightjar_core::session::{self, DecodeStatus, VideoSetup};
 use nightjar_core::video::{Frame, FrameType};
 #[cfg(target_os = "linux")]
 use sdl3_sys::everything::*;
 
-use super::{Decoded, Shared, lock};
+use super::native_common::{
+    AllCodecParsers, Parsed, arm_stall_since, check_stall, codec_label, confirmed_delta,
+    finish_rebuild, frame_pts, meta_color_range, meta_color_space, meta_color_trc,
+    native_codec_of, parsed_coded_size, parsed_display_size, parsed_is_keyframe, parsed_sei,
+    parsed_transfer_characteristics, record_decode_window, visible_crop,
+};
+use super::{Decoded, Shared};
 use crate::media::{Picture, VkMeta};
 use crate::native_decode::vk_decode::{
     DecodedPicture, Session as H264Session, SharedDevice, VkDecodeError,
 };
 use crate::native_decode::vk_decode_av1::{Session as Av1Session, VkAv1DecodeError};
 use crate::native_decode::vk_decode_hevc::{Session as HevcSession, VkHevcDecodeError};
-use crate::native_decode::{Av1FrameType, Av1Parser, Codec, HevcParser, Parser};
+use crate::native_decode::Codec;
 #[cfg(target_os = "linux")]
 use crate::stream::pyrowave_sdk::zero_copy::{self, SdlVulkan};
-
-/// Maximum time without any decoded output while frames are being submitted before declaring
-/// the native session stalled and falling back to FFmpeg (the VT direct bound).
-const SILENT_STALL_US: u64 = 1_500_000;
 
 /// Whether the presenter can sample native Vulkan pictures: the decode session opens on
 /// the renderer's Vulkan device ([`Session::open_on_device`] on the pipeline's GPU
@@ -155,43 +156,6 @@ pub(super) fn rung_eligible(
         && presenter_ready
 }
 
-/// The stream's codec as the native parsers see it (the FFmpeg ladder's `codec_of`).
-fn native_codec_of(setup: &VideoSetup) -> Codec {
-    match super::ffmpeg::codec_of(setup) {
-        crate::media::Codec::H264 => Codec::H264,
-        crate::media::Codec::Hevc => Codec::Hevc,
-        crate::media::Codec::Av1 => Codec::Av1,
-    }
-}
-
-fn codec_label(codec: Codec) -> &'static str {
-    match codec {
-        Codec::H264 => "H.264",
-        Codec::Hevc => "HEVC",
-        Codec::Av1 => "AV1",
-    }
-}
-
-/// The Phase 1 parser behind a sole-owner move: its cros-codecs SPS/PPS cache is `Rc`, so
-/// the parser itself is not `Send`, but it is only ever touched through `&mut` by the one
-/// decoder thread that owns it — moving the whole value transfers that sole ownership.
-struct SendParser(Parser);
-
-// SAFETY: see the type doc; no `Rc` clone is ever shared across threads.
-unsafe impl Send for SendParser {}
-
-/// The HEVC parser behind the same sole-owner move.
-struct SendHevcParser(HevcParser);
-
-// SAFETY: see `SendParser`; no `Rc` clone is ever shared across threads.
-unsafe impl Send for SendHevcParser {}
-
-/// The AV1 parser behind the same sole-owner move.
-struct SendAv1Parser(Av1Parser);
-
-// SAFETY: see `SendParser`; no `Rc` clone is ever shared across threads.
-unsafe impl Send for SendAv1Parser {}
-
 /// The open native session for the stream's codec: H.264 decodes through
 /// `vk_decode`, HEVC through `vk_decode_hevc`, AV1 through `vk_decode_av1`;
 /// all hand out the same lease/picture types. Every variant is boxed: the
@@ -221,69 +185,6 @@ impl NativeSession {
                 .map_err(|error| format!("native Vulkan AV1 decode failed: {error}")),
         }
     }
-}
-
-/// Newly GPU-confirmed decodes since `applied` was last synced into the shared
-/// counter: saturating, so a restarted session's smaller count applies nothing
-/// rather than underflowing. Pure.
-fn confirmed_delta(applied: u64, confirmed: u64) -> u64 {
-    confirmed.saturating_sub(applied)
-}
-
-/// One parsed access unit, codec-shaped as its parser produced it. Variants are
-/// boxed for the same reason as `NativeSession`'s: the info types are large
-/// (`HevcPictureInfo` alone is 4.6 KiB) and only one codec is live per stream.
-enum Parsed {
-    H264(Box<crate::native_decode::PictureInfo>),
-    Hevc(Box<crate::native_decode::HevcPictureInfo>),
-    Av1(Box<crate::native_decode::Av1PictureInfo>),
-}
-
-/// Arms the stall clock at `started_us` when it is not already running: a submit that
-/// produces no picture starts/continues the clock (never restarts it), and a successful
-/// picture clears it in `submit_frame`.
-fn arm_stall_since(stall_since_us: &mut Option<u64>, started_us: u64) {
-    if stall_since_us.is_none() {
-        *stall_since_us = Some(started_us);
-    }
-}
-
-/// The parsed picture's signalled transfer characteristics, when its colour
-/// description is present: H.264/HEVC from the SPS VUI, AV1 from the sequence
-/// colour config. `VideoSetup` carries no transfer (only the negotiated format
-/// mask, `color_space` = matrix, and `color_range`), so the bitstream is the
-/// rung's only colour-transfer source — carried into each picture's `VkMeta`
-/// (`meta_color_trc`), where the presenter routes transfer 18 (HLG) to its HLG
-/// plane-shader draw.
-fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
-    match parsed {
-        Parsed::H264(info) => info
-            .params
-            .h264
-            .as_ref()
-            .and_then(|h264| h264.vui.as_ref())
-            .filter(|vui| vui.colour_description_present_flag)
-            .map(|vui| u32::from(vui.transfer_characteristics)),
-        Parsed::Hevc(info) => info
-            .params
-            .vui
-            .as_ref()
-            .filter(|vui| vui.colour_description_present_flag)
-            .map(|vui| vui.transfer_characteristics),
-        Parsed::Av1(info) => info
-            .params
-            .color_description_present_flag
-            .then_some(u32::from(info.params.transfer_characteristics)),
-    }
-}
-
-/// The `color_trc` a Vulkan picture's meta carries for its parsed transfer
-/// (mirroring the D3D12/V4L2 rungs): the signalled value — 18 for HLG, so the
-/// presenter's HLG route fires — or 0 (unspecified) when the bitstream
-/// describes no colour. Every picture carries it, including a mid-stream
-/// switch to transfer 18 after the session opened.
-fn meta_color_trc(transfer: Option<u32>) -> i32 {
-    transfer.map_or(0, |t| t as i32)
 }
 
 /// A decode attempt's failure, normalized across the codec sessions so the
@@ -406,20 +307,6 @@ fn av1_rebuild_kind(error: &VkAv1DecodeError) -> super::RebuildKind {
     }
 }
 
-/// Whether this access unit may open a fresh session: the parsed picture is a
-/// keyframe for its codec (H.264/HEVC `is_idr`, AV1 `KeyFrame`), or the host
-/// signalled the frame as IDR (`FrameType::Idr` is the only keyframe marker the
-/// host carries for any codec). A fresh session needs exactly what a keyframe
-/// carries — the new parameter sets and no reference to older pictures.
-fn parsed_is_keyframe(parsed: &Parsed, frame_type: FrameType) -> bool {
-    frame_type == FrameType::Idr
-        || match parsed {
-            Parsed::H264(info) => info.is_idr,
-            Parsed::Hevc(info) => info.is_idr,
-            Parsed::Av1(info) => info.frame.frame_type == Av1FrameType::KeyFrame,
-        }
-}
-
 /// Whether a decoded picture is presented: AV1 hidden frames (`show_frame`
 /// clear, not show-existing) decode as references but are never queued —
 /// their show-existing presentation arrives as its own picture. Every other
@@ -467,9 +354,7 @@ pub(super) struct VkDirect {
     /// the renderer has none, which refuses the rung at the first frame.
     gpu: usize,
     codec: Codec,
-    parser: SendParser,
-    hevc_parser: SendHevcParser,
-    av1_parser: SendAv1Parser,
+    parsers: AllCodecParsers,
     session: Option<NativeSession>,
     /// This session's confirmed-decode count already synced into
     /// `shared.counters.decoded` (stall accounting keys off GPU confirmation,
@@ -495,9 +380,7 @@ impl VkDirect {
             shared,
             gpu: gpu as usize,
             codec,
-            parser: SendParser(Parser::new()),
-            hevc_parser: SendHevcParser(HevcParser::new()),
-            av1_parser: SendAv1Parser(Av1Parser::new()),
+            parsers: AllCodecParsers::new(),
             session: None,
             applied_confirmed: 0,
             stall_since_us: None,
@@ -516,17 +399,10 @@ impl VkDirect {
     /// stream was never refused, so no `vk_refused` state is touched here.
     fn reset_for_rebuild(&mut self) {
         self.session = None;
-        match self.codec {
-            Codec::H264 => self.parser = SendParser(Parser::new()),
-            Codec::Hevc => self.hevc_parser = SendHevcParser(HevcParser::new()),
-            Codec::Av1 => self.av1_parser = SendAv1Parser(Av1Parser::new()),
-        }
+        self.parsers.reset(self.codec);
         self.applied_confirmed = 0;
-        self.stall_since_us = None;
-        self.said_full = false;
         self.awaiting_idr = false;
-        self.rebuilds = self.rebuilds.saturating_add(1);
-        super::bump_decoder_generation();
+        finish_rebuild(&mut self.stall_since_us, &mut self.said_full, &mut self.rebuilds);
     }
 
     /// Submits one access unit. `Err(reason)` means the native path cannot run for this
@@ -559,11 +435,7 @@ impl VkDirect {
                 self.stall_since_us = None;
             }
         }
-        if let Some(since) = self.stall_since_us
-            && now_us.saturating_sub(since) >= SILENT_STALL_US
-        {
-            return Err("native Vulkan video produced no decoded frames within 1.5 s".into());
-        }
+        check_stall(self.stall_since_us, now_us, "native Vulkan video")?;
 
         let started = session::now_us();
         // Parse -> open -> decode, retried exactly once after an in-rung rebuild
@@ -578,30 +450,7 @@ impl VkDirect {
         // below, queueing only the shown ones. H.264/HEVC carry one picture
         // per access unit, as before.
         'attempt: loop {
-            let parsed_result: Result<Vec<Parsed>, crate::native_decode::ParseError> =
-                match self.codec {
-                    Codec::H264 => self
-                        .parser
-                        .0
-                        .parse_access_unit(Codec::H264, frame.data())
-                        .map(|info| vec![Parsed::H264(Box::new(info))]),
-                    Codec::Hevc => self
-                        .hevc_parser
-                        .0
-                        .parse_access_unit(frame.data())
-                        .map(|info| vec![Parsed::Hevc(Box::new(info))]),
-                    Codec::Av1 => {
-                        self.av1_parser
-                            .0
-                            .parse_access_unit_multi(frame.data())
-                            .map(|infos| {
-                                infos
-                                    .into_iter()
-                                    .map(|info| Parsed::Av1(Box::new(info)))
-                                    .collect()
-                            })
-                    }
-                };
+            let parsed_result = self.parsers.parse_access_unit(self.codec, frame.data());
             let pictures = match parsed_result {
                 Ok(pictures) => pictures,
                 Err(error) => {
@@ -647,12 +496,10 @@ impl VkDirect {
             let mut shapes: Vec<(u32, u32, u32, u32, bool, bool)> =
                 Vec::with_capacity(pictures.len());
             for shape_parsed in &pictures {
-                let shape = match shape_parsed {
+                let (display_w, display_h) = parsed_display_size(shape_parsed);
+                let (coded_w, coded_h) = parsed_coded_size(shape_parsed);
+                let (supported_shape, ten_bit) = match shape_parsed {
                     Parsed::H264(info) => (
-                        info.params.display_width,
-                        info.params.display_height,
-                        info.params.coded_width,
-                        info.params.coded_height,
                         info.params.chroma_format_idc == 1
                             && matches!(
                                 (info.params.bit_depth_luma, info.params.bit_depth_chroma),
@@ -661,18 +508,10 @@ impl VkDirect {
                         info.params.bit_depth_luma == 10,
                     ),
                     Parsed::Hevc(info) => (
-                        info.params.display_width,
-                        info.params.display_height,
-                        info.params.coded_width,
-                        info.params.coded_height,
                         hevc_shape_supported(&info.params),
                         info.params.bit_depth_luma_minus8 == 2,
                     ),
                     Parsed::Av1(info) => (
-                        info.frame.render_width,
-                        info.frame.render_height,
-                        info.frame.frame_width,
-                        info.frame.frame_height,
                         matches!(info.params.bit_depth, 8 | 10)
                             && !info.params.mono_chrome
                             && ((info.params.chroma_subsampling_x
@@ -683,7 +522,7 @@ impl VkDirect {
                         info.params.bit_depth == 10,
                     ),
                 };
-                if !shape.4 {
+                if !supported_shape {
                     self.shared
                         .counters
                         .decode_errors
@@ -698,7 +537,7 @@ impl VkDirect {
                         _ => "native Vulkan video only decodes 8- or 10-bit 4:2:0 H.264".to_owned(),
                     });
                 }
-                shapes.push(shape);
+                shapes.push((display_w, display_h, coded_w, coded_h, supported_shape, ten_bit));
             }
             // Whether any picture of this AU was already submitted in this
             // attempt: a parameter-change rebuild below re-parses and
@@ -707,11 +546,7 @@ impl VkDirect {
             let mut submitted_any = false;
             for (parsed, shape) in pictures.iter().zip(&shapes) {
                 let (display_w, display_h, coded_w, coded_h, _supported_shape, ten_bit) = *shape;
-                let sei = match parsed {
-                    Parsed::H264(info) => info.sei,
-                    Parsed::Hevc(info) => info.sei,
-                    Parsed::Av1(info) => info.sei,
-                };
+                let sei = parsed_sei(parsed);
                 // The picture's parsed transfer rides its `VkMeta`
                 // (`meta_color_trc`): 18 for HLG, which the presenter routes
                 // to its HLG plane-shader draw — accepted on every access
@@ -805,23 +640,15 @@ impl VkDirect {
                             // submit, as the presenter waits the lease timeline
                             // itself.
                             let ready = session::now_us();
-                            let fps_millihz =
-                                self.shared.fps_millihz.load(Ordering::Relaxed).max(1);
-                            let mut timing = lock(&self.shared.decode_window);
-                            if timing.samples == 0 {
-                                timing.first_us = ready;
-                            }
-                            timing.last_us = ready;
-                            timing.samples += 1;
-                            timing.queue_us += started.saturating_sub(frame.enqueue_time_us);
-                            let budget_us = 2_000_000_000 / u64::from(fps_millihz);
-                            timing.late +=
-                                u32::from(ready.saturating_sub(frame.enqueue_time_us) >= budget_us);
-                            drop(timing);
+                            record_decode_window(
+                                &self.shared,
+                                frame.enqueue_time_us,
+                                started,
+                                ready,
+                            );
 
                             let setup = self.setup;
-                            let pts =
-                                (i64::from(frame.number) << 32) | i64::from(frame.rtp_timestamp);
+                            let pts = frame_pts(frame.number, frame.rtp_timestamp);
                             let (width, height) = (
                                 i32::try_from(display_w).unwrap_or(setup.width),
                                 i32::try_from(display_h).unwrap_or(setup.height),
@@ -830,8 +657,7 @@ impl VkDirect {
                                 i32::try_from(coded_w).unwrap_or(width),
                                 i32::try_from(coded_h).unwrap_or(height),
                             );
-                            let visible = (width < coded_width || height < coded_height)
-                                .then_some((width.max(0), height.max(0)));
+                            let visible = visible_crop(width, height, coded_width, coded_height);
                             let meta = VkMeta {
                                 width,
                                 height,
@@ -840,16 +666,8 @@ impl VkDirect {
                                 format: decoded.lease.format(),
                                 ten_bit,
                                 pts,
-                                color_space: match setup.color_space {
-                                    nightjar_core::sdp::COLORSPACE_REC_601 => 5,
-                                    nightjar_core::sdp::COLORSPACE_REC_2020 => 9,
-                                    _ => 1,
-                                },
-                                color_range: if setup.color_range == COLOR_RANGE_FULL {
-                                    2
-                                } else {
-                                    1
-                                },
+                                color_space: meta_color_space(&setup),
+                                color_range: meta_color_range(&setup),
                                 color_trc: meta_color_trc(transfer),
                                 hdr10_plus_peak: sei.hdr10_plus_peak,
                                 dolby_vision: sei.dolby_vision,
@@ -981,6 +799,7 @@ impl VkDirect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_decode::{Av1FrameType, Av1Parser, HevcParser, Parser};
 
     #[test]
     fn env_override_is_tri_state() {

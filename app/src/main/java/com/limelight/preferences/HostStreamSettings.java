@@ -223,7 +223,7 @@ public class HostStreamSettings extends NightjarActivity {
             frontendExporter.bind();
         }
         setContentView(R.layout.activity_host_stream_settings);
-        com.limelight.ui.NightSkyView.behind(this);
+        com.limelight.ui.StageView.behind(this);
         String title = mode == Mode.PROFILE ? profiles.name(profileId) : mode == Mode.GAME ? appName : computer.displayName();
         setTitle(title);
         MaterialToolbar toolbar = TopAppBar.configure(this, R.id.host_profile_toolbar, title, R.menu.host_profile);

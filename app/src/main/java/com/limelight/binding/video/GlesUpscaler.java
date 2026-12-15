@@ -29,6 +29,10 @@ import java.nio.ByteOrder;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+/**
+ * Dedicated-thread OpenGL ES video upscaler rendering decoded {@link SurfaceTexture} frames with
+ * FSR/SGSR, packed 4:4:4 unpacking, or HDR output.
+ */
 final class GlesUpscaler implements AutoCloseable, SurfaceTexture.OnFrameAvailableListener {
     private final HandlerThread thread = new HandlerThread("Video - Upscaling", Process.THREAD_PRIORITY_DISPLAY);
     private final Handler handler;

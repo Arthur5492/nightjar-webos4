@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Fence, ID3D11Texture2D};
 
 use super::pyrowave_sdk::GpuDecoder;
+// Linux (Vulkan zero-copy or CPU buffers) and macOS (MoltenVK CPU buffers) share the Unix PyroWave SDK types.
 #[cfg(unix)]
 use super::pyrowave_sdk::{zero_copy::SharedImages, GpuConfig};
 
@@ -174,6 +175,7 @@ impl Drop for Lease {
 
 /// The decoder's output sets, shared by the decoder thread (which fills a set it holds a `Lease`
 /// on) and the presenter (which reads it while it holds the picture).
+// Linux and macOS (unix): Vulkan GPU image sets on Linux, CPU readback plane buffers on both.
 #[cfg(unix)]
 pub struct Planes {
     config: GpuConfig,
@@ -181,6 +183,7 @@ pub struct Planes {
     pool: Mutex<Pool>,
 }
 
+// Linux and macOS (unix): backing storage for Unix PyroWave decoded plane sets.
 #[cfg(unix)]
 enum Store {
     /// One CPU buffer per plane, which the decoder reads the planes back into.
@@ -189,6 +192,7 @@ enum Store {
     Images(Arc<SharedImages>),
 }
 
+// Linux and macOS (unix): plane pool constructor and accessors for the Unix PyroWave SDK.
 #[cfg(unix)]
 impl Planes {
     pub fn new(gpu: &GpuDecoder) -> Arc<Self> {
@@ -230,6 +234,7 @@ impl Planes {
 }
 
 /// One plane set held by a picture.
+// Linux and macOS (unix): lease guarding one decoded PyroWave plane set until released or dropped.
 #[cfg(unix)]
 pub struct Lease {
     planes: Arc<Planes>,
@@ -237,6 +242,7 @@ pub struct Lease {
     freed: AtomicBool,
 }
 
+// Linux and macOS (unix): plane buffer access and release/handover helpers for Unix PyroWave leases.
 #[cfg(unix)]
 impl Lease {
     pub fn set(&self) -> usize {
@@ -276,6 +282,7 @@ impl Lease {
     }
 }
 
+// Linux and macOS (unix): dropping an unreleased lease returns its plane set to the pool.
 #[cfg(unix)]
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -283,6 +290,7 @@ impl Drop for Lease {
     }
 }
 
+// Linux and macOS (unix): HeldSet implementation used by Linux zero-copy handover.
 #[cfg(unix)]
 impl HeldSet for Lease {
     fn set(&self) -> usize {
@@ -301,6 +309,7 @@ impl HeldSet for Lease {
 
 /// A plane set the presenter holds while it samples it in place (Linux): it goes back to the
 /// decoder only with a reuse value signalled behind the draws that read it.
+// Non-Unix platforms (Windows) use D3D11 fences directly; keep Handover types compiled for tests.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub trait HeldSet {
     fn set(&self) -> usize;
@@ -311,6 +320,7 @@ pub trait HeldSet {
 }
 
 /// The GPU work around a set the presenter samples in place (`zero_copy::SharedImages`).
+// Non-Unix platforms (Windows) use D3D11 fences directly; keep SetGpu compiled for tests.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub trait SetGpu {
     /// Submits what the renderer has queued, so every draw recorded so far is ahead of what
@@ -325,6 +335,7 @@ pub trait SetGpu {
 
 /// The set the shown picture's planes are in, held from the picture that brought it until the
 /// next one replaces it or the presenter stops; then given back behind the last draw of it.
+// Non-Unix platforms (Windows) use D3D11 fences directly; keep Handover compiled for tests.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct Handover<L: HeldSet> {
     held: Option<L>,
@@ -338,6 +349,7 @@ impl<L: HeldSet> Default for Handover<L> {
     }
 }
 
+// Non-Unix platforms (Windows) use D3D11 fences directly; keep Handover methods compiled for tests.
 #[cfg_attr(not(unix), allow(dead_code))]
 impl<L: HeldSet> Handover<L> {
     /// The set held, if any.

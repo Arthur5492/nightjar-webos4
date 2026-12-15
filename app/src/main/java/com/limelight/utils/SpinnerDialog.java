@@ -11,6 +11,10 @@ import android.widget.LinearLayout;
 import android.content.DialogInterface;
 import android.content.DialogInterface.OnCancelListener;
 
+/**
+ * Activity-tracked modal progress spinner dialog supporting live message updates, optional
+ * cancellation callbacks, and bulk dismissal on teardown.
+ */
 public class SpinnerDialog implements Runnable,OnCancelListener {
     private final String title;
     private final String message;

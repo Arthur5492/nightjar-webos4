@@ -147,11 +147,11 @@ pub(crate) fn connect(
     let route = crate::network::route(&plan.record.address);
     let toward = route.toward;
     let network = plan.network.toward(toward);
-    let family = plan.info.capabilities.family();
-    let client_wireless = tells_host_wireless(true, family, network.wireless());
+    let supports_wireless_hint = plan.info.capabilities.supports_client_wireless_hint();
+    let client_wireless = tells_host_wireless(true, supports_wireless_hint, network.wireless());
     let routed_link_mbps = network.wired_link_mbps();
     if network.wireless() && !client_wireless {
-        eprintln!("nightjar: not telling the PC the route is wireless: the PC is not a Rubylight host");
+        eprintln!("nightjar: not telling the PC the route is wireless: the PC does not support the wireless-route hint");
     }
     eprintln!(
         "nightjar: route to the PC: {}",

@@ -1,3 +1,5 @@
+//! GPU post-processing shader passes and FSR/SGSR frame upscaling pipeline.
+
 use std::ptr;
 
 use sdl3_sys::everything::*;

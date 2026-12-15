@@ -72,6 +72,10 @@ import android.widget.TextView;
 
 import java.util.Locale;
 
+/**
+ * Primary streaming session activity coordinating video surfaces, input routing, overlays,
+ * recovery, and lifecycle helpers.
+ */
 public class Game extends Activity implements SurfaceHolder.Callback, TextureView.SurfaceTextureListener,
         OnGenericMotionListener, OnTouchListener, NvConnectionListener,
         OnSystemUiVisibilityChangeListener, GameGestures, StreamView.InputCallbacks,

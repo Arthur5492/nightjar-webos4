@@ -619,8 +619,10 @@ fn keeps_depth(info: &media::FrameInfo, ten_bit: bool) -> Result<(), String> {
 pub fn planes_drawable(renderer: *mut SDL_Renderer, ten_bit: bool) -> Result<(), String> {
     #[cfg(windows)]
     let device = crate::render_device::live_renderer_pointer(renderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
+    // Linux (Vulkan) and macOS/iOS (Metal) share SDL's GPU device for the planar shader pass.
     #[cfg(unix)]
     let device = crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER);
+    // Platforms other than Windows and Unix have no plane shader device.
     #[cfg(not(any(windows, unix)))]
     let device = std::ptr::null_mut();
     planes_drawable_device(device, ten_bit)
@@ -643,11 +645,13 @@ pub fn planes_drawable_device(device: *mut std::ffi::c_void, ten_bit: bool) -> R
         let _ = ten_bit;
         super::d3d11::PlanesPass::compiles()
     }
+    // Linux (Vulkan) and macOS/iOS (Metal) compile the SDL_GPU planar fragment shader.
     #[cfg(unix)]
     {
         // SAFETY: The renderer's live GPU device, held by the probe's caller for the whole check.
         unsafe { super::planes_gpu::PlanesPass::compiles(device.cast(), ten_bit) }
     }
+    // Platforms other than Windows and Unix have no plane shader pass.
     #[cfg(not(any(windows, unix)))]
     {
         let _ = (device, ten_bit);

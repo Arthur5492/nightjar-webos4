@@ -101,6 +101,7 @@ fn cleanup_stale_tmps(dir: &Path, target_name: &str) {
 
 /// Writes `bytes` to `path` atomically (unique temp file, `sync_all`, rename). When `private` is
 /// true, Unix permissions are restricted to `0o600`.
+// Non-Unix platforms (Windows) ignore POSIX file-mode `private` parameter.
 #[cfg_attr(not(unix), allow(unused_variables))]
 pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     use std::io::Write as _;
@@ -124,8 +125,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> 
     let written = (|| {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
+        // POSIX/Unix (Linux, Android, macOS, iOS): restrict sensitive host/identity files to owner (0600).
         #[cfg(unix)]
-        // OS intent: restrict sensitive host/identity files to owner (0600) on Unix/Android/macOS.
         if private {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
@@ -134,8 +135,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> 
             options.mode(0o644);
         }
         let mut file = options.open(&temporary)?;
+        // POSIX/Unix (Linux, Android, macOS, iOS): bypass umask so private files stay strictly 0600.
         #[cfg(unix)]
-        // OS intent: bypass umask so private files stay strictly 0600 on Unix/Android/macOS.
         if private {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(PermissionsExt::from_mode(0o600))?;

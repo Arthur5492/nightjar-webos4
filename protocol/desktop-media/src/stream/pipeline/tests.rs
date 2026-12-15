@@ -487,10 +487,11 @@ fn a_hardware_decoder_that_never_made_a_picture_gives_way_to_the_next_decoder() 
 fn packed_streams_on_linux_name_the_coded_size_their_pictures_are_copied_at() {
     // #80: 3840x2160 packed codes 3840x4320 pictures.
     let packed = VideoSetup { format: nightjar_core::sdp::VIDEO_FORMAT_AV1_MAIN10, width: 3840, height: 4320, fps: 100, chroma_packing: 2, logical_width: 3840, logical_height: 2160, color_space: 2, color_range: 0 };
+    // Linux and macOS (unix) copy packed 4:4:4 through CPU memory unless mapped on the GPU; Windows uses D3D11.
     assert_eq!(packed_from_memory(&packed, false), cfg!(unix).then_some((3840, 4320)));
     assert_eq!(packed_from_memory(&packed, true), None, "pictures mapped into Vulkan stay on the GPU");
     assert_eq!(packed_from_memory(&VideoSetup { chroma_packing: 0, height: 2160, ..packed }, false), None, "unpacked pictures are not rebuilt");
-    // A failed import after install drops the map: from then the doctor hears of memory.
+    // A failed import after install drops the map: on Unix (Linux/macOS), the doctor hears of memory.
     assert_eq!(packed_map_dropped(&packed, true, false), cfg!(unix).then_some((3840, 4320)));
     assert_eq!(packed_map_dropped(&packed, true, true), None, "still mapped");
     assert_eq!(packed_map_dropped(&packed, false, false), None, "already said at install");

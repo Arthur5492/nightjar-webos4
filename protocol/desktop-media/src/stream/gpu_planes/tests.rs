@@ -23,6 +23,7 @@ fn a_set_waits_for_the_largest_value_it_was_released_with() {
     assert_eq!(pool.acquire(), Some((0, 5)), "an unshown picture or an older value never lowers the wait");
 }
 
+// Linux and macOS (unix): tests the Unix CPU-buffer plane lease lifecycle.
 #[cfg(unix)]
 #[test]
 fn a_lease_holds_its_buffers_until_it_is_dropped_or_released() {
@@ -47,6 +48,7 @@ fn a_lease_holds_its_buffers_until_it_is_dropped_or_released() {
 
 /// A set the presenter copied out of on the GPU comes back with its reuse signal, which the
 /// next decode into it waits for; a picture dropped unshown adds no wait.
+// Linux and macOS (unix): tests Unix Lease::release_after reuse-value propagation.
 #[cfg(unix)]
 #[test]
 fn a_set_released_after_a_copy_hands_its_reuse_value_to_the_next_decode() {
@@ -191,6 +193,7 @@ fn a_set_whose_return_fails_stays_out_of_use() {
 
 /// The presenter takes a picture's set over: the picture's lease no longer frees it, and the
 /// presenter's frees it once.
+// Linux and macOS (unix): tests Unix Lease::hand_over and HeldSet ownership transfer.
 #[cfg(unix)]
 #[test]
 fn a_handed_over_lease_frees_its_set_once_through_the_new_owner() {
@@ -211,6 +214,7 @@ fn a_handed_over_lease_frees_its_set_once_through_the_new_owner() {
     drop(second);
 }
 
+// Linux and macOS (unix): helper constructing a CPU-buffer-backed Unix Planes pool.
 #[cfg(unix)]
 fn unix_planes(sets: usize) -> Arc<Planes> {
     let config = GpuConfig { width: 64, height: 48, chroma444: false, ten_bit: false, slots: sets };

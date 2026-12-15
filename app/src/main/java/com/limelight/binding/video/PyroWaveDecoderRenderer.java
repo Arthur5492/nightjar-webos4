@@ -18,6 +18,10 @@ import java.nio.ByteBuffer;
 import java.util.Locale;
 
 // Adapted from joemossjr16/artemis-android-pyrowave 387d3a5c (GPL-3.0).
+/**
+ * JNI wrapper for the native Vulkan PyroWave wavelet video decoder and renderer, managing custom
+ * GPU drivers, HDR/Frame Warp setup, and frame submission.
+ */
 public final class PyroWaveDecoderRenderer {
     private static final boolean LIBRARY_LOADED = loadLibrary();
     private long handle;

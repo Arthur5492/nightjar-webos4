@@ -34,6 +34,10 @@ import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.preferences.PreferenceConfiguration;
 
+/**
+ * Android hardware video decoder and renderer coordinating {@link MediaCodec}, Vulkan/PyroWave
+ * output paths, V-Sync pacing, HDR, and codec recovery.
+ */
 public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements Choreographer.FrameCallback {
 
     public static final int PYROWAVE_NOT_OFFERED = -1, PYROWAVE_FULL_CHROMA = -2, PYROWAVE_NO_HDR_ON_PC = -3;

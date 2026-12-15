@@ -52,6 +52,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+/**
+ * Trampoline activity resolving home-screen and frontend game shortcuts, waking offline hosts
+ * when needed, and launching {@link Game}.
+ */
 public class ShortcutTrampoline extends Activity {
     private String uuidString;
     // A shortcut's or frontend's start, and the app that sent it: the stream logs it.

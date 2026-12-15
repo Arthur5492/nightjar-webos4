@@ -279,6 +279,14 @@ pub fn settings_probe_reset() {
     reset_in(settings_probe_state());
 }
 
+/// Bounded variant of [`settings_probe_reset`] for app shutdown: waits until `deadline` for any
+/// running PyroWave settings probe to finish borrowing the renderer's GPU device. Returns `true`
+/// once every running probe has been joined (and clears cached results), or `false` if a probe is
+/// still running past `deadline`, re-parking its handle so shutdown preserves the renderer/device.
+pub fn settings_probe_finish_until(deadline: std::time::Instant) -> bool {
+    finish_until_in(settings_probe_state(), deadline)
+}
+
 fn probe_in(
     state: &'static ProbeState,
     device: *mut std::ffi::c_void,
@@ -292,14 +300,15 @@ fn probe_in(
     // SAFETY: D3D11 devices are free-threaded and `hold` (`DeviceRef`) keeps the COM reference
     // alive for the probe thread's entire run.
     unsafe impl Send for Raw {}
+    // Linux (Vulkan) and macOS/iOS (Metal) share SDL_GPUDevice for the off-thread shader probe.
     #[cfg(unix)]
     // SAFETY: The pointer is the renderer's SDL_GPUDevice, which outlives the probe thread (a new
     // renderer joins it first, `settings_probe_reset`), and the probe thread only borrows it to
     // create (and release) a shader module through `SDL_CreateGPUShader`. That relies on SDL's rule
     // that GPU device-level calls other than the ones on a command buffer may be made from any
-    // thread, and on the Vulkan backend guarding its own bookkeeping for them (shader creation
-    // touches no state the render thread's command buffers use). Nothing else of the device is
-    // used from the probe thread.
+    // thread: Vulkan guards its own device bookkeeping, and Metal's `MTLDevice` shader/library
+    // creation is thread-safe (shader creation touches no state the render thread's command
+    // buffers use). Nothing else of the device is used from the probe thread.
     unsafe impl Send for Raw {}
     let mut probes = state.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, done)) = probes.results.iter().find(|(k, _)| *k == key) {
@@ -340,6 +349,34 @@ fn reset_in(state: &'static ProbeState) {
     state.lock().unwrap_or_else(|e| e.into_inner()).results.clear();
 }
 
+fn finish_until_in(state: &'static ProbeState, deadline: std::time::Instant) -> bool {
+    // Wait unlocked: a probe that ends takes the lock to leave its result.
+    let running = std::mem::take(&mut state.lock().unwrap_or_else(|e| e.into_inner()).running);
+    let mut still_running = Vec::new();
+    for thread in running {
+        while !thread.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if thread.is_finished() {
+            if thread.join().is_err() {
+                eprintln!("nightjar: the PyroWave settings probe panicked");
+            }
+        } else {
+            still_running.push(thread);
+        }
+    }
+    let mut probes = state.lock().unwrap_or_else(|e| e.into_inner());
+    let all_stopped = still_running.is_empty() && probes.running.is_empty();
+    probes.running.extend(still_running);
+    if all_stopped {
+        probes.results.clear();
+    }
+    all_stopped
+}
+
 /// Whether `settings_probe` has been asked for `ten_bit` yet (tests: settings views that do not
 /// need the probe must not start it).
 #[cfg(test)]
@@ -378,6 +415,29 @@ mod tests {
         }
         assert_eq!(probe_in(&STATE, gpu, crate::media::DeviceRef::default(), (false, false), slow), Some(Ok(())), "kept until the renderer changes");
         reset_in(&STATE);
+    }
+
+    #[test]
+    fn finish_until_preserves_running_probe_past_deadline_and_joins_when_done() {
+        static STATE: ProbeState = std::sync::Mutex::new(Probes { results: Vec::new(), running: Vec::new() });
+        static RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn gated(_device: *mut std::ffi::c_void, _: bool) -> Result<(), String> {
+            while !RELEASE.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(())
+        }
+        assert_eq!(
+            probe_in(&STATE, std::ptr::null_mut(), crate::media::DeviceRef::default(), (false, false), gated),
+            None
+        );
+        // Immediate deadline expires while the probe is still running and keeps the handle parked.
+        assert!(!finish_until_in(&STATE, std::time::Instant::now()));
+        assert_eq!(STATE.lock().unwrap().running.len(), 1);
+        RELEASE.store(true, std::sync::atomic::Ordering::Release);
+        assert!(finish_until_in(&STATE, std::time::Instant::now() + std::time::Duration::from_secs(2)));
+        assert!(STATE.lock().unwrap().running.is_empty());
+        assert!(STATE.lock().unwrap().results.is_empty());
     }
 
     #[test]

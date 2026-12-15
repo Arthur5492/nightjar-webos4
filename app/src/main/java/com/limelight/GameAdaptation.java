@@ -403,8 +403,7 @@ final class GameAdaptation {
     boolean foundationAbrAtStart() {
         ComputerDetails details = game.conn.getHostDetails();
         return game.connected && game.app != null && game.app.getRole() == NvApp.Role.STREAM &&
-                details.caps.family() != HostCapabilities.Family.RUBYLIGHT &&
-                !details.caps.has(HostCapabilities.Feature.RUNTIME_BITRATE) &&
+                details.caps.mayProbeFoundationAbr() &&
                 AutoBitrateChoice.isOn(game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID));
     }
 

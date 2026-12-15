@@ -14,8 +14,12 @@ import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import java.nio.ByteBuffer;
 import java.util.function.BooleanSupplier;
 
+/**
+ * Static JNI bridge connecting Android stream renderers, input senders, and control-stream
+ * handlers to the native streaming and Nightjar core libraries.
+ */
 public class MoonBridge implements MoonBridgeConstants {
-    /* See documentation in Limelight.h for information about these functions and constants */
+    /* Wire values match client/protocol/core and client/protocol/client (originally derived from Moonlight's Limelight.h). */
 
     public static final short LI_CCAP_ANALOG_TRIGGERS = 0x01;
     public static final short LI_CCAP_RUMBLE          = 0x02;

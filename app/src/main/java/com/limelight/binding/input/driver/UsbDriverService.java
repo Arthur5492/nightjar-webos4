@@ -33,6 +33,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
+/**
+ * Bound Android {@link Service} discovering, requesting USB permission for, and managing userspace
+ * USB controller drivers and forwarding holds.
+ */
 public class UsbDriverService extends Service implements UsbDriverListener {
 
     private static final String ACTION_USB_PERMISSION =

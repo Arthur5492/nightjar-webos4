@@ -5,6 +5,7 @@ use sdl3_sys::everything::*;
 pub(super) enum Shader {
     Upscale,
     Wavelet,
+    // Both Linux (Vulkan) and macOS/iOS (Metal) use SDL_GPU for the planar YUV shader pass.
     #[cfg(unix)]
     Planes,
     Packed,
@@ -44,6 +45,7 @@ impl Shader {
                 c"fragment",
                 SDL_GPU_SHADERFORMAT_SPIRV,
             ),
+            // Linux (non-Apple Unix): Vulkan SPIR-V planar YUV fragment shader.
             #[cfg(unix)]
             Self::Planes => (
                 include_bytes!("../pyrowave-planes.spv"),
@@ -64,7 +66,7 @@ impl Shader {
             stage: SDL_GPU_SHADERSTAGE_FRAGMENT,
             num_samplers: match self {
                 Self::Packed => 0,
-                // The three planes and Frame Warp's HUD mask.
+                // Both Linux and macOS/iOS (unix): the three planes and Frame Warp's HUD mask.
                 #[cfg(unix)]
                 Self::Planes => 4,
                 _ => 1,

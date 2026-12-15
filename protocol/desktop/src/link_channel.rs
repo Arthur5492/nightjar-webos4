@@ -115,6 +115,7 @@ fn thread(run: impl FnOnce() + Send + 'static) -> Result<(), String> {
     std::thread::Builder::new().name("link-channel".into()).spawn(run).map(|_| ()).map_err(|e| e.to_string())
 }
 
+// Linux and macOS (unix): single-instance deep-link IPC over Unix domain sockets (iOS stub returns None).
 #[cfg(unix)]
 mod os {
     use super::*;
@@ -694,6 +695,7 @@ mod tests {
         format!(r"\\.\pipe\nightjar-link-test-{}-{tag}", std::process::id())
     }
 
+    // Linux and macOS (unix): temporary Unix domain socket path for link-channel tests.
     #[cfg(unix)]
     fn test_address(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("nightjar-link-test-{}-{tag}", std::process::id()))

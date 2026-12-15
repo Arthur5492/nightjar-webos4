@@ -12,6 +12,10 @@ import com.limelight.LimeLog;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.input.ControllerPacket;
 
+/**
+ * Userspace USB HID driver for PlayStation DualSense and DualSense Edge controllers. Supports
+ * input, touchpad, IMU motion, adaptive triggers, LEDs, waveform haptics, and controller audio.
+ */
 public class DualSenseController extends AbstractController {
     private final UsbDevice device;
     private final UsbDeviceConnection connection;

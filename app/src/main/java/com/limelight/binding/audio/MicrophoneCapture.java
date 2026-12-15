@@ -12,11 +12,12 @@ import com.limelight.LimeLog;
 import java.util.ArrayList;
 import java.util.List;
 
-// Records this device's microphone on its own thread and hands 20 ms frames of 48 kHz mono PCM
-// to a sink (MoonBridge.sendMicrophonePcm encodes them as Opus and sends them to the host).
-// While muted, recording stops entirely, so the system's microphone indicator goes out too; muting
-// and unmuting never touch the stream itself. Echo cancellation, noise suppression and automatic
-// gain follow MicProcessing; the manual gain is applied to each frame before it is sent.
+/**
+ * Records this device's microphone on its own thread and delivers 20 ms frames of 48 kHz mono PCM
+ * to a {@link FrameSink} for Opus encoding. While muted, recording stops completely so the system
+ * microphone indicator turns off without touching the stream; echo cancellation, noise
+ * suppression, automatic gain, and manual gain follow {@link MicProcessing}.
+ */
 public class MicrophoneCapture {
     public static final int SAMPLE_RATE = 48000;
     public static final int FRAME_MS = 20;

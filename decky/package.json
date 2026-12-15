@@ -5,11 +5,14 @@
   "type": "module",
   "license": "GPL-3.0-only",
   "author": "RamazanKara",
+  "engines": {
+    "node": "^22.18.0 || >=23.6.0"
+  },
   "scripts": {
     "build": "rollup -c",
     "watch": "rollup -c -w",
     "typecheck": "tsc --noEmit",
-    "test": "npm run typecheck && python3 -m unittest discover -s tests -v"
+    "test": "npm run typecheck && python3 -m unittest discover -s tests -v && node --test tests/steam.test.mjs"
   },
   "keywords": [
     "decky",

@@ -806,6 +806,7 @@ fn datagram_lost_recognizes_network_unreachable_kinds_and_platform_errnos() {
     for code in [10040, 10050, 10051, 10052, 10055, 10064, 10065] {
         assert!(datagram_lost(&io::Error::from_raw_os_error(code)), "WSA {code}");
     }
+    // POSIX/Unix (Linux, Android, macOS, iOS): verify errno loss codes map to datagram_lost.
     #[cfg(unix)]
     for code in [
         libc::EPERM,

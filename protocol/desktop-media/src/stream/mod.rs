@@ -150,13 +150,15 @@ mod wasapi;
 mod wlan;
 pub mod gpu_planes;
 pub mod pyrowave_sdk;
+// Shared SDL_GPU planar presentation used on both Linux (Vulkan) and macOS/iOS (Metal).
 #[cfg(unix)]
 mod planes_gpu;
 // The overlay's meshes on an HDR10 swapchain image; its constants and module are tested everywhere.
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod ui_pq;
-#[cfg(all(test, unix))]
+// Linux-only Vulkan video decode/present tests (`vulkan_video` is stubbed on macOS/iOS).
+#[cfg(all(test, target_os = "linux"))]
 mod vulkan_tests_unix;
 mod negotiate;
 pub use negotiate::hlg_requested;
@@ -708,7 +710,7 @@ impl Streaming {
         }
         if !self.facts.clipboard_sync {
             eprintln!("nightjar: clipboard sync: the PC did not offer it");
-            if self.plan.info.capabilities.family() == nightjar_core::http::Family::Rubylight {
+            if self.plan.info.capabilities.supports_clipboard_sync_query() {
                 self.show_toast(tr("Clipboard sync is off: the PC did not offer it. It must allow this device to read and write its clipboard."));
             }
             return;
@@ -985,7 +987,7 @@ impl Streaming {
                     || info.server_commands.get(index) != Some(&name) {
                     return Err("The command changed or permission was denied. Reconnect to refresh the PC commands.".into());
                 }
-                Ok(if info.capabilities.family() == nightjar_core::http::Family::Rubylight {
+                Ok(if info.capabilities.one_byte_server_commands() {
                     vec![index as u8]
                 } else { vec![index as u8, 0, 0, 0] })
             });

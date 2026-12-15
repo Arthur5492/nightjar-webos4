@@ -26,6 +26,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+/**
+ * Packed 4:4:4 chroma-packing geometry and cached GPU readback probe verifying lossless 4:4:4
+ * sampling on Android video decoders.
+ */
 final class Packed444 {
     final int version, width, height, paddedWidth, paddedHeight, colorSpace, colorRange;
 
