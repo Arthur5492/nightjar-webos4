@@ -626,4 +626,53 @@ public class UsbForwardingTest {
         assertFalse(UsbForwarding.isAutoForwarded(context, webcam));
         assertEquals(2, forwarding.candidates().size());
     }
+
+    @Test
+    public void concurrentAutoAndIgnoredUpdatesKeepConsistentState() throws Exception {
+        List<UsbDevice> devices = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            UsbDevice d = device("/dev/bus/usb/001/1" + i, "Pad-" + i, 0, 0x054c, 0x0ce6 + i);
+            shadowUsb().addOrUpdateUsbDevice(d, true);
+            devices.add(d);
+        }
+        java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(2);
+        List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+        Thread writer = new Thread(() -> {
+            try {
+                start.await();
+                for (int r = 0; r < 100; r++) {
+                    boolean[] flags = new boolean[devices.size()];
+                    for (int i = 0; i < flags.length; i++) flags[i] = ((r + i) & 1) == 0;
+                    forwarding.setAuto(devices, flags);
+                    forwarding.setIgnored(Collections.singletonList(devices.get(r % devices.size())),
+                            new boolean[] {(r & 1) == 0});
+                }
+            } catch (Throwable t) {
+                errors.add(t);
+            } finally {
+                done.countDown();
+            }
+        });
+        Thread reader = new Thread(() -> {
+            try {
+                start.await();
+                for (int r = 0; r < 200; r++) {
+                    forwarding.candidates();
+                    forwarding.allCandidates();
+                    forwarding.isAuto(devices.get(r % devices.size()));
+                    forwarding.isIgnored(devices.get(r % devices.size()));
+                }
+            } catch (Throwable t) {
+                errors.add(t);
+            } finally {
+                done.countDown();
+            }
+        });
+        writer.start();
+        reader.start();
+        start.countDown();
+        assertTrue(done.await(10, TimeUnit.SECONDS));
+        assertTrue("Unexpected concurrent exception: " + errors, errors.isEmpty());
+    }
 }

@@ -120,7 +120,11 @@ fn prepare_request(req: &WolPlanRequest) -> Result<PreparedWake, String> {
             .filter_map(|ep| resolve_endpoint_literal(&ep.addr, ep.port))
             .collect();
         let ports: Vec<u16> = if req.endpoints.is_empty() {
-            vec![if req.fallback_port == 0 { 47989 } else { req.fallback_port }]
+            vec![if req.fallback_port == 0 {
+                47989
+            } else {
+                req.fallback_port
+            }]
         } else {
             req.endpoints.iter().map(|e| e.port).collect()
         };
@@ -179,13 +183,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_wolP
 ) -> jintArray {
     let list = ports(http_port.clamp(0, u16::MAX as i32) as u16);
     let ints: Vec<jint> = list.into_iter().map(i32::from).collect();
-    let Ok(arr) = env.new_int_array(ints.len() as i32) else {
-        return std::ptr::null_mut();
-    };
-    if env.set_int_array_region(&arr, 0, &ints).is_err() {
-        return std::ptr::null_mut();
-    }
-    arr.into_raw()
+    crate::bridge::new_int_array(&env, &ints)
 }
 
 #[unsafe(no_mangle)]
@@ -508,9 +506,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_wake
         return JNI_FALSE;
     };
     let active = POLL_STATES
-        .with(handle, |state| {
-            state.is_active(&uuid, token.max(0) as u64)
-        })
+        .with(handle, |state| state.is_active(&uuid, token.max(0) as u64))
         .unwrap_or(false);
     if active { JNI_TRUE } else { JNI_FALSE }
 }

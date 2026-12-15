@@ -552,9 +552,18 @@ impl App {
             );
             return;
         };
-        // A microphone-only session names no app of the PC's list.
+        let cli_app = self
+            .cli
+            .as_ref()
+            .filter(|cli| cli.host == host_id)
+            .and_then(|cli| cli.launch.app.as_deref());
+        // A microphone-only session names no app of the PC's list, and joining a running
+        // stream (`JoinRunning` / `--second-screen-join`) starts directly by `app_id` without
+        // blocking on an app list load if `applist` is not loaded or does not list it.
         let app = if mic_only {
             mic_only_app()
+        } else if kind == LaunchKind::JoinRunning {
+            join_running_target(host, app_id, cli_app)
         } else {
             match launch_target(host, app_id, resume) {
                 LaunchApp::Ready(app) => app,
@@ -1142,6 +1151,39 @@ pub(crate) fn mic_only_title(muted: bool, unavailable: bool, busy: bool) -> &'st
         strings::en("Microphone in use on another device")
     } else {
         strings::en("Microphone on")
+    }
+}
+
+/// Resolves the [`nightjar_core::http::App`] for a `JoinRunning` launch without stalling on
+/// or failing when the host's app list has not been loaded yet (such as `--second-screen-join`,
+/// where the PC reports no running game to the second screen process).
+pub(crate) fn join_running_target(
+    host: &hosts::Host,
+    app_id: i32,
+    cli_app: Option<&str>,
+) -> nightjar_core::http::App {
+    if let LaunchApp::Ready(app) = launch_target(host, app_id, true) {
+        return app;
+    }
+    let uuid = host
+        .info
+        .as_ref()
+        .and_then(|info| info.current_game_uuid.clone())
+        .or_else(|| {
+            cli_app
+                .filter(|candidate| host.record.app_settings(candidate, app_id).is_some())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    nightjar_core::http::App {
+        name: ui::at_sentence_start(&ui::running_name(&host.ui_view())),
+        id: app_id,
+        hdr_supported: false,
+        uuid,
+        host_index: None,
+        art_version: String::new(),
+        control: nightjar_core::http::AppControl::None,
+        monitor_resume: false,
     }
 }
 

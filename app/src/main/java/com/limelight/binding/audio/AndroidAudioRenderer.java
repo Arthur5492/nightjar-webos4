@@ -317,9 +317,13 @@ public class AndroidAudioRenderer implements AudioRenderer {
     private int finishNativeWrite(int written, short[] audioData, int length, long pcmPtr, int frames, int queuedFrames) {
         if (written == NATIVE_WRITE_DONE) {
             nativeStalls = 0;
-            if (audioData != null) echoReference(audioData, length, queuedFrames);
+            if (audioData != null) {
+                echoReference(audioData, length, queuedFrames);
+                tuneBuffer();
+                return 1;
+            }
             tuneBuffer();
-            return 1;
+            return directPlayedReturnCode(queuedFrames);
         }
         if (stopRequested || (written == NATIVE_WRITE_STALLED && ++nativeStalls < MAX_NATIVE_STALLS)) {
             droppedWrites++;
@@ -333,13 +337,19 @@ public class AndroidAudioRenderer implements AudioRenderer {
         }
         if (nativeAudio == 0) return -1;
         int retry = audioData != null ? writeNativeAudio(audioData, length) : writeNativeAudioDirect(pcmPtr, frames);
+        int result = 1;
         if (retry == NATIVE_WRITE_DONE) {
-            if (audioData != null) echoReference(audioData, length, outputQueuedFrames());
+            int retryQueued = (audioData != null || EchoCanceller.isActive()) ? outputQueuedFrames() : 0;
+            if (audioData != null) {
+                echoReference(audioData, length, retryQueued);
+            } else {
+                result = directPlayedReturnCode(retryQueued);
+            }
             tuneBuffer();
         } else if (!stopRequested) {
             droppedWrites++;
         }
-        return 1;
+        return result;
     }
 
     private synchronized void playDecodedAudio(short[] audioData, int length, boolean headphones, int pendingMsIn) {
@@ -450,6 +460,13 @@ public class AndroidAudioRenderer implements AudioRenderer {
     /** Fades pcm in from head over the samples both have, whole frames, as the AAudio stall fade-in does. */
     static void crossfade(short[] head, int headSamples, short[] pcm, int length, int channels) {
         AudioOutputSupport.crossfade(head, headSamples, pcm, length, channels);
+    }
+
+    private int directPlayedReturnCode(int queuedFrames) {
+        if (sampleRate == EchoCanceller.RATE && channels > 0 && EchoCanceller.isActive()) {
+            return (Math.max(0, framesToMs(queuedFrames)) << 2) | 3;
+        }
+        return 1;
     }
 
     // What the speaker is about to play, for the microphone's echo canceller (a volatile read while none runs).

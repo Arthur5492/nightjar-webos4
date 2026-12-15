@@ -203,6 +203,7 @@ final class GameStreamLoops {
                 }
             }
             @Override public void onDisplayChanged(int displayId) {
+                game.videoOutput.invalidateHdrCapabilitiesCache(displayId);
                 Display display = game.videoOutput.getVideoDisplay();
                 if (display.getDisplayId() == displayId) game.streamConnection.noteVideoDisplay(display, false);
                 if (game.conn != null && display.getDisplayId() == displayId) {

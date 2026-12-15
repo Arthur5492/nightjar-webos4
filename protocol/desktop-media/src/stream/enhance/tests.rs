@@ -300,6 +300,80 @@ mod gpu_tests {
     }
 
     #[test]
+    fn poll_or_decide_and_local_cache_avoid_spawning_or_locking_after_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ProbeCache::new();
+        let starts = AtomicUsize::new(0);
+        let key_a = 0x1000usize;
+        let key_b = 0x2000usize;
+        let mut local = None;
+
+        // First call: miss -> runs start once, passes None, leaves local empty while pending.
+        let mut saw_none = false;
+        let d1 = ProbeCache::cached_decide(
+            &mut local,
+            &cache,
+            key_a,
+            || {
+                starts.fetch_add(1, Ordering::AcqRel);
+            },
+            |probed| {
+                saw_none = probed.is_none();
+                false
+            },
+        );
+        assert!(!d1 && saw_none && local.is_none());
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+
+        // Complete the probe in shared cache. Next call populates thread-local cache.
+        cache.remember(key_a, Ok(None));
+        let d2 = ProbeCache::cached_decide(
+            &mut local,
+            &cache,
+            key_a,
+            || {
+                starts.fetch_add(1, Ordering::AcqRel);
+            },
+            |probed| probed.is_some(),
+        );
+        assert!(d2 && local.as_ref().is_some_and(|(k, _)| *k == key_a));
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+
+        // Steady-state calls hit `local` without touching `cache` (overwrite cache with Err to prove
+        // `local` short-circuits before locking `cache`).
+        cache.remember(key_a, Err("should not be read".into()));
+        let mut saw_ok_none = false;
+        let d3 = ProbeCache::cached_decide(
+            &mut local,
+            &cache,
+            key_a,
+            || {
+                starts.fetch_add(1, Ordering::AcqRel);
+            },
+            |probed| {
+                saw_ok_none = matches!(probed, Some(Ok(None)));
+                saw_ok_none
+            },
+        );
+        assert!(d3 && saw_ok_none);
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+
+        // Switching to a different device key refreshes via `cache`.
+        let d4 = ProbeCache::cached_decide(
+            &mut local,
+            &cache,
+            key_b,
+            || {
+                starts.fetch_add(1, Ordering::AcqRel);
+            },
+            |probed| probed.is_some(),
+        );
+        assert!(!d4);
+        assert_eq!(starts.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
     #[ignore = "needs an AMD GPU with the AMF runtime"]
     fn amfs_hq_scaler_upscales_a_flat_picture_and_leaves_the_pipeline_state_alone() {
         let (device, context, vendor) = device();

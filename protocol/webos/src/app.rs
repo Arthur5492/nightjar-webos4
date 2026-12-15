@@ -10,7 +10,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Key, Modifiers, PointerButton, Pos2, vec2};
-use nightjar_core::hosts::manager::HostSnapshot;
 use nightjar_core::control::ClientMessage;
 use nightjar_core::session::Interrupt;
 use nightjar_desktop_config::config::{ClassicApps, MouseMode, Settings, Store};
@@ -83,6 +82,8 @@ pub enum Event {
     /// A host's native API read (Rubylight): its capabilities, library, session and more.
     Native { uuid: String, result: Result<Box<crate::hosts::NativeRead>, String> },
     Quit { uuid: String, result: Result<(), String> },
+    /// A detached native session action completed on the PC; refresh host state and game list.
+    RefreshHost { uuid: String },
     Woke { result: Result<(), String> },
     Stage { session_id: u64, stage: String },
     StreamStarted { session_id: u64, running: Box<Running> },
@@ -410,6 +411,7 @@ impl<'a> App<'a> {
         app.pads.set_mappings(app.store.controller_mappings());
         app.model.discovering = true;
         app.model.has_identity = true;
+        app.seed_initial_hosts();
         app.sync_model();
         Ok(app)
     }
@@ -520,16 +522,10 @@ impl<'a> App<'a> {
 
     // ---------------------------------------------------------------- the interface's model
 
-    /// Brings the interface's PCs in line with `hosts.json` and the engine's polling.
-    fn sync_model(&mut self) {
+    /// Seeds `self.model` once from `hosts.json` at startup so later `HostsChanged` refreshes
+    /// update shared fields in memory without re-reading flash on the UI thread.
+    fn seed_initial_hosts(&mut self) {
         let records = self.store.hosts();
-        let snapshots: HashMap<String, HostSnapshot> = self
-            .hosts
-            .snapshots()
-            .into_iter()
-            .map(|s| (s.entry.shared.unique_id.clone(), s))
-            .collect();
-        let mut keep = Vec::new();
         for record in records.into_iter().filter(|r| !r.unique_id.is_empty()) {
             let uuid = record.unique_id.clone();
             let id = match self.ids.get(&uuid) {
@@ -540,9 +536,35 @@ impl<'a> App<'a> {
                     self.next_id
                 }
             };
+            if self.model.get(id).is_none() {
+                let mut host = UiHost::new(id, record);
+                host.set_classic_apps(self.store.classic_apps(&uuid));
+                self.model.list.push(host);
+            }
+        }
+    }
+
+    /// Brings the interface's PCs in line with the engine's in-memory snapshots.
+    fn sync_model(&mut self) {
+        let snapshots = self.hosts.snapshots();
+        let mut keep = Vec::new();
+        for snapshot in snapshots {
+            let uuid = snapshot.entry.shared.unique_id.clone();
+            if uuid.is_empty() {
+                continue;
+            }
+            let id = match self.ids.get(&uuid) {
+                Some(id) => *id,
+                None => {
+                    self.next_id += 1;
+                    self.ids.insert(uuid.clone(), self.next_id);
+                    self.next_id
+                }
+            };
             keep.push(id);
             if self.model.get(id).is_none() {
-                let mut host = UiHost::new(id, record.clone());
+                let record = host_record_from_entry(&snapshot.entry);
+                let mut host = UiHost::new(id, record);
                 // The games Home showed last time, until the PC answers.
                 host.set_classic_apps(self.store.classic_apps(&uuid));
                 self.model.list.push(host);
@@ -550,28 +572,27 @@ impl<'a> App<'a> {
             let Some(host) = self.model.get_mut(id) else {
                 continue;
             };
-            host.record = record;
-            if let Some(snapshot) = snapshots.get(&uuid) {
-                let was_reach = host.reach;
-                host.reach = match snapshot.state {
-                    HostReachState::Online => Reach::Online,
-                    HostReachState::Offline => Reach::Offline,
-                    HostReachState::Unknown => Reach::Unknown,
-                };
-                if was_reach != Reach::Online && host.reach == Reach::Online && !host.art_retry.is_empty() {
-                    let now = Instant::now();
-                    for at in Arc::make_mut(&mut host.art_retry).values_mut() {
-                        *at = now;
-                    }
+            host.record.apply_shared_fields(&snapshot.entry.shared);
+            host.record.set_slots(&snapshot.entry.slots());
+            let was_reach = host.reach;
+            host.reach = match snapshot.state {
+                HostReachState::Online => Reach::Online,
+                HostReachState::Offline => Reach::Offline,
+                HostReachState::Unknown => Reach::Unknown,
+            };
+            if was_reach != Reach::Online && host.reach == Reach::Online && !host.art_retry.is_empty() {
+                let now = Instant::now();
+                for at in Arc::make_mut(&mut host.art_retry).values_mut() {
+                    *at = now;
                 }
-                if let Some(info) = &snapshot.server_info {
-                    let mut info = info.clone();
-                    // What the native API added stays on the serverinfo the poll replaced.
-                    merge_native(&mut info, host.native.capabilities.as_ref());
-                    host.info = Some(info);
-                }
-                host.error = snapshot.unreachable.clone();
             }
+            if let Some(info) = &snapshot.server_info {
+                let mut info = info.clone();
+                // What the native API added stays on the serverinfo the poll replaced.
+                merge_native(&mut info, host.native.capabilities.as_ref());
+                host.info = Some(info);
+            }
+            host.error = snapshot.unreachable.clone();
             host.sync_classic();
         }
         let before = self.model.list.len();
@@ -2281,6 +2302,12 @@ impl<'a> App<'a> {
                 }
                 self.dirty = true;
             }
+            Event::RefreshHost { uuid } => {
+                if let Some(id) = self.id_of(&uuid) {
+                    self.hosts.refresh(&uuid);
+                    self.load_apps(id);
+                }
+            }
             Event::Woke { result } => {
                 if let Err(e) = result {
                     self.launcher.message("Wake-on-LAN failed", e);
@@ -2559,7 +2586,10 @@ impl<'a> App<'a> {
                         if let Some(running) = self.running.as_mut() {
                             running.bitrate_kbps = kbps;
                         }
-                        self.toast(format!("Bitrate {} Mbps", kbps / 1000));
+                        self.toast(format!(
+                            "Bitrate {}",
+                            nightjar_desktop_ui::stream_overlay_widgets::bitrate_label(kbps)
+                        ));
                     }
                     Err(e) => self.toast(format!("The PC kept its bitrate: {e}")),
                 }
@@ -2749,67 +2779,44 @@ impl<'a> App<'a> {
 
     // ---------------------------------------------------------------- drawing
 
+    fn wait_schedule(&self) -> WaitSchedule {
+        WaitSchedule {
+            dirty: self.dirty,
+            has_input: !self.input.is_empty(),
+            has_waker: crate::sdl::has_waker(),
+            repaint_at: self.repaint_at,
+            toast_at: self.overlay.toast.as_ref().map(|(_, at)| *at),
+            shortcut_at: self.overlay.shortcut_held.as_ref().map(|(_, at)| *at),
+            streaming: self.streaming(),
+            launcher_awake_until: self.launcher_awake_until,
+            in_controller_test: self.in_controller_test(),
+            curtain_down: self.curtain_down(),
+            streaming_input: self.streaming_input(),
+            mouse_active: self.pads.mouse_active(),
+            guide_check_until: self.guide_check_until,
+            overlay_sampling: self.launcher.settings.overlay || self.overlay.open,
+            overlay_sample_at: self.overlay.sample.map(|(at, ..)| at),
+        }
+    }
+
     /// How long the main loop may wait for an SDL event: computed from the nearest active
     /// deadline so idle launcher/streaming sleeps cleanly instead of polling at 250 Hz.
     pub fn wait_ms(&self) -> i32 {
-        if self.dirty || !self.input.is_empty() {
-            return 0;
-        }
-        let now = Instant::now();
-        let mut wait = if crate::sdl::has_waker() {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_millis(50)
-        };
-        let mut cap = |d: Duration| wait = wait.min(d);
-        if let Some(at) = self.repaint_at {
-            cap(at.saturating_duration_since(now));
-        }
-        if let Some((_, at)) = &self.overlay.toast {
-            cap(Duration::from_secs(4).saturating_sub(now.saturating_duration_since(*at)));
-        }
-        if let Some((_, at)) = &self.overlay.shortcut_held {
-            cap(Duration::from_millis(80).saturating_sub(now.saturating_duration_since(*at)));
-        }
-        if !self.streaming()
-            && let Some(until) = self.launcher_awake_until
-        {
-            cap(until.saturating_duration_since(now));
-        }
-        if self.streaming() {
-            if self.curtain_down() {
-                cap(Duration::from_millis(50));
-            }
-            if self.streaming_input() {
-                if self.pads.mouse_active() {
-                    cap(Duration::from_millis(25));
-                }
-                if self.guide_check_until.is_some_and(|until| now < until) {
-                    cap(Duration::from_millis(20));
-                }
-            }
-            if self.launcher.settings.overlay || self.overlay.open {
-                match self.overlay.sample {
-                    Some((at, ..)) => {
-                        cap(Duration::from_secs(1).saturating_sub(now.saturating_duration_since(at)));
-                    }
-                    None => cap(Duration::ZERO),
-                }
-            }
-        }
-        duration_to_wait_ms(wait)
+        self.wait_schedule().wait_ms(Instant::now())
     }
 
-    /// Whether to draw this round: driven by dirty state, queued input, or egui's scheduled
-    /// `repaint_at` deadline — never redrawing an idle launcher at 60 FPS or static overlays at 10 Hz.
+    /// Whether to draw this round: driven by dirty state, queued input, egui's scheduled
+    /// `repaint_at` deadline, or an active Controller Test — never redrawing an idle launcher at
+    /// 60 FPS or static overlays at 10 Hz.
     pub fn needs_frame(&mut self) -> bool {
-        let repaint_due = self.repaint_at.is_some_and(|at| Instant::now() >= at);
-        if self.dirty || !self.input.is_empty() || repaint_due {
-            self.dirty = false;
-            self.repaint_at = None;
-            return true;
-        }
-        false
+        let in_controller_test = self.in_controller_test();
+        should_draw_frame(
+            &mut self.dirty,
+            !self.input.is_empty(),
+            &mut self.repaint_at,
+            in_controller_test,
+            Instant::now(),
+        )
     }
 
     pub fn transparent(&self) -> bool {
@@ -3485,18 +3492,21 @@ impl<'a> App<'a> {
         }
     }
 
-    /// A native session action (End session, Close game) on a worker, the stream ending after it.
+    /// A native session action (End session, Close game) on a worker, registered under
+    /// [`stream::spawn_host_teardown`] before ending the stream so relaunch/shutdown wait for it.
     fn session_action(&mut self, action: rubylight_native_api::session::ActionId) {
         let Some(running) = &self.running else {
             return;
         };
         let client = running.client.detached();
+        let uuid = running.uuid.clone();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        stream::spawn_host_teardown(move || {
             if let Err(e) = client.session_action(action) {
                 logf!("session action {action:?}: {e}");
                 send_event(&tx, Event::Toast(format!("The PC refused: {e}")));
             }
+            send_event(&tx, Event::RefreshHost { uuid });
         });
         self.end_stream(false, None);
     }
@@ -3515,10 +3525,9 @@ impl<'a> App<'a> {
         let Some(running) = &self.running else {
             return;
         };
-        let payload = if running.one_byte_commands {
-            vec![index as u8]
-        } else {
-            vec![index as u8, 0, 0, 0]
+        let Some(payload) = server_command_payload(index, running.one_byte_commands) else {
+            self.toast("Could not send the command: command index out of range.".to_owned());
+            return;
         };
         let sent = running
             .session
@@ -3595,6 +3604,97 @@ fn stream_controls_hint(pad_count: usize, capture_system_keys: bool) -> &'static
     }
 }
 
+/// Inputs driving the main loop's next sleep budget (`App::wait_ms`).
+#[derive(Clone, Copy, Debug, Default)]
+struct WaitSchedule {
+    dirty: bool,
+    has_input: bool,
+    has_waker: bool,
+    repaint_at: Option<Instant>,
+    toast_at: Option<Instant>,
+    shortcut_at: Option<Instant>,
+    streaming: bool,
+    launcher_awake_until: Option<Instant>,
+    in_controller_test: bool,
+    curtain_down: bool,
+    streaming_input: bool,
+    mouse_active: bool,
+    guide_check_until: Option<Instant>,
+    overlay_sampling: bool,
+    overlay_sample_at: Option<Instant>,
+}
+
+impl WaitSchedule {
+    fn wait_ms(&self, now: Instant) -> i32 {
+        if self.dirty || self.has_input {
+            return 0;
+        }
+        let mut wait = if self.has_waker {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(50)
+        };
+        let mut cap = |d: Duration| wait = wait.min(d);
+        if let Some(at) = self.repaint_at {
+            cap(at.saturating_duration_since(now));
+        }
+        if let Some(at) = self.toast_at {
+            cap(Duration::from_secs(4).saturating_sub(now.saturating_duration_since(at)));
+        }
+        if let Some(at) = self.shortcut_at {
+            cap(Duration::from_millis(80).saturating_sub(now.saturating_duration_since(at)));
+        }
+        if !self.streaming
+            && let Some(until) = self.launcher_awake_until
+        {
+            cap(until.saturating_duration_since(now));
+        }
+        if self.in_controller_test {
+            cap(Duration::from_millis(16));
+        }
+        if self.streaming {
+            if self.curtain_down {
+                cap(Duration::from_millis(50));
+            }
+            if self.streaming_input {
+                if self.mouse_active {
+                    cap(Duration::from_millis(25));
+                }
+                if self.guide_check_until.is_some_and(|until| now < until) {
+                    cap(Duration::from_millis(20));
+                }
+            }
+            if self.overlay_sampling {
+                match self.overlay_sample_at {
+                    Some(at) => {
+                        cap(Duration::from_secs(1)
+                            .saturating_sub(now.saturating_duration_since(at)));
+                    }
+                    None => cap(Duration::ZERO),
+                }
+            }
+        }
+        duration_to_wait_ms(wait)
+    }
+}
+
+/// Decides whether the main loop should render a frame now, clearing `dirty` and `repaint_at`.
+fn should_draw_frame(
+    dirty: &mut bool,
+    has_input: bool,
+    repaint_at: &mut Option<Instant>,
+    in_controller_test: bool,
+    now: Instant,
+) -> bool {
+    let repaint_due = repaint_at.is_some_and(|at| now >= at);
+    if *dirty || has_input || repaint_due || in_controller_test {
+        *dirty = false;
+        *repaint_at = None;
+        return true;
+    }
+    false
+}
+
 /// Converts a sleep duration to milliseconds for `SDL_WaitEventTimeout`, rounding sub-millisecond
 /// non-zero durations up to 1 ms so timers never busy-spin for their final fraction of a ms.
 fn duration_to_wait_ms(d: Duration) -> i32 {
@@ -3649,6 +3749,27 @@ fn tv_decoder_behind_tick(
     let buffer_saturated = loss_percent < 2.0 && queue_ms >= (frame_ms * 4.0).max(50.0);
     let submit_stalled = submit_avg_ms.is_some_and(|avg| avg >= frame_ms * 0.8);
     throughput_behind || buffer_saturated || submit_stalled
+}
+
+fn host_record_from_entry(
+    entry: &nightjar_core::hosts::HostEntry,
+) -> nightjar_desktop_config::config::HostRecord {
+    let mut record: nightjar_desktop_config::config::HostRecord = serde_json::to_value(entry)
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    record.apply_shared_fields(&entry.shared);
+    record.set_slots(&entry.slots());
+    record
+}
+
+fn server_command_payload(index: usize, one_byte: bool) -> Option<Vec<u8>> {
+    let cmd = u8::try_from(index).ok()?;
+    Some(if one_byte {
+        vec![cmd]
+    } else {
+        vec![cmd, 0, 0, 0]
+    })
 }
 
 #[cfg(test)]
@@ -3809,5 +3930,95 @@ mod tests {
         assert!(!tv_decoder_behind_tick(60.0, 60.0, frame_60, 80.0, 5.0, Some(1.0)));
         // High NDL submit latency (>= 80% of frame interval) triggers.
         assert!(tv_decoder_behind_tick(120.0, 120.0, frame_120, 8.0, 0.0, Some(7.0)));
+    }
+
+    #[test]
+    fn wait_schedule_and_needs_frame_wake_while_in_controller_test() {
+        let now = Instant::now();
+        let idle = WaitSchedule {
+            has_waker: true,
+            ..WaitSchedule::default()
+        };
+        assert_eq!(idle.wait_ms(now), 200);
+        let mut dirty = false;
+        let mut repaint_at = None;
+        assert!(!should_draw_frame(
+            &mut dirty,
+            false,
+            &mut repaint_at,
+            false,
+            now
+        ));
+
+        // Controller Test caps SDL wait to <= 16 ms and always ticks frames even when no new
+        // SDL events arrive (so holding East animates and exits reliably at 1.2 s).
+        let testing = WaitSchedule {
+            in_controller_test: true,
+            ..idle
+        };
+        assert_eq!(testing.wait_ms(now), 16);
+        assert!(should_draw_frame(
+            &mut dirty,
+            false,
+            &mut repaint_at,
+            true,
+            now
+        ));
+
+        // Explicit egui `repaint_at` also wakes `wait_ms` and triggers `should_draw_frame` on time.
+        let scheduled = WaitSchedule {
+            repaint_at: Some(now + Duration::from_millis(12)),
+            ..idle
+        };
+        assert_eq!(scheduled.wait_ms(now), 12);
+        repaint_at = Some(now + Duration::from_millis(12));
+        assert!(!should_draw_frame(
+            &mut dirty,
+            false,
+            &mut repaint_at,
+            false,
+            now
+        ));
+        assert!(should_draw_frame(
+            &mut dirty,
+            false,
+            &mut repaint_at,
+            false,
+            now + Duration::from_millis(12)
+        ));
+        assert!(repaint_at.is_none());
+    }
+
+    #[test]
+    fn server_command_payload_guards_u8_range() {
+        assert_eq!(server_command_payload(0, true), Some(vec![0]));
+        assert_eq!(server_command_payload(255, false), Some(vec![255, 0, 0, 0]));
+        assert_eq!(server_command_payload(256, true), None);
+        assert_eq!(server_command_payload(256, false), None);
+    }
+
+    #[test]
+    fn host_record_from_entry_preserves_shared_and_extra_fields() {
+        let mut entry = nightjar_core::hosts::HostEntry::default();
+        entry.shared.unique_id = "pc-1".to_owned();
+        entry.shared.name = "LivingRoom".to_owned();
+        entry.shared.quit_on_leave.insert("id:42".to_owned());
+        entry.extra.insert(
+            "app_settings".to_owned(),
+            serde_json::json!({ "id:42": { "hdr": true } }),
+        );
+        entry
+            .extra
+            .insert("custom_flag".to_owned(), serde_json::json!(true));
+        let record = host_record_from_entry(&entry);
+        assert_eq!(record.unique_id, "pc-1");
+        assert_eq!(record.name, "LivingRoom");
+        assert!(record.quits_on_leave("", 42));
+        assert!(
+            record
+                .app_settings("", 42)
+                .is_some_and(|o| o.apply(&Settings::default()).hdr)
+        );
+        assert_eq!(record.extra.get("custom_flag"), Some(&serde_json::json!(true)));
     }
 }

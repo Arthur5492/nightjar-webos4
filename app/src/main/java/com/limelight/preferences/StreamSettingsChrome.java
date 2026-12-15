@@ -33,6 +33,7 @@ import com.limelight.ui.NightSkyView;
 import com.limelight.ui.ShellBar;
 import com.limelight.ui.VideoScaling;
 import com.limelight.utils.ProblemReport;
+import com.limelight.utils.UiHelper;
 
 import org.xmlpull.v1.XmlPullParser;
 import org.xmlpull.v1.XmlPullParserException;
@@ -268,12 +269,12 @@ final class StreamSettingsChrome {
         // Android TV (e.g. Shield TV, nightjar#7) typically lacks a working DocumentsUI file picker,
         // so offer Send to PC directly alongside the document picker (mirroring ProblemReport.show).
         if (StreamSettings.isTelevision(activity)) {
-            new NavigationDialogBuilder(activity)
+            UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
                     .setTitle(R.string.title_export_latency_csv)
                     .setNegativeButton(android.R.string.cancel, null)
                     .setNeutralButton(R.string.host_profile_save, (dialog, which) -> launchLatencyCsvPicker(csv))
                     .setPositiveButton(R.string.files_share_label, (dialog, which) -> ProblemReport.sendLatencyCsvToPc(activity, csv))
-                    .show();
+                    .create());
             return;
         }
         launchLatencyCsvPicker(csv);

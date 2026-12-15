@@ -58,7 +58,6 @@ public class GpuDriverSettings extends NightjarActivity {
         work = new ViewModelProvider(this).get(DriverWork.class);
         work.busy.observe(this, ignored -> refresh());
         work.message.observe(this, ignored -> refresh());
-        refresh();
         UiHelper.notifyNewRootView(this);
         View root = findViewById(android.R.id.content);
         View content = findViewById(R.id.gpu_driver_root);

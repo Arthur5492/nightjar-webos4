@@ -348,9 +348,16 @@ impl ReanchorGate {
             if self.drop_credit == 0 {
                 self.drop_credit_expiry_ms = None;
             }
-            if climb > credited && !self.awaiting {
-                self.arm(now_ms);
-                want_keyframe = true;
+            if climb > credited {
+                if !self.awaiting {
+                    self.arm(now_ms);
+                    want_keyframe = true;
+                } else {
+                    // A fresh loss mid-freeze invalidates in-flight recovery waves without
+                    // pushing out the overdue backstop deadline.
+                    self.marks = 0;
+                    self.local_sei_since_arm = false;
+                }
             }
         }
         if self.awaiting && self.deadline_ms.is_some_and(|d| now_ms >= d) {

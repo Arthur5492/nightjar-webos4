@@ -105,14 +105,17 @@ pub(super) const fn fresh_import_layout() -> vk::ImageLayout {
 /// `ALL_COMMANDS` destination stage with read-only `SHADER_SAMPLED_READ` destination
 /// access — not the `MEMORY_READ | MEMORY_WRITE` of FFmpeg's no-sync `prepare_frame`
 /// fallback (`PREP_MODE_EXTERNAL_IMPORT`), whose write access discards the contents on
-/// ANV (above). Executed on the renderer's queue and fence-waited by the caller before
-/// the import is lent (`imports::ImportDevice::transition_imported`). No ownership
-/// transfer: FFmpeg's barrier asks for `VK_QUEUE_FAMILY_IGNORED` destination whenever
-/// the frames context shares its images, and our image stays tracked as externally
-/// owned (`VK_QUEUE_FAMILY_EXTERNAL`) throughout, the acquire/release edges around
-/// each use performing the transfers (`acquire`/`release`).
+/// ANV (above). Executed on the renderer's queue (`presenter_family`) and fence-waited
+/// by the caller before the import is lent (`imports::ImportDevice::transition_imported`).
+/// Because the imported image is created `VK_SHARING_MODE_EXCLUSIVE` (`imports.rs`),
+/// `VUID-VkImageMemoryBarrier2-srcQueueFamilyIndex-04087` forbids pairing
+/// `VK_QUEUE_FAMILY_EXTERNAL` with `VK_QUEUE_FAMILY_IGNORED`: `dst_queue_family_index`
+/// must be `presenter_family`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn import_map_transition(image: vk::Image) -> vk::ImageMemoryBarrier2<'static> {
+pub(super) fn import_map_transition(
+    image: vk::Image,
+    presenter_family: u32,
+) -> vk::ImageMemoryBarrier2<'static> {
     vk::ImageMemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::NONE)
         .src_access_mask(vk::AccessFlags2::NONE)
@@ -121,7 +124,7 @@ pub(super) fn import_map_transition(image: vk::Image) -> vk::ImageMemoryBarrier2
         .old_layout(fresh_import_layout())
         .new_layout(vk::ImageLayout::GENERAL)
         .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(presenter_family)
         .image(image)
         .subresource_range(vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -468,14 +471,26 @@ pub(super) fn native_vk_sampleable(
     }
 }
 
-/// The queue-family pairs of a native Vulkan picture's sampled acquire and release: the
-/// image is exclusive to its decode family (`decode_family`), so when that is not the
-/// presenter's family the acquire transfers ownership to the presenter and the release
-/// transfers it back; on one family both barriers stay inside it (`IGNORED`).
+/// The queue-family pairs of a native Vulkan picture's sampled acquire and release:
 /// `[acquire_src, acquire_dst, release_src, release_dst]`.
+///
+/// Native Vulkan Video output images are created `SharingMode::CONCURRENT` over
+/// `[decode_family, copy_family, ...graphics_families]` whenever those families differ
+/// (`vk_decode::output_sharing_families`), and `SharingMode::EXCLUSIVE` when every
+/// consumer shares `decode_family`. Under `SharingMode::CONCURRENT` (or when both ends
+/// are on one family), Vulkan forbids internal queue-family ownership transfers
+/// (`VUID-VkImageMemoryBarrier2-image-04071`), so both barriers use
+/// `VK_QUEUE_FAMILY_IGNORED`. Only an `EXCLUSIVE` image on a distinct family would
+/// specify explicit `[decode, presenter]` / `[presenter, decode]` ownership transfer
+/// pairs (and the presenter requires `native_vk_family_sampleable` before sampling so
+/// a one-sided QFOT is never submitted).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn native_vk_barrier_families(decode_family: u32, presenter_family: u32) -> [u32; 4] {
-    if decode_family == presenter_family {
+pub(super) fn native_vk_barrier_families(
+    sharing_mode: vk::SharingMode,
+    decode_family: u32,
+    presenter_family: u32,
+) -> [u32; 4] {
+    if sharing_mode == vk::SharingMode::CONCURRENT || decode_family == presenter_family {
         [vk::QUEUE_FAMILY_IGNORED; 4]
     } else {
         [
@@ -485,6 +500,93 @@ pub(super) fn native_vk_barrier_families(decode_family: u32, presenter_family: u
             decode_family,
         ]
     }
+}
+
+/// Whether a native Vulkan Video output image (`decode_family`, `sharing_mode`, and
+/// whether `presenter_family` is in its concurrent queue-family list) may be sampled
+/// in place on `presenter_family` without an unmatched one-sided QFOT.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_vk_family_sampleable(
+    decode_family: u32,
+    presenter_family: u32,
+    sharing_mode: vk::SharingMode,
+    shared_with_presenter: bool,
+) -> bool {
+    decode_family == presenter_family
+        || (sharing_mode == vk::SharingMode::CONCURRENT && shared_with_presenter)
+}
+
+/// The barrier recorded on the graphics/presenter queue to transition a native Vulkan
+/// Video output image from `VIDEO_DECODE_DST_KHR` to `SHADER_READ_ONLY_OPTIMAL` for
+/// fragment-shader sampling, paired with a timeline-semaphore wait at
+/// `FRAGMENT_SHADER`.
+///
+/// Never specifies `VIDEO_DECODE_KHR` / `VIDEO_DECODE_WRITE_KHR` on the graphics queue
+/// (`VUID-vkCmdPipelineBarrier2-srcStageMask-03849` /
+/// `VUID-VkImageMemoryBarrier2-srcStageMask-03851`):
+/// - For a QFOT acquire (`acquire[0] != acquire[1]`): `src_stage_mask = NONE`,
+///   `src_access_mask = NONE` (`VUID-VkImageMemoryBarrier2-srcQueueFamilyIndex-03937`).
+/// - For `CONCURRENT` or same-family (`acquire[0] == acquire[1]`):
+///   `src_stage_mask = FRAGMENT_SHADER`, `src_access_mask = NONE`, chaining execution
+///   with the submission's `FRAGMENT_SHADER` timeline-semaphore wait (whose signal/wait
+///   pair already makes `VIDEO_DECODE_WRITE_KHR` available and visible).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_sampled_acquire_barrier(
+    image: vk::Image,
+    acquire: [u32; 2],
+) -> vk::ImageMemoryBarrier2<'static> {
+    let qfot = acquire[0] != acquire[1];
+    let src_stage = if qfot {
+        vk::PipelineStageFlags2::NONE
+    } else {
+        vk::PipelineStageFlags2::FRAGMENT_SHADER
+    };
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(vk::AccessFlags2::NONE)
+        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+        .old_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(acquire[0])
+        .dst_queue_family_index(acquire[1])
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+}
+
+/// The barrier recorded on the graphics/presenter queue to return a sampled native
+/// Vulkan Video output image back to `VIDEO_DECODE_DST_KHR` behind the fragment draws
+/// that read it. Uses `dst_stage_mask = NONE`, `dst_access_mask = NONE` (never naming
+/// `VIDEO_DECODE_KHR` on the graphics queue) and relies on the slot's release fence
+/// wait before `OutputLease` drops to synchronize reuse with the decode queue.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn native_sampled_release_barrier(
+    image: vk::Image,
+    release: [u32; 2],
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+        .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+        .dst_access_mask(vk::AccessFlags2::NONE)
+        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .src_queue_family_index(release[0])
+        .dst_queue_family_index(release[1])
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
 }
 
 /// Whether a cached VA-API import with `lent` active `Lent` frames can safely be mutated by
@@ -499,6 +601,31 @@ pub(super) fn can_reuse_cached_import(lent: usize) -> bool {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn should_evict_pool(current: Option<u64>, incoming: u64) -> bool {
     current.is_some_and(|prev| prev != incoming)
+}
+
+/// Which of the three mutually-exclusive sampling state machines is about to show a picture.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SamplingMode {
+    Vaapi,
+    FfmpegVulkan,
+    NativeVulkan,
+}
+
+/// Whether switching to `target` finds an active held picture in *either* of the other two
+/// sampling state machines so `end_sampling()` releases it before proceeding.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn other_sampling_held(
+    target: SamplingMode,
+    vaapi_held: usize,
+    vk_held: usize,
+    native_held: usize,
+) -> bool {
+    match target {
+        SamplingMode::Vaapi => vk_held > 0 || native_held > 0,
+        SamplingMode::FfmpegVulkan => vaapi_held > 0 || native_held > 0,
+        SamplingMode::NativeVulkan => vaapi_held > 0 || vk_held > 0,
+    }
 }
 
 /// Surfaces/images whose pictures are wrapped as SDL textures at most, per cache; a stream's
@@ -566,6 +693,20 @@ pub(super) fn native_output_count(dpb_slots: usize) -> usize {
     dpb_slots + 2
 }
 
+/// Builds the combined acquire (`incoming_image`) and release (`old_image`) barrier pair for
+/// `NativeQueue::swap`, keeping each barrier scoped to its picture's queue-family transition.
+pub(super) fn native_swap_barriers(
+    incoming_image: vk::Image,
+    incoming_families: [u32; 4],
+    old_image: vk::Image,
+    old_families: [u32; 4],
+) -> [vk::ImageMemoryBarrier2<'static>; 2] {
+    [
+        native_sampled_acquire_barrier(incoming_image, [incoming_families[0], incoming_families[1]]),
+        native_sampled_release_barrier(old_image, [old_families[2], old_families[3]]),
+    ]
+}
+
 #[cfg(test)]
 mod acquire_tests {
     use ash::vk::Handle as _;
@@ -581,12 +722,14 @@ mod acquire_tests {
     /// `PREP_MODE_EXTERNAL_IMPORT` fallback) discarded the surface VA-API wrote on ANV
     /// (128/128 to 0/128 matching rows; Mesa destroys imported contents on a write-access
     /// transition out of UNDEFINED, Vulkan-Docs#2652), while a merely claimed GENERAL
-    /// read bit-perfect. No ownership transfer (`IGNORED` destination, external source):
-    /// the import stays externally owned in tracking until its acquire.
+    /// read bit-perfect. Because the import is `SharingMode::EXCLUSIVE`,
+    /// `VUID-VkImageMemoryBarrier2-srcQueueFamilyIndex-04087` requires
+    /// `VK_QUEUE_FAMILY_EXTERNAL` to pair with `presenter_family`, never `IGNORED`.
     #[test]
     fn a_fresh_imports_map_time_transition_matches_ffmpeg_sync_read() {
         let image = vk::Image::from_raw(0x10);
-        let barrier = import_map_transition(image);
+        let presenter_family = 3;
+        let barrier = import_map_transition(image, presenter_family);
         assert_eq!(barrier.image, image);
         assert_eq!(barrier.old_layout.as_raw(), vk::ImageLayout::UNDEFINED.as_raw(), "the creation layout");
         assert_eq!(barrier.old_layout.as_raw(), fresh_import_layout().as_raw());
@@ -600,7 +743,12 @@ mod acquire_tests {
             "READ only, as FFmpeg's sync path maps it; write access here discards on ANV"
         );
         assert_eq!(barrier.src_queue_family_index, vk::QUEUE_FAMILY_EXTERNAL);
-        assert_eq!(barrier.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            barrier.dst_queue_family_index,
+            presenter_family,
+            "EXCLUSIVE external import must target presenter_family, never QUEUE_FAMILY_IGNORED (VUID 04087)"
+        );
+        assert_ne!(barrier.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
         assert_eq!(barrier.subresource_range.aspect_mask.as_raw(), vk::ImageAspectFlags::COLOR.as_raw());
         assert_eq!(barrier.subresource_range.level_count, 1);
         assert_eq!(barrier.subresource_range.layer_count, 1);
@@ -653,5 +801,79 @@ mod acquire_tests {
             all,
             "a decode image: its decode access changes nothing"
         );
+    }
+
+    #[test]
+    fn other_sampling_held_checks_both_other_modes_on_every_transition() {
+        assert!(!other_sampling_held(SamplingMode::Vaapi, 2, 0, 0));
+        assert!(other_sampling_held(SamplingMode::Vaapi, 0, 1, 0));
+        assert!(other_sampling_held(SamplingMode::Vaapi, 0, 0, 1));
+
+        assert!(!other_sampling_held(SamplingMode::FfmpegVulkan, 0, 2, 0));
+        assert!(other_sampling_held(SamplingMode::FfmpegVulkan, 1, 0, 0));
+        assert!(other_sampling_held(SamplingMode::FfmpegVulkan, 0, 0, 1));
+
+        assert!(!other_sampling_held(SamplingMode::NativeVulkan, 0, 0, 2));
+        assert!(other_sampling_held(SamplingMode::NativeVulkan, 1, 0, 0));
+        assert!(other_sampling_held(SamplingMode::NativeVulkan, 0, 1, 0));
+    }
+
+    #[test]
+    fn sampled_releases_picture_immediately_when_finished_without_wait_wraparound() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct Token(Arc<AtomicUsize>);
+        impl Drop for Token {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        struct FenceGpu {
+            finished_slots: [bool; 3],
+        }
+        impl SampleGpu for FenceGpu {
+            fn flush(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn wait(&mut self, slot: usize) -> Result<(), String> {
+                self.finished_slots[slot] = true;
+                Ok(())
+            }
+            fn finished(&self, slot: usize) -> bool {
+                self.finished_slots[slot]
+            }
+            fn acquire(&mut self, _slot: usize) -> Result<(), String> {
+                Ok(())
+            }
+            fn release(&mut self, slot: usize) -> Result<(), String> {
+                self.finished_slots[slot] = false;
+                Ok(())
+            }
+        }
+
+        let dropped_0 = Arc::new(AtomicUsize::new(0));
+        let mut gpu = FenceGpu {
+            finished_slots: [true, true, true],
+        };
+        let mut sampled = Sampled::new(3);
+        sampled
+            .show(&mut gpu, Arc::new(Token(dropped_0.clone())))
+            .unwrap();
+        // Frame 1 replaces frame 0 on slot 0 (which hasn't finished releasing yet).
+        sampled
+            .show(&mut gpu, Arc::new(Token(Arc::new(AtomicUsize::new(0)))))
+            .unwrap();
+        assert_eq!(dropped_0.load(Ordering::Relaxed), 0);
+        // Mark slot 0's release finished before slot 0 wraps around: showing on slot 2
+        // runs collect(), dropping frame 0 immediately without waiting for slot 0's wrap.
+        gpu.finished_slots[0] = true;
+        sampled
+            .show(&mut gpu, Arc::new(Token(Arc::new(AtomicUsize::new(0)))))
+            .unwrap();
+        assert_eq!(dropped_0.load(Ordering::Relaxed), 1);
+        sampled.finish(&mut gpu).unwrap();
+        assert_eq!(sampled.held(), 0);
     }
 }

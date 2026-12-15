@@ -176,6 +176,9 @@ public abstract class AbstractController {
     public void bindAudio(com.limelight.nvstream.NvConnection connection, int number) {}
     public boolean headphoneAudio(short[] samples, int length, float volume) { return false; }
 
+    /** Fast non-blocking check for whether USB controller headphone audio is currently routed. */
+    public boolean isHeadphoneAudioActive() { return false; }
+
     public void setAdaptiveTriggers(byte eventFlags, byte typeLeft, byte typeRight, byte[] left, byte[] right) {}
 
     public void setLed(byte r, byte g, byte b) {}

@@ -393,10 +393,11 @@ bool VulkanRenderer::init(ANativeWindow* output) {
 
     // An aligned front buffer draws frames presented ahead at their scan, which needs no
     // display timing
-    presentAhead_ = (hasDisplayTimingExt_ || (frontBufferAligned_ && hasSharedPresentExt_)) &&
-            pacer_.mode() == PacingMode::HostTimed;
+    const bool initialPresentAhead = PresentScheduler::shouldPresentAhead(
+            hasDisplayTimingExt_, frontBufferAligned_, hasSharedPresentExt_, pacer_.mode() == PacingMode::HostTimed);
+    presentAhead_.store(initialPresentAhead, std::memory_order_relaxed);
     instant_ = pacer_.mode() == PacingMode::HostTimed && pacer_.timeline().jitterBuffer() == JitterBuffer::Instant;
-    pacer_.setPresentAhead(presentAhead_);
+    pacer_.setPresentAhead(initialPresentAhead);
     pacer_.setPresentGuardNs(presentScheduler_.guardNs());
 
     char configuration[512];

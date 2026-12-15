@@ -19,7 +19,7 @@
 use std::ffi::CStr;
 use std::fmt;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ use vk::native::{
     StdVideoH264SequenceParameterSetVui, StdVideoH264SpsFlags, StdVideoH264SpsVuiFlags,
 };
 
-use super::dpb::{Dpb, DpbError, RefLists};
+use super::dpb::{Dpb, DpbError, RefFrame};
 use super::types::{CodecParams, ParseError, PictureInfo, SliceKind};
 
 /// Device extensions the probe requires, in `vk::String` order of the enable list.
@@ -333,6 +333,11 @@ impl RingTracker {
     /// Submits recorded but not yet fence-confirmed.
     pub(super) fn outstanding_len(&self) -> usize {
         self.outstanding.len()
+    }
+
+    /// Whether `Session::drop` must wait on the timeline semaphore or auxiliary fence.
+    pub(super) fn drop_should_wait_timeline(signalled: u64) -> bool {
+        signalled > 0
     }
 
     /// The ring slot the next submit takes.
@@ -922,6 +927,26 @@ impl OutputLease {
         self.queue_family
     }
 
+    /// The Vulkan sharing mode the leased output image was created with
+    /// (`CONCURRENT` when decode and consumer queue families differ, `EXCLUSIVE`
+    /// when every consumer shares the decode family).
+    pub fn sharing_mode(&self) -> vk::SharingMode {
+        self.slot
+            .as_ref()
+            .map_or(vk::SharingMode::EXCLUSIVE, |slot| slot.sharing_mode)
+    }
+
+    /// Whether `queue_family` may access the leased output image without a
+    /// queue-family ownership transfer: either it is the producing decode family,
+    /// or the image was created `CONCURRENT` listing `queue_family`.
+    pub fn shared_with(&self, queue_family: u32) -> bool {
+        self.queue_family == queue_family
+            || self.slot.as_ref().is_some_and(|slot| {
+                slot.sharing_mode == vk::SharingMode::CONCURRENT
+                    && slot.shared_families.contains(&queue_family)
+            })
+    }
+
     /// The whole-picture format of the leased image.
     pub fn format(&self) -> vk::Format {
         self.format
@@ -975,20 +1000,9 @@ impl Drop for OutputLease {
     }
 }
 
-/// The distinct slot indices the default lists name, L0 first (deduplicated).
-fn listed_slots(lists: &RefLists) -> Vec<usize> {
-    let mut listed: Vec<usize> = Vec::new();
-    for reference in lists.l0.iter().chain(lists.l1.iter()) {
-        if !listed.contains(&reference.slot) {
-            listed.push(reference.slot);
-        }
-    }
-    listed
-}
-
 /// Inserts `info` through the DPB's protected allocation, mapping its
 /// no-safe-victim outcome to this session's fatal reference-eviction refusal:
-/// `Dpb::apply_picture` protects every slot in `info`'s spec default lists,
+/// `Dpb::apply_picture` protects every slot in `info`'s spec reference lists,
 /// every long-term slot and every MMCO-named slot, evicts transient-first, and
 /// returns `DpbError::Exhausted` without mutating the DPB when no safe victim
 /// exists. Exhausted surfaces as [`VkDecodeError::ReferenceEvicted`] (fatal:
@@ -1033,16 +1047,52 @@ pub(super) fn begin_reference_slots<'a>(
     slots
 }
 
-/// The reference lists a picture submits against: an IDR picture decodes against
-/// an empty DPB (`apply_picture` clears it), so its lists are empty regardless of
-/// what the pre-clear DPB held — lists taken before the clear would bind stale
-/// pre-clear references (and trip the replaced-by-current check spuriously).
-fn ref_lists_for(dpb: &Dpb, info: &PictureInfo) -> RefLists {
+/// All active DPB reference pictures submitted in `pReferenceSlots` for `info`:
+/// an IDR clears the DPB and binds no prior references, while any non-IDR
+/// binds every live short- and long-term reference slot regardless of
+/// `num_ref_idx_l0/l1_active`, because `ref_pic_list_modification` (Moonlight
+/// RFI / LTR) can select any retained DPB slot.
+fn active_h264_references(dpb: &Dpb, info: &PictureInfo) -> Vec<RefFrame> {
     if info.is_idr {
-        RefLists::default()
+        Vec::new()
     } else {
-        dpb.default_ref_lists_for(info)
+        dpb.references().collect()
     }
+}
+
+/// Builds `StdVideoDecodeH264ReferenceInfo` for one active DPB reference slot:
+/// per Vulkan Video H.264, `FrameNum` carries `long_term_frame_idx` for long-term
+/// references and `frame_num` for short-term references.
+fn build_h264_reference_info(
+    reference: &RefFrame,
+    delta_poc_bottom: i32,
+) -> StdVideoDecodeH264ReferenceInfo {
+    build_setup_reference_info(
+        reference.long_term_frame_idx.unwrap_or(reference.frame_num),
+        reference.poc,
+        delta_poc_bottom,
+        reference.long_term_frame_idx.is_some(),
+    )
+}
+
+/// Builds `StdVideoDecodeH264ReferenceInfo` for `pSetupReferenceSlot` from the
+/// allocated DPB slot `slot_index` (not `frame_num` lookup, which breaks across
+/// MMCO op 5 frame_num reset or stale-frame aliasing).
+fn build_h264_setup_reference_info(
+    dpb: &Dpb,
+    slot_index: usize,
+    info: &PictureInfo,
+) -> StdVideoDecodeH264ReferenceInfo {
+    let lt_idx = info
+        .is_reference
+        .then(|| dpb.slot_long_term_frame_idx(slot_index))
+        .flatten();
+    build_setup_reference_info(
+        lt_idx.unwrap_or(info.frame_num),
+        info.poc,
+        info.delta_poc_bottom,
+        lt_idx.is_some(),
+    )
 }
 
 /// Whether `params` is exactly the parameter set a session opened with. Full
@@ -1422,6 +1472,8 @@ pub struct PictureSlot {
     pub(super) view: vk::ImageView,
     pub(super) semaphore_guard: Option<Arc<SemaphoreGuard>>,
     pub(super) device_guard: Arc<DeviceGuard>,
+    pub(super) sharing_mode: vk::SharingMode,
+    pub(super) shared_families: Arc<[u32]>,
 }
 
 impl Drop for PictureSlot {
@@ -1667,20 +1719,126 @@ fn std_level_idc(level_idc: u32) -> Option<u32> {
     })
 }
 
+/// Destination sink for packed Vulkan Video bitstream bytes without an intermediate heap `Vec<u8>`.
+pub(super) trait BitstreamSink {
+    fn byte_len(&self) -> usize;
+    fn append(&mut self, bytes: &[u8]) -> Option<()>;
+}
+
+impl BitstreamSink for Vec<u8> {
+    fn byte_len(&self) -> usize {
+        self.len()
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Option<()> {
+        self.extend_from_slice(bytes);
+        Some(())
+    }
+}
+
+/// Host-visible mapped GPU staging buffer written once per decode submission.
+pub(super) struct MappedSlice<'a> {
+    ptr: *mut u8,
+    capacity: usize,
+    written: usize,
+    _lifetime: std::marker::PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> MappedSlice<'a> {
+    /// Wrap a host-mapped staging buffer of `capacity` bytes.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must point to `capacity` host-visible writable bytes that remain valid and unaliased
+    /// for `'a` while no GPU command reads from this ring slot.
+    pub(super) unsafe fn new(ptr: *mut u8, capacity: usize) -> Self {
+        Self {
+            ptr,
+            capacity,
+            written: 0,
+            _lifetime: std::marker::PhantomData,
+        }
+    }
+
+    /// Zero any alignment padding between `self.written` and `padded`.
+    pub(super) fn zero_pad(self, padded: usize) {
+        if padded > self.written && padded <= self.capacity {
+            // SAFETY: constructor guarantees `capacity` writable, exclusively borrowed bytes at `ptr`.
+            unsafe {
+                ptr::write_bytes(self.ptr.add(self.written), 0, padded - self.written);
+            }
+        }
+    }
+}
+
+impl BitstreamSink for MappedSlice<'_> {
+    fn byte_len(&self) -> usize {
+        self.written
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Option<()> {
+        let end = self.written.checked_add(bytes.len())?;
+        if end > self.capacity {
+            return None;
+        }
+        if !bytes.is_empty() {
+            // SAFETY: `end <= self.capacity` and `self` exclusively owns the mapped range.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(self.written), bytes.len());
+            }
+        }
+        self.written = end;
+        Some(())
+    }
+}
+
+/// Total Annex-B packed length (`4 + slice.len()` per slice) while bounds-checking each range.
+pub(super) fn annex_b_slices_len<'a>(
+    au: &[u8],
+    ranges: impl IntoIterator<Item = &'a std::ops::Range<usize>>,
+) -> Option<usize> {
+    let mut total = 0usize;
+    for range in ranges {
+        let slice = au.get(range.clone())?;
+        total = total.checked_add(4)?.checked_add(slice.len())?;
+    }
+    Some(total)
+}
+
+/// Round `packed_len` up to `min_alignment`; returns `Some(Err(padded))` if over `capacity`.
+pub(super) fn padded_bitstream_size(
+    packed_len: usize,
+    min_alignment: u64,
+    capacity: usize,
+) -> Option<std::result::Result<usize, usize>> {
+    let alignment = usize::try_from(min_alignment).ok()?.max(1);
+    let padded = packed_len.checked_next_multiple_of(alignment)?;
+    if padded > capacity {
+        Some(Err(padded))
+    } else {
+        Some(Ok(padded))
+    }
+}
+
 /// Appends one access unit's slices to `out` as Annex-B NAL units (fresh start codes,
 /// emulation-prevention bytes inside the copied ranges preserved) and returns each slice's
 /// offset in `out`. This is the bitstream-buffer layout the H.264 decode info points at:
 /// `pSliceOffsets` are exactly these offsets into the `VkBuffer` the bytes are copied to.
-fn pack_slice_ranges(au: &[u8], info: &PictureInfo, out: &mut Vec<u8>) -> Result<Vec<u32>> {
+fn pack_slice_ranges(
+    au: &[u8],
+    info: &PictureInfo,
+    out: &mut impl BitstreamSink,
+) -> Result<Vec<u32>> {
     let mut offsets = Vec::with_capacity(info.slices.len());
     for slice in &info.slices {
-        let start = u32::try_from(out.len()).map_err(|_| VkDecodeError::Overflow)?;
+        let start = u32::try_from(out.byte_len()).map_err(|_| VkDecodeError::Overflow)?;
         offsets.push(start);
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(
+        out.append(&[0, 0, 0, 1]).ok_or(VkDecodeError::Overflow)?;
+        out.append(
             au.get(slice.nal_range.clone())
                 .ok_or(VkDecodeError::Overflow)?,
-        );
+        )
+        .ok_or(VkDecodeError::Overflow)?;
     }
     Ok(offsets)
 }
@@ -1724,8 +1882,9 @@ pub struct Session {
     commands: vk::CommandBuffer,
     copy_pool: vk::CommandPool,
     copy_commands: vk::CommandBuffer,
-    /// The auxiliary path's fence (see `commands`).
+    /// The auxiliary path's fence (see `commands`), plus whether a submit on it is in flight.
     fence: vk::Fence,
+    fence_in_flight: AtomicBool,
     /// The fully-async decode ring (filled by `open_decode_ring` at open):
     /// one command buffer, fence and bitstream buffer per in-flight slot, so
     /// `decode_picture` acknowledges submits without a per-picture CPU wait.
@@ -1764,9 +1923,9 @@ pub struct Session {
     /// The `maxActiveReferencePictures` this session was created with: a picture
     /// naming more distinct active references is refused before submit.
     active_reference_pictures: u32,
-    /// Bottom POC (`poc + delta_poc_bottom`) recorded per DPB slot when its
-    /// picture was applied, for the active-reference `PicOrderCnt` pairs.
-    slot_poc_bottom: Vec<i32>,
+    /// `delta_poc_bottom` recorded per DPB slot when its picture was applied, so
+    /// active-reference `PicOrderCnt` stays consistent even after MMCO op 5 rebasing.
+    slot_poc_delta: Vec<i32>,
     /// The full parameter set this session opened with: a picture whose
     /// parameters differ in any field (not just the SPS/PPS ids) is refused.
     opened_params: CodecParams,
@@ -2718,6 +2877,7 @@ impl Session {
                 copy_pool,
                 copy_commands,
                 fence,
+                fence_in_flight: AtomicBool::new(false),
                 ring: Vec::new(),
                 tracker: RingTracker::new(),
                 dpb_images: Vec::new(),
@@ -2768,12 +2928,14 @@ impl Session {
                 coded,
                 display: (params.display_width, params.display_height),
                 active_reference_pictures: active,
-                slot_poc_bottom: vec![0; slots as usize],
+                slot_poc_delta: vec![0; slots as usize],
                 opened_params: params.clone(),
-                // Capacity is the session slot count, so software-DPB slots and
-                // image-pool slots always agree (a driver advertising fewer
-                // slots than max_num_ref_frames must not index past the pools).
-                dpb: Dpb::new(slots, 1u32 << (log2_max_frame_num_minus4 + 4)),
+                // Use the SPS `max_num_ref_frames` + 1 decode slot (capacity <= slots,
+                // verified at open above) rather than inflating the SPS reference budget.
+                dpb: Dpb::with_decode_slot(
+                    params.max_num_ref_frames,
+                    1u32 << (log2_max_frame_num_minus4 + 4),
+                ),
                 std_params,
                 sps_id,
                 pps_id,
@@ -2825,6 +2987,7 @@ impl Session {
             vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
         // SAFETY: handles made by this session; the transition is fenced and waited here.
         unsafe {
+            let empty_families: Arc<[u32]> = Arc::from([]);
             let mut dpb_images = Vec::new();
             if self.layered_dpb && self.mode == OutputMode::Distinct {
                 // Layered DPB (FFmpeg `libavcodec/vulkan_decode.c:1410-1411,1415-1464`
@@ -2839,6 +3002,8 @@ impl Session {
                     dpb_view_usage,
                     self.dpb_component_mapping,
                     self.layered_array_layers,
+                    vk::SharingMode::EXCLUSIVE,
+                    &empty_families,
                     mem_props,
                     profile,
                     None,
@@ -2852,6 +3017,8 @@ impl Session {
                         dpb_view_usage,
                         self.dpb_component_mapping,
                         1,
+                        vk::SharingMode::EXCLUSIVE,
+                        &empty_families,
                         mem_props,
                         profile,
                         None,
@@ -2861,6 +3028,20 @@ impl Session {
             self.dpb_images = dpb_images;
             let mut output_handles: Vec<vk::Image> = Vec::new();
             if self.mode == OutputMode::Distinct {
+                // Distinct output images are consumed on the presenter/copy queue
+                // family (which typically differs from the dedicated decode family
+                // on RADV, ANV and NVIDIA). Create them CONCURRENT over the unique
+                // decode + copy + graphics families when > 1 family exists (as
+                // FFmpeg's `hwcontext_vulkan.c` does), avoiding invalid one-sided
+                // QFOT barriers and keeping AV1 `show_existing_frame` and dropped
+                // frames spec-valid.
+                let (output_sharing_mode, output_families_vec) = query_output_sharing_families(
+                    &self.instance,
+                    self.physical_device,
+                    self.queue_family,
+                    self.copy_family,
+                );
+                let output_families: Arc<[u32]> = Arc::from(output_families_vec);
                 // Slots + 2: the presenter holds the shown frame while the next decodes, so
                 // the output ring must outnumber the DPB (which stays session-owned).
                 // Output slots enter the shared pool owning their image and the session
@@ -2875,6 +3056,8 @@ impl Session {
                         vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
                         self.output_component_mapping,
                         1,
+                        output_sharing_mode,
+                        &output_families,
                         mem_props,
                         profile,
                         Some(Arc::clone(&self.semaphore_guard)),
@@ -2966,9 +3149,7 @@ impl Session {
                 self.device.end_command_buffer(commands)?;
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-                self.device.reset_fences(&[self.fence])?;
-                self.submit2(self.queue, &[submit], self.fence)?;
-                self.wait_fence()?;
+                self.submit_sync_fence(self.queue, submit)?;
             }
             Ok(())
         }
@@ -2988,6 +3169,8 @@ impl Session {
         view_usage: vk::ImageUsageFlags,
         component_mapping: vk::ComponentMapping,
         array_layers: u32,
+        sharing_mode: vk::SharingMode,
+        shared_families: &Arc<[u32]>,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         profile: &vk::VideoProfileInfoKHR<'_>,
         semaphore_guard: Option<Arc<SemaphoreGuard>>,
@@ -2996,6 +3179,10 @@ impl Session {
             usage.contains(view_usage),
             "a picture view's usage is a subset of its image's"
         );
+        debug_assert!(
+            sharing_mode != vk::SharingMode::CONCURRENT || shared_families.len() > 1,
+            "CONCURRENT images require > 1 unique queue family (VUID-VkImageCreateInfo-sharingMode-00942)"
+        );
         // SAFETY: plain Vulkan calls on this session's device.
         unsafe {
             // Every image used as a video picture must carry the profile it belongs
@@ -3003,7 +3190,7 @@ impl Session {
             // pick their decode paths, and an unprofiled image is undefined there.
             let mut profile_list =
                 vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
-            let info = vk::ImageCreateInfo::default()
+            let mut info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(format)
                 .extent(vk::Extent3D {
@@ -3016,10 +3203,13 @@ impl Session {
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(usage)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .sharing_mode(sharing_mode)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
                 .flags(create_flags)
                 .push_next(&mut profile_list);
+            if sharing_mode == vk::SharingMode::CONCURRENT {
+                info = info.queue_family_indices(shared_families);
+            }
             let image = self.device.create_image(&info, None)?;
             // Requirements recomputed from the image actually created (a
             // layered image's size is whatever the driver returns for its
@@ -3109,6 +3299,8 @@ impl Session {
                 view,
                 semaphore_guard,
                 device_guard: Arc::clone(&self.device_guard),
+                sharing_mode,
+                shared_families: Arc::clone(shared_families),
             })
         }
     }
@@ -3211,32 +3403,41 @@ impl Session {
                  a new video session is needed",
             ));
         }
-        // Pack the slices into the staging buffer and copy them to GPU-visible memory.
-        let mut packed: Vec<u8> = Vec::with_capacity(self.bitstream_capacity.min(1 << 20));
-        let slice_offsets = pack_slice_ranges(au, info, &mut packed)?;
-        // Pad the bitstream range to the driver's size alignment (zeros past the slices).
-        let alignment = self.min_bitstream_size_alignment;
-        let padded = packed.len().div_ceil(alignment as usize) * alignment as usize;
-        if padded > self.bitstream_capacity {
-            return unsupported(format!(
-                "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
-                self.bitstream_capacity
-            ));
-        }
+        // Validate packed + aligned bitstream size before claiming a ring slot, then pack
+        // directly into the host-visible staging buffer with no intermediate heap allocation.
+        let packed_len = annex_b_slices_len(au, info.slices.iter().map(|s| &s.nal_range))
+            .ok_or(VkDecodeError::Overflow)?;
+        let padded = match padded_bitstream_size(
+            packed_len,
+            self.min_bitstream_size_alignment,
+            self.bitstream_capacity,
+        ) {
+            Some(Ok(padded)) => padded,
+            Some(Err(padded)) => {
+                return unsupported(format!(
+                    "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
+                    self.bitstream_capacity
+                ));
+            }
+            None => return Err(VkDecodeError::Overflow),
+        };
         // Claim the next ring slot before touching its bitstream buffer: the
         // health poll (and, at ring wrap, the one bounded fence wait) proves
         // the GPU is done reading that slot's previous access unit.
         let ring_slot = self.begin_decode_submit()?;
-        // SAFETY: the staging buffer is ours, host-visible and coherent, and this call is
-        // the only writer; the copy finishes before the submit below. Its slot's
-        // previous submit confirmed above, so no GPU work reads it now.
-        unsafe {
-            let mapped = self.ring[ring_slot].bitstream_mapped;
-            ptr::copy_nonoverlapping(packed.as_ptr(), mapped, packed.len());
-            if padded > packed.len() {
-                ptr::write_bytes(mapped.add(packed.len()), 0, padded - packed.len());
-            }
-        }
+        let slice_offsets = {
+            // SAFETY: the staging buffer is `self.bitstream_capacity` bytes of host-visible,
+            // coherent memory; `begin_decode_submit` above proved no GPU work reads this slot.
+            let mut mapped = unsafe {
+                MappedSlice::new(
+                    self.ring[ring_slot].bitstream_mapped,
+                    self.bitstream_capacity,
+                )
+            };
+            let offsets = pack_slice_ranges(au, info, &mut mapped)?;
+            mapped.zero_pad(padded);
+            offsets
+        };
         // Reserve a free output slot before the DPB mutates: a [`VkDecodeError::PipelineFull`]
         // return must leave no trace (the next access unit still finds its references), and
         // a leased image is never a decode target. The lease owns the taken slot from here;
@@ -3257,16 +3458,20 @@ impl Session {
             self.generation,
             Arc::clone(&self.output_pool),
         ));
-        // IDR pictures decode against the cleared DPB: empty lists (see
-        // `ref_lists_for`), never the stale pre-clear references.
-        let lists = ref_lists_for(&self.dpb, info);
-        let distinct_active = listed_slots(&lists).len();
-        if distinct_active > self.active_reference_pictures as usize {
+        // IDR pictures decode against the cleared DPB: empty set, never stale
+        // pre-clear references. Non-IDR pictures submit every live DPB reference
+        // slot so `ref_pic_list_modification` (RFI/LTR) can select any retained slot.
+        let references = active_h264_references(&self.dpb, info);
+        if references.len() > self.active_reference_pictures as usize {
             return unsupported(format!(
-                "picture names {distinct_active} distinct active references, over this \
+                "picture names {} active references, over this \
                  session's {} maxActiveReferencePictures",
+                references.len(),
                 self.active_reference_pictures
             ));
+        }
+        if references.len() >= self.dpb.capacity() {
+            return Err(VkDecodeError::ReferenceEvicted);
         }
         // Insert through the DPB's protected allocation (see
         // `apply_picture_guarded`): listed, long-term and MMCO-named slots are
@@ -3274,16 +3479,9 @@ impl Session {
         // `Exhausted` refusal propagates fatally before any mutation or
         // submission. An IDR clears the DPB in `apply_picture` regardless.
         let slot_index = apply_picture_guarded(&mut self.dpb, info)?;
-        // Record this picture's bottom POC for later reference infos naming
-        // this slot (see the active-reference PicOrderCnt below).
-        self.slot_poc_bottom[slot_index] = info.poc + info.delta_poc_bottom;
-        // Reference entries, deduplicated by slot, L0 first (the order the lists present).
-        let mut references: Vec<&super::dpb::RefFrame> = Vec::new();
-        for reference in lists.l0.iter().chain(lists.l1.iter()) {
-            if !references.iter().any(|seen| seen.slot == reference.slot) {
-                references.push(reference);
-            }
-        }
+        // Record this picture's bottom-field delta for later reference infos naming
+        // this slot (see `build_h264_reference_info`).
+        self.slot_poc_delta[slot_index] = info.delta_poc_bottom;
         let mut std_references: Vec<StdVideoDecodeH264ReferenceInfo> = Vec::new();
         let mut dpb_slot_infos: Vec<vk::VideoDecodeH264DpbSlotInfoKHR> = Vec::new();
         let mut resources = Vec::new();
@@ -3292,23 +3490,10 @@ impl Session {
             resources.push(self.dpb_picture_resource(reference.slot));
         }
         for (index, reference) in references.iter().enumerate() {
-            let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeH264ReferenceInfoFlags>() };
-            // Frame pictures: both field flags stay clear. Setting both would tell the
-            // driver this entry is a complementary field pair (it then counts as two
-            // active reference pictures and is read with field semantics), while our
-            // DPB slots are whole frames.
-            flags.set_used_for_long_term_reference(u32::from(
-                reference.long_term_frame_idx.is_some(),
+            std_references.push(build_h264_reference_info(
+                reference,
+                self.slot_poc_delta[reference.slot],
             ));
-            flags.set_is_non_existing(0);
-            std_references.push(StdVideoDecodeH264ReferenceInfo {
-                flags,
-                FrameNum: reference.frame_num as u16,
-                reserved: 0,
-                // The reference's own bottom POC (recorded when it was applied),
-                // matching the picture/setup pair shape `[poc, poc + delta]`.
-                PicOrderCnt: [reference.poc, self.slot_poc_bottom[reference.slot]],
-            });
             dpb_slot_infos.push(vk::VideoDecodeH264DpbSlotInfoKHR::default());
             slots.push(
                 vk::VideoReferenceSlotInfoKHR::default()
@@ -3335,12 +3520,7 @@ impl Session {
         // serves only reconstruction), and always wants the reconstructed picture's
         // reference info chained. The slot is activated only when the codec semantics
         // request reference picture setup (is_reference, from nal_ref_idc).
-        let setup_reference = build_setup_reference_info(
-            info.frame_num,
-            info.poc,
-            info.delta_poc_bottom,
-            info.is_reference && self.dpb.is_long_term_pinned(info.frame_num),
-        );
+        let setup_reference = build_h264_setup_reference_info(&self.dpb, slot_index, info);
         let setup_dpb_slot_info =
             vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(&setup_reference);
         let mut setup_slot = vk::VideoReferenceSlotInfoKHR::default()
@@ -3541,9 +3721,7 @@ impl Session {
             self.device.end_command_buffer(commands)?;
             let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
             let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-            self.device.reset_fences(&[self.fence])?;
-            self.submit2(self.queue, &[submit], self.fence)?;
-            self.wait_fence()?;
+            self.submit_sync_fence(self.queue, submit)?;
             Ok(())
         }
     }
@@ -3688,6 +3866,23 @@ impl Session {
         }
     }
 
+    /// Resets `self.fence`, submits `submit` on `queue`, tracks in-flight status, and waits
+    /// on completion so `Drop` never blocks on an unsubmitted fence.
+    unsafe fn submit_sync_fence(
+        &self,
+        queue: vk::Queue,
+        submit: vk::SubmitInfo2<'_>,
+    ) -> Result<()> {
+        // SAFETY: Caller guarantees `queue` and `submit` are valid on `self.device`.
+        unsafe {
+            self.device.reset_fences(&[self.fence])?;
+            self.fence_in_flight.store(false, Ordering::Release);
+            self.submit2(queue, &[submit], self.fence)?;
+            self.fence_in_flight.store(true, Ordering::Release);
+            self.wait_fence()
+        }
+    }
+
     /// Waits for the submission fence (per-submit completion, distinct from the timeline
     /// semaphore the caller also waits on to prove the signalled value arrived).
     fn wait_fence(&self) -> Result<()> {
@@ -3697,7 +3892,10 @@ impl Session {
                 .device
                 .wait_for_fences(&[self.fence], true, WAIT.as_nanos() as u64)
             {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    self.fence_in_flight.store(false, Ordering::Release);
+                    Ok(())
+                }
                 Err(vk::Result::TIMEOUT) => Err(VkDecodeError::FenceTimeout),
                 Err(e) => Err(VkDecodeError::Vulkan(e)),
             }
@@ -3804,13 +4002,6 @@ impl Session {
                 cleanup(&self.device, staging, Some(memory));
                 return Err(VkDecodeError::Vulkan(e));
             }
-            let plane0 = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::PLANE_0,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
             let barrier = |img: vk::Image,
                            range: vk::ImageSubresourceRange,
                            src_stage: vk::PipelineStageFlags2,
@@ -3864,9 +4055,7 @@ impl Session {
                 device.end_command_buffer(commands)?;
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-                device.reset_fences(&[self.fence])?;
-                self.submit2(queue, &[submit], self.fence)?;
-                self.wait_fence()
+                self.submit_sync_fence(queue, submit)
             };
             let copy = vk::ImageCopy {
                 src_subresource: vk::ImageSubresourceLayers {
@@ -3903,100 +4092,34 @@ impl Session {
                     ignored,
                 )
             };
-            let result = if same_family {
-                let barriers = [
-                    barrier(
+            // Output images are CONCURRENT over `[queue_family, copy_family, ...]`
+            // whenever `copy_family != queue_family` (and EXCLUSIVE when they match),
+            // and `drain_ring()` above already fence-waited every decode submit on
+            // the host: both cases transition and copy directly on `self.copy_queue`
+            // with `QUEUE_FAMILY_IGNORED` and queue-valid stage/access masks (never
+            // submitting `VIDEO_DECODE_KHR` on a non-decode copy queue).
+            let pre_barriers = [
+                readback_pre_copy_barrier(image, color_range(), same_family),
+                staging_barrier(
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                ),
+            ];
+            let result = match run(
+                self.copy_commands,
+                self.copy_queue,
+                &pre_barriers,
+                Some(copy),
+            ) {
+                Ok(()) => {
+                    let post_barriers = [readback_post_copy_barrier(
                         image,
-                        plane0,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        ignored,
-                        ignored,
-                    ),
-                    staging_barrier(
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    ),
-                ];
-                run(self.copy_commands, self.copy_queue, &barriers, Some(copy))?;
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    ignored,
-                    ignored,
-                )];
-                run(self.copy_commands, self.copy_queue, &barriers, None)
-            } else {
-                // Release on the decode queue, acquire + copy + release on the copy queue,
-                // acquire back on the decode queue; each submit fenced in between.
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.queue_family,
-                    self.copy_family,
-                )];
-                run(self.commands, self.queue, &barriers, None)?;
-                let barriers = [
-                    barrier(
-                        image,
-                        plane0,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        self.queue_family,
-                        self.copy_family,
-                    ),
-                    staging_barrier(
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    ),
-                ];
-                run(self.copy_commands, self.copy_queue, &barriers, Some(copy))?;
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    self.copy_family,
-                    self.queue_family,
-                )];
-                run(self.copy_commands, self.copy_queue, &barriers, None)?;
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    self.copy_family,
-                    self.queue_family,
-                )];
-                run(self.commands, self.queue, &barriers, None)
+                        color_range(),
+                        same_family,
+                    )];
+                    run(self.copy_commands, self.copy_queue, &post_barriers, None)
+                }
+                Err(e) => Err(e),
             };
             if let Err(e) = result {
                 cleanup(&self.device, staging, Some(memory));
@@ -4038,6 +4161,121 @@ pub(super) fn color_range() -> vk::ImageSubresourceRange {
         base_array_layer: 0,
         layer_count: 1,
     }
+}
+
+/// Computes the Vulkan sharing mode and unique queue-family index list for a distinct
+/// Vulkan Video output image shared between `decode_family` and consumer queue families
+/// (`copy_family` and every physical-device `GRAPHICS` family).
+///
+/// Returns `(SharingMode::CONCURRENT, families)` whenever at least two unique queue
+/// families are present (`VUID-VkImageCreateInfo-sharingMode-00942` / `01420`), or
+/// `(SharingMode::EXCLUSIVE, Vec::new())` when every consumer shares `decode_family`.
+pub(super) fn output_sharing_families(
+    decode_family: u32,
+    copy_family: u32,
+    graphics_families: impl IntoIterator<Item = u32>,
+) -> (vk::SharingMode, Vec<u32>) {
+    let mut families = vec![decode_family];
+    if !families.contains(&copy_family) {
+        families.push(copy_family);
+    }
+    for family in graphics_families {
+        if !families.contains(&family) {
+            families.push(family);
+        }
+    }
+    if families.len() > 1 {
+        (vk::SharingMode::CONCURRENT, families)
+    } else {
+        (vk::SharingMode::EXCLUSIVE, Vec::new())
+    }
+}
+
+/// Queries the physical device's `GRAPHICS` queue families and returns
+/// [`output_sharing_families`] for distinct output images of a session decoding on
+/// `decode_family` with readback/copy family `copy_family`.
+///
+/// # Safety
+/// `physical` must belong to `instance`.
+pub(super) unsafe fn query_output_sharing_families(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    decode_family: u32,
+    copy_family: u32,
+) -> (vk::SharingMode, Vec<u32>) {
+    // SAFETY: Caller guarantees `physical` belongs to `instance`.
+    let qfs = unsafe { queue_families(instance, physical) };
+    let graphics = qfs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &(flags, _, count))| {
+            (count > 0 && flags.contains(vk::QueueFlags::GRAPHICS)).then_some(index as u32)
+        });
+    output_sharing_families(decode_family, copy_family, graphics)
+}
+
+/// Pre-copy barrier recorded on `copy_queue` in `copy_plane0_to_host` (after `drain_ring`
+/// has fence-waited every decode submit on the host). Uses `VK_QUEUE_FAMILY_IGNORED` for
+/// both same-family (`EXCLUSIVE`) and cross-family (`CONCURRENT`) output images, and never
+/// puts `VIDEO_DECODE_KHR` stage/access masks on a non-decode copy queue
+/// (`VUID-vkCmdPipelineBarrier2-srcStageMask-03849` / `03851`).
+pub(super) fn readback_pre_copy_barrier(
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+    same_family: bool,
+) -> vk::ImageMemoryBarrier2<'static> {
+    let (src_stage, src_access) = if same_family {
+        (
+            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+        )
+    } else {
+        (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::NONE,
+        )
+    };
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+        .old_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range)
+}
+
+/// Post-copy restore barrier recorded on `copy_queue` (and fence-waited before returning)
+/// in `copy_plane0_to_host`. Restores `TRANSFER_SRC_OPTIMAL` -> `VIDEO_DECODE_DST_KHR`
+/// with `VK_QUEUE_FAMILY_IGNORED` and never puts `VIDEO_DECODE_KHR` stage/access masks on
+/// a non-decode copy queue (`VUID-vkCmdPipelineBarrier2-dstStageMask-03850`).
+pub(super) fn readback_post_copy_barrier(
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+    same_family: bool,
+) -> vk::ImageMemoryBarrier2<'static> {
+    let (dst_stage, dst_access) = if same_family {
+        (
+            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
+            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
+        )
+    } else {
+        (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE)
+    };
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+        .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range)
 }
 
 /// The layout a pooled image enters at session open: DPB images are bound as
@@ -4806,15 +5044,13 @@ impl Drop for Session {
         // submit path: an unbounded device_wait_idle here would hang Drop forever on
         // a wedged GPU (the failure mode this module exists next to) — on timeout we
         // proceed and destroy anyway; a wedged device is lost either way.
-        let _ = self.wait_timeline(self.signalled);
-        let _ = self.wait_fence();
-        for slot in &self.ring {
-            // SAFETY: plain Vulkan call on this session's ring fence.
-            let _ = unsafe {
-                self.device
-                    .wait_for_fences(&[slot.fence], true, WAIT.as_nanos() as u64)
-            };
+        if RingTracker::drop_should_wait_timeline(self.signalled) {
+            let _ = self.wait_timeline(self.signalled);
         }
+        if self.fence_in_flight.load(Ordering::Acquire) {
+            let _ = self.wait_fence();
+        }
+        let _ = self.drain_ring();
         unsafe {
             // Ring slots (bitstream buffer/fence per slot; command buffers
             // freed together below). The open-time bitstream fields were
@@ -4945,6 +5181,21 @@ mod tests {
         // All remaining signal, in order: confirmation catches up fully.
         assert_eq!(tracker.advance(&[true, true, true]), 4);
         assert_eq!(tracker.outstanding_len(), 0);
+        assert!(tracker.outstanding_slots().is_empty());
+        assert!(!RingTracker::drop_should_wait_timeline(0));
+        assert!(RingTracker::drop_should_wait_timeline(1));
+    }
+
+    #[test]
+    fn ring_tracker_outstanding_slots_excludes_never_submitted_slots() {
+        let mut tracker = RingTracker::new();
+        assert!(tracker.outstanding_slots().is_empty());
+        tracker.record_submit(1, tracker.next_slot());
+        assert_eq!(tracker.outstanding_slots(), vec![0]);
+        tracker.record_submit(2, tracker.next_slot());
+        assert_eq!(tracker.outstanding_slots(), vec![0, 1]);
+        tracker.advance(&[true]);
+        assert_eq!(tracker.outstanding_slots(), vec![1]);
     }
 
     #[test]
@@ -5469,6 +5720,8 @@ mod tests {
                 device_guard: Arc::clone(guard),
             })),
             device_guard: Arc::clone(guard),
+            sharing_mode: vk::SharingMode::EXCLUSIVE,
+            shared_families: Arc::from([]),
         })
     }
 
@@ -5494,6 +5747,172 @@ mod tests {
         );
         let back = pool.take().expect("the returned slot");
         assert!(Arc::ptr_eq(&back, &slot), "the same slot came back");
+    }
+
+    #[test]
+    fn output_sharing_families_uses_concurrent_only_for_distinct_families() {
+        // Single-family device: EXCLUSIVE with no family list (VUID 00942).
+        let (mode, fams) = output_sharing_families(0, 0, [0]);
+        assert_eq!(mode.as_raw(), vk::SharingMode::EXCLUSIVE.as_raw());
+        assert!(fams.is_empty());
+
+        // Typical discrete GPU (decode = 3, copy/graphics = 0): CONCURRENT over [3, 0].
+        let (mode, fams) = output_sharing_families(3, 0, [0]);
+        assert_eq!(mode.as_raw(), vk::SharingMode::CONCURRENT.as_raw());
+        assert_eq!(fams, vec![3, 0]);
+
+        // Transfer-first GPU (decode = 2, copy = 0, graphics = [1, 1, 2]): unique list [2, 0, 1].
+        let (mode, fams) = output_sharing_families(2, 0, [1, 1, 2, 0]);
+        assert_eq!(mode.as_raw(), vk::SharingMode::CONCURRENT.as_raw());
+        assert_eq!(fams, vec![2, 0, 1]);
+    }
+
+    #[test]
+    fn lease_reports_sharing_mode_and_shared_queue_families() {
+        let guard = inert_device_guard(0x5678);
+        let concurrent_slot = Arc::new(PictureSlot {
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+            semaphore_guard: Some(Arc::new(SemaphoreGuard {
+                semaphore: vk::Semaphore::null(),
+                device_guard: Arc::clone(&guard),
+            })),
+            device_guard: Arc::clone(&guard),
+            sharing_mode: vk::SharingMode::CONCURRENT,
+            shared_families: Arc::from([3u32, 0u32]),
+        });
+        let pool = Arc::new(FreeList::new(Vec::new()));
+        let lease = OutputLease::new(
+            concurrent_slot,
+            1,
+            3,
+            PREFERRED_FORMAT,
+            1,
+            Arc::clone(&pool),
+        );
+        assert_eq!(
+            lease.sharing_mode().as_raw(),
+            vk::SharingMode::CONCURRENT.as_raw()
+        );
+        assert!(lease.shared_with(3));
+        assert!(lease.shared_with(0));
+        assert!(!lease.shared_with(1));
+
+        let exclusive_slot = dummy_output_slot(&guard);
+        let exclusive_lease = OutputLease::new(exclusive_slot, 1, 3, PREFERRED_FORMAT, 1, pool);
+        assert_eq!(
+            exclusive_lease.sharing_mode().as_raw(),
+            vk::SharingMode::EXCLUSIVE.as_raw()
+        );
+        assert!(exclusive_lease.shared_with(3));
+        assert!(!exclusive_lease.shared_with(0));
+    }
+
+    #[test]
+    fn readback_barriers_keep_ignored_families_and_valid_queue_stages() {
+        use ash::vk::Handle as _;
+        let image = vk::Image::from_raw(0x99);
+        let range = color_range();
+
+        // Cross-family (CONCURRENT output image): never put VIDEO_DECODE_KHR on copy_queue.
+        let pre_cross = readback_pre_copy_barrier(image, range, false);
+        assert_eq!(
+            pre_cross.subresource_range.aspect_mask.as_raw(),
+            vk::ImageAspectFlags::COLOR.as_raw()
+        );
+        assert_eq!(pre_cross.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(pre_cross.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            pre_cross.src_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()
+        );
+        assert_eq!(
+            pre_cross.src_access_mask.as_raw(),
+            vk::AccessFlags2::NONE.as_raw()
+        );
+        assert!(
+            !pre_cross
+                .src_stage_mask
+                .contains(vk::PipelineStageFlags2::VIDEO_DECODE_KHR)
+        );
+        assert!(
+            !pre_cross
+                .src_access_mask
+                .contains(vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR)
+        );
+        assert_eq!(
+            pre_cross.dst_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::COPY.as_raw()
+        );
+        assert_eq!(
+            pre_cross.dst_access_mask.as_raw(),
+            vk::AccessFlags2::TRANSFER_READ.as_raw()
+        );
+        assert_eq!(
+            pre_cross.old_layout.as_raw(),
+            vk::ImageLayout::VIDEO_DECODE_DST_KHR.as_raw()
+        );
+        assert_eq!(
+            pre_cross.new_layout.as_raw(),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw()
+        );
+
+        let post_cross = readback_post_copy_barrier(image, range, false);
+        assert_eq!(
+            post_cross.subresource_range.aspect_mask.as_raw(),
+            vk::ImageAspectFlags::COLOR.as_raw()
+        );
+        assert_eq!(post_cross.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(post_cross.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            post_cross.src_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::COPY.as_raw()
+        );
+        assert_eq!(
+            post_cross.src_access_mask.as_raw(),
+            vk::AccessFlags2::TRANSFER_READ.as_raw()
+        );
+        assert_eq!(
+            post_cross.dst_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::NONE.as_raw()
+        );
+        assert_eq!(
+            post_cross.dst_access_mask.as_raw(),
+            vk::AccessFlags2::NONE.as_raw()
+        );
+        assert_eq!(
+            post_cross.old_layout.as_raw(),
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw()
+        );
+        assert_eq!(
+            post_cross.new_layout.as_raw(),
+            vk::ImageLayout::VIDEO_DECODE_DST_KHR.as_raw()
+        );
+
+        // Same-family (EXCLUSIVE output image): decode stage valid on the shared queue.
+        let pre_same = readback_pre_copy_barrier(image, range, true);
+        assert_eq!(pre_same.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(pre_same.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            pre_same.src_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::VIDEO_DECODE_KHR.as_raw()
+        );
+        assert_eq!(
+            pre_same.src_access_mask.as_raw(),
+            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR.as_raw()
+        );
+        let post_same = readback_post_copy_barrier(image, range, true);
+        assert_eq!(post_same.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(post_same.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(
+            post_same.dst_stage_mask.as_raw(),
+            vk::PipelineStageFlags2::VIDEO_DECODE_KHR.as_raw()
+        );
+        assert_eq!(
+            post_same.dst_access_mask.as_raw(),
+            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR.as_raw()
+        );
     }
 
     #[test]
@@ -5990,14 +6409,110 @@ mod tests {
         current.slice_type = SliceKind::P;
         current.num_ref_idx_l0_active = 1;
         current.num_ref_idx_l1_active = 0;
-        let non_idr = ref_lists_for(&dpb, &current);
-        assert_eq!(non_idr.l0.len(), 1, "a normal picture lists the occupant");
+        let non_idr = active_h264_references(&dpb, &current);
+        assert_eq!(non_idr.len(), 1, "a normal picture lists the occupant");
         current.is_idr = true;
-        let idr = ref_lists_for(&dpb, &current);
+        let idr = active_h264_references(&dpb, &current);
         assert!(
-            idr.l0.is_empty() && idr.l1.is_empty(),
+            idr.is_empty(),
             "an IDR decodes against the cleared DPB, never stale references"
         );
+    }
+
+    #[test]
+    fn active_references_keep_all_dpb_slots_even_when_active_count_is_1() {
+        // Low-latency RFI/LTR stream: SPS allows 4 refs, DPB holds 3 frames
+        // (including an LTR at frame 0), current P-slice sets num_ref_idx_l0_active = 1.
+        // Vulkan `pReferenceSlots` must bind all 3 DPB slots, never truncate to 1.
+        let mut dpb = Dpb::with_decode_slot(4, 16);
+        for frame_num in 0..3 {
+            dpb.apply_picture(&dpb_picture(frame_num, frame_num as i32 * 2))
+                .unwrap();
+        }
+        assert!(dpb.mark_long_term(0, 2));
+        let mut current = dpb_picture(3, 6);
+        current.slice_type = SliceKind::P;
+        current.num_ref_idx_l0_active = 1;
+        let refs = active_h264_references(&dpb, &current);
+        assert_eq!(refs.len(), 3, "every live DPB ref must be bound");
+        let ref_infos: Vec<_> = refs
+            .iter()
+            .map(|r| build_h264_reference_info(r, 0))
+            .collect();
+        let ltr = ref_infos
+            .iter()
+            .find(|info| info.flags.used_for_long_term_reference() == 1)
+            .expect("LTR slot included");
+        assert_eq!(
+            ltr.FrameNum, 2,
+            "LTR ReferenceInfo::FrameNum must be long_term_frame_idx (2), not frame_num (0)"
+        );
+        let st = ref_infos
+            .iter()
+            .find(|info| info.PicOrderCnt[0] == 4)
+            .expect("short-term slot included");
+        assert_eq!(st.flags.used_for_long_term_reference(), 0);
+        assert_eq!(st.FrameNum, 2);
+    }
+
+    #[test]
+    fn setup_reference_uses_allocated_slot_and_long_term_frame_idx() {
+        use crate::native_decode::types::MmcoOp;
+        let mut dpb = Dpb::with_decode_slot(16, 16);
+        assert_eq!(
+            dpb.capacity(),
+            17,
+            "with_decode_slot(16) reserves 16 ref slots + 1 decode target"
+        );
+        // IDR with long_term_reference_flag: FrameNum must be long_term_frame_idx (0).
+        let mut idr_lt = dpb_picture(7, 0);
+        idr_lt.is_idr = true;
+        idr_lt.ref_marking.long_term_reference_flag = true;
+        let idr_slot = dpb.apply_picture(&idr_lt).unwrap();
+        let idr_setup = build_h264_setup_reference_info(&dpb, idr_slot, &idr_lt);
+        assert_eq!(idr_setup.flags.used_for_long_term_reference(), 1);
+        assert_eq!(idr_setup.FrameNum, 0);
+
+        // Non-reference picture sharing frame_num=7 with the LTR slot must NOT inherit LTR.
+        let mut non_ref = dpb_picture(7, 2);
+        non_ref.is_reference = false;
+        non_ref.nal_ref_idc = 0;
+        let non_ref_slot = dpb.apply_picture(&non_ref).unwrap();
+        let non_ref_setup = build_h264_setup_reference_info(&dpb, non_ref_slot, &non_ref);
+        assert_eq!(non_ref_setup.flags.used_for_long_term_reference(), 0);
+        assert_eq!(non_ref_setup.FrameNum, 7);
+
+        // MMCO op 5 + op 4 + op 6 (long_term_frame_idx = 3) resets slot.frame_num = 0
+        // while info.frame_num = 9: slot-based lookup still detects LT3 and sets FrameNum = 3.
+        let mut op5_op6 = dpb_picture(9, 10);
+        op5_op6.ref_marking.adaptive = true;
+        op5_op6.ref_marking.ops = vec![
+            MmcoOp {
+                operation: 5,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 0,
+                max_long_term_frame_idx_plus1: 0,
+            },
+            MmcoOp {
+                operation: 4,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 0,
+                max_long_term_frame_idx_plus1: 4,
+            },
+            MmcoOp {
+                operation: 6,
+                difference_of_pic_nums_minus1: 0,
+                long_term_pic_num: 0,
+                long_term_frame_idx: 3,
+                max_long_term_frame_idx_plus1: 0,
+            },
+        ];
+        let op6_slot = dpb.apply_picture(&op5_op6).unwrap();
+        let op6_setup = build_h264_setup_reference_info(&dpb, op6_slot, &op5_op6);
+        assert_eq!(op6_setup.flags.used_for_long_term_reference(), 1);
+        assert_eq!(op6_setup.FrameNum, 3);
     }
 
     #[test]
@@ -6127,5 +6642,48 @@ mod tests {
             }
         }
         (hashes.len() == count).then_some(hashes)
+    }
+
+    #[test]
+    fn mapped_slice_packs_annex_b_with_tail_padding_and_overflow_guard() {
+        let (au, info) = first_picture();
+        let mut expected = Vec::new();
+        let expected_offsets = pack_slice_ranges(&au, &info, &mut expected).unwrap();
+        let packed_len = annex_b_slices_len(&au, info.slices.iter().map(|s| &s.nal_range))
+            .expect("annex_b_slices_len succeeds");
+        assert_eq!(packed_len, expected.len());
+
+        let Ok(padded) = padded_bitstream_size(packed_len, 256, packed_len + 512).unwrap() else {
+            panic!("expected padded size within capacity");
+        };
+        assert_eq!(padded % 256, 0);
+        assert!(padded >= packed_len);
+
+        let mut staging = vec![0xAAu8; padded + 16];
+        let offsets = {
+            // SAFETY: `staging` owns writable memory of length `padded + 16`.
+            let mut mapped = unsafe { MappedSlice::new(staging.as_mut_ptr(), padded) };
+            let offsets = pack_slice_ranges(&au, &info, &mut mapped).unwrap();
+            assert_eq!(mapped.byte_len(), expected.len());
+            mapped.zero_pad(padded);
+            offsets
+        };
+        assert_eq!(offsets, expected_offsets);
+        assert_eq!(&staging[..expected.len()], &expected[..]);
+        assert!(staging[expected.len()..padded].iter().all(|&b| b == 0));
+        assert!(staging[padded..].iter().all(|&b| b == 0xAA));
+
+        // Too-small capacity reports overflow without mutating tail or panicking.
+        let mut tiny = [0x55u8; 4];
+        // SAFETY: `tiny` owns 4 writable bytes.
+        let mut tiny_mapped = unsafe { MappedSlice::new(tiny.as_mut_ptr(), tiny.len()) };
+        assert!(matches!(
+            pack_slice_ranges(&au, &info, &mut tiny_mapped),
+            Err(VkDecodeError::Overflow)
+        ));
+        assert!(matches!(
+            padded_bitstream_size(packed_len, 256, packed_len - 1),
+            Some(Err(_))
+        ));
     }
 }

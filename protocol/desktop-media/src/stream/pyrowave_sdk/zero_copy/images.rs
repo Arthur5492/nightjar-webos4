@@ -1,7 +1,7 @@
 //! Device-local Vulkan plane sets (`SharedImages`), layout transitions for sampling in place,
 //! and decode/reuse timeline semaphores on the renderer's Vulkan device.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +50,13 @@ pub struct SharedImages {
     /// SHADER_READ_ONLY_OPTIMAL and the one back to GENERAL, recorded once (simultaneous use).
     transitions_pool: vk::CommandPool,
     transitions: Vec<[vk::CommandBuffer; 2]>,
+    /// With `PlaneHandoff::Copy`: pre-recorded pipeline barrier command buffer so GPU queue
+    /// semaphore waits execute against a real destination scope without CPU stalling.
+    copy_sync_pool: vk::CommandPool,
+    copy_sync_cmd: vk::CommandBuffer,
+    /// True after `wait_decode_gpu` submits `copy_sync_cmd` until `signal_reuse_after` submits
+    /// the reuse semaphore signal behind it on the queue.
+    copy_sync_pending: AtomicBool,
 }
 
 // SAFETY: Vulkan handles may be used from any thread; the queue only under SDL's lock.
@@ -84,6 +91,8 @@ impl SharedImages {
                 device, queue: sdl.queue, lock: sdl.lock, family: sdl.family, config, handoff: PlaneHandoff::Copy, planes: Vec::new(),
                 decode: vk::Semaphore::null(), reuse: vk::Semaphore::null(), decoded: AtomicU64::new(0), reused: AtomicU64::new(0),
                 transitions_pool: vk::CommandPool::null(), transitions: Vec::new(),
+                copy_sync_pool: vk::CommandPool::null(), copy_sync_cmd: vk::CommandBuffer::null(),
+                copy_sync_pending: AtomicBool::new(false),
             };
             for semaphore in [&mut images.decode, &mut images.reuse] {
                 let mut timeline = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
@@ -123,6 +132,11 @@ impl SharedImages {
                     Ok(()) => images.handoff = PlaneHandoff::Sample,
                     Err(e) => note(&format!("the presenter copies the PyroWave planes: their layout changes for sampling in place cannot be recorded ({e})")),
                 }
+            }
+            if images.handoff == PlaneHandoff::Copy {
+                images
+                    .record_copy_sync()
+                    .map_err(|e| format!("the plane copy barrier cannot be recorded ({e})"))?;
             }
             Ok(Arc::new(images))
         }
@@ -201,6 +215,66 @@ impl SharedImages {
         self.transitions.clear();
     }
 
+    unsafe fn record_copy_sync(&mut self) -> Result<(), vk::Result> {
+        // SAFETY: Caller guarantees `self.device` is live and handles are owned by `self`.
+        unsafe {
+            let device = &self.device;
+            self.copy_sync_pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(self.family),
+                None,
+            )?;
+            let allocated = match device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.copy_sync_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            ) {
+                Ok(buffers) => buffers,
+                Err(e) => {
+                    self.drop_copy_sync();
+                    return Err(e);
+                }
+            };
+            let cmd = allocated[0];
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+            let recorded = device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE),
+                )
+                .and_then(|()| {
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[barrier],
+                        &[],
+                        &[],
+                    );
+                    device.end_command_buffer(cmd)
+                });
+            if let Err(e) = recorded {
+                self.drop_copy_sync();
+                return Err(e);
+            }
+            self.copy_sync_cmd = cmd;
+            Ok(())
+        }
+    }
+
+    unsafe fn drop_copy_sync(&mut self) {
+        if self.copy_sync_pool != vk::CommandPool::null() {
+            // SAFETY: Caller guarantees no recorded command buffer is still pending on the GPU.
+            unsafe { self.device.destroy_command_pool(self.copy_sync_pool, None) };
+        }
+        self.copy_sync_pool = vk::CommandPool::null();
+        self.copy_sync_cmd = vk::CommandBuffer::null();
+    }
+
     /// Makes `set` readable by the draws SDL submits after this: waits on `decode_value` on the
     /// decode timeline at `FRAGMENT_SHADER` and moves its images to `SHADER_READ_ONLY_OPTIMAL`.
     pub fn sampled(&self, set: usize, decode_value: u64) -> Result<(), String> {
@@ -267,6 +341,44 @@ impl SharedImages {
         self.decoded.fetch_max(value, Ordering::AcqRel);
     }
 
+    /// Non-blocking read of the decode timeline semaphore counter value.
+    pub fn decode_completed(&self) -> Result<u64, String> {
+        // SAFETY: `self.decode` is a live timeline semaphore on `self.device`.
+        unsafe { self.device.get_semaphore_counter_value(self.decode) }
+            .map_err(|e| format!("reading the PyroWave decode semaphore failed ({e})"))
+    }
+
+    /// Orders subsequent transfer work on SDL's GPU queue behind `value` on the
+    /// decode timeline without stalling the calling CPU thread.
+    pub fn wait_decode_gpu(&self, value: u64) -> Result<(), String> {
+        if value == 0 {
+            return Ok(());
+        }
+        let semaphores = [self.decode];
+        let values = [value];
+        let stages = [vk::PipelineStageFlags::TRANSFER];
+        let has_sync_cmd = self.copy_sync_cmd != vk::CommandBuffer::null();
+        let buffers = [self.copy_sync_cmd];
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
+        let mut submit = vk::SubmitInfo::default()
+            .wait_semaphores(&semaphores)
+            .wait_dst_stage_mask(&stages)
+            .push_next(&mut timeline);
+        if has_sync_cmd {
+            submit = submit.command_buffers(&buffers);
+        }
+        // SAFETY: The queue is used under SDL's lock; `submit` and its arrays outlive the call.
+        unsafe {
+            SDL_LockMutex(self.lock);
+            let result = self.device.queue_submit(self.queue, &[submit], vk::Fence::null());
+            if result.is_ok() && has_sync_cmd {
+                self.copy_sync_pending.store(true, Ordering::Release);
+            }
+            SDL_UnlockMutex(self.lock);
+            result.map_err(|e| format!("ordering the plane copy after the PyroWave decode failed ({e})"))
+        }
+    }
+
     /// Waits up to `timeout` for the decode that signals `value`.
     pub fn wait_decode(&self, value: u64, timeout: Duration) -> Result<(), String> {
         let semaphores = [self.decode];
@@ -297,7 +409,10 @@ impl SharedImages {
             let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
             let submit = vk::SubmitInfo::default().command_buffers(commands).signal_semaphores(&semaphores).push_next(&mut timeline);
             let result = self.device.queue_submit(self.queue, &[submit], vk::Fence::null());
-            if result.is_ok() { self.reused.store(value, Ordering::Release); }
+            if result.is_ok() {
+                self.reused.store(value, Ordering::Release);
+                self.copy_sync_pending.store(false, Ordering::Release);
+            }
             SDL_UnlockMutex(self.lock);
             result.map(|()| value).map_err(|e| format!("the plane copy's signal cannot be submitted ({e})"))
         }
@@ -350,6 +465,13 @@ impl Drop for SharedImages {
     fn drop(&mut self) {
         // SAFETY: Handles made in `new`; nothing is freed while the GPU may still use it.
         unsafe {
+            if self.copy_sync_pending.load(Ordering::Acquire)
+                && self.reuse != vk::Semaphore::null()
+                && let Err(e) = self.signal_reuse()
+            {
+                eprintln!("nightjar: the PyroWave reuse signal failed during teardown ({e}), so the images stay allocated");
+                return;
+            }
             if self.decode != vk::Semaphore::null() && self.reuse != vk::Semaphore::null() {
                 let semaphores = [self.decode, self.reuse];
                 let values = [self.decoded.load(Ordering::Acquire), self.reused.load(Ordering::Acquire)];
@@ -361,6 +483,7 @@ impl Drop for SharedImages {
             }
             // Every layout change was submitted before a reuse value that was waited for above.
             self.drop_transitions();
+            self.drop_copy_sync();
             for &(image, memory) in &self.planes { self.device.destroy_image(image, None); if memory != vk::DeviceMemory::null() { self.device.free_memory(memory, None); } }
             for semaphore in [self.decode, self.reuse] { if semaphore != vk::Semaphore::null() { self.device.destroy_semaphore(semaphore, None); } }
         }

@@ -57,6 +57,9 @@ final class GameVideoRefresh {
     private boolean hdrRecompositionUnavailableLogged;
     private Boolean sdr10LastHostHdr;
     private HdrPolicy.Status lastHdrStatus = HdrPolicy.Status.QUIET;
+    private int cachedHdrDisplayId = Display.INVALID_DISPLAY;
+    private int[] cachedDisplayHdrTypes;
+    private boolean hasCachedDisplayHdrTypes;
 
     GameVideoRefresh(Game game, GameVideoOutput output) {
         this.game = game;
@@ -287,6 +290,7 @@ final class GameVideoRefresh {
         resetRefreshRecovery();
         if (refreshSwitchMonitor != null) refreshSwitchMonitor.poll(0, null, null, false);
         output.arrHalfRate.reset();
+        invalidateHdrCapabilitiesCache(Display.INVALID_DISPLAY);
         game.messages.status("refresh", null);
         game.messages.status("arr", null);
         game.messages.status("hdr", null);
@@ -579,6 +583,27 @@ final class GameVideoRefresh {
         }
     }
 
+    void invalidateHdrCapabilitiesCache(int displayId) {
+        if (displayId == Display.INVALID_DISPLAY || displayId == cachedHdrDisplayId) {
+            cachedHdrDisplayId = Display.INVALID_DISPLAY;
+            cachedDisplayHdrTypes = null;
+            hasCachedDisplayHdrTypes = false;
+        }
+    }
+
+    private int[] displayHdrTypes(Display display) {
+        if (display == null) return null;
+        int displayId = display.getDisplayId();
+        if (hasCachedDisplayHdrTypes && displayId == cachedHdrDisplayId) {
+            return cachedDisplayHdrTypes;
+        }
+        int[] types = HdrPolicy.displayHdrTypes(display);
+        cachedHdrDisplayId = displayId;
+        cachedDisplayHdrTypes = types;
+        hasCachedDisplayHdrTypes = true;
+        return types;
+    }
+
     // HDR was granted and then not delivered: say so on the status line for as long as it lasts,
     // and log it. A refusal before the stream is already noted by refuseHdr, not repeated here.
     void checkHdrStatus() {
@@ -588,7 +613,7 @@ final class GameVideoRefresh {
             HdrPolicy.Status status = format == 0 ? HdrPolicy.Status.WAITING : HdrPolicy.drawnStatus(HdrPolicy.status(true,
                     (format & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0, game.decoderRenderer.getHostHdrReport(),
                     game.decoderRenderer.getHdrMetadataState(), game.decoderRenderer.getDecodedTransfer(),
-                    game.decoderRenderer.getStreamTransfer(), HdrPolicy.hlgOnly(HdrPolicy.displayHdrTypes(output.getVideoDisplay()))),
+                    game.decoderRenderer.getStreamTransfer(), HdrPolicy.hlgOnly(displayHdrTypes(output.getVideoDisplay()))),
                     game.decoderRenderer.isVulkanHdrToneMapped());
             int res = Game.hdrStatusText(status, game.decoderRenderer.isPyroWaveHlgNeedingHostUpdate(),
                     game.decoderRenderer.isPyroWaveHlgRefusedByDisplay());

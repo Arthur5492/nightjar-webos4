@@ -507,6 +507,18 @@ fn partial_profiles_and_game_overrides_follow_their_layers() {
     assert!(host.app_settings("", 1).is_some());
     host.save_app_settings("game-a", 1, Overrides::default());
     assert!(host.app_settings.is_empty());
+    host.save_app_settings(
+        "uuid-only",
+        0,
+        serde_json::from_str(r#"{"hdr":true}"#).unwrap(),
+    );
+    assert!(host.app_settings("uuid-only", 0).is_some());
+    assert!(!host.app_settings.contains_key("id:0"));
+    assert!(host.app_settings("", 0).is_none());
+    host.save_app_settings("", 0, serde_json::from_str(r#"{"hdr":true}"#).unwrap());
+    assert!(!host.app_settings.contains_key("id:0"));
+    host.save_app_settings("uuid-only", 0, Overrides::default());
+    assert!(host.app_settings.is_empty());
     profiles.delete(id);
     assert_eq!(profiles.active, None);
     assert_eq!(profiles.settings(&global, crate::network_types::Kind::Other), global);

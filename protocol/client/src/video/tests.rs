@@ -1087,6 +1087,365 @@ fn encrypted_gf16_trailing_parity_pre_drops_without_feedback_and_tallies_with_fe
     assert_eq!(frames(&plain_events)[0].data(), payload.as_slice());
 }
 
+fn gf16_test_frame(
+    seq: &mut u16,
+    frame_no: u32,
+    payload: &[u8],
+    kind: u8,
+    slice: usize,
+    per_block: usize,
+    percent: usize,
+) -> Vec<Vec<u8>> {
+    use rubylight_protocol::fec_gf16::{
+        BlockHeader, HEADER_OFFSET, MULTI_FEC_FLAG_GF16, MULTI_FEC_FLAGS_OFFSET, PAYLOAD_OFFSET,
+    };
+
+    let total = payload.len() + 8;
+    let mut bytes = vec![1, 7, 0, kind];
+    let last = total % slice;
+    bytes.extend_from_slice(&((if last == 0 { slice } else { last }) as u16).to_le_bytes());
+    bytes.extend_from_slice(&[0, 0]);
+    bytes.extend_from_slice(payload);
+    bytes.resize(total.div_ceil(slice) * slice, 0);
+    let shards: Vec<&[u8]> = bytes.chunks(slice).collect();
+    let blocks: Vec<&[&[u8]]> = shards.chunks(per_block).collect();
+    let mut packets = Vec::new();
+    for (block_index, data) in blocks.iter().enumerate() {
+        let parity_count = if percent == 0 {
+            0
+        } else {
+            (data.len() * percent).div_ceil(100)
+        };
+        let parity: Vec<Vec<u8>> = if parity_count == 0 {
+            Vec::new()
+        } else {
+            let mut enc =
+                reed_solomon_simd::ReedSolomonEncoder::new(data.len(), parity_count, slice)
+                    .unwrap();
+            for shard in data.iter() {
+                enc.add_original_shard(shard).unwrap();
+            }
+            enc.encode()
+                .unwrap()
+                .recovery_iter()
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        for (i, body) in data
+            .iter()
+            .copied()
+            .chain(parity.iter().map(Vec::as_slice))
+            .enumerate()
+        {
+            let mut pkt = vec![0u8; PAYLOAD_OFFSET + slice];
+            pkt[0] = 0x90;
+            pkt[2..4].copy_from_slice(&seq.to_be_bytes());
+            *seq = seq.wrapping_add(1);
+            pkt[20..24].copy_from_slice(&frame_no.to_le_bytes());
+            pkt[28..32].copy_from_slice(&((percent as u32) << 4).to_le_bytes());
+            pkt[MULTI_FEC_FLAGS_OFFSET] = 0x10 | MULTI_FEC_FLAG_GF16;
+            let hdr = BlockHeader {
+                shard_index: i as u16,
+                data_shards: data.len() as u16,
+                parity_shards: parity_count as u16,
+                block_index: block_index as u8,
+                block_count: blocks.len() as u8,
+            };
+            pkt[HEADER_OFFSET..PAYLOAD_OFFSET].copy_from_slice(&hdr.encode());
+            pkt[PAYLOAD_OFFSET..].copy_from_slice(body);
+            packets.push(pkt);
+        }
+    }
+    packets
+}
+
+#[test]
+fn gf16_clean_gap_invalidates_immediately_and_emits_fec_status() {
+    let mut cfg = config(0x1);
+    cfg.rfi = true;
+    let mut rx = VideoReceiver::new(cfg);
+    rx.enable_gf16();
+    let mut seq = 100u16;
+
+    // Frame 1: clean IDR -> must emit no FecStatus.
+    let f1 = gf16_test_frame(&mut seq, 1, &h264_idr(), 2, 1024, 100, 20);
+    let mut events = Vec::new();
+    for pkt in &f1 {
+        rx.receive(pkt, 1_000_000, &mut events);
+    }
+    assert_eq!(frames(&events).len(), 1);
+    rx.frame_decoded(FrameType::Idr);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, VideoEvent::Signal(VideoSignal::FecStatus(_)))),
+        "clean GF(2^16) frame without loss must skip FecStatus: {events:?}"
+    );
+
+    // PEN-02: Clean gap frame 1 -> frame 3 must emit InvalidateFrames(2, 2) immediately on packet 0 of frame 3.
+    events.clear();
+    let f3 = gf16_test_frame(&mut seq, 3, &h264_p(2500), 5, 1024, 100, 25);
+    rx.receive(&f3[0], 1_016_000, &mut events);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
+        )),
+        "clean GF(2^16) gap 1 -> 3 must emit InvalidateFrames immediately: {events:?}"
+    );
+
+    // Complete frame 3 via recovery with duplicate shard 0 (drop data shard 1, replay data shard 0, send parity).
+    events.clear();
+    rx.receive(&f3[0], 1_016_100, &mut events); // duplicate shard 0 must not inflate counts
+    for pkt in &f3[2..] {
+        rx.receive(pkt, 1_016_200, &mut events);
+    }
+    assert_eq!(frames(&events).len(), 1);
+    let fec_status_pos = events
+        .iter()
+        .position(|e| matches!(e, VideoEvent::Signal(VideoSignal::FecStatus(_))))
+        .expect("recovered GF(2^16) frame must emit FecStatus");
+    let fec_block_pos = events
+        .iter()
+        .position(|e| matches!(e, VideoEvent::Signal(VideoSignal::FecBlock(_))))
+        .expect("recovered GF(2^16) frame must emit FecBlock");
+    assert!(
+        fec_status_pos < fec_block_pos,
+        "FecStatus must precede FecBlock on the wire"
+    );
+    let VideoEvent::Signal(VideoSignal::FecStatus(status)) = &events[fec_status_pos] else {
+        unreachable!()
+    };
+    assert_eq!(status.frame_index, 3);
+    assert_eq!(status.block_index, 0);
+    assert_eq!(status.block_count, 1);
+    assert!(status.received_data_packets < status.total_data_packets);
+    assert!(
+        u32::from(status.received_data_packets) + u32::from(status.received_parity_packets)
+            >= u32::from(status.total_data_packets)
+    );
+    assert_eq!(status.fec_percentage, 25);
+
+    // E2E-1 + PEN-01: Multi-block frame 4 loses unseen block 1, then receives a frame 5 packet that
+    // advances `current_frame` to 5 before failing `finish_frame` (`last_payload_len > slice`) ->
+    // must still emit unrecoverable FecStatus + FecBlock + InvalidateFrames for frame 4.
+    events.clear();
+    let f4 = gf16_test_frame(&mut seq, 4, &h264_p(2500), 1, 1024, 2, 20);
+    // Send only 1 shard of block 0 (leave block 0 incomplete and block 1 unseen).
+    rx.receive(&f4[0], 1_032_000, &mut events);
+    let mut bad_f5 = f3[0].clone();
+    bad_f5[20..24].copy_from_slice(&5u32.to_le_bytes());
+    bad_f5
+        [rubylight_protocol::fec_gf16::HEADER_OFFSET..rubylight_protocol::fec_gf16::PAYLOAD_OFFSET]
+        .copy_from_slice(
+            &rubylight_protocol::fec_gf16::BlockHeader {
+                shard_index: 0,
+                data_shards: 1,
+                parity_shards: 0,
+                block_index: 0,
+                block_count: 1,
+            }
+            .encode(),
+        );
+    bad_f5[rubylight_protocol::fec_gf16::PAYLOAD_OFFSET + 4
+        ..rubylight_protocol::fec_gf16::PAYLOAD_OFFSET + 6]
+        .copy_from_slice(&(2048u16).to_le_bytes());
+    rx.receive(&bad_f5, 1_048_000, &mut events);
+    let f4_status_pos = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                VideoEvent::Signal(VideoSignal::FecStatus(s)) if s.frame_index == 4
+            )
+        })
+        .expect("unrecovered multi-block GF(2^16) frame must emit FecStatus");
+    let f4_block_pos = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                VideoEvent::Signal(VideoSignal::FecBlock(b)) if b.frame == 4 && b.unrecovered
+            )
+        })
+        .expect("unrecovered GF(2^16) frame must emit unrecovered FecBlock");
+    assert!(f4_status_pos < f4_block_pos);
+    let VideoEvent::Signal(VideoSignal::FecStatus(f4_status)) = &events[f4_status_pos] else {
+        unreachable!()
+    };
+    assert!(
+        u32::from(f4_status.received_data_packets) + u32::from(f4_status.received_parity_packets)
+            < u32::from(f4_status.total_data_packets),
+        "unrecovered frame must keep received < total_data even with unseen blocks: {f4_status:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 4, last: 4 })
+    )));
+
+    // Oversized shard counts (> u16::MAX) clamp safely to u16::MAX.
+    let clamped = VideoReceiver::build_gf16_fec_status(
+        99, 80_000, 16_000, 79_500, 500, 0xffff, 16, 500, 1000, 500, 20, 500, false,
+    );
+    assert_eq!(clamped.total_data_packets, u16::MAX);
+    assert!(clamped.received_data_packets < clamped.total_data_packets);
+    assert!(
+        u32::from(clamped.received_data_packets) + u32::from(clamped.received_parity_packets)
+            >= u32::from(clamped.total_data_packets)
+    );
+}
+
+#[test]
+fn pyrowave_gf16_envelope_suppresses_early_chunks_and_decodes_cleanly() {
+    use rubylight_protocol::pyrowave::Records;
+
+    // Build a multi-chunk (>16 KiB) PyroWave bitstream with sequence header, two records, and a
+    // PADDING record so `Records::push_frame` exercises multi-packet envelope parsing.
+    let mut bitstream = Vec::new();
+    let header_w0 = 0x8000_0000u32 | 63u32 | (63u32 << 14) | (1u32 << 28);
+    let header_w1 = 2u32;
+    bitstream.extend_from_slice(&header_w0.to_le_bytes());
+    bitstream.extend_from_slice(&header_w1.to_le_bytes());
+
+    let mut rec0 = vec![0u8; 9000];
+    let r0_w0 = (1u32 << 28) | ((9000u32 / 4) << 16);
+    rec0[..4].copy_from_slice(&r0_w0.to_le_bytes());
+    rec0[4..8].copy_from_slice(&(0u32 << 8).to_le_bytes());
+    rec0[8..].fill(0x3C);
+    bitstream.extend_from_slice(&rec0);
+
+    // PADDING record (16 bytes total: u32::MAX, word_count=2, 8 zero bytes).
+    bitstream.extend_from_slice(&u32::MAX.to_le_bytes());
+    bitstream.extend_from_slice(&2u32.to_le_bytes());
+    bitstream.extend_from_slice(&[0u8; 8]);
+
+    let mut rec1 = vec![0u8; 9500];
+    let r1_w0 = (1u32 << 28) | ((9500u32 / 4) << 16);
+    rec1[..4].copy_from_slice(&r1_w0.to_le_bytes());
+    rec1[4..8].copy_from_slice(&(1u32 << 8).to_le_bytes());
+    rec1[8..].fill(0x5A);
+    bitstream.extend_from_slice(&rec1);
+
+    let mut cfg = config(0x01_0000);
+    cfg.packet_size = 1400;
+    cfg.pyrowave_records = true;
+    cfg.early_chunks = true;
+    let mut rx = VideoReceiver::new(cfg);
+    rx.enable_gf16();
+    let mut seq = 1u16;
+    let pkts = gf16_test_frame(&mut seq, 1, &bitstream, 2, 1024, 100, 20);
+    let mut events = Vec::new();
+    for pkt in &pkts {
+        rx.receive(pkt, 50_000, &mut events);
+    }
+
+    assert!(
+        !events.iter().any(|e| matches!(e, VideoEvent::Chunk { .. })),
+        "GF(2^16) PyroWave must not flood Item::Chunk for an already-assembled frame"
+    );
+    let frames = frames(&events);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(&frames[0].data()[..4], &[0, 0, 0, 0]);
+    assert_eq!(frames[0].host_processing_latency, 7);
+
+    let mut records = Records::with_geometry(64, 64, false);
+    let mut pushed = Vec::new();
+    assert!(records.push_frame(frames[0].data(), |slice| {
+        pushed.push(slice.to_vec());
+        true
+    }));
+    assert_eq!(records.loss_percent, 0.0);
+    assert_eq!(pushed.len(), 3);
+    assert_eq!(pushed[1], rec0);
+    assert_eq!(pushed[2], rec1);
+}
+
+#[test]
+fn encrypted_gf16_feedback_pre_drops_beyond_trailing_window_and_counts_unique_shards() {
+    use aes_gcm::aead::generic_array::GenericArray;
+    use aes_gcm::aead::{AeadInPlace, KeyInit};
+    use rubylight_protocol::fec_gf16::{
+        BlockHeader, HEADER_OFFSET, MULTI_FEC_FLAG_GF16, MULTI_FEC_FLAGS_OFFSET, PAYLOAD_OFFSET,
+    };
+
+    let key = [19u8; 16];
+    let cipher = aes_gcm::Aes128Gcm::new(GenericArray::from_slice(&key));
+    let encrypt = |mut pkt: Vec<u8>, n: u64, frame_num: u32| {
+        let mut iv = [0u8; 12];
+        iv[..8].copy_from_slice(&n.to_le_bytes());
+        let tag = cipher
+            .encrypt_in_place_detached(GenericArray::from_slice(&iv), &[], &mut pkt)
+            .unwrap();
+        let mut out = iv.to_vec();
+        out.extend_from_slice(&frame_num.to_le_bytes());
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&pkt);
+        out
+    };
+
+    let mut cfg = config(0x1000);
+    cfg.encryption_key = Some(key);
+    let mut rx = VideoReceiver::new(cfg);
+    rx.enable_gf16();
+    rx.enable_transport_feedback();
+
+    let mut seq = 1u16;
+    let f25 = gf16_test_frame(&mut seq, 25, &h264_idr(), 2, 64, 100, 50);
+    assert!(f25.len() >= 3);
+    let mut events = Vec::new();
+    // Deliver data shards for frame 25, then a duplicate data shard and trailing parity shard.
+    let data_count = usize::from(f25[0][HEADER_OFFSET + 2]);
+    for (i, pkt) in f25.iter().take(data_count).enumerate() {
+        rx.receive(&encrypt(pkt.clone(), i as u64, 25), 1_000, &mut events);
+    }
+    rx.receive(&encrypt(f25[0].clone(), 100, 25), 1_050, &mut events);
+    rx.receive(
+        &encrypt(f25[data_count].clone(), 101, 25),
+        1_100,
+        &mut events,
+    );
+    let fec_block = events
+        .iter()
+        .find_map(|e| match e {
+            VideoEvent::Signal(VideoSignal::FecBlock(b)) if b.frame == 25 => Some(*b),
+            _ => None,
+        })
+        .expect("FecBlock for frame 25");
+    assert_eq!(fec_block.arrived_shards, data_count as u32);
+    assert_eq!(fec_block.missing_shards, 0);
+
+    // Tampered frame 5 (25 - 5 = 20 > ENCRYPTED_FEEDBACK_TRAILING_FRAMES = 16) must drop pre-AEAD.
+    let mut stale = vec![0u8; PAYLOAD_OFFSET + 64];
+    stale[0] = 0x90;
+    stale[20..24].copy_from_slice(&5u32.to_le_bytes());
+    stale[MULTI_FEC_FLAGS_OFFSET] = 0x10 | MULTI_FEC_FLAG_GF16;
+    stale[HEADER_OFFSET..PAYLOAD_OFFSET].copy_from_slice(
+        &BlockHeader {
+            shard_index: 0,
+            data_shards: 1,
+            parity_shards: 0,
+            block_index: 0,
+            block_count: 1,
+        }
+        .encode(),
+    );
+    let mut enc_stale = encrypt(stale.clone(), 200, 5);
+    enc_stale[20] ^= 0xFF;
+    rx.receive(&enc_stale, 2_000, &mut events);
+    assert_eq!(
+        rx.stats().decrypt_failures,
+        0,
+        "frame older than ENCRYPTED_FEEDBACK_TRAILING_FRAMES must drop before AEAD"
+    );
+
+    // Tampered frame 15 (25 - 15 = 10 <= 16) still enters AEAD so valid trailing feedback tallies.
+    stale[20..24].copy_from_slice(&15u32.to_le_bytes());
+    let mut enc_recent = encrypt(stale, 201, 15);
+    enc_recent[20] ^= 0xFF;
+    rx.receive(&enc_recent, 2_100, &mut events);
+    assert_eq!(rx.stats().decrypt_failures, 1);
+}
+
 mod capture_timing;
 mod dolby_vision;
 pub(crate) mod early_chunks;

@@ -70,9 +70,34 @@ pub struct DoctorV2 {
     pub(super) resized: Option<(Reconfigure, Reconfigure)>,
     /// The last read's failure, logged once.
     pub(super) read_error: Option<String>,
+    /// Cached SteamOS VRR overlay hint so open Doctor cards re-probe config at most every [`POLL_EVERY`].
+    pub(super) vrr_overlay_warning: Option<(bool, std::time::Instant, Option<String>)>,
 }
 
 impl DoctorV2 {
+    /// Returns the cached SteamOS VRR overlay warning for `vrr_active`, probing at most once per
+    /// [`POLL_EVERY`] so open Doctor draws do not read config files on every frame.
+    pub fn cached_vrr_overlay_warning(
+        &mut self,
+        vrr_active: bool,
+        now: std::time::Instant,
+        probe: impl FnOnce(bool) -> Option<String>,
+    ) -> Option<String> {
+        if !vrr_active {
+            self.vrr_overlay_warning = None;
+            return None;
+        }
+        if let Some((active, at, cached)) = &self.vrr_overlay_warning
+            && *active == vrr_active
+            && now.saturating_duration_since(*at) < POLL_EVERY
+        {
+            return cached.clone();
+        }
+        let value = probe(vrr_active);
+        self.vrr_overlay_warning = Some((vrr_active, now, value.clone()));
+        value
+    }
+
     /// The host's bitrate trial Undo returns from, while it may be undone.
     pub fn host_trial(&self) -> Option<&str> {
         let trials = &self.snapshot.as_ref()?.active_trials;
@@ -169,5 +194,61 @@ impl DoctorV2 {
             },
             Pick::UndoResolution => self.resize_undo(mode).map(Step::Mode),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vrr_overlay_warning_cache_throttles_probes_within_poll_interval() {
+        let mut doctor = DoctorV2::default();
+        let t0 = Instant::now();
+        let probes = std::cell::Cell::new(0u32);
+        let probe = |active: bool| {
+            probes.set(probes.get() + 1);
+            active.then(|| "overlay off".to_owned())
+        };
+        assert_eq!(doctor.cached_vrr_overlay_warning(false, t0, probe), None);
+        assert_eq!(probes.get(), 0, "inactive VRR never probes");
+
+        assert_eq!(
+            doctor
+                .cached_vrr_overlay_warning(true, t0, probe)
+                .as_deref(),
+            Some("overlay off")
+        );
+        assert_eq!(probes.get(), 1);
+
+        // Rapid draws inside POLL_EVERY reuse the cached warning without probing again.
+        assert_eq!(
+            doctor
+                .cached_vrr_overlay_warning(true, t0 + POLL_EVERY / 2, probe)
+                .as_deref(),
+            Some("overlay off")
+        );
+        assert_eq!(probes.get(), 1);
+
+        // Once POLL_EVERY elapses, the next look refreshes.
+        assert_eq!(
+            doctor
+                .cached_vrr_overlay_warning(true, t0 + POLL_EVERY, probe)
+                .as_deref(),
+            Some("overlay off")
+        );
+        assert_eq!(probes.get(), 2);
+
+        // Turning VRR off clears the cache so re-enabling probes immediately.
+        assert_eq!(
+            doctor.cached_vrr_overlay_warning(false, t0 + POLL_EVERY, probe),
+            None
+        );
+        assert!(
+            doctor
+                .cached_vrr_overlay_warning(true, t0 + POLL_EVERY, probe)
+                .is_some()
+        );
+        assert_eq!(probes.get(), 3);
     }
 }

@@ -291,32 +291,33 @@ pub unsafe extern "C" fn rp_present_clock_reset(clock: *mut PresentClock) {
 // and panic handler are not) so their contracts have regression tests.
 #[cfg(any(test, not(windows)))]
 mod runtime {
-    #[cfg(not(any(test, windows)))]
+    #[cfg(not(windows))]
     use core::alloc::{GlobalAlloc, Layout};
-    #[cfg(not(any(test, windows)))]
+    #[cfg(not(windows))]
     use core::ffi::c_void;
 
-    #[cfg(not(any(test, windows)))]
+    #[cfg(not(windows))]
     unsafe extern "C" {
         fn malloc(size: usize) -> *mut c_void;
         fn free(pointer: *mut c_void);
         fn realloc(pointer: *mut c_void, size: usize) -> *mut c_void;
         fn posix_memalign(pointer: *mut *mut c_void, alignment: usize, size: usize) -> i32;
+        #[cfg(not(test))]
         fn abort() -> !;
     }
 
-    /// malloc already aligns to 16 bytes on every Android ABI.
-    #[cfg(not(any(test, windows)))]
-    const MALLOC_ALIGN: usize = 16;
+    /// Bionic `malloc` only guarantees `alignof(max_align_t)` (`2 * size_of::<usize>()`:
+    /// 8 bytes on 32-bit Android ABIs such as `armeabi-v7a` and `x86`, 16 bytes on 64-bit).
+    const MALLOC_ALIGN: usize = 2 * core::mem::size_of::<usize>();
 
-    #[cfg(not(any(test, windows)))]
+    #[cfg(not(windows))]
     struct CAllocator;
 
-    #[cfg(not(any(test, windows)))]
+    #[cfg(not(windows))]
     unsafe impl GlobalAlloc for CAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             if layout.align() <= MALLOC_ALIGN {
-                // SAFETY: `malloc` returns 16-byte aligned memory on Android ABIs.
+                // SAFETY: `malloc` guarantees alignment up to `MALLOC_ALIGN` (`2 * usize`).
                 return unsafe { malloc(layout.size()) } as *mut u8;
             }
             let mut pointer = core::ptr::null_mut();
@@ -556,6 +557,34 @@ mod runtime {
             let untouched = [0xFFu8; 4];
             assert_eq!(copy_last_panic(core::ptr::null_mut(), 4), 0);
             assert_eq!(untouched, [0xFFu8; 4]);
+        }
+
+        #[test]
+        fn malloc_align_matches_two_pointer_words() {
+            assert_eq!(MALLOC_ALIGN, 2 * core::mem::size_of::<usize>());
+            #[cfg(target_pointer_width = "32")]
+            assert_eq!(MALLOC_ALIGN, 8);
+            #[cfg(target_pointer_width = "64")]
+            assert_eq!(MALLOC_ALIGN, 16);
+        }
+
+        #[cfg(not(windows))]
+        #[test]
+        fn c_allocator_honors_alignments_above_and_at_malloc_align() {
+            let alloc = CAllocator;
+            for align in [8usize, 16, 32] {
+                let layout = Layout::from_size_align(24, align).unwrap();
+                // SAFETY: `layout` has non-zero size and power-of-two alignment.
+                let ptr = unsafe { alloc.alloc(layout) };
+                assert!(!ptr.is_null());
+                assert_eq!(ptr as usize % align, 0, "align={align}");
+                // SAFETY: `ptr` was allocated by `alloc` with `layout`.
+                let grown = unsafe { alloc.realloc(ptr, layout, 40) };
+                assert!(!grown.is_null());
+                assert_eq!(grown as usize % align, 0, "realloc align={align}");
+                // SAFETY: `grown` was allocated by `alloc` with matching alignment.
+                unsafe { alloc.dealloc(grown, Layout::from_size_align(40, align).unwrap()) };
+            }
         }
     }
 }

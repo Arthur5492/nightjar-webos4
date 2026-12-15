@@ -353,6 +353,44 @@ public final class ClientBackupManager {
         }
     }
 
+    /** Verified decrypted backup retained in memory between pre-apply preview and final restore. */
+    public static final class PreparedRestore {
+        public final BackupPreview preview;
+        private JSONObject payload;
+
+        private PreparedRestore(BackupPreview preview, JSONObject payload) {
+            this.preview = preview;
+            this.payload = payload;
+        }
+
+        public void clear() {
+            payload = null;
+        }
+    }
+
+    /**
+     * Decrypts an encrypted backup once and retains its verified payload alongside the diff preview
+     * so applying the restore does not run a second 210,000-round KDF.
+     */
+    public PreparedRestore prepareRestore(String envelopeJson, char[] password)
+            throws BackupCrypto.InvalidBackupFormatException, BackupCrypto.BackupDecryptionException {
+        JSONObject payload = decryptPayload(envelopeJson, password);
+        return new PreparedRestore(diffPayloadAgainstLocal(payload), payload);
+    }
+
+    /** Applies a previously verified {@link PreparedRestore} and clears its in-memory payload. */
+    public RestoreResult applyPreparedRestore(PreparedRestore prepared, boolean applyPairingIdentity)
+            throws BackupCrypto.InvalidBackupFormatException, BackupCrypto.BackupDecryptionException, IOException {
+        if (prepared == null || prepared.payload == null) {
+            throw new BackupCrypto.BackupDecryptionException("Prepared backup payload has already been cleared", null);
+        }
+        try {
+            return applyPayload(prepared.payload, applyPairingIdentity);
+        } finally {
+            prepared.clear();
+        }
+    }
+
     /**
      * Decrypts an encrypted backup in memory and computes a non-destructive pre-apply diff preview
      * comparing every section against the device's current local state.

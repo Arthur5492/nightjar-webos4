@@ -65,7 +65,7 @@ use super::types::{
     HevcPictureInfo, HevcScalingLists, ParseError, PictureInfo, SliceKind,
 };
 #[cfg(any(windows, test))]
-use super::types::{Av1FrameInfo, Av1SeqParams};
+use super::types::{Av1FrameInfo, Av1SeqParams, RefMarking};
 use super::vk_decode_av1::Av1SlotMirror;
 #[cfg(windows)]
 use super::vk_decode_av1::VkAv1DecodeError;
@@ -275,19 +275,42 @@ pub struct SliceH264Short {
 /// `(offset, length)` range inside them.
 pub type PackedH264Slices = (Vec<u8>, Vec<(u32, u32)>);
 
-pub fn pack_h264_slices(au: &[u8], info: &PictureInfo) -> Result<PackedH264Slices> {
-    let mut packed = Vec::new();
+fn plan_h264_slices(au: &[u8], info: &PictureInfo) -> Result<(usize, Vec<(u32, u32)>)> {
+    let mut total: usize = 0;
     let mut ranges = Vec::with_capacity(info.slices.len());
     for slice in &info.slices {
         let nal = au
             .get(slice.nal_range.clone())
             .ok_or(D3d12DecodeError::Overflow)?;
-        let start = u32::try_from(packed.len()).map_err(|_| D3d12DecodeError::Overflow)?;
-        packed.extend_from_slice(&[0, 0, 0, 1]);
-        packed.extend_from_slice(nal);
-        let len = u32::try_from(4 + nal.len()).map_err(|_| D3d12DecodeError::Overflow)?;
+        let start = u32::try_from(total).map_err(|_| D3d12DecodeError::Overflow)?;
+        let nal_len = 4usize
+            .checked_add(nal.len())
+            .ok_or(D3d12DecodeError::Overflow)?;
+        let len = u32::try_from(nal_len).map_err(|_| D3d12DecodeError::Overflow)?;
+        total = total
+            .checked_add(nal_len)
+            .ok_or(D3d12DecodeError::Overflow)?;
         ranges.push((start, len));
     }
+    Ok((total, ranges))
+}
+
+fn write_h264_slices_into(au: &[u8], info: &PictureInfo, dst: &mut [u8]) -> usize {
+    let mut offset = 0usize;
+    for slice in &info.slices {
+        let nal = &au[slice.nal_range.clone()];
+        dst[offset..offset + 4].copy_from_slice(&[0, 0, 0, 1]);
+        offset += 4;
+        dst[offset..offset + nal.len()].copy_from_slice(nal);
+        offset += nal.len();
+    }
+    offset
+}
+
+pub fn pack_h264_slices(au: &[u8], info: &PictureInfo) -> Result<PackedH264Slices> {
+    let (total, ranges) = plan_h264_slices(au, info)?;
+    let mut packed = vec![0u8; total];
+    write_h264_slices_into(au, info, &mut packed);
     Ok((packed, ranges))
 }
 
@@ -576,19 +599,42 @@ pub type PackedHevcSlices = (Vec<u8>, Vec<(u32, u32)>);
 /// (fresh 3-byte start codes, emulation-prevention bytes inside the copied ranges
 /// preserved — the DXVA2 `dxva2_hevc.c` packing) and returns each slice's
 /// `(offset, length)` in that buffer, the start code included.
-pub fn pack_hevc_slices(au: &[u8], info: &HevcPictureInfo) -> Result<PackedHevcSlices> {
-    let mut packed = Vec::new();
+fn plan_hevc_slices(au: &[u8], info: &HevcPictureInfo) -> Result<(usize, Vec<(u32, u32)>)> {
+    let mut total: usize = 0;
     let mut ranges = Vec::with_capacity(info.slices.len());
     for slice in &info.slices {
         let nal = au
             .get(slice.nal_range.clone())
             .ok_or(D3d12DecodeError::Overflow)?;
-        let start = u32::try_from(packed.len()).map_err(|_| D3d12DecodeError::Overflow)?;
-        packed.extend_from_slice(&[0, 0, 1]);
-        packed.extend_from_slice(nal);
-        let len = u32::try_from(3 + nal.len()).map_err(|_| D3d12DecodeError::Overflow)?;
+        let start = u32::try_from(total).map_err(|_| D3d12DecodeError::Overflow)?;
+        let nal_len = 3usize
+            .checked_add(nal.len())
+            .ok_or(D3d12DecodeError::Overflow)?;
+        let len = u32::try_from(nal_len).map_err(|_| D3d12DecodeError::Overflow)?;
+        total = total
+            .checked_add(nal_len)
+            .ok_or(D3d12DecodeError::Overflow)?;
         ranges.push((start, len));
     }
+    Ok((total, ranges))
+}
+
+fn write_hevc_slices_into(au: &[u8], info: &HevcPictureInfo, dst: &mut [u8]) -> usize {
+    let mut offset = 0usize;
+    for slice in &info.slices {
+        let nal = &au[slice.nal_range.clone()];
+        dst[offset..offset + 3].copy_from_slice(&[0, 0, 1]);
+        offset += 3;
+        dst[offset..offset + nal.len()].copy_from_slice(nal);
+        offset += nal.len();
+    }
+    offset
+}
+
+pub fn pack_hevc_slices(au: &[u8], info: &HevcPictureInfo) -> Result<PackedHevcSlices> {
+    let (total, ranges) = plan_hevc_slices(au, info)?;
+    let mut packed = vec![0u8; total];
+    write_hevc_slices_into(au, info, &mut packed);
     Ok((packed, ranges))
 }
 
@@ -1227,12 +1273,10 @@ fn av1_capacity(params: &Av1SeqParams) -> Result<usize> {
     }
     // Profile 0 is 4:2:0; Profile 1 is the packed 4:4:4 path (no subsampling). Any
     // other pairing (Profile 0 at 444, Profile 1/2 at 420, 4:2:2, mono) refuses.
-    let is420_profile0 = params.seq_profile == 0
-        && params.chroma_subsampling_x
-        && params.chroma_subsampling_y;
-    let is444_profile1 = params.seq_profile == 1
-        && !params.chroma_subsampling_x
-        && !params.chroma_subsampling_y;
+    let is420_profile0 =
+        params.seq_profile == 0 && params.chroma_subsampling_x && params.chroma_subsampling_y;
+    let is444_profile1 =
+        params.seq_profile == 1 && !params.chroma_subsampling_x && !params.chroma_subsampling_y;
     if params.mono_chrome || !(is420_profile0 || is444_profile1) {
         return Err(D3d12DecodeError::BadParams(
             "only AV1 seq_profile 0 4:2:0 or seq_profile 1 4:4:4 opens in the D3D12VA \
@@ -1450,7 +1494,7 @@ pub fn build_av1_pic_params(
     coding |= (frame.tx_mode & 0b11) << 22;
     set_u32_bit(&mut coding, 24, frame.use_ref_frame_mvs);
     set_u32_bit(&mut coding, 25, params.enable_ref_frame_mvs);
-    set_u32_bit(&mut coding, 26, true); // reference_frame_update
+    set_u32_bit(&mut coding, 26, frame.refresh_frame_flags != 0); // reference_frame_update
     let format = (av1_frame_type_raw(frame.frame_type) & 0b11)
         | u8::from(frame.show_frame) << 2
         | u8::from(frame.showable_frame) << 3
@@ -1699,22 +1743,25 @@ pub fn build_av1_pic_params(
 /// per raster tile pointing into it. Tiles must arrive in raster order — the driver's
 /// slice-control array addresses them by position — and every tile range must sit in
 /// its tile group. Pure.
-pub fn pack_av1_tiles(au: &[u8], info: &Av1PictureInfo) -> Result<PackedAv1Tiles> {
+fn plan_av1_tiles(au: &[u8], info: &Av1PictureInfo) -> Result<(usize, Vec<DxvaTileAv1>)> {
     let expected_tiles = info
         .frame
         .tile_info
         .tile_cols
         .checked_mul(info.frame.tile_info.tile_rows)
         .ok_or(D3d12DecodeError::Overflow)?;
-    let mut packed = Vec::new();
-    let mut tiles = Vec::new();
+    let mut total: usize = 0;
+    let tile_count = info.tile_groups.iter().map(|group| group.tiles.len()).sum();
+    let mut tiles = Vec::with_capacity(tile_count);
     let mut expect_index: u32 = 0;
     for group in &info.tile_groups {
         let group_bytes = au
             .get(group.obu_range.clone())
             .ok_or(D3d12DecodeError::Overflow)?;
-        let group_base = u32::try_from(packed.len()).map_err(|_| D3d12DecodeError::Overflow)?;
-        packed.extend_from_slice(group_bytes);
+        let group_base = u32::try_from(total).map_err(|_| D3d12DecodeError::Overflow)?;
+        total = total
+            .checked_add(group_bytes.len())
+            .ok_or(D3d12DecodeError::Overflow)?;
         for tile in &group.tiles {
             if tile.tile_index != expect_index {
                 return Err(D3d12DecodeError::BadParams(
@@ -1749,6 +1796,23 @@ pub fn pack_av1_tiles(au: &[u8], info: &Av1PictureInfo) -> Result<PackedAv1Tiles
             "AV1 tile groups do not cover the frame's tile grid",
         ));
     }
+    Ok((total, tiles))
+}
+
+fn write_av1_tiles_into(au: &[u8], info: &Av1PictureInfo, dst: &mut [u8]) -> usize {
+    let mut offset = 0usize;
+    for group in &info.tile_groups {
+        let group_bytes = &au[group.obu_range.clone()];
+        dst[offset..offset + group_bytes.len()].copy_from_slice(group_bytes);
+        offset += group_bytes.len();
+    }
+    offset
+}
+
+pub fn pack_av1_tiles(au: &[u8], info: &Av1PictureInfo) -> Result<PackedAv1Tiles> {
+    let (total, tiles) = plan_av1_tiles(au, info)?;
+    let mut packed = vec![0u8; total];
+    write_av1_tiles_into(au, info, &mut packed);
     Ok(PackedAv1Tiles { packed, tiles })
 }
 
@@ -1934,7 +1998,7 @@ fn hevc_error(error: VkHevcDecodeError) -> D3d12DecodeError {
 /// returns. A refused build (e.g. a slice-header RPS) therefore leaves the
 /// POC table exactly as it was — no phantom entry for a picture that was
 /// never submitted. Pure.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn hevc_apply_committed<T>(
     dpb: &mut HevcPocDpb,
     info: &HevcPictureInfo,
@@ -2177,15 +2241,55 @@ fn h264_references(dpb: &Dpb, info: &PictureInfo) -> Vec<RefFrame> {
     if info.is_idr {
         return Vec::new();
     }
-    let mut full = info.clone();
     let active = u8::try_from(dpb.capacity()).unwrap_or(u8::MAX);
-    full.num_ref_idx_l0_active = active;
-    full.num_ref_idx_l1_active = active;
-    if matches!(full.slice_type, SliceKind::I | SliceKind::Si) {
-        full.slice_type = SliceKind::P;
-    }
+    let full = PictureInfo {
+        codec: info.codec,
+        params: CodecParams {
+            codec: info.codec,
+            profile_idc: 0,
+            level_idc: 0,
+            chroma_format_idc: 0,
+            bit_depth_luma: 0,
+            bit_depth_chroma: 0,
+            coded_width: 0,
+            coded_height: 0,
+            display_width: 0,
+            display_height: 0,
+            max_num_ref_frames: 0,
+            h264: None,
+        },
+        frame_num: info.frame_num,
+        poc: info.poc,
+        poc_lsb: 0,
+        poc_msb: 0,
+        delta_poc_bottom: 0,
+        slice_type: if matches!(info.slice_type, SliceKind::I | SliceKind::Si) {
+            SliceKind::P
+        } else {
+            info.slice_type
+        },
+        is_idr: false,
+        idr_pic_id: 0,
+        nal_ref_idc: 0,
+        is_reference: false,
+        ref_marking: RefMarking {
+            adaptive: false,
+            no_output_of_prior_pics_flag: false,
+            long_term_reference_flag: false,
+            ops: Vec::new(),
+        },
+        num_ref_idx_l0_active: active,
+        num_ref_idx_l1_active: active,
+        ref_list_modification_l0: Vec::new(),
+        ref_list_modification_l1: Vec::new(),
+        slices: Vec::new(),
+        sei: crate::native_decode::SeiMetadata {
+            hdr10_plus_peak: None,
+            dolby_vision: None,
+        },
+    };
     let lists = dpb.default_ref_lists_for(&full);
-    let mut refs: Vec<RefFrame> = Vec::new();
+    let mut refs: Vec<RefFrame> = Vec::with_capacity(lists.l0.len().max(lists.l1.len()));
     for reference in lists.l0.iter().chain(lists.l1.iter()) {
         if !refs.iter().any(|seen| seen.slot == reference.slot) {
             refs.push(*reference);
@@ -2239,12 +2343,12 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(windows)]
 mod session_impl {
     use super::*;
+    use std::cell::Cell;
     use std::ptr;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{
@@ -2252,7 +2356,45 @@ mod session_impl {
     };
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
     use windows::Win32::Media::MediaFoundation as mf;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::core::{IUnknown, Interface};
+
+    static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct CachedFenceEvent(Cell<HANDLE>);
+
+    impl CachedFenceEvent {
+        const fn empty() -> Self {
+            Self(Cell::new(HANDLE(std::ptr::null_mut())))
+        }
+
+        fn take(&self) -> Option<HANDLE> {
+            let h = self.0.replace(HANDLE(std::ptr::null_mut()));
+            (!h.is_invalid() && !h.0.is_null()).then_some(h)
+        }
+
+        fn put(&self, h: HANDLE) {
+            let old = self.0.replace(h);
+            if !old.is_invalid() && !old.0.is_null() {
+                // SAFETY: Owned auto-reset event created by `CreateEventW`.
+                let _ = unsafe { CloseHandle(old) };
+            }
+        }
+    }
+
+    impl Drop for CachedFenceEvent {
+        fn drop(&mut self) {
+            let h = self.0.get();
+            if !h.is_invalid() && !h.0.is_null() {
+                // SAFETY: Owned auto-reset event created by `CreateEventW` on this thread.
+                let _ = unsafe { CloseHandle(h) };
+            }
+        }
+    }
+
+    thread_local! {
+        static D3D12_FENCE_EVENT: CachedFenceEvent = const { CachedFenceEvent::empty() };
+    }
 
     fn win<T>(result: windows_core::Result<T>, what: &str) -> Result<T> {
         result.map_err(|e| D3d12DecodeError::Windows(format!("{what}: {e}")))
@@ -2325,6 +2467,8 @@ mod session_impl {
     pub struct OutputLease {
         #[cfg(test)]
         source_index: usize,
+        session_id: u64,
+        session_alive: std::sync::Weak<()>,
         resource: ID3D12Resource,
         device: ID3D12Device,
         fence: ID3D12Fence,
@@ -2345,6 +2489,16 @@ mod session_impl {
     }
 
     impl OutputLease {
+        /// Monotonic identifier of the [`Session`] that created this lease.
+        pub fn session_id(&self) -> u64 {
+            self.session_id
+        }
+
+        /// Weak marker cleared when the creating [`Session`] drops.
+        pub fn session_weak(&self) -> &std::sync::Weak<()> {
+            &self.session_alive
+        }
+
         /// The session fence value signalling this picture's decode.
         pub fn fence_value(&self) -> u64 {
             self.fence_value
@@ -2636,13 +2790,70 @@ mod session_impl {
         }
     }
 
-    /// One prepared picture waiting for the shared submit tail: bitstream bytes and
+    enum BitstreamSource<'a> {
+        H264 {
+            au: &'a [u8],
+            info: &'a PictureInfo,
+        },
+        Hevc {
+            au: &'a [u8],
+            info: &'a HevcPictureInfo,
+        },
+        Av1 {
+            au: &'a [u8],
+            info: &'a Av1PictureInfo,
+        },
+    }
+
+    impl BitstreamSource<'_> {
+        fn write_into(&self, dst: &mut [u8]) -> usize {
+            match self {
+                Self::H264 { au, info } => write_h264_slices_into(au, info, dst),
+                Self::Hevc { au, info } => write_hevc_slices_into(au, info, dst),
+                Self::Av1 { au, info } => write_av1_tiles_into(au, info, dst),
+            }
+        }
+    }
+
+    struct DecodeCommandPair {
+        allocator: ID3D12CommandAllocator,
+        typed: mf::ID3D12VideoDecodeCommandList,
+        base: ID3D12CommandList,
+    }
+
+    struct CopyCommandPair {
+        allocator: ID3D12CommandAllocator,
+        typed: ID3D12GraphicsCommandList,
+        base: ID3D12CommandList,
+    }
+
+    enum CommandKind {
+        Decode(DecodeCommandPair),
+        Copy(CopyCommandPair),
+    }
+
+    impl CommandKind {
+        fn base(&self) -> &ID3D12CommandList {
+            match self {
+                Self::Decode(pair) => &pair.base,
+                Self::Copy(pair) => &pair.base,
+            }
+        }
+    }
+
+    struct InFlightCommand {
+        kind: CommandKind,
+        fence_value: u64,
+    }
+
+    /// One prepared picture waiting for the shared submit tail: bitstream source and
     /// frame arguments (alive until every argument has been copied into the command
     /// recording), the DPB slot it decodes into, the reference slots its decode reads,
     /// and the transient it is copied to (`None` for a decoded-but-not-for-output
     /// HEVC reference picture, which is submitted but never leased).
-    struct PreparedPicture {
-        packed: Vec<u8>,
+    struct PreparedPicture<'a> {
+        source: BitstreamSource<'a>,
+        unpadded: usize,
         padded: usize,
         pic_params: Box<PicParamsArg>,
         aux: Option<Box<AuxArg>>,
@@ -2719,8 +2930,12 @@ mod session_impl {
         bitstreams: Vec<StagingBuffer>,
         next_bitstream: usize,
         format: DXGI_FORMAT,
+        session_id: u64,
+        alive: Arc<()>,
         /// Allocators/lists of submitted-but-not-yet-pruned pictures, retired by fence value.
-        retired: Vec<(ID3D12CommandAllocator, ID3D12CommandList, u64)>,
+        retired: Vec<InFlightCommand>,
+        free_decode_cmds: Vec<DecodeCommandPair>,
+        free_copy_cmds: Vec<CopyCommandPair>,
     }
 
     // SAFETY: the mapped upload pointer is only dereferenced from `&mut self` submits.
@@ -2854,13 +3069,13 @@ mod session_impl {
                 bottom_poc_by_slot: vec![None; capacity],
                 poisoned: false,
             };
-            let format = DXGI_FORMAT(
-                decode_output_format(params.codec, params.bit_depth_luma, false)? as i32,
-            );
-            let profile = decode_profile_guid(params.codec, params.bit_depth_luma, false)
-                .ok_or(D3d12DecodeError::BadParams(
-                    "no D3D12 decode profile for these parameters",
-                ))?;
+            let format =
+                DXGI_FORMAT(
+                    decode_output_format(params.codec, params.bit_depth_luma, false)? as i32,
+                );
+            let profile = decode_profile_guid(params.codec, params.bit_depth_luma, false).ok_or(
+                D3d12DecodeError::BadParams("no D3D12 decode profile for these parameters"),
+            )?;
             Self::open_with_plan(
                 device,
                 OpenPlan {
@@ -2887,7 +3102,8 @@ mod session_impl {
                 .checked_add(8)
                 .ok_or(D3d12DecodeError::Overflow)?;
             let chroma444 = params.chroma_format_idc == 3;
-            let format = DXGI_FORMAT(decode_output_format(Codec::Hevc, bit_depth, chroma444)? as i32);
+            let format =
+                DXGI_FORMAT(decode_output_format(Codec::Hevc, bit_depth, chroma444)? as i32);
             let profile = decode_profile_guid(Codec::Hevc, bit_depth, chroma444).ok_or(
                 D3d12DecodeError::BadParams("no D3D12 decode profile for these HEVC parameters"),
             )?;
@@ -2922,11 +3138,13 @@ mod session_impl {
         /// as the session identity.
         pub fn open_on_device_av1(device: ID3D12Device, params: &Av1SeqParams) -> Result<Self> {
             let capacity = av1_capacity(params)?;
-            let chroma444 =
-                params.seq_profile == 1 && !params.chroma_subsampling_x && !params.chroma_subsampling_y;
-            let format = DXGI_FORMAT(
-                decode_output_format(Codec::Av1, params.bit_depth as u8, chroma444)? as i32,
-            );
+            let chroma444 = params.seq_profile == 1
+                && !params.chroma_subsampling_x
+                && !params.chroma_subsampling_y;
+            let format =
+                DXGI_FORMAT(
+                    decode_output_format(Codec::Av1, params.bit_depth as u8, chroma444)? as i32,
+                );
             let profile = decode_profile_guid(Codec::Av1, params.bit_depth as u8, chroma444)
                 .ok_or(D3d12DecodeError::BadParams(
                     "no D3D12 decode profile for these AV1 parameters",
@@ -3232,7 +3450,85 @@ mod session_impl {
                 bitstreams,
                 next_bitstream: 0,
                 format,
+                session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+                alive: Arc::new(()),
                 retired: Vec::new(),
+                free_decode_cmds: Vec::new(),
+                free_copy_cmds: Vec::new(),
+            })
+        }
+
+        fn acquire_decode_command(&mut self) -> Result<DecodeCommandPair> {
+            if let Some(pair) = self.free_decode_cmds.pop() {
+                win(unsafe { pair.allocator.Reset() }, "Reset(decode allocator)")?;
+                win(
+                    unsafe { pair.typed.Reset(&pair.allocator) },
+                    "Reset(ID3D12VideoDecodeCommandList)",
+                )?;
+                return Ok(pair);
+            }
+            let allocator: ID3D12CommandAllocator = win(
+                unsafe {
+                    self.device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE)
+                },
+                "CreateCommandAllocator(VIDEO_DECODE)",
+            )?;
+            let typed: mf::ID3D12VideoDecodeCommandList = win(
+                unsafe {
+                    self.device.CreateCommandList(
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE,
+                        &allocator,
+                        None::<&ID3D12PipelineState>,
+                    )
+                },
+                "CreateCommandList(VIDEO_DECODE)",
+            )?;
+            let base: ID3D12CommandList =
+                win(typed.cast(), "cast decode list to ID3D12CommandList")?;
+            Ok(DecodeCommandPair {
+                allocator,
+                typed,
+                base,
+            })
+        }
+
+        fn acquire_copy_command(&mut self) -> Result<CopyCommandPair> {
+            if let Some(pair) = self.free_copy_cmds.pop() {
+                win(unsafe { pair.allocator.Reset() }, "Reset(copy allocator)")?;
+                win(
+                    unsafe {
+                        pair.typed
+                            .Reset(&pair.allocator, None::<&ID3D12PipelineState>)
+                    },
+                    "Reset(ID3D12GraphicsCommandList)",
+                )?;
+                return Ok(pair);
+            }
+            let allocator: ID3D12CommandAllocator = win(
+                unsafe {
+                    self.device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                },
+                "CreateCommandAllocator(DIRECT)",
+            )?;
+            let typed: ID3D12GraphicsCommandList = win(
+                unsafe {
+                    self.device.CreateCommandList(
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &allocator,
+                        None::<&ID3D12PipelineState>,
+                    )
+                },
+                "CreateCommandList(DIRECT)",
+            )?;
+            let base: ID3D12CommandList = win(typed.cast(), "cast copy list to ID3D12CommandList")?;
+            Ok(CopyCommandPair {
+                allocator,
+                typed,
+                base,
             })
         }
 
@@ -3252,7 +3548,18 @@ mod session_impl {
         fn poll_confirmed(&mut self) -> Result<u64> {
             self.timeline.check()?;
             let completed = completed_value(unsafe { self.fence.GetCompletedValue() })?;
-            self.retired.retain(|(_, _, value)| *value > completed);
+            let mut idx = 0;
+            while idx < self.retired.len() {
+                if self.retired[idx].fence_value <= completed {
+                    let done = self.retired.swap_remove(idx);
+                    match done.kind {
+                        CommandKind::Decode(pair) => self.free_decode_cmds.push(pair),
+                        CommandKind::Copy(pair) => self.free_copy_cmds.push(pair),
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
             Ok(self.tracker.poll_completed(completed))
         }
 
@@ -3263,23 +3570,34 @@ mod session_impl {
             self.poll_confirmed().unwrap_or(self.tracker.confirmed)
         }
 
-        fn execute(
-            &mut self,
-            engine: Queue,
-            allocator: ID3D12CommandAllocator,
-            list: ID3D12CommandList,
-        ) -> Result<u64> {
+        /// Whether a previous `PipelineFull` drop poisoned this session's DPB
+        /// until a recovery keyframe submits cleanly.
+        pub fn is_poisoned(&self) -> bool {
+            self.state.poisoned()
+        }
+
+        /// Restores the session's poisoned state (for example, before retrying a
+        /// `PipelineFull` submit after freeing a queued picture via eviction).
+        pub fn restore_poison(&mut self, poisoned: bool) {
+            self.state.set_poisoned(poisoned);
+        }
+
+        fn execute(&mut self, engine: Queue, kind: CommandKind) -> Result<u64> {
             let queue = match engine {
                 Queue::Decode => &self.queue,
                 Queue::Copy => &self.copy_queue,
             };
+            let exec_list = kind.base().clone();
             self.timeline.submit(
                 engine,
                 |value| win(unsafe { queue.Wait(&self.fence, value) }, "queue Wait"),
                 |value| {
                     // Retain both objects even if Signal fails after execution.
-                    self.retired.push((allocator, list.clone(), value));
-                    unsafe { queue.ExecuteCommandLists(&[Some(list)]) };
+                    self.retired.push(InFlightCommand {
+                        kind,
+                        fence_value: value,
+                    });
+                    unsafe { queue.ExecuteCommandLists(&[Some(exec_list)]) };
                     win(unsafe { queue.Signal(&self.fence, value) }, "queue Signal")
                 },
             )
@@ -3350,21 +3668,17 @@ mod session_impl {
                     "field pictures are not supported in Phase 3",
                 ));
             }
-            // Pack slices and stage them in the upload buffer (256-byte size alignment).
-            let (packed, ranges) = pack_h264_slices(au, info)?;
-            let padded = packed.len().div_ceil(256) * 256;
+            // Validate slices and compute padded staging size (256-byte size alignment)
+            // without allocating or copying into a temporary buffer.
+            let (unpadded, ranges) = plan_h264_slices(au, info)?;
+            let padded = unpadded
+                .checked_next_multiple_of(256)
+                .ok_or(D3d12DecodeError::Overflow)?;
             if padded as u64 > BITSTREAM_CAPACITY {
                 return unsupported(format!(
                     "access unit packs to {padded} bytes, over the {BITSTREAM_CAPACITY}-byte bitstream buffer"
                 ));
             }
-            // Reserve the transient output before anything mutates: a PipelineFull
-            // return leaves the DPB untouched (no fence waited on, staging
-            // untouched) — every picture now leases a transient, reference ones
-            // included. But the dropped AU may be a reference the DPB never sees
-            // while the parser's POC advances past it, so the session is poisoned:
-            // the next non-IDR is refused fatally instead of decoding against a
-            // DPB with a hole in it (an IDR clears the poison).
             let transient_index = match self.pick_transient() {
                 Some(index) => index,
                 None => {
@@ -3372,37 +3686,24 @@ mod session_impl {
                     return Err(D3d12DecodeError::PipelineFull);
                 }
             };
-            // No staging wait here: `submit_prepared` stages into the ring and
-            // bounded-waits only the buffer it is about to reuse.
-            // The DPB's protected allocation places the picture itself: every
-            // slot in the spec lists `default_ref_lists_for(info)` computes, every
-            // long-term slot and every MMCO-named slot is protected, eviction is
-            // transient-first, and `Exhausted` (no safe victim) surfaces here as
-            // the fatal `ReferenceEvicted` — before the bottom-POC map below or
-            // any GPU submit, with the DPB unmutated. The pipeline falls back
-            // visibly; never a submit against a wrong reference.
             let capacity = self.state.capacity();
-            let (slot_index, all_refs, bottom_poc_by_slot) = {
+            let (staged_dpb, staged_bottom_poc, slot_index, all_refs) = {
                 let SessionState::H264 {
                     dpb,
                     bottom_poc_by_slot,
                     ..
-                } = &mut self.state
+                } = &self.state
                 else {
                     unreachable!("state matched H.264 above")
                 };
-                let (slot_index, references) = reserve_h264_picture(dpb, info)?;
-                bottom_poc_by_slot[slot_index] =
+                let mut staged_dpb = dpb.clone();
+                let (slot_index, references) = reserve_h264_picture(&mut staged_dpb, info)?;
+                let mut staged_bottom_poc = bottom_poc_by_slot.clone();
+                staged_bottom_poc[slot_index] =
                     Some(info.poc.saturating_add(info.delta_poc_bottom));
-                (slot_index, references, bottom_poc_by_slot.as_slice())
+                (staged_dpb, staged_bottom_poc, slot_index, references)
             };
-            self.next_transient = (transient_index - capacity + 1) % self.transient_count;
-            // Every picture decodes into its DPB slot (the `CurrPic` surface in the pic
-            // params); the lease below is the transient copied from it after decode.
             let output_index = slot_index;
-            // Staging happens in `submit_prepared` (into the claimed ring
-            // buffer, after its reuse wait) — no early copy here.
-            // Barrier slots: every DPB reference surface read by this decode.
             let reference_slots: Vec<usize> =
                 all_refs.iter().map(|reference| reference.slot).collect();
             self.feedback = self.feedback.wrapping_add(1);
@@ -3411,13 +3712,14 @@ mod session_impl {
                 &all_refs,
                 slot_index,
                 capacity,
-                bottom_poc_by_slot,
+                staged_bottom_poc.as_slice(),
                 self.feedback,
             )?;
             let qmatrix = build_h264_qmatrix(info)?;
             let slice_control = build_h264_slice_control(&ranges);
             let prepared = PreparedPicture {
-                packed,
+                source: BitstreamSource::H264 { au, info },
+                unpadded,
                 padded,
                 pic_params: Box::new(PicParamsArg::H264(pic_params)),
                 aux: Some(Box::new(AuxArg::H264(Box::new(qmatrix)))),
@@ -3438,7 +3740,18 @@ mod session_impl {
                 info.is_idr,
                 submitted.is_ok(),
             ));
-            submitted
+            let lease = submitted?;
+            if let SessionState::H264 {
+                dpb,
+                bottom_poc_by_slot,
+                ..
+            } = &mut self.state
+            {
+                *dpb = staged_dpb;
+                *bottom_poc_by_slot = staged_bottom_poc;
+            }
+            self.next_transient = (transient_index - capacity + 1) % self.transient_count;
+            Ok(lease)
         }
 
         /// Decodes one HEVC access unit (`au` + its Phase-1 `info`) and submits it,
@@ -3474,8 +3787,10 @@ mod session_impl {
             if poisoned_blocks(*poisoned, info.is_idr) {
                 return Err(D3d12DecodeError::Poisoned);
             }
-            let (packed, ranges) = pack_hevc_slices(au, info)?;
-            let padded = packed.len().div_ceil(256) * 256;
+            let (unpadded, ranges) = plan_hevc_slices(au, info)?;
+            let padded = unpadded
+                .checked_next_multiple_of(256)
+                .ok_or(D3d12DecodeError::Overflow)?;
             if padded as u64 > BITSTREAM_CAPACITY {
                 return unsupported(format!(
                     "access unit packs to {padded} bytes, over the {BITSTREAM_CAPACITY}-byte bitstream buffer"
@@ -3510,13 +3825,13 @@ mod session_impl {
             }
             self.feedback = self.feedback.wrapping_add(1);
             let feedback = self.feedback;
-            // The POC table mutates only once every derived argument has been
-            // built: `hevc_apply_committed` applies to a clone and commits it
-            // solely on build success, so a refused build (missing
-            // slice-header RPS fields, qmatrix shape) leaves no phantom
-            // entry behind.
-            let (slot_index, (pic_params, aux)) = match &mut self.state {
-                SessionState::Hevc { dpb, .. } => hevc_apply_committed(dpb, info, &refs, |slot| {
+            // Stage POC table updates onto a clone and commit solely after
+            // `submit_prepared` succeeds, so a submit or build failure leaves no
+            // phantom DPB state behind.
+            let (staged_dpb, slot_index, pic_params, aux) = match &self.state {
+                SessionState::Hevc { dpb, .. } => {
+                    let mut staged = dpb.clone();
+                    let slot = staged.apply(info, &refs).map_err(hevc_error)?;
                     let pic_params = build_hevc_pic_params(info, &refs, slot, capacity, feedback)?;
                     let aux = if hevc_uses_qmatrix(&info.params) {
                         Some(Box::new(AuxArg::Hevc(Box::new(build_hevc_qmatrix(
@@ -3525,16 +3840,14 @@ mod session_impl {
                     } else {
                         None
                     };
-                    Ok((pic_params, aux))
-                })?,
+                    (staged, slot, pic_params, aux)
+                }
                 _ => unreachable!("state matched HEVC above"),
             };
-            if let Some(transient) = transient_index {
-                self.next_transient = (transient - capacity + 1) % self.transient_count;
-            }
             let control = build_hevc_slice_control(&ranges);
             let prepared = PreparedPicture {
-                packed,
+                source: BitstreamSource::Hevc { au, info },
+                unpadded,
                 padded,
                 pic_params: Box::new(PicParamsArg::Hevc(pic_params)),
                 aux,
@@ -3551,7 +3864,14 @@ mod session_impl {
                 info.is_idr,
                 submitted.is_ok(),
             ));
-            submitted
+            let lease = submitted?;
+            if let SessionState::Hevc { dpb, .. } = &mut self.state {
+                *dpb = staged_dpb;
+            }
+            if let Some(transient) = transient_index {
+                self.next_transient = (transient - capacity + 1) % self.transient_count;
+            }
+            Ok(lease)
         }
 
         /// Decodes one AV1 access unit (`au` + its Phase-1 `info`) and submits it,
@@ -3598,9 +3918,10 @@ mod session_impl {
             if poisoned_blocks(*poisoned, key_frame) {
                 return Err(D3d12DecodeError::Poisoned);
             }
-            let packed_tiles = pack_av1_tiles(au, info)?;
-            let packed = packed_tiles.packed;
-            let padded = packed.len().div_ceil(256) * 256;
+            let (unpadded, tiles) = plan_av1_tiles(au, info)?;
+            let padded = unpadded
+                .checked_next_multiple_of(256)
+                .ok_or(D3d12DecodeError::Overflow)?;
             if padded as u64 > BITSTREAM_CAPACITY {
                 return unsupported(format!(
                     "access unit packs to {padded} bytes, over the {BITSTREAM_CAPACITY}-byte bitstream buffer"
@@ -3637,9 +3958,6 @@ mod session_impl {
                 None
             };
             let capacity = self.state.capacity();
-            if let Some(transient) = transient_index {
-                self.next_transient = (transient - capacity + 1) % self.transient_count;
-            }
             let pic_params = match &self.state {
                 SessionState::Av1 {
                     mirror, ref_sizes, ..
@@ -3647,11 +3965,12 @@ mod session_impl {
                 _ => unreachable!("state matched AV1 above"),
             };
             let prepared = PreparedPicture {
-                packed,
+                source: BitstreamSource::Av1 { au, info },
+                unpadded,
                 padded,
                 pic_params: Box::new(PicParamsArg::Av1(pic_params)),
                 aux: None,
-                control: Box::new(ControlArg::Av1(packed_tiles.tiles)),
+                control: Box::new(ControlArg::Av1(tiles)),
                 output_index: setup_dpb,
                 reference_slots: reference_dpbs,
                 transient_index,
@@ -3665,6 +3984,9 @@ mod session_impl {
                 submitted.is_ok(),
             ));
             let lease = submitted?;
+            if let Some(transient) = transient_index {
+                self.next_transient = (transient - capacity + 1) % self.transient_count;
+            }
             match &mut self.state {
                 SessionState::Av1 {
                     mirror, ref_sizes, ..
@@ -3683,10 +4005,9 @@ mod session_impl {
         /// the referenced DPB slot into a leased transient through the same
         /// fence/copy tail a decoded picture takes (`copy_slot_to_transient`),
         /// GPU-ordered behind the last signalled fence value so the slot's
-        /// decode has completed before the copy reads it. The mirror, reference sizes and poison
-        /// are untouched (a full transient ring is a counted `PipelineFull`
-        /// drop, never a poison: nothing was decoded or lost), and the lease
-        /// returns exactly like a shown decoded picture.
+        /// decode has completed before the copy reads it. For a keyframe
+        /// `show_existing_frame`, refreshes the slot mirror (all slots) per the
+        /// AV1 specification; otherwise mirror and poison stay untouched.
         fn show_existing_av1(&mut self, info: &Av1PictureInfo) -> Result<Option<OutputLease>> {
             let referenced = match &self.state {
                 SessionState::Av1 { mirror, .. } => mirror
@@ -3698,10 +4019,15 @@ mod session_impl {
                 Some(index) => index,
                 None => return Err(D3d12DecodeError::PipelineFull),
             };
+            let lease = self.copy_slot_to_transient(referenced, transient_index)?;
             let capacity = self.state.capacity();
             self.next_transient = (transient_index - capacity + 1) % self.transient_count;
-            self.copy_slot_to_transient(referenced, transient_index)
-                .map(Some)
+            if info.frame.frame_type == Av1FrameType::KeyFrame
+                && let SessionState::Av1 { mirror, .. } = &mut self.state
+            {
+                mirror.apply_refresh(&info.frame, referenced);
+            }
+            Ok(Some(lease))
         }
 
         /// The shared submit tail: health-polls the session fence, stages the
@@ -3716,9 +4042,13 @@ mod session_impl {
         /// value as its confirmed-tracking completion. Reference barriers are
         /// per-slot, and every argument's backing allocation outlives the
         /// `DecodeFrame` recording by construction.
-        fn submit_prepared(&mut self, prepared: PreparedPicture) -> Result<Option<OutputLease>> {
+        fn submit_prepared(
+            &mut self,
+            prepared: PreparedPicture<'_>,
+        ) -> Result<Option<OutputLease>> {
             let PreparedPicture {
-                packed,
+                source,
+                unpadded,
                 padded,
                 mut pic_params,
                 mut aux,
@@ -3740,48 +4070,33 @@ mod session_impl {
                         .into(),
                 ));
             }
-            // Submit-entry health poll: confirms completed submits and retires
-            // their allocators/lists, so in-flight state stays bounded by the
-            // ring depth plus retired lists the GPU has not passed yet.
+            // Submit-entry health poll: confirms completed submits and returns
+            // their allocators/lists to the reusable pools.
             self.poll_confirmed()?;
             // Claim the next staging ring buffer. Reuse waits (bounded, the
             // session's [`WAIT`] via `wait_fence`) only this buffer's previous
-            // submit — every third submit at most; a timeout is fatal, as the
-            // old per-submit staging wait's was.
+            // submit — every third submit at most; a timeout is fatal.
             let staging_index = self.next_bitstream;
             if let Some(previous) = self.bitstreams[staging_index].submitted.wait_target() {
                 Self::wait_fence(&self.fence, previous)?;
                 self.poll_confirmed()?;
             }
             self.next_bitstream = (staging_index + 1) % STAGING_RING_DEPTH;
-            // SAFETY: staging buffer is ours, upload-heap, mapped for the session's life; this
-            // call is the only writer, and its previous submit completed above.
+            // SAFETY: staging buffer is ours, upload-heap, mapped for BITSTREAM_CAPACITY
+            // bytes for the session's life; this call is the only writer, its previous
+            // submit completed above, and `padded <= BITSTREAM_CAPACITY` was checked.
             unsafe {
-                let mapped = self.bitstreams[staging_index].mapped;
-                ptr::copy_nonoverlapping(packed.as_ptr(), mapped, packed.len());
-                if padded > packed.len() {
-                    ptr::write_bytes(mapped.add(packed.len()), 0, padded - packed.len());
+                let mapped =
+                    std::slice::from_raw_parts_mut(self.bitstreams[staging_index].mapped, padded);
+                let written = source.write_into(&mut mapped[..unpadded]);
+                debug_assert_eq!(written, unpadded);
+                if padded > unpadded {
+                    mapped[unpadded..padded].fill(0);
                 }
             }
-            // Command list + barriers (references to READ, output to WRITE).
-            let allocator: ID3D12CommandAllocator = win(
-                unsafe {
-                    self.device
-                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE)
-                },
-                "CreateCommandAllocator(VIDEO_DECODE)",
-            )?;
-            let list: mf::ID3D12VideoDecodeCommandList = win(
-                unsafe {
-                    self.device.CreateCommandList(
-                        0,
-                        D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE,
-                        &allocator,
-                        None::<&ID3D12PipelineState>,
-                    )
-                },
-                "CreateCommandList(VIDEO_DECODE)",
-            )?;
+            // Reused or fresh command allocator + video-decode list.
+            let cmd = self.acquire_decode_command()?;
+            let list = &cmd.typed;
             let mut barriers = Vec::new();
             for &slot in &reference_slots {
                 Self::transition(
@@ -4038,8 +4353,7 @@ mod session_impl {
                 unsafe { std::mem::ManuallyDrop::drop(&mut transition.pResource) };
             }
             close?;
-            let command_list: ID3D12CommandList = win(list.cast(), "cast to ID3D12CommandList")?;
-            let decode_fence_value = self.execute(Queue::Decode, allocator, command_list)?;
+            let decode_fence_value = self.execute(Queue::Decode, CommandKind::Decode(cmd))?;
             self.bitstreams[staging_index]
                 .submitted
                 .record(decode_fence_value);
@@ -4113,24 +4427,8 @@ mod session_impl {
                 self.presenter_copied[transient_slot].load(Ordering::Acquire),
                 self.presenter_fence_next[transient_slot],
             );
-            let copy_allocator: ID3D12CommandAllocator = win(
-                unsafe {
-                    self.device
-                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                },
-                "CreateCommandAllocator(DIRECT)",
-            )?;
-            let copy_list: ID3D12GraphicsCommandList = win(
-                unsafe {
-                    self.device.CreateCommandList(
-                        0,
-                        D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        &copy_allocator,
-                        None::<&ID3D12PipelineState>,
-                    )
-                },
-                "CreateCommandList(DIRECT)",
-            )?;
+            let copy_cmd = self.acquire_copy_command()?;
+            let copy_list = &copy_cmd.typed;
             let mut copy_barriers = Vec::new();
             Self::transition(
                 &mut copy_barriers,
@@ -4199,8 +4497,6 @@ mod session_impl {
                 unsafe { std::mem::ManuallyDrop::drop(&mut transition.pResource) };
             }
             copy_close?;
-            let copy_command_list: ID3D12CommandList =
-                win(copy_list.cast(), "cast copy list to ID3D12CommandList")?;
             if let Some(target) = presenter_wait {
                 win(
                     unsafe {
@@ -4210,7 +4506,7 @@ mod session_impl {
                     "copy queue Wait(presenter fence)",
                 )?;
             }
-            let fence_value = self.execute(Queue::Copy, copy_allocator, copy_command_list)?;
+            let fence_value = self.execute(Queue::Copy, CommandKind::Copy(copy_cmd))?;
             // This picture's confirmed-tracking completion is the copy signal.
             self.tracker.record(fence_value);
             // The slot is restored to COMMON by the copy's after-barriers (already the
@@ -4228,6 +4524,8 @@ mod session_impl {
             Ok(OutputLease {
                 #[cfg(test)]
                 source_index: output_index,
+                session_id: self.session_id,
+                session_alive: Arc::downgrade(&self.alive),
                 resource: self.resources[transient_index].clone(),
                 device: self.device.clone(),
                 fence: self.fence.clone(),
@@ -4242,18 +4540,42 @@ mod session_impl {
             })
         }
 
-        /// Waits (bounded, [`WAIT`]) until `fence` reaches `value`.
+        /// Waits (bounded, [`WAIT`]) until `fence` reaches `value` using a
+        /// thread-local auto-reset Win32 event (`SetEventOnCompletion`).
         fn wait_fence(fence: &ID3D12Fence, value: u64) -> Result<()> {
-            let deadline = Instant::now() + WAIT;
-            loop {
-                let completed = completed_value(unsafe { fence.GetCompletedValue() })?;
-                if completed >= value {
+            // SAFETY: `GetCompletedValue` is a plain fence read; any armed event
+            // is reclaimed clean after `WAIT_OBJECT_0` (auto-reset) or closed.
+            unsafe {
+                if completed_value(fence.GetCompletedValue())? >= value {
                     return Ok(());
                 }
-                if Instant::now() >= deadline {
-                    return Err(D3d12DecodeError::Timeout);
+                let event = match D3D12_FENCE_EVENT.with(CachedFenceEvent::take) {
+                    Some(event) => event,
+                    None => win(
+                        CreateEventW(None, false, false, windows_core::PCWSTR::null()),
+                        "CreateEventW(D3D12 fence wait)",
+                    )?,
+                };
+                let armed = fence.SetEventOnCompletion(value, event);
+                let timeout_ms = WAIT.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+                let waited = armed
+                    .is_ok()
+                    .then(|| WaitForSingleObject(event, timeout_ms));
+                if waited == Some(WAIT_OBJECT_0) {
+                    D3D12_FENCE_EVENT.with(|slot| slot.put(event));
+                } else {
+                    let _ = CloseHandle(event);
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                win(armed, "ID3D12Fence::SetEventOnCompletion")?;
+                if completed_value(fence.GetCompletedValue())? >= value {
+                    return Ok(());
+                }
+                if waited == Some(WAIT_OBJECT_0) {
+                    return Err(D3d12DecodeError::Windows(
+                        "D3D12 fence event signalled before fence reached target value".into(),
+                    ));
+                }
+                Err(D3d12DecodeError::Timeout)
             }
         }
 
@@ -4812,7 +5134,10 @@ mod session_impl {
             let au = &clip.samples[0];
             let mut parser = crate::native_decode::HevcParser::new();
             let info = parser.parse_access_unit(au).expect("first AU parses");
-            assert_eq!(info.params.profile_tier_level.general_profile_idc, 2, "Main10 fixture");
+            assert_eq!(
+                info.params.profile_tier_level.general_profile_idc, 2,
+                "Main10 fixture"
+            );
             assert_eq!(
                 (
                     info.params.bit_depth_luma_minus8,
@@ -4827,7 +5152,11 @@ mod session_impl {
                 .decode_picture_hevc(au, &info)
                 .expect("decode first AU")
                 .expect("the IDR is marked for output");
-            assert_eq!(lease.format().0, DXGI_FORMAT_P010.0, "10-bit HEVC leases P010, never NV12");
+            assert_eq!(
+                lease.format().0,
+                DXGI_FORMAT_P010.0,
+                "10-bit HEVC leases P010, never NV12"
+            );
             session.wait(lease.fence_value()).expect("decode fence");
             assert_lease_readback(&session, &lease);
         }
@@ -4852,7 +5181,11 @@ mod session_impl {
                 .decode_picture_av1(au, &info)
                 .expect("decode first AU")
                 .expect("the first AU is shown");
-            assert_eq!(lease.format().0, DXGI_FORMAT_P010.0, "10-bit AV1 leases P010, never NV12");
+            assert_eq!(
+                lease.format().0,
+                DXGI_FORMAT_P010.0,
+                "10-bit AV1 leases P010, never NV12"
+            );
             session.wait(lease.fence_value()).expect("decode fence");
             assert_lease_readback(&session, &lease);
         }
@@ -4896,7 +5229,9 @@ mod session_impl {
             ] {
                 let clip = crate::mp4::read(clip_bytes).expect("AV1 Profile 1 clip");
                 let mut parser = crate::native_decode::Av1Parser::new();
-                let info = parser.parse_access_unit(&clip.samples[0]).expect("first AU parses");
+                let info = parser
+                    .parse_access_unit(&clip.samples[0])
+                    .expect("first AU parses");
                 assert_eq!(info.params.seq_profile, 1, "AV1 Profile 1 fixture");
                 assert_eq!(info.params.bit_depth, u32::from(depth), "AV1 fixture depth");
                 assert!(
@@ -4944,7 +5279,11 @@ mod session_impl {
                 .decode_picture_hevc(au, &info)
                 .expect("decode first AU")
                 .expect("the IDR is marked for output");
-            assert_eq!(lease.format().0, DXGI_FORMAT_AYUV.0, "8-bit HEVC 444 leases AYUV, never NV12");
+            assert_eq!(
+                lease.format().0,
+                DXGI_FORMAT_AYUV.0,
+                "8-bit HEVC 444 leases AYUV, never NV12"
+            );
             session.wait(lease.fence_value()).expect("decode fence");
             assert_lease_readback(&session, &lease);
         }
@@ -4975,7 +5314,11 @@ mod session_impl {
                 .decode_picture_hevc(au, &info)
                 .expect("decode first AU")
                 .expect("the IDR is marked for output");
-            assert_eq!(lease.format().0, DXGI_FORMAT_Y410.0, "10-bit HEVC 444 leases Y410, never P010");
+            assert_eq!(
+                lease.format().0,
+                DXGI_FORMAT_Y410.0,
+                "10-bit HEVC 444 leases Y410, never P010"
+            );
             session.wait(lease.fence_value()).expect("decode fence");
             assert_lease_readback(&session, &lease);
         }
@@ -4999,7 +5342,11 @@ mod session_impl {
                 .decode_picture_av1(au, &info)
                 .expect("decode first AU")
                 .expect("the first AU is shown");
-            assert_eq!(lease.format().0, DXGI_FORMAT_AYUV.0, "8-bit AV1 Profile 1 leases AYUV, never NV12");
+            assert_eq!(
+                lease.format().0,
+                DXGI_FORMAT_AYUV.0,
+                "8-bit AV1 Profile 1 leases AYUV, never NV12"
+            );
             session.wait(lease.fence_value()).expect("decode fence");
             assert_lease_readback(&session, &lease);
         }
@@ -5022,7 +5369,11 @@ mod session_impl {
                 .decode_picture_av1(au, &info)
                 .expect("decode first AU")
                 .expect("the first AU is shown");
-            assert_eq!(lease.format().0, DXGI_FORMAT_Y410.0, "10-bit AV1 Profile 1 leases Y410, never P010");
+            assert_eq!(
+                lease.format().0,
+                DXGI_FORMAT_Y410.0,
+                "10-bit AV1 Profile 1 leases Y410, never P010"
+            );
             session.wait(lease.fence_value()).expect("decode fence");
             assert_lease_readback(&session, &lease);
         }
@@ -6900,5 +7251,108 @@ mod tests {
             av1_error(VkAv1DecodeError::Unsupported("nope".into())),
             D3d12DecodeError::Unsupported(why) if why == "unsupported: nope"
         ));
+    }
+
+    #[test]
+    fn av1_reference_frame_update_bit_follows_refresh_frame_flags() {
+        let pictures = av1_clip_pictures();
+        let (_, info_key) = &pictures[0];
+        let mut mirror = Av1SlotMirror::new(9);
+        let slot_idx = mirror.allocate(&info_key.frame, &[]).unwrap();
+        let sizes = vec![(0u32, 0u32); 9];
+        let pp_refresh = build_av1_pic_params(info_key, &mirror, &sizes, slot_idx).unwrap();
+        let coding_refresh = pp_refresh.coding;
+        assert_ne!(
+            coding_refresh & (1 << 26),
+            0,
+            "refresh_frame_flags != 0 sets bit 26 (reference_frame_update)"
+        );
+
+        let mut no_refresh = info_key.clone();
+        no_refresh.frame.refresh_frame_flags = 0;
+        let pp_no_refresh = build_av1_pic_params(&no_refresh, &mirror, &sizes, slot_idx).unwrap();
+        let coding_no_refresh = pp_no_refresh.coding;
+        assert_eq!(
+            coding_no_refresh & (1 << 26),
+            0,
+            "refresh_frame_flags == 0 clears bit 26 (reference_frame_update)"
+        );
+        mirror.apply_refresh(&info_key.frame, slot_idx);
+    }
+
+    #[test]
+    fn h264_references_without_info_clone_matches_full_clone_lists() {
+        let h264 = crate::mp4::read(crate::latency_bench::H264_CLIP)
+            .expect("bundled H.264 clip")
+            .samples;
+        let mut parser = crate::native_decode::Parser::new();
+        let idr = parser
+            .parse_access_unit(Codec::H264, &h264[0])
+            .expect("first H.264 AU parses");
+        let p_pic = parser
+            .parse_access_unit(Codec::H264, &h264[1])
+            .expect("second H.264 AU parses");
+        let mut dpb = Dpb::with_decode_slot(4, 16);
+        let _ = dpb.apply_picture(&idr).unwrap();
+        let _ = dpb.apply_picture(&p_pic).unwrap();
+
+        let mut probe_b = p_pic.clone();
+        probe_b.slice_type = SliceKind::B;
+        probe_b.poc = 1;
+        probe_b.frame_num = 2;
+        assert_eq!(h264_references(&dpb, &idr), Vec::new());
+        let expected_slots: Vec<usize> = {
+            let mut full = probe_b.clone();
+            let active = u8::try_from(dpb.capacity()).unwrap_or(u8::MAX);
+            full.num_ref_idx_l0_active = active;
+            full.num_ref_idx_l1_active = active;
+            dpb.default_ref_lists_for(&full)
+                .l0
+                .into_iter()
+                .map(|r| r.slot)
+                .collect()
+        };
+        let got_slots: Vec<usize> = h264_references(&dpb, &probe_b)
+            .into_iter()
+            .map(|r| r.slot)
+            .collect();
+        assert_eq!(got_slots, expected_slots);
+    }
+
+    #[test]
+    fn zero_copy_slice_planners_match_pack_outputs() {
+        let h264 = crate::mp4::read(crate::latency_bench::H264_CLIP)
+            .expect("bundled H.264 clip")
+            .samples;
+        let mut h264_parser = crate::native_decode::Parser::new();
+        let h264_info = h264_parser
+            .parse_access_unit(Codec::H264, &h264[0])
+            .expect("H.264 AU");
+        let (expected_h264, expected_h264_ranges) = pack_h264_slices(&h264[0], &h264_info).unwrap();
+        let (len_h264, ranges_h264) = plan_h264_slices(&h264[0], &h264_info).unwrap();
+        assert_eq!(len_h264, expected_h264.len());
+        assert_eq!(ranges_h264, expected_h264_ranges);
+        let mut buf_h264 = vec![0xAAu8; len_h264];
+        assert_eq!(
+            write_h264_slices_into(&h264[0], &h264_info, &mut buf_h264),
+            len_h264
+        );
+        assert_eq!(buf_h264, expected_h264);
+
+        let hevc = crate::mp4::read(crate::latency_bench::HEVC_CLIP)
+            .expect("bundled HEVC clip")
+            .samples;
+        let mut hevc_parser = crate::native_decode::HevcParser::new();
+        let hevc_info = hevc_parser.parse_access_unit(&hevc[0]).expect("HEVC AU");
+        let (expected_hevc, expected_hevc_ranges) = pack_hevc_slices(&hevc[0], &hevc_info).unwrap();
+        let (len_hevc, ranges_hevc) = plan_hevc_slices(&hevc[0], &hevc_info).unwrap();
+        assert_eq!(len_hevc, expected_hevc.len());
+        assert_eq!(ranges_hevc, expected_hevc_ranges);
+        let mut buf_hevc = vec![0xAAu8; len_hevc];
+        assert_eq!(
+            write_hevc_slices_into(&hevc[0], &hevc_info, &mut buf_hevc),
+            len_hevc
+        );
+        assert_eq!(buf_hevc, expected_hevc);
     }
 }

@@ -13,7 +13,7 @@ unsafe extern "C" {
     fn nj_macos_input_monitoring_access() -> i32;
     fn nj_macos_request_input_monitoring_access() -> bool;
     fn nj_macos_microphone_status() -> i32;
-    fn nj_macos_request_microphone_access() -> i32;
+    fn nj_macos_request_microphone_access_async(on_complete: extern "C" fn()) -> i32;
     fn nj_macos_install_lock_observers(callback: extern "C" fn(i32));
     fn nj_macos_remove_lock_observers();
 }
@@ -88,12 +88,50 @@ pub(crate) fn microphone_access() -> MicrophoneAccess {
     MicrophoneAccess::from_raw(unsafe { nj_macos_microphone_status() })
 }
 
-/// Asks for microphone access (prompting when notDetermined, bounded wait in the bridge) and
-/// returns the resulting state.
 #[cfg(target_os = "macos")]
-pub(crate) fn request_microphone_access() -> MicrophoneAccess {
-    // SAFETY: AVFoundation request; the bridge bounds the wait and returns a status.
-    MicrophoneAccess::from_raw(unsafe { nj_macos_request_microphone_access() })
+static MIC_ACCESS_WAKER: super::microphone::PendingWakeSlot =
+    super::microphone::PendingWakeSlot::new();
+
+#[cfg(target_os = "macos")]
+extern "C" fn on_microphone_access_resolved() {
+    MIC_ACCESS_WAKER.fire();
+}
+
+/// Keeps a pending macOS microphone TCC request's main-loop wake registration active until
+/// resolved or dropped. Dropping it while the TCC prompt is still open clears only this
+/// request's token so a late callback never wakes or touches a closed microphone.
+#[cfg(target_os = "macos")]
+pub(crate) struct MicrophoneAccessWait {
+    token: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MicrophoneAccessWait {
+    fn drop(&mut self) {
+        MIC_ACCESS_WAKER.cancel(self.token);
+    }
+}
+
+/// Starts an asynchronous macOS microphone TCC request without blocking the calling thread
+/// (AppKit/SDL main loop). Returns the current status and, while still `NotDetermined`
+/// (pending), a wait guard that keeps `waker` registered until the completion handler fires
+/// or the caller drops it.
+#[cfg(target_os = "macos")]
+pub(crate) fn request_microphone_access_async(
+    waker: crate::hosts::Waker,
+) -> (MicrophoneAccess, Option<MicrophoneAccessWait>) {
+    let token = MIC_ACCESS_WAKER.register(waker);
+    // SAFETY: non-blocking AVFoundation request; `on_microphone_access_resolved` is a static
+    // `extern "C"` function pointer that synchronizes through `MIC_ACCESS_WAKER`.
+    let status = MicrophoneAccess::from_raw(unsafe {
+        nj_macos_request_microphone_access_async(on_microphone_access_resolved)
+    });
+    if status == MicrophoneAccess::NotDetermined {
+        (status, Some(MicrophoneAccessWait { token }))
+    } else {
+        MIC_ACCESS_WAKER.cancel(token);
+        (status, None)
+    }
 }
 
 /// Installs the screen lock/unlock observers (`session_lock`); `callback` gets 1 for locked,

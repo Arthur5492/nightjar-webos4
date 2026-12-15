@@ -44,6 +44,7 @@ final class PadEditorSurface extends View {
     private final PadPainter painter;
     private final PadLayout draft;
     private final PadSnapGrid snap;
+    private final PadCustomInspector.TouchZoneDrawer touchZoneDrawer;
     private final float density, gridStep, handle;
     private final Paint scrim = new Paint(), grid = new Paint(), guide = new Paint(Paint.ANTI_ALIAS_FLAG),
             guideSpill = new Paint(Paint.ANTI_ALIAS_FLAG), faint = new Paint(Paint.ANTI_ALIAS_FLAG),
@@ -68,6 +69,7 @@ final class PadEditorSurface extends View {
         this.painter = painter;
         this.draft = draft;
         this.density = density;
+        this.touchZoneDrawer = new PadCustomInspector.TouchZoneDrawer(context, density);
         Resources resources = context.getResources();
         gridStep = resources.getDimension(R.dimen.nj_pad_studio_grid);
         handle = resources.getDimension(R.dimen.nj_pad_studio_handle);
@@ -157,7 +159,7 @@ final class PadEditorSurface extends View {
         if (gridPoints != null) canvas.drawPoints(gridPoints, grid);
         float base = editor.baseOpacity();
         PadLayout.Control selected = editor.selected();
-        PadCustomInspector.drawTouchZones(getContext(), canvas, draft, width, height, density, editor.selectedZoneId());
+        touchZoneDrawer.draw(getContext(), canvas, draft, width, height, editor.selectedZoneId());
         // The extra touch area sits behind all visible controls in play. Show it there too so
         // players can see what growing the slider does and where a neighbouring button wins.
         if (selected != null && editor.onSurface(selected) && draft.spec(selected).reach > PadLayout.MIN_REACH) {
@@ -177,7 +179,7 @@ final class PadEditorSurface extends View {
             painter.setOpacity(1);
             if (control != selected && (base * spec.opacity < 35 || !editor.hasSelection())) outline(canvas, false);
         }
-        PadCustomInspector.drawCustomButtons(editor.skin(), canvas, draft, width, height, density, base);
+        PadCustomInspector.drawCustomButtons(editor.skin(), canvas, draft, width, height, density, base, box);
         String selectedBtnId = editor.selectedButtonId();
         for (PadCustomButton button : draft.customButtons()) {
             if (button.id.equals(selectedBtnId)) continue;

@@ -85,6 +85,7 @@ final class MediaCodecTelemetry {
     private HandlerThread latencyThread;
     private HandlerThread renderCallbackThread;
     private boolean latencyCsvFailed;
+    private volatile Boolean latencyCsvDebugSwitch;
     final AtomicBoolean phaseFlushQueued = new AtomicBoolean();
     final Runnable flushPhaseLockReport = new Runnable() {
         @Override
@@ -108,7 +109,15 @@ final class MediaCodecTelemetry {
      * in {@link FrameLatencyStats}'s bounded in-memory ring and write once at stream end.
      */
     boolean liveLatencyCsvEnabled() {
-        return r.prefs.enablePerfOverlay || MediaCodecHelper.debugSwitch("latency_csv", false);
+        if (r.prefs.enablePerfOverlay) {
+            return true;
+        }
+        Boolean cached = latencyCsvDebugSwitch;
+        if (cached == null) {
+            cached = MediaCodecHelper.debugSwitch("latency_csv", false);
+            latencyCsvDebugSwitch = cached;
+        }
+        return cached;
     }
 
     private void ensureLatencyCsvOpen(boolean resetPrev) {
@@ -202,6 +211,7 @@ final class MediaCodecTelemetry {
     }
 
     void startLatencyThread() {
+        latencyCsvDebugSwitch = MediaCodecHelper.debugSwitch("latency_csv", false);
         r.frameLatencyStats.setLiveCsvCaptureEnabled(liveLatencyCsvEnabled());
         // Dedicated lightweight thread for OnFrameRenderedListener so 1 Hz flash CSV I/O and
         // summary sorting on Video - Latency never delay frame-rendered callbacks or inflate in-flight count.

@@ -775,19 +775,40 @@ pub fn take_screenshot_results() -> Vec<Result<PathBuf, String>> {
         .collect()
 }
 
+fn spawn_screenshot_encode(
+    captured: CapturedScreenshot,
+    path: PathBuf,
+    on_done: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("nightjar-screenshot".into())
+        .spawn(move || {
+            push_screenshot_result(encode_screenshot(captured, &path));
+            on_done();
+        })
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Captures the back buffer now and encodes the PNG on a `nightjar-screenshot` thread, so
+/// presenting never waits on compression. The outcome arrives through
+/// [`take_screenshot_results`] for the caller to surface; only the capture itself can fail
+/// synchronously here. Calls `on_done` once the result has been pushed.
+pub fn screenshot_async_with_waker(
+    renderer: *mut SDL_Renderer,
+    path: PathBuf,
+    on_done: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    let captured = capture_screenshot(renderer)?;
+    spawn_screenshot_encode(captured, path, on_done)
+}
+
 /// Captures the back buffer now and encodes the PNG on a `nightjar-screenshot` thread, so
 /// presenting never waits on compression. The outcome arrives through
 /// [`take_screenshot_results`] for the caller to surface; only the capture itself can fail
 /// synchronously here.
 pub fn screenshot_async(renderer: *mut SDL_Renderer, path: PathBuf) -> Result<(), String> {
-    let captured = capture_screenshot(renderer)?;
-    match std::thread::Builder::new()
-        .name("nightjar-screenshot".into())
-        .spawn(move || push_screenshot_result(encode_screenshot(captured, &path)))
-    {
-        Ok(_) => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
+    screenshot_async_with_waker(renderer, path, || {})
 }
 
 /// Screenshots kept in the folder: the newest this many, within this total size.

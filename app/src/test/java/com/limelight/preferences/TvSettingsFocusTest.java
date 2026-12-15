@@ -342,17 +342,24 @@ public class TvSettingsFocusTest {
     @Test
     public void reachingARowWithoutAPageDropsThePreviewOnItsWay() {
         StreamSettings screen = open();
-        android.app.Fragment pane = screen.getFragmentManager().findFragmentById(R.id.stream_settings);
+        StreamSettings.SettingsFragment pane =
+                (StreamSettings.SettingsFragment) screen.getFragmentManager().findFragmentById(R.id.stream_settings);
+        android.preference.PreferenceScreen initialScreen = pane.getPreferenceScreen();
+        assertEquals("simple", shownSection(screen));
         screen.sectionRowSelected("video");
         screen.sectionRowSelected("stream_profiles");
         ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
         settle(screen);
         assertSame(pane, screen.getFragmentManager().findFragmentById(R.id.stream_settings));
+        assertEquals("simple", shownSection(screen));
+        assertSame(initialScreen, pane.getPreferenceScreen());
         // Without the row in between, the same preview does load: the pause above is long enough to tell.
         screen.sectionRowSelected("video");
         ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
         settle(screen);
-        assertNotSame(pane, screen.getFragmentManager().findFragmentById(R.id.stream_settings));
+        assertSame(pane, screen.getFragmentManager().findFragmentById(R.id.stream_settings));
+        assertEquals("video", shownSection(screen));
+        assertNotSame(initialScreen, pane.getPreferenceScreen());
     }
 
     /** The window gave first focus to the tab row's scroller, which shows no ring: a real TV opened with no row marked. */

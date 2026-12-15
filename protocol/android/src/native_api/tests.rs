@@ -793,3 +793,70 @@ fn neural_reads_by_app_and_writes_without_a_program_path() {
         "never reaches the host"
     );
 }
+
+#[test]
+fn pooled_client_reuses_identity_server_cert_and_host_client_pool() {
+    let identity = ClientIdentity::generate().unwrap();
+    let server_cert_pem = identity.certificate_pem().to_string();
+    let endpoint = Endpoint {
+        address: "192.0.2.42".into(),
+        http_port: 47989,
+        https_port: 47984,
+        server_certificate_pem: server_cert_pem.clone(),
+        unique_id: identity.unique_id().to_string(),
+        client_certificate_der: identity.certificate_der().to_vec(),
+        client_private_key_pkcs8: identity.private_key_pkcs8().to_vec(),
+    };
+
+    let (id1, pool1) = cached_identity_and_pool(&endpoint).unwrap();
+    let (id2, pool2) = cached_identity_and_pool(&endpoint).unwrap();
+    assert!(Arc::ptr_eq(&id1, &id2));
+    assert!(Arc::ptr_eq(&pool1, &pool2));
+
+    let der1 = cached_server_cert_der(&server_cert_pem).unwrap();
+    let der2 = cached_server_cert_der(&server_cert_pem).unwrap();
+    assert!(Arc::ptr_eq(&der1, &der2));
+
+    assert_eq!(pool1.idle_len(), 0);
+    {
+        let leased = pooled_client(&endpoint).unwrap();
+        assert_eq!(leased.https_port_cached(), 47984);
+        assert_eq!(pool1.idle_len(), 0);
+    }
+    assert_eq!(pool1.idle_len(), 1);
+
+    // Re-borrowing with https_port = 0 reuses the idle client and resets its cached port.
+    let reset_endpoint = Endpoint {
+        https_port: 0,
+        ..Endpoint {
+            address: endpoint.address.clone(),
+            http_port: endpoint.http_port,
+            https_port: 0,
+            server_certificate_pem: endpoint.server_certificate_pem.clone(),
+            unique_id: endpoint.unique_id.clone(),
+            client_certificate_der: endpoint.client_certificate_der.clone(),
+            client_private_key_pkcs8: endpoint.client_private_key_pkcs8.clone(),
+        }
+    };
+    {
+        let leased = pooled_client(&reset_endpoint).unwrap();
+        assert_eq!(leased.https_port_cached(), 0);
+        assert_eq!(pool1.idle_len(), 0);
+    }
+    assert_eq!(pool1.idle_len(), 1);
+
+    // Invalid PEM errors cleanly without polluting the cache.
+    assert!(cached_server_cert_der("not a certificate").is_err());
+    assert!(SERVER_CERT_CACHE.lock().unwrap().len() <= MAX_CACHED_SERVER_CERTS);
+}
+
+#[test]
+fn server_cert_cache_stays_bounded_under_many_distinct_certificates() {
+    for i in 0..(MAX_CACHED_SERVER_CERTS + 4) {
+        let der = [0x30u8, 0x82, 0x01, i as u8];
+        let pem = nightjar_core::http::pem_encode_certificate(&der);
+        let decoded = cached_server_cert_der(&pem).unwrap();
+        assert_eq!(&*decoded, &der);
+    }
+    assert!(SERVER_CERT_CACHE.lock().unwrap().len() <= MAX_CACHED_SERVER_CERTS);
+}

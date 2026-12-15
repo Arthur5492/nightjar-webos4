@@ -25,11 +25,7 @@ fn opt_jstring(env: &JNIEnv, text: Option<String>) -> jstring {
 }
 
 fn opt_bytes(env: &JNIEnv, arr: &JByteArray) -> Option<Vec<u8>> {
-    if arr.is_null() {
-        None
-    } else {
-        env.convert_byte_array(arr).ok()
-    }
+    crate::bridge::byte_array_vec(env, arr)
 }
 
 // --- FullRangePolicy (#153) & VideoRendererChoice ---

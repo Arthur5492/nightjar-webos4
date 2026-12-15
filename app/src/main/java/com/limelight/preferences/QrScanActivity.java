@@ -15,6 +15,7 @@ import androidx.camera.view.PreviewView;
 import androidx.core.content.ContextCompat;
 
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.zxing.qrcode.QRCodeReader;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.http.PairingLink;
@@ -23,6 +24,7 @@ import com.limelight.ui.TopAppBar;
 import com.limelight.utils.UiHelper;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -43,8 +45,9 @@ public class QrScanActivity extends NightjarActivity {
     private volatile boolean found;
     /** The recognised link, kept so a rotation during the recognised beat still delivers it. */
     private volatile String pendingLink;
-    // The analysis thread's copy of the frame, reused while the size stays.
+    // The analysis thread's copy of the frame and QR reader, reused across frames.
     private byte[] frame;
+    private final QRCodeReader qrReader = new QRCodeReader();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -104,9 +107,16 @@ public class QrScanActivity extends NightjarActivity {
             if (found) return;
             ImageProxy.PlaneProxy plane = image.getPlanes()[0];
             ByteBuffer buffer = plane.getBuffer();
-            if (frame == null || frame.length != buffer.remaining()) frame = new byte[buffer.remaining()];
-            buffer.get(frame);
-            String text = QrCodes.decode(frame, image.getWidth(), image.getHeight(), plane.getRowStride());
+            int remaining = buffer.remaining();
+            int rowStride = plane.getRowStride();
+            int height = image.getHeight();
+            int needed = Math.max(remaining, rowStride * height);
+            if (frame == null || frame.length < needed) frame = new byte[needed];
+            buffer.get(frame, 0, remaining);
+            if (needed > remaining) {
+                Arrays.fill(frame, remaining, needed, (byte) 0);
+            }
+            String text = QrCodes.decode(frame, image.getWidth(), height, rowStride, qrReader);
             if (text != null) runOnUiThread(() -> read(text));
         } finally {
             image.close();

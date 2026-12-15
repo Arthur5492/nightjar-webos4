@@ -182,6 +182,22 @@ public class HomeHeroTest {
         assertTrue(HomeSearch.matches(games, "zelda").isEmpty());
     }
 
+    @Test
+    public void searchCachesFoldedKeysAndRanksPrefixWordAndSubstring() {
+        String first = HomeSearch.folded("Pokémon Café");
+        String second = HomeSearch.folded("Pokémon Café");
+        assertEquals("pokemon cafe", first);
+        org.junit.Assert.assertSame("repeated folded() calls must hit the key cache", first, second);
+
+        List<HomeModel.GameCard> games = Arrays.asList(
+                card("Super Pokémon", HomeModel.Badge.NONE, null),
+                card("MyPokémonWorld", HomeModel.Badge.NONE, null),
+                card("Pokémon Café", HomeModel.Badge.NONE, null),
+                card("Pokémon Alpha", HomeModel.Badge.NONE, null));
+        assertEquals(Arrays.asList("Pokémon Alpha", "Pokémon Café", "Super Pokémon", "MyPokémonWorld"),
+                titles(HomeSearch.matches(games, "pokemon")));
+    }
+
     /** The spec's stops, reaching full canvas opacity before the floating pill so scrolled shelves never read through it. */
     @Test
     public void theFootFadeUsesTheDesignStops() {

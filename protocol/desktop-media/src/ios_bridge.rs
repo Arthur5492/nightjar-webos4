@@ -605,6 +605,18 @@ pub fn poll_bonjour_hosts() -> Vec<(String, Vec<std::net::IpAddr>, u16)> {
     }
 }
 
+fn parse_bonjour_ip(ip_str: &str) -> Option<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv6Addr};
+    if let Ok(ip) = ip_str.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let (addr, zone) = ip_str.split_once('%')?;
+    if zone.is_empty() {
+        return None;
+    }
+    addr.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+}
+
 /// Parses tab-separated `name\tip\tport` lines emitted by `nj_ios_bonjour_poll`, grouping
 /// addresses by `(name, port)`, filtering loopback, and ordering IPv4 before IPv6.
 pub fn parse_bonjour_poll_lines(raw: &str) -> Vec<(String, Vec<std::net::IpAddr>, u16)> {
@@ -623,7 +635,7 @@ pub fn parse_bonjour_poll_lines(raw: &str) -> Vec<(String, Vec<std::net::IpAddr>
         let Some(port_str) = parts.next().map(str::trim) else {
             continue;
         };
-        let Ok(ip) = ip_str.parse::<IpAddr>() else {
+        let Some(ip) = parse_bonjour_ip(ip_str) else {
             continue;
         };
         if ip.is_loopback() {
@@ -658,9 +670,14 @@ mod tests {
     fn bonjour_poll_lines_group_filter_loopback_and_prefer_ipv4() {
         let raw = concat!(
             "Gaming-PC\tfe80::1\t47989\n",
+            "Gaming-PC\tfe80::2%en0\t47989\n",
+            "Gaming-PC\tfe80::3%5\t47989\n",
             "Gaming-PC\t192.168.1.50\t47989\n",
             "Gaming-PC\t127.0.0.1\t47989\n",
+            "Gaming-PC\t::1%lo0\t47989\n",
             "Gaming-PC\t192.168.1.50\t47989\n",
+            "EmptyZone\tfe80::4%\t47989\n",
+            "Ipv4Zone\t192.168.1.51%en0\t47989\n",
             "BadLine\tnot-an-ip\t47989\n",
             "ZeroPort\t192.168.1.60\t0\n",
         );
@@ -673,6 +690,8 @@ mod tests {
             vec![
                 IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
                 IpAddr::V6("fe80::1".parse::<Ipv6Addr>().unwrap()),
+                IpAddr::V6("fe80::2".parse::<Ipv6Addr>().unwrap()),
+                IpAddr::V6("fe80::3".parse::<Ipv6Addr>().unwrap()),
             ]
         );
     }

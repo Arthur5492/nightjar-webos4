@@ -4,12 +4,32 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 from typing import Any, Callable, Mapping
 
 from ._compat import shlex_join
 from .flatpak import FlatpakInstall, build_launch_argv, clean_subprocess_env
 
 PopenFactory = Callable[..., Any]
+
+
+def _reap_child(proc: Any) -> None:
+    """Wait on a detached child process in a daemon thread so it never lingers as a zombie."""
+    wait = getattr(proc, "wait", None)
+    if not callable(wait):
+        return
+
+    def _wait() -> None:
+        try:
+            wait()
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=_wait,
+        name="nightjar-flatpak-reap",
+        daemon=True,
+    ).start()
 
 
 def launch_flatpak(
@@ -39,7 +59,7 @@ def launch_flatpak(
         flatpak_bin=flatpak_bin,
     )
     clean_env = clean_subprocess_env(env)
-    if clean_env.get("GAMESCOPE_WAYLAND_DISPLAY"):
+    if (clean_env.get("GAMESCOPE_WAYLAND_DISPLAY") or "").strip():
         # Game Mode: keep Flatpak off every Wayland socket (its wayland-0 autodiscovery
         # would bind gamescope's wlserver or a stale desktop socket and the window would
         # never be shown) and put Nightjar on gamescope's Xwayland like a Steam game
@@ -73,6 +93,8 @@ def launch_flatpak(
             "command": shlex_join(argv),
             "error": str(exc),
         }
+
+    _reap_child(proc)
 
     return {
         "ok": True,

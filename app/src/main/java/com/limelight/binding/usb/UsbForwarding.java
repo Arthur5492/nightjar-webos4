@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -162,10 +163,10 @@ public final class UsbForwarding {
     private final Set<String> asking = Collections.synchronizedSet(new HashSet<>());
     private final Set<String> auto;
     private final Set<String> ignored;
-    private boolean started;
-    private boolean stopped;
+    private volatile boolean started;
+    private volatile boolean stopped;
     // Once the PC is known to take USB devices: auto's devices are attached as they are plugged in.
-    private boolean autoActive;
+    private volatile boolean autoActive;
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override
@@ -221,8 +222,10 @@ public final class UsbForwarding {
         this.worker = worker;
         this.messages = messages;
         android.content.SharedPreferences prefs = context.getSharedPreferences(AUTO_PREFS, Context.MODE_PRIVATE);
-        this.ignored = new HashSet<>(prefs.getStringSet(IGNORED_KEY, Collections.emptySet()));
-        this.auto = new HashSet<>(prefs.getStringSet(AUTO_KEY, Collections.emptySet()));
+        this.ignored = ConcurrentHashMap.newKeySet();
+        this.ignored.addAll(prefs.getStringSet(IGNORED_KEY, Collections.emptySet()));
+        this.auto = ConcurrentHashMap.newKeySet();
+        this.auto.addAll(prefs.getStringSet(AUTO_KEY, Collections.emptySet()));
         this.auto.removeAll(this.ignored);
         syncPersistentPermission(context, prefConfig.usbForwarding || !auto.isEmpty());
     }

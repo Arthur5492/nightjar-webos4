@@ -61,6 +61,7 @@ final class MediaCodecFramePresenter {
 
     private volatile PacingPolicyCache pacingPolicyCache;
     private volatile DropQueuedCache dropQueuedCache;
+    private boolean lastResidencyShouldDrop;
 
     // Guarded by synchronized (displayQueue).
     private boolean displayQueueAppliesCached;
@@ -130,6 +131,7 @@ final class MediaCodecFramePresenter {
     }
 
     void resetAccumulators() {
+        lastResidencyShouldDrop = false;
         PacingCadenceGuard.resetAccumulators(r.debt, r.residency, null);
         synchronized (displayQueue) {
             PacingCadenceGuard.resetAccumulators(null, null, displayQueue);
@@ -221,12 +223,15 @@ final class MediaCodecFramePresenter {
 
     /** Feeds the residency governor with the output at index and logs the queue it saw. */
     void noteResidency(int index) {
-        long excessNs = NightjarPolicyJni.residencyOnOutputAndTrack(
+        int depth = queueDepth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase);
+        long packed = NightjarPolicyJni.residencyOnOutputAndTrack(
                 r.residency.handle(),
                 r.frameLatencyStats.getInputToOutputNs(index),
                 r.nowNs(),
-                r.vsyncPacer.contentIntervalNs());
-        r.frameLatencyStats.onQueueState(index, queueDepth(r.numFramesIn, r.numFramesOut, r.decoderDepthBase), excessNs);
+                r.vsyncPacer.contentIntervalNs(),
+                depth);
+        lastResidencyShouldDrop = (packed & 1L) != 0;
+        r.frameLatencyStats.onQueueState(index, depth, packed >>> 1);
     }
 
     /** Feeds the debt policy with the output at index, logs the queue it saw and an ended recovery. */
@@ -262,14 +267,17 @@ final class MediaCodecFramePresenter {
             catchUpReason = "catch_up";
             return true;
         }
-        int reason = NightjarPolicyJni.decoderWantsCatchUp(r.residency.handle(),
-                effectiveMode,
-                r.frameLatencyStats.getEnqueueTimeNsForOutput(index), r.nowNs(),
-                r.streamFrameRateMilliHz, drained, FramePacingPolicy.MAX_OUTPUT_DRAIN,
-                scheduled, r.numFramesIn, r.numFramesOut, r.decoderDepthBase);
-        if (reason == 0) return false;
-        catchUpReason = reason == 1 ? "catch_up" : "governor";
-        return true;
+        long enqueueNs = r.frameLatencyStats.getEnqueueTimeNsForOutput(index);
+        if (FramePacingPolicy.shouldDrainOutput(
+                effectiveMode, enqueueNs, r.nowNs(), r.streamFrameRateMilliHz, drained)) {
+            catchUpReason = "catch_up";
+            return true;
+        }
+        if (scheduled && lastResidencyShouldDrop) {
+            catchUpReason = "governor";
+            return true;
+        }
+        return false;
     }
 
     int releaseNewestOutput(int outIndex, long ptsUs, BufferInfo info, long outputDrainStartNs) {
@@ -308,6 +316,7 @@ final class MediaCodecFramePresenter {
             r.frameLatencyStats.onOutputDropped(lastIndex, catchUpReason, nowNs, reportsRenderTimes());
             r.videoDecoder.releaseOutputBuffer(lastIndex, false);
             if (scheduled && "governor".equals(catchUpReason)) {
+                lastResidencyShouldDrop = false;
                 r.residency.onDropped();
                 r.presentScheduler.onGovernorDropped();
             }

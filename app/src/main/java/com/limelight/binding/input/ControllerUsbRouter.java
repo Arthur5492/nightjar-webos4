@@ -75,7 +75,16 @@ final class ControllerUsbRouter {
             }
 
             @Override public boolean active() {
-                return !handler.stopped && !handler.waveformControllers.isEmpty() && handler.conn.canSendControllerInput();
+                AbstractController[] controllers = handler.waveformControllerSnapshot;
+                if (handler.stopped || controllers.length == 0 || !handler.conn.canSendControllerInput()) {
+                    return false;
+                }
+                for (AbstractController controller : controllers) {
+                    if (controller.isHeadphoneAudioActive()) {
+                        return true;
+                    }
+                }
+                return false;
             }
         };
     }
@@ -192,18 +201,23 @@ final class ControllerUsbRouter {
     private int guideHoldButtons(ControllerHandler.UsbDeviceContext context, int buttonFlags) {
         int chordButtons = chordButtonMask(context, buttonFlags);
         int touchOnlyButtons = buttonFlags & ~chordButtons;
-        int actionBits;
-        int outButtons;
-        synchronized (context) {
-            NightjarInputJni.usbGuideHoldStep(
-                    context.guideDown, context.guideHold.stateBits(), context.guideTapping,
-                    chordButtons, handler.prefConfig.guideMenuHoldMs, handler.inputEnabled && handler.padCapture == null,
-                    context.guideHoldOut);
-            context.guideDown = context.guideHoldOut[0] != 0;
-            context.guideHold.setStateBits(context.guideHoldOut[1]);
-            context.guideTapping = context.guideHoldOut[2] != 0;
-            outButtons = context.guideHoldOut[3] | touchOnlyButtons;
-            actionBits = context.guideHoldOut[4];
+        int outButtons = chordButtons | touchOnlyButtons;
+        int actionBits = 0;
+        if ((chordButtons & ControllerPacket.SPECIAL_BUTTON_FLAG) != 0
+                || context.guideDown
+                || context.guideHold.stateBits() != 0
+                || context.guideTapping) {
+            synchronized (context) {
+                NightjarInputJni.usbGuideHoldStep(
+                        context.guideDown, context.guideHold.stateBits(), context.guideTapping,
+                        chordButtons, handler.prefConfig.guideMenuHoldMs, handler.inputEnabled && handler.padCapture == null,
+                        context.guideHoldOut);
+                context.guideDown = context.guideHoldOut[0] != 0;
+                context.guideHold.setStateBits(context.guideHoldOut[1]);
+                context.guideTapping = context.guideHoldOut[2] != 0;
+                outButtons = context.guideHoldOut[3] | touchOnlyButtons;
+                actionBits = context.guideHoldOut[4];
+            }
         }
         if ((actionBits & 2) != 0) {
             handler.mainThreadHandler.removeCallbacks(context.guideHoldRunnable);
@@ -454,7 +468,7 @@ final class ControllerUsbRouter {
                         rightStickX = context.stickCalibration.normalizeRightX(rightStickX);
                         rightStickY = context.stickCalibration.normalizeRightY(rightStickY);
                     }
-                    NightjarInputJni.normalizeUsbAxes(
+                    StickMath.normalizeUsbAxes(
                             leftStickX, leftStickY, rightStickX, rightStickY, leftTrigger, rightTrigger,
                             context.leftStickDeadzoneRadius, context.rightStickDeadzoneRadius,
                             context.stickOuterDeadzone, context.triggerDeadzone, context.usbAxesOut);
@@ -471,7 +485,7 @@ final class ControllerUsbRouter {
                     }
                     context.inputMap = context.clickpadButtons(buttons);
                     int chordMappedButtons = chordButtonMask(context, buttons);
-                    if (chordMappedButtons != 0 && NightjarInputJni.shouldArmMenuComboWith(chordMappedButtons, handler.menuComboMask)) {
+                    if (chordMappedButtons != 0 && ControllerHandler.shouldArmMenuComboWith(chordMappedButtons, handler.effectiveMenuComboMask())) {
                         context.menuComboPending = true;
                     }
                     if (quitChanged) handler.buttons.holdQuitCombo(context, chordQuitFlags);
@@ -554,7 +568,7 @@ final class ControllerUsbRouter {
             int steerButtons = chordButtonMask(context, buttons);
             count = NightjarInputJni.usbSteerMenuStep(
                     handler.usbInputStateHandle, controllerId, steerButtons, leftTrigger, rightTrigger,
-                    handler.menuComboMask, context.steerKeysOut);
+                    handler.effectiveMenuComboMask(), context.steerKeysOut);
             if (context.steerKeysOut[0] != 0) {
                 context.menuComboPending = false;
                 context.quitComboPending = false;
@@ -673,9 +687,12 @@ final class ControllerUsbRouter {
                             (byte) 1, 1, 0, 0, 0);
                 }
             }
-            handler.slots.releaseControllerNumber(context);
+            // Remove from usbDeviceContexts first so releaseControllerNumber does not treat this
+            // disconnecting device's own pending arrival as still active on the slot.
+            handler.usbDeviceContexts.remove(controller.getControllerId(), context);
             handler.waveformControllers.remove((short) context.controllerNumber, context.device);
             handler.waveformControllers.values().removeIf(c -> c == context.device);
+            handler.refreshWaveformControllerSnapshot();
             if (context.device instanceof com.limelight.binding.input.driver.DualSenseController) {
                 com.limelight.binding.input.driver.DualSenseController ds =
                         (com.limelight.binding.input.driver.DualSenseController) context.device;
@@ -686,7 +703,7 @@ final class ControllerUsbRouter {
                 handler.setHardwareWaveformActive(context.controllerNumber, false);
                 waveformFallback.resetSlot(context.controllerNumber);
             }
-            handler.usbDeviceContexts.remove(controller.getControllerId(), context);
+            handler.slots.releaseControllerNumber(context);
             handler.lifecycle.clearUsbContextCache(context);
             context.destroy();
             if (context.assignedControllerNumber) handler.slots.announceBuiltInControls(context.controllerNumber);

@@ -94,7 +94,9 @@ public final class HostSheet extends FrameLayout {
     private Runnable onClosed;
     private OnBackPressedCallback back;
     private SpringAnimation slide;
+    private Runnable pendingSlideIn;
     private boolean open;
+    private final Rect hitBox = new Rect();
     private float downY;
     private boolean dragging;
     private VelocityTracker velocity;
@@ -232,7 +234,15 @@ public final class HostSheet extends FrameLayout {
             panel.setScaleY(1f);
             // Below the window on its first frame, whatever height it comes to.
             panel.setTranslationY(((View) getParent()).getHeight());
-            panel.post(() -> slideTo(0f, null));
+            if (pendingSlideIn != null) {
+                panel.removeCallbacks(pendingSlideIn);
+            }
+            pendingSlideIn = () -> {
+                pendingSlideIn = null;
+                if (!open) return;
+                slideTo(0f, null);
+            };
+            panel.post(pendingSlideIn);
             return;
         }
         panel.setTranslationY(0f);
@@ -267,6 +277,11 @@ public final class HostSheet extends FrameLayout {
     void close() {
         if (!open) return;
         open = false;
+        resetDrag();
+        if (pendingSlideIn != null) {
+            panel.removeCallbacks(pendingSlideIn);
+            pendingSlideIn = null;
+        }
         back.setEnabled(false);
         hideBehind(false);
         // Under a finger the rows held the keys while it was open: closed, they give them back to the page.
@@ -277,13 +292,19 @@ public final class HostSheet extends FrameLayout {
         if (onClosed != null) onClosed.run();
         scrim.animate().cancel();
         panel.animate().cancel();
+        if (slide != null) slide.cancel();
         if (Motion.reduced(getContext())) {
             gone();
             return;
         }
         scrim.animate().alpha(0f).setDuration(SCRIM_MS).start();
         if (form == GlassForm.PHONE) {
-            slideTo(getHeight() - panel.getTop(), this::gone);
+            int offscreen = getHeight() - panel.getTop();
+            if (offscreen <= 0) {
+                gone();
+            } else {
+                slideTo(offscreen, this::gone);
+            }
         } else {
             panel.animate().alpha(0f).scaleX(WIDE_SCALE_FROM).scaleY(WIDE_SCALE_FROM).setDuration(SCRIM_MS).withEndAction(this::gone).start();
         }
@@ -328,10 +349,11 @@ public final class HostSheet extends FrameLayout {
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 downY = event.getRawY();
-                dragging = false;
+                resetDrag();
                 return false;
             case MotionEvent.ACTION_MOVE:
                 if (event.getRawY() - downY > ViewConfiguration.get(getContext()).getScaledTouchSlop() && overPanel(event)) {
+                    resetDrag();
                     dragging = true;
                     velocity = VelocityTracker.obtain();
                     if (slide != null) slide.cancel();
@@ -343,27 +365,41 @@ public final class HostSheet extends FrameLayout {
         }
     }
 
+    private void resetDrag() {
+        dragging = false;
+        if (velocity != null) {
+            velocity.recycle();
+            velocity = null;
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        resetDrag();
+        super.onDetachedFromWindow();
+    }
+
     private boolean overPanel(MotionEvent event) {
-        Rect box = new Rect();
-        panel.getHitRect(box);
-        return box.contains((int) event.getX(), (int) event.getY());
+        panel.getHitRect(hitBox);
+        return hitBox.contains((int) event.getX(), (int) event.getY());
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         if (!dragging) return super.onTouchEvent(event);
-        velocity.addMovement(event);
+        if (velocity != null) velocity.addMovement(event);
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_MOVE:
                 panel.setTranslationY(Math.max(0f, event.getRawY() - downY));
                 return true;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
-                velocity.computeCurrentVelocity(1000);
-                float speed = velocity.getYVelocity() / getResources().getDisplayMetrics().density;
-                velocity.recycle();
-                velocity = null;
-                dragging = false;
+                float speed = 0f;
+                if (velocity != null) {
+                    velocity.computeCurrentVelocity(1000);
+                    speed = velocity.getYVelocity() / getResources().getDisplayMetrics().density;
+                }
+                resetDrag();
                 if (speed > FLICK_DP_PER_S || panel.getTranslationY() > panel.getHeight() * DRAG_CLOSE_SHARE) close();
                 else slideTo(0f, null);
                 return true;

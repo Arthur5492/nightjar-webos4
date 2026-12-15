@@ -608,23 +608,38 @@ pub(super) fn stream_menu_button_name(choice: Option<&str>) -> String {
 
 /// A button's saved choice as the list shows it: close_game, saved before Quit game was one
 /// choice, is Quit game, so the list highlights it.
+#[cfg(test)]
 pub(super) fn stream_menu_button_choice(s: &Settings, key: Hotkey) -> Option<String> {
     s.stream_menu_buttons.get(&key).map(|saved| nightjar_policy::stream_menu::saved_choice(saved).to_owned())
 }
 
 /// The list of what a controller button can run in the stream menu: its own tile, nothing, or any of ours.
 pub(super) fn stream_menu_button(ui: &mut Ui, s: &mut Settings, key: Hotkey) -> Response {
-    let mut choice = stream_menu_button_choice(s, key);
-    let response = egui::ComboBox::from_id_salt(("stream-menu-button", key.cap())).selected_text(stream_menu_button_name(choice.as_deref())).show_ui(ui, |ui| {
-        ui.selectable_value(&mut choice, None, tr("Default"));
-        ui.selectable_value(&mut choice, Some(NO_TILE.to_owned()), tr("Off"));
-        for (tile, label) in crate::stream_menu::ASSIGNABLE {
-            ui.selectable_value(&mut choice, Some(tile.to_owned()), tr(label));
+    use std::borrow::Cow;
+    let before = s
+        .stream_menu_buttons
+        .get(&key)
+        .map(|saved| Cow::Borrowed(nightjar_policy::stream_menu::saved_choice(saved)));
+    let mut choice = before.clone();
+    let response = Combo::from_id_salt(("stream-menu-button", key.cap()))
+        .selected_text(stream_menu_button_name(choice.as_deref()))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut choice, None, tr("Default"));
+            ui.selectable_value(&mut choice, Some(Cow::Borrowed(NO_TILE)), tr("Off"));
+            for (tile, label) in crate::stream_menu::ASSIGNABLE {
+                ui.selectable_value(&mut choice, Some(Cow::Borrowed(tile)), tr(label));
+            }
+        })
+        .response;
+    if choice != before {
+        match choice {
+            Some(id) => {
+                s.stream_menu_buttons.insert(key, id.into_owned());
+            }
+            None => {
+                s.stream_menu_buttons.remove(&key);
+            }
         }
-    }).response;
-    match choice {
-        Some(id) => { s.stream_menu_buttons.insert(key, id); }
-        None => { s.stream_menu_buttons.remove(&key); }
     }
     response
 }

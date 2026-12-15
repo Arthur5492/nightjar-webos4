@@ -155,7 +155,7 @@ pub(crate) fn simple_caps(display: &Display, hdr_display: bool, vrr: bool) -> si
 /// on a machine whose swap chain cannot tear, as the Variable refresh rate row does.
 pub(crate) fn simple_current(s: &Settings, display: &Display, _caps: &simple::Capabilities, vrr_offered: bool)
                              -> simple::Current {
-    let (_, _, _, default_kbps) = stream_mode(&Settings { bitrate_kbps: 0, ..s.clone() }, *display);
+    let default_kbps = stream_mode_default_bitrate(s, *display);
     let fps = if s.fps == 0 || s.fps == display.refresh_hz.round() as u32 { None } else { Some(s.fps) };
     let pacing = match s.frame_pacing {
         FramePacing::Latency => Some(simple::Pacing::Latency),
@@ -247,7 +247,7 @@ pub(crate) fn simple_apply_row(
                 simple::Codec::Hevc => CodecPreference::Hevc,
                 simple::Codec::Av1 => CodecPreference::Av1,
             };
-            let (_, _, _, default_kbps) = stream_mode(&Settings { bitrate_kbps: 0, ..s.clone() }, *display);
+            let default_kbps = stream_mode_default_bitrate(s, *display);
             s.bitrate_kbps = match values.bitrate {
                 simple::Bitrate::Default => 0,
                 simple::Bitrate::Factor(milli) => (u64::from(default_kbps) * u64::from(milli) / 1000) as u32,
@@ -294,7 +294,7 @@ pub(crate) fn simple_apply(s: &mut Settings, display: &Display, caps: &simple::C
         simple::Codec::Hevc => CodecPreference::Hevc,
         simple::Codec::Av1 => CodecPreference::Av1,
     };
-    let (_, _, _, default_kbps) = stream_mode(&Settings { bitrate_kbps: 0, ..s.clone() }, *display);
+    let default_kbps = stream_mode_default_bitrate(s, *display);
     s.bitrate_kbps = match values.bitrate {
         simple::Bitrate::Default => 0,
         simple::Bitrate::Factor(milli) => (u64::from(default_kbps) * u64::from(milli) / 1000) as u32,

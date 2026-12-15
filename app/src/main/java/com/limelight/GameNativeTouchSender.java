@@ -63,16 +63,26 @@ final class GameNativeTouchSender {
     // Where a pointer is in the stream view, as a share of its width. This and the methods below run
     // for every pointer of every touch and pen event, so each returns one value and none an array.
     static float getStreamViewRelativeNormalizedX(Game game, View view, MotionEvent event, int pointerIndex, int sample) {
-        float normalizedX = (sample < 0 ? event.getX(pointerIndex) : event.getHistoricalX(pointerIndex, sample)) +
-                getStreamViewOffsetX(game, view);
+        return getStreamViewRelativeNormalizedX(game, event, pointerIndex, sample, 1f, getStreamViewOffsetX(game, view));
+    }
+
+    static float getStreamViewRelativeNormalizedX(Game game, MotionEvent event, int pointerIndex, int sample,
+                                                  float coordScale, float coordOffsetX) {
+        float x = sample < 0 ? event.getX(pointerIndex) : event.getHistoricalX(pointerIndex, sample);
+        float normalizedX = x * coordScale + coordOffsetX;
         normalizedX = Math.max(normalizedX, 0.0f);
         normalizedX = Math.min(normalizedX, game.streamView.getWidth());
         return normalizedX / game.streamView.getWidth();
     }
 
     static float getStreamViewRelativeNormalizedY(Game game, View view, MotionEvent event, int pointerIndex, int sample) {
-        float normalizedY = (sample < 0 ? event.getY(pointerIndex) : event.getHistoricalY(pointerIndex, sample)) +
-                getStreamViewOffsetY(game, view);
+        return getStreamViewRelativeNormalizedY(game, event, pointerIndex, sample, 1f, getStreamViewOffsetY(game, view));
+    }
+
+    static float getStreamViewRelativeNormalizedY(Game game, MotionEvent event, int pointerIndex, int sample,
+                                                  float coordScale, float coordOffsetY) {
+        float y = sample < 0 ? event.getY(pointerIndex) : event.getHistoricalY(pointerIndex, sample);
+        float normalizedY = y * coordScale + coordOffsetY;
         normalizedY = Math.max(normalizedY, 0.0f);
         normalizedY = Math.min(normalizedY, game.streamView.getHeight());
         return normalizedY / game.streamView.getHeight();
@@ -180,7 +190,9 @@ final class GameNativeTouchSender {
         return getStreamViewNormalizedContactAxis(game, minor, (float)(orientation + (Math.PI / 2)));
     }
 
-    private static boolean sendPenEventForPointer(Game game, View view, MotionEvent event, byte eventType, byte toolType, int pointerIndex, int sample) {
+    private static boolean sendPenEventForPointer(Game game, MotionEvent event, byte eventType, byte toolType,
+                                                 int pointerIndex, int sample,
+                                                 float coordScale, float coordOffsetX, float coordOffsetY) {
         byte penButtons = 0;
         if ((event.getButtonState() & MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 &&
                 !StylusButtonMapper.isCustomized(game.stylusButtonMapping(StylusButtonMapper.Button.PRIMARY))) {
@@ -202,8 +214,8 @@ final class GameNativeTouchSender {
 
         float orientation = getContactAreaOrientation(event, pointerIndex, sample);
         return game.conn.sendPenEvent(eventType, toolType, penButtons,
-                getStreamViewRelativeNormalizedX(game, view, event, pointerIndex, sample),
-                getStreamViewRelativeNormalizedY(game, view, event, pointerIndex, sample),
+                getStreamViewRelativeNormalizedX(game, event, pointerIndex, sample, coordScale, coordOffsetX),
+                getStreamViewRelativeNormalizedY(game, event, pointerIndex, sample, coordScale, coordOffsetY),
                 getPressureOrDistance(event, pointerIndex, sample),
                 getStreamViewNormalizedContactAreaMajor(game, event, pointerIndex, sample, orientation),
                 getStreamViewNormalizedContactAreaMinor(game, event, pointerIndex, sample, orientation),
@@ -242,6 +254,10 @@ final class GameNativeTouchSender {
     }
 
     static boolean trySendPenEvent(Game game, View view, MotionEvent event) {
+        return trySendPenEvent(game, event, 1f, getStreamViewOffsetX(game, view), getStreamViewOffsetY(game, view));
+    }
+
+    static boolean trySendPenEvent(Game game, MotionEvent event, float coordScale, float coordOffsetX, float coordOffsetY) {
         byte eventType = getLiTouchTypeFromEvent(event);
         if (eventType < 0) {
             return false;
@@ -263,7 +279,8 @@ final class GameNativeTouchSender {
                 // This pointer is a stylus, so we'll report that we handled this event
                 handledStylusEvent = true;
 
-                if (!sendPenEventForPointer(game, view, event, eventType, toolType, i, NEWEST_SAMPLE)) {
+                if (!sendPenEventForPointer(game, event, eventType, toolType, i, NEWEST_SAMPLE,
+                        coordScale, coordOffsetX, coordOffsetY)) {
                     // Pen events aren't supported by the host
                     return false;
                 }
@@ -291,15 +308,17 @@ final class GameNativeTouchSender {
             if (toolType == MoonBridge.LI_TOOL_TYPE_ERASER && isTailCustomized(game)) {
                 return false;
             }
-            return sendPenEventForPointer(game, view, event, eventType, toolType, event.getActionIndex(), NEWEST_SAMPLE);
+            return sendPenEventForPointer(game, event, eventType, toolType, event.getActionIndex(), NEWEST_SAMPLE,
+                    coordScale, coordOffsetX, coordOffsetY);
         }
     }
 
-    private static boolean sendTouchEventForPointer(Game game, View view, MotionEvent event, byte eventType, int pointerIndex, int sample) {
+    private static boolean sendTouchEventForPointer(Game game, MotionEvent event, byte eventType, int pointerIndex, int sample,
+                                                    float coordScale, float coordOffsetX, float coordOffsetY) {
         float orientation = getContactAreaOrientation(event, pointerIndex, sample);
         return game.conn.sendTouchEvent(eventType, event.getPointerId(pointerIndex),
-                getStreamViewRelativeNormalizedX(game, view, event, pointerIndex, sample),
-                getStreamViewRelativeNormalizedY(game, view, event, pointerIndex, sample),
+                getStreamViewRelativeNormalizedX(game, event, pointerIndex, sample, coordScale, coordOffsetX),
+                getStreamViewRelativeNormalizedY(game, event, pointerIndex, sample, coordScale, coordOffsetY),
                 getPressureOrDistance(event, pointerIndex, sample),
                 getStreamViewNormalizedContactAreaMajor(game, event, pointerIndex, sample, orientation),
                 getStreamViewNormalizedContactAreaMinor(game, event, pointerIndex, sample, orientation),
@@ -307,6 +326,10 @@ final class GameNativeTouchSender {
     }
 
     static boolean trySendTouchEvent(Game game, View view, MotionEvent event) {
+        return trySendTouchEvent(game, event, 1f, getStreamViewOffsetX(game, view), getStreamViewOffsetY(game, view));
+    }
+
+    static boolean trySendTouchEvent(Game game, MotionEvent event, float coordScale, float coordOffsetX, float coordOffsetY) {
         byte eventType = getLiTouchTypeFromEvent(event);
         if (eventType < 0) {
             return false;
@@ -316,7 +339,8 @@ final class GameNativeTouchSender {
             // Move events may impact all active pointers, each batched sample in order
             for (int s = 0, samples = sampleCount(event); s < samples; s++) {
                 for (int i = 0; i < event.getPointerCount(); i++) {
-                    if (!sendTouchEventForPointer(game, view, event, eventType, i, sampleAt(event, s))) {
+                    if (!sendTouchEventForPointer(game, event, eventType, i, sampleAt(event, s),
+                            coordScale, coordOffsetX, coordOffsetY)) {
                         return false;
                     }
                 }
@@ -331,7 +355,8 @@ final class GameNativeTouchSender {
         }
         else {
             // Up, Down, and Hover events are specific to the action index
-            return sendTouchEventForPointer(game, view, event, eventType, event.getActionIndex(), NEWEST_SAMPLE);
+            return sendTouchEventForPointer(game, event, eventType, event.getActionIndex(), NEWEST_SAMPLE,
+                    coordScale, coordOffsetX, coordOffsetY);
         }
     }
 }

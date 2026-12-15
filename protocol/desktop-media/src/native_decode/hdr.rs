@@ -505,16 +505,34 @@ impl<'a> RbspReader<'a> {
     }
 
     pub(crate) fn skip(&mut self, count: usize) -> Option<()> {
+        // Upper bound on remaining RBSP bits (emulation-prevention bytes can only
+        // reduce the real count): reject impossible skips upfront in O(1) before
+        // touching the loop.
+        let max_available = self
+            .data
+            .len()
+            .saturating_sub(self.pos)
+            .saturating_mul(8)
+            .saturating_add(self.left as usize);
+        if count > max_available {
+            return None;
+        }
         let mut remaining = count;
-        while remaining > 0 {
-            if self.left == 0 {
-                self.cur = self.fetch_byte()?;
-                self.left = 8;
-            }
-            let take = (remaining as u32).min(self.left);
+        if self.left > 0 {
+            let take = remaining.min(self.left as usize) as u32;
             self.left -= take;
             remaining -= take as usize;
             self.consumed += take as usize;
+        }
+        while remaining >= 8 {
+            self.fetch_byte()?;
+            remaining -= 8;
+            self.consumed += 8;
+        }
+        if remaining > 0 {
+            self.cur = self.fetch_byte()?;
+            self.left = 8 - remaining as u32;
+            self.consumed += remaining;
         }
         Some(())
     }
@@ -890,5 +908,131 @@ mod tests {
             None,
             "prefix alone is not an RPU"
         );
+    }
+
+    #[test]
+    fn rbsp_reader_skip_rejects_large_and_u32_multiple_counts_without_hanging() {
+        let data = [0xAA, 0xBB, 0xCC, 0xDD];
+        // Both aligned (left == 0) and unaligned (left > 0) states must reject a
+        // 2^32-bit skip (and larger multiples/offsets) immediately instead of
+        // truncating `(remaining as u32)` to 0 and looping forever.
+        let mut huge_skips = vec![usize::MAX];
+        if let Ok(two_pow_32) = usize::try_from(1u64 << 32) {
+            huge_skips.extend([two_pow_32, two_pow_32 + 3, two_pow_32 * 3]);
+        }
+        for skip_bits in huge_skips {
+            let mut aligned = RbspReader::new(&data);
+            assert_eq!(
+                aligned.skip(skip_bits),
+                None,
+                "aligned skip({skip_bits:#x})"
+            );
+
+            let mut unaligned = RbspReader::new(&data);
+            assert_eq!(unaligned.bits(3), Some(0b101));
+            assert_eq!(
+                unaligned.skip(skip_bits),
+                None,
+                "unaligned skip({skip_bits:#x})"
+            );
+        }
+
+        // Zero-bit skip is a no-op whether aligned or mid-byte.
+        let mut zero = RbspReader::new(&data);
+        assert_eq!(zero.skip(0), Some(()));
+        assert_eq!(zero.consumed, 0);
+        assert_eq!(zero.bits(3), Some(0b101));
+        assert_eq!(zero.skip(0), Some(()));
+        assert_eq!(zero.consumed, 3);
+
+        // Emulation-prevention byte (`00 00 03 01 AB` -> 4 RBSP bytes = 32 bits,
+        // even though the raw slice has 5 bytes = 40 bits): skipping 33 bits passes
+        // the raw upper-bound check and must still return None at unescaped EOF,
+        // while skipping across `00 00 03` must preserve alignment and state.
+        let escaped = [0x00, 0x00, 0x03, 0x01, 0xAB];
+        let mut over = RbspReader::new(&escaped);
+        assert_eq!(over.skip(33), None);
+        let mut exact = RbspReader::new(&escaped);
+        assert_eq!(exact.bits(4), Some(0));
+        assert_eq!(exact.skip(20), Some(())); // finishes 0x00, skips 0x00, unescapes 0x03, skips 0x01
+        assert_eq!(exact.consumed, 24);
+        assert_eq!(exact.byte(), Some(0xAB));
+        assert_eq!(exact.skip(1), None);
+    }
+
+    #[test]
+    fn crafted_dv_rpu_with_u32_multiple_ext_block_len_returns_none_instantly() {
+        // Craft a valid DV RPU header up to version-1 extension blocks, then emit a
+        // non-L1 extension block with `ue() == 0x2000_0000` -> `block_bits == 2^32`.
+        // Before the DDA-01 fix, `RbspReader::skip(0x1_0000_0000)` truncated
+        // `remaining as u32` to 0 and spun forever at 100% CPU.
+        let mut w = BitWriter::default();
+        w.write_bits(25, 8); // prefix byte
+        w.write_bits(2, 6); // rpu_type
+        w.write_bits(0, 11); // rpu_format
+        w.write_bits(8, 4); // vdr_rpu_profile
+        w.write_bits(1, 4); // vdr_rpu_level
+        w.write_bool(true); // vdr_seq_info_present_flag
+        w.write_bool(false); // chroma_resampling_explicit_filter_flag
+        w.write_bits(0, 2); // coefficient data type: fixed point
+        w.ue(16); // coef_log2_denom
+        w.write_bits(0, 2); // vdr_rpu_normalized_idc
+        w.write_bool(true); // bl_video_full_range_flag
+        w.ue(2); // bl_bit_depth_minus8 (10-bit)
+        w.ue(2); // el_bit_depth_minus8
+        w.ue(2); // vdr_bit_depth_minus8
+        w.write_bool(false); // spatial_resampling_filter_flag
+        w.write_bits(1, 3); // dm_compression = 1 (skips uncompressed matrix)
+        w.write_bool(false); // el_spatial_resampling_filter_flag
+        w.write_bool(true); // disable_residual_flag
+        w.write_bool(true); // dm_present_flag
+        w.write_bool(false); // use_prev_vdr_rpu_flag
+        w.ue(0); // vdr_rpu_id
+        w.ue(0); // mapping_color_space
+        w.ue(0); // mapping_chroma_format_idc
+        for _ in 0..3 {
+            w.ue(0); // num_pivots_minus2 -> 2 pivots
+            w.zeros(2 * 10);
+        }
+        w.ue(0); // num_x_partitions_minus1
+        w.ue(0); // num_y_partitions_minus1
+        for _ in 0..3 {
+            w.ue(0); // polynomial
+            w.ue(0); // order_minus1
+            w.write_bool(false); // linear interpolation off
+            for _ in 0..2 {
+                w.se(0);
+                w.zeros(16);
+            }
+        }
+        // Display management (compressed = 1).
+        w.ue(0); // affected_dm_metadata_id
+        w.ue(0); // current_dm_metadata_id
+        w.ue(0); // scene_refresh_flag
+        w.ue(1); // num_ext_blocks
+        w.align();
+        w.ue(0x2000_0000); // block_len -> block_bits = 0x1_0000_0000 (2^32)
+        w.write_bits(2, 8); // level 2 (non-L1 -> triggers skip of block_bits)
+        w.write_bits(0xFF, 8); // trailing byte so left > 0 / reader not yet at EOF
+
+        assert_eq!(dolby_vision_from_rpu_payload(&w.bytes), None);
+    }
+
+    #[test]
+    fn crafted_hdr10plus_sei_with_huge_declared_payload_size_returns_none_instantly() {
+        // Non-T.35 SEI message declaring an absurd payloadSize whose skip exceeds the
+        // payload buffer, plus a malformed T.35 message (type 4) whose resync skip
+        // exceeds the buffer: both must terminate immediately with None.
+        let mut unknown_sei = vec![0x05]; // user_data_unregistered (not type 4)
+        unknown_sei.extend(std::iter::repeat_n(0xFF, 16));
+        unknown_sei.push(0x01); // payloadSize = 16 * 255 + 1 = 4081 bytes (32648 bits)
+        unknown_sei.push(0xAA);
+        assert_eq!(hdr10_plus_peak_from_sei_payload(&unknown_sei), None);
+
+        let mut bad_t35_sei = vec![0x04]; // user_data_registered_itu_t_t35
+        bad_t35_sei.extend(std::iter::repeat_n(0xFF, 16));
+        bad_t35_sei.push(0x01);
+        bad_t35_sei.extend_from_slice(&[0x00, 0x01, 0x02]); // wrong header -> resync skip
+        assert_eq!(hdr10_plus_peak_from_sei_payload(&bad_t35_sei), None);
     }
 }

@@ -58,7 +58,11 @@ final class GameDetailFactsBinder {
 
     /** Populates the modular detail cards from a raw IGDB {@code facts} JSON object. */
     void bind(JSONObject facts) {
-        GameInfoModel.Details details = GameInfoModel.details(facts);
+        bind(facts, GameInfoModel.details(facts));
+    }
+
+    /** Populates the modular detail cards using pre-parsed {@code details} to avoid redundant JNI calls. */
+    void bind(JSONObject facts, GameInfoModel.Details details) {
         if (details == null || details.isEmpty()) {
             clear();
             return;
@@ -103,7 +107,7 @@ final class GameDetailFactsBinder {
             } else {
                 releasePublisher.setVisibility(View.GONE);
             }
-            List<String> lines = GameInfo.describe(activity, facts);
+            List<String> lines = GameInfo.describe(activity, facts, details.timeToBeat);
             if (!lines.isEmpty()) {
                 factsLines.setText(TextUtils.join("\n", lines));
                 factsLines.setVisibility(View.VISIBLE);

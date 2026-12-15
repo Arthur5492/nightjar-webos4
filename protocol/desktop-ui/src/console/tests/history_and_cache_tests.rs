@@ -594,3 +594,53 @@ fn a_pcs_page_keeps_the_pcs_order_until_a_sort_is_chosen_and_then_follows_it() {
     let other: Vec<String> = pc_list(apps.iter().collect(), 2, &entries, by(HomeSort::Playtime, HomeOrder::Ascending)).iter().map(|app| app.name.clone()).collect();
     assert_eq!(other, ["Hades", "Celeste", "balatro", "Apex", "Desktop"]);
 }
+
+#[test]
+fn library_memo_caches_home_slices_and_pc_apps_across_steady_frames() {
+    let mut host = crate::hosts_model::Host::new(1, crate::config::HostRecord::default());
+    host.reach = Reach::Online;
+    host.record.server_certificate = Some("cert".into());
+    host.record.unique_id = "uid-memo".into();
+    host.native.library = Some(std::sync::Arc::new(library()));
+    let apps = std::sync::Arc::new(pc_apps());
+
+    let memo = LibraryMemo::default();
+    let recents = vec![recent("uid-memo", "", 1, "Hades")];
+    let favs = vec![Favourite {
+        host: "uid-memo".into(),
+        install_id: String::new(),
+        app_id: 2,
+        title: "Celeste".into(),
+    }];
+
+    let h1 = memo.home_slices(&[Source::of(&host)], &recents, &favs, &[], 6);
+    let h2 = memo.home_slices(&[Source::of(&host)], &recents, &favs, &[], 6);
+    assert_eq!(memo.home_computes(), 1);
+    assert!(std::rc::Rc::ptr_eq(&h1, &h2));
+
+    let more_recents = vec![recent("uid-memo", "", 1, "Hades"), recent("uid-memo", "", 2, "Celeste")];
+    let h3 = memo.home_slices(&[Source::of(&host)], &more_recents, &favs, &[], 6);
+    assert_eq!(memo.home_computes(), 2);
+    assert!(!std::rc::Rc::ptr_eq(&h2, &h3));
+
+    let merged = memo.get(&[Source::of(&host)], &[]);
+    let sort = Sort {
+        by: HomeSort::Title,
+        order: HomeOrder::Descending,
+    };
+    let p1 = memo.pc_apps(&Source::of(&host), &apps, &merged, false, sort, &[]);
+    let p2 = memo.pc_apps(&Source::of(&host), &apps, &merged, false, sort, &[]);
+    assert_eq!(memo.pc_computes(), 1);
+    assert!(std::rc::Rc::ptr_eq(&p1, &p2));
+
+    let hide = vec![Favourite {
+        host: "uid-memo".into(),
+        install_id: String::new(),
+        app_id: 2,
+        title: "Celeste".into(),
+    }];
+    let p3 = memo.pc_apps(&Source::of(&host), &apps, &merged, false, sort, &hide);
+    assert_eq!(memo.pc_computes(), 2);
+    assert!(p3.any_hidden);
+    assert!(!p3.indices.iter().any(|&i| apps[i].id == 2));
+}

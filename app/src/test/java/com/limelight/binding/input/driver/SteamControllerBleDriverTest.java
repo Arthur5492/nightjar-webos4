@@ -63,6 +63,8 @@ public class SteamControllerBleDriverTest {
         static final List<UUID> readUuids = new CopyOnWriteArrayList<>();
         static final List<UUID> descriptorWriteCharUuids = new CopyOnWriteArrayList<>();
         static final List<byte[]> descriptorWriteValues = new CopyOnWriteArrayList<>();
+        static final List<Thread> descriptorWriteThreads = new CopyOnWriteArrayList<>();
+        static final List<Thread> writeThreads = new CopyOnWriteArrayList<>();
         static final List<String> notificationChanges = new CopyOnWriteArrayList<>();
         static volatile BluetoothGattService serviceToReturn;
         static volatile UUID rejectDescriptorWriteCharUuid;
@@ -77,6 +79,8 @@ public class SteamControllerBleDriverTest {
             readUuids.clear();
             descriptorWriteCharUuids.clear();
             descriptorWriteValues.clear();
+            descriptorWriteThreads.clear();
+            writeThreads.clear();
             notificationChanges.clear();
             serviceToReturn = null;
             rejectDescriptorWriteCharUuid = null;
@@ -104,6 +108,7 @@ public class SteamControllerBleDriverTest {
             UUID charUuid = descriptor.getCharacteristic().getUuid();
             descriptorWriteCharUuids.add(charUuid);
             descriptorWriteValues.add(val == null ? new byte[0] : val.clone());
+            descriptorWriteThreads.add(Thread.currentThread());
             UUID reject = rejectDescriptorWriteCharUuid;
             return reject == null || !reject.equals(charUuid);
         }
@@ -115,6 +120,7 @@ public class SteamControllerBleDriverTest {
             writtenUuids.add(characteristic.getUuid());
             writtenTypes.add(characteristic.getWriteType());
             writtenValues.add(val == null ? new byte[0] : val.clone());
+            writeThreads.add(Thread.currentThread());
             return true;
         }
 
@@ -655,6 +661,8 @@ public class SteamControllerBleDriverTest {
         driver.enqueueWrite(SteamControllerBleDriver.buildLinkSettingsCommand(true, true));
         driver.stop();
         assertEquals(0, FakeBluetoothGatt.closes.get());
+        Shadows.shadowOf(((Handler) ReflectionHelpers.getField(driver, "handler")).getLooper()).idle();
+        assertEquals(0, FakeBluetoothGatt.closes.get());
 
         driver.gattCallback.onConnectionStateChange(gatt, BluetoothGatt.GATT_SUCCESS, BluetoothProfile.STATE_DISCONNECTED);
         assertTrue("STATE_DISCONNECTED while closing must complete close without waiting for fallback",
@@ -830,6 +838,7 @@ public class SteamControllerBleDriverTest {
         FakeBluetoothGatt.notificationChanges.clear();
 
         driver.stop();
+        Shadows.shadowOf(((Handler) ReflectionHelpers.getField(driver, "handler")).getLooper()).idle();
         assertEquals(0, FakeBluetoothGatt.closes.get());
 
         // 4 teardown characteristic writes: rumble stop, 0x8E, 0x85, 0x87 restore — all WRITE_TYPE_DEFAULT.
@@ -933,6 +942,7 @@ public class SteamControllerBleDriverTest {
         FakeBluetoothGatt.notificationChanges.clear();
 
         driver.stop();
+        Shadows.shadowOf(((Handler) ReflectionHelpers.getField(driver, "handler")).getLooper()).idle();
         assertEquals(0, FakeBluetoothGatt.closes.get());
 
         // Drain RAM lizard restore writes (0x8E, 0x85, 0x87).
@@ -1096,6 +1106,7 @@ public class SteamControllerBleDriverTest {
 
         driver.stop();
         // Complete the 3 RAM lizard restore writes (0x8E, 0x85, 0x87); this dispatches state47 CCCD disable.
+        Shadows.shadowOf(((Handler) ReflectionHelpers.getField(driver, "handler")).getLooper()).idle();
         for (int i = 0; i < 3; i++) {
             assertEquals(i + 1, FakeBluetoothGatt.writtenValues.size());
             driver.gattCallback.onCharacteristicWrite(gatt, featureChar, BluetoothGatt.GATT_SUCCESS);
@@ -1310,5 +1321,81 @@ public class SteamControllerBleDriverTest {
 
         ReflectionHelpers.setField(driver, "stopped", true);
         driver.closeLink.run();
+    }
+
+    @Test
+    public void stopOffloadsGattWritesAndSynchronizesTrackpadRelease() {
+        RecordingListener listener = new RecordingListener();
+        BluetoothDevice device = Shadow.newInstanceOf(BluetoothDevice.class);
+        ReflectionHelpers.setField(device, "mAddress", "AA:BB:CC:DD:EE:0B");
+        SteamControllerBleDriver driver = new SteamControllerBleDriver(
+                0x5C10, listener, org.robolectric.RuntimeEnvironment.getApplication(), device, true);
+        BluetoothGatt gatt = Shadow.newInstanceOf(BluetoothGatt.class);
+        ReflectionHelpers.setField(driver, "gatt", gatt);
+
+        BluetoothGattService service = new BluetoothGattService(
+                SteamControllerBleDriver.VALVE_SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY);
+        BluetoothGattCharacteristic featureChar = new BluetoothGattCharacteristic(
+                valveUuid(SteamControllerBleDriver.FEATURE_SHORT),
+                BluetoothGattCharacteristic.PROPERTY_WRITE | BluetoothGattCharacteristic.PROPERTY_READ,
+                BluetoothGattCharacteristic.PERMISSION_WRITE);
+        BluetoothGattCharacteristic state45 = notifyCharWithCccd(SteamControllerBleDriver.STATE_45_SHORT, 0);
+        service.addCharacteristic(featureChar);
+        service.addCharacteristic(state45);
+        FakeBluetoothGatt.serviceToReturn = service;
+
+        driver.gattCallback.onServicesDiscovered(gatt, BluetoothGatt.GATT_SUCCESS);
+        driver.gattCallback.onDescriptorWrite(
+                gatt, state45.getDescriptor(SteamControllerBleDriver.CCCD), BluetoothGatt.GATT_SUCCESS);
+        // Drain the two initial onReady() feature writes (CMD_CLEAR_DIGITAL_MAPPINGS + link settings) so
+        // writeBusy is false before stop() runs teardown.
+        for (int i = 0; i < 2; i++) {
+            driver.gattCallback.onCharacteristicWrite(gatt, featureChar, BluetoothGatt.GATT_SUCCESS);
+        }
+        byte[] touchDown = new byte[SteamController2026Driver.INPUT_PAYLOAD_WIRELESS_SIZE];
+        touchDown[11] = 0x10;
+        touchDown[12] = 0x05;
+        touchDown[14] = 0x05;
+        driver.gattCallback.onCharacteristicChanged(gatt, state45, touchDown);
+        assertTrue(driver.isLinkReady());
+
+        // Suppress trackpads via releaseTouches(), then simulate an in-flight notification before stop finishes.
+        driver.releaseTouches();
+        int touchCountAtRelease = listener.touches.size();
+        driver.gattCallback.onCharacteristicChanged(gatt, state45, touchDown);
+        assertEquals("Suppressed trackpads must not re-press on late Binder notification",
+                touchCountAtRelease, listener.touches.size());
+
+        FakeBluetoothGatt.writtenValues.clear();
+        FakeBluetoothGatt.writeThreads.clear();
+        FakeBluetoothGatt.descriptorWriteCharUuids.clear();
+        FakeBluetoothGatt.descriptorWriteValues.clear();
+        FakeBluetoothGatt.descriptorWriteThreads.clear();
+        FakeBluetoothGatt.notificationChanges.clear();
+        Handler driverHandler = ReflectionHelpers.getField(driver, "handler");
+        Thread driverThread = driverHandler.getLooper().getThread();
+        Thread callerThread = Thread.currentThread();
+
+        // ANB-16: stop() returns immediately without blocking the caller on synchronous GATT calls.
+        long startNs = System.nanoTime();
+        driver.stop();
+        long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+        assertTrue("stop() must return without blocking caller on teardown/disconnect (" + elapsedMs + "ms)",
+                elapsedMs < 100L);
+
+        Shadows.shadowOf(driverHandler.getLooper()).idle();
+        assertEquals("First offloaded teardown write should be queued for featureChar",
+                1, FakeBluetoothGatt.writtenValues.size());
+        assertTrue("GATT teardown write must execute on driver handler thread, not caller thread",
+                FakeBluetoothGatt.writeThreads.contains(driverThread)
+                        && !FakeBluetoothGatt.writeThreads.contains(callerThread));
+        for (int i = 0; i < 3; i++) {
+            driver.gattCallback.onCharacteristicWrite(gatt, featureChar, BluetoothGatt.GATT_SUCCESS);
+        }
+        assertTrue("Offloaded teardown should disable state45 CCCD after feature writes",
+                FakeBluetoothGatt.descriptorWriteCharUuids.contains(state45.getUuid()));
+        driver.gattCallback.onDescriptorWrite(
+                gatt, state45.getDescriptor(SteamControllerBleDriver.CCCD), BluetoothGatt.GATT_SUCCESS);
+        assertTrue("Close must complete after offloaded teardown finishes", driver.awaitClose(1500));
     }
 }

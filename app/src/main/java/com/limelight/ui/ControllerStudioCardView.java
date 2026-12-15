@@ -87,6 +87,9 @@ public final class ControllerStudioCardView extends View {
     private int hint;
     private String caption, deadzoneTitle, readout;
     private int lastButtons = -1;
+    private boolean highContrast;
+    private int inkColor, mutedColor, moonColor, onMoonColor, rimColor, cardFillColor, accentInkColor;
+    private float fontScale = 1f;
 
     public void setEditor(java.util.function.IntConsumer editor) {
         editControl = editor;
@@ -127,6 +130,16 @@ public final class ControllerStudioCardView extends View {
         touched = 0;
         input.reset();
         updateInput();
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        resolveThemeColors();
+    }
+
+    @Override protected void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        resolveThemeColors();
     }
 
     @Override protected void onDetachedFromWindow() {
@@ -276,7 +289,33 @@ public final class ControllerStudioCardView extends View {
         textPaint.setTypeface(AppTheme.uiTypeface(context, true,
                 android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)));
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+        resolveThemeColors();
         syncFromPreferences(PreferenceManager.getDefaultSharedPreferences(context));
+    }
+
+    private void resolveThemeColors() {
+        Context ctx = getContext();
+        highContrast = AppTheme.isHighContrast(ctx);
+        inkColor = highContrast
+                ? 0xFFFFFFFF
+                : MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface, 0xFFF5F7FA);
+        mutedColor = highContrast
+                ? 0xFFFFFFFF
+                : MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant, 0xFFB8C0CC);
+        moonColor = highContrast
+                ? ContextCompat.getColor(ctx, R.color.nj_hc_color_moon)
+                : MaterialColors.getColor(this, androidx.appcompat.R.attr.colorPrimary,
+                        ContextCompat.getColor(ctx, R.color.nj_color_moon));
+        onMoonColor = resolvePrimaryButtonInk(
+                MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnPrimary, 0xFF111318),
+                moonColor);
+        int surface = MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurfaceContainerHigh, 0xFF171B24);
+        rimColor = highContrast
+                ? ContextCompat.getColor(ctx, R.color.nj_hc_color_rim)
+                : MaterialColors.getColor(this, R.attr.glassGroupRim, ColorUtils.setAlphaComponent(inkColor, 0x24));
+        cardFillColor = highContrast ? 0xFF000000 : ColorUtils.setAlphaComponent(surface, 0xEB);
+        accentInkColor = resolveAccentInk(moonColor, cardFillColor, inkColor, highContrast);
+        fontScale = Math.max(1f, getResources().getConfiguration().fontScale);
     }
 
     private static int percentage(SharedPreferences prefs, String key, int fallback, int min, int max) {
@@ -290,6 +329,7 @@ public final class ControllerStudioCardView extends View {
     /** Synchronizes diagram highlights and response curve with the current controller preferences. */
     public void syncFromPreferences(SharedPreferences prefs) {
         if (prefs == null) return;
+        resolveThemeColors();
         stickDeadzonePercent = percentage(prefs, PREF_STICK_DZ, 7, -20, 20);
         stickOuterDeadzonePercent = percentage(prefs, PREF_STICK_OUTER_DZ, 0, 0, 50);
         triggerDeadzonePercent = percentage(prefs, PREF_TRIGGER_DZ, 2, 0, 30);
@@ -473,27 +513,14 @@ public final class ControllerStudioCardView extends View {
         super.onDraw(canvas);
         if (getWidth() <= 0 || getHeight() <= 0 || getVisibility() == GONE) return;
 
-        Context ctx = getContext();
-        boolean highContrast = AppTheme.isHighContrast(ctx);
-        int ink = highContrast
-                ? 0xFFFFFFFF
-                : MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface, 0xFFF5F7FA);
-        int muted = highContrast
-                ? 0xFFFFFFFF
-                : MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant, 0xFFB8C0CC);
-        int moon = highContrast
-                ? ContextCompat.getColor(ctx, R.color.nj_hc_color_moon)
-                : MaterialColors.getColor(this, androidx.appcompat.R.attr.colorPrimary,
-                        ContextCompat.getColor(ctx, R.color.nj_color_moon));
-        int onMoon = resolvePrimaryButtonInk(
-                MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnPrimary, 0xFF111318),
-                moon);
-        int surface = MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurfaceContainerHigh, 0xFF171B24);
-        int rim = highContrast
-                ? ContextCompat.getColor(ctx, R.color.nj_hc_color_rim)
-                : MaterialColors.getColor(this, R.attr.glassGroupRim, ColorUtils.setAlphaComponent(ink, 0x24));
-        int cardFill = highContrast ? 0xFF000000 : ColorUtils.setAlphaComponent(surface, 0xEB);
-        int accentInk = resolveAccentInk(moon, cardFill, ink, highContrast);
+        boolean highContrast = this.highContrast;
+        int ink = inkColor;
+        int muted = mutedColor;
+        int moon = moonColor;
+        int onMoon = onMoonColor;
+        int rim = rimColor;
+        int cardFill = cardFillColor;
+        int accentInk = accentInkColor;
 
         float gutterH = 8 * dp;
         float gutterTop = 6 * dp;
@@ -540,7 +567,6 @@ public final class ControllerStudioCardView extends View {
 
     private void drawControllerDiagram(Canvas canvas, RectF area, int ink, int muted, int moon,
                                        int accentInk, int onMoon, boolean highContrast) {
-        float fontScale = Math.max(1f, getResources().getConfiguration().fontScale);
         float badgeH = Math.max(20f * dp, 16f * dp * fontScale);
         float badgeGap = 6 * dp;
         float rowGap = 4 * dp;

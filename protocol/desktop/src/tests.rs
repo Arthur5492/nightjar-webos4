@@ -1628,3 +1628,21 @@ fn overlay_diagnostics_has_single_report_a_problem_control() {
         "Overlay and diagnostics should expose exactly one Report a problem action"
     );
 }
+
+#[test]
+fn launcher_fullscreen_and_screenshot_ignore_key_repeat() {
+    use nightjar_desktop_config::shortcuts::Action;
+    use sdl3_sys::everything::{SDL_KeyboardEvent, SDL_KMOD_NONE, SDL_SCANCODE_F11, SDL_SCANCODE_F12};
+
+    let make = |scancode, repeat| SDL_KeyboardEvent {
+        scancode,
+        r#mod: SDL_KMOD_NONE,
+        repeat,
+        ..Default::default()
+    };
+
+    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, false)), Some(Action::Fullscreen));
+    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, true)), None);
+    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, false)), Some(Action::Screenshot));
+    assert_eq!(app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, true)), None);
+}

@@ -572,3 +572,61 @@ fn host_order_preserves_copy_index_and_unadded_defaults_to_it() {
     let chips = library_filters(&merged);
     assert!(chips.iter().any(|c| c.filter == LibraryFilter::Unadded && c.count == 3));
 }
+
+#[test]
+fn collections_group_and_filter_case_insensitively_with_unique_row_keys() {
+    let lib_a = Library {
+        revision: "r1".into(),
+        games: vec![
+            game("i1", 1, "Alpha", Some("steam:1"), Some(("steam", "Steam")), Some(true), false),
+            game("i2", 2, "Beta", Some("steam:2"), Some(("steam", "Steam")), Some(true), false),
+        ],
+    };
+    let lib_b = Library {
+        revision: "r2".into(),
+        games: vec![
+            game("i9", 9, "Alpha", Some("steam:1"), Some(("steam", "Steam")), Some(true), false),
+            game("i3", 3, "Gamma", Some("steam:3"), Some(("steam", "Steam")), Some(true), false),
+        ],
+    };
+    let cols_a = BTreeMap::from([
+        ("i1".into(), vec!["Co-Op".into(), "VR".into()]),
+        ("i2".into(), vec!["vr".into()]),
+    ]);
+    let cols_b = BTreeMap::from([
+        ("i9".into(), vec!["co-op".into()]),
+        ("i3".into(), vec!["Co-op".into()]),
+    ]);
+    let mut s1 = source(1, "pc-a", "A", true, &lib_a);
+    s1.collections = Some(&cols_a);
+    let mut s2 = source(2, "pc-b", "B", true, &lib_b);
+    s2.collections = Some(&cols_b);
+    let merged = merge_library(&[s1, s2]);
+
+    // Entry::collections deduplicates case variants across hosts on the same merged game.
+    let alpha = merged.iter().find(|e| e.title == "Alpha").unwrap();
+    assert_eq!(alpha.collections(), vec!["Co-Op", "VR"]);
+
+    // home_rows groups case variants into one shelf keeping the first-seen display casing.
+    let rows = home_rows(&merged, HomeGroup::Collection, Sort::default(), Played::default());
+    let row_keys: Vec<String> = rows.iter().map(HomeRow::key).collect();
+    let unique_keys: std::collections::BTreeSet<&str> = row_keys.iter().map(String::as_str).collect();
+    assert_eq!(row_keys.len(), unique_keys.len(), "row keys must be unique: {row_keys:?}");
+    assert_eq!(row_keys, ["row:collection:co-op", "row:collection:vr"]);
+    assert_eq!(rows[0].kind, RowKind::Collection { name: "Co-Op".into() });
+    assert_eq!(rows[0].games.len(), 2);
+    assert_eq!(rows[1].kind, RowKind::Collection { name: "VR".into() });
+    assert_eq!(rows[1].games.len(), 2);
+
+    // Filter chips and LibraryFilter::matches also fold case cleanly.
+    let chips = library_filters(&merged);
+    let coop_chip = chips
+        .iter()
+        .find(|c| matches!(&c.filter, LibraryFilter::Collection(n) if n == "Co-Op"))
+        .expect("single Co-Op chip");
+    assert_eq!(coop_chip.count, 2);
+    assert_eq!(
+        filtered(&merged, &LibraryFilter::Collection("co-op".into()), Sort::default(), Played::default()).len(),
+        2
+    );
+}

@@ -84,7 +84,11 @@ pub(super) fn count_chips(
                 console::LibraryFilter::Games => added && store.is_some(),
                 console::LibraryFilter::Other => added && store.is_none(),
                 console::LibraryFilter::Collection(c) => {
-                    added && collections.get_or_insert_with(|| entry.collections()).iter().any(|col| col == c)
+                    added
+                        && collections
+                            .get_or_insert_with(|| entry.collections())
+                            .iter()
+                            .any(|col| console::same_collection(col, c))
                 }
                 console::LibraryFilter::NoCollection => {
                     added && collections.get_or_insert_with(|| entry.collections()).is_empty()

@@ -254,7 +254,7 @@ pub(super) fn draw_video_sections(
         if s.fps != before { *custom_fps_on = Some(screen); }
     }
     let (w, h, fps, bitrate) = stream_mode(s, display);
-    let recommended = stream_mode(&Settings { bitrate_kbps: 0, ..s.clone() }, display).3;
+    let recommended = stream_mode_default_bitrate(s, display);
     let mut automatic = s.bitrate_kbps == 0;
     setting_row(ui, s, rows, &["bitrate_kbps"], "Automatic bitrate", "Automatically picks a bitrate matching your resolution, frame rate, and codec. Turn off to set a custom bitrate.", |ui, s| {
         let r = toggle(ui, &mut automatic);

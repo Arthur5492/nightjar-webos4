@@ -18,8 +18,8 @@ use crate::{
     record::{self, Keys, Nat, PathKeys, Record, Role},
     stun,
     wake_relay::{
-        Burst, Decision, DeviceId, Enrollment, Interface, Ipv6Interface, Relay, Status,
-        WakeStatus,
+        Burst, Decision, DeviceId, Enrollment, Interface, Ipv6Interface, Relay, Status, WakeStatus,
+        is_lan,
     },
     wire::{self, Kind, Opened, Opener, Sealer},
 };
@@ -128,8 +128,8 @@ impl Lan for UdpLan {
         for ip in sources.iter().flatten() {
             if !sockets.contains_key(ip)
                 && let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(*ip, 0))
-                && socket.set_broadcast(true).is_ok()
             {
+                let _ = socket.set_broadcast(true);
                 sockets.insert(*ip, socket);
             }
         }
@@ -172,13 +172,25 @@ impl Lan for UdpLan {
 }
 
 /// The address each of a burst's datagrams leaves from, or none: a directed broadcast from the
-/// first interface on its subnet, the limited broadcast from the first of those only. So a
-/// relay on several networks still sends each datagram at most once, never more than the burst.
+/// first interface on its subnet, a LAN unicast from the most specific LAN interface containing
+/// it, and the limited broadcast from the first of those only. So a relay on several networks
+/// still sends each datagram at most once, never more than the burst.
 fn sources(burst: &Burst, interfaces: &[Interface]) -> Vec<Option<Ipv4Addr>> {
     let on_subnet = |destination: Ipv4Addr| {
         interfaces
             .iter()
             .find(|interface| interface.broadcast() == Some(destination))
+            .or_else(|| {
+                is_lan(destination).then(|| {
+                    interfaces
+                        .iter()
+                        .filter(|interface| is_lan(interface.ip) && interface.contains(destination))
+                        .fold(None, |best: Option<&Interface>, interface| match best {
+                            Some(prev) if interface.prefix <= prev.prefix => Some(prev),
+                            _ => Some(interface),
+                        })
+                })?
+            })
             .map(|interface| interface.ip)
     };
     let first = burst
@@ -613,12 +625,10 @@ impl WakeRelayPeer {
     /// does or when [`crate::wake_relay::BOOT_WAIT_SECONDS`] ran out ([`FINAL_COPIES`] times, as
     /// one lost datagram must not hide the outcome).
     fn watch(&self, enrollment: &Enrollment, tag: [u8; 8], session: [u8; 16], nonce: [u8; 16]) {
-        let Some(target) = enrollment
-            .address
-            .map(|address| SocketAddr::new(address, enrollment.http_port))
-        else {
+        let Some(address) = enrollment.address else {
             return;
         };
+        let http_port = enrollment.http_port;
         let name = enrollment.target_name.clone();
         let watching = self.clone();
         let _ = thread::Builder::new()
@@ -643,7 +653,15 @@ impl WakeRelayPeer {
                     let Some(_) = peer_alive else {
                         return;
                     };
-                    if watching.shared.lan.is_up(target) {
+                    let targets = crate::wake_relay::probe_targets(
+                        address,
+                        http_port,
+                        &watching.shared.lan.interfaces_v6(),
+                    );
+                    if targets
+                        .into_iter()
+                        .any(|target| watching.shared.lan.is_up(target))
+                    {
                         break Status::HostAwake;
                     }
                     if started.elapsed() >= wait {

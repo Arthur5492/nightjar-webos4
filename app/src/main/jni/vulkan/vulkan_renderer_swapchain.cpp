@@ -93,9 +93,17 @@ bool VulkanRenderer::createSwapchain() {
         ALOGW("Front buffer asked for, but the surface has no shared present mode");
     }
 
+    const bool wantPresentAhead = PresentScheduler::shouldPresentAhead(
+            hasDisplayTimingExt_, frontBufferAligned_, shared, pacer_.mode() == PacingMode::HostTimed);
+    if (wantPresentAhead != presentAhead_.load(std::memory_order_relaxed)) {
+        presentAhead_.store(wantPresentAhead, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(mutex_);
+        pacer_.setPresentAhead(wantPresentAhead);
+    }
+
     // Frames presented ahead wait in the swapchain until their vsync: up to the jitter buffer
     // plus the present delay's worth of them at once. A shared image is the only one.
-    uint32_t imageCount = std::max(caps.minImageCount, presentAhead_ ? 6u : 3u);
+    uint32_t imageCount = std::max(caps.minImageCount, wantPresentAhead ? 6u : 3u);
     if (caps.maxImageCount != 0) {
         imageCount = std::min(imageCount, caps.maxImageCount);
     }

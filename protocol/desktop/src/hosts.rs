@@ -145,6 +145,12 @@ pub struct Hosts {
     /// STUN for the remote address of PCs found on the LAN; off in tests, which stay offline.
     stun: bool,
     _mdns: Option<mdns_sd::ServiceDaemon>,
+    /// Generation of the active mDNS browse (`MDNS_PROBE_GEN`), recorded even before `identity` lands.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    mdns_discovery_gen: Option<u64>,
+    /// Latest discovery generation for which the unicast fallback probe (`mdns-probe`) was spawned.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    mdns_probe_spawned_gen: Option<u64>,
     /// Whether this network is being searched for PCs: the first run's orbit runs on it.
     pub(crate) discovering: bool,
     /// Each PC's workers, one per [`Lane`]: a thread that lives as long as the PC is listed runs
@@ -329,6 +335,8 @@ impl Hosts {
             art_landed: false,
             stun: false,
             _mdns: None,
+            mdns_discovery_gen: None,
+            mdns_probe_spawned_gen: None,
             discovering: false,
             pc_workers: HashMap::new(),
             game_info: None,
@@ -354,6 +362,7 @@ impl Hosts {
 
     pub fn set_identity(&mut self, identity: Arc<ClientIdentity>) {
         self.identity = Some(identity);
+        self.maybe_start_unicast_probe();
     }
 
     /// Updates the global/profile Wake-on-LAN gate enforced by [`Self::start_wake`] and

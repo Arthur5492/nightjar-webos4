@@ -254,6 +254,9 @@ pub(super) struct D3d12Direct {
     applied_confirmed: u64,
     stall_since_us: Option<u64>,
     said_full: bool,
+    /// An unrecoverable `PipelineFull` dropped a frame: non-keyframes skip
+    /// cleanly with `DecodeStatus::NeedIdr` until a keyframe clears the poison.
+    awaiting_idr: bool,
     /// In-rung session rebuilds this stream (parameter change on a keyframe):
     /// counted for the log line, deliberately uncapped — see
     /// `pipeline::rebuild_decision`.
@@ -275,6 +278,7 @@ impl D3d12Direct {
             applied_confirmed: 0,
             stall_since_us: None,
             said_full: false,
+            awaiting_idr: false,
             rebuilds: 0,
         }
     }
@@ -297,15 +301,15 @@ impl D3d12Direct {
         self.applied_confirmed = 0;
         self.stall_since_us = None;
         self.said_full = false;
+        self.awaiting_idr = false;
         self.rebuilds = self.rebuilds.saturating_add(1);
         super::bump_decoder_generation();
     }
 
     /// Submits one access unit. `Err(reason)` means the native path cannot run for this
-    /// stream and the caller falls back to FFmpeg stickily; a picture whose output ring is
-    /// fully leased is counted replaced and dropped (`Ok`, mirroring the queue it came
-    /// from) — but that drop poisons the session against later non-IDR pictures, which
-    /// then take the fatal path above until an IDR clears the DPB.
+    /// stream and the caller falls back to FFmpeg stickily; a picture whose output ring stays
+    /// full after queue eviction is counted replaced and requests an IDR (`Ok(NeedIdr)`),
+    /// skipping non-keyframes until a recovery keyframe arrives.
     pub(super) fn submit_frame(&mut self, frame: &Frame) -> Result<DecodeStatus, String> {
         let now_us = session::now_us();
         // Stall accounting keys off GPU-confirmed decodes, never submit
@@ -368,11 +372,16 @@ impl D3d12Direct {
             let pictures = match parsed_result {
                 Ok(pictures) => pictures,
                 Err(error) => {
-                    if self.session.is_none() && !rebuilt && frame.frame_type != FrameType::Idr {
-                        // No session yet and this is not the key frame that would open one.
-                        // (`!rebuilt`: a fresh parser that cannot re-parse the retry AU
-                        // has spent the one rebuild — that is the sticky fallback below,
-                        // not another pictureless wait for a keyframe.)
+                    if (self.session.is_none()
+                        || self.awaiting_idr
+                        || self.session.as_ref().is_some_and(Session::is_poisoned))
+                        && !rebuilt
+                        && frame.frame_type != FrameType::Idr
+                    {
+                        // Waiting for a keyframe (no session yet or recovering from a
+                        // PipelineFull drop) and this is not an IDR. (`!rebuilt`: a
+                        // fresh parser that cannot re-parse the retry AU has spent the
+                        // one rebuild — that is the sticky fallback below.)
                         self.stall_since_us = arm_stall(self.stall_since_us, started);
                         return Ok(DecodeStatus::NeedIdr);
                     }
@@ -386,6 +395,13 @@ impl D3d12Direct {
                     ));
                 }
             };
+            let au_is_keyframe = pictures
+                .iter()
+                .any(|parsed| parsed_is_keyframe(parsed, frame.frame_type));
+            if self.awaiting_idr && !au_is_keyframe {
+                self.stall_since_us = arm_stall(self.stall_since_us, started);
+                return Ok(DecodeStatus::NeedIdr);
+            }
             // Shape gate per picture: 4:2:0, or packed 4:4:4 on the packed rung,
             // with a session-presented depth. H.264 is 8-bit 4:2:0 only (a 10-bit
             // or 4:4:4 H.264 AU refuses here); HEVC/AV1 admit 8 and 10 bits here
@@ -522,58 +538,17 @@ impl D3d12Direct {
                 // `Ok(None)` is HEVC/AV1 not-for-output: decoded as a reference, marked
                 // not-for-output (HEVC) or hidden (AV1) by the bitstream (see the
                 // `Ok(None)` arm below).
-                let attempted: Result<Option<OutputLease>, DecodeFail> =
-                    match (self.session.as_mut().expect("opened above"), parsed) {
-                        (session, Parsed::H264(info)) => session
-                            .decode_picture_h264(frame.data(), info)
-                            .map(Some)
-                            .map_err(|error| match error {
-                                D3d12DecodeError::PipelineFull => DecodeFail::Full,
-                                error
-                                    if rebuild_kind(&error)
-                                        == super::RebuildKind::ParameterChange =>
-                                {
-                                    DecodeFail::ParameterChange(format!(
-                                        "native D3D12VA decode failed: {error}"
-                                    ))
-                                }
-                                other => DecodeFail::Fatal(format!(
-                                    "native D3D12VA decode failed: {other}"
-                                )),
-                            }),
-                        (session, Parsed::Hevc(info)) => session
-                            .decode_picture_hevc(frame.data(), info)
-                            .map_err(|error| match error {
-                                D3d12DecodeError::PipelineFull => DecodeFail::Full,
-                                error
-                                    if rebuild_kind(&error)
-                                        == super::RebuildKind::ParameterChange =>
-                                {
-                                    DecodeFail::ParameterChange(format!(
-                                        "native D3D12VA decode failed: {error}"
-                                    ))
-                                }
-                                other => DecodeFail::Fatal(format!(
-                                    "native D3D12VA decode failed: {other}"
-                                )),
-                            }),
-                        (session, Parsed::Av1(info)) => session
-                            .decode_picture_av1(frame.data(), info)
-                            .map_err(|error| match error {
-                                D3d12DecodeError::PipelineFull => DecodeFail::Full,
-                                error
-                                    if rebuild_kind(&error)
-                                        == super::RebuildKind::ParameterChange =>
-                                {
-                                    DecodeFail::ParameterChange(format!(
-                                        "native D3D12VA decode failed: {error}"
-                                    ))
-                                }
-                                other => DecodeFail::Fatal(format!(
-                                    "native D3D12VA decode failed: {other}"
-                                )),
-                            }),
-                    };
+                let session = self.session.as_mut().expect("opened above");
+                let was_poisoned = session.is_poisoned();
+                let shared = &self.shared;
+                let mut attempted = decode_d3d12_picture(session, frame.data(), parsed);
+                while matches!(attempted, Err(DecodeFail::Full)) {
+                    if !shared.evict_oldest() {
+                        break;
+                    }
+                    session.restore_poison(was_poisoned);
+                    attempted = decode_d3d12_picture(session, frame.data(), parsed);
+                }
                 match attempted {
                     Ok(Some(lease)) => {
                         submitted_any = true;
@@ -665,15 +640,12 @@ impl D3d12Direct {
                         submitted_any = true;
                     }
                     Err(DecodeFail::Full) => {
-                        // Every output resource is shown already: drop this AU (counted), next one
-                        // retries. The DPB was not touched (the reservation precedes marking), but
-                        // the session is now poisoned — the dropped AU may be a reference the DPB
-                        // never saw — so the next non-IDR AU is refused fatally (sticky FFmpeg
-                        // fallback) and only an IDR reopens the session.
-                        // This submit produced no picture, so it arms the silent-stall clock
-                        // (mirroring the Vulkan rung): if every output stays shown — the
-                        // presenter wedged — the 1.5 s bound falls back to FFmpeg instead of
-                        // dropping frames forever.
+                        // Every output resource stayed leased even after draining queued
+                        // backlog: drop this AU (counted), leave session poisoned until an
+                        // IDR arrives, arm the 1.5 s silent-stall clock, and request an IDR
+                        // so subsequent predicted frames wait for recovery instead of
+                        // crashing into sticky FFmpeg fallback.
+                        self.awaiting_idr = true;
                         self.stall_since_us = arm_stall(self.stall_since_us, started);
                         self.shared
                             .counters
@@ -682,10 +654,26 @@ impl D3d12Direct {
                         if !self.said_full {
                             self.said_full = true;
                             eprintln!(
-                                "nightjar: native D3D12VA: every output picture is still being shown, dropping this frame (counted, not repeated)"
+                                "nightjar: native D3D12VA: output ring full after eviction, dropping frame and requesting IDR"
                             );
                         }
-                        return Ok(DecodeStatus::Ok);
+                        return Ok(DecodeStatus::NeedIdr);
+                    }
+                    Err(DecodeFail::NeedIdr) => {
+                        if !rebuilt
+                            && !submitted_any
+                            && parsed_is_keyframe(parsed, frame.frame_type)
+                        {
+                            eprintln!(
+                                "nightjar: native D3D12VA recovery keyframe refused by poisoned session; rebuilding session once"
+                            );
+                            self.reset_for_rebuild();
+                            rebuilt = true;
+                            continue 'attempt;
+                        }
+                        self.awaiting_idr = true;
+                        self.stall_since_us = arm_stall(self.stall_since_us, started);
+                        return Ok(DecodeStatus::NeedIdr);
                     }
                     Err(DecodeFail::ParameterChange(message)) => {
                         // In-rung rebuild, once: a parameter-identity change on a
@@ -718,6 +706,25 @@ impl D3d12Direct {
                             .fetch_add(1, Ordering::Relaxed);
                         return Err(message);
                     }
+                    Err(DecodeFail::StaleDpb(message)) => {
+                        if (self.awaiting_idr || was_poisoned)
+                            && !rebuilt
+                            && !submitted_any
+                            && parsed_is_keyframe(parsed, frame.frame_type)
+                        {
+                            eprintln!(
+                                "nightjar: native D3D12VA stale DPB on recovery keyframe ({message}); rebuilding session once"
+                            );
+                            self.reset_for_rebuild();
+                            rebuilt = true;
+                            continue 'attempt;
+                        }
+                        self.shared
+                            .counters
+                            .decode_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(message);
+                    }
                     Err(DecodeFail::Fatal(message)) => {
                         self.shared
                             .counters
@@ -727,6 +734,7 @@ impl D3d12Direct {
                     }
                 }
             } // for (parsed, shape) in pictures
+            self.awaiting_idr = false;
             // Every picture of the AU decoded (or was not for output); the
             // AU's decode time counts once, however many pictures it carried.
             let ready = session::now_us();
@@ -766,16 +774,55 @@ fn parsed_is_keyframe(parsed: &Parsed, frame_type: FrameType) -> bool {
         }
 }
 
-/// A decode attempt's failure, normalized so the submit tail (counted drop on a full
-/// ring, sticky fallback otherwise) is one path.
+/// A decode attempt's failure, normalized so the submit tail (eviction/IDR recovery
+/// vs sticky fallback) is one path.
+#[derive(Debug)]
 enum DecodeFail {
-    /// Every output resource is shown already: drop this AU (counted), next one retries.
+    /// Every output resource is shown already: evict queued backlog or drop & ask IDR.
     Full,
+    /// Session is waiting on an IDR (e.g., poisoned after an unrecoverable drop): skip cleanly.
+    NeedIdr,
     /// The session refused because the parameter identity changed under it
     /// (see `rebuild_kind`): on a keyframe the submit retries this AU once on
     /// a rebuilt session, otherwise it is the sticky fallback.
     ParameterChange(String),
+    /// A reference/DPB refusal (`MissingReference`, `ReferenceEvicted`): fatal
+    /// normally, or triggers one session rebuild on a recovery keyframe.
+    StaleDpb(String),
     Fatal(String),
+}
+
+fn map_d3d12_error(error: D3d12DecodeError) -> DecodeFail {
+    match error {
+        D3d12DecodeError::PipelineFull => DecodeFail::Full,
+        D3d12DecodeError::Poisoned => DecodeFail::NeedIdr,
+        error if rebuild_kind(&error) == super::RebuildKind::ParameterChange => {
+            DecodeFail::ParameterChange(format!("native D3D12VA decode failed: {error}"))
+        }
+        error @ (D3d12DecodeError::MissingReference | D3d12DecodeError::ReferenceEvicted) => {
+            DecodeFail::StaleDpb(format!("native D3D12VA decode failed: {error}"))
+        }
+        other => DecodeFail::Fatal(format!("native D3D12VA decode failed: {other}")),
+    }
+}
+
+fn decode_d3d12_picture(
+    session: &mut Session,
+    au: &[u8],
+    parsed: &Parsed,
+) -> Result<Option<OutputLease>, DecodeFail> {
+    match parsed {
+        Parsed::H264(info) => session
+            .decode_picture_h264(au, info)
+            .map(Some)
+            .map_err(map_d3d12_error),
+        Parsed::Hevc(info) => session
+            .decode_picture_hevc(au, info)
+            .map_err(map_d3d12_error),
+        Parsed::Av1(info) => session
+            .decode_picture_av1(au, info)
+            .map_err(map_d3d12_error),
+    }
 }
 
 #[cfg(test)]
@@ -1054,5 +1101,33 @@ mod tests {
             "already armed: keep"
         );
         assert_eq!(arm_stall(Some(1_000), 9_999), Some(1_000));
+    }
+
+    #[test]
+    fn poisoned_and_full_errors_recover_with_idr_instead_of_fatal_fallback() {
+        assert!(matches!(
+            map_d3d12_error(D3d12DecodeError::PipelineFull),
+            DecodeFail::Full
+        ));
+        assert!(matches!(
+            map_d3d12_error(D3d12DecodeError::Poisoned),
+            DecodeFail::NeedIdr
+        ));
+        assert!(matches!(
+            map_d3d12_error(D3d12DecodeError::MissingReference),
+            DecodeFail::StaleDpb(_)
+        ));
+        assert!(matches!(
+            map_d3d12_error(D3d12DecodeError::ReferenceEvicted),
+            DecodeFail::StaleDpb(_)
+        ));
+        assert!(matches!(
+            map_d3d12_error(D3d12DecodeError::ParameterChange("sizing changed")),
+            DecodeFail::ParameterChange(_)
+        ));
+        assert!(matches!(
+            map_d3d12_error(D3d12DecodeError::Timeout),
+            DecodeFail::Fatal(_)
+        ));
     }
 }

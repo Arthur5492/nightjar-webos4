@@ -74,6 +74,131 @@ public final class PadCustomButtonCodec {
         }
     }
 
+    /**
+     * Zero-allocation wire-equivalence check for {@link #appendTokens(PadLayout, StringBuilder)}
+     * used by {@link PadLayoutCodec#compareWire(PadLayout, PadLayout)}.
+     */
+    static PadLayoutCodec.WireMatch compareTokens(PadLayout a, PadLayout b, PadLayoutCodec.WireMatch match) {
+        List<PadTouchZone> azList = a.touchZones();
+        List<PadTouchZone> bzList = b.touchZones();
+        int zLimit = Math.min(PadTouchZone.MAX_ZONES, azList.size());
+        if (zLimit != Math.min(PadTouchZone.MAX_ZONES, bzList.size())) {
+            return PadLayoutCodec.WireMatch.DIFFERENT;
+        }
+        for (int i = 0; i < zLimit; i++) {
+            PadTouchZone az = azList.get(i);
+            PadTouchZone bz = bzList.get(i);
+            if (!java.util.Objects.equals(az.id, bz.id)
+                    || az.kind != bz.kind
+                    || az.opacity != bz.opacity
+                    || az.autoSprint != bz.autoSprint
+                    || az.sensitivityPercent != bz.sensitivityPercent
+                    || az.invertY != bz.invertY
+                    || az.tapAction != bz.tapAction
+                    || (az.indicatorOpacity != PadTouchZone.INDICATOR_OPACITY_INHERIT)
+                            != (bz.indicatorOpacity != PadTouchZone.INDICATOR_OPACITY_INHERIT)
+                    || (az.indicatorOpacity != PadTouchZone.INDICATOR_OPACITY_INHERIT
+                            && az.indicatorOpacity != bz.indicatorOpacity)
+                    || !PadTouchZone.normalizeCurve(az.accelerationCurve)
+                            .equals(PadTouchZone.normalizeCurve(bz.accelerationCurve))) {
+                return PadLayoutCodec.WireMatch.DIFFERENT;
+            }
+            match = PadLayoutCodec.compareFloat(az.left, bz.left, 0.0002f, match);
+            if (match == PadLayoutCodec.WireMatch.DIFFERENT) return match;
+            match = PadLayoutCodec.compareFloat(az.top, bz.top, 0.0002f, match);
+            if (match == PadLayoutCodec.WireMatch.DIFFERENT) return match;
+            match = PadLayoutCodec.compareFloat(az.right, bz.right, 0.0002f, match);
+            if (match == PadLayoutCodec.WireMatch.DIFFERENT) return match;
+            match = PadLayoutCodec.compareFloat(az.bottom, bz.bottom, 0.0002f, match);
+            if (match == PadLayoutCodec.WireMatch.DIFFERENT) return match;
+            match = PadLayoutCodec.compareFloat(az.sprintThreshold, bz.sprintThreshold, 0.02f, match);
+            if (match == PadLayoutCodec.WireMatch.DIFFERENT) return match;
+            match = PadLayoutCodec.compareFloat(az.deadzone, bz.deadzone, 0.02f, match);
+            if (match == PadLayoutCodec.WireMatch.DIFFERENT) return match;
+        }
+
+        List<PadCustomButton> abList = a.customButtons();
+        List<PadCustomButton> bbList = b.customButtons();
+        int bLimit = Math.min(PadCustomButton.MAX_CUSTOM_BUTTONS, abList.size());
+        if (bLimit != Math.min(PadCustomButton.MAX_CUSTOM_BUTTONS, bbList.size())) {
+            return PadLayoutCodec.WireMatch.DIFFERENT;
+        }
+        for (int i = 0; i < bLimit; i++) {
+            PadCustomButton ab = abList.get(i);
+            PadCustomButton bb = bbList.get(i);
+            if (!sameCustomButtonFields(ab, bb)) {
+                return PadLayoutCodec.WireMatch.DIFFERENT;
+            }
+            match = PadLayoutCodec.compareFloat(ab.cx, bb.cx, 0.0002f, match);
+            if (match == PadLayoutCodec.WireMatch.DIFFERENT) return match;
+            match = PadLayoutCodec.compareFloat(ab.cy, bb.cy, 0.0002f, match);
+            if (match == PadLayoutCodec.WireMatch.DIFFERENT) return match;
+            match = PadLayoutCodec.compareFloat(ab.widthScale, bb.widthScale, 0.002f, match);
+            if (match == PadLayoutCodec.WireMatch.DIFFERENT) return match;
+            match = PadLayoutCodec.compareFloat(ab.heightScale, bb.heightScale, 0.002f, match);
+            if (match == PadLayoutCodec.WireMatch.DIFFERENT) return match;
+        }
+        return match;
+    }
+
+    private static boolean sameCustomButtonFields(PadCustomButton a, PadCustomButton b) {
+        if (!java.util.Objects.equals(a.id, b.id)
+                || a.shape != b.shape
+                || a.bindingKind != b.bindingKind
+                || a.opacity != b.opacity
+                || a.toggle != b.toggle
+                || a.dragAim != b.dragAim
+                || !java.util.Objects.equals(a.label, b.label)) {
+            return false;
+        }
+        if (!sameButtonPrimaryBinding(a, b)) return false;
+        boolean aIcon = a.icon != null && a.icon != PadCustomButton.Icon.NONE;
+        boolean bIcon = b.icon != null && b.icon != PadCustomButton.Icon.NONE;
+        if (aIcon != bIcon || (aIcon && a.icon != b.icon)) return false;
+        boolean aHaptic = a.haptic != null && !a.haptic.isDefault();
+        boolean bHaptic = b.haptic != null && !b.haptic.isDefault();
+        if (aHaptic != bHaptic || (aHaptic && !a.haptic.equals(b.haptic))) return false;
+        boolean aSec = a.secondary != null;
+        boolean bSec = b.secondary != null;
+        if (aSec != bSec) return false;
+        return !aSec || a.secondary.sameWireAction(b.secondary);
+    }
+
+    private static boolean sameButtonPrimaryBinding(PadCustomButton a, PadCustomButton b) {
+        switch (a.bindingKind) {
+            case MOUSE_BUTTON:
+                return a.mouseButton == b.mouseButton;
+            case MOUSE_SCROLL:
+                return (a.scrollDirection >= 0) == (b.scrollDirection >= 0);
+            case GAMEPAD_BUTTON: {
+                PadCustomButton.GamepadInput ag = a.gamepadInput != null
+                        ? a.gamepadInput : PadCustomButton.GamepadInput.LB;
+                PadCustomButton.GamepadInput bg = b.gamepadInput != null
+                        ? b.gamepadInput : PadCustomButton.GamepadInput.LB;
+                return ag == bg;
+            }
+            case SWITCH_LAYOUT:
+                return a.switchToggleBack == b.switchToggleBack
+                        && java.util.Objects.equals(
+                                a.switchPresetId == null ? "" : a.switchPresetId,
+                                b.switchPresetId == null ? "" : b.switchPresetId);
+            case KEY_CHORD: {
+                int count = a.keyCount();
+                if (count != b.keyCount()) return false;
+                for (int i = 0; i < count; i++) {
+                    if ((a.keyAt(i) & 0xFF) != (b.keyAt(i) & 0xFF)) return false;
+                }
+                return true;
+            }
+            case KEY:
+            default: {
+                int ak = (a.keyCount() > 0 ? a.keyAt(0) : 0x43) & 0xFF;
+                int bk = (b.keyCount() > 0 ? b.keyAt(0) : 0x43) & 0xFF;
+                return ak == bk;
+            }
+        }
+    }
+
     /** Parses a single {@code zone=...} or {@code kbm=...} token into {@code layout}; returns true if recognized. */
     static boolean parseToken(String token, PadLayout layout) {
         if (token.startsWith(ZONE_PREFIX)) {

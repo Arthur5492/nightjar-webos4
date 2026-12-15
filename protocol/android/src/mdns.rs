@@ -4,9 +4,7 @@
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::{JNI_TRUE, jboolean, jint, jintArray, jlong, jstring};
-use nightjar_core::mdns::{
-    CandidateKey, MdnsDiscoveryTracker, ProbeDecision, select_ipv6_strings,
-};
+use nightjar_core::mdns::{CandidateKey, MdnsDiscoveryTracker, ProbeDecision, select_ipv6_strings};
 
 use crate::http::new_jstring;
 use crate::slab::Slab;
@@ -78,13 +76,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_mdns
         best.map_or(-1, |i| i as jint),
         local.map_or(-1, |i| i as jint),
     ];
-    let Ok(arr) = env.new_int_array(2) else {
-        return std::ptr::null_mut();
-    };
-    if env.set_int_array_region(&arr, 0, &out).is_err() {
-        return std::ptr::null_mut();
-    }
-    arr.into_raw()
+    crate::bridge::new_int_array(&env, &out)
 }
 
 #[unsafe(no_mangle)]

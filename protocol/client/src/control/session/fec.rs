@@ -69,7 +69,12 @@ impl ControlSession {
     /// The video stream completed a frame; long-term reference frames are acknowledged to
     /// Sunshine hosts when RFI is on.
     pub fn frame_complete(&mut self, frame: u32, long_term_reference: bool) {
-        self.last_good_frame = frame;
+        if self
+            .last_good_frame
+            .is_none_or(|last| (frame.wrapping_sub(last) as i32) > 0)
+        {
+            self.last_good_frame = Some(frame);
+        }
         self.interval_good_frames = self.interval_good_frames.wrapping_add(1);
         if long_term_reference
             && self.caps.is_sunshine()

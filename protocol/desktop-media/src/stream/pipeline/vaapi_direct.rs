@@ -207,13 +207,54 @@ fn parsed_is_keyframe(parsed: &Parsed, frame_type: FrameType) -> bool {
         }
 }
 
-/// The (coded size, VA profile) a session was opened or last flushed for; compared
-/// whole per access unit against the session's opened key.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct OpenedKey {
-    size: (u32, u32),
-    profile: i32,
+/// The (coded size, VA profile, bit depth, chroma format) a session was opened for;
+/// any change requires rebuilding `VaapiSession` because `VAConfig`/`VAProfile` and surface
+/// RT formats are immutable after `vaCreateConfig`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OpenedKey {
+    pub(super) size: (u32, u32),
+    pub(super) profile: i32,
+    pub(super) bit_depth: u8,
+    pub(super) chroma_format_idc: u8,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyChangeAction {
+    Keep,
+    RebuildSession,
+    Refuse,
+}
+
+/// Decides whether a mid-stream session parameter change reuses the open session, rebuilds a
+/// fresh session on a keyframe (once per submit), or refuses to the FFmpeg fallback.
+#[allow(dead_code)]
+pub(super) fn classify_key_change(
+    opened: OpenedKey,
+    incoming: OpenedKey,
+    is_keyframe: bool,
+    already_rebuilt: bool,
+) -> KeyChangeAction {
+    if opened == incoming {
+        return KeyChangeAction::Keep;
+    }
+    if !already_rebuilt && super::rebuild_decision(super::RebuildKind::ParameterChange, is_keyframe)
+    {
+        KeyChangeAction::RebuildSession
+    } else {
+        KeyChangeAction::Refuse
+    }
+}
+
+/// Whether dropping an access unit after `PipelineFull` requires requesting an IDR frame.
+#[allow(dead_code)]
+pub(super) fn pipeline_full_status(decoded_on_retry: bool) -> DecodeStatus {
+    if decoded_on_retry {
+        DecodeStatus::Ok
+    } else {
+        DecodeStatus::NeedIdr
+    }
 }
 
 /// Live native VA-API decoder state owned by [`super::Decoder`]. The first access
@@ -228,15 +269,14 @@ pub(super) struct VaapiDirect {
     hevc_parser: SendHevcParser,
     #[cfg(target_os = "linux")]
     session: Option<crate::native_decode::VaapiSession>,
-    /// The (coded size, VA profile) the session was opened or last flushed for:
-    /// a size change mid-stream rebuilds once on a keyframe (else refuses
-    /// visibly), a same-size profile change flushes.
+    /// The (coded size, VA profile, bit depth, chroma) the session was opened for:
+    /// any change mid-stream rebuilds once on a keyframe (else refuses visibly).
     #[cfg(target_os = "linux")]
     opened_key: Option<OpenedKey>,
     last_decoded_count: u64,
     stall_since_us: Option<u64>,
     said_full: bool,
-    /// In-rung session rebuilds this stream (size change on a keyframe):
+    /// In-rung session rebuilds this stream (size/profile change on a keyframe):
     /// counted for the log line, deliberately uncapped — see
     /// `pipeline::rebuild_decision`.
     rebuilds: u64,
@@ -327,7 +367,6 @@ impl VaapiDirect {
         // and parser state and re-runs this body on the same access unit, whose
         // parameter sets re-seed the fresh parser and open the fresh session.
         let mut rebuilt = false;
-        let mut decoded_any = false;
         'attempt: loop {
             let parsed_result: Result<Parsed, crate::native_decode::ParseError> = match self.codec {
                 Codec::H264 => self
@@ -417,9 +456,18 @@ impl VaapiDirect {
                 Parsed::Hevc(info) => VaSessionParams::hevc(&info.params),
             }
             .map_err(|error| format!("native VA-API session parameters refused: {error}"))?;
+            let (bit_depth, chroma_format_idc) = match &parsed {
+                Parsed::H264(info) => (info.params.bit_depth_luma, info.params.chroma_format_idc),
+                Parsed::Hevc(info) => (
+                    info.params.bit_depth_luma_minus8.saturating_add(8),
+                    info.params.chroma_format_idc,
+                ),
+            };
             let key = OpenedKey {
                 size: (params.coded_width, params.coded_height),
                 profile: params.profile,
+                bit_depth,
+                chroma_format_idc,
             };
 
             if self.session.is_none() {
@@ -435,75 +483,79 @@ impl VaapiDirect {
                 }
                 self.opened_key = Some(key);
                 self.session = Some(session);
-            } else if self.opened_key != Some(key) {
-                let opened = self.opened_key.expect("session open sets the key");
-                if opened.size != key.size {
-                    // In-rung rebuild, once: a coded-size change on a keyframe AU
-                    // carries the new parameter sets, so a fresh session at the new
-                    // size can decode this same AU. A non-keyframe keeps the
-                    // refusal below exactly as before: it references old-size
-                    // pictures a new surface pool cannot serve.
-                    if !rebuilt
-                        && super::rebuild_decision(
-                            super::RebuildKind::ParameterChange,
-                            parsed_is_keyframe(&parsed, frame.frame_type),
-                        )
-                    {
+            } else if let Some(opened) = self.opened_key {
+                match classify_key_change(
+                    opened,
+                    key,
+                    parsed_is_keyframe(&parsed, frame.frame_type),
+                    rebuilt,
+                ) {
+                    KeyChangeAction::Keep => {}
+                    KeyChangeAction::RebuildSession => {
                         eprintln!(
-                            "nightjar: native VA-API coded size changed mid-stream ({}x{} to {}x{}) on a keyframe; rebuilding the session and retrying this access unit once",
-                            opened.size.0, opened.size.1, key.size.0, key.size.1
+                            "nightjar: native VA-API stream parameters changed mid-stream ({}x{} profile {} to {}x{} profile {}) on a keyframe; rebuilding the session and retrying this access unit once",
+                            opened.size.0,
+                            opened.size.1,
+                            opened.profile,
+                            key.size.0,
+                            key.size.1,
+                            key.profile,
                         );
                         self.reset_for_rebuild();
                         rebuilt = true;
                         continue 'attempt;
                     }
-                    self.shared
-                        .counters
-                        .decode_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(format!(
-                        "native VA-API coded size changed mid-stream ({}x{} to {}x{}); refusing instead of rebuilding the surface pool, falling back to FFmpeg",
-                        opened.size.0, opened.size.1, key.size.0, key.size.1
-                    ));
+                    KeyChangeAction::Refuse => {
+                        self.shared
+                            .counters
+                            .decode_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(format!(
+                            "native VA-API stream parameters changed mid-stream ({}x{} profile {} to {}x{} profile {}); refusing instead of reusing incompatible VA config/surfaces, falling back to FFmpeg",
+                            opened.size.0,
+                            opened.size.1,
+                            opened.profile,
+                            key.size.0,
+                            key.size.1,
+                            key.profile,
+                        ));
+                    }
                 }
-                // Same size, new profile: flush (context recreated) and decode on.
-                if let Some(session) = self.session.as_ref() {
-                    session.flush().map_err(|error| {
-                        format!("native VA-API flush on parameter change failed: {error}")
-                    })?;
-                }
-                self.opened_key = Some(key);
-                eprintln!(
-                    "nightjar: native VA-API parameters changed at {:?}; recreated decode context",
-                    key.size
-                );
             }
 
             let session = self.session.as_ref().expect("opened above");
-            let decoded = match &parsed {
+            let decode_once = || match &parsed {
                 Parsed::H264(info) => session.decode_h264(frame.data(), info),
                 Parsed::Hevc(info) => session.decode_hevc(frame.data(), info),
             };
-            let decoded = match decoded {
+            let decoded = match decode_once() {
                 Ok(decoded) => decoded,
                 Err(VaapiDecodeError::PipelineFull) => {
-                    // Every surface is leased or referenced: drop this AU counted,
-                    // the next one retries (the presenter replaces the held
-                    // picture, freeing a surface). The AU never entered the
-                    // session; if later frames reference it the driver says so
-                    // (a decode error or the stall bound) and the rung falls back.
-                    self.shared
-                        .counters
-                        .replaced
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.stall_since_us = arm_stall(self.stall_since_us, started);
-                    if !self.said_full {
-                        self.said_full = true;
-                        eprintln!(
-                            "nightjar: native VA-API: every surface is leased or referenced, dropping this frame (counted, not repeated)"
-                        );
+                    let _ = self.shared.evict_oldest();
+                    match decode_once() {
+                        Ok(decoded) => decoded,
+                        Err(VaapiDecodeError::PipelineFull) => {
+                            self.shared
+                                .counters
+                                .replaced
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.stall_since_us = arm_stall(self.stall_since_us, started);
+                            if !self.said_full {
+                                self.said_full = true;
+                                eprintln!(
+                                    "nightjar: native VA-API: every surface is leased or referenced, dropping this frame (counted, not repeated)"
+                                );
+                            }
+                            return Ok(pipeline_full_status(false));
+                        }
+                        Err(error) => {
+                            self.shared
+                                .counters
+                                .decode_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Err(format!("native VA-API decode failed: {error}"));
+                        }
                     }
-                    break;
                 }
                 Err(error) => {
                     self.shared
@@ -532,7 +584,6 @@ impl VaapiDirect {
             timing.late += u32::from(ready.saturating_sub(frame.enqueue_time_us) >= budget_us);
             drop(timing);
             self.stall_since_us = None;
-            decoded_any = true;
 
             let (p_display_w, p_display_h, sei) = match &parsed {
                 Parsed::H264(info) => (
@@ -603,9 +654,6 @@ impl VaapiDirect {
                 visible,
             });
             break;
-        }
-        if !decoded_any {
-            self.stall_since_us = arm_stall(self.stall_since_us, started);
         }
         Ok(DecodeStatus::Ok)
     }
@@ -799,6 +847,41 @@ mod tests {
             Some(300),
             "after output cleared it, the next no-output submit arms afresh"
         );
+    }
+
+    #[test]
+    fn same_size_profile_change_rebuilds_instead_of_flushing_stale_config() {
+        let base = OpenedKey {
+            size: (1920, 1080),
+            profile: 7,
+            bit_depth: 8,
+            chroma_format_idc: 1,
+        };
+        assert_eq!(
+            classify_key_change(base, base, false, false),
+            KeyChangeAction::Keep
+        );
+        let new_profile = OpenedKey {
+            profile: 18,
+            ..base
+        };
+        assert_eq!(
+            classify_key_change(base, new_profile, true, false),
+            KeyChangeAction::RebuildSession,
+            "same-size profile change on keyframe must recreate VAConfig via session rebuild"
+        );
+        assert_eq!(
+            classify_key_change(base, new_profile, false, false),
+            KeyChangeAction::Refuse,
+            "non-keyframe profile change must refuse cleanly"
+        );
+        assert_eq!(
+            classify_key_change(base, new_profile, true, true),
+            KeyChangeAction::Refuse,
+            "second mismatch after rebuild must refuse"
+        );
+        assert_eq!(pipeline_full_status(true), DecodeStatus::Ok);
+        assert_eq!(pipeline_full_status(false), DecodeStatus::NeedIdr);
     }
 
     #[cfg(target_os = "linux")]

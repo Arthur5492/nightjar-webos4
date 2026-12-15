@@ -189,11 +189,21 @@ impl Tunnel {
         // is received, sealed, and sent directly from one buffer without an extra copy.
         let mut buffer = vec![0u8; node::UDP_BUFFER_SIZE + wire::OVERHEAD];
         let mut last_client: Option<SocketAddr> = None;
+        let mut consecutive_errors: u32 = 0;
         while !self.is_closed() {
-            let Ok((length, from)) = end.socket.recv_from(
+            let (length, from) = match end.socket.recv_from(
                 &mut buffer[wire::HEADER_BYTES..wire::HEADER_BYTES + node::UDP_BUFFER_SIZE],
-            ) else {
-                continue;
+            ) {
+                Ok(received) => {
+                    consecutive_errors = 0;
+                    received
+                }
+                Err(error) => {
+                    if let Some(delay) = node::recv_error_backoff(&error, &mut consecutive_errors) {
+                        thread::sleep(delay);
+                    }
+                    continue;
+                }
             };
             if self.is_closed() {
                 break;

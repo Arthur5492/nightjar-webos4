@@ -150,38 +150,31 @@ impl Publication {
     }
 }
 
-/// Looks the PC's record up on a thread of its own, in this window and the previous one. The
-/// answer is None when there is none, or when the thread could not start.
+/// Looks the PC's record up on a thread of its own, concurrently across bucketed and legacy keys
+/// in this window and the previous one. Cancels remaining lookups once a current-window record
+/// answers. The answer is None when there is none, or when the thread could not start.
 fn look_up(node: &Node, keys: &Keys) -> mpsc::Receiver<Option<Record>> {
     let (sender, receiver) = mpsc::channel();
     let (node, keys) = (node.clone(), keys.clone());
     let _ = thread::Builder::new()
         .name("internet play lookup".into())
         .spawn(move || {
-            let window = record::window(unix_now());
-            let mut found = None;
-            // Bucketed keys first (current, then previous window); the legacy static key only
-            // when no bucketed record answered, for peers not yet upgraded.
-            for key_of in [
-                Keys::bucket_public as fn(&Keys, Role, u64) -> [u8; 32],
-                |keys: &Keys, role: Role, _window: u64| keys.public(role),
-            ] {
-                for window in [window, window.saturating_sub(1)] {
-                    if node.is_stopped() {
-                        break;
-                    }
-                    let public = key_of(&keys, Role::Host, window);
-                    let (item, _) = node.get(&public, &keys.salt(Role::Host, window));
-                    found =
-                        item.and_then(|item| Record::from_item(&keys, Role::Host, window, &item));
-                    if found.is_some() {
-                        break;
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
+            let queries = keys.lookup_queries(Role::Host, unix_now(), false);
+            let targets: Vec<(&[u8; 32], &[u8])> = queries
+                .iter()
+                .map(|(_, public, salt)| (public, salt.as_slice()))
+                .collect();
+            let current_window = queries[0].0;
+            let found = node
+                .get_concurrent(
+                    &targets,
+                    None,
+                    |index, item| Record::from_item(&keys, Role::Host, queries[index].0, &item),
+                    |index, _| queries[index].0 == current_window,
+                )
+                .into_iter()
+                .flatten()
+                .next();
             let _ = sender.send(found);
         });
     receiver
@@ -575,10 +568,11 @@ impl ClientTunnel {
                 let [bucketed, legacy] =
                     record.items(&keys, record::window(record.time), crate::crypto::random());
                 // Dual-publish compat: a host that has not upgraded looks up only the legacy
-                // static name, so the same record goes out under it too. Neither put stands
-                // in the other's way; the count sent back totals both, so it is zero only
+                // static name, so the same record goes out under it concurrently too. Neither put
+                // stands in the other's way; the count sent back totals both, so it is zero only
                 // when neither copy was stored anywhere.
-                let stored = node.put(&bucketed) + node.put(&legacy);
+                let (bucketed_stored, legacy_stored) = node.put_both(&bucketed, &legacy);
+                let stored = bucketed_stored + legacy_stored;
                 let _ = sender.send(stored);
             });
         Publication {

@@ -226,10 +226,13 @@ final class PreferenceReader {
             resStr = PreferenceResolution.convertFromLegacyResolutionString(resStr);
             prefs.edit().putString(RESOLUTION_PREF_STRING, resStr).apply();
         }
-        String savedResolution = resStr;
-        resStr = PreferenceResolution.effectiveResolution(prefs, resStr, PreferenceResolution.nativeResolution(context));
-        config.resolutionFollowsScreen = !resStr.equals(savedResolution) ||
-                prefs.getBoolean(RESOLUTION_FOLLOWS_SCREEN_PREF_STRING, false);
+            String savedResolution = resStr;
+            boolean followScreen = prefs.getBoolean(RESOLUTION_FOLLOWS_SCREEN_PREF_STRING, false);
+            if (followScreen) {
+                resStr = PreferenceResolution.effectiveResolution(prefs, resStr,
+                        PreferenceResolution.nativeResolution(context));
+            }
+            config.resolutionFollowsScreen = followScreen || !resStr.equals(savedResolution);
         config.width = PreferenceResolution.getWidthFromResolutionString(resStr);
         config.height = PreferenceResolution.getHeightFromResolutionString(resStr);
         String fpsStr = PreferenceResolution.safeString(prefs, FPS_PREF_STRING, DEFAULT_FPS);

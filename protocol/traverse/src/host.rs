@@ -217,6 +217,12 @@ impl ReceiveCache {
     }
 }
 
+enum ExistingDispatch {
+    Handled,
+    MarkEnded { session: [u8; 16], epoch: u64 },
+    Punch { replacing: Option<u64> },
+}
+
 #[derive(Clone)]
 pub struct HostService {
     shared: Arc<Shared>,
@@ -431,7 +437,9 @@ impl HostService {
             .ended
             .lock()
             .unwrap()
-            .insert((tag, client), expires);
+            .entry((tag, client))
+            .and_modify(|existing| *existing = (*existing).max(expires))
+            .or_insert(expires);
     }
 
     fn is_ended(&self, tag: [u8; 8], client: [u8; 16]) -> bool {
@@ -532,6 +540,14 @@ impl HostService {
             self.waits(peer);
             return None;
         }
+        if let Some((_, existing)) = tunnels.get(&peer.tag)
+            && !existing.is_closed()
+            && epoch <= existing.epoch()
+        {
+            drop(tunnels);
+            tunnel.close("a newer session already started");
+            return None;
+        }
         let old = tunnels.insert(peer.tag, (client, tunnel.clone()));
         self.shared.tunnels_version.fetch_add(1, Ordering::Release);
         drop(tunnels);
@@ -544,6 +560,30 @@ impl HostService {
         Some(tunnel)
     }
 
+    fn classify_existing(
+        session: &[u8; 16],
+        tunnel: &Tunnel,
+        punch_session: Option<[u8; 16]>,
+        datagram: &mut [u8],
+        from: SocketAddr,
+    ) -> ExistingDispatch {
+        if !tunnel.is_closed() && punch_session.is_none_or(|punched| punched == *session) {
+            tunnel.receive(datagram, from);
+            return ExistingDispatch::Handled;
+        }
+        if tunnel.is_closed() && punch_session == Some(*session) {
+            return ExistingDispatch::MarkEnded {
+                session: *session,
+                epoch: tunnel.epoch(),
+            };
+        }
+        // Protect every active tunnel (both `State::Punching` and `State::Connected`) from being
+        // clobbered by older, stale, or unstamped punches.
+        ExistingDispatch::Punch {
+            replacing: (!tunnel.is_closed()).then(|| tunnel.epoch()),
+        }
+    }
+
     /// Hot-path datagram dispatch using the receive thread's versioned tunnel snapshot so
     /// media packets avoid locking `tunnels` or cloning `Arc<Tunnel>` on every packet.
     fn receive_cached(&self, datagram: &mut [u8], from: SocketAddr) {
@@ -551,28 +591,25 @@ impl HostService {
             return;
         };
         let punch_session = wire::punch_session(datagram);
-        let mut replacing: Option<u64> = None;
-        {
+        let dispatch = {
             let mut cache = self.shared.receive_cache.lock().unwrap();
             cache.refresh(&self.shared);
-            if let Some((session, tunnel)) = cache.find(&tag) {
-                if !tunnel.is_closed() && punch_session.is_none_or(|punched| punched == *session) {
-                    tunnel.receive(datagram, from);
-                    return;
-                }
-                if tunnel.is_closed() && punch_session == Some(*session) {
-                    let session = *session;
-                    let epoch = tunnel.epoch();
-                    drop(cache);
-                    self.mark_ended(tag, session, epoch);
-                    return;
-                }
-                if !tunnel.is_closed() && matches!(tunnel.state(), State::Connected(_)) {
-                    replacing = Some(tunnel.epoch());
-                }
+            cache.find(&tag).map(|(session, tunnel)| {
+                Self::classify_existing(session, tunnel, punch_session, datagram, from)
+            })
+        };
+        match dispatch {
+            Some(ExistingDispatch::Handled) => {}
+            Some(ExistingDispatch::MarkEnded { session, epoch }) => {
+                self.mark_ended(tag, session, epoch);
+            }
+            Some(ExistingDispatch::Punch { replacing }) => {
+                self.receive_punch(tag, punch_session, replacing, datagram, from);
+            }
+            None => {
+                self.receive_punch(tag, punch_session, None, datagram, from);
             }
         }
-        self.receive_punch(tag, punch_session, replacing, datagram, from);
     }
 
     /// Takes a datagram for a path; an open path decrypts it in place.
@@ -582,8 +619,6 @@ impl HostService {
             return;
         };
         let punch_session = wire::punch_session(datagram);
-        // Set when this punch would replace a connected path: when that path's session began.
-        let mut replacing: Option<u64> = None;
         // The map is read-locked only for the lookup, never through the tunnel's handling: a
         // writer (a path starting or ending) then waits for a hash lookup, not for the slowest
         // datagram in flight, and every datagram behind it does not wait for that writer.
@@ -594,23 +629,21 @@ impl HostService {
             .unwrap()
             .get(&tag)
             .map(|(session, tunnel)| (*session, tunnel.clone()));
-        if let Some((session, tunnel)) = &existing {
-            if !tunnel.is_closed() && punch_session.is_none_or(|punched| punched == *session) {
-                tunnel.receive(datagram, from);
-                return;
+        let dispatch = existing.as_ref().map(|(session, tunnel)| {
+            Self::classify_existing(session, tunnel, punch_session, datagram, from)
+        });
+        match dispatch {
+            Some(ExistingDispatch::Handled) => {}
+            Some(ExistingDispatch::MarkEnded { session, epoch }) => {
+                self.mark_ended(tag, session, epoch);
             }
-            if tunnel.is_closed() && punch_session == Some(*session) {
-                self.mark_ended(tag, *session, tunnel.epoch());
-                return;
+            Some(ExistingDispatch::Punch { replacing }) => {
+                self.receive_punch(tag, punch_session, replacing, datagram, from);
             }
-            // A new session replaces a connected path only once the old one is gone, or by a
-            // punch that proves its device started again (below): an old punch replayed by
-            // someone on the way can't break a working stream.
-            if !tunnel.is_closed() && matches!(tunnel.state(), State::Connected(_)) {
-                replacing = Some(tunnel.epoch());
+            None => {
+                self.receive_punch(tag, punch_session, None, datagram, from);
             }
         }
-        self.receive_punch(tag, punch_session, replacing, datagram, from);
     }
 
     fn receive_punch(
@@ -638,19 +671,27 @@ impl HostService {
         let Some(opened) = wire::Opener::new(&keys.client_to_host, keys.tag).open(datagram) else {
             return;
         };
-        // The device's clock, from a punch of a device that sends it.
-        let stamp = (opened.kind == wire::Kind::Punch)
-            .then(|| wire::punch_time(&opened.payload))
-            .flatten();
+        if opened.kind != wire::Kind::Punch {
+            return;
+        }
+        // The device's clock, from a punch of a device that sends it. Stamped punches must be
+        // fresh unconditionally (even when `replacing` is `None`), or a captured punch could be
+        // replayed after `ended` expires to spawn ghost tunnels or abort an active handshake.
+        let stamp = wire::punch_time(&opened.payload);
+        if !opened.payload.is_empty() && stamp.is_none() {
+            return;
+        }
+        if let Some(time) = stamp
+            && unix_now().abs_diff(time) > record::CLIENT_FRESH_SECONDS
+        {
+            return;
+        }
         if let Some(current) = replacing {
-            // A connected path whose device started again is replaced at once, without waiting
-            // for the old one to time out. Only a punch sealed with this device's keys, sent
-            // lately and after the old session began, counts: a captured older punch cannot
-            // break a working stream, and one from the current session is no replay of another.
-            let fresh = stamp.is_some_and(|time| {
-                time > current && unix_now().abs_diff(time) <= record::CLIENT_FRESH_SECONDS
-            });
-            if !fresh {
+            // An active path whose device started again is replaced at once, without waiting
+            // for the old one to time out. Only a fresh punch sealed with this device's keys
+            // and sent after the active session began counts: a captured older or unstamped
+            // punch cannot break an in-progress handshake or working stream.
+            if !stamp.is_some_and(|time| time > current) {
                 return;
             }
         }

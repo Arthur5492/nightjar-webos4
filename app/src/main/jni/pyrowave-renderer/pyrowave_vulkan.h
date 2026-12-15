@@ -220,6 +220,10 @@ struct CustomDriverLibrary {
     char openError[512] = {};
 
     const char *errorMessage() const {
+        if (loaded != nullptr) {
+            // Pair acquire load with hook_impl / driver.cpp release store so error text is visible.
+            (void)__atomic_load_n(loaded, __ATOMIC_ACQUIRE);
+        }
         return (error != nullptr && error[0] != '\0') ? error : openError;
     }
 };

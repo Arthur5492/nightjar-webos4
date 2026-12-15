@@ -61,7 +61,7 @@ macro_rules! settings_fields {
             }
         }
 
-        pub(super) fn field_differs(a: &Settings, b: &Settings, key: &str) -> Option<bool> {
+        pub fn field_differs(a: &Settings, b: &Settings, key: &str) -> Option<bool> {
             match key {
                 $(stringify!($field) => Some(a.$field != b.$field),)*
                 $(stringify!($bool_field) => Some(a.$bool_field != b.$bool_field),)*
@@ -74,6 +74,48 @@ macro_rules! settings_fields {
             }
         }
 
+        fn hash_key(
+            settings: &Settings,
+            key: &str,
+            seed: u64,
+            h: &mut std::collections::hash_map::DefaultHasher,
+        ) {
+            use std::hash::Hash;
+            key.hash(h);
+            match key {
+                "stream_menu_buttons" => {
+                    hash_stream_menu_buttons(&settings.stream_menu_buttons, seed, h);
+                }
+                "packet_size" => settings.packet_size.hash(h),
+                $(stringify!($field) => hash_serialized(&settings.$field, h),)*
+                $(stringify!($bool_field) => settings.$bool_field.hash(h),)*
+                "virtual_display_scale" => settings.virtual_display_scale.hash(h),
+                "virtual_display_dpi" => settings.virtual_display_dpi.hash(h),
+                $($retired_key => hash_serialized(&settings.$retired_field, h),)*
+                _ => {}
+            }
+        }
+
+        fn hash_all(
+            settings: &Settings,
+            seed: u64,
+            h: &mut std::collections::hash_map::DefaultHasher,
+        ) {
+            use std::hash::Hash;
+            seed.hash(h);
+            settings.packet_size.hash(h);
+            $(
+                if stringify!($field) == "stream_menu_buttons" {
+                    hash_stream_menu_buttons(&settings.stream_menu_buttons, seed, h);
+                } else {
+                    hash_serialized(&settings.$field, h);
+                }
+            )*
+            $(settings.$bool_field.hash(h);)*
+            settings.virtual_display_scale.hash(h);
+            settings.virtual_display_dpi.hash(h);
+        }
+
         impl Settings {
             /// Reads a boolean setting by its JSON key without allocating or serializing the struct.
             pub fn bool_field(&self, key: &str) -> Option<bool> {
@@ -82,8 +124,77 @@ macro_rules! settings_fields {
                     _ => None,
                 }
             }
+
+            /// Zero-allocation 128-bit digest of every field in [`Settings`] for UI dirty checks.
+            pub fn digest(&self) -> (u64, u64) {
+                use std::hash::Hasher;
+                const SEED_A: u64 = 0x9e37_79b9_7f4a_7c15;
+                const SEED_B: u64 = 0xbf58_476d_1ce4_e5b9;
+                let mut a = std::collections::hash_map::DefaultHasher::new();
+                let mut b = std::collections::hash_map::DefaultHasher::new();
+                hash_all(self, SEED_A, &mut a);
+                hash_all(self, SEED_B, &mut b);
+                (a.finish(), b.finish())
+            }
+
+            /// Zero-allocation 128-bit digest of the named `keys` in [`Settings`] for row diff checks.
+            pub fn keys_digest(&self, keys: &[&str]) -> (u64, u64) {
+                use std::hash::{Hash, Hasher};
+                const SEED_A: u64 = 0x9e37_79b9_7f4a_7c15;
+                const SEED_B: u64 = 0xbf58_476d_1ce4_e5b9;
+                let mut a = std::collections::hash_map::DefaultHasher::new();
+                let mut b = std::collections::hash_map::DefaultHasher::new();
+                SEED_A.hash(&mut a);
+                SEED_B.hash(&mut b);
+                for key in keys {
+                    hash_key(self, key, SEED_A, &mut a);
+                    hash_key(self, key, SEED_B, &mut b);
+                }
+                (a.finish(), b.finish())
+            }
         }
     };
+}
+
+struct HashWriter<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::hash::Hasher;
+        self.0.write(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_serialized<T: serde::Serialize>(
+    value: &T,
+    h: &mut std::collections::hash_map::DefaultHasher,
+) {
+    use std::hash::Hasher;
+    let _ = serde_json::to_writer(HashWriter(h), value);
+    h.write_u8(0xff);
+}
+
+fn hash_stream_menu_buttons(
+    buttons: &nightjar_policy::stream_menu::Buttons,
+    seed: u64,
+    h: &mut std::collections::hash_map::DefaultHasher,
+) {
+    use std::hash::{Hash, Hasher};
+    buttons.len().hash(h);
+    let mut acc = 0u64;
+    for (k, v) in buttons {
+        let mut entry = std::collections::hash_map::DefaultHasher::new();
+        seed.hash(&mut entry);
+        k.cap().hash(&mut entry);
+        v.hash(&mut entry);
+        acc = acc.wrapping_add(entry.finish());
+    }
+    acc.hash(h);
 }
 
 settings_fields!(
@@ -287,5 +398,35 @@ mod tests {
         flipped.wake_relay = !flipped.wake_relay;
         assert_eq!(flipped.bool_field("hdr"), Some(flipped.hdr));
         assert_eq!(flipped.bool_field("wake_relay"), Some(flipped.wake_relay));
+    }
+
+    #[test]
+    fn settings_digest_and_keys_digest_detect_field_changes() {
+        let base = Settings::default();
+        assert_eq!(base.digest(), Settings::default().digest());
+        assert_eq!(
+            base.keys_digest(&["fps", "hdr"]),
+            base.keys_digest(&["fps", "hdr"])
+        );
+
+        let mut modified = base.clone();
+        modified.fps = 120;
+        assert_ne!(modified.digest(), base.digest());
+        assert_ne!(modified.keys_digest(&["fps"]), base.keys_digest(&["fps"]));
+        assert_eq!(modified.keys_digest(&["hdr"]), base.keys_digest(&["hdr"]));
+
+        let mut menu_changed = base.clone();
+        menu_changed
+            .stream_menu_buttons
+            .insert(nightjar_policy::stream_menu::Hotkey::Y, "overlay".into());
+        assert_ne!(menu_changed.digest(), base.digest());
+        assert_ne!(
+            menu_changed.keys_digest(&["stream_menu_buttons"]),
+            base.keys_digest(&["stream_menu_buttons"])
+        );
+
+        let mut packet_changed = base.clone();
+        packet_changed.packet_size = 1392;
+        assert_ne!(packet_changed.digest(), base.digest());
     }
 }

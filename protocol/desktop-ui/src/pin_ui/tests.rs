@@ -162,3 +162,50 @@ fn pad_ui_accepts_shifted_digits_and_rejects_ctrl_alt_command() {
     );
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn pad_ui_schedules_repaint_during_lockout_and_auto_unlocks_when_expired() {
+    let (mut lock, dir) = lock("lockout-repaint");
+    lock.store.set_pin(b"1234").unwrap();
+    lock.store.set_mode(Mode::App);
+    let mut pad = Pad::new(Purpose::App, lock.store.as_ref());
+    pad.locked_until = Some(Instant::now() + Duration::from_secs(10));
+    lock.pad = Some(pad);
+
+    let ctx = egui::Context::default();
+    crate::theme::own_palette();
+    crate::theme::apply(&ctx);
+
+    let run_frame = |lock: &mut PinLock| {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            ..Default::default()
+        };
+        let mut commands = Vec::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            lock.pad_ui(ui, &mut commands);
+        });
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+
+    let delay = run_frame(&mut lock);
+    assert!(
+        delay <= Duration::from_millis(500),
+        "long lockout must schedule <=500ms repaint tick, got {delay:?}"
+    );
+
+    lock.pad.as_mut().unwrap().locked_until = Some(Instant::now() + Duration::from_millis(30));
+    let short_delay = run_frame(&mut lock);
+    assert!(
+        short_delay <= Duration::from_millis(35),
+        "short remaining lockout should request prompt repaint near expiry, got {short_delay:?}"
+    );
+    std::thread::sleep(Duration::from_millis(45));
+    let _ = run_frame(&mut lock);
+    assert!(
+        lock.pad.as_ref().unwrap().locked_until.is_none(),
+        "lockout clears automatically once deadline elapses"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}

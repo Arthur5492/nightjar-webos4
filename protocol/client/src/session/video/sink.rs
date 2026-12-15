@@ -35,8 +35,9 @@ impl Direct {
     }
 
     /// Submits the ready frames; runs without the receiver's lock, since the decoder may wait
-    /// for an input buffer.
-    pub(super) fn submit(&mut self, shared: &VideoShared) {
+    /// for an input buffer. Emits `FrameReceived { frame, ltr: true }` only after
+    /// [`VideoShared::reanchor_admit`] admits the frame and `decoder.submit` returns `Ok`.
+    pub(super) fn submit(&mut self, shared: &VideoShared, signals: &mut Vec<VideoSignal>) {
         for frame in self.ready.drain(..) {
             if !self.decoder.intra_only() && !shared.reanchor_admit(&frame) {
                 shared.counters.reanchor_held.fetch_add(1, Ordering::Relaxed);
@@ -49,6 +50,12 @@ impl Direct {
                     if frame.frame_type == FrameType::Idr {
                         self.decoded_key_frame = true;
                         self.refresh.key_frame_decoded();
+                    }
+                    if frame.ltr {
+                        signals.push(VideoSignal::FrameReceived {
+                            frame: frame.number,
+                            ltr: true,
+                        });
                     }
                     false
                 }
@@ -74,6 +81,7 @@ impl Direct {
             staged: None,
             signals,
             recovery_anchor: None,
+            frame_completed: false,
         };
         lock(&shared.receiver).request_decoder_refresh(&mut sink);
         true
@@ -85,14 +93,6 @@ impl Direct {
         self.decoded_key_frame
             || self.need_refresh
             || (!self.rfi_cleared && !self.decoder.recovers_with_rfi())
-    }
-
-    /// Returns submitted frames via the lock-free return queue when no receiver feedback needs
-    /// settling, avoiding a redundant `shared.receiver` lock at the end of a direct-submit batch.
-    pub(super) fn hand_back_done(&mut self, shared: &VideoShared) {
-        for frame in self.done.drain(..) {
-            shared.returns.give(frame);
-        }
     }
 
     /// Hands the submissions' feedback and frames back to the receiver.
@@ -119,6 +119,7 @@ impl Direct {
                 staged: None,
                 signals,
                 recovery_anchor: None,
+                frame_completed: false,
             };
             receiver.request_decoder_refresh(&mut sink);
         }
@@ -138,6 +139,9 @@ pub(super) struct Sink<'a> {
     /// Set to `Some((is_idr, after_invalidation))` if this `receive` call already delivered a
     /// recovery anchor to the decoder queue.
     pub(super) recovery_anchor: Option<(bool, bool)>,
+    /// Whether an LTR frame completed at packet reassembly during this receive call so batch
+    /// section boundaries remain intact without pushing a duplicate `FrameReceived` signal.
+    pub(super) frame_completed: bool,
 }
 
 impl VideoSink for Sink<'_> {
@@ -185,6 +189,14 @@ impl VideoSink for Sink<'_> {
             && self.shared.reanchor_active.load(Ordering::Acquire)
         {
             lock(&self.shared.reanchor).keyframe_requested(now_us() / 1000);
+        }
+        // Hold back 0x0350 LTR acknowledgment (`ltr: true`) at packet reassembly without
+        // emitting a duplicate `FrameReceived` that would double-count `interval_good_frames`:
+        // `Direct::submit` and `decode_loop` emit `FrameReceived { frame, ltr: true }` once
+        // after ReanchorGate admits the frame and the decoder returns `DecodeStatus::Ok`.
+        if matches!(signal, VideoSignal::FrameReceived { ltr: true, .. }) {
+            self.frame_completed = true;
+            return;
         }
         self.signals.push(signal);
     }

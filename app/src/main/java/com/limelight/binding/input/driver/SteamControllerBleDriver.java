@@ -159,6 +159,18 @@ public class SteamControllerBleDriver extends AbstractSteamController2026Driver 
     private byte[] activeRumbleReport;
     private long rumbleDeadlineMs;
 
+    private static final int HAPTIC_POOL_SIZE = 16;
+    private static final class HapticPacket {
+        final byte[] data = new byte[SteamController2026Driver.FEATURE_REPORT_SIZE];
+        int len;
+    }
+
+    private final Object hapticLock = new Object();
+    private final ArrayDeque<HapticPacket> pendingHaptics = new ArrayDeque<>(HAPTIC_POOL_SIZE);
+    private final ArrayDeque<HapticPacket> freeHaptics = new ArrayDeque<>(HAPTIC_POOL_SIZE);
+    private boolean hapticDrainPosted;
+    private final Runnable drainHapticsRunnable = this::drainHapticsOnHandler;
+
     private static final class Pending {
         final BluetoothGattCharacteristic ch;
         final BluetoothGattDescriptor descriptor;
@@ -237,6 +249,9 @@ public class SteamControllerBleDriver extends AbstractSteamController2026Driver 
         } else {
             this.handlerThread = null;
             this.handler = null;
+        }
+        for (int i = 0; i < HAPTIC_POOL_SIZE; i++) {
+            freeHaptics.add(new HapticPacket());
         }
     }
 
@@ -502,13 +517,18 @@ public class SteamControllerBleDriver extends AbstractSteamController2026Driver 
             handler.removeCallbacks(batteryRead);
             handler.removeCallbacks(attributeQuery);
         }
-        if (g != null && localDisableOnly != null) {
-            for (BluetoothGattCharacteristic ch : localDisableOnly) {
-                try {
-                    g.setCharacteristicNotification(ch, false);
-                } catch (SecurityException | IllegalStateException ignored) {
+        synchronized (hapticLock) {
+            hapticDrainPosted = false;
+            while (!pendingHaptics.isEmpty()) {
+                HapticPacket p = pendingHaptics.pollFirst();
+                if (freeHaptics.size() < HAPTIC_POOL_SIZE) {
+                    freeHaptics.addLast(p);
                 }
             }
+        }
+        if (wasAnnounced) {
+            releaseTouches();
+            notifyDeviceRemoved();
         }
         if (restore) {
             synchronized (this) {
@@ -519,13 +539,35 @@ public class SteamControllerBleDriver extends AbstractSteamController2026Driver 
             if (handler != null) {
                 handler.postDelayed(closeLink, CLOSE_FALLBACK_MS);
             }
-            flushWrites();
-        } else {
-            closeLink.run();
         }
-        if (wasAnnounced) {
-            releaseTouches();
-            notifyDeviceRemoved();
+        final BluetoothGatt targetGatt = g;
+        final List<BluetoothGattCharacteristic> disableOnly = localDisableOnly;
+        final boolean doRestore = restore;
+        Runnable teardownIo = () -> {
+            if (targetGatt != null && disableOnly != null) {
+                boolean activeGatt;
+                synchronized (SteamControllerBleDriver.this) {
+                    activeGatt = gatt == targetGatt;
+                }
+                if (activeGatt) {
+                    for (BluetoothGattCharacteristic ch : disableOnly) {
+                        try {
+                            targetGatt.setCharacteristicNotification(ch, false);
+                        } catch (SecurityException | IllegalStateException ignored) {
+                        }
+                    }
+                }
+            }
+            if (doRestore) {
+                flushWrites();
+            } else {
+                closeLink.run();
+            }
+        };
+        if (handler != null && Looper.myLooper() != handler.getLooper()) {
+            handler.post(teardownIo);
+        } else {
+            teardownIo.run();
         }
     }
 
@@ -1657,6 +1699,15 @@ public class SteamControllerBleDriver extends AbstractSteamController2026Driver 
             announced = false;
             linkReady = false;
         }
+        synchronized (hapticLock) {
+            hapticDrainPosted = false;
+            while (!pendingHaptics.isEmpty()) {
+                HapticPacket p = pendingHaptics.pollFirst();
+                if (freeHaptics.size() < HAPTIC_POOL_SIZE) {
+                    freeHaptics.addLast(p);
+                }
+            }
+        }
         if (wasAnnounced) {
             releaseTouches();
             notifyDeviceRemoved();
@@ -1966,14 +2017,60 @@ public class SteamControllerBleDriver extends AbstractSteamController2026Driver 
             return;
         }
         int expected = SteamController2026Driver.hapticReportSize(report[0]);
-        if (expected == 0 || report.length != expected) {
+        if (expected == 0 || report.length != expected || report.length > SteamController2026Driver.FEATURE_REPORT_SIZE) {
             return;
         }
-        final byte[] copy = report.clone();
         steamHapticActive = true;
-        handler.post(() -> {
-            if (stopped || gatt == null || writeChar == null) {
+        boolean shouldPost = false;
+        synchronized (hapticLock) {
+            if (stopped) {
                 return;
+            }
+            HapticPacket slot = pendingHaptics.size() >= MAX_PENDING_WRITES
+                    ? pendingHaptics.pollFirst()
+                    : freeHaptics.pollFirst();
+            if (slot == null) {
+                slot = new HapticPacket();
+            }
+            System.arraycopy(report, 0, slot.data, 0, report.length);
+            slot.len = report.length;
+            pendingHaptics.addLast(slot);
+            if (!hapticDrainPosted) {
+                hapticDrainPosted = true;
+                shouldPost = true;
+            }
+        }
+        if (shouldPost) {
+            handler.post(drainHapticsRunnable);
+        }
+    }
+
+    private void drainHapticsOnHandler() {
+        while (true) {
+            byte[] copy = null;
+            synchronized (hapticLock) {
+                if (stopped) {
+                    hapticDrainPosted = false;
+                    while (!pendingHaptics.isEmpty()) {
+                        HapticPacket p = pendingHaptics.pollFirst();
+                        if (freeHaptics.size() < HAPTIC_POOL_SIZE) {
+                            freeHaptics.addLast(p);
+                        }
+                    }
+                    return;
+                }
+                HapticPacket next = pendingHaptics.pollFirst();
+                if (next == null) {
+                    hapticDrainPosted = false;
+                    return;
+                }
+                copy = Arrays.copyOf(next.data, next.len);
+                if (freeHaptics.size() < HAPTIC_POOL_SIZE) {
+                    freeHaptics.addLast(next);
+                }
+            }
+            if (stopped || gatt == null || writeChar == null) {
+                continue;
             }
             if (copy[0] == SteamController2026Driver.HAPTIC_RUMBLE_ID) {
                 handler.removeCallbacks(rumbleRefresh);
@@ -1985,10 +2082,10 @@ public class SteamControllerBleDriver extends AbstractSteamController2026Driver 
                     rumbleDeadlineMs = SystemClock.uptimeMillis() + RUMBLE_HOLD_MS;
                     rumbleRefresh.run();
                 }
-                return;
+                continue;
             }
             enqueueOutput(copy);
-        });
+        }
     }
 
     @Override

@@ -156,7 +156,7 @@ impl PocState {
             for &offset in params
                 .offset_for_ref_frame
                 .iter()
-                .take(in_cycle.max(0) as usize)
+                .take((in_cycle.max(0) as usize) + 1)
             {
                 expected += offset;
             }
@@ -489,23 +489,23 @@ mod tests {
     fn type1_accumulates_the_offset_cycle() {
         let mut params = params(1);
         params.num_ref_frames_in_pic_order_cnt_cycle = 2;
-        params.offset_for_ref_frame = vec![2, 2];
-        params.expected_delta_per_pic_order_cnt_cycle = 4;
+        params.offset_for_ref_frame = vec![2, 4];
+        params.expected_delta_per_pic_order_cnt_cycle = 6;
         let mut state = PocState::new();
         // IDR at frame_num 0: abs_frame_num 0, delta0 0.
         assert_eq!(state.compute(&params, input(0, 0, true, true)).picture, 0);
-        // abs 1: cycle 0, in-cycle 0 -> expected 0, plus delta0.
+        // abs 1: cycle 0, in_cycle 0 -> expected = offset[0] (2), plus delta0 (2).
         let mut second = input(1, 0, false, true);
         second.delta_pic_order_cnt0 = 2;
-        assert_eq!(state.compute(&params, second).picture, 2);
-        // abs 2: cycle 0, in-cycle 1 -> +offset[0] = 2, plus delta0 2.
+        assert_eq!(state.compute(&params, second).picture, 4);
+        // abs 2: cycle 0, in_cycle 1 -> expected = offset[0]+offset[1] (6), plus delta0 (2).
         let mut third = input(2, 0, false, true);
         third.delta_pic_order_cnt0 = 2;
-        assert_eq!(state.compute(&params, third).picture, 4);
-        // abs 3: cycle 1, in-cycle 0 -> +4 (full cycle), plus delta0 2.
+        assert_eq!(state.compute(&params, third).picture, 8);
+        // abs 3: cycle 1, in_cycle 0 -> expected = full cycle (6) + offset[0] (2), plus delta0 (2).
         let mut fourth = input(3, 0, false, true);
         fourth.delta_pic_order_cnt0 = 2;
-        assert_eq!(state.compute(&params, fourth).picture, 6);
+        assert_eq!(state.compute(&params, fourth).picture, 10);
     }
 
     #[test]

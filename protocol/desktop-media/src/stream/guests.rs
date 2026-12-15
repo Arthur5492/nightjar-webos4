@@ -20,6 +20,8 @@ use super::Streaming;
 
 /// How often a device that doesn't manage the guests looks again: it may become the device playing.
 const IDLE_POLL: Duration = Duration::from_secs(10);
+/// Upper bound for exponential backoff after transient errors.
+const MAX_ERROR_POLL: Duration = Duration::from_secs(60);
 
 /// What came back from the PC.
 pub enum GuestsAnswer {
@@ -59,6 +61,7 @@ pub struct Guests {
     /// control).
     may_invite: bool,
     invite: Invite,
+    error_streak: u32,
 }
 
 impl Guests {
@@ -98,6 +101,7 @@ impl Guests {
             }
             GuestsAnswer::Read(Ok(read)) | GuestsAnswer::Changed(Ok(read)) => {
                 self.offered = Some(true);
+                self.error_streak = 0;
                 self.next = Some(now + poll_after(Some(&read)));
                 if let Some(name) = announcements(&read, &mut self.announced).into_iter().next() {
                     self.prompt.get_or_insert(name);
@@ -116,7 +120,8 @@ impl Guests {
             }
             GuestsAnswer::Read(Err(error)) => {
                 eprintln!("nightjar: guests not read: {error}");
-                self.next = Some(now + poll_after(self.read.as_ref()));
+                self.error_streak = self.error_streak.saturating_add(1);
+                self.next = Some(now + error_backoff(poll_after(self.read.as_ref()), self.error_streak));
                 Vec::new()
             }
             GuestsAnswer::Changed(Err(error)) => {
@@ -164,6 +169,21 @@ fn poll_after(read: Option<&SessionGuests>) -> Duration {
     if read.is_some_and(|r| r.manage) { Duration::from_millis(GUESTS_POLL_MS) } else { IDLE_POLL }
 }
 
+/// Exponentially backs off transient read failures (capped at [`MAX_ERROR_POLL`]).
+fn error_backoff(base: Duration, streak: u32) -> Duration {
+    let shift = streak.saturating_sub(1).min(5);
+    base.saturating_mul(1u32 << shift).min(MAX_ERROR_POLL)
+}
+
+/// Whether a guest endpoint error indicates permanent lack of support (e.g. HTTP 404).
+fn is_permanent_guests_error(err: &nightjar_core::http::Error) -> bool {
+    use nightjar_core::http::Error;
+    matches!(
+        err,
+        Error::NotFound(_) | Error::Status { code: 404, .. } | Error::Api { status: 404, .. }
+    )
+}
+
 /// The names of the join requests not announced yet; only the device that answers them sees them.
 fn announcements(read: &SessionGuests, announced: &mut Vec<u32>) -> Vec<String> {
     let new: Vec<_> = read.new_requests(announced).map(|r| (r.id, r.name.clone())).collect();
@@ -202,11 +222,14 @@ impl Streaming {
         if let Err(error) = std::thread::Builder::new().name("guests-poll".into()).spawn(move || {
             if offered.is_none() {
                 match client.native_capabilities_with_files() {
-                    Ok(caps) if !caps.offers_session_guests() && !caps.offers_guest_invites() => {
-                        return shared.notify(Notice::Guests(GuestsAnswer::NotOffered));
-                    }
                     Ok(caps) => {
-                        shared.notify(Notice::Guests(GuestsAnswer::MayInvite(caps.may_invite())))
+                        shared.notify(Notice::Guests(GuestsAnswer::MayInvite(caps.may_invite())));
+                        if !caps.offers_session_guests() {
+                            return shared.notify(Notice::Guests(GuestsAnswer::NotOffered));
+                        }
+                    }
+                    Err(e) if is_permanent_guests_error(&e) => {
+                        return shared.notify(Notice::Guests(GuestsAnswer::NotOffered));
                     }
                     Err(e) => {
                         return shared
@@ -214,7 +237,12 @@ impl Streaming {
                     }
                 }
             }
-            shared.notify(Notice::Guests(GuestsAnswer::Read(client.session_guests().map_err(|e| e.to_string()))));
+            let answer = match client.session_guests() {
+                Ok(guests) => GuestsAnswer::Read(Ok(guests)),
+                Err(e) if is_permanent_guests_error(&e) => GuestsAnswer::NotOffered,
+                Err(e) => GuestsAnswer::Read(Err(e.to_string())),
+            };
+            shared.notify(Notice::Guests(answer));
         }) {
             self.guests.busy = false;
             eprintln!("nightjar: could not poll guests: {error}");
@@ -354,5 +382,35 @@ mod tests {
         let mut guests = Guests::default();
         let toasts = guests.answered(GuestsAnswer::Changed(Err("gone".into())), Instant::now());
         assert_eq!(toasts, ["Could not change the guests: gone"]);
+    }
+
+    #[test]
+    fn invites_without_session_guests_stop_polling_and_transient_errors_back_off() {
+        // Invites-only host: MayInvite arrives, followed by NotOffered, stopping future polls.
+        let now = Instant::now();
+        let mut guests = Guests::default();
+        assert!(guests.due(now));
+        guests.answered(GuestsAnswer::MayInvite(true), now);
+        assert!(guests.may_invite());
+        guests.answered(GuestsAnswer::NotOffered, now);
+        assert!(!guests.due(now + MAX_ERROR_POLL * 10));
+
+        // Transient errors back off exponentially and reset cleanly on recovery.
+        let mut transient = Guests::default();
+        transient.answered(GuestsAnswer::Read(Err("timeout".into())), now);
+        assert!(!transient.due(now + IDLE_POLL - Duration::from_millis(1)));
+        assert!(transient.due(now + IDLE_POLL));
+        transient.answered(GuestsAnswer::Read(Err("timeout".into())), now);
+        assert!(!transient.due(now + IDLE_POLL));
+        assert!(transient.due(now + IDLE_POLL * 2));
+        transient.answered(GuestsAnswer::Read(Err("timeout".into())), now);
+        assert!(transient.due(now + IDLE_POLL * 4));
+        transient.answered(GuestsAnswer::Read(Ok(read(true, &[]))), now);
+        assert!(transient.due(now + Duration::from_millis(GUESTS_POLL_MS)));
+
+        // Permanent 404 classifies as unsupported without repeated HTTP retries.
+        assert!(is_permanent_guests_error(&nightjar_core::http::Error::NotFound("/api/native/v1/session/guests".into())));
+        assert!(is_permanent_guests_error(&nightjar_core::http::Error::Status { code: 404, message: "Not Found".into() }));
+        assert!(!is_permanent_guests_error(&nightjar_core::http::Error::Status { code: 503, message: "Busy".into() }));
     }
 }

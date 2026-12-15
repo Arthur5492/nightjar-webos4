@@ -148,12 +148,18 @@ impl HostRecord {
     }
 
     pub fn app_settings(&self, uuid: &str, id: i32) -> Option<&Overrides> {
+        if uuid.is_empty() && id <= 0 {
+            return None;
+        }
         self.app_settings.get(&app_key(uuid, id))
     }
 
     pub fn save_app_settings(&mut self, uuid: &str, id: i32, settings: Overrides) {
-        let mut keys = vec![app_key(uuid, id)];
+        let mut keys = Vec::new();
         if !uuid.is_empty() {
+            keys.push(app_key(uuid, id));
+        }
+        if id > 0 {
             keys.push(app_key("", id));
         }
         for key in keys {

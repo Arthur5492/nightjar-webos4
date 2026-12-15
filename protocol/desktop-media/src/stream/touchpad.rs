@@ -131,6 +131,8 @@ type Source = trackpad::Trackpad;
 pub struct Touchpad {
     pub tracker: Tracker,
     transport: Option<Transport>,
+    #[cfg(target_os = "linux")]
+    pending_transport: Option<Transport>,
     started: bool,
     #[cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "ios"))]
     source: Option<Source>,
@@ -151,10 +153,17 @@ impl super::Streaming {
                     None => eprintln!("nightjar: touchpad gestures stay a mouse: the PC takes no touchpad contacts"),
                     Some(transport) => match Source::install(window) {
                         Ok(source) => {
-                            eprintln!("nightjar: touchpad contacts go to the PC ({transport:?} packets)");
-                            self.touchpad.transport = Some(transport);
                             self.touchpad.source = Some(source);
-                            self.direct_motion.touchpad_contacts();
+                            #[cfg(target_os = "linux")]
+                            {
+                                self.touchpad.pending_transport = Some(transport);
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                eprintln!("nightjar: touchpad contacts go to the PC ({transport:?} packets)");
+                                self.touchpad.transport = Some(transport);
+                                self.direct_motion.touchpad_contacts();
+                            }
                         }
                         Err(e) => {
                             eprintln!("nightjar: touchpad gestures stay a mouse: {e}");
@@ -163,14 +172,37 @@ impl super::Streaming {
                     },
                 }
             }
-            let (Some(transport), Some(source)) = (self.touchpad.transport, self.touchpad.source.as_mut()) else { return };
+            let Some(source) = self.touchpad.source.as_mut() else { return };
             #[cfg(target_os = "linux")]
-            let denied_notice = source.take_denied_notice();
-            let events = source.take();
+            let (events, denied_notice) = {
+                let taken = source.take();
+                if let Some(outcome) = taken.scan_outcome {
+                    match outcome {
+                        Ok(()) => {
+                            if let Some(transport) = self.touchpad.pending_transport.take() {
+                                eprintln!("nightjar: touchpad contacts go to the PC ({transport:?} packets)");
+                                self.touchpad.transport = Some(transport);
+                                self.direct_motion.touchpad_contacts();
+                            }
+                        }
+                        Err(e) => {
+                            self.touchpad.pending_transport = None;
+                            self.touchpad.source = None;
+                            eprintln!("nightjar: touchpad gestures stay a mouse: {e}");
+                            self.show_toast(crate::strings::trf("The touchpad stays a mouse: {}", &[&e]));
+                            return;
+                        }
+                    }
+                }
+                (taken.events, taken.denied_notice)
+            };
             #[cfg(target_os = "linux")]
             if let Some(copy) = denied_notice {
                 self.show_toast(crate::strings::tr(copy));
             }
+            #[cfg(not(target_os = "linux"))]
+            let events = source.take();
+            let Some(transport) = self.touchpad.transport else { return };
             let live = self.captured && self.focused && !self.absolute;
             let now = Instant::now();
             let tracker = &mut self.touchpad.tracker;
@@ -277,7 +309,7 @@ mod raw {
     //! Raw Input from the touchpad's HID digitizer collection, read in SDL's message hook.
 
     use std::cell::RefCell;
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::HashMap;
 
     use sdl3_sys::everything::*;
     use windows::Win32::Devices::HumanInterfaceDevice::*;
@@ -313,6 +345,9 @@ mod raw {
         /// Failures too, so a device that is not a touchpad is not queried on every report.
         devices: HashMap<usize, Option<Device>>,
         events: Vec<Event>,
+        raw_buf: Vec<u64>,
+        report_buf: Vec<u8>,
+        partials: Vec<(u16, Partial)>,
     }
 
     pub struct RawTouchpad {
@@ -336,7 +371,14 @@ mod raw {
             // SAFETY: a plain registration for this window.
             unsafe { RegisterRawInputDevices(&[device_spec(RIDEV_DEVNOTIFY, hwnd)], size_of::<RAWINPUTDEVICE>() as u32) }
                 .map_err(|e| format!("touchpad Raw Input registration failed: {e}"))?;
-            let hook = Box::new(RefCell::new(Hook { hwnd, devices: HashMap::new(), events: Vec::new() }));
+            let hook = Box::new(RefCell::new(Hook {
+                hwnd,
+                devices: HashMap::new(),
+                events: Vec::new(),
+                raw_buf: Vec::new(),
+                report_buf: Vec::new(),
+                partials: Vec::new(),
+            }));
             // SAFETY: the box outlives the hook, which Drop removes first.
             unsafe { SDL_SetWindowsMessageHook(Some(message_hook), &*hook as *const RefCell<Hook> as *mut _) };
             Ok(RawTouchpad { hook })
@@ -469,9 +511,17 @@ mod raw {
         pressure: Option<f32>,
     }
 
-    fn parse(device: &Device, report: &mut [u8]) -> Option<Report> {
+    fn partial_mut(partials: &mut Vec<(u16, Partial)>, collection: u16) -> &mut Partial {
+        if let Some(index) = partials.iter().position(|(k, _)| *k == collection) {
+            return &mut partials[index].1;
+        }
+        partials.push((collection, Partial::default()));
+        &mut partials.last_mut().expect("pushed above").1
+    }
+
+    fn parse(device: &Device, report: &mut [u8], partials: &mut Vec<(u16, Partial)>) -> Option<Report> {
         let mut parsed = Report::default();
-        let mut partials: BTreeMap<u16, Partial> = BTreeMap::new();
+        partials.clear();
         let mut any = false;
         let report_id = report.first().copied();
         for cap in &device.buttons {
@@ -497,10 +547,10 @@ mod raw {
                 parsed.button = Some(pressed(USAGE_BUTTON_1));
             }
             if is_tip {
-                partials.entry(cap.LinkCollection).or_default().tip = Some(pressed(HID_USAGE_DIGITIZER_TIP_SWITCH));
+                partial_mut(partials, cap.LinkCollection).tip = Some(pressed(HID_USAGE_DIGITIZER_TIP_SWITCH));
             }
             if is_confidence {
-                partials.entry(cap.LinkCollection).or_default().confidence = Some(pressed(USAGE_CONFIDENCE));
+                partial_mut(partials, cap.LinkCollection).confidence = Some(pressed(USAGE_CONFIDENCE));
             }
         }
         for cap in &device.values {
@@ -525,14 +575,15 @@ mod raw {
                 match (cap.UsagePage, usage) {
                     (HID_USAGE_PAGE_DIGITIZER, USAGE_CONTACT_COUNT) => parsed.contact_count = Some(value),
                     (HID_USAGE_PAGE_DIGITIZER, USAGE_SCAN_TIME) => parsed.scan_time = Some(value),
-                    (HID_USAGE_PAGE_DIGITIZER, USAGE_CONTACT_IDENTIFIER) => partials.entry(cap.LinkCollection).or_default().id = Some(value),
-                    (HID_USAGE_PAGE_DIGITIZER, _) => partials.entry(cap.LinkCollection).or_default().pressure = Some(unit),
-                    (_, HID_USAGE_GENERIC_X) => partials.entry(cap.LinkCollection).or_default().x = Some(unit),
-                    _ => partials.entry(cap.LinkCollection).or_default().y = Some(unit),
+                    (HID_USAGE_PAGE_DIGITIZER, USAGE_CONTACT_IDENTIFIER) => partial_mut(partials, cap.LinkCollection).id = Some(value),
+                    (HID_USAGE_PAGE_DIGITIZER, _) => partial_mut(partials, cap.LinkCollection).pressure = Some(unit),
+                    (_, HID_USAGE_GENERIC_X) => partial_mut(partials, cap.LinkCollection).x = Some(unit),
+                    _ => partial_mut(partials, cap.LinkCollection).y = Some(unit),
                 }
             }
         }
-        for p in partials.into_values() {
+        partials.sort_unstable_by_key(|(collection, _)| *collection);
+        for (_, p) in &*partials {
             let (Some(pointer_id), Some(x), Some(y)) = (p.id, p.x, p.y) else { continue };
             // A contact without tip or confidence still counts towards the frame, so it is
             // sent lifted.
@@ -561,9 +612,12 @@ mod raw {
                 if GetRawInputData(input, RID_INPUT, None, &mut size, header_size) != 0 || size == 0 {
                     return;
                 }
-                let mut data = vec![0u64; (size as usize).div_ceil(8)];
+                let words = (size as usize).div_ceil(8);
+                if self.raw_buf.len() < words {
+                    self.raw_buf.resize(words, 0);
+                }
                 let mut copied_size = size;
-                let copied = GetRawInputData(input, RID_INPUT, Some(data.as_mut_ptr().cast()), &mut copied_size, header_size);
+                let copied = GetRawInputData(input, RID_INPUT, Some(self.raw_buf.as_mut_ptr().cast()), &mut copied_size, header_size);
                 if copied == u32::MAX || copied != copied_size {
                     return;
                 }
@@ -571,15 +625,16 @@ mod raw {
                 if (copied as usize) < offset {
                     return;
                 }
-                let raw = &*(data.as_ptr() as *const RAWINPUT);
+                let raw = &*(self.raw_buf.as_ptr() as *const RAWINPUT);
                 let (report_size, count) = (raw.data.hid.dwSizeHid as usize, raw.data.hid.dwCount as usize);
                 if raw.header.dwType != RIM_TYPEHID.0 || report_size == 0 || count == 0 || count > (copied as usize - offset) / report_size {
                     return;
                 }
-                let bytes = std::slice::from_raw_parts(data.as_ptr().cast::<u8>().add(offset), report_size * count);
+                let bytes = std::slice::from_raw_parts(self.raw_buf.as_ptr().cast::<u8>().add(offset), report_size * count);
                 for chunk in bytes.chunks_exact(report_size) {
-                    let mut report = chunk.to_vec();
-                    let Some(parsed) = parse(device, &mut report) else { continue };
+                    self.report_buf.clear();
+                    self.report_buf.extend_from_slice(chunk);
+                    let Some(parsed) = parse(device, &mut self.report_buf, &mut self.partials) else { continue };
                     if let Some((contacts, button)) = device.assembler.consume(parsed) {
                         self.events.push(Event::Frame(Frame { device: key, contacts, button, width_mm: device.width_mm, height_mm: device.height_mm }));
                     }

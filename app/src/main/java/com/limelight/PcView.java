@@ -402,6 +402,14 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
     public void onDestroy() {
         super.onDestroy();
 
+        if (pcMenu != null) {
+            if (pcMenu.isShowing()) pcMenu.dismiss();
+            pcMenu = null;
+        }
+        if (addPcSheet != null) {
+            if (addPcSheet.isShowing()) addPcSheet.dismiss();
+            addPcSheet = null;
+        }
         viewChrome.onDestroy();
         hostActions.destroy();
         shortcutPublisher.shutdownNow();
@@ -601,7 +609,8 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
         }
         if (details.state == ComputerDetails.State.ONLINE) {
             existingEntry.wakeSentAt = 0;
-            com.limelight.update.HostUpdateChecker.check(this, details.caps, pcGridAdapter::notifyDataSetChanged);
+            com.limelight.update.HostUpdateChecker.check(this, details.caps,
+                    view -> { if (view.pcGridAdapter != null) view.pcGridAdapter.notifyDataSetChanged(); });
         }
         viewActions.findRunningGame(existingEntry);
         // The first saved app list of a PC without the native API makes Home available.

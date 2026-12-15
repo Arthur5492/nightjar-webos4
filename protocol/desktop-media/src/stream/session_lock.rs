@@ -10,7 +10,7 @@
 //! the main queue, so delivery needs the main run loop to pump — device-verify that.
 
 #[cfg(target_os = "linux")]
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -35,14 +35,47 @@ extern "C" fn on_lock_notification(locked: i32) {
     set_locked(locked != 0);
 }
 
+/// Synchronization state shared between [`SessionLock`] and the Linux logind poller thread.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LockControl {
+    stop: bool,
+    finished: bool,
+    in_dbus_call: bool,
+}
+
+#[cfg(target_os = "linux")]
+type LockSync = (Mutex<LockControl>, Condvar);
+
+/// Marks an in-flight synchronous D-Bus call while active so [`SessionLock::drop`] can detach
+/// immediately without stalling the UI thread.
+#[cfg(target_os = "linux")]
+struct DbusCallGuard<'a>(&'a LockSync);
+
+#[cfg(target_os = "linux")]
+impl<'a> DbusCallGuard<'a> {
+    fn enter(sync: &'a LockSync) -> Self {
+        {
+            sync.0.lock().unwrap_or_else(PoisonError::into_inner).in_dbus_call = true;
+        }
+        sync.1.notify_all();
+        Self(sync)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DbusCallGuard<'_> {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner).in_dbus_call = false;
+    }
+}
+
 /// Handle keeping the observers/poller alive; dropping it stops them.
 pub struct SessionLock {
     #[cfg(target_os = "macos")]
     installed: bool,
     #[cfg(target_os = "linux")]
-    stop: Arc<AtomicBool>,
-    #[cfg(target_os = "linux")]
-    finished: Arc<AtomicBool>,
+    sync: Arc<LockSync>,
     #[cfg(target_os = "linux")]
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -62,22 +95,18 @@ impl SessionLock {
         }
         #[cfg(target_os = "linux")]
         {
-            let stop = Arc::new(AtomicBool::new(false));
-            let finished = Arc::new(AtomicBool::new(false));
-            let thread_stop = stop.clone();
-            let thread_finished = finished.clone();
+            let sync = Arc::new((Mutex::new(LockControl::default()), Condvar::new()));
+            let thread_sync = sync.clone();
             let thread = std::thread::Builder::new()
                 .name("nightjar-session-lock".into())
                 .spawn(move || {
-                    poll_logind_locked(&thread_stop);
-                    thread_finished.store(true, Ordering::Release);
+                    poll_logind_locked(&thread_sync);
+                    let mut guard = thread_sync.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.finished = true;
+                    thread_sync.1.notify_all();
                 })
                 .ok();
-            Self {
-                stop,
-                finished,
-                thread,
-            }
+            Self { sync, thread }
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -94,16 +123,23 @@ impl Drop for SessionLock {
         }
         #[cfg(target_os = "linux")]
         {
-            self.stop.store(true, Ordering::Release);
+            let in_dbus_call = {
+                let mut guard = self.sync.0.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.stop = true;
+                self.sync.1.notify_all();
+                guard.in_dbus_call && !guard.finished
+            };
             if let Some(thread) = self.thread.take() {
-                // Stop is only checked between polls, and one in-flight D-Bus call can
-                // take up to its 5 s method timeout, so an unbounded join here (this
-                // handle is replaced on the UI thread at stream attach) could hitch it
-                // for seconds. Give the poller a short deadline to notice stop and
-                // finish; past it, detach it (it exits after its in-flight call) and say so.
-                if !join_with_timeout(thread, &self.finished, std::time::Duration::from_secs(2)) {
+                if in_dbus_call {
+                    // A synchronous zbus call is currently in flight (up to its 5 s method
+                    // timeout): detach the poller thread immediately instead of stalling the UI
+                    // thread; it will see `stop` and exit as soon as the call finishes.
+                    return;
+                }
+                // Normal case: poller is sleeping on the Condvar and wakes in microseconds.
+                if !join_with_timeout(thread, &self.sync, std::time::Duration::from_millis(200)) {
                     eprintln!(
-                        "nightjar: session lock: poller did not stop within 2 s; \
+                        "nightjar: session lock: poller did not stop promptly; \
                          detaching it (it exits after its in-flight logind call)"
                     );
                 }
@@ -112,22 +148,30 @@ impl Drop for SessionLock {
     }
 }
 
-/// Sleeps for `duration` in short slices so `stop` is noticed promptly instead of only
-/// after the whole sleep. Returns true when stopped (or the deadline passed while stopped).
 #[cfg(target_os = "linux")]
-fn sleep_unless_stopped(stop: &AtomicBool, duration: std::time::Duration) -> bool {
+fn is_stopped(sync: &LockSync) -> bool {
+    sync.0.lock().unwrap_or_else(PoisonError::into_inner).stop
+}
+
+/// Sleeps for `duration` on `sync`'s Condvar so `stop` wakes the poller in microseconds
+/// instead of polling on fixed sleep slices. Returns true when stopped.
+#[cfg(target_os = "linux")]
+fn sleep_unless_stopped(sync: &LockSync, duration: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + duration;
+    let (lock, wake) = sync;
+    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
-        if stop.load(Ordering::Acquire) {
+        if guard.stop {
             return true;
         }
         let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-            return stop.load(Ordering::Acquire);
+            return guard.stop;
         };
         if remaining.is_zero() {
             return false;
         }
-        std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
+        let (next, _) = wake.wait_timeout(guard, remaining).unwrap_or_else(PoisonError::into_inner);
+        guard = next;
     }
 }
 
@@ -135,37 +179,40 @@ fn sleep_unless_stopped(stop: &AtomicBool, duration: std::time::Duration) -> boo
 /// stopped), then doubles it up to 5 s. Returns true when stopped. A successful poll
 /// resets the backoff to 1 s.
 #[cfg(target_os = "linux")]
-fn rebuild_backoff_sleep(stop: &AtomicBool, backoff: &mut std::time::Duration) -> bool {
-    let stopped = sleep_unless_stopped(stop, *backoff);
+fn rebuild_backoff_sleep(sync: &LockSync, backoff: &mut std::time::Duration) -> bool {
+    let stopped = sleep_unless_stopped(sync, *backoff);
     *backoff = (*backoff * 2).min(std::time::Duration::from_secs(5));
     stopped
 }
 
-/// Joins `thread` once `finished` is set, waiting at most `timeout`. Returns false (with
-/// the handle dropped, which detaches the thread) when the deadline passes first.
+/// Joins `thread` once `finished` is signaled via `sync`, waiting at most `timeout` without
+/// polling. Detaches immediately if `in_dbus_call` is observed or the deadline passes.
 #[cfg(target_os = "linux")]
 fn join_with_timeout(
     thread: std::thread::JoinHandle<()>,
-    finished: &AtomicBool,
+    sync: &LockSync,
     timeout: std::time::Duration,
 ) -> bool {
     let deadline = std::time::Instant::now() + timeout;
-    let mut thread = Some(thread);
+    let (lock, wake) = sync;
+    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
-        if finished.load(Ordering::Acquire) {
-            let _ = thread
-                .take()
-                .expect("join handle until joined or timed out")
-                .join();
+        if guard.finished {
+            drop(guard);
+            let _ = thread.join();
             return true;
         }
-        if deadline
-            .checked_duration_since(std::time::Instant::now())
-            .is_none()
-        {
+        if guard.in_dbus_call {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let (next, _) = wake.wait_timeout(guard, remaining).unwrap_or_else(PoisonError::into_inner);
+        guard = next;
     }
 }
 
@@ -190,20 +237,23 @@ fn first_generation_failed(consecutive: &mut u32) -> bool {
 /// after an error. `PrepareForSleep` is not subscribed: `LockedHint` covers locking, and
 /// sleep itself pauses the stream's threads.
 #[cfg(target_os = "linux")]
-fn poll_logind_locked(stop: &AtomicBool) {
+fn poll_logind_locked(sync: &LockSync) {
     use zbus::blocking::{Proxy, connection::Builder};
     let pid = std::process::id();
     let mut session_path: Option<String> = None;
     let mut first_gen_failures: u32 = 0;
     let mut backoff = std::time::Duration::from_secs(1);
-    'generations: while !stop.load(Ordering::Acquire) {
+    'generations: while !is_stopped(sync) {
         // One connection generation: built here, then reused for every poll until an
         // error ends the generation (the old code built a fresh system-bus connection
         // every second).
-        let connection = match Builder::system()
-            .map(|builder| builder.method_timeout(std::time::Duration::from_secs(5)))
-            .and_then(|builder| builder.build())
-        {
+        let connection = {
+            let _busy = DbusCallGuard::enter(sync);
+            Builder::system()
+                .map(|builder| builder.method_timeout(std::time::Duration::from_secs(5)))
+                .and_then(|builder| builder.build())
+        };
+        let connection = match connection {
             Ok(connection) => connection,
             Err(error) => {
                 if session_path.is_none()
@@ -213,7 +263,7 @@ fn poll_logind_locked(stop: &AtomicBool) {
                         "nightjar: session lock: building the system-bus connection keeps failing ({error}); lock muting unavailable until it succeeds (still retrying)"
                     );
                 }
-                if rebuild_backoff_sleep(stop, &mut backoff) {
+                if rebuild_backoff_sleep(sync, &mut backoff) {
                     break;
                 }
                 continue;
@@ -223,6 +273,7 @@ fn poll_logind_locked(stop: &AtomicBool) {
             path
         } else {
             let found = (|| -> zbus::Result<String> {
+                let _busy = DbusCallGuard::enter(sync);
                 let manager = Proxy::new(
                     &connection,
                     "org.freedesktop.login1",
@@ -241,7 +292,7 @@ fn poll_logind_locked(stop: &AtomicBool) {
                             "nightjar: session lock: finding this process's logind session (GetSessionByPID) keeps failing ({error}); lock muting unavailable until it succeeds (still retrying)"
                         );
                     }
-                    if rebuild_backoff_sleep(stop, &mut backoff) {
+                    if rebuild_backoff_sleep(sync, &mut backoff) {
                         break 'generations;
                     }
                     continue 'generations;
@@ -250,22 +301,30 @@ fn poll_logind_locked(stop: &AtomicBool) {
             session_path = Some(path.clone());
             path
         };
-        let session = match Proxy::new(
-            &connection,
-            "org.freedesktop.login1",
-            path.as_str(),
-            "org.freedesktop.login1.Session",
-        ) {
+        let session = {
+            let _busy = DbusCallGuard::enter(sync);
+            Proxy::new(
+                &connection,
+                "org.freedesktop.login1",
+                path.as_str(),
+                "org.freedesktop.login1.Session",
+            )
+        };
+        let session = match session {
             Ok(session) => session,
             Err(_) => {
-                if rebuild_backoff_sleep(stop, &mut backoff) {
+                if rebuild_backoff_sleep(sync, &mut backoff) {
                     break;
                 }
                 continue;
             }
         };
-        while !stop.load(Ordering::Acquire) {
-            match session.get_property::<bool>("LockedHint") {
+        while !is_stopped(sync) {
+            let locked = {
+                let _busy = DbusCallGuard::enter(sync);
+                session.get_property::<bool>("LockedHint")
+            };
+            match locked {
                 Ok(locked) => {
                     set_locked(locked);
                     first_gen_failures = 0;
@@ -274,14 +333,14 @@ fn poll_logind_locked(stop: &AtomicBool) {
                 // The connection/generation is suspect: end it and rebuild below.
                 Err(_) => break,
             }
-            if sleep_unless_stopped(stop, std::time::Duration::from_secs(1)) {
+            if sleep_unless_stopped(sync, std::time::Duration::from_secs(1)) {
                 break 'generations;
             }
         }
-        if stop.load(Ordering::Acquire) {
+        if is_stopped(sync) {
             break;
         }
-        if rebuild_backoff_sleep(stop, &mut backoff) {
+        if rebuild_backoff_sleep(sync, &mut backoff) {
             break;
         }
     }
@@ -294,22 +353,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn poll_sleep_wakes_promptly_when_stopped() {
-        let stop = Arc::new(AtomicBool::new(false));
+        let sync = Arc::new((Mutex::new(LockControl::default()), Condvar::new()));
         let setter = {
-            let stop = stop.clone();
+            let sync = sync.clone();
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                stop.store(true, Ordering::Release);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                sync.0.lock().unwrap().stop = true;
+                sync.1.notify_all();
             })
         };
         let started = std::time::Instant::now();
         assert!(sleep_unless_stopped(
-            &stop,
+            &sync,
             std::time::Duration::from_secs(30)
         ));
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "sleep must wake on stop, took {:?}",
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "Condvar wait must wake promptly on stop, took {:?}",
             started.elapsed()
         );
         setter.join().unwrap();
@@ -317,21 +377,42 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn bounded_join_waits_for_finish_but_not_past_the_deadline() {
-        // A poller that flags itself finished is joined.
-        let finished = Arc::new(AtomicBool::new(false));
+    fn bounded_join_waits_for_finish_but_detaches_on_deadline_or_in_flight_dbus() {
+        // A poller that flags itself finished is joined immediately via Condvar.
+        let sync = Arc::new((Mutex::new(LockControl::default()), Condvar::new()));
         let thread = {
-            let finished = finished.clone();
-            std::thread::spawn(move || finished.store(true, Ordering::Release))
+            let sync = sync.clone();
+            std::thread::spawn(move || {
+                sync.0.lock().unwrap().finished = true;
+                sync.1.notify_all();
+            })
         };
         assert!(join_with_timeout(
             thread,
-            &finished,
+            &sync,
             std::time::Duration::from_secs(2)
         ));
 
+        // One with an in-flight D-Bus call detaches immediately without waiting for the deadline.
+        let busy_sync = Arc::new((Mutex::new(LockControl::default()), Condvar::new()));
+        busy_sync.0.lock().unwrap().in_dbus_call = true;
+        let in_flight = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let started = std::time::Instant::now();
+        assert!(!join_with_timeout(
+            in_flight,
+            &busy_sync,
+            std::time::Duration::from_secs(2)
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "in-flight D-Bus call must detach immediately, took {:?}",
+            started.elapsed()
+        );
+
         // One that never flags finished is detached at the deadline, not joined forever.
-        let never = Arc::new(AtomicBool::new(false));
+        let never = Arc::new((Mutex::new(LockControl::default()), Condvar::new()));
         let stuck = std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(200));
         });
@@ -342,6 +423,29 @@ mod tests {
             std::time::Duration::from_millis(20)
         ));
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_join_wakes_immediately_when_dbus_call_begins_mid_wait() {
+        let sync = Arc::new((Mutex::new(LockControl::default()), Condvar::new()));
+        let worker_sync = sync.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let _guard = DbusCallGuard::enter(&worker_sync);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let started = std::time::Instant::now();
+        assert!(!join_with_timeout(
+            worker,
+            &sync,
+            std::time::Duration::from_secs(2)
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "DbusCallGuard::enter must wake join_with_timeout immediately, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

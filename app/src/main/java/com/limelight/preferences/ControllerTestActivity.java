@@ -70,7 +70,6 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
     private TextView hint, testButton;
     private View remapButton;
     private final Runnable leave = () -> {
-        backHoldStartMs = 0;
         if (testing) setTesting(false);
         else if (!tuning.cancel()) finish();
     };
@@ -127,30 +126,16 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         }
     };
 
-    private long backHoldStartMs;
+    // Gamepad B / Back already requires a 1-second hold in dispatchKeyEvent; system Back (3-button nav,
+    // Android <14, or predictive-back gestures) exits immediately unless leaving test mode or dead-zone tuning.
     private final androidx.activity.OnBackPressedCallback holdBackCallback =
             new androidx.activity.OnBackPressedCallback(true) {
                 @Override
-                public void handleOnBackStarted(androidx.activity.BackEventCompat backEvent) {
-                    backHoldStartMs = android.os.SystemClock.uptimeMillis();
-                    handler.removeCallbacks(leave);
-                    handler.postDelayed(leave, HOLD_TO_LEAVE_MS);
-                }
-
-                @Override
-                public void handleOnBackCancelled() {
-                    backHoldStartMs = 0L;
-                    handler.removeCallbacks(leave);
-                }
-
-                @Override
                 public void handleOnBackPressed() {
-                    long heldMs = backHoldStartMs == 0L ? 0L : android.os.SystemClock.uptimeMillis() - backHoldStartMs;
-                    backHoldStartMs = 0L;
                     handler.removeCallbacks(leave);
                     if (testing) {
                         setTesting(false);
-                    } else if (!tuning.cancel() && heldMs >= HOLD_TO_LEAVE_MS) {
+                    } else if (!tuning.cancel()) {
                         finish();
                     }
                 }
@@ -230,7 +215,6 @@ public class ControllerTestActivity extends NightjarActivity implements UsbDrive
         resumed = false;
         tuning.cancel();
         setTesting(false);
-        backHoldStartMs = 0L;
         handler.removeCallbacks(leave);
         outputs.pause();
         super.onPause();

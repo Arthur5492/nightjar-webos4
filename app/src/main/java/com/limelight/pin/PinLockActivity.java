@@ -33,6 +33,8 @@ import java.util.Locale;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The PIN pad. One screen for asking (opening the app, starting a stream), for checking the current PIN before a
@@ -162,6 +164,8 @@ public class PinLockActivity extends NightjarActivity {
     private com.limelight.ui.PinSlots dots;
     private final MaterialButton[] keys = new MaterialButton[12];
     private ExecutorService worker;
+    private final AtomicInteger activeStoreTasks = new AtomicInteger();
+    private volatile boolean destroyed;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final DpadEchoFilter echoes = new DpadEchoFilter();
     private final Runnable countdown = this::refreshLockout;
@@ -226,13 +230,24 @@ public class PinLockActivity extends NightjarActivity {
 
     @Override
     protected void onDestroy() {
+        destroyed = true;
         handler.removeCallbacksAndMessages(null);
         Arrays.fill(entry, (byte) 0);
         if (first != null) Arrays.fill(first, (byte) 0);
         first = null;
         PinGate.clearScreen(this);
         if (worker != null) worker.shutdown();
+        if (activeStoreTasks.get() == 0) {
+            closeStore();
+        }
         super.onDestroy();
+    }
+
+    private synchronized void closeStore() {
+        if (store != null) {
+            store.close();
+            store = null;
+        }
     }
 
     // ---- Views ----
@@ -371,11 +386,30 @@ public class PinLockActivity extends NightjarActivity {
         clearEntry();
         busy = true;
         setStatus(getString(R.string.pin_checking), false);
-        executor().execute(() -> {
-            PinStore.Attempt attempt = store.tryPin(pin);
+        activeStoreTasks.incrementAndGet();
+        try {
+            executor().execute(() -> {
+                try {
+                    PinStore s = store;
+                    if (s == null || destroyed) {
+                        return;
+                    }
+                    PinStore.Attempt attempt = s.tryPin(pin);
+                    runOnUiThread(() -> attempted(attempt));
+                } finally {
+                    Arrays.fill(pin, (byte) 0);
+                    if (activeStoreTasks.decrementAndGet() == 0 && destroyed) {
+                        closeStore();
+                    }
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
             Arrays.fill(pin, (byte) 0);
-            runOnUiThread(() -> attempted(attempt));
-        });
+            busy = false;
+            if (activeStoreTasks.decrementAndGet() == 0 && destroyed) {
+                closeStore();
+            }
+        }
     }
 
     private Executor executor() {
@@ -425,31 +459,48 @@ public class PinLockActivity extends NightjarActivity {
         first = null;
         busy = true;
         setStatus(getString(R.string.pin_saving), false);
-        executor().execute(() -> {
-            boolean saved = false;
-            try {
-                store.setPin(chosen);
-                saved = true;
-            } catch (RuntimeException e) {
-                LimeLog.warning("PIN store write failed: " + e.getMessage());
-            } finally {
-                Arrays.fill(chosen, (byte) 0);
-                Arrays.fill(again, (byte) 0);
-            }
-            boolean ok = saved;
-            runOnUiThread(() -> {
-                busy = false;
-                if (isDestroyed()) return;
-                if (!ok) {
-                    setStatus(getString(R.string.pin_save_failed), true);
-                    render();
-                    return;
+        activeStoreTasks.incrementAndGet();
+        try {
+            executor().execute(() -> {
+                boolean saved = false;
+                try {
+                    PinStore s = store;
+                    if (s == null || destroyed) {
+                        return;
+                    }
+                    s.setPin(chosen);
+                    saved = true;
+                } catch (RuntimeException e) {
+                    LimeLog.warning("PIN store write failed: " + e.getMessage());
+                } finally {
+                    Arrays.fill(chosen, (byte) 0);
+                    Arrays.fill(again, (byte) 0);
+                    if (activeStoreTasks.decrementAndGet() == 0 && destroyed) {
+                        closeStore();
+                    }
                 }
-                PinGate.unlockApp();
-                setResult(RESULT_OK);
-                finish();
+                boolean ok = saved;
+                runOnUiThread(() -> {
+                    busy = false;
+                    if (isDestroyed()) return;
+                    if (!ok) {
+                        setStatus(getString(R.string.pin_save_failed), true);
+                        render();
+                        return;
+                    }
+                    PinGate.unlockApp();
+                    setResult(RESULT_OK);
+                    finish();
+                });
             });
-        });
+        } catch (RejectedExecutionException ignored) {
+            Arrays.fill(chosen, (byte) 0);
+            Arrays.fill(again, (byte) 0);
+            busy = false;
+            if (activeStoreTasks.decrementAndGet() == 0 && destroyed) {
+                closeStore();
+            }
+        }
     }
 
     /** Shows the lockout countdown while one is running and keeps the keys off until it ends. */

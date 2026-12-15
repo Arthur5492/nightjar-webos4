@@ -649,7 +649,7 @@ public class AddComputerManually extends NightjarActivity {
             hostInput.setError(getString(R.string.addpc_qr_invalid));
             return true;
         }
-        if (!isLink && parseRawUserInputToUri(hostAddress) == null) {
+        if (!isLink && parseHostInput(hostAddress) == null) {
             hostInput.setError(getString(R.string.add_pc_address_error));
             hostText.requestFocus();
             return true;

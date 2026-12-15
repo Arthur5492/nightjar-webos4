@@ -342,12 +342,86 @@ impl Hosts {
             if self._mdns.is_none() {
                 self._mdns = self.start_discovery();
                 self.discovering = self._mdns.is_some();
+            } else if self.discovering
+                && !MDNS_FOUND.load(std::sync::atomic::Ordering::Acquire)
+                && self.identity.is_some()
+            {
+                let generation =
+                    MDNS_PROBE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                self.mdns_discovery_gen = Some(generation);
+                self.mdns_probe_spawned_gen = Some(generation);
+                self.spawn_unicast_probe(generation);
             }
             self.discovering
         }
     }
 
-    pub(super) fn start_discovery(&self) -> Option<mdns_sd::ServiceDaemon> {
+    pub(super) fn maybe_start_unicast_probe(&mut self) {
+        #[cfg(not(target_os = "ios"))]
+        if let Some(generation) = should_launch_unicast_probe(
+            self.discovering,
+            self._mdns.is_some(),
+            self.identity.is_some(),
+            MDNS_FOUND.load(std::sync::atomic::Ordering::Acquire),
+            self.mdns_discovery_gen,
+            self.mdns_probe_spawned_gen,
+        ) {
+            self.mdns_probe_spawned_gen = Some(generation);
+            self.spawn_unicast_probe(generation);
+        }
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    fn spawn_unicast_probe(&self, generation: u64) {
+        let Some(identity) = self.identity.clone() else {
+            return;
+        };
+        let sender = self.sender.clone();
+        let waker = self.waker.clone();
+        let _ = std::thread::Builder::new()
+            .name("mdns-probe".into())
+            .spawn(move || {
+                std::thread::sleep(MDNS_SETTLE);
+                let stale = || {
+                    MDNS_PROBE_GEN.load(std::sync::atomic::Ordering::Acquire) != generation
+                        || MDNS_FOUND.load(std::sync::atomic::Ordering::Acquire)
+                };
+                if stale() {
+                    return;
+                }
+                for (local, prefix) in probe_subnets() {
+                    if stale() {
+                        return;
+                    }
+                    let candidates =
+                        nightjar_core::hosts::poll::subnet_probe_addresses(local, prefix);
+                    'batches: for batch in candidates.chunks(32) {
+                        if stale() {
+                            return;
+                        }
+                        let found = probe_batch(&identity, batch);
+                        if let Some((ip, name)) = found {
+                            // Only break `'batches` for this subnet; leave global `MDNS_FOUND`
+                            // unset so remaining subnets still finish if multicast is blocked.
+                            if sender
+                                .send(Event::Discovered {
+                                    name,
+                                    addresses: vec![IpAddr::V4(ip)],
+                                    port: 47989,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            waker();
+                            break 'batches;
+                        }
+                    }
+                }
+            });
+    }
+
+    pub(super) fn start_discovery(&mut self) -> Option<mdns_sd::ServiceDaemon> {
         #[cfg(target_os = "ios")]
         {
             let _ = MDNS_SERVICE;
@@ -444,48 +518,13 @@ impl Hosts {
             // subnets once, unicast, for a serverinfo answer (bounded in
             // `subnet_probe_addresses`: /24 or smaller, first success per
             // subnet, batches of 32). Nothing is probed while mDNS works.
-            if let Some(identity) = self.identity.clone() {
-                let _ = std::thread::Builder::new()
-                    .name("mdns-probe".into())
-                    .spawn(move || {
-                        std::thread::sleep(MDNS_SETTLE);
-                        let stale = || {
-                            MDNS_PROBE_GEN.load(std::sync::atomic::Ordering::Acquire)
-                                != generation
-                                || MDNS_FOUND.load(std::sync::atomic::Ordering::Acquire)
-                        };
-                        if stale() {
-                            return;
-                        }
-                        for (local, prefix) in probe_subnets() {
-                            if stale() {
-                                return;
-                            }
-                            let candidates =
-                                nightjar_core::hosts::poll::subnet_probe_addresses(local, prefix);
-                            'batches: for batch in candidates.chunks(32) {
-                                if stale() {
-                                    return;
-                                }
-                                let found = probe_batch(&identity, batch);
-                                if let Some((ip, name)) = found {
-                                    MDNS_FOUND.store(true, std::sync::atomic::Ordering::Release);
-                                    if sender
-                                        .send(Event::Discovered {
-                                            name,
-                                            addresses: vec![IpAddr::V4(ip)],
-                                            port: 47989,
-                                        })
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
-                                    waker();
-                                    break 'batches;
-                                }
-                            }
-                        }
-                    });
+            // If `Hosts::new` runs before `set_identity`, `maybe_start_unicast_probe`
+            // spawns the probe as soon as the identity arrives.
+            self.mdns_discovery_gen = Some(generation);
+            self.mdns_probe_spawned_gen = None;
+            if self.identity.is_some() {
+                self.mdns_probe_spawned_gen = Some(generation);
+                self.spawn_unicast_probe(generation);
             }
             Some(daemon)
         }
@@ -899,6 +938,24 @@ fn probe_subnets() -> Vec<(Ipv4Addr, u8)> {
     subnets
 }
 
+/// Whether `set_identity` should launch the unicast fallback probe for the current discovery
+/// generation.
+#[cfg(not(target_os = "ios"))]
+pub(super) fn should_launch_unicast_probe(
+    discovering: bool,
+    has_daemon: bool,
+    has_identity: bool,
+    mdns_found: bool,
+    discovery_gen: Option<u64>,
+    spawned_gen: Option<u64>,
+) -> Option<u64> {
+    if !discovering || !has_daemon || !has_identity || mdns_found {
+        return None;
+    }
+    let generation = discovery_gen?;
+    (spawned_gen != Some(generation)).then_some(generation)
+}
+
 /// One probe batch: the first address (in batch order) whose serverinfo
 /// answers, with the name it gave. A bare TCP answer is not enough: only a
 /// `/serverinfo` success becomes a candidate, exactly like a poll.
@@ -907,23 +964,35 @@ fn probe_batch(
     identity: &Arc<nightjar_core::http::ClientIdentity>,
     batch: &[Ipv4Addr],
 ) -> Option<(Ipv4Addr, String)> {
-    let mut handles = Vec::with_capacity(batch.len());
-    for &ip in batch {
-        let identity = Arc::clone(identity);
-        let spawned = std::thread::Builder::new()
-            .name("mdns-probe-ip".into())
-            .spawn(move || probe_one(&identity, ip));
-        match spawned {
-            Ok(handle) => handles.push(Some(handle)),
-            Err(_) => handles.push(None),
+    probe_batch_with(batch, |ip| probe_one(identity, ip))
+}
+
+/// Runs `probe` across every address in `batch` on scoped worker threads and joins all workers
+/// before returning the first success in batch order (no detached worker threads on early match).
+#[cfg(not(target_os = "ios"))]
+pub(super) fn probe_batch_with<F>(batch: &[Ipv4Addr], probe: F) -> Option<(Ipv4Addr, String)>
+where
+    F: Fn(Ipv4Addr) -> Option<String> + Sync,
+{
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(batch.len());
+        for &ip in batch {
+            let probe = &probe;
+            let spawned = std::thread::Builder::new()
+                .name("mdns-probe-ip".into())
+                .spawn_scoped(scope, move || probe(ip));
+            handles.push(spawned.ok());
         }
-    }
-    for (handle, &ip) in handles.into_iter().zip(batch.iter()) {
-        if let Some(Ok(Some(name))) = handle.map(|h| h.join()) {
-            return Some((ip, name));
+        let mut first = None;
+        for (handle, &ip) in handles.into_iter().zip(batch.iter()) {
+            if let Some(Ok(Some(name))) = handle.map(std::thread::ScopedJoinHandle::join)
+                && first.is_none()
+            {
+                first = Some((ip, name));
+            }
         }
-    }
-    None
+        first
+    })
 }
 
 #[cfg(not(target_os = "ios"))]

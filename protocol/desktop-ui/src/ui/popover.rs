@@ -255,6 +255,7 @@ pub fn menu(
     let popup_rect = Rect::from_min_size(pos2(x, y), vec2(width, height));
 
     let init_id = id.with("init-focus");
+    let last_focus_id = id.with("last-focus");
     let needs_init = ctx.data(|d| !d.get_temp::<bool>(init_id).unwrap_or(false));
     let item_ids: Vec<Id> = items
         .iter()
@@ -265,13 +266,19 @@ pub fn menu(
     if needs_init {
         let focus_idx = items.iter().position(|it| it.selected).unwrap_or(0);
         ctx.memory_mut(|m| m.request_focus(item_ids[focus_idx]));
-        ctx.data_mut(|d| d.insert_temp(init_id, true));
+        ctx.data_mut(|d| {
+            d.insert_temp(init_id, true);
+            d.remove::<Id>(last_focus_id);
+        });
     }
 
     // Escape dismisses cleanly and returns focus to trigger.
     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         *open = false;
-        ctx.data_mut(|d| d.remove::<bool>(init_id));
+        ctx.data_mut(|d| {
+            d.remove::<bool>(init_id);
+            d.remove::<Id>(last_focus_id);
+        });
         ctx.memory_mut(|m| m.request_focus(id));
         feedback_hook::report(ctx, nightjar_policy::ui_feedback_contract::Event::Back);
         return None;
@@ -362,6 +369,8 @@ pub fn menu(
 
             let inner = popup_rect.shrink2(vec2(pad_x, pad_y));
             ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                let prev_focus = ui.ctx().data(|d| d.get_temp::<Id>(last_focus_id));
+                let mut focused_now = None;
                 egui::ScrollArea::vertical()
                     .id_salt(id.with("scroll"))
                     .auto_shrink([false, true])
@@ -383,7 +392,10 @@ pub fn menu(
                             });
                             let focused = resp.has_focus();
                             if focused {
-                                resp.scroll_to_me(None);
+                                focused_now = Some(row_id);
+                                if prev_focus != Some(row_id) {
+                                    resp.scroll_to_me(None);
+                                }
                             }
                             let hovered = resp.hovered();
 
@@ -501,6 +513,13 @@ pub fn menu(
                             }
                         }
                     });
+                ui.ctx().data_mut(|d| {
+                    if let Some(fid) = focused_now {
+                        d.insert_temp(last_focus_id, fid);
+                    } else {
+                        d.remove::<Id>(last_focus_id);
+                    }
+                });
             });
         });
 
@@ -509,7 +528,10 @@ pub fn menu(
 
     if chosen.is_some() {
         *open = false;
-        ctx.data_mut(|d| d.remove::<bool>(init_id));
+        ctx.data_mut(|d| {
+            d.remove::<bool>(init_id);
+            d.remove::<Id>(last_focus_id);
+        });
         ctx.memory_mut(|m| m.request_focus(id));
         feedback_hook::report(ctx, nightjar_policy::ui_feedback_contract::Event::Confirm);
         return chosen;
@@ -518,7 +540,10 @@ pub fn menu(
     // Outside click caught by the foreground backdrop dismisses without passing through.
     if backdrop_resp.clicked() || backdrop_resp.secondary_clicked() {
         *open = false;
-        ctx.data_mut(|d| d.remove::<bool>(init_id));
+        ctx.data_mut(|d| {
+            d.remove::<bool>(init_id);
+            d.remove::<Id>(last_focus_id);
+        });
         ctx.memory_mut(|m| m.request_focus(id));
     }
 
@@ -527,5 +552,81 @@ pub fn menu(
 
 /// Resets cached popover focus initialization when closing programmatically.
 pub fn reset_focus_state(ctx: &Context, id: Id) {
-    ctx.data_mut(|d| d.remove::<bool>(id.with("init-focus")));
+    ctx.data_mut(|d| {
+        d.remove::<bool>(id.with("init-focus"));
+        d.remove::<Id>(id.with("last-focus"));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_scroll_is_not_snapped_back_while_focus_remains_unchanged() {
+        let ctx = Context::default();
+        crate::theme::own_palette();
+        crate::theme::apply(&ctx);
+        let id = Id::unique("test-scroll-popover");
+        let items: Vec<PopoverItem> = (0..30)
+            .map(|i| PopoverItem {
+                id: format!("item-{i}"),
+                label: format!("Item {i}"),
+                count: None,
+                selected: i == 0,
+                leading: PopoverLeading::None,
+            })
+            .collect();
+        let anchor = Rect::from_min_size(pos2(20.0, 20.0), vec2(180.0, 32.0));
+        let mut open = true;
+        let run = |raw: egui::RawInput, open: &mut bool| {
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = menu(ui.ctx(), id, anchor, &items, open);
+            });
+            out.textures_delta.clear();
+        };
+        let base_input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+
+        // Initial frames establish focus on item 0.
+        run(base_input(), &mut open);
+        run(base_input(), &mut open);
+        let row0_id = id.with(("row", 0usize, &"item-0".to_owned()));
+        let row25_id = id.with(("row", 25usize, &"item-25".to_owned()));
+        let row_top = |rid: Id| ctx.read_response(rid).map(|r| r.rect.top());
+        let top_initial = row_top(row0_id).expect("row 0 laid out");
+
+        // Scroll downward over the open popup with mouse wheel while focus stays on row 0.
+        let mut wheel = base_input();
+        wheel
+            .events
+            .push(egui::Event::PointerMoved(pos2(100.0, 150.0)));
+        wheel.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        });
+        run(wheel, &mut open);
+        run(base_input(), &mut open);
+        run(base_input(), &mut open);
+        let top_after_wheel = row_top(row0_id).expect("row 0 top after wheel");
+        assert!(
+            top_after_wheel < top_initial - 20.0,
+            "expected wheel scroll to keep list scrolled up ({top_after_wheel} vs {top_initial})"
+        );
+
+        // Moving keyboard focus to another row still scrolls to keep the focused row visible.
+        ctx.memory_mut(|m| m.request_focus(row25_id));
+        run(base_input(), &mut open);
+        run(base_input(), &mut open);
+        let top_after_jump = row_top(row0_id).expect("row 0 top after focus jump");
+        assert!(
+            top_after_jump < top_after_wheel - 20.0,
+            "moving focus to row 25 should scroll further ({top_after_jump} vs {top_after_wheel})"
+        );
+    }
 }

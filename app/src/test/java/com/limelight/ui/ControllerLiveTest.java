@@ -532,4 +532,46 @@ public class ControllerLiveTest {
             assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream));
         }
     }
+
+    @Test
+    public void systemBackExitsControllerTestImmediatelyWithoutPredictiveBackStart() {
+        try (ActivityController<ControllerTestActivity> screen =
+                     Robolectric.buildActivity(ControllerTestActivity.class).setup()) {
+            ControllerTestActivity activity = screen.get();
+            assertFalse(activity.isFinishing());
+            activity.getOnBackPressedDispatcher().onBackPressed();
+            assertTrue("system Back must exit ControllerTestActivity without handleOnBackStarted",
+                    activity.isFinishing());
+        }
+
+        try (ActivityController<ControllerTestActivity> screen =
+                     Robolectric.buildActivity(ControllerTestActivity.class).setup()) {
+            ControllerTestActivity activity = screen.get();
+            android.widget.Button toggle = activity.findViewById(R.id.controller_live_toggle);
+            toggle.performClick();
+            assertEquals(activity.getString(R.string.controller_live_end), toggle.getText().toString());
+            activity.getOnBackPressedDispatcher().onBackPressed();
+            assertFalse("first Back while testing stops test mode without finishing", activity.isFinishing());
+            assertEquals(activity.getString(R.string.controller_live_start), toggle.getText().toString());
+            activity.getOnBackPressedDispatcher().onBackPressed();
+            assertTrue("second Back exits after leaving test mode", activity.isFinishing());
+        }
+    }
+
+    @Config(sdk = 29)
+    @Test
+    public void gamepadBackStillRequiresOneSecondHoldWhileSystemBackExitsImmediately() {
+        connect(RuntimeEnvironment.getApplication());
+        try (ActivityController<ControllerTestActivity> screen =
+                     Robolectric.buildActivity(ControllerTestActivity.class).setup()) {
+            ControllerTestActivity activity = screen.get();
+            assertTrue(activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_BUTTON_B, true)));
+            assertTrue(activity.dispatchKeyEvent(key(KeyEvent.KEYCODE_BUTTON_B, false)));
+            shadowOf(android.os.Looper.getMainLooper()).idle();
+            assertFalse("quick gamepad B tap must still require the 1-second hold", activity.isFinishing());
+
+            activity.getOnBackPressedDispatcher().onBackPressed();
+            assertTrue("system Back exits immediately on API 29 as well", activity.isFinishing());
+        }
+    }
 }

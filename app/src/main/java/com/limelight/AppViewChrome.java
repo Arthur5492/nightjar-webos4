@@ -81,6 +81,10 @@ final class AppViewChrome {
     }
 
     void onDestroy() {
+        if (libraryMenu != null) {
+            if (libraryMenu.isShowing()) libraryMenu.dismiss();
+            libraryMenu = null;
+        }
         if (chrome != null) chrome.stop();
     }
 

@@ -219,6 +219,8 @@ const MAX_ZOOM: f32 = 3.0;
 const PINCH_START_DELTA_PT: f32 = 16.0;
 const MOMENTUM_DECAY_PER_SEC: f32 = 8.0;
 const MOMENTUM_STOP_SPEED: f32 = 0.04;
+/// Maximum age of the latest pointer move on lift before flick momentum is treated as stale.
+const FLICK_FRESHNESS_MS: u64 = 80;
 
 /// Stateful mobile touch processor emitting [`TouchAction`] values for each finger event.
 #[derive(Clone, Debug)]
@@ -363,7 +365,14 @@ impl TouchStateMachine {
             });
         }
 
-        if !self.fingers.is_empty() || dt_ms == 0 {
+        if !self.fingers.is_empty() {
+            if now_ms.saturating_sub(self.last_move_ms) > FLICK_FRESHNESS_MS {
+                self.vel_x = 0.0;
+                self.vel_y = 0.0;
+            }
+            return;
+        }
+        if dt_ms == 0 {
             return;
         }
         let speed = (self.vel_x * self.vel_x + self.vel_y * self.vel_y).sqrt();
@@ -667,7 +676,11 @@ impl TouchStateMachine {
                     }
                     _ => {}
                 }
-            } else if canceled || now_ms.saturating_sub(finger.down_ms) > 400 && self.vel_x.abs() + self.vel_y.abs() < 0.15 {
+            } else if canceled
+                || now_ms.saturating_sub(self.last_move_ms) > FLICK_FRESHNESS_MS
+                || (now_ms.saturating_sub(finger.down_ms) > 400
+                    && self.vel_x.abs() + self.vel_y.abs() < 0.15)
+            {
                 self.vel_x = 0.0;
                 self.vel_y = 0.0;
             }
@@ -898,5 +911,50 @@ mod tests {
         cfg.host_supports_multi_touch = true;
         assert_eq!(TouchStateMachine::effective_mode(&cfg), TouchMode::MultiTouch);
         assert!(TouchStateMachine::forwards_native_multi_touch(&cfg));
+    }
+
+    #[test]
+    fn stationary_pause_before_lift_clears_flick_momentum_while_quick_flick_keeps_it() {
+        let vp = VideoViewport::default();
+        for mode in [TouchMode::Trackpad, TouchMode::Touchpad, TouchMode::LocalCursor] {
+            let cfg = TouchConfig {
+                mode,
+                ..TouchConfig::default()
+            };
+            let mut sm = TouchStateMachine::new();
+            let mut out = Vec::new();
+            // Brisk drag then pause stationary for 500 ms before lifting.
+            sm.finger_down(1, 0.2, 0.5, 100, &cfg, vp, &mut out);
+            sm.finger_move(1, 0.5, 0.5, 120, &cfg, vp, &mut out);
+            sm.finger_move(1, 0.7, 0.5, 140, &cfg, vp, &mut out);
+            sm.tick(640, 16, &cfg, vp, &mut out);
+            out.clear();
+            sm.finger_up(1, 0.7, 0.5, 650, false, &cfg, &mut out);
+            sm.tick(666, 16, &cfg, vp, &mut out);
+            assert!(
+                !out.iter().any(|a| matches!(
+                    a,
+                    TouchAction::RelativeMouse { .. } | TouchAction::AbsoluteMouse { .. }
+                )),
+                "{mode:?}: stationary pause must not emit flick momentum: {out:?}"
+            );
+
+            // Quick flick (lift shortly after last move) retains momentum.
+            let mut sm_flick = TouchStateMachine::new();
+            let mut out_flick = Vec::new();
+            sm_flick.finger_down(1, 0.2, 0.5, 100, &cfg, vp, &mut out_flick);
+            sm_flick.finger_move(1, 0.5, 0.5, 120, &cfg, vp, &mut out_flick);
+            sm_flick.finger_move(1, 0.7, 0.5, 140, &cfg, vp, &mut out_flick);
+            sm_flick.finger_up(1, 0.7, 0.5, 155, false, &cfg, &mut out_flick);
+            out_flick.clear();
+            sm_flick.tick(171, 16, &cfg, vp, &mut out_flick);
+            assert!(
+                out_flick.iter().any(|a| matches!(
+                    a,
+                    TouchAction::RelativeMouse { .. } | TouchAction::AbsoluteMouse { .. }
+                )),
+                "{mode:?}: quick flick must emit momentum"
+            );
+        }
     }
 }

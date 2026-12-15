@@ -263,6 +263,8 @@ private:
     // Guards the hand-over between the decode and present threads, and pending HDR changes.
     std::mutex slotMutex;
     std::condition_variable slotReady;
+    // Signaled only when stopPresenter or failed becomes true so paced sleeps do not wake on each decode.
+    std::condition_variable stopCv;
     uint32_t replacedSinceReport = 0;
     bool stopPresenter = false;
     bool hdrPending = false;

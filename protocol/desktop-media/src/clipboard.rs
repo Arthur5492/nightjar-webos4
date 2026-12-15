@@ -10,6 +10,7 @@
 use std::ffi::CStr;
 
 use image::RgbaImage;
+#[cfg(not(target_os = "ios"))]
 use sdl3_sys::everything::*;
 
 /// What the clipboard here holds, as it came.

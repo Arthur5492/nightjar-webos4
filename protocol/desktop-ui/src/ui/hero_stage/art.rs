@@ -188,6 +188,92 @@ fn grid(place: &Place, texture: TextureId, uv: &dyn Fn(Pos2) -> Pos2, color: &dy
     mesh
 }
 
+fn tile_disc_mesh(place: &Place, center: Pos2, radius: f32, white: TextureId, alpha: f32) -> Mesh {
+    const SEGMENTS: usize = 24;
+    let rect = place.rect;
+    let origin = pos2(
+        center.x.clamp(rect.left(), rect.right()),
+        center.y.clamp(rect.top(), rect.bottom()),
+    );
+    let rim_width = (radius * 0.08).max(1.0);
+    let inner_r = (radius - 0.5 * rim_width).max(0.0);
+    let outer_r = radius + 0.5 * rim_width;
+    let rings = [0.5 * inner_r, inner_r, outer_r];
+
+    let mut mesh = Mesh::with_texture(white);
+    let vertex_at = |p: Pos2| {
+        let clamped = pos2(
+            p.x.clamp(rect.left(), rect.right()),
+            p.y.clamp(rect.top(), rect.bottom()),
+        );
+        let dist = ((clamped.x - origin.x).powi(2) + (clamped.y - origin.y).powi(2)).sqrt();
+        let rim = ((radius - dist) / rim_width + 0.5).clamp(0.0, 1.0);
+        let tint = Color32::WHITE.gamma_multiply(t::TILE_DISC_ALPHA * rim);
+        Vertex {
+            pos: clamped,
+            uv: WHITE_UV,
+            color: tint.gamma_multiply(mask(place, clamped) * alpha),
+        }
+    };
+    mesh.vertices.push(vertex_at(origin));
+
+    let dirs: Vec<(f32, f32)> = (0..SEGMENTS)
+        .map(|i| {
+            let angle = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            angle.sin_cos()
+        })
+        .collect();
+    let max_ts: Vec<f32> = dirs
+        .iter()
+        .map(|&(sin_a, cos_a)| {
+            let tx = if cos_a > 1e-6 {
+                (rect.right() - origin.x) / cos_a
+            } else if cos_a < -1e-6 {
+                (rect.left() - origin.x) / cos_a
+            } else {
+                f32::INFINITY
+            };
+            let ty = if sin_a > 1e-6 {
+                (rect.bottom() - origin.y) / sin_a
+            } else if sin_a < -1e-6 {
+                (rect.top() - origin.y) / sin_a
+            } else {
+                f32::INFINITY
+            };
+            tx.min(ty).max(0.0)
+        })
+        .collect();
+
+    for ring_r in rings {
+        for (i, &(sin_a, cos_a)) in dirs.iter().enumerate() {
+            let dist = ring_r.min(max_ts[i]);
+            mesh.vertices.push(vertex_at(origin + vec2(cos_a * dist, sin_a * dist)));
+        }
+    }
+
+    let segs = SEGMENTS as u32;
+    for i in 0..segs {
+        let next = (i + 1) % segs;
+        mesh.indices.extend([0, 1 + i, 1 + next]);
+    }
+    for ring in 0..2u32 {
+        let inner_base = 1 + ring * segs;
+        let outer_base = 1 + (ring + 1) * segs;
+        for i in 0..segs {
+            let next = (i + 1) % segs;
+            mesh.indices.extend([
+                inner_base + i,
+                outer_base + i,
+                outer_base + next,
+                inner_base + i,
+                outer_base + next,
+                inner_base + next,
+            ]);
+        }
+    }
+    mesh
+}
+
 /// The art's shapes in `look`, `alpha` of it shown (it fades in once its cover arrives). Nothing in
 /// high contrast, whose page is solid.
 pub(in crate::ui) fn shapes(place: &Place, source: &Source, look: Look, alpha: f32) -> Vec<Shape> {
@@ -205,29 +291,7 @@ pub(in crate::ui) fn shapes(place: &Place, source: &Source, look: Look, alpha: f
             // gradient's, with the alpha falling off across the rim, so at hero size its
             // edge is a soft circle rather than a staircase.
             let (center, radius) = crate::ui::cards::tile_disc(place.rect, *hash);
-            let disc = {
-                const DISC_COLUMNS: usize = 96;
-                const DISC_ROWS: usize = 48;
-                let rect = place.rect;
-                let mut mesh = Mesh::with_texture(white);
-                for row in 0..=DISC_ROWS {
-                    for column in 0..=DISC_COLUMNS {
-                        let p = rect.min + vec2(rect.width() * column as f32 / DISC_COLUMNS as f32, rect.height() * row as f32 / DISC_ROWS as f32);
-                        let dist = ((p.x - center.x).powi(2) + (p.y - center.y).powi(2)).sqrt();
-                        let rim = ((radius - dist) / (radius * 0.08).max(1.0) + 0.5).clamp(0.0, 1.0);
-                        let tint = Color32::WHITE.gamma_multiply(t::TILE_DISC_ALPHA * rim);
-                        mesh.vertices.push(Vertex { pos: p, uv: WHITE_UV, color: tint.gamma_multiply(mask(place, p) * alpha) });
-                    }
-                }
-                let stride = (DISC_COLUMNS + 1) as u32;
-                for row in 0..DISC_ROWS as u32 {
-                    for column in 0..DISC_COLUMNS as u32 {
-                        let a = row * stride + column;
-                        mesh.indices.extend([a, a + 1, a + stride + 1, a, a + stride + 1, a + stride]);
-                    }
-                }
-                mesh
-            };
+            let disc = tile_disc_mesh(place, center, radius, white, alpha);
             vec![
                 Shape::mesh(grid(place, white, &|_| WHITE_UV, &|p, m| fill(p).gamma_multiply(m * alpha))),
                 Shape::mesh(disc),
@@ -514,5 +578,27 @@ mod tests {
         assert!(top.x.abs() < 1e-4 && (uv(rect.right_top()).x - 1.0).abs() < 1e-4, "it covers the width");
         let cut = 1.0 - (bottom.y - top.y);
         assert!((top.y - cut * CROP_ABOVE).abs() < 1e-3, "{top:?} {bottom:?}");
+    }
+
+    #[test]
+    fn tile_disc_is_compact_radial_mesh_within_place_rect() {
+        let (stage, window) = wide();
+        let at = place(stage, window);
+        let tile = Source::Tile(Color32::RED, Color32::BLUE, nightjar_policy::tile::title_hash("Racing Game"));
+        let out = shapes(&at, &tile, Look::Night, 1.0);
+        assert_eq!(out.len(), 2);
+        let Shape::Mesh(mesh) = &out[1] else {
+            panic!("expected tile disc mesh");
+        };
+        let triangles = mesh.indices.len() / 3;
+        assert_eq!(triangles, 120, "expected 24-segment 3-ring radial disc (120 triangles)");
+        for v in &mesh.vertices {
+            assert!(
+                at.rect.expand(1e-3).contains(v.pos),
+                "disc vertex {:?} escaped place.rect {:?}",
+                v.pos,
+                at.rect
+            );
+        }
     }
 }

@@ -468,7 +468,7 @@ final class StreamMenuCatalog {
                 editor.putString(name, buttonChoice(saved));
             }
         }
-        if (editor != null) editor.commit();
+        if (editor != null) editor.apply();
     }
 
     /**

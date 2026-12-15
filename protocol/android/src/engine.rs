@@ -196,10 +196,7 @@ pub fn with_session<R>(default: R, f: impl FnOnce(&Session) -> R) -> R {
 
 /// Runs `f` on the running session's input queue under a shared read lock without taking
 /// `ENGINE.session`, or returns `default` without an active stream.
-pub fn with_input<R>(
-    default: R,
-    f: impl FnOnce(&mut nightjar_core::input::InputQueue) -> R,
-) -> R {
+pub fn with_input<R>(default: R, f: impl FnOnce(&mut nightjar_core::input::InputQueue) -> R) -> R {
     let guard = ENGINE.input.read().unwrap_or_else(|p| p.into_inner());
     match guard.as_ref() {
         Some((_, handle)) => handle.input(f),
@@ -883,8 +880,7 @@ pub fn record_frame_capture_host_us(
 /// Sends a clock-sync (`0x5537`) or capture-clock (`0x5510`) probe if one is due.
 pub fn tick_capture_clock_probe() -> bool {
     let now_us = platform::monotonic_us();
-    let supports_clock_sync =
-        host_supports(rubylight_protocol::control::CLOCK_SYNC_MESSAGE_TYPE);
+    let supports_clock_sync = host_supports(rubylight_protocol::control::CLOCK_SYNC_MESSAGE_TYPE);
     if supports_clock_sync {
         let should_send = {
             let mut state = lock(&ENGINE.capture_latency);
@@ -926,9 +922,12 @@ pub fn capture_latency_record_submit(frame_number: u32, submit_us: u64) {
     let Some(estimate) = state.clock.estimate(now_us, host_capture_us) else {
         return;
     };
-    state
-        .tracker
-        .record_submit(Some(u64::from(frame_number)), submit_us, host_capture_us, estimate);
+    state.tracker.record_submit(
+        Some(u64::from(frame_number)),
+        submit_us,
+        host_capture_us,
+        estimate,
+    );
 }
 
 /// Records display confirmation for `frame_number` at `display_us` (`CLOCK_MONOTONIC` microseconds).

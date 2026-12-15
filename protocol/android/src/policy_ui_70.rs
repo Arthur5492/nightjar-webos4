@@ -182,13 +182,7 @@ static LIMITER_SLAB: MutexSlab<Limiter> = MutexSlab::new();
 // --- JNI helpers ---
 
 fn float_array(env: &mut JNIEnv, values: &[f32]) -> jfloatArray {
-    let Ok(arr) = env.new_float_array(values.len() as i32) else {
-        return std::ptr::null_mut();
-    };
-    if env.set_float_array_region(&arr, 0, values).is_err() {
-        return std::ptr::null_mut();
-    }
-    arr.into_raw()
+    crate::bridge::new_float_array(env, values)
 }
 
 /// `[haptic, sound]` as the app reads it: `haptic|sound`, an empty side for none.

@@ -181,6 +181,13 @@ final class GameMouseInput {
     }
 
     void handleMouseOrStylusEvent(View view, MotionEvent event, int eventSource, GamePhysicalTouchpad touchpad) {
+        float offsetX = view != null ? GameNativeTouchSender.getStreamViewOffsetX(game, view) : 0f;
+        float offsetY = view != null ? GameNativeTouchSender.getStreamViewOffsetY(game, view) : 0f;
+        handleMouseOrStylusEvent(view != null, event, eventSource, touchpad, 1f, offsetX, offsetY);
+    }
+
+    void handleMouseOrStylusEvent(boolean hasView, MotionEvent event, int eventSource, GamePhysicalTouchpad touchpad,
+                                  float coordScale, float coordOffsetX, float coordOffsetY) {
         if (game.isSteamControllerLizardEvent(event.getDevice())) {
             return;
         }
@@ -313,7 +320,7 @@ final class GameMouseInput {
                 }
             }
         }
-        else if (view != null && GameNativeTouchSender.trySendPenEvent(game, view, event)) {
+        else if (hasView && GameNativeTouchSender.trySendPenEvent(game, event, coordScale, coordOffsetX, coordOffsetY)) {
             // If our host supports pen events, send it directly; still track stylus barrel buttons
             // (including BUTTON_TERTIARY 0x04 from 3-button pens) for custom mappings and
             // deduplication against Android 14+ KEYCODE_STYLUS_BUTTON_* (nightjar#283).
@@ -321,9 +328,9 @@ final class GameMouseInput {
             lastButtonState = buttonState;
             return;
         }
-        else if (view != null) {
+        else if (hasView) {
             // Otherwise send absolute position based on the view for SOURCE_CLASS_POINTER
-            updateMousePosition(view, event);
+            updateMousePosition(event, coordScale, coordOffsetX, coordOffsetY);
         }
 
         if (event.getActionMasked() == MotionEvent.ACTION_SCROLL) {
@@ -402,15 +409,15 @@ final class GameMouseInput {
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 if (event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
                     lastAbsTouchDownTime = event.getEventTime();
-                    lastAbsTouchDownX = event.getX(0) + GameNativeTouchSender.getStreamViewOffsetX(game, view);
-                    lastAbsTouchDownY = event.getY(0) + GameNativeTouchSender.getStreamViewOffsetY(game, view);
+                    lastAbsTouchDownX = event.getX(0) * coordScale + (hasView ? coordOffsetX : 0f);
+                    lastAbsTouchDownY = event.getY(0) * coordScale + (hasView ? coordOffsetY : 0f);
 
                     // Stylus is left click
                     game.conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT);
                 } else if (event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) {
                     lastAbsTouchDownTime = event.getEventTime();
-                    lastAbsTouchDownX = event.getX(0) + GameNativeTouchSender.getStreamViewOffsetX(game, view);
-                    lastAbsTouchDownY = event.getY(0) + GameNativeTouchSender.getStreamViewOffsetY(game, view);
+                    lastAbsTouchDownX = event.getX(0) * coordScale + (hasView ? coordOffsetX : 0f);
+                    lastAbsTouchDownY = event.getY(0) * coordScale + (hasView ? coordOffsetY : 0f);
 
                     // Eraser tip routes through the configurable Tail mapping (default: right click, nightjar#283)
                     game.stylusButtons.onMotionButton(StylusButtonMapper.Button.TAIL, true,
@@ -421,15 +428,15 @@ final class GameMouseInput {
             else if (event.getActionMasked() == MotionEvent.ACTION_UP || event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
                 if (event.getToolType(0) == MotionEvent.TOOL_TYPE_STYLUS) {
                     lastAbsTouchUpTime = event.getEventTime();
-                    lastAbsTouchUpX = event.getX(0) + GameNativeTouchSender.getStreamViewOffsetX(game, view);
-                    lastAbsTouchUpY = event.getY(0) + GameNativeTouchSender.getStreamViewOffsetY(game, view);
+                    lastAbsTouchUpX = event.getX(0) * coordScale + (hasView ? coordOffsetX : 0f);
+                    lastAbsTouchUpY = event.getY(0) * coordScale + (hasView ? coordOffsetY : 0f);
 
                     // Stylus is left click
                     game.conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
                 } else if (event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER) {
                     lastAbsTouchUpTime = event.getEventTime();
-                    lastAbsTouchUpX = event.getX(0) + GameNativeTouchSender.getStreamViewOffsetX(game, view);
-                    lastAbsTouchUpY = event.getY(0) + GameNativeTouchSender.getStreamViewOffsetY(game, view);
+                    lastAbsTouchUpX = event.getX(0) * coordScale + (hasView ? coordOffsetX : 0f);
+                    lastAbsTouchUpY = event.getY(0) * coordScale + (hasView ? coordOffsetY : 0f);
 
                     game.stylusButtons.onMotionButton(StylusButtonMapper.Button.TAIL, false,
                             game.stylusButtonMapping(StylusButtonMapper.Button.TAIL));
@@ -441,9 +448,9 @@ final class GameMouseInput {
         lastButtonState = buttonState;
     }
 
-    private void updateMousePosition(View touchedView, MotionEvent event) {
-        float eventX = event.getX(0) + GameNativeTouchSender.getStreamViewOffsetX(game, touchedView);
-        float eventY = event.getY(0) + GameNativeTouchSender.getStreamViewOffsetY(game, touchedView);
+    private void updateMousePosition(MotionEvent event, float coordScale, float coordOffsetX, float coordOffsetY) {
+        float eventX = event.getX(0) * coordScale + coordOffsetX;
+        float eventY = event.getY(0) * coordScale + coordOffsetY;
 
         if (event.getPointerCount() == 1 && event.getActionIndex() == 0 &&
                 (event.getToolType(0) == MotionEvent.TOOL_TYPE_ERASER ||

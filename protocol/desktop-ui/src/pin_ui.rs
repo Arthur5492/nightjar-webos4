@@ -483,7 +483,13 @@ impl PinLock {
         } else if let Some(problem) = &problem {
             Some((problem_text(problem, self.store.path()), true))
         } else if let Some(until) = pad.locked_until {
-            let left = until.saturating_duration_since(Instant::now()).as_secs() + 1;
+            let remaining = until.saturating_duration_since(Instant::now());
+            ui.ctx().request_repaint_after(
+                Duration::from_millis(500)
+                    .min(remaining)
+                    .max(Duration::from_millis(1)),
+            );
+            let left = remaining.as_secs() + 1;
             Some((trf("Too many wrong tries. Try again in {}.", &[&format!("{}:{:02}", left / 60, left % 60)]), true))
         } else {
             pad.error.clone().map(|e| (e, true))

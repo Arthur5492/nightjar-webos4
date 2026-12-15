@@ -336,7 +336,10 @@ fn audio_stream_stats_tracks_codec_format_and_resets_cleanly() {
     };
     record_audio_setup(&opus_setup);
     AUDIO_BYTES.fetch_add(160, Ordering::Relaxed);
-    assert_eq!(audio_stream_stats(), [i64::from(CODEC_OPUS), 2, 48_000, 16, 160]);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_OPUS), 2, 48_000, 16, 160]
+    );
 
     let pcm_setup = AudioSetup {
         configuration: AudioConfiguration::SURROUND_51,
@@ -347,7 +350,10 @@ fn audio_stream_stats_tracks_codec_format_and_resets_cleanly() {
         pcm_format: None,
     };
     record_audio_setup(&pcm_setup);
-    assert_eq!(audio_stream_stats(), [i64::from(CODEC_PCM), 6, 48_000, 16, 0]);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_PCM), 6, 48_000, 16, 0]
+    );
 
     let eac3_setup = AudioSetup {
         configuration: AudioConfiguration::SURROUND_51,
@@ -358,8 +364,86 @@ fn audio_stream_stats_tracks_codec_format_and_resets_cleanly() {
         pcm_format: None,
     };
     record_audio_setup(&eac3_setup);
-    assert_eq!(audio_stream_stats(), [i64::from(CODEC_EAC3), 6, 48_000, 0, 0]);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_EAC3), 6, 48_000, 0, 0]
+    );
 
     reset_audio_stream_stats();
     assert_eq!(audio_stream_stats(), [0, 0, 0, 0, 0]);
+
+    let hires_pcm = AudioSetup {
+        configuration: AudioConfiguration::SURROUND_71,
+        opus: OpusConfig {
+            sample_rate: 48_000,
+            channel_count: 8,
+            ..OpusConfig::default()
+        },
+        codec: CODEC_PCM,
+        packet_duration_ms: 2,
+        samples_per_frame: 192,
+        pcm_format: Some(rubylight_protocol::audio_ext::PcmFormat {
+            rate_hz: 96_000,
+            bits: 24,
+        }),
+    };
+    assert_eq!(resolved_audio_sample_rate(&hires_pcm), 96_000);
+    record_audio_setup(&hires_pcm);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_PCM), 8, 96_000, 24, 0]
+    );
+
+    let legacy_pcm_default_opus = AudioSetup {
+        configuration: AudioConfiguration::STEREO,
+        opus: OpusConfig::default(),
+        codec: CODEC_PCM,
+        packet_duration_ms: 5,
+        samples_per_frame: 240,
+        pcm_format: None,
+    };
+    assert_eq!(resolved_audio_sample_rate(&legacy_pcm_default_opus), 48_000);
+
+    reset_audio_stream_stats();
+    assert_eq!(audio_stream_stats(), [0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn direct_audio_outcome_decodes_played_echo_ms_and_fallback_codes() {
+    assert_eq!(
+        direct_audio_outcome(Some(1)),
+        DirectAudioOutcome::Played {
+            echo_output_ms: None
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some((42 << 2) | 3)),
+        DirectAudioOutcome::Played {
+            echo_output_ms: Some(42)
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some(3)),
+        DirectAudioOutcome::Played {
+            echo_output_ms: Some(0)
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some(0)),
+        DirectAudioOutcome::FallbackToArray {
+            disable_direct: false
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some(-1)),
+        DirectAudioOutcome::FallbackToArray {
+            disable_direct: true
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(None),
+        DirectAudioOutcome::FallbackToArray {
+            disable_direct: false
+        }
+    );
 }

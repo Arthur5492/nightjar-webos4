@@ -493,8 +493,11 @@ public class RustEngineJniParityTest {
         assertTrue(rust.contains("unsafe fn write_shift(values: &[f32; WARP_FLOATS], out: *mut f32) {"));
         // Java's array is as long as Rust writes, and a shorter one draws the picture as it is.
         String lib = read("lib.rs");
-        assertEquals(3, lib.split(Pattern.quote("if env.get_array_length(&out).unwrap_or(0) < values.len() as i32"),
+        assertEquals(3, lib.split(Pattern.quote("if !bridge::write_floats(&env, &out, &values)"),
                 -1).length);
+        String bridge = read("bridge.rs");
+        assertTrue(bridge.contains("pub(crate) fn write_floats(env: &JNIEnv, out: &JFloatArray, values: &[f32]) -> bool {"));
+        assertTrue(bridge.contains("array_len(env, out).is_some_and(|len| len >= values.len())"));
         String gles = new String(Files.readAllBytes(
                 new File("src/main/java/com/limelight/binding/video/GlesUpscaler.java").toPath()), StandardCharsets.UTF_8);
         assertTrue(gles.contains("private final float[] warpOut = new float[MoonBridge.FRAME_WARP_FLOATS];"));

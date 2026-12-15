@@ -102,17 +102,29 @@ impl SwH264 {
             return -1;
         };
         self.pending_pts.push_back(pts);
+        let mut nal_count = 0usize;
+        let mut produced = 0usize;
+        let mut errored = false;
         for nal in openh264::nal_units(data) {
+            nal_count += 1;
             match decoder.decode(nal) {
                 Ok(Some(picture)) => {
-                    match picture_frame(&self.frames, &mut self.pending_pts, &picture) {
+                    produced += 1;
+                    let frame_pts = self.pending_pts.pop_front().unwrap_or(0);
+                    match picture_frame(&self.frames, frame_pts, &picture) {
                         Some(frame) => self.ready.push_back(frame),
                         None => self.failed = true,
                     }
                 }
                 Ok(None) => {}
-                Err(_) => self.failed = true,
+                Err(_) => {
+                    errored = true;
+                    self.failed = true;
+                }
             }
+        }
+        if produced == 0 && (nal_count == 0 || errored) {
+            self.pending_pts.pop_back();
         }
         0
     }
@@ -144,7 +156,8 @@ impl SwH264 {
         match decoder.flush_remaining() {
             Ok(pictures) => {
                 for picture in &pictures {
-                    match picture_frame(&self.frames, &mut self.pending_pts, picture) {
+                    let frame_pts = self.pending_pts.pop_front().unwrap_or(0);
+                    match picture_frame(&self.frames, frame_pts, picture) {
                         Some(frame) => self.ready.push_back(frame),
                         None => self.failed = true,
                     }
@@ -175,7 +188,7 @@ impl SwH264 {
 /// default (chroma_sample_loc_type 0) is.
 fn picture_frame(
     frames: &Arc<FramePool>,
-    pending_pts: &mut VecDeque<i64>,
+    pts: i64,
     picture: &DecodedYUV<'_>,
 ) -> Option<Frame> {
     let (width, height) = picture.dimensions();
@@ -226,7 +239,7 @@ fn picture_frame(
             chroma_height,
             chroma_width,
         )?;
-        target.pts = pending_pts.pop_front().unwrap_or(0);
+        target.pts = pts;
     }
     Some(frame)
 }
@@ -378,6 +391,38 @@ mod tests {
             seen.iter().filter(|&&v| v).count() > 1,
             "the first frame's luma is not one flat colour"
         );
+    }
+
+    #[test]
+    fn corrupt_or_empty_nal_units_do_not_shift_subsequent_frame_pts() {
+        let clip = clip();
+        let mut decoder = SwH264::with_pool(0, Arc::new(FramePool::new())).expect("openh264 opens");
+
+        // Frame 0 decodes with pts = 100.
+        let frame0 = decode_step(&mut decoder, &clip.samples[0], 100).expect("frame 0 decodes");
+        assert_eq!(frame0.info().pts, 100);
+
+        // Non-Annex-B bytes (0 NAL units) leave no stale pts queued.
+        assert_eq!(decoder.send(&[1, 2, 3], 200), 0);
+        assert!(decoder.pending_pts.is_empty());
+
+        // Malformed Annex-B slice triggers an error without leaving stale pts = 300 queued.
+        assert_eq!(decoder.send(&[0, 0, 0, 1, 0x61, 0xFF, 0xFF], 300), 0);
+        let mut saw_error = false;
+        loop {
+            match decoder.receive() {
+                Received::Error => saw_error = true,
+                Received::None => break,
+                Received::Frame(_) => {}
+            }
+        }
+        assert!(saw_error, "corrupt slice should report Received::Error");
+
+        // Subsequent valid IDR + P samples retain their own exact PTS (never 200 or 300).
+        let recovered = decode_step(&mut decoder, &clip.samples[0], 400).expect("valid IDR decodes");
+        assert_eq!(recovered.info().pts, 400);
+        let next = decode_step(&mut decoder, &clip.samples[1], 500).expect("valid P frame decodes");
+        assert_eq!(next.info().pts, 500);
     }
 
     /// The `gpu_bench` pattern, for the CPU floor: decode the bundled 1080p60 H.264 clip in

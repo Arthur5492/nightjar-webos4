@@ -34,7 +34,18 @@ if [ "${TEST_NATIVE_SKIP_WORKSPACE_TESTS:-0}" != "1" ]; then
     cargo test --locked --manifest-path protocol/Cargo.toml --workspace --exclude nightjar-desktop --exclude nightjar-desktop-media --exclude nightjar-desktop-ui --exclude nightjar-desktop-config
 fi
 cargo build --locked --manifest-path protocol/Cargo.toml -p rubylight-protocol-ffi --release
+echo 'int anb09_dummy(void) { return 42; }' | c++ -shared -x c - -Wl,-soname,libanb09sample.so -o "$out/libanb09sample.so"
+for mode in plain sanitized; do
+    extra=()
+    if [ "$mode" = sanitized ]; then extra=("${sanitize[@]}"); fi
+    c++ -std=c++17 -O2 "${extra[@]}" -I"app/src/main/jni/adrenotools/lib/linkernsbypass" \
+        "$tests/elf_soname_patcher_test.cpp" \
+        app/src/main/jni/adrenotools/lib/linkernsbypass/elf_soname_patcher.cpp \
+        -o "$out/elf_soname_patcher"
+    "$out/elf_soname_patcher" "$out/libanb09sample.so"
+done
+target_dir="${CARGO_TARGET_DIR:-protocol/target}"
 c++ -std=c++17 -O2 "${sanitize[@]}" "$tests/pyrowave_frame_test.cpp" \
-    protocol/target/release/librubylight_protocol.a -o "$out/pyrowave_frame"
+    "$target_dir/release/librubylight_protocol.a" -o "$out/pyrowave_frame"
 "$out/pyrowave_frame"
 bash protocol/tests/differential.sh

@@ -40,7 +40,7 @@ final class AppViewMenu {
     private static final int OPEN_ON_START_ID = 8;
 
     private final AppView view;
-    private ActionSheet appMenu;
+    private ActionSheet activeSheet;
     private com.limelight.computers.NeuralSheet neuralSheet;
 
     AppViewMenu(AppView view) {
@@ -48,7 +48,10 @@ final class AppViewMenu {
     }
 
     void dismiss() {
-        if (appMenu != null) appMenu.dismiss();
+        ActionSheet sheet = activeSheet;
+        activeSheet = null;
+        view.suspendGridUpdates = false;
+        if (sheet != null && sheet.isShowing()) sheet.dismiss();
         if (neuralSheet != null) {
             neuralSheet.dismiss();
             neuralSheet = null;
@@ -56,9 +59,9 @@ final class AppViewMenu {
     }
 
     void showAppMenu(AppView.AppObject selectedApp, View selectedView) {
-        if (appMenu != null) return;
+        if (activeSheet != null) return;
         ActionSheet sheet = new ActionSheet(view, selectedApp.app.getAppName());
-        appMenu = sheet;
+        activeSheet = sheet;
         view.suspendGridUpdates = true;
         boolean canLaunch = view.computer.hasPermission(ComputerDetails.PERMISSION_LAUNCH);
         if (selectedApp.app.getControl() != NvApp.Control.NONE) {
@@ -125,9 +128,11 @@ final class AppViewMenu {
         addAppAction(sheet, selectedApp, selectedView, VIEW_DETAILS_ID,
                 R.drawable.ic_info, view.getString(R.string.applist_menu_details));
         sheet.setOnDismissListener(dialog -> {
-            appMenu = null;
-            view.suspendGridUpdates = false;
-            if (view.inForeground) view.pollLibraryNow();
+            if (activeSheet == sheet) {
+                activeSheet = null;
+                view.suspendGridUpdates = false;
+                if (view.inForeground) view.pollLibraryNow();
+            }
         });
         sheet.show();
     }
@@ -264,10 +269,14 @@ final class AppViewMenu {
     private void showProfilePicker() {
         ActionSheet picker = com.limelight.preferences.StreamProfilePicker.chooser(view, null);
         if (picker == null) return;
+        activeSheet = picker;
         view.suspendGridUpdates = true;
         picker.setOnDismissListener(dialog -> {
-            view.suspendGridUpdates = false;
-            if (view.inForeground) view.pollLibraryNow();
+            if (activeSheet == picker) {
+                activeSheet = null;
+                view.suspendGridUpdates = false;
+                if (view.inForeground) view.pollLibraryNow();
+            }
         });
         picker.show();
     }

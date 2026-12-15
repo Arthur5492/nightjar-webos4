@@ -66,7 +66,7 @@ pub struct WaitableLatencyState {
     waited_for_next_present: bool,
     /// Count of actual `Present`s executed without a preceding wait (e.g. while in `Immediate`,
     /// `HostTimes`, or `NoWait` modes), drained non-blockingly when blocking V-Sync resumes.
-    unwaited_presents: u32,
+    unwaited_presents: u64,
 }
 
 impl Default for WaitableLatencyState {
@@ -113,7 +113,7 @@ impl WaitableLatencyState {
 
     /// Number of prior unwaited `Present`s whose semaphore signals should be drained with a 0 ms
     /// non-blocking wait before the next blocking wait.
-    pub const fn drain_count(&self) -> u32 {
+    pub const fn drain_count(&self) -> u64 {
         self.unwaited_presents
     }
 
@@ -165,7 +165,7 @@ impl WaitableLatencyState {
         if self.waited_for_next_present {
             self.waited_for_next_present = false;
         } else if self.enabled {
-            self.unwaited_presents = self.unwaited_presents.saturating_add(1).min(1024);
+            self.unwaited_presents = self.unwaited_presents.saturating_add(1);
         }
     }
 
@@ -390,6 +390,14 @@ mod credit_tests {
         state.note_presented();
         state.note_presented();
         assert_eq!(state.drain_count(), 2);
+        state.clear_drain();
+        assert_eq!(state.drain_count(), 0);
+
+        // 5. Long unwaited stretches (e.g. >1024 frames in VRR/Immediate) must not clamp drain_count.
+        for _ in 0..2500 {
+            state.note_presented();
+        }
+        assert_eq!(state.drain_count(), 2500);
         state.clear_drain();
         assert_eq!(state.drain_count(), 0);
     }

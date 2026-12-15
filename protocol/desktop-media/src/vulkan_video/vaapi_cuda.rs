@@ -83,14 +83,68 @@ impl VaapiMap {
         }
     }
 
+    /// Allocates and initializes `self.frames` when unset or when `shape` changes. Installs
+    /// [`super::imports::lock_frame`] / [`super::imports::unlock_frame`] while cached imports are active
+    /// so FFmpeg never reads `AVVkFrame.internal`.
+    ///
+    /// # Safety
+    /// `vaapi` and `self.device` must be live FFmpeg contexts on the decoder thread.
+    unsafe fn ensure_frames(
+        &mut self,
+        vaapi: &AVHWFramesContext,
+        shape: (c_int, c_int, AVPixelFormat),
+        interleaved: Option<(AVPixelFormat, bool)>,
+    ) -> Result<(), String> {
+        unsafe extern "C" {
+            fn av_hwframe_ctx_alloc(device: *mut AVBufferRef) -> *mut AVBufferRef;
+            fn av_hwframe_ctx_init(reference: *mut AVBufferRef) -> c_int;
+        }
+        // SAFETY: Caller guarantees `vaapi` and `self.device` are live FFmpeg contexts.
+        unsafe {
+            if !self.frames.is_null() && self.shape == shape {
+                return Ok(());
+            }
+            av_buffer_unref(&mut self.frames);
+            let mut frames = av_hwframe_ctx_alloc(self.device);
+            if frames.is_null() {
+                return Err("FFmpeg cannot allocate a Vulkan frames context".into());
+            }
+            let context = &mut *(*frames).data.cast::<AVHWFramesContext>();
+            context.format = AV_PIX_FMT_VULKAN;
+            // A 4:4:4 surface as the single-plane format its Vulkan image is in.
+            context.sw_format = interleaved.map_or(vaapi.sw_format, |(format, _)| format);
+            context.width = vaapi.width;
+            context.height = vaapi.height;
+            // Mapped frames only: no images of its own up front.
+            context.initial_pool_size = 0;
+            // What `Planes::copy` knows the mapped pictures by (`mapped_frames`).
+            context.user_opaque = MAPPED.as_ptr().cast_mut().cast();
+            #[cfg(target_os = "linux")]
+            if self.imports.is_some() {
+                let vk = &mut *context.hwctx.cast::<FramesContext>();
+                vk.lock_frame = Some(super::imports::lock_frame);
+                vk.unlock_frame = Some(super::imports::unlock_frame);
+            }
+            let status = av_hwframe_ctx_init(frames);
+            if status < 0 {
+                av_buffer_unref(&mut frames);
+                return Err(format!(
+                    "FFmpeg cannot make Vulkan frames for {}x{} pictures of format {} (error {status})",
+                    shape.0, shape.1, shape.2
+                ));
+            }
+            self.frames = frames;
+            self.shape = shape;
+            Ok(())
+        }
+    }
+
     /// Maps the VAAPI picture `source` into `target`, an empty frame, as a Vulkan picture.
     ///
     /// # Safety
     /// `source` must be a live VAAPI frame and `target` an empty one.
     pub unsafe fn map(&mut self, source: *const AVFrame, target: *mut AVFrame) -> Result<(), String> {
         unsafe extern "C" {
-            fn av_hwframe_ctx_alloc(device: *mut AVBufferRef) -> *mut AVBufferRef;
-            fn av_hwframe_ctx_init(reference: *mut AVBufferRef) -> c_int;
             fn av_buffer_ref(reference: *const AVBufferRef) -> *mut AVBufferRef;
         }
         // SAFETY: Caller guarantees `source` is a live VAAPI frame and `target` is an empty AVFrame.
@@ -108,33 +162,7 @@ impl VaapiMap {
                     shape.2
                 ));
             }
-            if self.frames.is_null() || self.shape != shape {
-                av_buffer_unref(&mut self.frames);
-                let mut frames = av_hwframe_ctx_alloc(self.device);
-                if frames.is_null() {
-                    return Err("FFmpeg cannot allocate a Vulkan frames context".into());
-                }
-                let context = &mut *(*frames).data.cast::<AVHWFramesContext>();
-                context.format = AV_PIX_FMT_VULKAN;
-                // A 4:4:4 surface as the single-plane format its Vulkan image is in.
-                context.sw_format = interleaved.map_or(vaapi.sw_format, |(format, _)| format);
-                context.width = vaapi.width;
-                context.height = vaapi.height;
-                // Mapped frames only: no images of its own up front.
-                context.initial_pool_size = 0;
-                // What `Planes::copy` knows the mapped pictures by (`mapped_frames`).
-                context.user_opaque = MAPPED.as_ptr().cast_mut().cast();
-                let status = av_hwframe_ctx_init(frames);
-                if status < 0 {
-                    av_buffer_unref(&mut frames);
-                    return Err(format!(
-                        "FFmpeg cannot make Vulkan frames for {}x{} pictures of format {} (error {status})",
-                        shape.0, shape.1, shape.2
-                    ));
-                }
-                self.frames = frames;
-                self.shape = shape;
-            }
+            self.ensure_frames(vaapi, shape, interleaved)?;
             // Whether the surface's kept import served the picture, when one of ours mapped it.
             #[allow(unused_mut)]
             let mut cached = None;
@@ -144,9 +172,13 @@ impl VaapiMap {
                 match imports.map(source, target, self.frames, ten_bit, interleaved.is_some()) {
                     Ok(hit) => cached = Some(hit),
                     Err(why) => {
-                        // `target` is empty again; FFmpeg maps this picture and the rest.
+                        // `target` is empty again; drop custom `lock_frame`/`unlock_frame` hooks and
+                        // recreate `self.frames` with FFmpeg's defaults before fallback mapping.
                         note(&format!("VAAPI pictures are imported into Vulkan anew for every picture from now on: {why}"));
                         self.imports = None;
+                        av_buffer_unref(&mut self.frames);
+                        self.shape = (0, 0, AV_PIX_FMT_NONE);
+                        self.ensure_frames(vaapi, shape, interleaved)?;
                     }
                 }
             }

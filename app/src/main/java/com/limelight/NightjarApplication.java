@@ -21,7 +21,7 @@ public class NightjarApplication extends Application {
         crashCapture.start(this);
         com.limelight.pin.PinGate.install(this);
         com.limelight.console.OpenPlay.install(this);
-        com.limelight.console.SetupCard.atStart(this);
+        com.limelight.console.SetupCard.atStartAsync(this);
         com.limelight.binding.usb.UsbForwarding.syncPersistentPermission(this);
     }
 }

@@ -308,6 +308,54 @@ fn screenshot_retention_keeps_the_newest_and_trims_oldest_first() {
 }
 
 #[test]
+fn spawn_screenshot_encode_fires_waker_after_pushing_result() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    };
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = std::env::temp_dir().join(format!("nightjar-shot-waker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let out_path = tmp_dir.join("test.png");
+
+    let _ = take_screenshot_results();
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let saw_result_before_waker = Arc::new(AtomicBool::new(false));
+    let done_clone = Arc::clone(&done);
+    let saw_clone = Arc::clone(&saw_result_before_waker);
+
+    let captured = CapturedScreenshot {
+        pixels: vec![0xFF, 0x00, 0x80, 0xFF],
+        width: 1,
+        height: 1,
+    };
+    spawn_screenshot_encode(captured, out_path.clone(), move || {
+        // Waker runs strictly after `push_screenshot_result`, so results are visible immediately.
+        let results = take_screenshot_results();
+        saw_clone.store(results.len() == 1 && results[0].is_ok(), Ordering::Release);
+        let (lock, cv) = &*done_clone;
+        *lock.lock().unwrap() = true;
+        cv.notify_one();
+    })
+    .unwrap();
+
+    let (lock, cv) = &*done;
+    let guard = lock.lock().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut g = guard;
+    while !*g {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        assert!(!wait.is_zero(), "screenshot waker timed out");
+        let (next, _) = cv.wait_timeout(g, wait).unwrap();
+        g = next;
+    }
+    assert!(saw_result_before_waker.load(Ordering::Acquire));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
 fn exclusive_fullscreen_mode_selection_matches_physical_pixels_for_hidpi() {
     let mode = |w, h, pixel_density, refresh_rate| FullscreenModeCandidate {
         w,

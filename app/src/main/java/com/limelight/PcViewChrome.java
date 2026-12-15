@@ -249,7 +249,13 @@ final class PcViewChrome {
     /** What OK does on this PC, which is what a tap does: the word must not promise anything else. */
     private CharSequence goWord(PcView.ComputerObject computer) {
         PcGridAdapter.RowState state = computer.rowState();
-        if (LaunchPolicy.resumesOnPcTap(PreferenceConfiguration.readPreferences(view).quickResume, state == PcGridAdapter.RowState.RUNNING)) {
+        boolean quickResume = false;
+        try {
+            quickResume = android.preference.PreferenceManager.getDefaultSharedPreferences(view)
+                    .getBoolean("checkbox_quick_resume", false);
+        } catch (ClassCastException ignored) {
+        }
+        if (LaunchPolicy.resumesOnPcTap(quickResume, state == PcGridAdapter.RowState.RUNNING)) {
             return view.getString(R.string.applist_menu_resume);
         }
         if (state == PcGridAdapter.RowState.RUNNING) return view.getString(R.string.console_hint_open);

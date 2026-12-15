@@ -376,9 +376,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_frameWarpForP
     out: JFloatArray,
 ) -> jint {
     let (code, values) = frame_warp::warp_for(frame_warp::frame_for_pts(pts_us));
-    if env.get_array_length(&out).unwrap_or(0) < values.len() as i32
-        || env.set_float_array_region(&out, 0, &values).is_err()
-    {
+    if !bridge::write_floats(&env, &out, &values) {
         return frame_warp::WARP_INACTIVE;
     }
     code
@@ -394,9 +392,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_frameWarpPeek
     out: JFloatArray,
 ) -> jint {
     let (code, values) = frame_warp::peek_for(frame_warp::frame_for_pts(pts_us));
-    if env.get_array_length(&out).unwrap_or(0) < values.len() as i32
-        || env.set_float_array_region(&out, 0, &values).is_err()
-    {
+    if !bridge::write_floats(&env, &out, &values) {
         return frame_warp::WARP_INACTIVE;
     }
     code
@@ -430,23 +426,19 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_frameWarpMask
         frame_warp::MaskUpdate::Cleared => return frame_warp::MASK_CLEARED,
         frame_warp::MaskUpdate::New(mask) => mask,
     };
-    if env.get_array_length(&size).unwrap_or(0) < 2
-        || env
-            .set_int_array_region(&size, 0, &[i32::from(mask.width), i32::from(mask.height)])
-            .is_err()
-    {
+    if !bridge::write_ints(
+        &env,
+        &size,
+        &[i32::from(mask.width), i32::from(mask.height)],
+    ) {
         return frame_warp::MASK_TOO_SMALL;
     }
     let count = usize::from(mask.width) * usize::from(mask.height);
-    if (env.get_array_length(&cells).unwrap_or(0) as usize) < count {
+    if !bridge::array_len(&env, &cells).is_some_and(|len| len >= count) {
         return frame_warp::MASK_TOO_SMALL;
     }
     let mut bytes = vec![0u8; count];
-    if !frame_warp::pack_r8(&mask, &mut bytes)
-        || env
-            .set_byte_array_region(&cells, 0, bridge::jbytes(&bytes))
-            .is_err()
-    {
+    if !frame_warp::pack_r8(&mask, &mut bytes) || !bridge::write_bytes(&env, &cells, &bytes) {
         return frame_warp::MASK_TOO_SMALL;
     }
     i32::from(mask.generation)
@@ -472,8 +464,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_frameWarpStat
 ) -> jint {
     let mut numbers = [0.0f32; frame_warp::STATUS_NUMBERS];
     let state = frame_warp::status(&mut numbers);
-    if env.get_array_length(&out).unwrap_or(0) >= numbers.len() as i32 {
-        let _ = env.set_float_array_region(&out, 0, &numbers);
-    }
+    let _ = bridge::write_floats(&env, &out, &numbers);
     state
 }

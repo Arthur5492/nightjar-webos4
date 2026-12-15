@@ -213,7 +213,7 @@ final class PadCustomButtonView extends View {
                     for (int h = 0; h < history; h++) {
                         float hx = getLeft() + event.getHistoricalX(index, h);
                         float hy = getTop() + event.getHistoricalY(index, h);
-                        aimForwarder.move(aimToken, hx, hy, PadControlView.eventTimeNs(event, h), density);
+                        aimForwarder.move(aimToken, hx, hy, PadControlView.eventTimeNs(event, h), density, true);
                     }
                     float fx = getLeft() + event.getX(index);
                     float fy = getTop() + event.getY(index);

@@ -11,13 +11,28 @@ use crate::media;
 use super::super::playout::{Fed, Playout};
 use super::{lock, Notice, Shared};
 
-/// What the stream's packets are.
+/// Windows 7.1.4 WASAPI exclusive/shared mixer runs at 48 kHz.
+#[cfg(any(windows, test))]
+const WASAPI_RATE: u32 = 48_000;
+
+/// What decodes each packet into interleaved `f32` frames at the sink sample rate.
 pub(in crate::stream) enum AudioDecoder {
     Opus(media::OpusDecoder),
     /// s16le samples, `channels` interleaved.
     Pcm { channels: usize },
     /// s24le samples (packed 3 bytes/sample), `channels` interleaved.
     Pcm24 { channels: usize },
+    /// Decoded PCM linearly resampled to `dst_rate` for fixed-rate sinks such as Windows 7.1.4 WASAPI.
+    #[cfg(any(windows, test))]
+    Resample {
+        inner: Box<AudioDecoder>,
+        src_rate: u32,
+        dst_rate: u32,
+        phase: f64,
+        prev_frame: Vec<f32>,
+        has_prev: bool,
+        scratch: Vec<f32>,
+    },
 }
 
 impl AudioDecoder {
@@ -25,6 +40,25 @@ impl AudioDecoder {
         match self {
             Self::Opus(decoder) => decoder.channels,
             Self::Pcm { channels } | Self::Pcm24 { channels } => *channels,
+            #[cfg(any(windows, test))]
+            Self::Resample { inner, .. } => inner.channels(),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn with_target_rate(self, src_rate: u32, dst_rate: u32) -> Self {
+        if src_rate == dst_rate || src_rate == 0 || dst_rate == 0 {
+            return self;
+        }
+        let channels = self.channels().max(1);
+        Self::Resample {
+            inner: Box::new(self),
+            src_rate,
+            dst_rate,
+            phase: 0.0,
+            prev_frame: vec![0.0; channels],
+            has_prev: false,
+            scratch: Vec::new(),
         }
     }
 
@@ -55,7 +89,83 @@ impl AudioDecoder {
             Self::Pcm { channels } => {
                 media::pcm_s16le(packet, *channels, pcm.len() / (*channels).max(1), pcm) as i32
             }
+            #[cfg(any(windows, test))]
+            Self::Resample {
+                inner,
+                src_rate,
+                dst_rate,
+                phase,
+                prev_frame,
+                has_prev,
+                scratch,
+            } => {
+                let ch = inner.channels().max(1);
+                let max_out_frames = pcm.len() / ch;
+                let Some(bytes) = packet else {
+                    pcm[..max_out_frames * ch].fill(0.0);
+                    *has_prev = false;
+                    *phase = 0.0;
+                    return max_out_frames as i32;
+                };
+                let min_pcm_frames = bytes.len() / (ch * 2).max(1) + 1;
+                let needed_in = ((max_out_frames as u64 * u64::from(*src_rate))
+                    .div_ceil(u64::from(*dst_rate)) as usize
+                    + 8)
+                .max(min_pcm_frames)
+                .max(5760);
+                scratch.resize(needed_in * ch, 0.0);
+                let in_frames = inner.decode(Some(bytes), scratch);
+                if in_frames <= 0 {
+                    return in_frames;
+                }
+                let in_frames = in_frames as usize;
+                let step = f64::from(*src_rate) / f64::from(*dst_rate);
+                let limit = (in_frames - 1) as f64;
+                let mut out_frame = 0usize;
+                while *phase < limit && out_frame < max_out_frames {
+                    let dst = &mut pcm[out_frame * ch..(out_frame + 1) * ch];
+                    if *phase < 0.0 {
+                        let frac = (*phase + 1.0) as f32;
+                        let first = &scratch[..ch];
+                        if *has_prev {
+                            for c in 0..ch {
+                                dst[c] = prev_frame[c] + (first[c] - prev_frame[c]) * frac;
+                            }
+                        } else {
+                            dst.copy_from_slice(first);
+                        }
+                    } else {
+                        let i0 = *phase as usize;
+                        let frac = (*phase - i0 as f64) as f32;
+                        let a = &scratch[i0 * ch..(i0 + 1) * ch];
+                        let b = &scratch[(i0 + 1) * ch..(i0 + 2) * ch];
+                        for c in 0..ch {
+                            dst[c] = a[c] + (b[c] - a[c]) * frac;
+                        }
+                    }
+                    out_frame += 1;
+                    *phase += step;
+                }
+                prev_frame.copy_from_slice(&scratch[(in_frames - 1) * ch..in_frames * ch]);
+                *has_prev = true;
+                // Clamp on early output truncation so the next packet never extrapolates with frac < 0.
+                *phase = (*phase - in_frames as f64).max(-1.0);
+                if out_frame == 0 && max_out_frames > 0 {
+                    pcm[..ch].copy_from_slice(&prev_frame[..ch]);
+                    out_frame = 1;
+                }
+                out_frame as i32
+            }
         }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn scaled_frame_samples(src_rate: u32, dst_rate: u32, frame_samples: usize) -> usize {
+    if src_rate == dst_rate || src_rate == 0 || dst_rate == 0 {
+        frame_samples
+    } else {
+        ((frame_samples as u64 * u64::from(dst_rate)).div_ceil(u64::from(src_rate)) as usize).max(1)
     }
 }
 
@@ -180,6 +290,9 @@ pub struct Audio {
     callback: *const Mutex<Playout>,
     /// The no-output-device toast was shown: once per stream, not per reopen attempt.
     no_output_noted: bool,
+    /// Scratch list of upgraded controller headphone sinks, reused across `play` calls so we
+    /// snapshot `shared.controller_audio` before taking the `sink` or `playout` locks.
+    controller_sinks: Vec<Arc<Mutex<crate::controller_audio::Playback>>>,
 }
 
 // SAFETY: SDL audio streams are thread-safe; the pointers are used by the audio thread and
@@ -203,6 +316,7 @@ impl Audio {
             wasapi: None,
             callback: std::ptr::null(),
             no_output_noted: false,
+            controller_sinks: Vec::new(),
         }
     }
 
@@ -344,6 +458,9 @@ impl Audio {
     /// it does on SDL.
     #[cfg(windows)]
     fn init_wasapi(&mut self, decoder: AudioDecoder, frame_samples: usize) {
+        let decoder = decoder.with_target_rate(self.sample_rate, WASAPI_RATE);
+        let playout_frame_samples =
+            scaled_frame_samples(self.sample_rate, WASAPI_RATE, frame_samples);
         // The picked output device too: WASAPI resolves its name, falling back to the default
         // output (said in the log) when no active endpoint has that name.
         match super::super::wasapi::Output::open_named(&self.output_device) {
@@ -351,12 +468,15 @@ impl Audio {
                 let period = output.period_frames();
                 let playout = Arc::new(Mutex::new(Playout::with_sample_rate(
                     decoder,
-                    48_000,
-                    frame_samples,
+                    WASAPI_RATE,
+                    playout_frame_samples,
                     period,
                 )));
                 lock(&output.queue).playout = Some(playout.clone());
-                eprintln!("nightjar: audio: 7.1.4 through WASAPI, {} frames a period", period);
+                eprintln!(
+                    "nightjar: audio: 7.1.4 through WASAPI ({} Hz -> {} Hz), {} frames a period",
+                    self.sample_rate, WASAPI_RATE, period
+                );
                 self.playout = Some(playout);
                 self.wasapi = Some(output);
             }
@@ -364,12 +484,113 @@ impl Audio {
                 eprintln!("nightjar: no 7.1.4 audio output ({e})");
                 self.playout = Some(Arc::new(Mutex::new(Playout::with_sample_rate(
                     decoder,
-                    48_000,
-                    frame_samples,
+                    WASAPI_RATE,
+                    playout_frame_samples,
                     0,
                 ))));
             }
         }
+    }
+
+    fn sink_sample_rate(&self) -> u32 {
+        #[cfg(windows)]
+        if self.wasapi.is_some() {
+            return WASAPI_RATE;
+        }
+        self.sample_rate
+    }
+
+    fn haptics_sample_rate(&self) -> u32 {
+        #[cfg(windows)]
+        if self.wasapi.is_some() {
+            return WASAPI_RATE;
+        }
+        self.shared
+            .counters
+            .audio_sample_rate
+            .load(Ordering::Relaxed)
+            .max(48_000)
+    }
+
+    fn play_locked(&self, packet: Option<&[u8]>, playout: &Arc<Mutex<Playout>>) {
+        // The output's lock first, as SDL takes it before calling `conceal`.
+        let mut sink = self.sink();
+        let mut playout = lock(playout);
+        playout.set_muted(self.shared.background_muted.load(Ordering::Relaxed));
+        let channels = playout.channels();
+        let bytes_per_sample = 4 * channels as i32;
+        let queued = sink.queued();
+        let fed = playout.packet(packet, (queued / bytes_per_sample) as usize);
+        let counters = &self.shared.counters;
+        let bytes_per_us =
+            f64::from(self.sink_sample_rate().max(1)) * f64::from(bytes_per_sample) / 1_000_000.0;
+        counters.audio_queued_us.store((f64::from(queued) / bytes_per_us) as u64, Ordering::Relaxed);
+        counters.audio_concealed.fetch_add(playout.take_concealed(), Ordering::Relaxed);
+        if playout.take_bursts_started() {
+            eprintln!(
+                "nightjar: audio: packets arrive in late bursts, keeping them to grow the cushion ({:.1} ms queued)",
+                f64::from(queued) / bytes_per_us / 1000.0
+            );
+        }
+        let lead = match fed {
+            Fed::Play { lead, underrun } => {
+                if underrun {
+                    counters.audio_underruns.fetch_add(1, Ordering::Relaxed);
+                }
+                lead
+            }
+            Fed::Dropped => {
+                counters.audio_dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            Fed::Trimmed => {
+                counters.audio_dropped.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "nightjar: audio: clock drift, trimmed a packet with {:.1} ms queued",
+                    f64::from(queued) / bytes_per_us / 1000.0
+                );
+                return;
+            }
+            Fed::Failed => return,
+        };
+        let pcm = playout.pcm();
+        if self.shared.audio_haptics_enabled.load(Ordering::Relaxed) && channels > 0 {
+            let active = &pcm[lead * channels..];
+            let frames = active.len() / channels;
+            let mut mono = [0i16; 1920];
+            let max_frames = mono.len().min(frames);
+            for (dst, frame) in mono[..max_frames]
+                .iter_mut()
+                .zip(active.chunks_exact(channels))
+            {
+                let sample = match channels {
+                    1 => frame[0],
+                    2 => (frame[0] + frame[1]) * 0.5,
+                    3 => (frame[0] + frame[1] + frame[2]) / 3.0,
+                    4 => (frame[0] + frame[1] + frame[2] + frame[3]) * 0.25,
+                    _ => {
+                        // Standard Moonlight surround order (5.1/7.1/7.1.4): FL(0), FR(1), C(2), LFE(3)...
+                        (frame[0] + frame[1]) * 0.5 + frame[2] / 3.0 + frame[3] * 1.5
+                    }
+                };
+                *dst = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+            }
+            if max_frames > 0 {
+                let sample_rate = self.haptics_sample_rate();
+                self.shared.audio_haptics_ring.try_push_interleaved(
+                    &mono[..max_frames],
+                    1,
+                    sample_rate,
+                );
+            }
+        }
+        let mut routed = false;
+        for headphones in &self.controller_sinks {
+            routed |= lock(headphones).headphones(&pcm[lead * channels..], channels);
+        }
+        if routed { playout.stop(); sink.clear(); counters.audio_queued_us.store(0, Ordering::Relaxed); return; }
+        if sink.is_none() { return; }
+        sink.put(pcm);
     }
 }
 
@@ -519,7 +740,7 @@ impl AudioRenderer for Audio {
         self.sample_rate = sample_rate;
         self.last_device_gen = self.shared.audio_devices_changed.load(Ordering::Acquire);
         #[cfg(windows)]
-        if channels == super::super::wasapi::CHANNELS && sample_rate == 48_000 {
+        if channels == super::super::wasapi::CHANNELS {
             self.init_wasapi(decoder, setup.samples_per_frame as usize);
             self.shared.counters.audio_channels.store(channels as u64, Ordering::Relaxed);
             return Ok(());
@@ -582,93 +803,19 @@ impl AudioRenderer for Audio {
             self.shared.counters.audio_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
         self.maybe_reopen_on_hotplug();
-        let Some(playout) = self.playout.as_ref() else {
+        let Some(playout) = self.playout.as_ref().cloned() else {
             return;
         };
-        // The output's lock first, as SDL takes it before calling `conceal`.
-        let mut sink = self.sink();
-        let mut playout = lock(playout);
-        playout.set_muted(self.shared.background_muted.load(Ordering::Relaxed));
-        let channels = playout.channels();
-        let bytes_per_sample = 4 * channels as i32;
-        let queued = sink.queued();
-        let fed = playout.packet(packet, (queued / bytes_per_sample) as usize);
-        let counters = &self.shared.counters;
-        let bytes_per_us = f64::from(self.sample_rate.max(1)) * f64::from(bytes_per_sample) / 1_000_000.0;
-        counters.audio_queued_us.store((f64::from(queued) / bytes_per_us) as u64, Ordering::Relaxed);
-        counters.audio_concealed.fetch_add(playout.take_concealed(), Ordering::Relaxed);
-        if playout.take_bursts_started() {
-            eprintln!(
-                "nightjar: audio: packets arrive in late bursts, keeping them to grow the cushion ({:.1} ms queued)",
-                f64::from(queued) / bytes_per_us / 1000.0
-            );
-        }
-        let lead = match fed {
-            Fed::Play { lead, underrun } => {
-                if underrun {
-                    counters.audio_underruns.fetch_add(1, Ordering::Relaxed);
-                }
-                lead
-            }
-            Fed::Dropped => {
-                counters.audio_dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Fed::Trimmed => {
-                counters.audio_dropped.fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "nightjar: audio: clock drift, trimmed a packet with {:.1} ms queued",
-                    f64::from(queued) / bytes_per_us / 1000.0
-                );
-                return;
-            }
-            Fed::Failed => return,
-        };
-        let pcm = playout.pcm();
-        if self.shared.audio_haptics_enabled.load(Ordering::Relaxed) && channels > 0 {
-            let active = &pcm[lead * channels..];
-            let frames = active.len() / channels;
-            let mut mono = [0i16; 1920];
-            let max_frames = mono.len().min(frames);
-            for (dst, frame) in mono[..max_frames]
-                .iter_mut()
-                .zip(active.chunks_exact(channels))
-            {
-                let sample = match channels {
-                    1 => frame[0],
-                    2 => (frame[0] + frame[1]) * 0.5,
-                    3 => (frame[0] + frame[1] + frame[2]) / 3.0,
-                    4 => (frame[0] + frame[1] + frame[2] + frame[3]) * 0.25,
-                    _ => {
-                        // Standard Moonlight surround order (5.1/7.1/7.1.4): FL(0), FR(1), C(2), LFE(3)...
-                        (frame[0] + frame[1]) * 0.5 + frame[2] / 3.0 + frame[3] * 1.5
-                    }
-                };
-                *dst = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
-            }
-            if max_frames > 0 {
-                let sample_rate = self
-                    .shared
-                    .counters
-                    .audio_sample_rate
-                    .load(Ordering::Relaxed)
-                    .max(48_000);
-                self.shared.audio_haptics_ring.try_push_interleaved(
-                    &mono[..max_frames],
-                    1,
-                    sample_rate,
-                );
-            }
-        }
-        let mut routed = false;
+        // Snapshot controller sinks before acquiring `sink`/`playout` locks so we never hold
+        // audio playout/stream locks across `shared.controller_audio`.
+        self.controller_sinks.clear();
         if self.shared.controller_audio.has_any() {
-            for headphones in lock(&self.shared.controller_audio).iter().filter_map(std::sync::Weak::upgrade) {
-                routed |= lock(&headphones).headphones(&pcm[lead * channels..], channels);
-            }
+            let guard = lock(&self.shared.controller_audio);
+            self.controller_sinks
+                .extend(guard.iter().filter_map(std::sync::Weak::upgrade));
         }
-        if routed { playout.stop(); sink.clear(); counters.audio_queued_us.store(0, Ordering::Relaxed); return; }
-        if sink.is_none() { return; }
-        sink.put(pcm);
+        self.play_locked(packet, &playout);
+        self.controller_sinks.clear();
     }
 
     fn cleanup(&mut self) {
@@ -751,5 +898,72 @@ mod drop_tests {
         // 10 ms lead at 96 kHz = 960 frames, plus 200 decoded frames = 1160 frames (2320 samples).
         assert_eq!(fed, Fed::Play { lead: 960, underrun: false });
         assert_eq!(playout.pcm().len(), (960 + 200) * 2);
+    }
+
+    #[test]
+    fn hires_714_wasapi_resampler_converts_all_hires_rates_to_48khz() {
+        for (src_rate, packet_frames) in [(44_100u32, 220usize), (88_200, 220), (96_000, 200)] {
+            let channels = 12usize;
+            let decoder = AudioDecoder::Pcm24 { channels }.with_target_rate(src_rate, WASAPI_RATE);
+            let scaled = scaled_frame_samples(src_rate, WASAPI_RATE, packet_frames);
+            let mut playout = Playout::with_sample_rate(decoder, WASAPI_RATE, scaled, 0);
+
+            // Feed 10 packets of a +0.5 constant ramp (each channel constant +0.5 -> [0x00, 0x00, 0x40])
+            // and verify WASAPI receives valid 48 kHz frames at expected scaled rate without clipping.
+            let mut pkt = Vec::with_capacity(packet_frames * channels * 3);
+            for _ in 0..packet_frames * channels {
+                pkt.extend_from_slice(&[0x00, 0x00, 0x40]);
+            }
+            let mut total_out_frames = 0usize;
+            for i in 0..10 {
+                let fed = playout.packet(Some(&pkt), if i == 0 { 0 } else { 480 });
+                let lead = match fed {
+                    Fed::Play { lead, .. } => lead,
+                    other => panic!("{src_rate} Hz packet {i} unexpected status: {other:?}"),
+                };
+                let pcm = &playout.pcm()[lead * channels..];
+                assert!(!pcm.is_empty());
+                assert!(pcm.iter().all(|&s| (s - 0.5).abs() < 1e-4));
+                total_out_frames += pcm.len() / channels;
+            }
+            let expected = (10 * packet_frames) * WASAPI_RATE as usize / src_rate as usize;
+            assert!(
+                total_out_frames.abs_diff(expected) <= 2,
+                "{src_rate} Hz resampled {total_out_frames} vs expected ~{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn resampler_phase_stays_clamped_after_output_truncation() {
+        let mut decoder = AudioDecoder::Pcm { channels: 1 }.with_target_rate(96_000, 48_000);
+        // 100 s16le frames at +0.5 (16384 = 0x4000), fed into a 10-frame buffer to force early truncation.
+        let pkt: Vec<u8> = std::iter::repeat_n([0x00u8, 0x40], 100).flatten().collect();
+        let mut tiny_out = [0.0f32; 10];
+        assert_eq!(decoder.decode(Some(&pkt), &mut tiny_out), 10);
+        if let AudioDecoder::Resample { phase, .. } = &decoder {
+            assert!(
+                *phase >= -1.0,
+                "phase must never fall below -1.0, got {phase}"
+            );
+        }
+        // Next packet steps from 0.25 to 0.75: if phase were < -1.0, interpolation would extrapolate
+        // well outside [0.25, 0.75].
+        let next_pkt: Vec<u8> = (0..100)
+            .flat_map(|i| {
+                let sample = if i == 0 { 8192i16 } else { 24576i16 };
+                sample.to_le_bytes()
+            })
+            .collect();
+        let mut full_out = [0.0f32; 128];
+        let frames = decoder.decode(Some(&next_pkt), &mut full_out) as usize;
+        assert!(frames > 0);
+        assert!(
+            full_out[..frames]
+                .iter()
+                .all(|&s| (0.24..=0.76).contains(&s)),
+            "truncated resampler phase extrapolated out of bounds: {:?}",
+            &full_out[..frames.min(8)]
+        );
     }
 }

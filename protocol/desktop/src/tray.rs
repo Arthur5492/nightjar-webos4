@@ -152,13 +152,63 @@ impl MenuCopy {
     }
 }
 
+/// Lightweight snapshot of the inputs that drive `MenuCopy` so steady-state `SystemTray::sync`
+/// calls at 60–240+ Hz do zero heap allocations and skip redundant backend updates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TraySyncKey {
+    wake_enabled: bool,
+    running: bool,
+    paused_for_stream: bool,
+    conflict: bool,
+    targets: usize,
+    show_label: &'static str,
+}
+
+impl TraySyncKey {
+    fn current(wake_enabled: bool, wake_status: &WakeRelayView) -> Self {
+        Self {
+            wake_enabled,
+            running: wake_status.running,
+            paused_for_stream: wake_status.paused_for_stream,
+            conflict: wake_status.conflict,
+            targets: wake_status.targets,
+            show_label: tr("Show Nightjar"),
+        }
+    }
+}
+
+enum TrayBackend {
+    Live(PlatformTray),
+    #[cfg(test)]
+    Fake(std::sync::Arc<std::sync::Mutex<Vec<MenuCopy>>>),
+}
+
+impl TrayBackend {
+    fn update(&mut self, copy: MenuCopy) {
+        match self {
+            Self::Live(platform) => platform.update(copy),
+            #[cfg(test)]
+            Self::Fake(updates) => updates.lock().unwrap().push(copy),
+        }
+    }
+
+    fn destroy(self) {
+        match self {
+            Self::Live(platform) => platform.destroy(),
+            #[cfg(test)]
+            Self::Fake(_) => {}
+        }
+    }
+}
+
 /// Cross-platform system tray owner managed by `App`.
 pub struct SystemTray {
-    backend: Option<PlatformTray>,
+    backend: Option<TrayBackend>,
     rx: Receiver<TrayEvent>,
     tx: Sender<TrayEvent>,
     waker: Waker,
     last_copy: Option<MenuCopy>,
+    last_sync: Option<TraySyncKey>,
     /// Set once `PlatformTray::create` fails while `want_active` stays true so we log once
     /// instead of retrying at 60–240 Hz; cleared when `want_active` toggles back to `false`.
     create_failed: bool,
@@ -173,6 +223,7 @@ impl SystemTray {
             tx,
             waker,
             last_copy: None,
+            last_sync: None,
             create_failed: false,
         }
     }
@@ -184,7 +235,9 @@ impl SystemTray {
 
     /// Synchronizes tray presence and menu/tooltip text with `want_active` and wake relay status.
     pub fn sync(&mut self, want_active: bool, wake_enabled: bool, wake_status: &WakeRelayView) {
-        self.sync_with(want_active, wake_enabled, wake_status, PlatformTray::create);
+        self.sync_with(want_active, wake_enabled, wake_status, |copy, tx, waker| {
+            PlatformTray::create(copy, tx, waker).map(TrayBackend::Live)
+        });
     }
 
     fn sync_with<F>(
@@ -194,22 +247,27 @@ impl SystemTray {
         wake_status: &WakeRelayView,
         create: F,
     ) where
-        F: FnOnce(MenuCopy, Sender<TrayEvent>, Waker) -> Result<PlatformTray, String>,
+        F: FnOnce(MenuCopy, Sender<TrayEvent>, Waker) -> Result<TrayBackend, String>,
     {
         if !want_active {
             self.destroy();
             self.create_failed = false;
             return;
         }
+        if self.backend.is_none() && self.create_failed {
+            return;
+        }
+        let key = TraySyncKey::current(wake_enabled, wake_status);
+        if self.backend.is_some() && self.last_sync == Some(key) {
+            return;
+        }
         let copy = MenuCopy::current(wake_enabled, wake_status);
         if self.backend.is_none() {
-            if self.create_failed {
-                return;
-            }
             match create(copy.clone(), self.tx.clone(), self.waker.clone()) {
                 Ok(backend) => {
                     self.backend = Some(backend);
                     self.last_copy = Some(copy);
+                    self.last_sync = Some(key);
                 }
                 Err(why) => {
                     self.create_failed = true;
@@ -224,6 +282,7 @@ impl SystemTray {
             }
             self.last_copy = Some(copy);
         }
+        self.last_sync = Some(key);
     }
 
     /// Drains any pending tray events (`Show` / `Quit`).
@@ -242,6 +301,7 @@ impl SystemTray {
             backend.destroy();
         }
         self.last_copy = None;
+        self.last_sync = None;
     }
 }
 
@@ -936,5 +996,46 @@ mod tests {
         }
         assert_eq!(attempts, 2);
         assert!(!tray.is_active());
+    }
+
+    #[test]
+    fn steady_state_tray_sync_skips_redundant_updates_until_state_changes() {
+        let waker: Waker = std::sync::Arc::new(|| {});
+        let mut tray = SystemTray::new(waker);
+        let mut status = WakeRelayView::default();
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::<MenuCopy>::new()));
+        let mut creates = 0usize;
+
+        for _ in 0..10 {
+            let updates = updates.clone();
+            tray.sync_with(true, true, &status, |copy, _, _| {
+                creates += 1;
+                assert_eq!(copy.wake_relay.as_deref(), Some("Wake relay: starting…"));
+                Ok(TrayBackend::Fake(updates))
+            });
+        }
+        assert_eq!(creates, 1);
+        assert!(tray.is_active());
+        assert!(updates.lock().unwrap().is_empty());
+
+        // Real wake-relay state change triggers exactly one update.
+        status.running = true;
+        status.targets = 2;
+        tray.sync_with(true, true, &status, |_, _, _| Err("unexpected".into()));
+        assert_eq!(updates.lock().unwrap().len(), 1);
+        assert_eq!(
+            updates.lock().unwrap()[0].wake_relay.as_deref(),
+            Some("Wake relay: active (2 PCs)")
+        );
+
+        // Repeated steady-state ticks with unchanged status perform zero updates.
+        for _ in 0..10 {
+            tray.sync_with(true, true, &status, |_, _, _| Err("unexpected".into()));
+        }
+        assert_eq!(updates.lock().unwrap().len(), 1);
+
+        tray.destroy();
+        assert!(!tray.is_active());
+        assert!(tray.last_sync.is_none());
     }
 }

@@ -19,9 +19,10 @@ use crate::strings::{tr, trf};
 
 pub use policy::{
     classic_app, classic_library, effective_sort_for_filter, entry_key_of, fit_row,
-    library_filters, neighbour, offered_groups, offered_sorts, recheck_running, saved_classic_app,
-    shown_group, store_name, stream_summary, Copy, Detail, EndAction, Entry, FilterChip, GameState,
-    LibraryFilter, Playing, Recently, RowKind, Running, Starred, CLASSIC_REVISION,
+    library_filters, neighbour, offered_groups, offered_sorts, recheck_running, same_collection,
+    saved_classic_app, shown_group, store_name, stream_summary, Copy, Detail, EndAction, Entry,
+    FilterChip, GameState, LibraryFilter, Playing, Recently, RowKind, Running, Starred,
+    CLASSIC_REVISION,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,6 +355,23 @@ fn arc_opt_eq<T: PartialEq>(cached: &Option<Arc<T>>, shared: Option<&Arc<T>>, bo
 }
 
 impl SourceSig {
+    fn from_source(s: &Source<'_>) -> Self {
+        Self {
+            id: s.id,
+            unique_id: s.unique_id.to_owned(),
+            name: s.name.to_owned(),
+            online: s.online,
+            paired: s.paired,
+            classic: s.classic,
+            host_control: s.host_control,
+            library: s.shared_library.cloned().or_else(|| s.library.cloned().map(Arc::new)),
+            last_played: s.shared_last_played.cloned().or_else(|| s.last_played.cloned().map(Arc::new)),
+            playtime_minutes: s.shared_playtime_minutes.cloned().or_else(|| s.playtime_minutes.cloned().map(Arc::new)),
+            collections: s.shared_collections.cloned().or_else(|| s.collections.cloned().map(Arc::new)),
+            session: s.session.cloned(),
+        }
+    }
+
     fn matches(&self, s: &Source<'_>) -> bool {
         self.id == s.id
             && self.unique_id == s.unique_id
@@ -370,41 +388,74 @@ impl SourceSig {
     }
 }
 
+impl MemoKey {
+    fn from_sources(sources: &[Source<'_>], hidden: &[Favourite]) -> Self {
+        Self {
+            sources: sources.iter().map(SourceSig::from_source).collect(),
+            hidden: hidden.to_vec(),
+        }
+    }
+
+    fn matches(&self, sources: &[Source<'_>], hidden: &[Favourite]) -> bool {
+        self.hidden == hidden
+            && self.sources.len() == sources.len()
+            && self.sources.iter().zip(sources).all(|(sig, s)| sig.matches(s))
+    }
+}
+
+/// Memoized Home shelf projections (`Continue playing`, `Recently played`, `Favourites`).
+#[derive(Clone, Debug)]
+pub struct HomeSlices {
+    pub playing: Vec<Continue>,
+    pub recent: Vec<Recently>,
+    pub starred: Vec<Starred>,
+}
+
+#[derive(Clone, Debug)]
+struct HomeKey {
+    memo: MemoKey,
+    recents: Vec<Recent>,
+    favourites: Vec<Favourite>,
+    recent_limit: usize,
+}
+
+/// Memoized per-PC app list indices (filtered & sorted) and whether any apps are hidden.
+#[derive(Clone, Debug)]
+pub struct PcAppsSlice {
+    pub indices: Vec<usize>,
+    pub any_hidden: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PcAppsKey {
+    host_id: u64,
+    unique_id: String,
+    classic: bool,
+    apps: Arc<Vec<nightjar_policy::http::App>>,
+    library_gen: u64,
+    show_hidden_apps: bool,
+    sort: Sort,
+    hidden: Vec<Favourite>,
+}
+
 #[derive(Default)]
 pub struct LibraryMemo {
     cached: std::cell::RefCell<Option<(MemoKey, Rc<Merged>)>>,
     merges: std::cell::RefCell<u64>,
+    home_cached: std::cell::RefCell<Option<(HomeKey, Rc<HomeSlices>)>>,
+    home_computes: std::cell::RefCell<u64>,
+    pc_cached: std::cell::RefCell<Option<(PcAppsKey, Rc<PcAppsSlice>)>>,
+    pc_computes: std::cell::RefCell<u64>,
 }
 
 impl LibraryMemo {
     pub fn get(&self, sources: &[Source<'_>], hidden: &[Favourite]) -> Rc<Merged> {
         if let Some((prev_key, prev)) = self.cached.borrow().as_ref()
-            && prev_key.hidden == hidden
-            && prev_key.sources.len() == sources.len()
-            && prev_key.sources.iter().zip(sources).all(|(sig, s)| sig.matches(s))
+            && prev_key.matches(sources, hidden)
         {
             return Rc::clone(prev);
         }
-        let key = MemoKey {
-            sources: sources
-                .iter()
-                .map(|s| SourceSig {
-                    id: s.id,
-                    unique_id: s.unique_id.to_owned(),
-                    name: s.name.to_owned(),
-                    online: s.online,
-                    paired: s.paired,
-                    classic: s.classic,
-                    host_control: s.host_control,
-                    library: s.shared_library.cloned().or_else(|| s.library.cloned().map(Arc::new)),
-                    last_played: s.shared_last_played.cloned().or_else(|| s.last_played.cloned().map(Arc::new)),
-                    playtime_minutes: s.shared_playtime_minutes.cloned().or_else(|| s.playtime_minutes.cloned().map(Arc::new)),
-                    collections: s.shared_collections.cloned().or_else(|| s.collections.cloned().map(Arc::new)),
-                    session: s.session.cloned(),
-                })
-                .collect(),
-            hidden: hidden.to_vec(),
-        };
+        let key = MemoKey::from_sources(sources, hidden);
         let merged = Rc::new(Merged::of(sources, hidden));
         *self.merges.borrow_mut() += 1;
         *self.cached.borrow_mut() = Some((key, Rc::clone(&merged)));
@@ -413,6 +464,113 @@ impl LibraryMemo {
 
     pub fn merges(&self) -> u64 {
         *self.merges.borrow()
+    }
+
+    pub fn home_slices(
+        &self,
+        sources: &[Source<'_>],
+        recents: &[Recent],
+        favourites: &[Favourite],
+        hidden: &[Favourite],
+        recent_limit: usize,
+    ) -> Rc<HomeSlices> {
+        if let Some((prev_key, prev)) = self.home_cached.borrow().as_ref()
+            && prev_key.memo.matches(sources, hidden)
+            && prev_key.recents == recents
+            && prev_key.favourites == favourites
+            && prev_key.recent_limit == recent_limit
+        {
+            return Rc::clone(prev);
+        }
+        let playing = continue_playing(sources);
+        let recent = recently_shown(sources, recents, &playing, hidden, recent_limit);
+        let starred = favourite_games(sources, favourites)
+            .into_iter()
+            .filter(|s| not_hidden(sources, s.host, s.app_id, hidden))
+            .collect();
+        let slices = Rc::new(HomeSlices { playing, recent, starred });
+        let key = HomeKey {
+            memo: MemoKey::from_sources(sources, hidden),
+            recents: recents.to_vec(),
+            favourites: favourites.to_vec(),
+            recent_limit,
+        };
+        *self.home_computes.borrow_mut() += 1;
+        *self.home_cached.borrow_mut() = Some((key, Rc::clone(&slices)));
+        slices
+    }
+
+    pub fn home_computes(&self) -> u64 {
+        *self.home_computes.borrow()
+    }
+
+    pub fn pc_apps(
+        &self,
+        source: &Source<'_>,
+        apps: &Arc<Vec<nightjar_policy::http::App>>,
+        library: &Merged,
+        show_hidden_apps: bool,
+        sort: Sort,
+        hidden: &[Favourite],
+    ) -> Rc<PcAppsSlice> {
+        let lib_gen = library.generation();
+        if let Some((prev_key, prev)) = self.pc_cached.borrow().as_ref()
+            && prev_key.host_id == source.id
+            && prev_key.unique_id == source.unique_id
+            && prev_key.classic == source.classic
+            && Arc::ptr_eq(&prev_key.apps, apps)
+            && prev_key.library_gen == lib_gen
+            && prev_key.show_hidden_apps == show_hidden_apps
+            && prev_key.sort == sort
+            && prev_key.hidden.as_slice() == hidden
+        {
+            return Rc::clone(prev);
+        }
+        let mut shown: Vec<usize> = (0..apps.len()).collect();
+        let any_hidden = if hidden.is_empty() {
+            false
+        } else if show_hidden_apps {
+            apps.iter()
+                .any(|app| is_hidden(source, &app.uuid, app.id as u32, hidden))
+        } else {
+            shown.retain(|&idx| {
+                let app = &apps[idx];
+                !is_hidden(source, &app.uuid, app.id as u32, hidden)
+            });
+            shown.len() != apps.len()
+        };
+        let indices = if sort == Sort::default() {
+            shown
+        } else {
+            let refs: Vec<&nightjar_policy::http::App> = shown.iter().map(|&idx| &apps[idx]).collect();
+            pc_order_indices(
+                &refs,
+                source.id,
+                library.shown().iter().chain(library.hidden()),
+                sort,
+            )
+            .into_iter()
+            .map(|at| shown[at])
+            .collect()
+        };
+        let slice = Rc::new(PcAppsSlice { indices, any_hidden });
+        let key = PcAppsKey {
+            host_id: source.id,
+            unique_id: source.unique_id.to_owned(),
+            classic: source.classic,
+            apps: Arc::clone(apps),
+            library_gen: lib_gen,
+            show_hidden_apps,
+            sort,
+            hidden: hidden.to_vec(),
+        };
+        *self.pc_computes.borrow_mut() += 1;
+        *self.pc_cached.borrow_mut() = Some((key, Rc::clone(&slice)));
+        slice
+    }
+
+    pub fn pc_computes(&self) -> u64 {
+        *self.pc_computes.borrow()
     }
 }
 
@@ -466,10 +624,7 @@ fn pc_played<'e>(host: u64, entries: impl IntoIterator<Item = &'e Entry>) -> std
 /// (`nightjar_policy::library_order::pc_order`, the rule Android's list uses too): as the PC
 /// arranged them by title A to Z, sorted otherwise. An app none of the PC's copies in `entries`
 /// matches says nothing of when or how long it was played.
-pub fn pc_list<'a, 'e>(apps: Vec<&'a nightjar_policy::http::App>, host: u64, entries: impl IntoIterator<Item = &'e Entry>, sort: Sort) -> Vec<&'a nightjar_policy::http::App> {
-    if sort == Sort::default() {
-        return apps;
-    }
+fn pc_order_indices<'a, 'e>(apps: &[&'a nightjar_policy::http::App], host: u64, entries: impl IntoIterator<Item = &'e Entry>, sort: Sort) -> Vec<usize> {
     let played = pc_played(host, entries);
     let facts: Vec<nightjar_policy::library_order::Facts> = apps
         .iter()
@@ -478,7 +633,14 @@ pub fn pc_list<'a, 'e>(apps: Vec<&'a nightjar_policy::http::App>, host: u64, ent
             nightjar_policy::library_order::Facts { title: app.name.clone(), last_played, playtime_minutes, host_order: None }
         })
         .collect();
-    nightjar_policy::library_order::pc_order(&facts, sort.by.key(), sort.order.direction()).into_iter().map(|at| apps[at]).collect()
+    nightjar_policy::library_order::pc_order(&facts, sort.by.key(), sort.order.direction())
+}
+
+pub fn pc_list<'a, 'e>(apps: Vec<&'a nightjar_policy::http::App>, host: u64, entries: impl IntoIterator<Item = &'e Entry>, sort: Sort) -> Vec<&'a nightjar_policy::http::App> {
+    if sort == Sort::default() {
+        return apps;
+    }
+    pc_order_indices(&apps, host, entries, sort).into_iter().map(|at| apps[at]).collect()
 }
 
 /// The sorts a PC's own page offers: Play time only while the PC says how long any of its games

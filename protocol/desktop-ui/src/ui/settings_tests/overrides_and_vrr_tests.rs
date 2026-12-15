@@ -625,3 +625,47 @@ fn emulated_controller_extended_models_gate_on_gamepad_override_and_round_trip()
     assert_eq!(f.l.edit_settings.emulated_controller, "usbip_ds5");
     assert!(f.l.edit_overrides.has(&["emulated_controller"]));
 }
+
+#[test]
+fn layered_quit_and_menu_combo_conflict_captures_override_and_survives_untick() {
+    use crate::config::{GamepadMenuCombo, GamepadQuitCombo};
+    let mut f = settings_read_with(Settings {
+        gamepad_quit_combo: GamepadQuitCombo::LbRbAB,
+        gamepad_menu_combo: GamepadMenuCombo::StartSelectLbRb,
+        ..Settings::default()
+    });
+    let pc = f.hosts.list[0].id;
+    f.l.open_host_settings(pc, &f.hosts.list[0]);
+    open_folds(&mut f);
+    in_section(&mut f, "Controller");
+
+    // Changing the PC's exit shortcut onto the inherited Control Center combo resets the
+    // Control Center combo and records that reset in layered overrides so it persists.
+    f.l.edit_settings.gamepad_quit_combo = GamepadQuitCombo::StartSelectLbRb;
+    f.l.edit_overrides
+        .capture(&f.l.edit_settings, &["gamepad_quit_combo"]);
+    f.settle();
+    assert_eq!(
+        f.l.edit_settings.gamepad_menu_combo,
+        GamepadMenuCombo::StartSelect
+    );
+    assert!(
+        f.l.edit_overrides.has(&["gamepad_menu_combo"]),
+        "reset menu combo must be captured in layered overrides"
+    );
+    assert_eq!(
+        f.l.edit_overrides.apply(&f.l.settings).gamepad_menu_combo,
+        GamepadMenuCombo::StartSelect
+    );
+
+    // Clearing the Control Center override back onto a conflicting inherited value resolves the
+    // conflict after the Control Center row and keeps the non-conflicting default captured.
+    f.l.edit_overrides.clear(&["gamepad_menu_combo"]);
+    f.l.edit_settings.gamepad_menu_combo = f.l.settings.gamepad_menu_combo;
+    f.settle();
+    assert_eq!(
+        f.l.edit_settings.gamepad_menu_combo,
+        GamepadMenuCombo::StartSelect
+    );
+    assert!(f.l.edit_overrides.has(&["gamepad_menu_combo"]));
+}

@@ -257,13 +257,12 @@ impl HostService {
                 ports: Some(self.shared.config.ports),
             };
             let [bucketed, legacy] = record.items(&keys, window, crate::crypto::random());
-            let confirmed = self.shared.node.put(&bucketed);
             // Dual-publish compat: a device that has not upgraded looks up only the legacy
-            // static name, so the same record goes out under it too. Best effort: it is
-            // attempted whether or not the bucketed put landed, and its failure neither
-            // fails nor retries this publish, whose result the bucketed put alone decides.
+            // static name, so the same record goes out under it too concurrently. Best effort:
+            // attempted whether or not the bucketed put landed, and its failure neither fails
+            // nor retries this publish, whose result the bucketed put alone decides.
             // (This crate keeps no logger; the bucketed result is what `dht_error` reports.)
-            let _ = self.shared.node.put(&legacy);
+            let (confirmed, _) = self.shared.node.put_both(&bucketed, &legacy);
             let mut devices = self.shared.devices.lock().unwrap();
             if let Some(state) = devices.iter_mut().find(|state| state.device.id == id) {
                 if confirmed > 0 {
@@ -285,50 +284,32 @@ impl HostService {
         }
     }
 
-    fn poll_device(&self, id: &str, keys: &Keys, unix: u64) {
-        let window = record::window(unix);
-        let get = |window: u64| {
-            let (item, _) = self.shared.node.get(
-                &keys.bucket_public(Role::Client, window),
-                &keys.salt(Role::Client, window),
-            );
-            item.and_then(|item| Record::from_item(keys, Role::Client, window, &item))
+    pub(super) fn poll_device(&self, id: &str, keys: &Keys, unix: u64) {
+        // Bucketed and legacy keys (plus the previous window during its freshness overlap) run
+        // concurrently so an idle poll or missing-key fallback never exceeds one LOOKUP_DEADLINE,
+        // and any fresh record for this session cancels the remaining lookups immediately.
+        let queries = keys.lookup_queries(Role::Client, unix, true);
+        let targets: Vec<(&[u8; 32], &[u8])> = queries
+            .iter()
+            .map(|(_, public, salt)| (public, salt.as_slice()))
+            .collect();
+        let is_fresh_match = |record: &Record| {
+            unix.abs_diff(record.time) <= record::CLIENT_FRESH_SECONDS
+                && record.peer_session == self.shared.session
         };
-        let get_legacy = |window: u64| {
-            let (item, _) = self
-                .shared
-                .node
-                .get(&keys.public(Role::Client), &keys.salt(Role::Client, window));
-            item.and_then(|item| Record::from_item(keys, Role::Client, window, &item))
-        };
-        // A record of the previous window is older than the seconds this window has run, so it
-        // can be fresh only in this window's first CLIENT_FRESH_SECONDS; then both windows are
-        // asked at once, so the look takes one lookup's time.
-        let fresh_previous = unix % record::WINDOW_SECONDS <= record::CLIENT_FRESH_SECONDS;
-        let previous = window.saturating_sub(1);
-        let found = if fresh_previous {
-            thread::scope(|scope| {
-                let earlier = thread::Builder::new()
-                    .name("internet play poll".into())
-                    .spawn_scoped(scope, || get(previous));
-                let current = get(window);
-                match earlier {
-                    Ok(earlier) => current.or_else(|| earlier.join().ok().flatten()),
-                    Err(_) => current.or_else(|| get(previous)),
-                }
-            })
-        } else {
-            get(window)
-        };
-        // Legacy fallback, only when no bucketed record answered: a device not yet upgraded
-        // still publishes under its static key. Without it the bucketed look above is the poll.
-        let found = found.or_else(|| get_legacy(window)).or_else(|| {
-            if fresh_previous {
-                get_legacy(previous)
-            } else {
-                None
-            }
-        });
+        let found = self
+            .shared
+            .node
+            .get_concurrent(
+                &targets,
+                None,
+                |index, item| Record::from_item(keys, Role::Client, queries[index].0, &item),
+                |_, record| is_fresh_match(record),
+            )
+            .into_iter()
+            .flatten()
+            .filter(is_fresh_match)
+            .max_by_key(|record| record.time);
         let now = self.shared.node.now();
         let mut devices = self.shared.devices.lock().unwrap();
         let Some(state) = devices.iter_mut().find(|state| state.device.id == id) else {
@@ -336,10 +317,6 @@ impl HostService {
         };
         state.polling = false;
         let Some(record) = found else { return };
-        let fresh = unix.abs_diff(record.time) <= record::CLIENT_FRESH_SECONDS;
-        if !fresh || record.peer_session != self.shared.session {
-            return;
-        }
         state.heard = Some(now);
         if state.answered == Some(record.session) {
             return;

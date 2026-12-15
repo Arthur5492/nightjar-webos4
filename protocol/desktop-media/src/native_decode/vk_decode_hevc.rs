@@ -82,6 +82,7 @@ use std::ffi::CStr;
 use std::fmt;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
 use vk::native::{
@@ -102,14 +103,17 @@ use super::types::{
     HevcVpsParams, HevcVuiParams,
 };
 use super::vk_decode::{
-    DECODE_RING_DEPTH, DecodeRingSlot, DecodedPicture, DeviceGuard, DeviceOwnership, FreeList,
-    OpenSource, OutputLease, OutputMode, PictureSlot, Probe, RingTracker, SemaphoreGuard,
-    SharedDevice, SlotPool, ValidationDiagnostic, VkDecodeError, WAIT, align_up_usize, color_range,
+    BitstreamSink, DECODE_RING_DEPTH, DecodeRingSlot, DecodedPicture, DeviceGuard, DeviceOwnership,
+    FreeList, MappedSlice, OpenSource, OutputLease, OutputMode, PictureSlot, Probe, RingTracker,
+    SemaphoreGuard, SessionOpenGuard, SessionOpenParts, SharedDevice, SlotPool,
+    ValidationDiagnostic, VkDecodeError, WAIT, align_up_usize, annex_b_slices_len, color_range,
     copy_queue_family, describe_component_mapping, destroy_instance_with_validation,
     dpb_format_features_ok, find_memory_type, format_optimal_features, layered_dpb_required,
     make_bitstream_buffer, make_decode_ring, next_session_generation, output_format_features_ok,
-    output_usage_with_storage, plane0_bytes_per_sample, plane0_staging_format,
-    probe_device_general, probe_formats_for_profile, vk_validation_extension_listed,
+    output_usage_with_storage, padded_bitstream_size, plane0_bytes_per_sample,
+    plane0_staging_format, probe_device_general, probe_formats_for_profile,
+    query_output_sharing_families, readback_post_copy_barrier, readback_pre_copy_barrier,
+    vk_validation_extension_listed,
 };
 
 /// Device extensions an owned HEVC session is created with.
@@ -375,6 +379,101 @@ struct HevcPpsFingerprint {
     pps_scc_extension: Option<HevcPpsSccExtension>,
 }
 
+impl HevcPpsFingerprint {
+    /// Compare every frozen PPS field against `params` by reference without cloning vectors or extensions.
+    fn matches(&self, params: &HevcParams) -> bool {
+        let Self {
+            dependent_slice_segments_enabled_flag,
+            output_flag_present_flag,
+            num_extra_slice_header_bits,
+            sign_data_hiding_enabled_flag,
+            cabac_init_present_flag,
+            num_ref_idx_l0_default_active_minus1,
+            num_ref_idx_l1_default_active_minus1,
+            init_qp_minus26,
+            constrained_intra_pred_flag,
+            transform_skip_enabled_flag,
+            cu_qp_delta_enabled_flag,
+            diff_cu_qp_delta_depth,
+            cb_qp_offset,
+            cr_qp_offset,
+            slice_chroma_qp_offsets_present_flag,
+            weighted_pred_flag,
+            weighted_bipred_flag,
+            transquant_bypass_enabled_flag,
+            tiles_enabled_flag,
+            entropy_coding_sync_enabled_flag,
+            num_tile_columns_minus1,
+            num_tile_rows_minus1,
+            uniform_spacing_flag,
+            column_width_minus1,
+            row_height_minus1,
+            loop_filter_across_tiles_enabled_flag,
+            loop_filter_across_slices_enabled_flag,
+            deblocking_filter_control_present_flag,
+            deblocking_filter_override_enabled_flag,
+            deblocking_filter_disabled_flag,
+            beta_offset_div2,
+            tc_offset_div2,
+            pps_scaling_list_data_present_flag,
+            pps_scaling_lists,
+            lists_modification_present_flag,
+            log2_parallel_merge_level_minus2,
+            slice_segment_header_extension_present_flag,
+            pps_extension_present_flag,
+            pps_range_extension,
+            pps_scc_extension_flag,
+            pps_scc_extension,
+        } = self;
+        *dependent_slice_segments_enabled_flag == params.dependent_slice_segments_enabled_flag
+            && *output_flag_present_flag == params.output_flag_present_flag
+            && *num_extra_slice_header_bits == params.num_extra_slice_header_bits
+            && *sign_data_hiding_enabled_flag == params.sign_data_hiding_enabled_flag
+            && *cabac_init_present_flag == params.cabac_init_present_flag
+            && *num_ref_idx_l0_default_active_minus1 == params.num_ref_idx_l0_default_active_minus1
+            && *num_ref_idx_l1_default_active_minus1 == params.num_ref_idx_l1_default_active_minus1
+            && *init_qp_minus26 == params.init_qp_minus26
+            && *constrained_intra_pred_flag == params.constrained_intra_pred_flag
+            && *transform_skip_enabled_flag == params.transform_skip_enabled_flag
+            && *cu_qp_delta_enabled_flag == params.cu_qp_delta_enabled_flag
+            && *diff_cu_qp_delta_depth == params.diff_cu_qp_delta_depth
+            && *cb_qp_offset == params.cb_qp_offset
+            && *cr_qp_offset == params.cr_qp_offset
+            && *slice_chroma_qp_offsets_present_flag == params.slice_chroma_qp_offsets_present_flag
+            && *weighted_pred_flag == params.weighted_pred_flag
+            && *weighted_bipred_flag == params.weighted_bipred_flag
+            && *transquant_bypass_enabled_flag == params.transquant_bypass_enabled_flag
+            && *tiles_enabled_flag == params.tiles_enabled_flag
+            && *entropy_coding_sync_enabled_flag == params.entropy_coding_sync_enabled_flag
+            && *num_tile_columns_minus1 == params.num_tile_columns_minus1
+            && *num_tile_rows_minus1 == params.num_tile_rows_minus1
+            && *uniform_spacing_flag == params.uniform_spacing_flag
+            && *column_width_minus1 == params.column_width_minus1
+            && *row_height_minus1 == params.row_height_minus1
+            && *loop_filter_across_tiles_enabled_flag
+                == params.loop_filter_across_tiles_enabled_flag
+            && *loop_filter_across_slices_enabled_flag
+                == params.loop_filter_across_slices_enabled_flag
+            && *deblocking_filter_control_present_flag
+                == params.deblocking_filter_control_present_flag
+            && *deblocking_filter_override_enabled_flag
+                == params.deblocking_filter_override_enabled_flag
+            && *deblocking_filter_disabled_flag == params.deblocking_filter_disabled_flag
+            && *beta_offset_div2 == params.beta_offset_div2
+            && *tc_offset_div2 == params.tc_offset_div2
+            && *pps_scaling_list_data_present_flag == params.pps_scaling_list_data_present_flag
+            && *pps_scaling_lists == params.pps_scaling_lists
+            && *lists_modification_present_flag == params.lists_modification_present_flag
+            && *log2_parallel_merge_level_minus2 == params.log2_parallel_merge_level_minus2
+            && *slice_segment_header_extension_present_flag
+                == params.slice_segment_header_extension_present_flag
+            && *pps_extension_present_flag == params.pps_extension_present_flag
+            && *pps_range_extension == params.pps_range_extension
+            && *pps_scc_extension_flag == params.pps_scc_extension_flag
+            && *pps_scc_extension == params.pps_scc_extension
+    }
+}
+
 fn pps_fingerprint(params: &HevcParams) -> HevcPpsFingerprint {
     HevcPpsFingerprint {
         dependent_slice_segments_enabled_flag: params.dependent_slice_segments_enabled_flag,
@@ -501,9 +600,150 @@ struct HevcSessionFingerprint {
 }
 
 impl HevcSessionFingerprint {
+    /// Verify `params` matches the open-time fingerprint by reference without cloning parameter sets.
+    fn verify(&self, params: &HevcParams) -> std::result::Result<(), &'static str> {
+        let Self {
+            vps_id,
+            sps_id,
+            pps_id,
+            video_parameter_set_id,
+            coded_width,
+            coded_height,
+            display_width,
+            display_height,
+            bit_depth_luma_minus8,
+            bit_depth_chroma_minus8,
+            chroma_format_idc,
+            chroma_array_type,
+            separate_colour_plane_flag,
+            temporal_id_nesting_flag,
+            conformance_window_flag,
+            conf_win_left_offset,
+            conf_win_right_offset,
+            conf_win_top_offset,
+            conf_win_bottom_offset,
+            profile_tier_level,
+            vps_profile_tier_level,
+            log2_max_pic_order_cnt_lsb_minus4,
+            max_sub_layers_minus1,
+            sub_layer_ordering_info_present_flag,
+            max_dec_pic_buffering_minus1,
+            max_num_reorder_pics,
+            max_latency_increase_plus1,
+            log2_min_luma_coding_block_size_minus3,
+            log2_diff_max_min_luma_coding_block_size,
+            log2_min_luma_transform_block_size_minus2,
+            log2_diff_max_min_luma_transform_block_size,
+            max_transform_hierarchy_depth_inter,
+            max_transform_hierarchy_depth_intra,
+            amp_enabled_flag,
+            sample_adaptive_offset_enabled_flag,
+            pcm_enabled_flag,
+            pcm_sample_bit_depth_luma_minus1,
+            pcm_sample_bit_depth_chroma_minus1,
+            log2_min_pcm_luma_coding_block_size_minus3,
+            log2_diff_max_min_pcm_luma_coding_block_size,
+            pcm_loop_filter_disabled_flag,
+            temporal_mvp_enabled_flag,
+            strong_intra_smoothing_enabled_flag,
+            extension_present_flag,
+            scc_extension_flag,
+            range_extension,
+            scc_extension,
+            vui,
+            scaling_list_enabled_flag,
+            scaling_list_data_present_flag,
+            scaling_lists,
+            num_short_term_ref_pic_sets,
+            short_term_ref_pic_sets,
+            long_term_ref_pics_present_flag,
+            num_long_term_ref_pics_sps,
+            lt_ref_pic_poc_lsb_sps,
+            used_by_curr_pic_lt_sps_flag,
+            pps,
+        } = self;
+        let param_vps_id = params.vps.as_ref().map(|vps| vps.video_parameter_set_id);
+        let param_vps_ptl = params.vps.as_ref().map(|vps| &vps.profile_tier_level);
+        if *vps_id != param_vps_id || vps_profile_tier_level.as_ref() != param_vps_ptl {
+            return Err("VPS parameter-set redefinition needs a new video session \
+                 (the VPS frozen into this session differs)");
+        }
+        if *pps_id != params.pps_id || !pps.matches(params) {
+            return Err("PPS parameter-set redefinition needs a new video session \
+                 (the PPS frozen into this session differs)");
+        }
+        let sps_matches = *sps_id == params.sps_id
+            && *video_parameter_set_id == params.video_parameter_set_id
+            && *coded_width == params.coded_width
+            && *coded_height == params.coded_height
+            && *display_width == params.display_width
+            && *display_height == params.display_height
+            && *bit_depth_luma_minus8 == params.bit_depth_luma_minus8
+            && *bit_depth_chroma_minus8 == params.bit_depth_chroma_minus8
+            && *chroma_format_idc == params.chroma_format_idc
+            && *chroma_array_type == params.chroma_array_type
+            && *separate_colour_plane_flag == params.separate_colour_plane_flag
+            && *temporal_id_nesting_flag == params.temporal_id_nesting_flag
+            && *conformance_window_flag == params.conformance_window_flag
+            && *conf_win_left_offset == params.conf_win_left_offset
+            && *conf_win_right_offset == params.conf_win_right_offset
+            && *conf_win_top_offset == params.conf_win_top_offset
+            && *conf_win_bottom_offset == params.conf_win_bottom_offset
+            && *profile_tier_level == params.profile_tier_level
+            && *log2_max_pic_order_cnt_lsb_minus4 == params.log2_max_pic_order_cnt_lsb_minus4
+            && *max_sub_layers_minus1 == params.max_sub_layers_minus1
+            && *sub_layer_ordering_info_present_flag == params.sub_layer_ordering_info_present_flag
+            && *max_dec_pic_buffering_minus1 == params.max_dec_pic_buffering_minus1
+            && *max_num_reorder_pics == params.max_num_reorder_pics
+            && *max_latency_increase_plus1 == params.max_latency_increase_plus1
+            && *log2_min_luma_coding_block_size_minus3
+                == params.log2_min_luma_coding_block_size_minus3
+            && *log2_diff_max_min_luma_coding_block_size
+                == params.log2_diff_max_min_luma_coding_block_size
+            && *log2_min_luma_transform_block_size_minus2
+                == params.log2_min_luma_transform_block_size_minus2
+            && *log2_diff_max_min_luma_transform_block_size
+                == params.log2_diff_max_min_luma_transform_block_size
+            && *max_transform_hierarchy_depth_inter == params.max_transform_hierarchy_depth_inter
+            && *max_transform_hierarchy_depth_intra == params.max_transform_hierarchy_depth_intra
+            && *amp_enabled_flag == params.amp_enabled_flag
+            && *sample_adaptive_offset_enabled_flag == params.sample_adaptive_offset_enabled_flag
+            && *pcm_enabled_flag == params.pcm_enabled_flag
+            && *pcm_sample_bit_depth_luma_minus1 == params.pcm_sample_bit_depth_luma_minus1
+            && *pcm_sample_bit_depth_chroma_minus1 == params.pcm_sample_bit_depth_chroma_minus1
+            && *log2_min_pcm_luma_coding_block_size_minus3
+                == params.log2_min_pcm_luma_coding_block_size_minus3
+            && *log2_diff_max_min_pcm_luma_coding_block_size
+                == params.log2_diff_max_min_pcm_luma_coding_block_size
+            && *pcm_loop_filter_disabled_flag == params.pcm_loop_filter_disabled_flag
+            && *temporal_mvp_enabled_flag == params.temporal_mvp_enabled_flag
+            && *strong_intra_smoothing_enabled_flag == params.strong_intra_smoothing_enabled_flag
+            && *extension_present_flag == params.extension_present_flag
+            && *scc_extension_flag == params.scc_extension_flag
+            && *range_extension == params.range_extension
+            && *scc_extension == params.scc_extension
+            && *vui == params.vui
+            && *scaling_list_enabled_flag == params.scaling_list_enabled_flag
+            && *scaling_list_data_present_flag == params.scaling_list_data_present_flag
+            && *scaling_lists == params.scaling_lists
+            && *num_short_term_ref_pic_sets == params.num_short_term_ref_pic_sets
+            && *short_term_ref_pic_sets == params.short_term_ref_pic_sets
+            && *long_term_ref_pics_present_flag == params.long_term_ref_pics_present_flag
+            && *num_long_term_ref_pics_sps == params.num_long_term_ref_pics_sps
+            && *lt_ref_pic_poc_lsb_sps == params.lt_ref_pic_poc_lsb_sps
+            && *used_by_curr_pic_lt_sps_flag == params.used_by_curr_pic_lt_sps_flag;
+        if sps_matches {
+            Ok(())
+        } else {
+            Err("SPS parameter-set redefinition needs a new video session \
+                 (the SPS frozen into this session differs)")
+        }
+    }
+
     /// Which parameter set's redefinition a mismatch names (checked VPS,
     /// then PPS, then SPS — a picture whose ids already matched the session
     /// can only differ inside one set's frozen contents).
+    #[cfg(test)]
     fn refusal(&self, other: &Self) -> &'static str {
         if self.vps_id != other.vps_id
             || self.vps_profile_tier_level != other.vps_profile_tier_level
@@ -1322,8 +1562,7 @@ impl OwnedStdHevcParams {
             vps,
             sps: StdVideoH265SequenceParameterSet {
                 flags: sps_flags,
-                chroma_format_idc:
-                    vk::native::StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_420,
+                chroma_format_idc: std_chroma_format_idc(params.chroma_format_idc)?,
                 pic_width_in_luma_samples: params.coded_width,
                 pic_height_in_luma_samples: params.coded_height,
                 sps_video_parameter_set_id: params.video_parameter_set_id,
@@ -1475,6 +1714,19 @@ impl OwnedStdHevcParams {
     }
 }
 
+/// Maps HEVC SPS `chroma_format_idc` (`0..=3`) to `StdVideoH265ChromaFormatIdc`.
+fn std_chroma_format_idc(chroma_format_idc: u8) -> Result<vk::native::StdVideoH265ChromaFormatIdc> {
+    match chroma_format_idc {
+        0 => {
+            Ok(vk::native::StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_MONOCHROME)
+        }
+        1 => Ok(vk::native::StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_420),
+        2 => Ok(vk::native::StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_422),
+        3 => Ok(vk::native::StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_444),
+        _ => bad("HEVC chroma_format_idc is out of range (expected 0..=3)"),
+    }
+}
+
 /// The `VkVideoProfileInfoKHR` (+ usage-hints and H.265 chain) for `params`:
 /// the SPS chroma (4:2:0 or 4:4:4 — the caps/format queries then only answer
 /// with formats of that chroma, and the shared pick requires the two-plane
@@ -1529,17 +1781,19 @@ fn video_profile_hevc(
 fn pack_hevc_slice_ranges(
     au: &[u8],
     info: &HevcPictureInfo,
-    out: &mut Vec<u8>,
+    out: &mut impl BitstreamSink,
 ) -> Result<Vec<u32>> {
     let mut offsets = Vec::with_capacity(info.slices.len());
     for slice in &info.slices {
-        let start = u32::try_from(out.len()).map_err(|_| VkHevcDecodeError::Overflow)?;
+        let start = u32::try_from(out.byte_len()).map_err(|_| VkHevcDecodeError::Overflow)?;
         offsets.push(start);
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(
+        out.append(&[0, 0, 0, 1])
+            .ok_or(VkHevcDecodeError::Overflow)?;
+        out.append(
             au.get(slice.nal_range.clone())
                 .ok_or(VkHevcDecodeError::Overflow)?,
-        );
+        )
+        .ok_or(VkHevcDecodeError::Overflow)?;
     }
     Ok(offsets)
 }
@@ -1550,12 +1804,15 @@ fn ue_bits(value: u32) -> u32 {
     2 * (32 - code_num.leading_zeros()) - 1
 }
 
-/// Bit length of a non-predicted slice-signalled `st_ref_pic_set( )` (HEVC §7.3.6
-/// syntax, counted from the resolved deltas): `ue(num_negative) + ue(num_positive)`,
-/// then per entry `ue(delta_poc_s*_minus1) + 1` used-by-current bit.
-fn st_ref_pic_set_bits(set: &HevcShortTermRefPicSet) -> Result<u32> {
-    let mut bits =
-        ue_bits(u32::from(set.num_negative_pics)) + ue_bits(u32::from(set.num_positive_pics));
+/// Bit length of a non-predicted slice-signalled `st_ref_pic_set( )` (HEVC §7.3.7
+/// syntax, counted from the resolved deltas): the leading
+/// `inter_ref_pic_set_prediction_flag` bit when `sps.num_short_term_ref_pic_sets > 0`
+/// (`StRpsIdx == num_short_term_ref_pic_sets != 0`), then `ue(num_negative) +
+/// ue(num_positive)`, then per entry `ue(delta_poc_s*_minus1) + 1` used-by-current bit.
+fn st_ref_pic_set_bits(set: &HevcShortTermRefPicSet, has_sps_sets: bool) -> Result<u32> {
+    let mut bits = u32::from(has_sps_sets)
+        + ue_bits(u32::from(set.num_negative_pics))
+        + ue_bits(u32::from(set.num_positive_pics));
     for &minus1 in delta_poc_minus1s(&set.delta_poc_s0, false)?.iter() {
         bits += ue_bits(u32::from(minus1)) + 1;
     }
@@ -1707,7 +1964,10 @@ fn build_std_picture_info(
     } else if set.inter_ref_pic_set_prediction_flag {
         predicted_st_ref_pic_set_bits(info)?
     } else {
-        (st_ref_pic_set_bits(set)?, 0)
+        (
+            st_ref_pic_set_bits(set, info.params.num_short_term_ref_pic_sets > 0)?,
+            0,
+        )
     };
     let (before, after, lt_curr) = if info.is_idr {
         ([0xFFu8; 8], [0xFFu8; 8], [0xFFu8; 8])
@@ -2029,7 +2289,7 @@ fn build_setup_reference_info(
 /// The format/create/view-usage bundle one pooled picture image is made with
 /// (keeps `make_picture_image` under clippy's argument limit without changing
 /// any call-site semantics).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PictureImageSpec {
     format: vk::Format,
     create_flags: vk::ImageCreateFlags,
@@ -2037,6 +2297,8 @@ struct PictureImageSpec {
     view_usage: vk::ImageUsageFlags,
     component_mapping: vk::ComponentMapping,
     array_layers: u32,
+    sharing_mode: vk::SharingMode,
+    shared_families: Arc<[u32]>,
 }
 
 /// A live native HEVC Vulkan Video decode session: the probe's chosen device/queue,
@@ -2079,8 +2341,9 @@ pub struct Session {
     commands: vk::CommandBuffer,
     copy_pool: vk::CommandPool,
     copy_commands: vk::CommandBuffer,
-    /// The auxiliary path's fence (see `commands`).
+    /// The auxiliary path's fence (see `commands`), plus whether a submit on it is in flight.
     fence: vk::Fence,
+    fence_in_flight: AtomicBool,
     /// The fully-async decode ring (see the H.264 session's): `decode_picture`
     /// acknowledges submits here without a per-picture CPU wait.
     ring: Vec<DecodeRingSlot>,
@@ -2783,9 +3046,6 @@ impl Session {
                 session_memory.push(memory);
             }
             if let Some(result) = bind_failed {
-                for memory in session_memory {
-                    device.free_memory(memory, None);
-                }
                 (video_queue.destroy_video_session_parameters_khr)(
                     device.handle(),
                     session_parameters,
@@ -2796,214 +3056,110 @@ impl Session {
                     video_session,
                     ptr::null(),
                 );
+                for memory in session_memory {
+                    device.free_memory(memory, None);
+                }
                 drop(device_guard);
                 return Err(VkHevcDecodeError::Vulkan(result));
             }
-            // Timeline semaphore, command pools, fence. Every failure below
-            // destroys what exists so far in reverse creation order and drops
-            // the device guard last, so nothing leaks on a `?`-style return.
+            // Timeline semaphore, command pools, fence, bitstream buffer.
+            // `open_guard` is declared after `device_guard` with `owned = false`, so
+            // any early error destroys session handles in reverse creation order first
+            // and drops `device_guard` last.
+            let mut open_guard = SessionOpenGuard::new(
+                &device,
+                &video_queue,
+                &instance,
+                None,
+                false,
+                video_session,
+                session_parameters,
+                session_memory,
+            );
             let mut type_info =
                 vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-            let semaphore = match device.create_semaphore(
-                &vk::SemaphoreCreateInfo::default().push_next(&mut type_info),
-                None,
-            ) {
-                Ok(semaphore) => semaphore,
-                Err(e) => {
-                    for memory in session_memory {
-                        device.free_memory(memory, None);
-                    }
-                    (video_queue.destroy_video_session_parameters_khr)(
-                        device.handle(),
-                        session_parameters,
-                        ptr::null(),
-                    );
-                    (video_queue.destroy_video_session_khr)(
-                        device.handle(),
-                        video_session,
-                        ptr::null(),
-                    );
-                    drop(device_guard);
-                    return Err(VkHevcDecodeError::Vulkan(e));
-                }
-            };
-            let pool = match device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(queue_family)
-                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                None,
-            ) {
-                Ok(pool) => pool,
-                Err(e) => {
-                    device.destroy_semaphore(semaphore, None);
-                    for memory in session_memory {
-                        device.free_memory(memory, None);
-                    }
-                    (video_queue.destroy_video_session_parameters_khr)(
-                        device.handle(),
-                        session_parameters,
-                        ptr::null(),
-                    );
-                    (video_queue.destroy_video_session_khr)(
-                        device.handle(),
-                        video_session,
-                        ptr::null(),
-                    );
-                    drop(device_guard);
-                    return Err(VkHevcDecodeError::Vulkan(e));
-                }
-            };
-            let commands = match device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            ) {
-                Ok(buffers) => buffers[0],
-                Err(e) => {
-                    device.destroy_command_pool(pool, None);
-                    device.destroy_semaphore(semaphore, None);
-                    for memory in session_memory {
-                        device.free_memory(memory, None);
-                    }
-                    (video_queue.destroy_video_session_parameters_khr)(
-                        device.handle(),
-                        session_parameters,
-                        ptr::null(),
-                    );
-                    (video_queue.destroy_video_session_khr)(
-                        device.handle(),
-                        video_session,
-                        ptr::null(),
-                    );
-                    drop(device_guard);
-                    return Err(VkHevcDecodeError::Vulkan(e));
-                }
-            };
+            let semaphore = device
+                .create_semaphore(
+                    &vk::SemaphoreCreateInfo::default().push_next(&mut type_info),
+                    None,
+                )
+                .map_err(VkHevcDecodeError::Vulkan)?;
+            open_guard.record_semaphore(semaphore);
+            let pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(queue_family)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )
+                .map_err(VkHevcDecodeError::Vulkan)?;
+            open_guard.record_pool(pool);
+            let commands = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(VkHevcDecodeError::Vulkan)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    VkHevcDecodeError::Unsupported(
+                        "the driver allocated no command buffer for the decode pool".into(),
+                    )
+                })?;
+            open_guard.record_commands(commands);
             let copy_pool = if copy_family == queue_family {
                 pool
             } else {
-                match device.create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(copy_family)
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                    None,
-                ) {
-                    Ok(copy_pool) => copy_pool,
-                    Err(e) => {
-                        device.free_command_buffers(pool, &[commands]);
-                        device.destroy_command_pool(pool, None);
-                        device.destroy_semaphore(semaphore, None);
-                        for memory in session_memory {
-                            device.free_memory(memory, None);
-                        }
-                        (video_queue.destroy_video_session_parameters_khr)(
-                            device.handle(),
-                            session_parameters,
-                            ptr::null(),
-                        );
-                        (video_queue.destroy_video_session_khr)(
-                            device.handle(),
-                            video_session,
-                            ptr::null(),
-                        );
-                        drop(device_guard);
-                        return Err(VkHevcDecodeError::Vulkan(e));
-                    }
-                }
+                device
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(copy_family)
+                            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                        None,
+                    )
+                    .map_err(VkHevcDecodeError::Vulkan)?
             };
-            let copy_commands = match device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(copy_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            ) {
-                Ok(buffers) => buffers[0],
-                Err(e) => {
-                    device.free_command_buffers(pool, &[commands]);
-                    if copy_pool != pool {
-                        device.destroy_command_pool(copy_pool, None);
-                    }
-                    device.destroy_command_pool(pool, None);
-                    device.destroy_semaphore(semaphore, None);
-                    for memory in session_memory {
-                        device.free_memory(memory, None);
-                    }
-                    (video_queue.destroy_video_session_parameters_khr)(
-                        device.handle(),
-                        session_parameters,
-                        ptr::null(),
-                    );
-                    (video_queue.destroy_video_session_khr)(
-                        device.handle(),
-                        video_session,
-                        ptr::null(),
-                    );
-                    drop(device_guard);
-                    return Err(VkHevcDecodeError::Vulkan(e));
-                }
-            };
-            let fence = match device.create_fence(&vk::FenceCreateInfo::default(), None) {
-                Ok(fence) => fence,
-                Err(e) => {
-                    if copy_pool != pool {
-                        device.free_command_buffers(copy_pool, &[copy_commands]);
-                        device.destroy_command_pool(copy_pool, None);
-                    } else {
-                        device.free_command_buffers(pool, &[copy_commands]);
-                    }
-                    device.free_command_buffers(pool, &[commands]);
-                    device.destroy_command_pool(pool, None);
-                    device.destroy_semaphore(semaphore, None);
-                    for memory in session_memory {
-                        device.free_memory(memory, None);
-                    }
-                    (video_queue.destroy_video_session_parameters_khr)(
-                        device.handle(),
-                        session_parameters,
-                        ptr::null(),
-                    );
-                    (video_queue.destroy_video_session_khr)(
-                        device.handle(),
-                        video_session,
-                        ptr::null(),
-                    );
-                    drop(device_guard);
-                    return Err(VkHevcDecodeError::Vulkan(e));
-                }
-            };
+            open_guard.record_copy_pool(copy_pool);
+            let copy_commands = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(copy_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(VkHevcDecodeError::Vulkan)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    VkHevcDecodeError::Unsupported(
+                        "the driver allocated no command buffer for the copy pool".into(),
+                    )
+                })?;
+            open_guard.record_copy_commands(copy_commands);
+            let fence = device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(VkHevcDecodeError::Vulkan)?;
+            open_guard.record_fence(fence);
             // Bitstream staging buffer (host-visible; packed AU slices land here).
             let (bitstream_buffer, bitstream_memory, bitstream_mapped) =
-                match make_bitstream_buffer(&device, &mem_props, bitstream_capacity) {
-                    Ok(buffer) => buffer,
-                    Err(e) => {
-                        device.destroy_fence(fence, None);
-                        if copy_pool != pool {
-                            device.free_command_buffers(copy_pool, &[copy_commands]);
-                            device.destroy_command_pool(copy_pool, None);
-                        } else {
-                            device.free_command_buffers(pool, &[copy_commands]);
-                        }
-                        device.free_command_buffers(pool, &[commands]);
-                        device.destroy_command_pool(pool, None);
-                        device.destroy_semaphore(semaphore, None);
-                        for memory in session_memory {
-                            device.free_memory(memory, None);
-                        }
-                        (video_queue.destroy_video_session_parameters_khr)(
-                            device.handle(),
-                            session_parameters,
-                            ptr::null(),
-                        );
-                        (video_queue.destroy_video_session_khr)(
-                            device.handle(),
-                            video_session,
-                            ptr::null(),
-                        );
-                        drop(device_guard);
-                        return Err(e.into());
-                    }
-                };
+                make_bitstream_buffer(&device, &mem_props, bitstream_capacity)?;
+            open_guard.record_bitstream(bitstream_buffer, bitstream_memory, bitstream_mapped);
+            let SessionOpenParts {
+                session_memory,
+                semaphore,
+                pool,
+                commands,
+                copy_pool,
+                copy_commands,
+                fence,
+                bitstream_buffer,
+                bitstream_memory,
+                bitstream_mapped,
+                ..
+            } = open_guard.disarm();
             // Ownership transfer happened at device creation (see the guard
             // above); the session takes that same guard Arc, and output slots
             // share the semaphore guard built from it.
@@ -3032,6 +3188,7 @@ impl Session {
                 copy_pool,
                 copy_commands,
                 fence,
+                fence_in_flight: AtomicBool::new(false),
                 ring: Vec::new(),
                 tracker: RingTracker::new(),
                 pending_returns: std::collections::VecDeque::new(),
@@ -3133,6 +3290,7 @@ impl Session {
             vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
         // SAFETY: handles made by this session; the transition is fenced and waited here.
         unsafe {
+            let empty_families: Arc<[u32]> = Arc::from([]);
             let mut dpb_images = Vec::new();
             if self.is_layered() {
                 // Layered DPB (FFmpeg `libavcodec/vulkan_decode.c:1410-1411,
@@ -3148,6 +3306,8 @@ impl Session {
                         view_usage: dpb_view_usage,
                         component_mapping: self.dpb_component_mapping,
                         array_layers: self.layered_array_layers,
+                        sharing_mode: vk::SharingMode::EXCLUSIVE,
+                        shared_families: Arc::clone(&empty_families),
                     },
                     mem_props,
                     profile,
@@ -3163,6 +3323,8 @@ impl Session {
                             view_usage: dpb_view_usage,
                             component_mapping: self.dpb_component_mapping,
                             array_layers: 1,
+                            sharing_mode: vk::SharingMode::EXCLUSIVE,
+                            shared_families: Arc::clone(&empty_families),
                         },
                         mem_props,
                         profile,
@@ -3173,6 +3335,16 @@ impl Session {
             self.dpb_images = dpb_images;
             let mut output_handles: Vec<vk::Image> = Vec::new();
             if self.mode == OutputMode::Distinct {
+                // Create distinct output images CONCURRENT over decode + copy +
+                // graphics families when > 1 family exists (see
+                // `vk_decode::Session::make_picture_pools`).
+                let (output_sharing_mode, output_families_vec) = query_output_sharing_families(
+                    &self.instance,
+                    self.physical_device,
+                    self.queue_family,
+                    self.copy_family,
+                );
+                let output_families: Arc<[u32]> = Arc::from(output_families_vec);
                 // Slots + 2: the presenter holds the shown frame while the next decodes.
                 // Output slots enter the shared pool owning their image and the session
                 // semaphore guard (see `vk_decode::Session::make_picture_pools`).
@@ -3187,6 +3359,8 @@ impl Session {
                             view_usage: vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
                             component_mapping: self.output_component_mapping,
                             array_layers: 1,
+                            sharing_mode: output_sharing_mode,
+                            shared_families: Arc::clone(&output_families),
                         },
                         mem_props,
                         profile,
@@ -3278,9 +3452,7 @@ impl Session {
                 self.device.end_command_buffer(commands)?;
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-                self.device.reset_fences(&[self.fence])?;
-                self.submit2(self.queue, &[submit], self.fence)?;
-                self.wait_fence()?;
+                self.submit_sync_fence(self.queue, submit)?;
             }
             Ok(())
         }
@@ -3303,10 +3475,16 @@ impl Session {
             view_usage,
             component_mapping,
             array_layers,
+            sharing_mode,
+            shared_families,
         } = spec;
         debug_assert!(
             usage.contains(view_usage),
             "a picture view's usage is a subset of its image's"
+        );
+        debug_assert!(
+            sharing_mode != vk::SharingMode::CONCURRENT || shared_families.len() > 1,
+            "CONCURRENT images require > 1 unique queue family (VUID-VkImageCreateInfo-sharingMode-00942)"
         );
         // SAFETY: plain Vulkan calls on this session's device.
         unsafe {
@@ -3314,7 +3492,7 @@ impl Session {
             // (VUID-VkImageCreateInfo-usage-04815).
             let mut profile_list =
                 vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
-            let info = vk::ImageCreateInfo::default()
+            let mut info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(format)
                 .extent(vk::Extent3D {
@@ -3327,10 +3505,13 @@ impl Session {
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(usage)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .sharing_mode(sharing_mode)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
                 .flags(create_flags)
                 .push_next(&mut profile_list);
+            if sharing_mode == vk::SharingMode::CONCURRENT {
+                info = info.queue_family_indices(&shared_families);
+            }
             let image = self.device.create_image(&info, None)?;
             let requirements = self.device.get_image_memory_requirements(image);
             let Some(memory_type) = find_memory_type(
@@ -3354,8 +3535,8 @@ impl Session {
                 }
             };
             if let Err(e) = self.device.bind_image_memory(image, memory, 0) {
-                self.device.free_memory(memory, None);
                 self.device.destroy_image(image, None);
+                self.device.free_memory(memory, None);
                 return Err(VkHevcDecodeError::Vulkan(e));
             }
             // The view states the usage it is bound for: a reference slot's view must
@@ -3377,7 +3558,7 @@ impl Session {
             } else {
                 color_range()
             };
-            let view = self.device.create_image_view(
+            let view = match self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(image)
                     .view_type(if layered_view {
@@ -3390,13 +3571,22 @@ impl Session {
                     .subresource_range(view_range)
                     .push_next(&mut view_usage_info),
                 None,
-            )?;
+            ) {
+                Ok(view) => view,
+                Err(e) => {
+                    self.device.destroy_image(image, None);
+                    self.device.free_memory(memory, None);
+                    return Err(VkHevcDecodeError::Vulkan(e));
+                }
+            };
             Ok(PictureSlot {
                 image,
                 memory,
                 view,
                 semaphore_guard,
                 device_guard: Arc::clone(&self.device_guard),
+                sharing_mode,
+                shared_families,
             })
         }
     }
@@ -3499,13 +3689,10 @@ impl Session {
     ) -> Result<Option<DecodedPicture>> {
         // The fingerprint covers the ids and every field the session/images
         // were built from, so a same-id redefinition refuses too (see
-        // `HevcSessionFingerprint`); the refusal names the set that changed.
-        let fingerprint = session_fingerprint(&info.params);
-        if fingerprint != self.fingerprint {
-            return Err(VkHevcDecodeError::ParameterChange(
-                self.fingerprint.refusal(&fingerprint),
-            ));
-        }
+        // `HevcSessionFingerprint`); checked by reference without cloning.
+        self.fingerprint
+            .verify(&info.params)
+            .map_err(VkHevcDecodeError::ParameterChange)?;
         let std_picture = build_std_picture_info(info, &self.poc_dpb)?;
         let refs = self.poc_dpb.resolve(info)?;
         // Reference entries, deduplicated by slot (long-term marks merged),
@@ -3518,30 +3705,40 @@ impl Session {
                  max active reference pictures",
             );
         }
-        // Pack the slice segments into the staging buffer and copy them to GPU memory.
-        let mut packed: Vec<u8> = Vec::with_capacity(self.bitstream_capacity.min(1 << 20));
-        let slice_offsets = pack_hevc_slice_ranges(au, info, &mut packed)?;
-        let alignment = self.min_bitstream_size_alignment;
-        let padded = packed.len().div_ceil(alignment as usize) * alignment as usize;
-        if padded > self.bitstream_capacity {
-            return unsupported(format!(
-                "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
-                self.bitstream_capacity
-            ));
-        }
+        // Validate packed + aligned bitstream size before claiming a ring slot, then pack
+        // directly into host-visible staging memory with no intermediate heap allocation.
+        let packed_len = annex_b_slices_len(au, info.slices.iter().map(|s| &s.nal_range))
+            .ok_or(VkHevcDecodeError::Overflow)?;
+        let padded = match padded_bitstream_size(
+            packed_len,
+            self.min_bitstream_size_alignment,
+            self.bitstream_capacity,
+        ) {
+            Some(Ok(padded)) => padded,
+            Some(Err(padded)) => {
+                return unsupported(format!(
+                    "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
+                    self.bitstream_capacity
+                ));
+            }
+            None => return Err(VkHevcDecodeError::Overflow),
+        };
         // Claim the next ring slot before touching its bitstream buffer (see
         // the H.264 session): poll, and bounded-wait only at ring wrap.
         let ring_slot = self.begin_decode_submit()?;
-        // SAFETY: the staging buffer is ours, host-visible and coherent, and this call is
-        // the only writer; the copy finishes before the submit below. Its slot's
-        // previous submit confirmed above, so no GPU work reads it now.
-        unsafe {
-            let mapped = self.ring[ring_slot].bitstream_mapped;
-            ptr::copy_nonoverlapping(packed.as_ptr(), mapped, packed.len());
-            if padded > packed.len() {
-                ptr::write_bytes(mapped.add(packed.len()), 0, padded - packed.len());
-            }
-        }
+        let slice_offsets = {
+            // SAFETY: the staging buffer is `self.bitstream_capacity` bytes of host-visible,
+            // coherent memory; `begin_decode_submit` above proved no GPU work reads this slot.
+            let mut mapped = unsafe {
+                MappedSlice::new(
+                    self.ring[ring_slot].bitstream_mapped,
+                    self.bitstream_capacity,
+                )
+            };
+            let offsets = pack_hevc_slice_ranges(au, info, &mut mapped)?;
+            mapped.zero_pad(padded);
+            offsets
+        };
         if self.mode != OutputMode::Distinct {
             return unsupported(
                 "coincident DPB output cannot be leased; distinct output images are required",
@@ -3824,9 +4021,7 @@ impl Session {
             self.device.end_command_buffer(commands)?;
             let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
             let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-            self.device.reset_fences(&[self.fence])?;
-            self.submit2(self.queue, &[submit], self.fence)?;
-            self.wait_fence()?;
+            self.submit_sync_fence(self.queue, submit)?;
             Ok(())
         }
     }
@@ -3964,6 +4159,23 @@ impl Session {
         }
     }
 
+    /// Resets `self.fence`, submits `submit` on `queue`, tracks in-flight status, and waits
+    /// on completion so `Drop` never blocks on an unsubmitted fence.
+    unsafe fn submit_sync_fence(
+        &self,
+        queue: vk::Queue,
+        submit: vk::SubmitInfo2<'_>,
+    ) -> Result<()> {
+        // SAFETY: Caller guarantees `queue` and `submit` are valid on `self.device`.
+        unsafe {
+            self.device.reset_fences(&[self.fence])?;
+            self.fence_in_flight.store(false, Ordering::Release);
+            self.submit2(queue, &[submit], self.fence)?;
+            self.fence_in_flight.store(true, Ordering::Release);
+            self.wait_fence()
+        }
+    }
+
     /// Waits for the submission fence (per-submit completion).
     fn wait_fence(&self) -> Result<()> {
         // SAFETY: plain Vulkan call on this session's fence.
@@ -3972,7 +4184,10 @@ impl Session {
                 .device
                 .wait_for_fences(&[self.fence], true, WAIT.as_nanos() as u64)
             {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    self.fence_in_flight.store(false, Ordering::Release);
+                    Ok(())
+                }
                 Err(vk::Result::TIMEOUT) => Err(VkHevcDecodeError::FenceTimeout),
                 Err(e) => Err(VkHevcDecodeError::Vulkan(e)),
             }
@@ -4081,13 +4296,6 @@ impl Session {
                 cleanup(&self.device, staging, Some(memory));
                 return Err(VkHevcDecodeError::Vulkan(e));
             }
-            let plane0 = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::PLANE_0,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
             let barrier = |img: vk::Image,
                            range: vk::ImageSubresourceRange,
                            src_stage: vk::PipelineStageFlags2,
@@ -4141,9 +4349,7 @@ impl Session {
                 device.end_command_buffer(commands)?;
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-                device.reset_fences(&[self.fence])?;
-                self.submit2(queue, &[submit], self.fence)?;
-                self.wait_fence()
+                self.submit_sync_fence(queue, submit)
             };
             let copy = vk::ImageCopy {
                 src_subresource: vk::ImageSubresourceLayers {
@@ -4180,194 +4386,35 @@ impl Session {
                     ignored,
                 )
             };
-            // How far the layout/ownership hand-off got, so a mid-sequence
-            // error can best-effort put the image back where the pool expects
-            // it (`VIDEO_DECODE_DST_KHR`, decode-family owned — see
-            // `pool_initial_layout`): `handed_to_copy` means a completed run
-            // moved the image out of `VIDEO_DECODE_DST_KHR` to the copy side,
-            // `handed_back` means the copy-queue release back to
-            // `VIDEO_DECODE_DST_KHR` completed and only the decode-queue
-            // acquire is outstanding. A run that fails before submitting
-            // leaves the prior state intact, so restoring from the last
-            // completed step is exact for those; a failure after submit (a
-            // fence timeout) leaves whether its barrier executed ambiguous,
-            // so the restore there is purely best-effort — secondary errors
-            // are ignored and the original error propagates either way.
-            let mut handed_to_copy = false;
-            let mut handed_back = false;
-            let result = if same_family {
-                let barriers = [
-                    barrier(
+            // Output images are CONCURRENT over `[queue_family, copy_family, ...]`
+            // whenever `copy_family != queue_family` (and EXCLUSIVE when they match),
+            // and `drain_ring()` above already fence-waited every decode submit on
+            // the host: both cases transition and copy directly on `self.copy_queue`
+            // with `QUEUE_FAMILY_IGNORED` and queue-valid stage/access masks (never
+            // submitting `VIDEO_DECODE_KHR` on a non-decode copy queue).
+            let pre_barriers = [
+                readback_pre_copy_barrier(image, color_range(), same_family),
+                staging_barrier(
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                ),
+            ];
+            let result = match run(
+                self.copy_commands,
+                self.copy_queue,
+                &pre_barriers,
+                Some(copy),
+            ) {
+                Ok(()) => {
+                    let post_barriers = [readback_post_copy_barrier(
                         image,
-                        plane0,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        ignored,
-                        ignored,
-                    ),
-                    staging_barrier(
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    ),
-                ];
-                match run(self.copy_commands, self.copy_queue, &barriers, Some(copy)) {
-                    Ok(()) => {
-                        handed_to_copy = true;
-                        let barriers = [barrier(
-                            image,
-                            plane0,
-                            vk::PipelineStageFlags2::COPY,
-                            vk::AccessFlags2::TRANSFER_READ,
-                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                            ignored,
-                            ignored,
-                        )];
-                        run(self.copy_commands, self.copy_queue, &barriers, None)
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                // Release on the decode queue, acquire + copy + release on the copy queue,
-                // acquire back on the decode queue; each submit fenced in between.
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.queue_family,
-                    self.copy_family,
-                )];
-                let mut result = run(self.commands, self.queue, &barriers, None);
-                if result.is_ok() {
-                    handed_to_copy = true;
-                    let barriers = [
-                        barrier(
-                            image,
-                            plane0,
-                            vk::PipelineStageFlags2::COPY,
-                            vk::AccessFlags2::TRANSFER_READ,
-                            vk::PipelineStageFlags2::COPY,
-                            vk::AccessFlags2::TRANSFER_READ,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            self.queue_family,
-                            self.copy_family,
-                        ),
-                        staging_barrier(
-                            vk::ImageLayout::UNDEFINED,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        ),
-                    ];
-                    result = run(self.copy_commands, self.copy_queue, &barriers, Some(copy));
-                }
-                if result.is_ok() {
-                    let barriers = [barrier(
-                        image,
-                        plane0,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        self.copy_family,
-                        self.queue_family,
+                        color_range(),
+                        same_family,
                     )];
-                    result = run(self.copy_commands, self.copy_queue, &barriers, None);
-                    handed_back = result.is_ok();
+                    run(self.copy_commands, self.copy_queue, &post_barriers, None)
                 }
-                if result.is_ok() {
-                    let barriers = [barrier(
-                        image,
-                        plane0,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    result = run(self.commands, self.queue, &barriers, None);
-                }
-                result
+                Err(e) => Err(e),
             };
-            if result.is_err() {
-                // Best-effort restore from the last completed step (see
-                // above): mirror the hand-off in reverse, ignore secondary
-                // errors, and let the original error propagate below.
-                if same_family {
-                    if handed_to_copy {
-                        let barriers = [barrier(
-                            image,
-                            plane0,
-                            vk::PipelineStageFlags2::COPY,
-                            vk::AccessFlags2::TRANSFER_READ,
-                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                            ignored,
-                            ignored,
-                        )];
-                        let _ = run(self.copy_commands, self.copy_queue, &barriers, None);
-                    }
-                } else if handed_back {
-                    let barriers = [barrier(
-                        image,
-                        plane0,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    let _ = run(self.commands, self.queue, &barriers, None);
-                } else if handed_to_copy {
-                    let barriers = [barrier(
-                        image,
-                        plane0,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    if run(self.copy_commands, self.copy_queue, &barriers, None).is_ok() {
-                        let barriers = [barrier(
-                            image,
-                            plane0,
-                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                            self.copy_family,
-                            self.queue_family,
-                        )];
-                        let _ = run(self.commands, self.queue, &barriers, None);
-                    }
-                }
-            }
             if let Err(e) = result {
                 cleanup(&self.device, staging, Some(memory));
                 return Err(e);
@@ -4404,15 +4451,13 @@ impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: every handle below was made by this session and is freed exactly once,
         // in reverse creation order (the H.264 session's Drop, adapted).
-        let _ = self.wait_timeline(self.signalled);
-        let _ = self.wait_fence();
-        for slot in &self.ring {
-            // SAFETY: plain Vulkan call on this session's ring fence.
-            let _ = unsafe {
-                self.device
-                    .wait_for_fences(&[slot.fence], true, WAIT.as_nanos() as u64)
-            };
+        if RingTracker::drop_should_wait_timeline(self.signalled) {
+            let _ = self.wait_timeline(self.signalled);
         }
+        if self.fence_in_flight.load(Ordering::Acquire) {
+            let _ = self.wait_fence();
+        }
+        let _ = self.drain_ring();
         unsafe {
             // Ring slots (see the H.264 session's Drop); parked DecodeOnly
             // leases in `pending_returns` drop with this struct's fields,
@@ -6315,6 +6360,38 @@ mod tests {
     }
 
     #[test]
+    fn owned_std_hevc_params_populates_true_chroma_format_idc_for_444() {
+        let samples = clip444_samples(false);
+        let mut parser = HevcParser::new();
+        let info = parser.parse_access_unit(&samples[0]).expect("4:4:4 AU0");
+        assert_eq!(info.params.chroma_format_idc, 3);
+        let owned = OwnedStdHevcParams::build(&info.params).unwrap();
+        assert_eq!(
+            owned.sps.chroma_format_idc,
+            vk::native::StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_444
+        );
+    }
+
+    #[test]
+    fn explicit_slice_rps_includes_inter_prediction_bit_when_sps_has_rps() {
+        let mut dpb = HevcPocDpb::new(4);
+        let poc0 = poc_info(0, true, &[], &[]);
+        let refs = dpb.resolve(&poc0).unwrap();
+        dpb.apply(&poc0, &refs).unwrap();
+
+        let mut info = poc_info(1, false, &[-1], &[]);
+        info.params.num_short_term_ref_pic_sets = 0;
+        let without_sps = build_std_picture_info(&info, &dpb).unwrap();
+        // No SPS RPS: no inter_ref_pic_set_prediction_flag bit -> ue(1)+ue(0)+ue(0)+1 = 6 bits.
+        assert_eq!(without_sps.NumBitsForSTRefPicSetInSlice, 6);
+
+        info.params.num_short_term_ref_pic_sets = 1;
+        let with_sps = build_std_picture_info(&info, &dpb).unwrap();
+        // SPS has >= 1 RPS: st_ref_pic_set(stRpsIdx != 0) starts with 1-bit inter flag -> 7 bits.
+        assert_eq!(with_sps.NumBitsForSTRefPicSetInSlice, 7);
+    }
+
+    #[test]
     fn dedup_references_merges_long_term_on_duplicate_slots() {
         let refs = vec![
             PocRef {
@@ -6984,5 +7061,62 @@ mod tests {
             }
         }
         (hashes.len() == count).then_some(hashes)
+    }
+
+    #[test]
+    fn session_fingerprint_verify_matches_and_catches_redefinitions_without_cloning() {
+        let (_au, info) = first_picture();
+        let base = session_fingerprint(&info.params);
+        base.verify(&info.params)
+            .expect("matching params pass verify");
+
+        let mut vps_ptl = info.params.clone();
+        let vps = vps_ptl.vps.as_mut().expect("clip carries a VPS");
+        vps.profile_tier_level.general_frame_only_constraint_flag =
+            !vps.profile_tier_level.general_frame_only_constraint_flag;
+        let err = base.verify(&vps_ptl).unwrap_err();
+        assert!(err.starts_with("VPS parameter-set"), "{err}");
+
+        let mut pps_qp = info.params.clone();
+        pps_qp.init_qp_minus26 = pps_qp.init_qp_minus26.wrapping_add(1);
+        let err = base.verify(&pps_qp).unwrap_err();
+        assert!(err.starts_with("PPS parameter-set"), "{err}");
+
+        let mut pps_tiles = info.params.clone();
+        pps_tiles.column_width_minus1.push(3);
+        let err = base.verify(&pps_tiles).unwrap_err();
+        assert!(err.starts_with("PPS parameter-set"), "{err}");
+
+        let mut sps_size = info.params.clone();
+        sps_size.coded_width += 16;
+        let err = base.verify(&sps_size).unwrap_err();
+        assert!(err.starts_with("SPS parameter-set"), "{err}");
+
+        let mut sps_lt = info.params.clone();
+        sps_lt.lt_ref_pic_poc_lsb_sps.push(1);
+        let err = base.verify(&sps_lt).unwrap_err();
+        assert!(err.starts_with("SPS parameter-set"), "{err}");
+    }
+
+    #[test]
+    fn mapped_slice_packs_hevc_annex_b_with_tail_padding() {
+        let (au, info) = first_picture();
+        let mut expected = Vec::new();
+        let expected_offsets = pack_hevc_slice_ranges(&au, &info, &mut expected).unwrap();
+        let packed_len = annex_b_slices_len(&au, info.slices.iter().map(|s| &s.nal_range))
+            .expect("annex_b_slices_len succeeds");
+        assert_eq!(packed_len, expected.len());
+        let padded = padded_bitstream_size(packed_len, 128, packed_len + 256)
+            .unwrap()
+            .unwrap();
+        let mut staging = vec![0xBBu8; padded + 8];
+        // SAFETY: `staging` owns writable bytes covering `padded + 8`.
+        let mut mapped = unsafe { MappedSlice::new(staging.as_mut_ptr(), padded) };
+        let offsets = pack_hevc_slice_ranges(&au, &info, &mut mapped).unwrap();
+        mapped.zero_pad(padded);
+        assert_eq!(offsets, expected_offsets);
+        assert_eq!(&staging[..expected.len()], &expected[..]);
+        assert!(staging[expected.len()..padded].iter().all(|&b| b == 0));
+        assert!(staging[padded..].iter().all(|&b| b == 0xBB));
     }
 }

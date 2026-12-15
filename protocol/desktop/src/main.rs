@@ -102,6 +102,8 @@ struct App {
     waking: wol::Wakes,
     away_wake: app::AwayWakeUi,
     wake_relay_worker: hosts::wake_relay_worker::WakeRelayController,
+    wake_relay_synced: Option<(bool, bool, Option<usize>)>,
+    wake_relay_dirty: bool,
     streaming: Option<(Streaming, TimerResolution)>,
     /// Session-lock observer for the running stream (started in `begin_stream`); while
     /// the desktop is locked the pump mutes microphone and playback.
@@ -975,6 +977,7 @@ fn init_app_inner(
     let mut pads = Gamepads::default();
     pads.mappings = mappings;
     pads.configure(&settings);
+    pads.set_sc26_waker(Some(waker.clone()));
     let updates = update_check::Updates::start(
         settings.check_updates
             && !cfg!(feature = "demo-library")
@@ -1024,6 +1027,8 @@ fn init_app_inner(
             store_read_only,
             waker.clone(),
         ),
+        wake_relay_synced: None,
+        wake_relay_dirty: true,
         streaming: None,
         session_lock: None,
         session_locked: false,

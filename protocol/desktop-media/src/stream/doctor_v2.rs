@@ -151,15 +151,18 @@ impl Streaming {
                 .receive_buffer
                 .map(|b| (bytes(b.granted), bytes(b.asked))),
         };
+        let vrr_active = self.settings.vrr
+            && (self.settings.window_mode != config::WindowMode::Windowed
+                || crate::handheld::gamescope()
+                || crate::kms::active());
+        let steamos_vrr_hint = self.doctor_v2.cached_vrr_overlay_warning(
+            vrr_active,
+            Instant::now(),
+            steamos_vrr::overlay_warning::live_vrr_overlay_warning,
+        );
         let host = self.doctor_v2.snapshot.as_ref().filter(|_| offered);
         let diagnosis = policy::diagnose(&report, host, &stream, &device, &can);
         let mut technical = doctor::report_text(&report);
-        let steamos_vrr_hint = steamos_vrr::overlay_warning::live_vrr_overlay_warning(
-            self.settings.vrr
-                && (self.settings.window_mode != config::WindowMode::Windowed
-                    || crate::handheld::gamescope()
-                    || crate::kms::active()),
-        );
         let hints = [
             doctor::packed_hint(&report, packed),
             self.doctor.receive_buffer_hint(),

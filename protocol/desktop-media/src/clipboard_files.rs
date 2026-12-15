@@ -51,7 +51,7 @@ pub(crate) fn classify_wayland_mime_list(list: &str) -> WaylandFileMime {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 pub(crate) fn parse_macos_has_files_output(output: &str) -> bool {
     let trimmed = output.trim();
     trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
@@ -185,13 +185,12 @@ pub fn configure_wayland_data_control() {
 }
 
 /// Runs `cmd` to completion or kills it after `timeout`, draining both pipes on reader
-/// threads (1 MiB kept each) so a hung `osascript`/`wl-paste` never blocks the caller or a
-/// full pipe. `None` on spawn failure or timeout. Run from the clipboard paths' own callers;
-/// the wait polls, so keep `timeout` generous (5 s at the call sites). Collecting the
-/// readers shares that same deadline: a reader that outlives it (the helper exited but a
-/// grandchild still holds the pipe open) is abandoned with a warning instead of blocking
-/// the caller past the timeout, and the bytes it already read are kept.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// threads (1 MiB kept each) so a hung helper never blocks the caller or a full pipe.
+/// `None` on spawn failure or timeout. Run only from background workers (never the SDL main
+/// thread). Collecting the readers shares that same deadline: a reader that outlives it (the
+/// helper exited but a grandchild still holds the pipe open) is abandoned with a warning instead
+/// of blocking the caller past the timeout, and the bytes it already read are kept.
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 fn run_with_timeout(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
@@ -202,12 +201,6 @@ fn run_with_timeout(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().ok()?;
-    // Readers report back over a channel so collecting them can be bounded by the
-    // deadline below (a `JoinHandle::join` cannot be timed out): the receiver is
-    // dropped instead, which detaches a reader still blocked on its pipe. Each
-    // reader also writes into a buffer shared with the caller, so a collect that
-    // times out (a grandchild still holding the pipe) returns the bytes already
-    // read instead of discarding them.
     type PipeReader = (Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>);
     let drain = |pipe: Option<Box<dyn Read + Send>>| -> Option<PipeReader> {
         pipe.map(|mut pipe| {
@@ -246,17 +239,17 @@ fn run_with_timeout(
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
     let started = std::time::Instant::now();
+    let mut poll_ms = 1u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() < timeout => {
-                std::thread::sleep(std::time::Duration::from_millis(10))
+                std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(10);
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                // Dropping the receivers below detaches the reader threads; do not
-                // wait on pipes a killed helper's grandchild may still hold.
                 eprintln!(
                     "nightjar: clipboard sync: helper timed out after {timeout:?}; abandoning its pipe readers"
                 );
@@ -291,21 +284,14 @@ fn run_with_timeout(
     })
 }
 
-/// Separator between macOS clipboard paths in `osascript` output: ASCII record separator,
-/// which cannot appear meaningfully in a POSIX path (unlike the linefeed it replaces, which
-/// corrupted filenames containing newlines, and the `trim` that ate edge spaces).
-#[cfg(any(target_os = "macos", test))]
+/// Separator used in `parse_macos_path_output` unit tests.
+#[cfg(test)]
 pub(crate) const MACOS_PATH_SEPARATOR: char = '\u{1e}';
 
 /// Splits `osascript` path output on [`MACOS_PATH_SEPARATOR`] with no trimming, so paths
 /// with leading/trailing spaces or embedded newlines survive intact.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 pub(crate) fn parse_macos_path_output(output: &str) -> Vec<PathBuf> {
-    // osascript terminates its output with a newline (and the record separator join leaves
-    // one trailing separator before it): strip exactly that terminator so the last path
-    // keeps any trailing space/newline of its own, and an empty result parses to no paths.
-    // Only the LF goes: a trailing CR is the last path's own character (a filename may
-    // end in one), never part of the terminator.
     let output = output.strip_suffix('\n').unwrap_or(output);
     output
         .split(MACOS_PATH_SEPARATOR)
@@ -314,20 +300,28 @@ pub(crate) fn parse_macos_path_output(output: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether the OS clipboard currently holds local file references on Linux (SDL + Wayland
-/// `wl-paste`) or macOS (SDL + `NSPasteboard` Finder URLs).
+/// Whether the OS clipboard currently holds local file references without blocking on subprocesses.
 #[cfg(not(windows))]
 pub fn has_os_files() -> bool {
+    has_os_files_with_probe(true)
+}
+
+/// Like [`has_os_files`], but only triggers an asynchronous Linux Wayland `wl-paste` fallback
+/// probe when `allow_bg_probe` is `true` (disabled when outbound file upload is off).
+#[cfg(not(windows))]
+pub(crate) fn has_os_files_with_probe(allow_bg_probe: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
-        has_linux_files()
+        has_linux_files(allow_bg_probe)
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = allow_bg_probe;
         has_macos_files()
     }
     #[cfg(target_os = "ios")]
     {
+        let _ = allow_bg_probe;
         false
     }
 }
@@ -571,12 +565,131 @@ pub(crate) fn decode_dropfiles(bytes: &[u8]) -> Result<Vec<PathBuf>, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn has_linux_files() -> bool {
+mod wayland_probe {
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock, mpsc};
+
+    use super::{WaylandFileMime, classify_wayland_mime_list, names_local_files, parse_file_uri_list, run_with_timeout, should_enable_wayland_data_control};
+
+    #[derive(Default)]
+    pub(super) struct Cache {
+        /// Paths discovered by the background `wl-paste` probe when SDL could not see them.
+        pub(super) paths: Option<Vec<PathBuf>>,
+        /// Timestamp of last probe completion to avoid spinning when the clipboard stays empty.
+        last_probed_at: Option<std::time::Instant>,
+    }
+
+    pub(super) static CACHE: Mutex<Cache> = Mutex::new(Cache {
+        paths: None,
+        last_probed_at: None,
+    });
+
+    fn worker_tx() -> &'static mpsc::SyncSender<()> {
+        static TX: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<()>(1);
+            let _ = std::thread::Builder::new()
+                .name("wayland-clipboard-probe".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        let discovered = probe_wl_paste_files();
+                        let should_notify = {
+                            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                            let changed = !discovered.is_empty()
+                                && cache.paths.as_ref() != Some(&discovered);
+                            cache.paths = (!discovered.is_empty()).then_some(discovered);
+                            cache.last_probed_at = Some(std::time::Instant::now());
+                            changed
+                        };
+                        if should_notify {
+                            push_clipboard_update_if_video_init();
+                        }
+                    }
+                });
+            tx
+        })
+    }
+
+    fn push_clipboard_update_if_video_init() {
+        use sdl3_sys::everything::*;
+        // SAFETY: SDL_WasInit / SDL_PushEvent are thread-safe in SDL3.
+        unsafe {
+            if SDL_WasInit(SDL_INIT_VIDEO) == 0 {
+                return;
+            }
+            let mut event: SDL_Event = std::mem::zeroed();
+            event.r#type = SDL_EVENT_CLIPBOARD_UPDATE.0;
+            event.clipboard.r#type = SDL_EVENT_CLIPBOARD_UPDATE;
+            event.clipboard.owner = false;
+            let _ = SDL_PushEvent(&mut event);
+        }
+    }
+
+    fn probe_wl_paste_files() -> Vec<PathBuf> {
+        let mut list_types = std::process::Command::new("wl-paste");
+        list_types.arg("--list-types");
+        let Some(types) = run_with_timeout(list_types, std::time::Duration::from_secs(5)) else {
+            return Vec::new();
+        };
+        if !types.status.success() {
+            return Vec::new();
+        }
+        let list = String::from_utf8_lossy(&types.stdout);
+        let mime = match classify_wayland_mime_list(&list) {
+            WaylandFileMime::GnomeCopiedFiles => "x-special/gnome-copied-files",
+            WaylandFileMime::UriList => "text/uri-list",
+            WaylandFileMime::None => return Vec::new(),
+        };
+        let mut paste = std::process::Command::new("wl-paste");
+        paste.args(["--no-newline", "--type", mime]);
+        let Some(output) = run_with_timeout(paste, std::time::Duration::from_secs(5)) else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        if mime == "text/uri-list" && !names_local_files(&text) {
+            return Vec::new();
+        }
+        parse_file_uri_list(&text)
+    }
+
+    pub(super) fn clear_cached() {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.paths = None;
+    }
+
+    pub(super) fn cached_paths() -> Option<Vec<PathBuf>> {
+        CACHE.lock().unwrap_or_else(|e| e.into_inner()).paths.clone()
+    }
+
+    pub(super) fn maybe_nudge() {
+        if !should_enable_wayland_data_control(
+            std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+            std::env::var("NIGHTJAR_WAYLAND_DATA_CONTROL").ok().as_deref(),
+        ) {
+            return;
+        }
+        // Debounce repeated background probes when SDL lacks selection focus.
+        let recent = CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_probed_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(250));
+        if !recent {
+            let _ = worker_tx().try_send(());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_linux_files_in_process() -> Option<bool> {
     use sdl3_sys::everything::*;
     // SAFETY: NUL-terminated MIME types; SDL buffer freed with `SDL_free`.
     unsafe {
         if SDL_HasClipboardData(c"x-special/gnome-copied-files".as_ptr()) {
-            return true;
+            return Some(true);
         }
         if SDL_HasClipboardData(c"text/uri-list".as_ptr()) {
             let mut size = 0;
@@ -586,40 +699,43 @@ fn has_linux_files() -> bool {
                     "nightjar: clipboard sync: could not read the clipboard's files, keeping them: {}",
                     crate::sdl::error()
                 );
-                return true;
+                return Some(true);
             }
             let list = String::from_utf8_lossy(std::slice::from_raw_parts(data.cast::<u8>(), size))
                 .into_owned();
             SDL_free(data);
-            return names_local_files(&list);
+            return Some(names_local_files(&list));
+        }
+        // If SDL already sees text or image data on the clipboard, SDL sees the Wayland selection
+        // offer itself — there are no hidden file URIs requiring a `wl-paste` fallback.
+        if SDL_HasClipboardText()
+            || SDL_HasClipboardData(c"image/png".as_ptr())
+            || SDL_HasClipboardData(c"image/bmp".as_ptr())
+        {
+            return Some(false);
         }
     }
-    // Wayland data-control fallback when SDL lacks focus and cannot see the clipboard offer.
-    let mut list_types = std::process::Command::new("wl-paste");
-    list_types.arg("--list-types");
-    if should_enable_wayland_data_control(
-        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
-        std::env::var("NIGHTJAR_WAYLAND_DATA_CONTROL")
-            .ok()
-            .as_deref(),
-    ) && let Some(types) = run_with_timeout(list_types, std::time::Duration::from_secs(5))
-        && types.status.success()
-    {
-        let list = String::from_utf8_lossy(&types.stdout);
-        match classify_wayland_mime_list(&list) {
-            WaylandFileMime::GnomeCopiedFiles => return true,
-            WaylandFileMime::UriList => {
-                let mut paste = std::process::Command::new("wl-paste");
-                paste.args(["--no-newline", "--type", "text/uri-list"]);
-                if let Some(output) = run_with_timeout(paste, std::time::Duration::from_secs(5))
-                    && output.status.success()
-                {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    return names_local_files(&text);
-                }
-            }
-            WaylandFileMime::None => {}
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn has_linux_files(allow_bg_probe: bool) -> bool {
+    has_linux_files_with(allow_bg_probe, wayland_probe::maybe_nudge)
+}
+
+#[cfg(target_os = "linux")]
+fn has_linux_files_with(allow_bg_probe: bool, nudge: impl FnOnce()) -> bool {
+    if let Some(in_process) = has_linux_files_in_process() {
+        if !in_process {
+            wayland_probe::clear_cached();
         }
+        return in_process;
+    }
+    if allow_bg_probe {
+        nudge();
+    }
+    if let Some(paths) = wayland_probe::cached_paths() {
+        return !paths.is_empty();
     }
     false
 }
@@ -642,32 +758,19 @@ fn read_linux_files() -> Result<Vec<PathBuf>, String> {
                     SDL_free(data);
                     let paths = parse_file_uri_list(&text);
                     if !paths.is_empty() {
+                        wayland_probe::clear_cached();
                         return Ok(paths);
                     }
                 }
             }
         }
     }
-    // Wayland data-control fallback (`wl-paste`) when SDL lacks focus.
-    if should_enable_wayland_data_control(
-        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
-        std::env::var("NIGHTJAR_WAYLAND_DATA_CONTROL")
-            .ok()
-            .as_deref(),
-    ) {
-        for mime in ["text/uri-list", "x-special/gnome-copied-files"] {
-            let mut paste = std::process::Command::new("wl-paste");
-            paste.args(["--no-newline", "--type", mime]);
-            if let Some(output) = run_with_timeout(paste, std::time::Duration::from_secs(5))
-                && output.status.success()
-            {
-                let text = String::from_utf8_lossy(&output.stdout);
-                let paths = parse_file_uri_list(&text);
-                if !paths.is_empty() {
-                    return Ok(paths);
-                }
-            }
-        }
+    // Serve any paths already resolved by the background Wayland `wl-paste` worker without ever
+    // spawning `wl-paste` synchronously on the SDL main thread.
+    if let Some(paths) = wayland_probe::cached_paths()
+        && !paths.is_empty()
+    {
+        return Ok(paths);
     }
     Ok(Vec::new())
 }
@@ -746,6 +849,38 @@ fn write_linux_files(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_pasteboard_file_query() -> Option<(*mut objc2::runtime::AnyObject, *mut objc2::runtime::AnyObject, *mut objc2::runtime::AnyObject)> {
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{class, msg_send};
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        static NSPasteboardURLReadingFileURLsOnlyKey: *const AnyObject;
+    }
+    let pb_cls = AnyClass::get("NSPasteboard")?;
+    // SAFETY: Objective-C AppKit/Foundation calls run inside caller's `autoreleasepool`.
+    unsafe {
+        let pb: *mut AnyObject = msg_send![pb_cls, generalPasteboard];
+        if pb.is_null() {
+            return None;
+        }
+        let url_cls: *const AnyClass = class!(NSURL);
+        let classes: *mut AnyObject =
+            msg_send![class!(NSArray), arrayWithObject: url_cls.cast::<AnyObject>()];
+        let yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: true];
+        let key: *const AnyObject = NSPasteboardURLReadingFileURLsOnlyKey;
+        if classes.is_null() || yes.is_null() || key.is_null() {
+            return None;
+        }
+        let opts: *mut AnyObject =
+            msg_send![class!(NSDictionary), dictionaryWithObject: yes, forKey: key];
+        if opts.is_null() {
+            return None;
+        }
+        Some((pb, classes, opts))
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn has_macos_files() -> bool {
     use sdl3_sys::everything::*;
     // SAFETY: NUL-terminated UTI / MIME names; SDL buffer freed with `SDL_free`.
@@ -773,54 +908,57 @@ fn has_macos_files() -> bool {
             }
         }
     }
-    // Finder populates `NSPasteboard` with `NSURL` file objects (`public.file-url`), which SDL3's
-    // MIME query may not surface; check `NSPasteboard` directly to match `read_macos_files()`.
-    const HAS_FILES_SCRIPT: &str = r#"use framework "AppKit"
-set pb to current application's NSPasteboard's generalPasteboard()
-set classes to current application's NSArray's arrayWithObject:(current application's NSURL's |class|())
-set opts to current application's NSDictionary's dictionaryWithObject:(true) forKey:(current application's NSPasteboardURLReadingFileURLsOnlyKey)
-if (pb's canReadObjectForClasses:classes options:opts) as boolean then
-    return "1"
-end if
-return "0""#;
-    let mut probe = std::process::Command::new("osascript");
-    probe.args(["-e", HAS_FILES_SCRIPT]);
-    if let Some(output) = run_with_timeout(probe, std::time::Duration::from_secs(5))
-        && output.status.success()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        return parse_macos_has_files_output(&text);
-    }
-    false
+    // Query `NSPasteboard` directly in-process via `objc2` instead of spawning `osascript`.
+    objc2::rc::autoreleasepool(|_| {
+        let Some((pb, classes, opts)) = macos_pasteboard_file_query() else {
+            return false;
+        };
+        // SAFETY: `pb`, `classes`, and `opts` are valid autoreleased AppKit/Foundation objects.
+        unsafe { objc2::msg_send![pb, canReadObjectForClasses: classes, options: opts] }
+    })
 }
 
 #[cfg(target_os = "macos")]
 fn read_macos_files() -> Result<Vec<PathBuf>, String> {
-    // Finder populates `NSPasteboard` with `NSURL` file objects (not `text/uri-list`), so
-    // query `NSPasteboard` directly via `osascript` and fall back to SDL `text/uri-list`.
-    const READ_SCRIPT: &str = r#"use framework "AppKit"
-set pb to current application's NSPasteboard's generalPasteboard()
-set classes to current application's NSArray's arrayWithObject:(current application's NSURL's |class|())
-set opts to current application's NSDictionary's dictionaryWithObject:(true) forKey:(current application's NSPasteboardURLReadingFileURLsOnlyKey)
-set urls to pb's readObjectsForClasses:classes options:opts
-if urls is missing value then return ""
-set outLines to {}
-repeat with u in urls
-    set p to (u's |path|()) as text
-    if p is not "" then set end of outLines to p
-end repeat
-set AppleScript's text item delimiters to (ASCII character 30)
-return outLines as text"#;
-    let mut read = std::process::Command::new("osascript");
-    read.args(["-e", READ_SCRIPT]);
-    if let Some(output) = run_with_timeout(read, std::time::Duration::from_secs(5))
-        && output.status.success()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        let paths = parse_macos_path_output(&text);
-        if !paths.is_empty() {
-            return Ok(paths);
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    let from_pasteboard = objc2::rc::autoreleasepool(|_| {
+        let Some((pb, classes, opts)) = macos_pasteboard_file_query() else {
+            return Vec::new();
+        };
+        // SAFETY: `pb`, `classes`, and `opts` are valid autoreleased objects inside this pool.
+        unsafe {
+            let urls: *mut AnyObject = msg_send![pb, readObjectsForClasses: classes, options: opts];
+            if urls.is_null() {
+                return Vec::new();
+            }
+            let count: usize = msg_send![urls, count];
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let url: *mut AnyObject = msg_send![urls, objectAtIndex: i];
+                if url.is_null() {
+                    continue;
+                }
+                let path_ns: *mut AnyObject = msg_send![url, path];
+                if path_ns.is_null() {
+                    continue;
+                }
+                let utf8: *const std::ffi::c_char = msg_send![path_ns, UTF8String];
+                if utf8.is_null() {
+                    continue;
+                }
+                if let Ok(s) = std::ffi::CStr::from_ptr(utf8).to_str()
+                    && !s.is_empty()
+                    && !s.contains('\0')
+                {
+                    out.push(PathBuf::from(s));
+                }
+            }
+            out
         }
+    });
+    if !from_pasteboard.is_empty() {
+        return Ok(from_pasteboard);
     }
     use sdl3_sys::everything::*;
     // SAFETY: NUL-terminated MIME type; SDL buffer freed with `SDL_free`.
@@ -842,28 +980,55 @@ return outLines as text"#;
 
 #[cfg(target_os = "macos")]
 fn write_macos_files(paths: &[PathBuf]) -> Result<(), String> {
-    // Pass paths strictly via `argv` (`on run argv`) so arbitrary filenames (quotes, newlines,
-    // backslashes) can never inject into AppleScript source text.
-    const WRITE_SCRIPT: &str = r#"use framework "AppKit"
-on run argv
-    set pb to current application's NSPasteboard's generalPasteboard()
-    pb's clearContents()
-    set urls to current application's NSMutableArray's array()
-    repeat with p in argv
-        set u to current application's NSURL's fileURLWithPath:(p as text)
-        urls's addObject:u
-    end repeat
-    pb's writeObjects:urls
-end run"#;
-    let mut cmd = std::process::Command::new("osascript");
-    cmd.args(["-e", WRITE_SCRIPT, "--"]);
-    for path in paths {
-        cmd.arg(path);
-    }
-    match run_with_timeout(cmd, std::time::Duration::from_secs(5)) {
-        Some(output) if output.status.success() => Ok(()),
-        _ => Err("could not write file URLs to NSPasteboard".into()),
-    }
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{class, msg_send};
+    /// `NSUTF8StringEncoding`.
+    const UTF8: usize = 4;
+    objc2::rc::autoreleasepool(|_| {
+        let Some(pb_cls) = AnyClass::get("NSPasteboard") else {
+            return Err("NSPasteboard unavailable".into());
+        };
+        // SAFETY: Foundation/AppKit Objective-C messages with pool-managed lifetimes.
+        unsafe {
+            let pb: *mut AnyObject = msg_send![pb_cls, generalPasteboard];
+            if pb.is_null() {
+                return Err("generalPasteboard unavailable".into());
+            }
+            let urls: *mut AnyObject =
+                msg_send![class!(NSMutableArray), arrayWithCapacity: paths.len()];
+            if urls.is_null() {
+                return Err("could not allocate NSURL array".into());
+            }
+            for path in paths {
+                let Some(s) = path.to_str() else {
+                    return Err("non-UTF-8 file path".into());
+                };
+                let text: *mut AnyObject = msg_send![class!(NSString), alloc];
+                let text: *mut AnyObject = msg_send![
+                    text,
+                    initWithBytes: s.as_ptr().cast::<std::ffi::c_void>(),
+                    length: s.len(),
+                    encoding: UTF8
+                ];
+                if text.is_null() {
+                    return Err("could not encode file path".into());
+                }
+                let url: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: text];
+                let _: () = msg_send![text, release];
+                if url.is_null() {
+                    return Err("could not construct file URL".into());
+                }
+                let _: () = msg_send![urls, addObject: url];
+            }
+            let _: isize = msg_send![pb, clearContents];
+            let ok: bool = msg_send![pb, writeObjects: urls];
+            if ok {
+                Ok(())
+            } else {
+                Err("could not write file URLs to NSPasteboard".into())
+            }
+        }
+    })
 }
 
 /// Safe local file offer collection for outbound client -> host clipboard file copy.
@@ -1488,5 +1653,43 @@ mod tests {
             "caller must not wait for the grandchild-held pipe: {:?}",
             started.elapsed()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_clipboard_file_checks_return_without_blocking_and_use_background_cache() {
+        wayland_probe::clear_cached();
+        assert!(!has_linux_files(false));
+        assert!(read_linux_files().unwrap().is_empty());
+
+        // Background probe results are served directly from cache without spawning `wl-paste` on
+        // the SDL main thread.
+        let cached = vec![PathBuf::from("/tmp/cached-a.txt")];
+        {
+            let mut cache = wayland_probe::CACHE.lock().unwrap();
+            cache.paths = Some(cached.clone());
+        }
+        assert!(has_linux_files(false));
+        assert_eq!(read_linux_files().unwrap(), cached);
+
+        // Even when CACHE.paths already holds a prior result (non-empty or empty),
+        // `allow_bg_probe = true` must still nudge a background refresh instead of serving stale
+        // cached state forever.
+        let mut nudged = 0usize;
+        assert!(has_linux_files_with(true, || nudged += 1));
+        assert_eq!(nudged, 1);
+
+        {
+            let mut cache = wayland_probe::CACHE.lock().unwrap();
+            cache.paths = Some(Vec::new());
+        }
+        assert!(!has_linux_files_with(true, || nudged += 1));
+        assert_eq!(nudged, 2);
+
+        // With `allow_bg_probe = false`, no background nudge is scheduled.
+        assert!(!has_linux_files_with(false, || nudged += 1));
+        assert_eq!(nudged, 2);
+
+        wayland_probe::clear_cached();
     }
 }

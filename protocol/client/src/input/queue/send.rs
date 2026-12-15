@@ -22,12 +22,9 @@ impl InputQueue {
         if dx == 0 && dy == 0 {
             return Ok(());
         }
-        let sole_relative = self.relative_dirty
-            && self.entries.len() == 1
-            && matches!(self.entries.front(), Some(Entry::RelativeMouse));
         if self.direct_input.is_some()
             && !self.holding
-            && (self.entries.is_empty() || sole_relative)
+            && !self.has_mouse_barrier(true)
         {
             let now = Instant::now();
             let interval = self.relative_motion_interval();
@@ -35,12 +32,12 @@ impl InputQueue {
                 || self
                     .last_mouse
                     .is_none_or(|last| now.saturating_duration_since(last) >= interval);
-            let total_x = if sole_relative {
+            let total_x = if self.relative_dirty {
                 self.relative.0 + i32::from(dx)
             } else {
                 i32::from(dx)
             };
-            let total_y = if sole_relative {
+            let total_y = if self.relative_dirty {
                 self.relative.1 + i32::from(dy)
             } else {
                 i32::from(dy)
@@ -56,8 +53,14 @@ impl InputQueue {
                     FLAG_ADDITIVE,
                 )
             {
-                if sole_relative {
-                    self.entries.pop_front();
+                if self.relative_dirty {
+                    if let Some(pos) = self
+                        .entries
+                        .iter()
+                        .position(|e| matches!(e, Entry::RelativeMouse))
+                    {
+                        self.entries.remove(pos);
+                    }
                     self.relative = (0, 0);
                     self.relative_dirty = false;
                     self.mouse_timer_armed = false;
@@ -66,12 +69,12 @@ impl InputQueue {
                 return Ok(());
             }
         }
-        self.relative.0 += i32::from(dx);
-        self.relative.1 += i32::from(dy);
         if !self.relative_dirty {
             self.offer(Entry::RelativeMouse)?;
             self.relative_dirty = true;
         }
+        self.relative.0 += i32::from(dx);
+        self.relative.1 += i32::from(dy);
         Ok(())
     }
 
@@ -93,12 +96,9 @@ impl InputQueue {
             }
         };
         self.position = (fraction(x, width), fraction(y, height));
-        let sole_absolute = self.absolute_dirty
-            && self.entries.len() == 1
-            && matches!(self.entries.front(), Some(Entry::AbsoluteMouse));
         if self.direct_input.is_some()
             && !self.holding
-            && (self.entries.is_empty() || sole_absolute)
+            && !self.has_mouse_barrier(false)
         {
             let now = Instant::now();
             let interval = self.motion_interval();
@@ -113,8 +113,14 @@ impl InputQueue {
                 height: height.wrapping_sub(1),
             };
             if due && self.try_send_direct(&event, 0) {
-                if sole_absolute {
-                    self.entries.pop_front();
+                if self.absolute_dirty {
+                    if let Some(pos) = self
+                        .entries
+                        .iter()
+                        .position(|e| matches!(e, Entry::AbsoluteMouse))
+                    {
+                        self.entries.remove(pos);
+                    }
                     self.absolute_dirty = false;
                     self.mouse_timer_armed = false;
                 }
@@ -450,7 +456,7 @@ impl InputQueue {
         if event == touch_event::MOVE
             && !self.holding
             && self.direct_input.is_some()
-            && self.entries.is_empty()
+            && !self.has_controller_touch_barrier_for(number)
             && self.try_send_direct(&touch, 0)
         {
             return Ok(());
@@ -477,13 +483,12 @@ impl InputQueue {
         }
         let number = number % MAX_CONTROLLERS;
         let is_gyro_park = kind == motion_type::GYRO && x == 0.0 && y == 0.0 && z == 0.0;
-        let sensor = &mut self.sensors[usize::from(number)][usize::from(kind - 1)];
-        if !is_gyro_park
-            && !sensor.dirty
+        let can_direct = !is_gyro_park
+            && !self.sensors[usize::from(number)][usize::from(kind - 1)].dirty
             && self.direct_input.is_some()
             && !self.holding
-            && self.entries.is_empty()
-        {
+            && !self.has_controller_setup_for(number);
+        if can_direct {
             let motion = InputEvent::ControllerMotion {
                 number,
                 motion_type: kind,

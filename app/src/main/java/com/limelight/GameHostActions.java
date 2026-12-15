@@ -478,9 +478,9 @@ final class GameHostActions {
     // A microphone that failed and was muted is said every time, since each unmute tries again.
     void showMicrophoneNotice() {
         if (game.conn == null || game.isFinishing() || game.isDestroyed()) return;
+        if (game.micButton != null) game.micButton.refresh();
         if (game.conn.takeMicrophoneFailure()) {
             game.messages.alert(game.getString(R.string.mic_failed), Toast.LENGTH_LONG);
-            if (game.micButton != null) game.micButton.refresh();
         }
         String text = microphoneNotice.next(com.limelight.binding.audio.MicNotice.text(game, game.conn.takeMicrophoneNotice()));
         if (text != null) game.messages.alert(text, Toast.LENGTH_LONG);

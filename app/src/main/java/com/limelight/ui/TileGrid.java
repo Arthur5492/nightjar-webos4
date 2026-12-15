@@ -118,6 +118,7 @@ public final class TileGrid extends ViewGroup {
         private android.content.res.ColorStateList topStartTint;
         private int topStartSize, topStartPad, sidePadPx, iconGapPx, chevronSizePx;
         private boolean horizontalPill;
+        private int quietColor;
 
         public Tile(Context context) {
             this(context, com.google.android.material.R.attr.materialButtonOutlinedStyle);
@@ -129,6 +130,23 @@ public final class TileGrid extends ViewGroup {
             dp = res.getDisplayMetrics().density;
             capText = res.getDimension(R.dimen.stream_tile_cap_text);
             cornerInset = res.getDimension(R.dimen.stream_tile_corner_inset);
+            resolveThemeColors();
+        }
+
+        private void resolveThemeColors() {
+            quietColor = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant, 0);
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            resolveThemeColors();
+        }
+
+        @Override
+        protected void onConfigurationChanged(android.content.res.Configuration newConfig) {
+            super.onConfigurationChanged(newConfig);
+            resolveThemeColors();
         }
 
         /** The controller button's cap, {@code "Y"}, or null. */
@@ -362,7 +380,7 @@ public final class TileGrid extends ViewGroup {
                 topStartIcon.setBounds(ix, iy, ix + topStartSize, iy + topStartSize);
                 topStartIcon.draw(canvas);
             }
-            int quiet = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant);
+            int quiet = quietColor;
             if (hotkey != null && capShown) {
                 paint.setStyle(Paint.Style.FILL);
                 paint.setTextSize(capText);

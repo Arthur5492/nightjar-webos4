@@ -8,6 +8,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CGSession.h>
 #import <IOKit/hidsystem/IOHIDLib.h>
+#include <os/lock.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <dispatch/dispatch.h>
@@ -46,26 +47,97 @@ bool nj_macos_request_input_monitoring_access(void) {
     return IOHIDRequestAccess(kIOHIDRequestTypeListenEvent);
 }
 
+typedef void (*nj_mic_access_callback)(void);
+
+static os_unfair_lock g_mic_access_lock = OS_UNFAIR_LOCK_INIT;
+static bool g_mic_access_in_flight = false;
+// Fallback result recorded by the async TCC completion handler only if AVFoundation's
+// live authorization status is still NotDetermined when the callback runs:
+// 0 = none/pending, 2 = denied, 3 = authorized.
+static int32_t g_mic_access_completion_result = 0;
+static nj_mic_access_callback g_mic_access_wake = NULL;
+
 // AVAuthorizationStatus for audio: 0 notDetermined, 1 restricted, 2 denied, 3 authorized.
 int32_t nj_macos_microphone_status(void) {
-    return (int32_t)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    @autoreleasepool {
+        int32_t live = (int32_t)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (live != 0) {
+            os_unfair_lock_lock(&g_mic_access_lock);
+            g_mic_access_completion_result = 0;
+            os_unfair_lock_unlock(&g_mic_access_lock);
+            return live;
+        }
+        os_unfair_lock_lock(&g_mic_access_lock);
+        bool in_flight = g_mic_access_in_flight;
+        int32_t completed = g_mic_access_completion_result;
+        os_unfair_lock_unlock(&g_mic_access_lock);
+        if (in_flight) {
+            return 0;
+        }
+        return completed;
+    }
 }
 
-// Requests microphone access and waits (bounded) for the user's answer, so the caller on the
-// stream-open path learns Denied instead of a bare SDL open failure. Returns the new status.
-int32_t nj_macos_request_microphone_access(void) {
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    __block int32_t status = 0;
-    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
-                             completionHandler:^(BOOL granted) {
-                                 status = granted ? 3 : 2;
-                                 dispatch_semaphore_signal(done);
-                             }];
-    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC);
-    if (dispatch_semaphore_wait(done, deadline) != 0) {
+// Starts an asynchronous microphone TCC request without blocking the calling thread
+// (AppKit/SDL main loop). Concurrent requests are deduplicated while a prompt is in flight.
+// When the completion handler fires, `on_complete` (if non-NULL) is invoked to wake the
+// poller. Returns the current non-blocking status (0 notDetermined/pending, 1 restricted,
+// 2 denied, 3 authorized).
+int32_t nj_macos_request_microphone_access_async(nj_mic_access_callback on_complete) {
+    @autoreleasepool {
+        int32_t live = (int32_t)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (live != 0) {
+            os_unfair_lock_lock(&g_mic_access_lock);
+            g_mic_access_completion_result = 0;
+            os_unfair_lock_unlock(&g_mic_access_lock);
+            return live;
+        }
+
+        bool should_request = false;
+        int32_t immediate = 0;
+        os_unfair_lock_lock(&g_mic_access_lock);
+        if (on_complete != NULL) {
+            g_mic_access_wake = on_complete;
+        }
+        if (g_mic_access_in_flight) {
+            immediate = 0;
+        } else if (g_mic_access_completion_result != 0) {
+            immediate = g_mic_access_completion_result;
+        } else {
+            g_mic_access_in_flight = true;
+            g_mic_access_completion_result = 0;
+            should_request = true;
+            immediate = 0;
+        }
+        os_unfair_lock_unlock(&g_mic_access_lock);
+
+        if (!should_request) {
+            return immediate;
+        }
+
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                                 completionHandler:^(BOOL granted) {
+            @autoreleasepool {
+                int32_t live_after =
+                    (int32_t)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+                int32_t resolved = granted ? 3 : 2;
+                nj_mic_access_callback wake = NULL;
+                os_unfair_lock_lock(&g_mic_access_lock);
+                // Prefer live AVFoundation status once determined so a future `tccutil reset`
+                // is never masked by a stale cached result.
+                g_mic_access_completion_result = (live_after == 0) ? resolved : 0;
+                g_mic_access_in_flight = false;
+                wake = g_mic_access_wake;
+                os_unfair_lock_unlock(&g_mic_access_lock);
+                if (wake != NULL) {
+                    wake();
+                }
+            }
+        }];
+
+        // Re-read without blocking in case AVFoundation completed synchronously.
         return nj_macos_microphone_status();
     }
-    return status;
 }
 
 typedef void (*nj_lock_callback)(int32_t locked);

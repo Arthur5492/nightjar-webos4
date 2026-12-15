@@ -701,3 +701,21 @@ fn opened_enforces_connection_cap_and_rejects_duplicate_stream_ids() {
     tunnel.close("test done");
     node.stop();
 }
+
+#[test]
+fn media_receive_error_backoff_distinguishes_timeouts_and_fatal_errors() {
+    let mut consecutive = 0;
+    assert_eq!(
+        node::recv_error_backoff(
+            &io::Error::from(io::ErrorKind::WouldBlock),
+            &mut consecutive
+        ),
+        None
+    );
+    assert_eq!(consecutive, 0);
+
+    // Persistent errors (e.g. EBADF/ENETDOWN) back off immediately instead of hot-spinning.
+    let fatal = io::Error::from(io::ErrorKind::InvalidInput);
+    assert!(node::recv_error_backoff(&fatal, &mut consecutive).is_some());
+    assert_eq!(consecutive, 1);
+}

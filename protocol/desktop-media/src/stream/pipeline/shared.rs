@@ -71,13 +71,15 @@ pub enum Notice {
     ClipboardImage(Result<Option<crate::clipboard::Prepared>, String>),
     /// Background HTTPS/file-staging result for live automatic clipboard sync.
     ClipboardSyncAsync(super::super::clipboard_sync::AsyncDone),
+    /// Keyboard layout read off the UI thread.
+    KeyboardLayout(Option<rubylight_protocol::keyboard_layout::KeyboardLayout>),
     ServerCommand(Result<Vec<u8>, String>),
     /// The host's answer to opening its menu; the error is the text to show.
     HostMenu(Result<(), String>),
     /// The PC's night mode and headphone surround, read or changed from the stream controls.
     HostAudio(super::super::menu_extras::AudioAnswer),
     /// Couch Party Audio state read or written over the native API.
-    PartyAudio(Result<nightjar_core::http::native_api::party_audio::PartyAudioState, String>),
+    PartyAudio(super::super::party_audio::PartyAudioAnswer),
     /// The guests of this device's game, read or changed.
     Guests(super::super::guests::GuestsAnswer),
     Bitrate { requested: u32, result: Result<u32, String> },

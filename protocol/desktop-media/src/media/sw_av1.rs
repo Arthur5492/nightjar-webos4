@@ -276,8 +276,7 @@ fn copy_plane(
     rows: usize,
     row_bytes: usize,
 ) -> Option<()> {
-    let row = isize::try_from(row_bytes).ok()?;
-    if stride.abs() < row {
+    if stride.unsigned_abs() < row_bytes {
         return None;
     }
     let target_stride = usize::try_from(target_stride)
@@ -286,18 +285,22 @@ fn copy_plane(
     if source.is_null() || target.is_null() {
         return None;
     }
+    if let Some(last_row) = rows.checked_sub(1) {
+        isize::try_from(last_row).ok()?.checked_mul(stride)?;
+        let last_target_end = last_row
+            .checked_mul(target_stride)?
+            .checked_add(row_bytes)?;
+        isize::try_from(last_target_end).ok()?;
+    }
     // SAFETY: The caller checked the source plane holds `rows` rows of `row_bytes` at this
-    // stride (dav1d's layout for the picture's size) and the target is an `AVFrame` plane of
-    // at least that row size, so every copy stays inside both planes.
+    // stride (dav1d's layout for the picture's size: `source` is row 0 even when `stride`
+    // is negative, stepping by `row * stride` bytes per row) and the target is an `AVFrame`
+    // plane of at least that row size, and all byte offsets fit in `isize`, so every copy
+    // stays inside both planes.
     unsafe {
-        let first = if stride < 0 {
-            source.offset(stride * (rows - 1) as isize)
-        } else {
-            source
-        };
         for row in 0..rows {
             ptr::copy_nonoverlapping(
-                first.add(row * stride as usize),
+                source.offset(row as isize * stride),
                 target.add(row * target_stride),
                 row_bytes,
             );
@@ -449,6 +452,39 @@ mod tests {
         assert!(
             median_ns < 16_666_667,
             "rav1d must decode 1080p60 (median {median_ms:.3} ms/frame); run in release"
+        );
+    }
+
+    #[test]
+    fn copy_plane_handles_negative_stride_and_isize_min_safely() {
+        let mut src = vec![0xAAu8; 4];
+        let mut dst = vec![0u8; 4];
+        // Regression: `isize::MIN.abs()` panicked instead of succeeding cleanly for 1 row
+        // and rejecting multi-row stride overflow cleanly.
+        assert!(copy_plane(src.as_ptr(), isize::MIN, dst.as_mut_ptr(), 4, 1, 4).is_some());
+        assert_eq!(dst, vec![0xAA; 4]);
+        assert!(copy_plane(src.as_ptr(), isize::MIN, dst.as_mut_ptr(), 4, 3, 4).is_none());
+        // Regression: `rows * stride` overflow and sub-row negative stride must return `None`.
+        assert!(copy_plane(src.as_ptr(), isize::MAX, dst.as_mut_ptr(), 4, 3, 4).is_none());
+        assert!(copy_plane(src.as_ptr(), -2, dst.as_mut_ptr(), 4, 2, 4).is_none());
+
+        // Bottom-up dav1d plane: `source` points to row 0 at the highest row offset,
+        // and each subsequent row steps backward by `stride = -6`.
+        src = vec![
+            30, 31, 32, 33, 0xff, 0xff, // row 2 (lowest address)
+            20, 21, 22, 23, 0xff, 0xff, // row 1
+            10, 11, 12, 13, 0xff, 0xff, // row 0 (highest address, `source`)
+        ];
+        dst = vec![0u8; 15];
+        let row0_ptr = unsafe { src.as_ptr().add(12) };
+        assert!(copy_plane(row0_ptr, -6, dst.as_mut_ptr(), 5, 3, 4).is_some());
+        assert_eq!(
+            dst,
+            vec![
+                10, 11, 12, 13, 0, // row 0
+                20, 21, 22, 23, 0, // row 1
+                30, 31, 32, 33, 0, // row 2
+            ]
         );
     }
 }

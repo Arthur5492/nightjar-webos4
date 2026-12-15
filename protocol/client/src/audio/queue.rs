@@ -35,8 +35,10 @@ pub(super) enum AddResult {
 
 /// A packet released by the queue.
 pub(super) enum Queued {
-    /// The next packet, with this sequence number.
+    /// The next packet, with this sequence number (unencrypted, CBC, or FEC-recovered AEAD).
     Packet { seq: u16 },
+    /// The next packet's plaintext, already authenticated on arrival before queueing.
+    Plain,
     /// The next packet was lost and could not be recovered.
     Lost,
 }
@@ -64,6 +66,10 @@ struct FecBlock {
     /// Four data packets (header and payload) then two parity shards, kept in a `Vec` so
     /// cached blocks resize in place when audio packet sizes change.
     storage: Vec<u8>,
+    /// Pre-decrypted AEAD payloads for out-of-order data packets authenticated on arrival while
+    /// `storage` keeps the wire ciphertext+tag for RS-FEC recovery of missing siblings.
+    plain: [Vec<u8>; DATA_SHARDS],
+    has_plain: [bool; DATA_SHARDS],
     marks: [bool; TOTAL_SHARDS],
     payload_type: u8,
     base_seq: u16,
@@ -137,11 +143,12 @@ pub(super) struct AudioQueue {
     synchronizing: bool,
     incompatible_server: bool,
     incompatible_streak: u32,
-    packet_duration: u32,
+    authenticated_aead: bool,
+    packet_duration_us: u64,
     /// RTP timestamp increment per audio packet (`packet_duration_ms` for Opus/PCM16/Dolby,
-    /// or `frames_per_packet` for Hi-Res PCM). Separated from `packet_duration` so RS-FEC
+    /// or `frames_per_packet` for Hi-Res PCM). Separated from `packet_duration_us` so RS-FEC
     /// recovery reconstructs the exact wire RTP timestamp needed for AEAD AAD verification
-    /// while wall-clock jitter timeouts keep using milliseconds.
+    /// while wall-clock jitter timeouts use true packet microseconds.
     timestamp_step: u32,
     /// AC3 and E-AC3 streams: a frame's chunks go out together, not one per packet duration.
     chunked: bool,
@@ -162,17 +169,34 @@ impl AudioQueue {
             synchronizing: true,
             incompatible_server: false,
             incompatible_streak: 0,
-            packet_duration: packet_duration_ms,
+            authenticated_aead: false,
+            packet_duration_us: u64::from(packet_duration_ms) * 1000,
             timestamp_step: packet_duration_ms,
             chunked: false,
             stats: AudioStats::default(),
         }
     }
 
+    /// Sets the true packet duration in microseconds when it differs from `packet_duration_ms`
+    /// (e.g. Hi-Res PCM packets shorter than 5 ms or at 44.1/88.2/176.4 kHz).
+    pub(super) fn set_packet_duration_us(&mut self, duration_us: u32) {
+        self.packet_duration_us = u64::from(duration_us.max(1));
+    }
+
     /// Sets the RTP timestamp step per packet when it differs from `packet_duration_ms`
     /// (e.g. Hi-Res PCM stepping by `frames_per_packet`).
     pub(super) fn set_timestamp_step(&mut self, step: u32) {
         self.timestamp_step = step.max(1);
+    }
+
+    /// The stream uses authenticated AEAD on audio data packets, so unauthenticated FEC parity
+    /// packets must neither initialize queue synchronization nor latch `incompatible_server`.
+    pub(super) fn set_authenticated_aead(&mut self, enabled: bool) {
+        self.authenticated_aead = enabled;
+        if enabled {
+            self.incompatible_server = false;
+            self.incompatible_streak = 0;
+        }
     }
 
     /// The stream sends each 32 ms frame as a burst of chunks, so a block's packets arrive over
@@ -186,11 +210,14 @@ impl AudioQueue {
             DATA_SHARDS * (RTP_HEADER + block_size as usize) + FEC_SHARDS * block_size as usize;
         if let Some(mut block) = self.free_blocks.pop() {
             block.storage.resize(size, 0);
+            block.has_plain = [false; DATA_SHARDS];
             block.block_size = block_size;
             return block;
         }
         FecBlock {
             storage: vec![0; size],
+            plain: std::array::from_fn(|_| Vec::new()),
+            has_plain: [false; DATA_SHARDS],
             marks: [true; TOTAL_SHARDS],
             payload_type: 0,
             base_seq: 0,
@@ -264,18 +291,25 @@ impl AudioQueue {
             base_timestamp = u32::from_be_bytes([fec[4], fec[5], fec[6], fec[7]]);
             ssrc = u32::from_be_bytes([fec[8], fec[9], fec[10], fec[11]]);
 
-            if fec[0] as usize >= FEC_SHARDS {
+            if fec[0] as usize >= FEC_SHARDS || payload_type != RTP_PAYLOAD_TYPE_AUDIO {
                 self.stats.packet_count_fec_invalid += 1;
                 return None;
             }
             if base_seq % DATA_SHARDS as u16 != 0 {
                 // Blocks must start on a 4-packet boundary (not so on GFE 3.13). Require a
                 // consecutive streak before latching so a stray malformed packet cannot shut FEC off.
+                // AEAD hosts never run legacy GFE 3.13, so unauthenticated FEC cannot disable FEC.
                 self.stats.packet_count_fec_invalid += 1;
-                self.incompatible_streak = self.incompatible_streak.saturating_add(1);
-                if self.incompatible_streak >= INCOMPATIBLE_STREAK {
-                    self.incompatible_server = true;
+                if !self.authenticated_aead {
+                    self.incompatible_streak = self.incompatible_streak.saturating_add(1);
+                    if self.incompatible_streak >= INCOMPATIBLE_STREAK {
+                        self.incompatible_server = true;
+                    }
                 }
+                return None;
+            }
+            if self.authenticated_aead && self.oldest_rtp_base_seq.is_none() {
+                // Wait for an authenticated data packet before establishing queue sync.
                 return None;
             }
             block_size = (length - RTP_HEADER - FEC_HEADER) as u16;
@@ -305,10 +339,16 @@ impl AudioQueue {
                 if block.block_size != block_size {
                     // Hosts with variable packet sizes cannot use this FEC scheme.
                     self.stats.packet_count_fec_invalid += 1;
-                    self.incompatible_streak = self.incompatible_streak.saturating_add(1);
-                    if self.incompatible_streak >= INCOMPATIBLE_STREAK {
-                        self.incompatible_server = true;
+                    if !self.authenticated_aead {
+                        self.incompatible_streak = self.incompatible_streak.saturating_add(1);
+                        if self.incompatible_streak >= INCOMPATIBLE_STREAK {
+                            self.incompatible_server = true;
+                        }
                     }
+                    return None;
+                }
+                if self.authenticated_aead && block.ssrc != ssrc {
+                    self.stats.packet_count_fec_invalid += 1;
                     return None;
                 }
                 self.incompatible_streak = 0;
@@ -407,7 +447,7 @@ impl AudioQueue {
         if self.blocks.len() == 1 {
             return;
         }
-        let mut wait_us = u64::from(self.packet_duration) * DATA_SHARDS as u64 * 1000
+        let mut wait_us = self.packet_duration_us * DATA_SHARDS as u64
             + RTPQ_OOS_WAIT_TIME_MS * 1000;
         if self.chunked {
             // Four packet durations would be four 32 ms frames, a stall of about 138 ms and
@@ -425,10 +465,14 @@ impl AudioQueue {
 
     /// `RtpaAddPacket`: `packet` is the whole datagram (at most `MAX_PACKET_SIZE` bytes, or
     /// `MAX_UNCHUNKED_PACKET_SIZE` for unchunked AC3 and E-AC3; blocks size to their packets).
+    /// When `plain` is `Some`, the data packet was already AEAD-authenticated and decrypted
+    /// before queueing; if buffered out of order, `plain` is cached alongside the wire ciphertext
+    /// so RS-FEC operates on encrypted shards without re-running AEAD replay checks on drain.
     pub(super) fn add_packet(
         &mut self,
         header: &RtpHeader,
         packet: &[u8],
+        plain: Option<&[u8]>,
         now_us: u64,
     ) -> AddResult {
         if self.incompatible_server {
@@ -456,6 +500,11 @@ impl AudioQueue {
             // The 4th in-order head packet plays straight from `datagram` and frees the block.
             if !finishes_block {
                 block.data_packet_mut(pos).copy_from_slice(packet);
+                if !in_order && let Some(plain_bytes) = plain {
+                    block.plain[pos].clear();
+                    block.plain[pos].extend_from_slice(plain_bytes);
+                    block.has_plain[pos] = true;
+                }
             }
             block.marks[pos] = false;
             block.data_received += 1;
@@ -530,16 +579,24 @@ impl AudioQueue {
         if self.has_packet_ready() {
             let head = &mut self.blocks[0];
             let index = head.next_data_index as usize;
-            out.clear();
-            out.extend_from_slice(head.data_packet(index));
+            let queued = if head.has_plain[index] {
+                head.has_plain[index] = false;
+                std::mem::swap(out, &mut head.plain[index]);
+                Queued::Plain
+            } else {
+                out.clear();
+                out.extend_from_slice(head.data_packet(index));
+                Queued::Packet {
+                    seq: head.base_seq.wrapping_add(index as u16),
+                }
+            };
             head.next_data_index += 1;
-            let seq = head.base_seq.wrapping_add(index as u16);
             let done = usize::from(head.next_data_index) == DATA_SHARDS;
             self.next_rtp_seq = self.next_rtp_seq.wrapping_add(1);
             if done {
                 self.free_block_head();
             }
-            return Some(Queued::Packet { seq });
+            return Some(queued);
         }
         None
     }

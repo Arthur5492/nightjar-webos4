@@ -114,6 +114,28 @@ pub(crate) fn effective_launcher_window_mode(window_mode: WindowMode, windowed_l
     if windowed_launcher { WindowMode::Windowed } else { window_mode }
 }
 
+pub(crate) fn apply_screenshot_results(
+    results: Vec<Result<std::path::PathBuf, String>>,
+    toast: &mut impl FnMut(String),
+) -> bool {
+    if results.is_empty() {
+        return false;
+    }
+    for result in results {
+        match result {
+            Ok(path) => {
+                eprintln!("nightjar: screenshot {}", path.display());
+                toast(trf("Saved to {}", &[&path.display()]));
+            }
+            Err(error) => {
+                eprintln!("nightjar: screenshot failed: {error}");
+                toast(trf("Screenshot failed: {}", &[&error]));
+            }
+        }
+    }
+    true
+}
+
 impl App {
     /// Steps a held D-pad direction or stick again (nav_repeat.rs). A hold whose release went to
     /// the stream, or whose controller left, is checked against the controller and dropped.
@@ -371,20 +393,19 @@ impl App {
         }
     }
 
-    pub(super) fn take_screenshot(&mut self, label: &str) {
-        // Background encodes finishing since the last drawn frame: toast them here.
-        for result in sdl::take_screenshot_results() {
-            match result {
-                Ok(path) => {
-                    eprintln!("nightjar: screenshot {}", path.display());
-                    self.launcher.toast(trf("Saved to {}", &[&path.display()]));
-                }
-                Err(error) => {
-                    eprintln!("nightjar: screenshot failed: {error}");
-                    self.launcher.toast(trf("Screenshot failed: {}", &[&error]));
-                }
-            }
-        }
+    pub(super) fn drain_screenshot_results(&mut self) -> bool {
+        self.drain_screenshot_results_with(sdl::take_screenshot_results)
+    }
+
+    pub(super) fn drain_screenshot_results_with(
+        &mut self,
+        mut poll: impl FnMut() -> Vec<Result<std::path::PathBuf, String>>,
+    ) -> bool {
+        apply_screenshot_results(poll(), &mut |toast| self.launcher.toast(toast))
+    }
+
+    /// Captures the just-drawn frame into an async PNG encode if a screenshot was requested.
+    pub(super) fn capture_pending_screenshot(&mut self, label: &str) {
         if !std::mem::take(&mut self.screenshot_requested) {
             return;
         }
@@ -392,13 +413,12 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
         let path = self.screenshot_dir.join(format!("nightjar-{label}-{stamp}.png"));
-        // Only the pixels are copied here; the PNG encodes on a background thread.
-        match sdl::screenshot_async(self.renderer, path) {
-            Ok(()) => {}
-            Err(e) => {
-                eprintln!("nightjar: screenshot failed: {e}");
-                self.launcher.toast(trf("Screenshot failed: {}", &[&e]));
-            }
+        // Only the pixels are copied here; the PNG encodes on a background thread and wakes the
+        // main loop via `self.waker` as soon as the result lands.
+        let wake = self.waker.clone();
+        if let Err(e) = sdl::screenshot_async_with_waker(self.renderer, path, move || wake()) {
+            eprintln!("nightjar: screenshot failed: {e}");
+            self.launcher.toast(trf("Screenshot failed: {}", &[&e]));
         }
     }
 }
@@ -438,4 +458,28 @@ pub(crate) fn animations_seen(flags: SDL_WindowFlags) -> bool {
 /// Whether the window is on screen at all: not minimized or hidden.
 pub(crate) fn window_shown(flags: SDL_WindowFlags) -> bool {
     flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) == 0
+}
+
+#[cfg(test)]
+mod screenshot_tests {
+    use super::*;
+
+    #[test]
+    fn apply_screenshot_results_emits_toasts_and_marks_changed() {
+        let mut toasts = Vec::new();
+        assert!(!apply_screenshot_results(Vec::new(), &mut |t| toasts.push(t)));
+        assert!(toasts.is_empty());
+
+        let changed = apply_screenshot_results(
+            vec![
+                Ok(std::path::PathBuf::from("/tmp/nightjar-shot.png")),
+                Err("disk full".to_owned()),
+            ],
+            &mut |t| toasts.push(t),
+        );
+        assert!(changed);
+        assert_eq!(toasts.len(), 2);
+        assert!(toasts[0].contains("nightjar-shot.png"));
+        assert!(toasts[1].contains("disk full"));
+    }
 }

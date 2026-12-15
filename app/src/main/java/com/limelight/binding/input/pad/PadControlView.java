@@ -460,7 +460,8 @@ final class PadControlView extends View {
                     for (int history = 0; history < event.getHistorySize(); history++) {
                         long time = eventTimeNs(event, history);
                         for (int i = 0; i < event.getPointerCount(); i++) {
-                            move(event.getPointerId(i), event.getHistoricalX(i, history), event.getHistoricalY(i, history), time);
+                            pointerHandler.move(event.getPointerId(i), event.getHistoricalX(i, history),
+                                    event.getHistoricalY(i, history), time, true);
                         }
                     }
                 }

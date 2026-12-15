@@ -895,3 +895,41 @@ fn pin_move_external_ip_and_stun_keep_typed_endpoints_in_sync() {
     assert_eq!(hosts.list[0].record.remote_address.as_deref(), Some("9.9.9.9"));
     assert_eq!(hosts.list[0].record.remote_endpoint, EndpointSlot::new("9.9.9.9", 47989));
 }
+
+#[cfg(not(target_os = "ios"))]
+#[test]
+fn set_identity_launches_unicast_probe_once_per_generation_and_probe_batch_joins_all_workers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // When Hosts::new runs before set_identity, discovery starts with `discovery_gen = Some(g)`
+    // and `spawned_gen = None`. `set_identity` triggers the probe for generation `g` once.
+    assert_eq!(poll::should_launch_unicast_probe(false, true, true, false, Some(1), None), None);
+    assert_eq!(poll::should_launch_unicast_probe(true, false, true, false, Some(1), None), None);
+    assert_eq!(poll::should_launch_unicast_probe(true, true, false, false, Some(1), None), None);
+    assert_eq!(poll::should_launch_unicast_probe(true, true, true, true, Some(1), None), None);
+    assert_eq!(poll::should_launch_unicast_probe(true, true, true, false, Some(1), Some(1)), None);
+    assert_eq!(poll::should_launch_unicast_probe(true, true, true, false, Some(1), None), Some(1));
+    assert_eq!(poll::should_launch_unicast_probe(true, true, true, false, Some(2), Some(1)), Some(2));
+
+    // probe_batch_with must return the first answering IP in batch order AND join every worker
+    // thread even when an early IP finishes before slower siblings.
+    let batch = [
+        Ipv4Addr::new(192, 0, 2, 10),
+        Ipv4Addr::new(192, 0, 2, 11),
+        Ipv4Addr::new(192, 0, 2, 12),
+    ];
+    let finished = AtomicUsize::new(0);
+    let found = poll::probe_batch_with(&batch, |ip| {
+        if ip != Ipv4Addr::new(192, 0, 2, 10) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        finished.fetch_add(1, Ordering::SeqCst);
+        match ip.octets()[3] {
+            10 => Some("FirstHost".into()),
+            12 => Some("LaterHost".into()),
+            _ => None,
+        }
+    });
+    assert_eq!(found, Some((Ipv4Addr::new(192, 0, 2, 10), "FirstHost".into())));
+    assert_eq!(finished.load(Ordering::SeqCst), 3, "every worker in the batch must finish before return");
+}

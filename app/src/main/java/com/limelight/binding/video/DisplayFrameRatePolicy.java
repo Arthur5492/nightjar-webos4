@@ -34,7 +34,7 @@ public final class DisplayFrameRatePolicy {
     }
 
     public static boolean adaptiveInUse(boolean arrSupported, boolean vrr, boolean arrFixedTiming) {
-        return NightjarPolicyJni.displayBoolGate(0, 0, arrSupported, vrr, arrFixedTiming, false, false, false);
+        return arrSupported && (vrr || !arrFixedTiming);
     }
 
     public static boolean vrrOffered(Context context) {

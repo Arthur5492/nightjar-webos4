@@ -165,7 +165,7 @@ def build_session_env(
                 gamescope_name = sock_name
                 break
         if gamescope_name is not None:
-            env["GAMESCOPE_WAYLAND_DISPLAY"] = env.get("GAMESCOPE_WAYLAND_DISPLAY") or gamescope_name
+            env["GAMESCOPE_WAYLAND_DISPLAY"] = gamescope_name
             env["XDG_CURRENT_DESKTOP"] = "gamescope"
             env["XDG_SESSION_TYPE"] = "x11"
             env.pop("WAYLAND_DISPLAY", None)
@@ -184,20 +184,33 @@ def build_session_env(
                 env["DISPLAY"] = ":1"
             else:
                 env["DISPLAY"] = env.get("DISPLAY") or ":0"
-        elif not env.get("WAYLAND_DISPLAY"):
-            # Desktop fallback: a live wayland-0 wins over a stale gamescope-0 file
-            # left by a previous Game Mode (the probe above already said no live
-            # gamescope answered).
-            if connectable(f"{runtime_dir}/wayland-0"):
-                env["WAYLAND_DISPLAY"] = "wayland-0"
-            else:
-                for sock_name in ("gamescope-0", "wayland-0"):
-                    if exists(f"{runtime_dir}/{sock_name}"):
-                        env["WAYLAND_DISPLAY"] = sock_name
-                        break
 
-    if gamescope_name is None and not env.get("DISPLAY") and exists("/tmp/.X11-unix/X0"):
-        env["DISPLAY"] = ":0"
+    if gamescope_name is None:
+        # Desktop fallback: drop stale gamescope variables inherited from a previous Game Mode
+        # session so `launch_flatpak` does not disable Wayland (`--nosocket=wayland --socket=x11`).
+        had_gamescope_wayland = bool((env.pop("GAMESCOPE_WAYLAND_DISPLAY", None) or "").strip())
+        was_gamescope_desktop = (env.get("XDG_CURRENT_DESKTOP") or "").strip().lower() == "gamescope"
+        if was_gamescope_desktop:
+            env.pop("XDG_CURRENT_DESKTOP", None)
+        if (env.get("WAYLAND_DISPLAY") or "").strip().startswith("gamescope"):
+            env.pop("WAYLAND_DISPLAY", None)
+
+        wayland_live = bool(runtime_dir) and connectable(f"{runtime_dir}/wayland-0")
+        if runtime_dir and not env.get("WAYLAND_DISPLAY"):
+            if wayland_live or exists(f"{runtime_dir}/wayland-0"):
+                env["WAYLAND_DISPLAY"] = "wayland-0"
+
+        if (
+            (env.get("XDG_SESSION_TYPE") or "").strip().lower() == "x11"
+            and (
+                was_gamescope_desktop
+                or (had_gamescope_wayland and (wayland_live or bool(env.get("WAYLAND_DISPLAY"))))
+            )
+        ):
+            env.pop("XDG_SESSION_TYPE", None)
+
+        if not env.get("DISPLAY") and exists("/tmp/.X11-unix/X0"):
+            env["DISPLAY"] = ":0"
 
     return env
 

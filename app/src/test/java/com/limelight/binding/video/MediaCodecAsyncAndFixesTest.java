@@ -979,4 +979,42 @@ public class MediaCodecAsyncAndFixesTest {
         assertTrue("fresh post-start output index 14 must be released",
                 AsyncShadowCodec.releasedIndices.contains(14));
     }
+
+    @Test
+    public void asyncVsyncReplaceHeldDoesNotDuplicateOnOutputFormatChanged() throws Exception {
+        renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_BALANCED);
+        MediaCodec codec = MediaCodec.createDecoderByType("video/hevc");
+        AsyncShadowCodec.instance = codec;
+        renderer.videoDecoder = codec;
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265;
+        renderer.initialWidth = 1920;
+        renderer.initialHeight = 1080;
+        renderer.refreshRate = 60;
+        renderer.streamFrameRateMilliHz = 60_000;
+
+        MediaFormat initialFormat = MediaFormat.createVideoFormat("video/hevc", 1920, 1080);
+        MediaFormat updatedFormat = MediaFormat.createVideoFormat("video/hevc", 2560, 1440);
+        renderer.outputFormat = initialFormat;
+        // Mark async mode active and queue the format-change sentinel without racing drainThread,
+        // mirroring a format-change callback arriving while drainThread is inside handleDecodedOutput.
+        ReflectionHelpers.setField(renderer.asyncMode, "active", true);
+        ReflectionHelpers.callInstanceMethod(renderer.asyncMode, "enqueuePendingOutput",
+                ReflectionHelpers.ClassParameter.from(int.class, -1),
+                ReflectionHelpers.ClassParameter.from(long.class, 0L),
+                ReflectionHelpers.ClassParameter.from(long.class, 0L),
+                ReflectionHelpers.ClassParameter.from(MediaFormat.class, updatedFormat));
+
+        // Call ScheduledRelease.Port.replaceHeld() while pending format sentinel is peeked: async mode must skip it,
+        // leaving renderer.outputFormat untouched and the format sentinel still queued for drainLoop.
+        Object scheduled = ReflectionHelpers.getField(renderer, "scheduledRelease");
+        Object releasePort = ReflectionHelpers.getField(scheduled, "port");
+        boolean replaced = ReflectionHelpers.callInstanceMethod(releasePort, "replaceHeld",
+                ReflectionHelpers.ClassParameter.from(String.class, "late"),
+                ReflectionHelpers.ClassParameter.from(long.class, 16_666_667L));
+        assertFalse(replaced);
+        assertSame("Async replaceHeld must not apply or duplicate onOutputFormatChanged",
+                initialFormat, renderer.outputFormat);
+        assertEquals(MediaCodec.INFO_OUTPUT_FORMAT_CHANGED,
+                renderer.asyncMode.pollPendingOutput(new MediaCodec.BufferInfo()));
+    }
 }

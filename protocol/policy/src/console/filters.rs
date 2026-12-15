@@ -7,9 +7,24 @@ use crate::library_order::{self, Facts};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+
+fn collection_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// Case-insensitive, whitespace-trimmed comparison for collection names.
+pub fn same_collection(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
 
 /// Active filter selection for Library / All games / Android Home.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 pub enum LibraryFilter {
     All,
     Installed,
@@ -23,6 +38,35 @@ pub enum LibraryFilter {
     Hidden,
 }
 
+impl PartialEq for LibraryFilter {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::All, Self::All)
+            | (Self::Installed, Self::Installed)
+            | (Self::NotInstalled, Self::NotInstalled)
+            | (Self::NoCollection, Self::NoCollection)
+            | (Self::Games, Self::Games)
+            | (Self::Other, Self::Other)
+            | (Self::Unadded, Self::Unadded)
+            | (Self::Hidden, Self::Hidden) => true,
+            (Self::Store(a), Self::Store(b)) => a == b,
+            (Self::Collection(a), Self::Collection(b)) => same_collection(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Hash for LibraryFilter {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Store(s) => s.hash(state),
+            Self::Collection(c) => collection_key(c).hash(state),
+            _ => {}
+        }
+    }
+}
+
 impl LibraryFilter {
     pub fn key(&self) -> String {
         match self {
@@ -30,7 +74,7 @@ impl LibraryFilter {
             Self::Installed => "filter:installed".into(),
             Self::NotInstalled => "filter:not_installed".into(),
             Self::Store(s) => format!("filter:store:{s}"),
-            Self::Collection(c) => format!("filter:collection:{c}"),
+            Self::Collection(c) => format!("filter:collection:{}", collection_key(c)),
             Self::NoCollection => "filter:no_collection".into(),
             Self::Games => "filter:games".into(),
             Self::Other => "filter:other".into(),
@@ -47,7 +91,13 @@ impl LibraryFilter {
             Self::Installed => entry.added() && entry.installed(),
             Self::NotInstalled => entry.added() && !entry.installed(),
             Self::Store(s) => entry.added() && entry.store().is_some_and(|st| st == s),
-            Self::Collection(c) => entry.added() && entry.collections().iter().any(|col| col == c),
+            Self::Collection(c) => {
+                entry.added()
+                    && entry
+                        .collections()
+                        .iter()
+                        .any(|col| same_collection(col, c))
+            }
             Self::NoCollection => entry.added() && entry.collections().is_empty(),
             Self::Games => entry.added() && entry.store().is_some(),
             Self::Other => entry.added() && entry.store().is_none(),
@@ -112,7 +162,7 @@ impl HomeRow<'_> {
     pub fn key(&self) -> String {
         match &self.kind {
             RowKind::Store { id, .. } => format!("row:store:{id}"),
-            RowKind::Collection { name } => format!("row:collection:{}", name.to_lowercase()),
+            RowKind::Collection { name } => format!("row:collection:{}", collection_key(name)),
             RowKind::NoCollection => "row:no-collection".into(),
             RowKind::Games => "row:games".into(),
             RowKind::Other => "row:other".into(),
@@ -204,7 +254,7 @@ pub fn library_filters(entries: &[Entry]) -> Vec<FilterChip> {
 
     let mut stores: BTreeMap<String, (String, usize)> = BTreeMap::new();
     let mut no_store = 0usize;
-    let mut collections: BTreeMap<String, usize> = BTreeMap::new();
+    let mut collections: BTreeMap<String, (String, usize)> = BTreeMap::new();
     for entry in &added {
         if let Some(s) = entry.store() {
             let name = entry
@@ -216,7 +266,9 @@ pub fn library_filters(entries: &[Entry]) -> Vec<FilterChip> {
             no_store += 1;
         }
         for c in entry.collections() {
-            *collections.entry(c).or_insert(0) += 1;
+            let key = collection_key(&c);
+            let slot = collections.entry(key).or_insert_with(|| (c, 0));
+            slot.1 += 1;
         }
     }
     if stores.len() > 1 || (!stores.is_empty() && no_store > 0) {
@@ -253,7 +305,7 @@ pub fn library_filters(entries: &[Entry]) -> Vec<FilterChip> {
             .iter()
             .filter(|e| e.collections().is_empty())
             .count();
-        for (name, count) in collections {
+        for (_, (name, count)) in collections {
             chips.push(FilterChip {
                 filter: LibraryFilter::Collection(name.clone()),
                 store_name: Some(name),
@@ -454,7 +506,7 @@ pub fn home_rows<'a>(
             rows
         }
         HomeGroup::Collection => {
-            let mut cols: BTreeMap<String, Vec<&Entry>> = BTreeMap::new();
+            let mut cols: BTreeMap<String, (String, Vec<&Entry>)> = BTreeMap::new();
             let mut none = Vec::new();
             for entry in entries {
                 let entry_cols = entry.collections();
@@ -462,12 +514,14 @@ pub fn home_rows<'a>(
                     none.push(entry);
                 } else {
                     for c in entry_cols {
-                        cols.entry(c).or_default().push(entry);
+                        let key = collection_key(&c);
+                        let slot = cols.entry(key).or_insert_with(|| (c, Vec::new()));
+                        slot.1.push(entry);
                     }
                 }
             }
             let mut rows: Vec<HomeRow> = cols
-                .into_iter()
+                .into_values()
                 .map(|(name, list)| HomeRow {
                     filter: LibraryFilter::Collection(name.clone()),
                     kind: RowKind::Collection { name },

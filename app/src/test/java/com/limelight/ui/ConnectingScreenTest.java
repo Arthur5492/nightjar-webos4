@@ -334,4 +334,29 @@ public class ConnectingScreenTest {
             controller.pause().stop().destroy();
         }
     }
+
+    /** AAU-27: ConnectingScreen returns null on finishing activities and ignores async UI updates once dismissed or finishing. */
+    @Test
+    public void asyncUiUpdatesGuardAgainstDismissedAndFinishingActivity() {
+        ActivityController<Stream> controller = Robolectric.buildActivity(Stream.class).setup();
+        Stream activity = controller.get();
+        ConnectingScreen screen = ConnectingScreen.show(activity, "Racing Game", "PC", "Connecting", "Init", () -> { });
+        assertNotNull(screen);
+        screen.dismiss();
+        ShadowLooper.idleMainLooper();
+        screen.setWord("AfterDismiss");
+        screen.setDetail("AfterDismissDetail");
+        screen.showFailure();
+        ShadowLooper.idleMainLooper();
+        assertFalse(screen.dialog().isShowing());
+
+        activity.finish();
+        assertNull("failure returns null when activity is finishing", ConnectingScreen.failure(activity, "Game", "PC",
+                null, "Err", "Msg", new ConnectingScreen.Failure() {
+                    @Override public void onTryAgain() { }
+                    @Override public CharSequence testNetwork() { return ""; }
+                    @Override public void onBack() { }
+                }));
+        controller.pause().stop().destroy();
+    }
 }

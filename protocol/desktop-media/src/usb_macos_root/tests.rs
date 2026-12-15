@@ -756,6 +756,42 @@ fn the_helper_the_prompt_runs_is_a_copy_only_the_user_can_reach() {
 }
 
 #[test]
+fn staged_cleanup_defers_on_early_abort_and_reaps_dead_orphans() {
+    let scratch = Scratch::new("staged_defer");
+    let bundled = scratch.0.join(helper::NAME);
+    std::fs::write(&bundled, b"#!/bin/sh\nexit 0\n").unwrap();
+    let mut staged = Staged::new(&bundled).unwrap();
+    let dir = staged.0.clone();
+
+    let looks = std::cell::Cell::new(0);
+    let wanted = || {
+        looks.set(looks.get() + 1);
+        looks.get() < 3
+    };
+    let up = Command::new("/bin/sleep").arg("600").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    assert_eq!(answered_inner(Ok(up), &wanted, Some(&mut staged)), Err(tr("The stream ended.").to_owned()));
+    drop(staged);
+    assert!(dir.exists(), "deferred staged directory must remain briefly after early cancel");
+
+    reap_abandoned(Duration::ZERO);
+    assert!(!dir.exists(), "abandoned staged directory must be reaped once grace elapses");
+
+    // Orphan reaper only removes `nightjar-usb-<dead_pid>-<nanos>-<seq>`, never live PIDs or tests.
+    let orphan_root = scratch.0.join("temp_root");
+    std::fs::DirBuilder::new().mode(0o700).create(&orphan_root).unwrap();
+    let dead_dir = orphan_root.join("nightjar-usb-999999999-1-2");
+    let live_dir = orphan_root.join(format!("nightjar-usb-{}-1-3", std::process::id()));
+    let non_matching = orphan_root.join("nightjar-usb-test-123");
+    for d in [&dead_dir, &live_dir, &non_matching] {
+        std::fs::DirBuilder::new().mode(0o700).create(d).unwrap();
+    }
+    reap_orphan_staged_dirs(&orphan_root, Duration::ZERO);
+    assert!(!dead_dir.exists(), "dead-pid staged orphan must be reaped");
+    assert!(live_dir.exists(), "live-pid staged directory must not be reaped");
+    assert!(non_matching.exists(), "unrelated temp directory must not be reaped");
+}
+
+#[test]
 fn installing_writes_the_helper_what_tells_launchd_of_it_and_the_first_approval() {
     let scratch = Scratch::new("install");
     let layout = Layout::under(&scratch.0);

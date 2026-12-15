@@ -303,8 +303,11 @@ final class SettingRules {
     /** Whether the list of sections shows Debug: asked for, or one of its settings is not at its default. */
     static boolean debugShown(Context context, SharedPreferences prefs) {
         if (prefs.getBoolean(SHOW_DEBUG, false)) return true;
+        java.util.Map<String, ?> snapshot = null;
         for (String key : xml(context).debugKeys) {
-            if (changed(context, key, prefs)) return true;
+            if (!prefs.contains(key) && !IGDB_SECRET.equals(key)) continue;
+            if (snapshot == null && !IGDB_SECRET.equals(key)) snapshot = prefs.getAll();
+            if (changed(context, key, prefs, snapshot)) return true;
         }
         return false;
     }
@@ -486,14 +489,18 @@ final class SettingRules {
      * default. The IGDB client secret, kept apart from the settings, is changed once it is set.
      */
     static boolean changed(Context context, String key, SharedPreferences prefs) {
+        return changed(context, key, prefs, null);
+    }
+
+    static boolean changed(Context context, String key, SharedPreferences prefs, java.util.Map<String, ?> snapshot) {
         if (IGDB_SECRET.equals(key)) {
             return !com.limelight.console.GameInfo.keyPrefs(context)
                     .getString(com.limelight.console.GameInfo.KEY_IGDB_SECRET, "").trim().isEmpty();
         }
-        Object stored = prefs.getAll().get(key);
-        if (stored == null) return false;
         String standard = xml(context).defaults.get(key);
-        return standard != null && !standard.equals(String.valueOf(stored));
+        if (standard == null || !prefs.contains(key)) return false;
+        Object stored = snapshot != null ? snapshot.get(key) : prefs.getAll().get(key);
+        return stored != null && !standard.equals(String.valueOf(stored));
     }
 
     /** What preferences.xml says: each setting's default and the keys of the Debug section's rows. */

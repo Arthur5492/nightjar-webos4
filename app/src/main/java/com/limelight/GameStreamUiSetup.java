@@ -105,6 +105,7 @@ final class GameStreamUiSetup {
     }
 
     static boolean onCreate(Game game, GameConnection conn, Bundle savedInstanceState) {
+        game.grabbedInput = false;
         if (savedInstanceState != null) {
             LimeLog.info("Stream restored after process death");
             game.messages.alert(R.string.stream_restore_help, Toast.LENGTH_LONG);
@@ -131,10 +132,6 @@ final class GameStreamUiSetup {
         game.setVolumeControlStream(AudioManager.STREAM_MUSIC);
         game.setContentView(R.layout.activity_game);
         game.spinner = conn.showConnecting(game.getString(R.string.conn_establishing_msg));
-        // Warm the codec caches on a background thread now, so the renderer construction below
-        // (and the first stream after a shortcut launch that never saw PcView) does not stall
-        // the UI thread on MediaCodecList enumeration.
-        MediaCodecHelper.warmUpAsync(game, GlPreferences.readPreferences(game).glRenderer);
 
         StreamLayers.Network startNetwork = null;
         String seenNetwork = game.getIntent().getStringExtra(Game.EXTRA_STREAM_NETWORK);
@@ -241,7 +238,6 @@ final class GameStreamUiSetup {
                 .getString("performance_overlay_mode", PerformanceOverlay.MODE_COMPACT));
         game.overlayCorner = OverlayPlacement.Corner.parse(game.prefConfig.overlayPosition);
         game.overlays.bindPerformanceOverlay();
-        game.overlays.updatePerformanceOverlay();
         game.radialWheel.bindView(game.findViewById(R.id.radialQuickWheel));
 
         game.inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(game);
@@ -326,7 +322,10 @@ final class GameStreamUiSetup {
             willStreamHdr = refusal == HdrPolicy.Refusal.NONE;
             if (!willStreamHdr) game.overlays.refuseHdr(refusal);
         }
-        if (mediaStream && game.prefConfig.enablePerfOverlay) game.performanceOverlayScroll.setVisibility(View.VISIBLE);
+        if (mediaStream && game.prefConfig.enablePerfOverlay) {
+            game.overlays.setPerformanceOverlayVisible(true);
+            game.overlays.updatePerformanceOverlay();
+        }
 
         game.decoderRenderer = new MediaCodecDecoderRenderer(
                 game, game.prefConfig, new CrashListener() {
@@ -532,7 +531,8 @@ final class GameStreamUiSetup {
                 @Override public void gamepad(int buttons, short lx, short ly, short rx, short ry, byte lt, byte rt) {
                     if (game.controllerHandler != null) game.controllerHandler.reportLayoutGamepadState(buttons, lx, ly, rx, ry, lt, rt);
                 }
-            }, () -> game.foreground && game.connected && game.grabbedInput && game.streamMenu == null && game.conn.canSendInput(),
+            }, () -> game.foreground && game.connected && game.grabbedInput && game.streamMenu == null
+                    && game.conn != null && game.conn.canSendInput(),
                     game.menuActions::showStreamDialog);
             game.gameTouchControls.setStreamTouchListener(game.touchInput::onTouchControlsPassthrough);
             game.gameTouchControls.setGestureCancelListener(game.touchInput::cancelTouchInput);
@@ -560,6 +560,11 @@ final class GameStreamUiSetup {
             });
             ((FrameLayout) game.streamView.getParent()).addView(game.micButton, game.micButton.layoutParams());
             game.touchInput.updateMicButton();
+            game.conn.setMicrophoneStateListener(() -> game.runOnUiThread(() -> {
+                if (!game.isFinishing() && !game.isDestroyed()) {
+                    game.touchInput.updateMicButton();
+                }
+            }));
         }
         if (MenuButton.offered(game)) {
             game.menuButton = new MenuButton(game, new MenuButton.Host() {
@@ -624,6 +629,7 @@ final class GameStreamUiSetup {
             return true;
         }
         game.renderView.getHolder().addCallback(game);
+        game.grabbedInput = true;
         return true;
     }
 
@@ -669,6 +675,7 @@ final class GameStreamUiSetup {
     }
 
     static void readCoverInto(Game game, GameConnection conn, ConnectingScreen screen) {
+        if (screen == null) return;
         if (conn.connectingCover != null) { screen.showCover(conn.connectingCover); return; }
         Intent intent = game.getIntent();
         String uuid = intent.getStringExtra(Game.EXTRA_PC_UUID);
@@ -682,9 +689,27 @@ final class GameStreamUiSetup {
             Bitmap cover = file.exists()
                     ? ConnectingScreen.readCover(file.getPath(), window.widthPixels, window.heightPixels) : null;
             if (cover == null) return;
-            if (conn.menuCover == null) conn.menuCover = menuCover(cover, menuWidth, menuHeight);
-            if (!game.connected) conn.connectingCover = cover;
-            screen.showCover(cover);
+            Bitmap scaledMenu = conn.menuCover == null ? menuCover(cover, menuWidth, menuHeight) : null;
+            game.runOnUiThread(() -> {
+                if (game.isFinishing() || game.isDestroyed()) {
+                    if (scaledMenu != null && scaledMenu != cover) scaledMenu.recycle();
+                    cover.recycle();
+                    return;
+                }
+                if (conn.menuCover == null && scaledMenu != null) {
+                    conn.menuCover = scaledMenu;
+                } else if (scaledMenu != null && scaledMenu != cover) {
+                    scaledMenu.recycle();
+                }
+                if (!game.connected && !screen.isDismissed()) {
+                    conn.connectingCover = cover;
+                }
+                if (!screen.isDismissed()) {
+                    screen.showCover(cover);
+                } else if (conn.menuCover != cover && conn.connectingCover != cover) {
+                    cover.recycle();
+                }
+            });
         }, "Connecting cover").start();
     }
 

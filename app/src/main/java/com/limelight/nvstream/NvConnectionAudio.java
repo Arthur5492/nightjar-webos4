@@ -159,22 +159,39 @@ final class NvConnectionAudio {
                 conn.micMuted);
     }
 
+    static void notifyMicrophoneStateChanged(NvConnection conn) {
+        Runnable listener = conn.micStateListener;
+        if (listener != null) listener.run();
+    }
+
+    private static boolean sameControllerMicState(
+            NvConnection.ControllerMicrophoneState a, NvConnection.ControllerMicrophoneState b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        return a.allowed == b.allowed && a.ready == b.ready && a.hostMuted == b.hostMuted;
+    }
+
     static void updateControllerMicrophone(
             NvConnection conn, Object owner, NvConnection.ControllerMicrophoneState state) {
         if (owner == null) return;
         MicrophoneCapture previousCapture = null;
         boolean fallback;
+        boolean changed;
         synchronized (conn) {
             if (!conn.canSendControllerInput()) state = null;
             NvConnection.ControllerMicrophoneState previous = conn.controllerMicrophones.get(owner);
+            boolean hostMutedChanged = false;
             if (state == null && previous != null && previous.hostMuted) {
+                hostMutedChanged = !conn.micMuted;
                 conn.micMuted = true;
             }
             if (state == null) conn.controllerMicrophones.remove(owner);
             else conn.controllerMicrophones.put(owner, state);
+            changed = hostMutedChanged || !sameControllerMicState(previous, state);
             if (controllerMicrophoneOwnsRoute(conn)) {
                 previousCapture = conn.microphone;
                 conn.microphone = null;
+                if (previousCapture != null) changed = true;
             }
             fallback =
                     !controllerMicrophoneOwnsRoute(conn)
@@ -184,6 +201,7 @@ final class NvConnectionAudio {
         }
         if (previousCapture != null) previousCapture.stop();
         if (fallback) startMicrophone(conn, true);
+        if (changed) notifyMicrophoneStateChanged(conn);
     }
 
     static void startMicrophone(NvConnection conn, boolean fallback) {
@@ -207,6 +225,7 @@ final class NvConnectionAudio {
             }
             return;
         }
+        MicrophoneCapture started = null;
         synchronized (conn) {
             if (conn.stopRequested
                     || controllerMicrophoneOwnsRoute(conn)
@@ -214,9 +233,29 @@ final class NvConnectionAudio {
                     || (fallback && (conn.micMuted || !conn.microphoneCapturePermitted()))) {
                 return;
             }
-            conn.microphone = conn.createMicrophoneCapture(conn.micMuted, c -> microphoneFailed(conn, c));
-            conn.microphone.start();
+            started = conn.createMicrophoneCapture(conn.micMuted, c -> microphoneFailed(conn, c));
+            started.setCaptureStartListener(() -> notifyMicrophoneStateChanged(conn));
+            conn.microphone = started;
         }
+        // Start outside synchronized (conn) so captureStartListener never fires under the connection lock.
+        started.start();
+        boolean orphaned;
+        boolean cleared = false;
+        synchronized (conn) {
+            orphaned = conn.microphone != started || conn.stopRequested;
+            if (orphaned && conn.microphone == started) {
+                conn.microphone = null;
+                cleared = true;
+            }
+        }
+        if (orphaned) {
+            started.stop();
+            if (cleared) {
+                notifyMicrophoneStateChanged(conn);
+            }
+            return;
+        }
+        notifyMicrophoneStateChanged(conn);
     }
 
     static MicrophoneCapture createMicrophoneCapture(
@@ -239,6 +278,7 @@ final class NvConnectionAudio {
         conn.micFailed.set(true);
         Runnable listener = conn.micNoticeListener;
         if (listener != null) listener.run();
+        notifyMicrophoneStateChanged(conn);
     }
 
     static void stopMicrophone(NvConnection conn) {
@@ -249,6 +289,7 @@ final class NvConnectionAudio {
         }
         if (capture != null) {
             capture.stop();
+            notifyMicrophoneStateChanged(conn);
         }
     }
 

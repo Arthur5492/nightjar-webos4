@@ -177,9 +177,10 @@ public final class ConnectingScreen {
     private void focusCancelSoon() {
         cancel.setFocusable(false);
         cancel.postDelayed(() -> {
+            if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
             cancel.setFocusable(true);
             // A launch curtain's Show PC screen keeps the keys once it is offered.
-            if (!dismissed && dialog.findViewById(R.id.conn_show_screen).getVisibility() != View.VISIBLE) focusFirst(cancel);
+            if (dialog.findViewById(R.id.conn_show_screen).getVisibility() != View.VISIBLE) focusFirst(cancel);
         }, CANCEL_FOCUS_MS);
     }
 
@@ -218,10 +219,15 @@ public final class ConnectingScreen {
 
     /** Opens straight on a failure, with the cover of what failed. */
     public static ConnectingScreen failure(Activity activity, String title, String pc, Bitmap cover, CharSequence heading, CharSequence message, Failure actions) {
+        if (activity.isFinishing() || activity.isDestroyed()) return null;
         ConnectingScreen screen = new ConnectingScreen(activity, title, pc, actions::onBack);
         screen.showCover(cover);
         screen.fail(heading, message, actions);
         return screen;
+    }
+
+    public boolean isDismissed() {
+        return dismissed;
     }
 
     public Dialog dialog() {
@@ -239,11 +245,17 @@ public final class ConnectingScreen {
 
     /** The word changes when the protocol's stage does. The small line says only what the first word needs. */
     public void setWord(String text) {
-        activity.runOnUiThread(() -> word.setText(text));
+        if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
+        activity.runOnUiThread(() -> {
+            if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
+            word.setText(text);
+        });
     }
 
     public void setDetail(String text) {
+        if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
         activity.runOnUiThread(() -> {
+            if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
             line.setText(text);
             line.setVisibility(text == null || text.isEmpty() ? View.GONE : View.VISIBLE);
         });
@@ -257,8 +269,9 @@ public final class ConnectingScreen {
 
     /** The cover, or null for the title's tile. The ambient comes from the same art. */
     public void showCover(Bitmap cover) {
+        if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
         activity.runOnUiThread(() -> {
-            if (dismissed) return;
+            if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
             coverImage.setImageBitmap(cover);
             coverImage.setVisibility(cover == null ? View.GONE : View.VISIBLE);
             coverTile.setVisibility(cover == null ? View.VISIBLE : View.GONE);
@@ -302,7 +315,12 @@ public final class ConnectingScreen {
         dismissed = true;
         activity.runOnUiThread(() -> {
             ring.setMoving(false);
-            if (dialog.isShowing()) dialog.dismiss();
+            if (dialog.isShowing()) {
+                try {
+                    dialog.dismiss();
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
         });
     }
 
@@ -355,6 +373,7 @@ public final class ConnectingScreen {
                 }
                 CharSequence shown = words;
                 activity.runOnUiThread(() -> {
+                    if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
                     working.setVisibility(View.GONE);
                     result.setText(shown);
                     result.setVisibility(View.VISIBLE);
@@ -365,6 +384,7 @@ public final class ConnectingScreen {
     }
 
     public void showFailure() {
+        if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
         dialog.show();
         fit();
     }

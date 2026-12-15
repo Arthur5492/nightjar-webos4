@@ -4,7 +4,8 @@
 //! patched moonlight-common-c, and updated where `nightjar-core` intentionally fixes classic
 //! engine bugs: draining contiguous reordered audio packets, requiring an incompatible-packet
 //! streak before disabling audio FEC, omitting stale FEC status on multi-block block-0 loss,
-//! and using 32-bit frame order before 16-bit sequence checks).
+//! using 32-bit frame order before 16-bit sequence checks, and emitting `AudioOutput::Lost` on
+//! audio decrypt failure for Opus PLC).
 //! The fixture is keyed by a digest of each run's inputs.
 //!
 //! The test hosts follow the Rubylight host's packetizers (`rust/core/src/packet.rs`).

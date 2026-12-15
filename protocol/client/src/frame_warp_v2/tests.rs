@@ -660,3 +660,107 @@ fn tilted_gyro_yaw_produces_zero_in_plane_roll_in_predictor() {
         diag_tilted.v2
     );
 }
+
+#[test]
+fn the_envelope_advances_smoothly_across_ramping_targets() {
+    let mut e = Envelope::default();
+    e.update(0.0, 0);
+    e.update(0.0, 1_000 * MS);
+    assert_eq!(e.value(), 0.0);
+
+    // Host camera_confidence ramps upward frame-by-frame over 180 ms (as WarmPrior / ColdAcquiring does):
+    // the envelope must advance smoothly rather than resetting t=0 on every target step.
+    let start = 1_000 * MS;
+    let mut prev = 0.0;
+    for step in 0..=18 {
+        let now = start + step * 16 * MS;
+        let target = (step as f32 / 11.0).min(1.0);
+        let next = e.update(target, now);
+        assert!(
+            next >= prev,
+            "envelope regressed at step {step}: {next} < {prev}"
+        );
+        assert!(
+            next <= target + 1e-5,
+            "envelope overshot target {target} at step {step}: {next}"
+        );
+        prev = next;
+    }
+    assert!(
+        prev > 0.6,
+        "envelope stayed pinned near floor during ramp: {prev}"
+    );
+    let settled = e.update(1.0, start + 500 * MS);
+    assert_eq!(settled, 1.0);
+
+    // Mid-rise target jump (0.2 -> 1.0) must not snap instantaneously when almost at 0.2.
+    let mut jump = Envelope::default();
+    jump.update(0.0, 0);
+    jump.update(0.0, 1_000 * MS);
+    jump.update(0.2, 1_000 * MS);
+    let before = jump.update(0.2, 1_170 * MS);
+    assert!(before > 0.19 && before <= 0.2, "{before}");
+    let at_jump = jump.update(1.0, 1_175 * MS);
+    assert!(
+        at_jump >= before && at_jump < 0.35,
+        "target jump must continue smoothly instead of snapping to 1.0: before={before} after={at_jump}"
+    );
+    assert_eq!(jump.update(1.0, 1_500 * MS), 1.0);
+
+    // Target dropping slightly while still above current value must continue rising monotonically.
+    let mut trim = Envelope::default();
+    trim.update(0.0, 0);
+    trim.update(0.0, 1_000 * MS);
+    trim.update(0.8, 1_000 * MS);
+    let mid = trim.update(0.8, 1_090 * MS);
+    let trimmed = trim.update(0.5, 1_106 * MS);
+    assert!(
+        trimmed >= mid && trimmed <= 0.5,
+        "trimmed rise dipped or overshot: mid={mid} trimmed={trimmed}"
+    );
+    assert_eq!(trim.update(0.5, 1_500 * MS), 0.5);
+}
+
+#[test]
+fn find_handles_full_window_reach_boundaries_and_u32_wraparound() {
+    use rubylight_protocol::frame_warp_v2::reading_tag;
+
+    let mut v2 = V2::new(request(true));
+    // Fill a large sample ring (1000 entries within GYRO_HISTORY_US) across a u32 wraparound.
+    v2.gyro_seq = u32::MAX - 499;
+    let mut target_seq = 0u32;
+    let mut target_tag = 0u16;
+    for i in 0..1000u32 {
+        let xyz = noise(i + 10);
+        assert!(v2.note_motion(0, GYRO, xyz, u64::from(i) * 500));
+        if i == 700 {
+            target_seq = v2.gyro_seq;
+            target_tag = reading_tag(xyz);
+        }
+    }
+    assert!(target_seq < 500, "wrapped past u32::MAX: {target_seq}");
+
+    // Within MATCH_REACH (256) of expected finds the wrapped sample.
+    let m = FrameWarpV2Meta {
+        frame: 1,
+        gyro_seq: target_seq.wrapping_sub(200),
+        gyro_tag: target_tag,
+        flags: meta_flags::GYRO_TAGGED,
+        ..meta(1, 1.0)
+    };
+    assert_eq!(v2.find(&m), Some(target_seq));
+
+    // Outside MATCH_REACH (257 away) must not match.
+    let too_far = FrameWarpV2Meta {
+        gyro_seq: target_seq.wrapping_sub(MATCH_REACH + 1),
+        ..m
+    };
+    assert_eq!(v2.find(&too_far), None);
+
+    // Far future expected sequence returns None without scanning or underflowing.
+    let far_future = FrameWarpV2Meta {
+        gyro_seq: target_seq.wrapping_add(10_000),
+        ..m
+    };
+    assert_eq!(v2.find(&far_future), None);
+}

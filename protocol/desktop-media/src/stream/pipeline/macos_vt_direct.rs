@@ -23,6 +23,19 @@ use crate::media::Picture;
 /// direct VideoToolbox stalled and falling back to FFmpeg.
 const SILENT_STALL_US: u64 = 1_500_000;
 
+/// Clears `stall_since_us` only when a frame actually reached the decoded sink; VideoToolbox
+/// dropped frames (`dropped_frames`) must never reset the stall deadline.
+fn note_decoded_progress(
+    last_decoded_count: &mut u64,
+    stall_since_us: &mut Option<u64>,
+    decoded_now: u64,
+) {
+    if decoded_now != *last_decoded_count {
+        *last_decoded_count = decoded_now;
+        *stall_since_us = None;
+    }
+}
+
 /// Arms the stall clock at `started_us` when it is not already running: a submit
 /// that produces no picture starts/continues the clock (never restarts it), and a
 /// decoded picture clears it in the sink submit path. Pure (mirroring
@@ -59,8 +72,10 @@ pub(super) struct VtDirect {
     in_flight: Arc<Mutex<VecDeque<(u64, VtInFlight)>>>,
     next_seq: u64,
     last_decoded_count: u64,
-    last_dropped_count: u64,
     stall_since_us: Option<u64>,
+    /// Cleared immediately before dropping a `VtSession` so any concurrent or late
+    /// VideoToolbox callback cannot push frames after teardown/reset clears queues.
+    sink_active: Option<Arc<AtomicBool>>,
     /// Set by the sink when a decoded buffer's actual pixel format differs from the
     /// session-requested one: the next [`Self::submit_frame`] refuses visibly (the
     /// caller's FFmpeg fallback) instead of ever presenting that buffer.
@@ -85,23 +100,29 @@ impl VtDirect {
             in_flight: Arc::new(Mutex::new(VecDeque::with_capacity(IN_FLIGHT_LIMIT))),
             next_seq: 0,
             last_decoded_count,
-            last_dropped_count: 0,
             stall_since_us: None,
+            sink_active: None,
             format_mismatch: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn invalidate_and_drop_session(&mut self) {
+        if let Some(active) = self.sink_active.take() {
+            active.store(false, Ordering::Release);
+        }
+        self.session = None;
+        super::bump_decoder_generation();
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Drops the active `VTDecompressionSession` (draining async callbacks) so the next keyframe
     /// recreates it cleanly.
     pub(super) fn reset_session(&mut self) {
-        self.session = None;
-        super::bump_decoder_generation();
+        self.invalidate_and_drop_session();
         self.param_key.clear();
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.last_dropped_count = 0;
         self.stall_since_us = None;
         self.format_mismatch.store(false, Ordering::Relaxed);
     }
@@ -111,17 +132,11 @@ impl VtDirect {
     pub(super) fn submit_frame(&mut self, frame: &Frame) -> Result<DecodeStatus, String> {
         let now_us = session::now_us();
         let decoded_now = self.shared.counters.decoded.load(Ordering::Relaxed);
-        if decoded_now != self.last_decoded_count {
-            self.last_decoded_count = decoded_now;
-            self.stall_since_us = None;
-        }
-        if let Some(session) = &self.session {
-            let dropped_now = session.dropped_frames();
-            if dropped_now != self.last_dropped_count {
-                self.last_dropped_count = dropped_now;
-                self.stall_since_us = None;
-            }
-        }
+        note_decoded_progress(
+            &mut self.last_decoded_count,
+            &mut self.stall_since_us,
+            decoded_now,
+        );
         if self.format_mismatch.load(Ordering::Relaxed) {
             return Err(
                 "direct VideoToolbox produced a CVPixelBuffer whose actual pixel format \
@@ -185,12 +200,7 @@ impl VtDirect {
                 return Ok(DecodeStatus::NeedIdr);
             };
             // Drain and invalidate any prior session before creating the replacement.
-            self.session = None;
-            super::bump_decoder_generation();
-            self.in_flight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            self.invalidate_and_drop_session();
 
             // The negotiated format, 4:4:4 included: if VideoToolbox refuses it, creation
             // errors out through `?` and the caller's fallback ladder engages visibly
@@ -290,13 +300,20 @@ impl VtDirect {
         }
     }
 
-    fn make_sink(&self) -> Box<dyn Fn(u64, RetainedPixelBuffer) + Send + Sync> {
+    fn make_sink(&mut self) -> Box<dyn Fn(u64, RetainedPixelBuffer) + Send + Sync> {
+        let active = Arc::new(AtomicBool::new(true));
+        if let Some(prev) = self.sink_active.replace(Arc::clone(&active)) {
+            prev.store(false, Ordering::Release);
+        }
         let shared = Arc::clone(&self.shared);
         let in_flight = Arc::clone(&self.in_flight);
         let setup = self.setup;
         let pixel_format = self.pixel_format;
         let format_mismatch = Arc::clone(&self.format_mismatch);
         Box::new(move |seq, buffer| {
+            if !active.load(Ordering::Acquire) {
+                return;
+            }
             let ready = session::now_us();
             let own = {
                 let mut queue = in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -376,14 +393,35 @@ impl VtDirect {
                 first_block_us: 0,
                 visible,
             };
+            if !active.load(Ordering::Acquire) {
+                return;
+            }
             shared.queue(decoded);
         })
+    }
+}
+
+impl Drop for VtDirect {
+    fn drop(&mut self) {
+        self.invalidate_and_drop_session();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stall_clock_is_cleared_only_on_decoded_frame_progress() {
+        let mut last_decoded = 10;
+        let mut stall_since_us = Some(1_000_000);
+        // Dropped frames keep decoded count unchanged, so the stall clock must stay armed.
+        note_decoded_progress(&mut last_decoded, &mut stall_since_us, 10);
+        assert_eq!((last_decoded, stall_since_us), (10, Some(1_000_000)));
+        // Once a frame finishes decoding, the stall clock clears and watermark advances.
+        note_decoded_progress(&mut last_decoded, &mut stall_since_us, 11);
+        assert_eq!((last_decoded, stall_since_us), (11, None));
+    }
 
     #[test]
     fn stall_arming_starts_once_and_never_restarts() {

@@ -72,4 +72,15 @@ public class MemoryAssetLoader {
         memoryCache.evictAll();
         evictionCache.clear();
     }
+
+    /** Clears soft-referenced evicted bitmaps, and optionally trims or evicts the live LRU cache. */
+    public static void trimMemory(boolean evictAll) {
+        if (evictAll) {
+            memoryCache.evictAll();
+            evictionCache.clear();
+        } else {
+            evictionCache.values().removeIf(ref -> ref.get() == null);
+            memoryCache.trimToSize(Math.max(1, memoryCache.maxSize() / 2));
+        }
+    }
 }

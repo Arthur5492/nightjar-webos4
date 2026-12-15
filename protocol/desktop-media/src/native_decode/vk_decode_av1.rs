@@ -81,6 +81,7 @@ use std::ffi::CStr;
 use std::fmt;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
 use vk::native::{
@@ -95,15 +96,17 @@ use vk::native::{
 
 use super::types::{Av1FrameInfo, Av1FrameType, Av1PictureInfo, Av1SeqParams};
 use super::vk_decode::{
-    DECODE_RING_DEPTH, DecodeRingSlot, DecodedPicture, DeviceGuard, DeviceOwnership, FreeList,
-    OpenSource, OutputLease, OutputMode, PictureSlot, Probe, RingTracker, SemaphoreGuard,
-    SessionOpenGuard, SessionOpenParts, SharedDevice, SlotPool, ValidationDiagnostic,
-    VkDecodeError, WAIT, align_up_usize, begin_reference_slots, color_range, copy_queue_family,
-    describe_component_mapping, destroy_instance_with_validation, dpb_format_features_ok,
-    dpb_slot_cap, find_memory_type, format_optimal_features, layered_dpb_required,
-    make_bitstream_buffer, make_decode_ring, next_session_generation, output_format_features_ok,
-    output_image_count, output_usage_with_storage, plane0_bytes_per_sample, plane0_staging_format,
-    probe_device_general, probe_formats_for_profile, vk_validation_extension_listed,
+    BitstreamSink, DECODE_RING_DEPTH, DecodeRingSlot, DecodedPicture, DeviceGuard, DeviceOwnership,
+    FreeList, MappedSlice, OpenSource, OutputLease, OutputMode, PictureSlot, Probe, RingTracker,
+    SemaphoreGuard, SessionOpenGuard, SessionOpenParts, SharedDevice, SlotPool,
+    ValidationDiagnostic, VkDecodeError, WAIT, align_up_usize, begin_reference_slots, color_range,
+    copy_queue_family, describe_component_mapping, destroy_instance_with_validation,
+    dpb_format_features_ok, dpb_slot_cap, find_memory_type, format_optimal_features,
+    layered_dpb_required, make_bitstream_buffer, make_decode_ring, next_session_generation,
+    output_format_features_ok, output_image_count, output_usage_with_storage,
+    padded_bitstream_size, plane0_bytes_per_sample, plane0_staging_format, probe_device_general,
+    probe_formats_for_profile, query_output_sharing_families, readback_post_copy_barrier,
+    readback_pre_copy_barrier, vk_validation_extension_listed,
 };
 
 /// Device extensions an owned AV1 session is created with.
@@ -1137,20 +1140,41 @@ struct PackedAv1 {
     frame_header_offset: u32,
 }
 
-fn pack_av1_bitstream(au: &[u8], info: &Av1PictureInfo, out: &mut Vec<u8>) -> Result<PackedAv1> {
+/// Total byte length `pack_av1_bitstream` will append while bounds-checking OBU ranges.
+fn av1_packed_len(au: &[u8], info: &Av1PictureInfo) -> Option<usize> {
+    let header_range = &info.frame.header_obu_range;
+    let mut total = au.get(header_range.clone())?.len();
+    let embedded = info.tile_groups.len() == 1
+        && info.tile_groups[0].obu_range.start >= header_range.start
+        && info.tile_groups[0].obu_range.end <= header_range.end;
+    if !embedded {
+        for group in &info.tile_groups {
+            total = total.checked_add(au.get(group.obu_range.clone())?.len())?;
+        }
+    }
+    Some(total)
+}
+
+fn pack_av1_bitstream(
+    au: &[u8],
+    info: &Av1PictureInfo,
+    out: &mut impl BitstreamSink,
+) -> Result<PackedAv1> {
     let header_range = info.frame.header_obu_range.clone();
     let header_bytes = au
         .get(header_range.clone())
         .ok_or(VkAv1DecodeError::Overflow)?;
-    let frame_header_offset = u32::try_from(out.len()).map_err(|_| VkAv1DecodeError::Overflow)?;
-    out.extend_from_slice(header_bytes);
+    let frame_header_offset =
+        u32::try_from(out.byte_len()).map_err(|_| VkAv1DecodeError::Overflow)?;
+    out.append(header_bytes).ok_or(VkAv1DecodeError::Overflow)?;
     // Frame-OBU form: the single tile group's range sits inside the header
     // OBU, so nothing more is packed â€” tile offsets address the OBU itself.
     let embedded = info.tile_groups.len() == 1
         && info.tile_groups[0].obu_range.start >= header_range.start
         && info.tile_groups[0].obu_range.end <= header_range.end;
-    let mut tile_offsets = Vec::new();
-    let mut tile_sizes = Vec::new();
+    let tile_count: usize = info.tile_groups.iter().map(|group| group.tiles.len()).sum();
+    let mut tile_offsets = Vec::with_capacity(tile_count);
+    let mut tile_sizes = Vec::with_capacity(tile_count);
     let mut expect_index: u32 = 0;
     for group in &info.tile_groups {
         // Where this group's bytes sit in the packed buffer and in the AU:
@@ -1159,11 +1183,12 @@ fn pack_av1_bitstream(au: &[u8], info: &Av1PictureInfo, out: &mut Vec<u8>) -> Re
         let (packed_base, au_base) = if embedded {
             (frame_header_offset as usize, header_range.start)
         } else {
-            let base = out.len();
-            out.extend_from_slice(
+            let base = out.byte_len();
+            out.append(
                 au.get(group.obu_range.clone())
                     .ok_or(VkAv1DecodeError::Overflow)?,
-            );
+            )
+            .ok_or(VkAv1DecodeError::Overflow)?;
             (base, group.obu_range.start)
         };
         for tile in &group.tiles {
@@ -1428,8 +1453,9 @@ pub struct Session {
     commands: vk::CommandBuffer,
     copy_pool: vk::CommandPool,
     copy_commands: vk::CommandBuffer,
-    /// The auxiliary path's fence (see `commands`).
+    /// The auxiliary path's fence (see `commands`), plus whether a submit on it is in flight.
     fence: vk::Fence,
+    fence_in_flight: AtomicBool,
     /// The fully-async decode ring (see the H.264 session's).
     ring: Vec<DecodeRingSlot>,
     /// In-flight accounting for `ring` (see `vk_decode::RingTracker`).
@@ -1518,6 +1544,29 @@ pub struct Session {
     min_bitstream_size_alignment: u64,
 }
 
+/// Releases `retained_dst[setup_dpb]` before `output_pool.take()` when this session holds
+/// the only `Arc<OutputLease>` reference, so overwriting a DPB target immediately frees its
+/// prior DST slot instead of spuriously failing with `PipelineFull`; clears any remaining
+/// session-side retain only after a slot is taken.
+fn take_output_with_retained_release(
+    output_pool: &FreeList<Arc<PictureSlot>>,
+    retained_dst: &mut [Option<Arc<OutputLease>>],
+    setup_dpb: usize,
+) -> Option<Arc<PictureSlot>> {
+    if let Some(retained) = retained_dst.get_mut(setup_dpb)
+        && retained
+            .as_ref()
+            .is_some_and(|lease| Arc::strong_count(lease) == 1)
+    {
+        *retained = None;
+    }
+    let output_slot = output_pool.take()?;
+    if let Some(retained) = retained_dst.get_mut(setup_dpb) {
+        *retained = None;
+    }
+    Some(output_slot)
+}
+
 // SAFETY: a session is owned outright by one decoder at a time and moved only
 // by ownership (never shared); its methods take `&mut self` for every submit,
 // and the raw staging pointer is touched only by that owner. Moving it
@@ -1549,12 +1598,47 @@ impl Session {
         source: OpenSource,
     ) -> Result<Self> {
         let (coded, needed_dpb) = open_params(params)?;
+        // Validate the AV1 video profile before any Owned instance/validation allocation.
+        let _ = video_profile_av1(params)?;
         // SAFETY: plain Vulkan calls on handles made here (an owned open) or
         // lent by the caller (a shared open, whose instance/device this
         // function never destroys); the returned Session's Drop frees
         // everything it created, in creation order.
         unsafe {
+            struct OwnedOpenGuard {
+                instance: Option<ash::Instance>,
+                validation: Option<ValidationDiagnostic>,
+                device: Option<ash::Device>,
+            }
+            impl OwnedOpenGuard {
+                fn arm_device(&mut self, device: ash::Device) {
+                    self.device = Some(device);
+                }
+
+                fn disarm(&mut self) -> Option<ValidationDiagnostic> {
+                    self.device = None;
+                    self.instance = None;
+                    std::mem::take(&mut self.validation)
+                }
+            }
+            impl Drop for OwnedOpenGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        if let Some(device) = self.device.take() {
+                            device.destroy_device(None);
+                        }
+                        if let Some(instance) = self.instance.take() {
+                            destroy_instance_with_validation(&instance, &mut self.validation);
+                        }
+                    }
+                }
+            }
             let owned = matches!(source, OpenSource::Owned);
+            let mut owned_guard = OwnedOpenGuard {
+                instance: None,
+                validation: None,
+                device: None,
+            };
             let (
                 entry,
                 instance,
@@ -1635,6 +1719,10 @@ impl Session {
                     None,
                 ),
             };
+            if owned {
+                owned_guard.instance = Some(instance.clone());
+                owned_guard.validation = std::mem::take(&mut validation);
+            }
             let get_instance_proc_addr = entry.as_ref().map_or_else(
                 || {
                     shared_get_instance_proc_addr
@@ -1709,26 +1797,19 @@ impl Session {
                 chosen = Some((physical, probe, dpb_props, output_props, mode, family));
                 break;
             }
-            let Some((physical, probe, dpb_props, output_props, mode, queue_family)) = chosen
-            else {
-                if owned {
-                    destroy_instance_with_validation(&instance, &mut validation);
-                }
-                return match first_refusal {
-                    Some(why) => unsupported(why),
-                    None => unsupported(
+            let (physical, probe, dpb_props, output_props, mode, queue_family) = chosen
+                .ok_or_else(|| match first_refusal {
+                    Some(why) => VkAv1DecodeError::Unsupported(why),
+                    None => VkAv1DecodeError::Unsupported(
                         "no Vulkan device offers VK_KHR_video_decode_queue + \
                          VK_KHR_video_decode_av1 with an AV1 decode queue family \
-                         (see the probe lines above for each device's caps)",
+                         (see the probe lines above for each device's caps)"
+                            .into(),
                     ),
-                };
-            };
+                })?;
             if let Some(wanted) = video_family_hint
                 && wanted != queue_family
             {
-                if owned {
-                    destroy_instance_with_validation(&instance, &mut validation);
-                }
                 return unsupported(format!(
                     "the shared device's video queue family {wanted} does not decode AV1 \
                      (the probe found family {queue_family} on {:?})",
@@ -1744,9 +1825,6 @@ impl Session {
                      which leased output cannot use (see the probe line above)",
                     probe.device_name
                 );
-                if owned {
-                    destroy_instance_with_validation(&instance, &mut validation);
-                }
                 return unsupported(
                     "the device offers only DPB-and-output coincide; leased presentation \
                      needs distinct output images",
@@ -1758,51 +1836,34 @@ impl Session {
             // from here on (`Session::coded`), while the session itself is
             // created at the caps maxima below; the render crop is unchanged
             // (see `vk_decode::Session::open_inner`).
-            let coded = match av1_session_extent(
-                coded,
-                probe.min_coded,
-                probe.max_coded,
-                probe.granularity,
-            ) {
-                Some(aligned) => aligned,
-                None => {
-                    if owned {
-                        destroy_instance_with_validation(&instance, &mut validation);
-                    }
-                    return unsupported(format!(
-                        "the device cannot take the AV1 sequence maximum extent \
-                         {}x{} at its picture-access granularity {}x{} within its \
-                         probed range {}x{}..{}x{}; caps were: {}",
-                        coded.width,
-                        coded.height,
-                        probe.granularity.width,
-                        probe.granularity.height,
-                        probe.min_coded.width,
-                        probe.min_coded.height,
-                        probe.max_coded.width,
-                        probe.max_coded.height,
-                        probe.describe()
-                    ));
-                }
-            };
+            let coded =
+                av1_session_extent(coded, probe.min_coded, probe.max_coded, probe.granularity)
+                    .ok_or_else(|| {
+                        VkAv1DecodeError::Unsupported(format!(
+                            "the device cannot take the AV1 sequence maximum extent \
+                     {}x{} at its picture-access granularity {}x{} within its \
+                     probed range {}x{}..{}x{}; caps were: {}",
+                            coded.width,
+                            coded.height,
+                            probe.granularity.width,
+                            probe.granularity.height,
+                            probe.min_coded.width,
+                            probe.min_coded.height,
+                            probe.max_coded.width,
+                            probe.max_coded.height,
+                            probe.describe()
+                        ))
+                    })?;
             // Refuse visibly when the clamped active-reference count would
             // fall below what AV1 needs (see `av1_active_limit`), instead of
             // silently creating a session a multi-reference picture cannot use.
             // The session itself is created at the caps maxima below, so only
             // the refusal matters here.
-            let _active_limit = match av1_active_limit(
+            let _active_limit = av1_active_limit(
                 probe.max_active_reference_pictures,
                 probe.max_dpb_slots,
                 needed_dpb,
-            ) {
-                Ok(active) => active,
-                Err(e) => {
-                    if owned {
-                        destroy_instance_with_validation(&instance, &mut validation);
-                    }
-                    return Err(e);
-                }
-            };
+            )?;
             let copy_family = copy_family_hint
                 .unwrap_or_else(|| copy_queue_family(&instance, physical, queue_family));
             let (device, video_queue, decode_queue, queue, copy_queue) = if owned {
@@ -1830,18 +1891,17 @@ impl Session {
                     .enabled_extension_names(&extension_names)
                     .push_next(&mut features12)
                     .push_next(&mut features13);
-                let device = match instance.create_device(physical, &create, None) {
-                    Ok(device) => device,
-                    Err(e) => {
-                        destroy_instance_with_validation(&instance, &mut validation);
-                        return unsupported(format!(
+                let device = instance
+                    .create_device(physical, &create, None)
+                    .map_err(|e| {
+                        VkAv1DecodeError::Unsupported(format!(
                             "cannot create the video decode device on {:?} ({e}); \
-                             caps were: {}",
+                         caps were: {}",
                             probe.device_name,
                             probe.describe()
-                        ));
-                    }
-                };
+                        ))
+                    })?;
+                owned_guard.arm_device(device.clone());
                 let load_device_fn = |name: &CStr| {
                     std::mem::transmute(
                         instance.get_device_proc_addr(device.handle(), name.as_ptr()),
@@ -1912,10 +1972,6 @@ impl Session {
             let dpb_features = format_optimal_features(&instance, physical, dpb_props.format);
             let output_features = format_optimal_features(&instance, physical, output_props.format);
             if format_features_refused(dpb_features, output_features) {
-                if owned {
-                    device.destroy_device(None);
-                    destroy_instance_with_validation(&instance, &mut validation);
-                }
                 return unsupported(format!(
                     "picked picture formats lack the required optimal-tiling decode features \
                      (dpb 0x{:x} must carry VIDEO_DECODE_DPB|VIDEO_DECODE_OUTPUT, output 0x{:x} \
@@ -1955,16 +2011,7 @@ impl Session {
                 output_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE),
                 output_features.contains(vk::FormatFeatureFlags::VIDEO_DECODE_OUTPUT_KHR),
             );
-            let std_params = match OwnedStdAv1Params::build(params) {
-                Ok(std_params) => std_params,
-                Err(e) => {
-                    if owned {
-                        device.destroy_device(None);
-                        destroy_instance_with_validation(&instance, &mut validation);
-                    }
-                    return Err(e);
-                }
-            };
+            let std_params = OwnedStdAv1Params::build(params)?;
             // AV1 signals no max DPB: the need is the fixed 8 reference slots
             // (module header) plus one transient image for pictures that refresh
             // nothing but still need a reconstructed-picture DPB image, clamped to
@@ -2004,10 +2051,6 @@ impl Session {
                     &mut session,
                 );
                 if result != vk::Result::SUCCESS {
-                    if owned {
-                        device.destroy_device(None);
-                        destroy_instance_with_validation(&instance, &mut validation);
-                    }
                     return unsupported(format!(
                         "vkCreateVideoSessionKHR refused ({result}); caps were: {}",
                         probe.describe()
@@ -2034,10 +2077,6 @@ impl Session {
                         video_session,
                         ptr::null(),
                     );
-                    if owned {
-                        device.destroy_device(None);
-                        destroy_instance_with_validation(&instance, &mut validation);
-                    }
                     return Err(VkAv1DecodeError::Vulkan(result));
                 }
                 parameters
@@ -2062,10 +2101,6 @@ impl Session {
                     video_session,
                     ptr::null(),
                 );
-                if owned {
-                    device.destroy_device(None);
-                    destroy_instance_with_validation(&instance, &mut validation);
-                }
                 return Err(VkAv1DecodeError::Vulkan(result));
             }
             let mut requirements =
@@ -2087,10 +2122,6 @@ impl Session {
                     video_session,
                     ptr::null(),
                 );
-                if owned {
-                    device.destroy_device(None);
-                    destroy_instance_with_validation(&instance, &mut validation);
-                }
                 return Err(VkAv1DecodeError::Vulkan(result));
             }
             requirements.truncate(memory_count as usize);
@@ -2172,10 +2203,6 @@ impl Session {
                 for memory in session_memory {
                     device.free_memory(memory, None);
                 }
-                if owned {
-                    device.destroy_device(None);
-                    destroy_instance_with_validation(&instance, &mut validation);
-                }
                 return Err(VkAv1DecodeError::Vulkan(result));
             }
             // Timeline semaphore, command pools, fence, bitstream buffer. The
@@ -2188,7 +2215,7 @@ impl Session {
                 &device,
                 &video_queue,
                 &instance,
-                std::mem::take(&mut validation),
+                owned_guard.disarm(),
                 owned,
                 video_session,
                 session_parameters,
@@ -2345,6 +2372,7 @@ impl Session {
                 copy_pool,
                 copy_commands,
                 fence,
+                fence_in_flight: AtomicBool::new(false),
                 ring: Vec::new(),
                 tracker: RingTracker::new(),
                 dpb_images: Vec::new(),
@@ -2468,6 +2496,7 @@ impl Session {
         // SAFETY: handles made by this session; the transition is fenced and
         // waited here.
         unsafe {
+            let empty_families: Arc<[u32]> = Arc::from([]);
             let mut dpb_images = Vec::new();
             if self.is_layered() {
                 // Layered DPB (FFmpeg `libavcodec/vulkan_decode.c:1410-1411,
@@ -2482,6 +2511,8 @@ impl Session {
                     dpb_view_usage,
                     self.dpb_component_mapping,
                     self.layered_array_layers,
+                    vk::SharingMode::EXCLUSIVE,
+                    &empty_families,
                     mem_props,
                     profile,
                     None,
@@ -2495,6 +2526,8 @@ impl Session {
                         dpb_view_usage,
                         self.dpb_component_mapping,
                         1,
+                        vk::SharingMode::EXCLUSIVE,
+                        &empty_families,
                         mem_props,
                         profile,
                         None,
@@ -2504,6 +2537,16 @@ impl Session {
             self.dpb_images = dpb_images;
             let mut output_handles: Vec<vk::Image> = Vec::new();
             if self.mode == OutputMode::Distinct {
+                // Create distinct output images CONCURRENT over decode + copy +
+                // graphics families when > 1 family exists (see
+                // `vk_decode::Session::make_picture_pools`).
+                let (output_sharing_mode, output_families_vec) = query_output_sharing_families(
+                    &self.instance,
+                    self.physical_device,
+                    self.queue_family,
+                    self.copy_family,
+                );
+                let output_families: Arc<[u32]> = Arc::from(output_families_vec);
                 // Slots + 2: the presenter holds the shown frame while the
                 // next decodes. Output slots enter the shared pool owning their
                 // image and the session semaphore guard.
@@ -2517,6 +2560,8 @@ impl Session {
                         vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
                         self.output_component_mapping,
                         1,
+                        output_sharing_mode,
+                        &output_families,
                         mem_props,
                         profile,
                         Some(Arc::clone(&self.semaphore_guard)),
@@ -2613,9 +2658,7 @@ impl Session {
                 self.device.end_command_buffer(commands)?;
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-                self.device.reset_fences(&[self.fence])?;
-                self.submit2(self.queue, &[submit], self.fence)?;
-                self.wait_fence()?;
+                self.submit_sync_fence(self.queue, submit)?;
             }
             Ok(())
         }
@@ -2635,6 +2678,8 @@ impl Session {
         view_usage: vk::ImageUsageFlags,
         component_mapping: vk::ComponentMapping,
         array_layers: u32,
+        sharing_mode: vk::SharingMode,
+        shared_families: &Arc<[u32]>,
         mem_props: &vk::PhysicalDeviceMemoryProperties,
         profile: &vk::VideoProfileInfoKHR<'_>,
         semaphore_guard: Option<Arc<SemaphoreGuard>>,
@@ -2643,13 +2688,17 @@ impl Session {
             usage.contains(view_usage),
             "a picture view's usage is a subset of its image's"
         );
+        debug_assert!(
+            sharing_mode != vk::SharingMode::CONCURRENT || shared_families.len() > 1,
+            "CONCURRENT images require > 1 unique queue family (VUID-VkImageCreateInfo-sharingMode-00942)"
+        );
         // SAFETY: plain Vulkan calls on this session's device.
         unsafe {
             // Picture images must carry their video profile
             // (VUID-VkImageCreateInfo-usage-04815).
             let mut profile_list =
                 vk::VideoProfileListInfoKHR::default().profiles(std::slice::from_ref(profile));
-            let info = vk::ImageCreateInfo::default()
+            let mut info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(format)
                 .extent(vk::Extent3D {
@@ -2662,10 +2711,13 @@ impl Session {
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .tiling(vk::ImageTiling::OPTIMAL)
                 .usage(usage)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .sharing_mode(sharing_mode)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
                 .flags(create_flags)
                 .push_next(&mut profile_list);
+            if sharing_mode == vk::SharingMode::CONCURRENT {
+                info = info.queue_family_indices(shared_families);
+            }
             let image = self.device.create_image(&info, None)?;
             let requirements = self.device.get_image_memory_requirements(image);
             let Some(memory_type) = find_memory_type(
@@ -2740,6 +2792,8 @@ impl Session {
                 view,
                 semaphore_guard,
                 device_guard: Arc::clone(&self.device_guard),
+                sharing_mode,
+                shared_families: Arc::clone(shared_families),
             })
         }
     }
@@ -2846,50 +2900,44 @@ impl Session {
         }
         check_picture_submittable(info, au.len())?;
         let std_picture = OwnedStdAv1Picture::build(info)?;
-        // Pack the header/tile data into the staging buffer and copy it out.
-        let mut packed: Vec<u8> = Vec::with_capacity(self.bitstream_capacity.min(1 << 20));
-        let packed_pic = pack_av1_bitstream(au, info, &mut packed)?;
-        let alignment = self.min_bitstream_size_alignment;
-        let padded = packed.len().div_ceil(alignment as usize) * alignment as usize;
-        if padded > self.bitstream_capacity {
-            return unsupported(format!(
-                "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
-                self.bitstream_capacity
-            ));
-        }
+        // Validate packed + aligned bitstream size before claiming a ring slot, then pack
+        // directly into host-visible staging memory with no intermediate heap allocation.
+        let packed_len = av1_packed_len(au, info).ok_or(VkAv1DecodeError::Overflow)?;
+        let padded = match padded_bitstream_size(
+            packed_len,
+            self.min_bitstream_size_alignment,
+            self.bitstream_capacity,
+        ) {
+            Some(Ok(padded)) => padded,
+            Some(Err(padded)) => {
+                return unsupported(format!(
+                    "access unit packs to {padded} bytes, over the {}-byte bitstream buffer",
+                    self.bitstream_capacity
+                ));
+            }
+            None => return Err(VkAv1DecodeError::Overflow),
+        };
         // Claim the next ring slot before touching its bitstream buffer (see
         // the H.264 session): poll, and bounded-wait only at ring wrap.
         let ring_slot = self.begin_decode_submit()?;
-        // SAFETY: the staging buffer is ours, host-visible and coherent, and
-        // this call is the only writer; the copy finishes before the submit
-        // below. Its slot's previous submit confirmed above.
-        unsafe {
-            let mapped = self.ring[ring_slot].bitstream_mapped;
-            ptr::copy_nonoverlapping(packed.as_ptr(), mapped, packed.len());
-            if padded > packed.len() {
-                ptr::write_bytes(mapped.add(packed.len()), 0, padded - packed.len());
-            }
-        }
+        let packed_pic = {
+            // SAFETY: the staging buffer is `self.bitstream_capacity` bytes of host-visible,
+            // coherent memory; `begin_decode_submit` above proved no GPU work reads this slot.
+            let mut mapped = unsafe {
+                MappedSlice::new(
+                    self.ring[ring_slot].bitstream_mapped,
+                    self.bitstream_capacity,
+                )
+            };
+            let pic = pack_av1_bitstream(au, info, &mut mapped)?;
+            mapped.zero_pad(padded);
+            pic
+        };
         if self.mode != OutputMode::Distinct {
             return unsupported(
                 "coincident DPB output cannot be leased; distinct output images are required",
             );
         }
-        // Take a free output slot before allocation/refresh (the mirror's
-        // allocation already excludes live references, so no listed slot can be
-        // evicted into the current picture): any error below drops the lease,
-        // which returns the slot to the pool.
-        let Some(output_slot) = self.output_pool.take() else {
-            return Err(VkAv1DecodeError::PipelineFull);
-        };
-        let lease = Arc::new(OutputLease::new(
-            Arc::clone(&output_slot),
-            self.signalled + 1,
-            self.queue_family,
-            self.output_format,
-            self.generation,
-            Arc::clone(&self.output_pool),
-        ));
         // References resolve against the mirror as it stands before this
         // picture's refresh; allocation likewise (both read-only here). The
         // plan is the single allocation authority: the setup slot submitted
@@ -2907,19 +2955,23 @@ impl Session {
             ));
         }
         let setup_dpb = plan.setup_dpb;
-        // Release the retained DST lease this setup index held from the
-        // picture it replaces (see `retained_dst`): the mirror allocation
-        // above proved no slot that is not refreshed by this picture names
-        // the index any more, so its old content is unreachable by a
-        // show-existing resolve, and its DST slot may return to the pool
-        // (only the session's clone drops here — a presenter-held lease of
-        // the same image keeps it out of the pool until it goes). Releasing
-        // only after a successful plan keeps a `DpbExhausted` refusal
-        // state-free; a submit failure after this point is fatal to the
-        // session either way.
-        if let Some(retained) = self.retained_dst.get_mut(setup_dpb) {
-            *retained = None;
-        }
+        // If `retained_dst[setup_dpb]` is uniquely held by this session, release it BEFORE
+        // `output_pool.take()` so overwriting `setup_dpb` immediately returns its DST slot
+        // instead of spuriously hitting `PipelineFull` on tight output pools; a presenter-
+        // held clone (`strong_count > 1`) stays untouched until `take()` succeeds.
+        let Some(output_slot) =
+            take_output_with_retained_release(&self.output_pool, &mut self.retained_dst, setup_dpb)
+        else {
+            return Err(VkAv1DecodeError::PipelineFull);
+        };
+        let lease = Arc::new(OutputLease::new(
+            Arc::clone(&output_slot),
+            self.signalled + 1,
+            self.queue_family,
+            self.output_format,
+            self.generation,
+            Arc::clone(&self.output_pool),
+        ));
         // Reference infos, one per distinct DPB image, in name order, each
         // from the reference picture's tracked entry — including its whole
         // stored sign-bias mask (see `build_reference_info`).
@@ -3188,9 +3240,7 @@ impl Session {
             if signal.is_some() {
                 submit = submit.signal_semaphore_infos(&signals);
             }
-            device.reset_fences(&[self.fence])?;
-            self.submit2(queue, &[submit], self.fence)?;
-            self.wait_fence()
+            self.submit_sync_fence(queue, submit)
         }
     }
 
@@ -3315,9 +3365,7 @@ impl Session {
             self.device.end_command_buffer(commands)?;
             let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
             let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-            self.device.reset_fences(&[self.fence])?;
-            self.submit2(self.queue, &[submit], self.fence)?;
-            self.wait_fence()?;
+            self.submit_sync_fence(self.queue, submit)?;
             Ok(())
         }
     }
@@ -3457,6 +3505,23 @@ impl Session {
         }
     }
 
+    /// Resets `self.fence`, submits `submit` on `queue`, tracks in-flight status, and waits
+    /// on completion so `Drop` never blocks on an unsubmitted fence.
+    unsafe fn submit_sync_fence(
+        &self,
+        queue: vk::Queue,
+        submit: vk::SubmitInfo2<'_>,
+    ) -> Result<()> {
+        // SAFETY: Caller guarantees `queue` and `submit` are valid on `self.device`.
+        unsafe {
+            self.device.reset_fences(&[self.fence])?;
+            self.fence_in_flight.store(false, Ordering::Release);
+            self.submit2(queue, &[submit], self.fence)?;
+            self.fence_in_flight.store(true, Ordering::Release);
+            self.wait_fence()
+        }
+    }
+
     /// Waits for the submission fence (per-submit completion).
     fn wait_fence(&self) -> Result<()> {
         // SAFETY: plain Vulkan call on this session's fence.
@@ -3465,7 +3530,10 @@ impl Session {
                 .device
                 .wait_for_fences(&[self.fence], true, WAIT.as_nanos() as u64)
             {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    self.fence_in_flight.store(false, Ordering::Release);
+                    Ok(())
+                }
                 Err(vk::Result::TIMEOUT) => Err(VkAv1DecodeError::FenceTimeout),
                 Err(e) => Err(VkAv1DecodeError::Vulkan(e)),
             }
@@ -3573,13 +3641,6 @@ impl Session {
                 cleanup(&self.device, staging, Some(memory));
                 return Err(VkAv1DecodeError::Vulkan(e));
             }
-            let plane0 = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::PLANE_0,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
             let barrier = |img: vk::Image,
                            range: vk::ImageSubresourceRange,
                            src_stage: vk::PipelineStageFlags2,
@@ -3633,9 +3694,7 @@ impl Session {
                 device.end_command_buffer(commands)?;
                 let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&buffers);
-                device.reset_fences(&[self.fence])?;
-                self.submit2(queue, &[submit], self.fence)?;
-                self.wait_fence()
+                self.submit_sync_fence(queue, submit)
             };
             let copy = vk::ImageCopy {
                 src_subresource: vk::ImageSubresourceLayers {
@@ -3672,194 +3731,35 @@ impl Session {
                     ignored,
                 )
             };
-            // How far the layout/ownership hand-off got, so a mid-sequence
-            // error can best-effort put the image back where the pool expects
-            // it (`VIDEO_DECODE_DST_KHR`, decode-family owned — see
-            // `pool_initial_layout`): `handed_to_copy` means a completed run
-            // moved the image out of `VIDEO_DECODE_DST_KHR` to the copy side,
-            // `handed_back` means the copy-queue release back to
-            // `VIDEO_DECODE_DST_KHR` completed and only the decode-queue
-            // acquire is outstanding. A run that fails before submitting
-            // leaves the prior state intact, so restoring from the last
-            // completed step is exact for those; a failure after submit (a
-            // fence timeout) leaves whether its barrier executed ambiguous,
-            // so the restore there is purely best-effort — secondary errors
-            // are ignored and the original error propagates either way.
-            let mut handed_to_copy = false;
-            let mut handed_back = false;
-            let result = if same_family {
-                let barriers = [
-                    barrier(
+            // Output images are CONCURRENT over `[queue_family, copy_family, ...]`
+            // whenever `copy_family != queue_family` (and EXCLUSIVE when they match),
+            // and `drain_ring()` above already fence-waited every decode submit on
+            // the host: both cases transition and copy directly on `self.copy_queue`
+            // with `QUEUE_FAMILY_IGNORED` and queue-valid stage/access masks (never
+            // submitting `VIDEO_DECODE_KHR` on a non-decode copy queue).
+            let pre_barriers = [
+                readback_pre_copy_barrier(image, color_range(), same_family),
+                staging_barrier(
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                ),
+            ];
+            let result = match run(
+                self.copy_commands,
+                self.copy_queue,
+                &pre_barriers,
+                Some(copy),
+            ) {
+                Ok(()) => {
+                    let post_barriers = [readback_post_copy_barrier(
                         image,
-                        plane0,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        ignored,
-                        ignored,
-                    ),
-                    staging_barrier(
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    ),
-                ];
-                match run(self.copy_commands, self.copy_queue, &barriers, Some(copy)) {
-                    Ok(()) => {
-                        handed_to_copy = true;
-                        let barriers = [barrier(
-                            image,
-                            plane0,
-                            vk::PipelineStageFlags2::COPY,
-                            vk::AccessFlags2::TRANSFER_READ,
-                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                            ignored,
-                            ignored,
-                        )];
-                        run(self.copy_commands, self.copy_queue, &barriers, None)
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                // Release on the decode queue, acquire + copy + release on the copy queue,
-                // acquire back on the decode queue; each submit fenced in between.
-                let barriers = [barrier(
-                    image,
-                    plane0,
-                    vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                    vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                    vk::PipelineStageFlags2::COPY,
-                    vk::AccessFlags2::TRANSFER_READ,
-                    vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.queue_family,
-                    self.copy_family,
-                )];
-                let mut result = run(self.commands, self.queue, &barriers, None);
-                if result.is_ok() {
-                    handed_to_copy = true;
-                    let barriers = [
-                        barrier(
-                            image,
-                            plane0,
-                            vk::PipelineStageFlags2::COPY,
-                            vk::AccessFlags2::TRANSFER_READ,
-                            vk::PipelineStageFlags2::COPY,
-                            vk::AccessFlags2::TRANSFER_READ,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            self.queue_family,
-                            self.copy_family,
-                        ),
-                        staging_barrier(
-                            vk::ImageLayout::UNDEFINED,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        ),
-                    ];
-                    result = run(self.copy_commands, self.copy_queue, &barriers, Some(copy));
-                }
-                if result.is_ok() {
-                    let barriers = [barrier(
-                        image,
-                        plane0,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        self.copy_family,
-                        self.queue_family,
+                        color_range(),
+                        same_family,
                     )];
-                    result = run(self.copy_commands, self.copy_queue, &barriers, None);
-                    handed_back = result.is_ok();
+                    run(self.copy_commands, self.copy_queue, &post_barriers, None)
                 }
-                if result.is_ok() {
-                    let barriers = [barrier(
-                        image,
-                        plane0,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    result = run(self.commands, self.queue, &barriers, None);
-                }
-                result
+                Err(e) => Err(e),
             };
-            if result.is_err() {
-                // Best-effort restore from the last completed step (see
-                // above): mirror the hand-off in reverse, ignore secondary
-                // errors, and let the original error propagate below.
-                if same_family {
-                    if handed_to_copy {
-                        let barriers = [barrier(
-                            image,
-                            plane0,
-                            vk::PipelineStageFlags2::COPY,
-                            vk::AccessFlags2::TRANSFER_READ,
-                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                            ignored,
-                            ignored,
-                        )];
-                        let _ = run(self.copy_commands, self.copy_queue, &barriers, None);
-                    }
-                } else if handed_back {
-                    let barriers = [barrier(
-                        image,
-                        plane0,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    let _ = run(self.commands, self.queue, &barriers, None);
-                } else if handed_to_copy {
-                    let barriers = [barrier(
-                        image,
-                        plane0,
-                        vk::PipelineStageFlags2::COPY,
-                        vk::AccessFlags2::TRANSFER_READ,
-                        vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                        vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                        self.copy_family,
-                        self.queue_family,
-                    )];
-                    if run(self.copy_commands, self.copy_queue, &barriers, None).is_ok() {
-                        let barriers = [barrier(
-                            image,
-                            plane0,
-                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                            vk::PipelineStageFlags2::VIDEO_DECODE_KHR,
-                            vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
-                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                            vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                            self.copy_family,
-                            self.queue_family,
-                        )];
-                        let _ = run(self.commands, self.queue, &barriers, None);
-                    }
-                }
-            }
             if let Err(e) = result {
                 cleanup(&self.device, staging, Some(memory));
                 return Err(e);
@@ -3897,15 +3797,13 @@ impl Drop for Session {
         // SAFETY: every handle below was made by this session and is freed
         // exactly once, in reverse creation order (the HEVC session's Drop,
         // adapted).
-        let _ = self.wait_timeline(self.signalled);
-        let _ = self.wait_fence();
-        for slot in &self.ring {
-            // SAFETY: plain Vulkan call on this session's ring fence.
-            let _ = unsafe {
-                self.device
-                    .wait_for_fences(&[slot.fence], true, WAIT.as_nanos() as u64)
-            };
+        if RingTracker::drop_should_wait_timeline(self.signalled) {
+            let _ = self.wait_timeline(self.signalled);
         }
+        if self.fence_in_flight.load(Ordering::Acquire) {
+            let _ = self.wait_fence();
+        }
+        let _ = self.drain_ring();
         unsafe {
             // Ring slots (see the H.264 session's Drop).
             let ring_commands: Vec<vk::CommandBuffer> =
@@ -4327,6 +4225,62 @@ mod tests {
             !mirror.names_dpb(8),
             "a never-refreshed index names nothing"
         );
+    }
+
+    #[test]
+    fn take_output_releases_uniquely_retained_dst_before_pool_take() {
+        use ash::vk::Handle;
+        let device = unsafe { ash::Device::load_with(|_| ptr::null(), vk::Device::from_raw(0x1)) };
+        let guard = Arc::new(DeviceGuard::new(
+            None,
+            None,
+            device,
+            DeviceOwnership::Shared,
+            None,
+        ));
+        let slot = Arc::new(PictureSlot {
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+            semaphore_guard: Some(Arc::new(SemaphoreGuard::new(
+                vk::Semaphore::null(),
+                Arc::clone(&guard),
+            ))),
+            device_guard: Arc::clone(&guard),
+            sharing_mode: vk::SharingMode::EXCLUSIVE,
+            shared_families: Arc::from([]),
+        });
+        let pool = Arc::new(FreeList::new(vec![slot]));
+        let taken = pool.take().expect("one slot in pool");
+        let lease = Arc::new(OutputLease::new(
+            taken,
+            1,
+            0,
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            1,
+            Arc::clone(&pool),
+        ));
+        let mut retained = vec![Some(lease)];
+
+        // With `strong_count == 1`, `take_output_with_retained_release` drops the retain
+        // first so the slot returns to the 1-slot pool instead of returning `None`.
+        let reused = take_output_with_retained_release(&pool, &mut retained, 0)
+            .expect("uniquely retained slot must be released before output_pool.take()");
+        assert!(retained[0].is_none());
+
+        // With `strong_count > 1` (held by presenter), do not drop the retain if pool is empty.
+        let presenter_lease = Arc::new(OutputLease::new(
+            reused,
+            2,
+            0,
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            1,
+            Arc::clone(&pool),
+        ));
+        let _presenter_hold = Arc::clone(&presenter_lease);
+        let mut retained_busy = vec![Some(presenter_lease)];
+        assert!(take_output_with_retained_release(&pool, &mut retained_busy, 0).is_none());
+        assert!(retained_busy[0].is_some());
     }
 
     /// Deterministic distinct-per-row lease codes for the permutation
@@ -5690,8 +5644,8 @@ mod tests {
                 cleanup(&session.device, staging, Some(memory));
                 return Err(VkAv1DecodeError::Vulkan(e));
             }
-            let plane0_range = vk::ImageSubresourceRange {
-                aspect_mask: src_aspect,
+            let barrier_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: src_layer,
@@ -5767,7 +5721,7 @@ mod tests {
                 let pre = [
                     barrier(
                         src_image,
-                        plane0_range,
+                        barrier_range,
                         DECODE,
                         read_write,
                         COPY_STAGE,
@@ -5781,7 +5735,7 @@ mod tests {
                 ];
                 let post = [barrier(
                     src_image,
-                    plane0_range,
+                    barrier_range,
                     COPY_STAGE,
                     TREAD,
                     DECODE,
@@ -5801,14 +5755,35 @@ mod tests {
                     &post,
                     None,
                 )
+            } else if dpb_layout == vk::ImageLayout::VIDEO_DECODE_DST_KHR {
+                // Output-pool images are CONCURRENT across decode + copy families:
+                // stay on `copy_queue` with `QUEUE_FAMILY_IGNORED` and queue-valid
+                // stages (never `VIDEO_DECODE_KHR` on the copy queue).
+                let pre = [
+                    readback_pre_copy_barrier(src_image, barrier_range, false),
+                    staging_pre,
+                ];
+                let post = [readback_post_copy_barrier(src_image, barrier_range, false)];
+                session.run_copy_submit(
+                    session.copy_commands,
+                    session.copy_queue,
+                    src_image,
+                    staging,
+                    &pre,
+                    &[copy],
+                    &post,
+                    None,
+                )
             } else {
+                // DPB images are EXCLUSIVE to `queue_family`: symmetric two-sided QFOT
+                // with `NONE/NONE` on release dst and acquire src and matching layouts.
                 let release = [barrier(
                     src_image,
-                    plane0_range,
+                    barrier_range,
                     DECODE,
                     read_write,
-                    COPY_STAGE,
-                    TREAD,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
                     dpb_layout,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     session.queue_family,
@@ -5828,12 +5803,12 @@ mod tests {
                     let acquire = [
                         barrier(
                             src_image,
-                            plane0_range,
+                            barrier_range,
+                            vk::PipelineStageFlags2::NONE,
+                            vk::AccessFlags2::NONE,
                             COPY_STAGE,
                             TREAD,
-                            COPY_STAGE,
-                            TREAD,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            dpb_layout,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                             session.queue_family,
                             session.copy_family,
@@ -5842,11 +5817,11 @@ mod tests {
                     ];
                     let release_back = [barrier(
                         src_image,
-                        plane0_range,
+                        barrier_range,
                         COPY_STAGE,
                         TREAD,
-                        DECODE,
-                        read_write,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         dpb_layout,
                         session.copy_family,
@@ -5866,12 +5841,12 @@ mod tests {
                 if done.is_ok() {
                     let acquire_back = [barrier(
                         src_image,
-                        plane0_range,
+                        barrier_range,
+                        vk::PipelineStageFlags2::NONE,
+                        vk::AccessFlags2::NONE,
                         DECODE,
                         read_write,
-                        DECODE,
-                        read_write,
-                        dpb_layout,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         dpb_layout,
                         session.copy_family,
                         session.queue_family,
@@ -7951,5 +7926,28 @@ mod tests {
             }
         }
         (hashes.len() == count).then_some(hashes)
+    }
+
+    #[test]
+    fn mapped_slice_packs_av1_bitstream_with_tail_padding() {
+        let (au, info) = first_picture();
+        let mut expected = Vec::new();
+        let expected_pic = pack_av1_bitstream(&au, &info, &mut expected).unwrap();
+        let packed_len = av1_packed_len(&au, &info).expect("av1_packed_len succeeds");
+        assert_eq!(packed_len, expected.len());
+        let padded = padded_bitstream_size(packed_len, 256, packed_len + 512)
+            .unwrap()
+            .unwrap();
+        let mut staging = vec![0xCCu8; padded + 12];
+        // SAFETY: `staging` owns writable bytes covering `padded + 12`.
+        let mut mapped = unsafe { MappedSlice::new(staging.as_mut_ptr(), padded) };
+        let pic = pack_av1_bitstream(&au, &info, &mut mapped).unwrap();
+        mapped.zero_pad(padded);
+        assert_eq!(pic.frame_header_offset, expected_pic.frame_header_offset);
+        assert_eq!(pic.tile_offsets, expected_pic.tile_offsets);
+        assert_eq!(pic.tile_sizes, expected_pic.tile_sizes);
+        assert_eq!(&staging[..expected.len()], &expected[..]);
+        assert!(staging[expected.len()..padded].iter().all(|&b| b == 0));
+        assert!(staging[padded..].iter().all(|&b| b == 0xCC));
     }
 }
