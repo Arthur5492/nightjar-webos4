@@ -324,9 +324,7 @@ impl VtDirect {
             }
             let counters = &shared.counters;
             counters.decoded.fetch_add(1, Ordering::Relaxed);
-            counters
-                .decode_us_total
-                .fetch_add(ready.saturating_sub(own.input_us), Ordering::Relaxed);
+            counters.record_decode_us(ready.saturating_sub(own.input_us));
             record_decode_window(&shared, own.enqueue_us, own.input_us, ready);
             let (raw_w, raw_h) = buffer.size();
             let width = if raw_w > 0 { raw_w } else { setup.width };

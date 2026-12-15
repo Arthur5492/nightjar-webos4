@@ -124,7 +124,7 @@ impl Mouse {
         changed
     }
 
-    /// Remaining time until the next 100 Hz controller-mouse tick, or `None` when inactive.
+    /// Remaining time until the next 250 Hz controller-mouse tick, or `None` when inactive.
     pub fn next_tick_in(&self, now: Instant) -> Option<Duration> {
         if !self.active {
             return None;

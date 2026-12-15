@@ -1183,12 +1183,17 @@ impl SurfaceImports {
         frames: *mut AVBufferRef,
         ten_bit: bool,
         interleaved: bool,
-    ) -> Result<(bool, std::time::Instant), String> {
+    ) -> Result<(bool, std::time::Instant), super::VaapiMapError> {
         // SAFETY: Caller guarantees `source`, `target`, and `frames` are live FFmpeg objects as documented.
         unsafe {
-            self.reap_retired();
             // Syncs the surface: the decode is done before any copy reads it.
-            let (export, synced_at) = dmabuf::export_timed(source, &self.decline)?;
+            let (export, synced_at) = dmabuf::export_timed_typed(source, &self.decline).map_err(|err| match err {
+                dmabuf::ExportError::DecodeError(msg) => super::VaapiMapError::DecodeError(msg),
+                dmabuf::ExportError::Export(msg) => super::VaapiMapError::Fallback(msg),
+            })?;
+            // Reap retired imports after `vaSyncSurface` (still before cache lookup) so the GPU
+            // sync stage timer measures libva's wait alone and reaping is billed to hand-off.
+            self.reap_retired();
             let generation = export.generation();
             // Another pool or size: its surfaces are other buffers. The old imports go once no
             // mapped frame uses them.
@@ -1211,16 +1216,19 @@ impl SurfaceImports {
                     (import.clone(), false, true)
                 }
                 None => {
-                    let import = Arc::new(CachedImport::new(
-                        &self.vulkan,
-                        export.descriptor()?,
-                        generation.width,
-                        generation.height,
-                        ten_bit,
-                        interleaved,
-                        self.sample,
-                        self.pool_id,
-                    )?);
+                    let import = Arc::new(
+                        CachedImport::new(
+                            &self.vulkan,
+                            export.descriptor().map_err(super::VaapiMapError::Fallback)?,
+                            generation.width,
+                            generation.height,
+                            ten_bit,
+                            interleaved,
+                            self.sample,
+                            self.pool_id,
+                        )
+                        .map_err(super::VaapiMapError::Fallback)?,
+                    );
                     registry().lock().unwrap_or_else(|e| e.into_inner()).insert(import.frame as usize, Arc::downgrade(&import));
                     drop(self.cache.insert(export.surface(), import.clone()));
                     (import, false, false)
@@ -1235,7 +1243,8 @@ impl SurfaceImports {
                 let external_qf = self.vulkan.external_queue_family;
                 import.lock.with(|| ready_for_reuse(&mut frame_fields(import.frame), external_qf));
             }
-            lend(target, source, frames, import, Arc::downgrade(&self.retired))?;
+            lend(target, source, frames, import, Arc::downgrade(&self.retired))
+                .map_err(super::VaapiMapError::Fallback)?;
             Ok((hit, synced_at))
         }
     }

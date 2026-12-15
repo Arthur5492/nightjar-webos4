@@ -432,9 +432,7 @@ impl VaapiDirect {
             let ready = session::now_us();
             let counters = &self.shared.counters;
             counters.decoded.fetch_add(1, Ordering::Relaxed);
-            counters
-                .decode_us_total
-                .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
+            counters.record_decode_us(ready.saturating_sub(started));
             record_decode_window(&self.shared, frame.enqueue_time_us, started, ready);
             self.stall_since_us = None;
 

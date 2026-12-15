@@ -161,11 +161,12 @@ impl Streaming {
         // Its own handle: the counters are read on after a toast below borrows the stream.
         let shared = Arc::clone(&self.shared);
         let c = &shared.counters;
+        let (decode_us_total, now_samples) = c.decode_totals();
         let now = (
             // The frames that arrived for the decoder: the ones it skipped for a newer frame too.
             stats.frames_submitted + stats.frames_skipped,
             c.decoded.load(Ordering::Relaxed),
-            c.decode_us_total.load(Ordering::Relaxed),
+            decode_us_total,
             c.decode_errors.load(Ordering::Relaxed),
             c.audio_dropped.load(Ordering::Relaxed),
             c.audio_underruns.load(Ordering::Relaxed),
@@ -173,10 +174,15 @@ impl Streaming {
         );
         let last = self.last_counters;
         self.last_counters = now;
+        let decode_samples = now_samples.saturating_sub(self.last_decode_samples);
+        self.last_decode_samples = now_samples;
         let received = now.0 - last.0;
         let decoded = now.1 - last.1;
-        let decode_ms = if decoded > 0 {
-            (now.2 - last.2) as f64 / decoded as f64 / 1000.0
+        // Every decoder path records `(us, 1)` atomically via `Counters::record_decode_us`,
+        // keeping average decode time exact across decoder transitions and AV1 multi-picture AUs
+        // without affecting `decoded_fps`.
+        let decode_ms = if decode_samples > 0 {
+            now.2.saturating_sub(last.2) as f64 / decode_samples as f64 / 1000.0
         } else {
             0.0
         };
@@ -376,7 +382,7 @@ impl Streaming {
             variance_ms: stats.rtt.map(|(_, var)| (var.as_secs_f64() * 1000.0) as f32),
             host_ms: (w.host_latency_n > 0).then(|| (avg(w.host_latency as f64, w.host_latency_n) / 10.0) as f32),
             host_to_network_ms: (w.timing_n > 0).then(|| (avg(w.timing_host_us as f64, w.timing_n) / 1000.0) as f32),
-            decode_ms: (decoded > 0).then_some(decode_ms as f32),
+            decode_ms: (decode_samples > 0).then_some(decode_ms as f32),
             render_ms: (w.shown > 0).then(|| (avg(w.render_us as f64, w.shown) / 1000.0) as f32),
             decoder_drops: (decoder_drops > 0).then_some(decoder_drops),
         };
@@ -416,7 +422,7 @@ impl Streaming {
             poor_connection: stats.connection_status == Some(nightjar_core::control::ConnectionStatus::Poor),
             fps: self.facts.fps.max(0) as u32,
             loss_percent: (completed + drops > 0).then_some(loss as f32),
-            decode_ms: (decoded > 0).then_some(decode_ms as f32),
+            decode_ms: (decode_samples > 0).then_some(decode_ms as f32),
             jitter_ms: (self.jitter_ms >= 0.0).then_some(self.jitter_ms as f32),
             queue_ms: (timing.samples > 0).then(|| (timing.queue_us as f64 / f64::from(timing.samples) / 1000.0) as f32),
             received_fps: Some((received as f64 / secs) as f32),

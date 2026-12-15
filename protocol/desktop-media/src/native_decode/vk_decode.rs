@@ -378,10 +378,17 @@ impl RingTracker {
         self.outstanding.front().copied()
     }
 
+    /// Zero-allocation iterator over the ring slots of every outstanding submit, oldest first
+    /// (the order their fences must be probed in).
+    pub(super) fn outstanding_slots_iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.outstanding.iter().map(|&(_, slot)| slot)
+    }
+
     /// The ring slots of every outstanding submit, oldest first (the order
     /// their fences must be probed in).
+    #[cfg(test)]
     pub(super) fn outstanding_slots(&self) -> Vec<usize> {
-        self.outstanding.iter().map(|&(_, slot)| slot).collect()
+        self.outstanding_slots_iter().collect()
     }
 
     /// Records one acknowledged submit (its timeline `value` on ring `slot`):
@@ -2681,23 +2688,10 @@ impl Session {
         // health poll (and, at ring wrap, the one bounded fence wait) proves
         // the GPU is done reading that slot's previous access unit.
         let ring_slot = self.begin_decode_submit()?;
-        let slice_offsets = {
-            // SAFETY: the staging buffer is `self.bitstream_capacity` bytes of host-visible,
-            // coherent memory; `begin_decode_submit` above proved no GPU work reads this slot.
-            let mut mapped = unsafe {
-                MappedSlice::new(
-                    self.ring[ring_slot].bitstream_mapped,
-                    self.bitstream_capacity,
-                )
-            };
-            let offsets = pack_slice_ranges(au, info, &mut mapped)?;
-            mapped.zero_pad(padded);
-            offsets
-        };
-        // Reserve a free output slot before the DPB mutates: a [`VkDecodeError::PipelineFull`]
-        // return must leave no trace (the next access unit still finds its references), and
-        // a leased image is never a decode target. The lease owns the taken slot from here;
-        // any error return below drops it, which returns the slot to the pool.
+        // Reserve a free output slot before bitstream packing and DPB mutation:
+        // a [`VkDecodeError::PipelineFull`] return leaves no trace and avoids
+        // repacking the bitstream on every eviction retry, while any later
+        // error drops `lease` and returns the slot to the pool.
         if self.mode != OutputMode::Distinct {
             return unsupported(
                 "coincident DPB output cannot be leased; distinct output images are required",
@@ -2714,6 +2708,19 @@ impl Session {
             self.generation,
             Arc::clone(&self.output_pool),
         ));
+        let slice_offsets = {
+            // SAFETY: the staging buffer is `self.bitstream_capacity` bytes of host-visible,
+            // coherent memory; `begin_decode_submit` above proved no GPU work reads this slot.
+            let mut mapped = unsafe {
+                MappedSlice::new(
+                    self.ring[ring_slot].bitstream_mapped,
+                    self.bitstream_capacity,
+                )
+            };
+            let offsets = pack_slice_ranges(au, info, &mut mapped)?;
+            mapped.zero_pad(padded);
+            offsets
+        };
         // IDR pictures decode against the cleared DPB: empty set, never stale
         // pre-clear references. Non-IDR pictures submit every live DPB reference
         // slot so `ref_pic_list_modification` (RFI/LTR) can select any retained slot.

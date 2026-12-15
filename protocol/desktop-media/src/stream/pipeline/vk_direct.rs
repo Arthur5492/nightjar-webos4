@@ -67,7 +67,7 @@ pub(super) fn presenter_wired() -> bool {
 /// `gpu` must be a live SDL GPU device that outlives the session made from it (the
 /// renderer keeps its device alive while streams run on the decoder thread).
 #[cfg(target_os = "linux")]
-unsafe fn shared_device(gpu: *mut c_void, codec: Codec) -> Result<SharedDevice, String> {
+pub(in crate::stream) unsafe fn shared_device(gpu: *mut c_void, codec: Codec) -> Result<SharedDevice, String> {
     // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device.
     unsafe {
         let sdl = SdlVulkan::of_device(gpu.cast::<SDL_GPUDevice>())?;
@@ -924,8 +924,7 @@ impl VkDirect {
             let ready = session::now_us();
             self.shared
                 .counters
-                .decode_us_total
-                .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
+                .record_decode_us(ready.saturating_sub(started));
             return Ok(DecodeStatus::Ok);
         }
     }

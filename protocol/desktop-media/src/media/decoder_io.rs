@@ -478,16 +478,24 @@ impl VideoDecoder {
                 #[cfg(unix)]
                 if let Some(decline) = self.dmabuf.as_ref().filter(|d| !d.load(std::sync::atomic::Ordering::Relaxed)) {
                     #[cfg(target_os = "linux")]
-                    let exported = crate::dmabuf::export_timed(raw.as_ptr(), decline);
+                    let exported = crate::dmabuf::export_timed_typed(raw.as_ptr(), decline);
                     #[cfg(not(target_os = "linux"))]
-                    let exported = crate::dmabuf::export(raw.as_ptr(), decline).map(|e| (e, std::time::Instant::now()));
+                    let exported = crate::dmabuf::export(raw.as_ptr(), decline)
+                        .map(|e| (e, std::time::Instant::now()))
+                        .map_err(crate::dmabuf::ExportError::Export);
                     match exported {
                         Ok((export, synced_at)) => {
                             *synced = Some(synced_at);
                             frame.dmabuf = Some(Box::new(export));
                             return Received::Frame(frame);
                         }
-                        Err(error) => {
+                        Err(crate::dmabuf::ExportError::DecodeError(error)) => {
+                            eprintln!("nightjar: VAAPI surface decode error ({error}); requesting recovery");
+                            av_frame_unref(raw.as_ptr());
+                            self.spare = Some(frame);
+                            return Received::Error;
+                        }
+                        Err(crate::dmabuf::ExportError::Export(error)) => {
                             eprintln!("nightjar: VAAPI pictures cannot be exported as DMA-BUFs ({error}); mapping them to memory instead");
                             decline.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -502,7 +510,7 @@ impl VideoDecoder {
                     let Some(mapped_raw) = mapped.raw else {
                         return Received::Error;
                     };
-                    match map.map(raw.as_ptr(), mapped_raw.as_ptr()) {
+                    match map.map_typed(raw.as_ptr(), mapped_raw.as_ptr()) {
                         Ok(synced_at) => {
                             *synced = synced_at;
                             // The mapped picture holds the surface; the decoded frame is empty
@@ -511,7 +519,13 @@ impl VideoDecoder {
                             self.spare = Some(frame);
                             return Received::Frame(mapped);
                         }
-                        Err(why) => {
+                        Err(crate::vulkan_video::VaapiMapError::DecodeError(why)) => {
+                            eprintln!("nightjar: VAAPI surface decode error ({why}); requesting recovery");
+                            av_frame_unref(raw.as_ptr());
+                            self.spare = Some(frame);
+                            return Received::Error;
+                        }
+                        Err(crate::vulkan_video::VaapiMapError::Fallback(why)) => {
                             eprintln!("nightjar: VAAPI pictures go through memory to the GPU renderer from now on: {why}");
                             self.vulkan_map = None;
                         }

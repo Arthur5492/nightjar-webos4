@@ -579,8 +579,7 @@ impl D3d12Direct {
             let ready = session::now_us();
             self.shared
                 .counters
-                .decode_us_total
-                .fetch_add(ready.saturating_sub(started), Ordering::Relaxed);
+                .record_decode_us(ready.saturating_sub(started));
             return Ok(DecodeStatus::Ok);
         }
     }

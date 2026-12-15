@@ -364,6 +364,12 @@ fn retained_dst_release_follows_slot_naming() {
         retained_dpbs_to_release(&slot_dpb_names(&mirror), &[dpb0, dpb1]),
         vec![dpb0]
     );
+    let mut retained: Vec<Option<u32>> = vec![None; 9];
+    retained[dpb0] = Some(10);
+    retained[dpb1] = Some(20);
+    release_unnamed_retained(&mirror, &mut retained);
+    assert_eq!(retained[dpb0], None, "in-place sweep drops unnamed dpb0");
+    assert_eq!(retained[dpb1], Some(20), "in-place sweep keeps named dpb1");
     assert!(
         !mirror.names_dpb(8),
         "a never-refreshed index names nothing"
@@ -4190,4 +4196,24 @@ fn mapped_slice_packs_av1_bitstream_with_tail_padding() {
     assert_eq!(&staging[..expected.len()], &expected[..]);
     assert!(staging[expected.len()..padded].iter().all(|&b| b == 0));
     assert!(staging[padded..].iter().all(|&b| b == 0xCC));
+}
+
+#[test]
+fn validate_av1_bitstream_pack_rejects_out_of_order_tiles_and_overflow() {
+    let (au, mut info) = first_picture();
+    let packed_len = av1_packed_len(&au, &info).expect("valid fixture packed len");
+    validate_av1_bitstream_pack(&au, &info, packed_len).expect("valid picture passes pre-check");
+
+    // Capacity smaller than packed bytes must fail with Overflow before releasing retained output.
+    assert!(matches!(
+        validate_av1_bitstream_pack(&au, &info, packed_len - 1),
+        Err(VkAv1DecodeError::Overflow)
+    ));
+
+    // Malformed tile raster order must fail with BadParams before releasing retained output.
+    info.tile_groups[0].tiles[0].tile_index = 1;
+    assert!(matches!(
+        validate_av1_bitstream_pack(&au, &info, packed_len),
+        Err(VkAv1DecodeError::BadParams(_))
+    ));
 }

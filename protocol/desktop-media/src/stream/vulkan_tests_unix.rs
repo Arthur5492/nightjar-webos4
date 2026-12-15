@@ -292,7 +292,7 @@ fn present(rig: &Rig, texture: &mut VideoTexture, decoded: &Decoded) -> Vec<f32>
         "nightjar-diag2: present: materialized texture {drawn_texture:p} (field {:p}) {}x{}",
         texture.texture, decoded.setup.width, decoded.setup.height
     );
-    let size = decoded.setup.width;
+    let (width, height) = (decoded.setup.width, decoded.setup.height);
     // SAFETY: The textures belong to the live renderer; the target and the surfaces are destroyed here.
     unsafe {
         let props = SDL_CreateProperties();
@@ -311,11 +311,11 @@ fn present(rig: &Rig, texture: &mut VideoTexture, decoded: &Decoded) -> Vec<f32>
             SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
             SDL_COLORSPACE_SRGB_LINEAR.0 as i64,
         );
-        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, i64::from(size));
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, i64::from(width));
         SDL_SetNumberProperty(
             props,
             SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
-            i64::from(size),
+            i64::from(height),
         );
         let target = SDL_CreateTextureWithProperties(rig.renderer, props);
         SDL_DestroyProperties(props);
@@ -1485,4 +1485,172 @@ fn plane_stride_scorer_reads_the_even_position_pattern() {
     assert!(scores.deinterleaved < scores.even, "deinterleave {} against even {}", scores.deinterleaved, scores.even);
     let exact = score_plane_strides(&software, &software, 128, 64);
     assert_eq!(exact.exact, 8192, "an exact copy matches everywhere");
+}
+
+/// Regression: native Vulkan uses a sampled-only presenter (`PlanesMode::VulkanSampled`, no
+/// copy-plane images allocated). Falling back to FFmpeg Vulkan at the exact same resolution and
+/// color format must detect the mode mismatch, destroy the shader pass before the sampled-only
+/// Vulkan backing, recreate full copy-capable planes, and render pixels matching software decode.
+#[test]
+#[ignore = "needs a Vulkan GPU with HEVC decode and SDL's offscreen driver"]
+fn sampled_only_native_vulkan_fallback_recreates_copy_planes_for_ffmpeg() {
+    use crate::media::{Picture, VkMeta};
+    use crate::native_decode::hevc::HevcParser;
+    use crate::native_decode::vk_decode_hevc::Session as HevcSession;
+    use crate::native_decode::Codec as NativeCodec;
+
+    let _guard = gpu_lock();
+    let rig = Rig::new();
+    let samples = crate::mp4::read(crate::latency_bench::HEVC_CLIP)
+        .expect("bundled HEVC clip")
+        .samples;
+    let au = &samples[0];
+    let mut parser = HevcParser::new();
+    let parsed = parser.parse_access_unit(au).expect("HEVC clip AU parses");
+    let width = parsed.params.display_width as i32;
+    let height = parsed.params.display_height as i32;
+    let look = looks(false)[0];
+    let make_setup = || VideoSetup {
+        format: VIDEO_FORMAT_H265,
+        width,
+        height,
+        fps: 60,
+        chroma_packing: 0,
+        logical_width: width,
+        logical_height: height,
+        color_space: 1,
+        color_range: 0,
+    };
+    let decode_au = |hardware: Hardware| -> (VideoDecoder, media::Frame) {
+        let pictures = Pictures {
+            ten_bit: false,
+            chroma444: false,
+            packed: false,
+            waiting: 0,
+            vaapi_node: media::VaapiNode::Default,
+            width: parsed.params.display_width,
+            height: parsed.params.display_height,
+            probe_only: false,
+        };
+        let mut decoder = match hardware {
+            Hardware::None => VideoDecoder::open(Codec::Hevc, hardware, 1, false)
+                .expect("software HEVC decoder opens"),
+            hw => VideoDecoder::open_for(Codec::Hevc, pictures, hw, 1, true)
+                .expect("FFmpeg Vulkan HEVC decoder opens"),
+        };
+        assert!(decoder.send(au, 0) >= 0, "FFmpeg HEVC accepted AU 0");
+        let frame = match decoder.receive() {
+            Received::Frame(f) => f,
+            Received::None => panic!("FFmpeg HEVC produced no picture for AU 0"),
+            Received::Error => panic!("FFmpeg HEVC failed on AU 0"),
+        };
+        tag(&frame, look);
+        (decoder, frame)
+    };
+    let make_frame_decoded = |frame: media::Frame| Decoded {
+        picture: Picture::Frame(frame),
+        setup: make_setup(),
+        rtp: 0,
+        number: 0,
+        receive_us: 0,
+        enqueue_us: 0,
+        input_us: 0,
+        ready_us: 0,
+        host_latency: 0,
+        capture_start_host_us: 0,
+        early: 0,
+        first_block_us: 0,
+        visible: None,
+    };
+    let software = {
+        let (_sw_dec, sw_frame) = decode_au(Hardware::None);
+        let mut sw_tex = VideoTexture::default();
+        present(&rig, &mut sw_tex, &make_frame_decoded(sw_frame))
+    };
+
+    // 1) Decode and present a native Vulkan HEVC frame through `upload_native_vulkan`
+    //    (allocates sampled-only `Planes` without copy-plane images).
+    // SAFETY: `rig.device()` is a live SDL GPU device for the duration of this test.
+    let shared = unsafe {
+        crate::stream::pipeline::vk_shared_device(rig.device(), NativeCodec::Hevc)
+    }
+    .expect("shared Vulkan device for native HEVC");
+    let mut native_session =
+        HevcSession::open_on_device(&parsed.params, 2 << 20, shared).expect("native HEVC session");
+    let native_pic = native_session
+        .decode_picture(au, &parsed)
+        .expect("native HEVC decode")
+        .expect("native HEVC clip outputs a picture");
+    let (coded_w, coded_h) = (
+        parsed.params.coded_width as i32,
+        parsed.params.coded_height as i32,
+    );
+    let format = native_pic.lease.format();
+    let session_generation = native_pic.lease.generation();
+    let mut native_decoded = Decoded {
+        picture: Picture::VkVideo {
+            lease: native_pic.lease,
+            meta: VkMeta {
+                width,
+                height,
+                coded_width: coded_w,
+                coded_height: coded_h,
+                format,
+                ten_bit: false,
+                pts: 0,
+                color_space: look.space,
+                color_range: look.range,
+                color_trc: look.trc,
+                hdr10_plus_peak: None,
+                dolby_vision: None,
+                session_generation,
+            },
+        },
+        setup: make_setup(),
+        rtp: 0,
+        number: 1,
+        receive_us: 0,
+        enqueue_us: 0,
+        input_us: 0,
+        ready_us: 1,
+        host_latency: 0,
+        capture_start_host_us: 0,
+        early: 0,
+        first_block_us: 0,
+        visible: None,
+    };
+
+    let mut texture = VideoTexture::default();
+    let native_rgba = present(&rig, &mut texture, &native_decoded);
+    assert_eq!(
+        texture.vulkan_has_copy_planes(),
+        Some(false),
+        "native Vulkan must use sampled-only Planes without allocating copy-plane images"
+    );
+    let (max_n, rms_n, _) = compare(&software, &native_rgba, false);
+    let (limit, rms_limit) = bounds(false);
+    assert!(
+        max_n < limit && rms_n < rms_limit,
+        "native Vulkan frame mismatch: max {max_n}, rms {rms_n}"
+    );
+    // Drop native picture lease and session before FFmpeg fallback, as in production fallback.
+    let _ = &mut native_decoded;
+    drop(native_decoded);
+    drop(native_session);
+
+    // 2) Same-format fallback to FFmpeg Vulkan on the EXACT SAME `VideoTexture`: must switch
+    //    from `PlanesMode::VulkanSampled` to `PlanesMode::Vulkan`, recreate copy-capable planes,
+    //    and copy/present cleanly (FFmpeg Vulkan video uses `planes.copy` on non-VA-API pictures).
+    let (_ff_dec, ff_frame) = decode_au(Hardware::Vulkan(rig.device()));
+    let ff_rgba = present(&rig, &mut texture, &make_frame_decoded(ff_frame));
+    assert_eq!(
+        texture.vulkan_has_copy_planes(),
+        Some(true),
+        "same-format fallback to FFmpeg Vulkan must allocate copy-capable Planes"
+    );
+    let (max_f, rms_f, _) = compare(&software, &ff_rgba, false);
+    assert!(
+        max_f < limit && rms_f < rms_limit,
+        "FFmpeg Vulkan fallback frame mismatch: max {max_f}, rms {rms_f}"
+    );
 }

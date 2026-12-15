@@ -96,6 +96,11 @@ pub(super) enum PlanesMode {
     SemiPlanar,
     #[cfg(any(target_os = "linux", test))]
     Vulkan,
+    /// Native Vulkan Video zero-copy sampled-only presenter (no copy-plane images allocated).
+    /// Distinct from [`Self::Vulkan`] so same-format fallback to FFmpeg tears down the shader
+    /// pass before dropping the sampled-only backing and recreating copy-capable Vulkan planes.
+    #[cfg(any(target_os = "linux", test))]
+    VulkanSampled,
 }
 
 /// The renderer's texture holding the current picture.
@@ -463,6 +468,13 @@ impl VideoTexture {
 
     pub fn destroy_epoch(&self) -> u64 {
         self.destroy_epoch
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::stream) fn vulkan_has_copy_planes(&self) -> Option<bool> {
+        self.vulkan
+            .as_ref()
+            .map(crate::vulkan_video::Planes::has_copy_planes)
     }
 
     pub fn set_hdr_mode(

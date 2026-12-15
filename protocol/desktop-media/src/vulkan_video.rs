@@ -78,7 +78,7 @@ pub use sample_state::{
     describe_route, mapped_held, route, sample_switched_on, sampled_pass_actions, Eligibility,
     Route, SampleGpu, Sampled, MAPPED_HELD, SAMPLED_HELD, SAMPLE_ENVIRONMENT,
 };
-pub use vaapi_cuda::{cuda_plan, same_gpu, CudaMap, VaapiMap};
+pub use vaapi_cuda::{cuda_plan, same_gpu, CudaMap, VaapiMap, VaapiMapError};
 // Linux: `stream::vulkan_tests_unix` reads this test counter.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use vaapi_cuda::mapped_pictures;

@@ -908,6 +908,10 @@ impl VideoTexture {
         };
         if planes_mode_mismatch(self.planes_mode, PlanesMode::SemiPlanar) {
             self.planes = None;
+            #[cfg(target_os = "linux")]
+            {
+                self.vulkan = None;
+            }
             self.planes_mode = None;
             self.planes_invalidated = true;
         }
@@ -1136,7 +1140,7 @@ impl VideoTexture {
         ) {
             return false;
         }
-        if planes_mode_mismatch(self.planes_mode, PlanesMode::Vulkan) {
+        if planes_mode_mismatch(self.planes_mode, PlanesMode::VulkanSampled) {
             self.planes = None;
             self.planes_mode = None;
             self.vulkan = None;
@@ -1147,7 +1151,7 @@ impl VideoTexture {
                 crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER);
             // SAFETY: The renderer's live GPU device, which outlives the texture.
             match unsafe {
-                crate::vulkan_video::Planes::new(
+                crate::vulkan_video::Planes::sampled_only(
                     device.cast(),
                     coded_width,
                     coded_height,
@@ -1166,16 +1170,12 @@ impl VideoTexture {
             }
         }
         if self.planes.is_none() {
-            let textures = self
-                .vulkan
-                .as_ref()
-                .map_or([std::ptr::null_mut(); 2], |planes| planes.textures());
-            // SAFETY: The live renderer of the presenting thread; the textures live in `vulkan`,
-            // which is dropped after the pass.
-            match unsafe { super::super::planes_gpu::PlanesPass::for_vulkan(renderer, textures) } {
+            // SAFETY: The live renderer of the presenting thread; native Vulkan sampling binds
+            // each decoded picture's wrapped textures directly via `draw_sampled_textures`.
+            match unsafe { super::super::planes_gpu::PlanesPass::for_vulkan_sampled(renderer) } {
                 Ok(pass) => {
                     self.planes = Some(pass);
-                    self.planes_mode = Some(PlanesMode::Vulkan);
+                    self.planes_mode = Some(PlanesMode::VulkanSampled);
                     self.pyrowave_format = Some(parameters);
                 }
                 Err(error) => {

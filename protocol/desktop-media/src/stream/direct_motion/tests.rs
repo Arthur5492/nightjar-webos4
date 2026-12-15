@@ -257,6 +257,26 @@ fn controller_poller_relaxes_when_idle_and_speeds_up_on_input() {
     assert_eq!(poller_sleep_ns(1_000_000, 900_000), POLL_ACTIVE_NS, "recent input stays on 1000 Hz");
     assert_eq!(poller_sleep_ns(2_000_000, 1_000_001), POLL_ACTIVE_NS, "just inside the 1 s hold");
     assert_eq!(poller_sleep_ns(2_000_000, 1_000_000), POLL_IDLE_NS, "idle after 1 s relaxes to 250 Hz");
+    assert_eq!(
+        poller_sleep_ns_with_mouse(2_000_000, 1_000_000, None),
+        POLL_IDLE_NS,
+        "inactive controller mouse keeps normal idle sleep"
+    );
+    assert_eq!(
+        poller_sleep_ns_with_mouse(2_000_000, 1_000_000, Some(std::time::Duration::from_micros(1_500))),
+        1_500_000,
+        "active controller mouse clamps idle sleep to its next 250 Hz tick"
+    );
+    assert_eq!(
+        poller_sleep_ns_with_mouse(2_000_000, 1_000_000, Some(std::time::Duration::ZERO)),
+        MOUSE_TICK_SLEEP_FLOOR_NS,
+        "due mouse tick respects the minimum sleep floor without busy-spinning"
+    );
+    assert_eq!(
+        poller_sleep_ns_with_mouse(1_000_000, 900_000, Some(std::time::Duration::from_millis(3))),
+        POLL_ACTIVE_NS,
+        "active joystick polling never sleeps longer than 1 ms even if the next mouse tick is further out"
+    );
 }
 
 mod pad_jitter_tests {
@@ -338,6 +358,7 @@ fn poll_barrier_waits_for_inflight_update_and_blocks_reentry() {
                     let _ = entered_tx.send(());
                     let _ = release_rx.recv();
                 }
+                None
             },
             |_| std::thread::sleep(Duration::from_millis(1)),
         );
@@ -436,4 +457,136 @@ fn direct_key_swaps_macos_modifiers_while_keeping_raw_stream_hotkeys() {
     assert_eq!(take_sent_win_keys_from(&sent), [Some(0x5B), Some(0x5C)]);
     assert_eq!(lock(&sent).keys, HashSet::from([0xA2, 0xA0]));
     assert_eq!(lock(&sent).buttons, HashSet::from([1]));
+}
+
+#[test]
+fn lent_controller_mouse_ticks_on_poller_only_when_presenting_unblocked() {
+    use nightjar_core::control::HostCapabilities;
+    use nightjar_core::input::InputQueue;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    let frozen = Arc::new(Mutex::new(Frozen::default()));
+    let mut pads = Gamepads::default();
+    pads.push_test_mouse_pad((16_000, -8_000), (0, 0));
+    lock(&frozen).pads = Some(Lent(pads));
+
+    let mut queue = InputQueue::new(&HostCapabilities::default());
+    let mut packets = Vec::new();
+    // Drain the initial `EnableHaptics` event `InputQueue::new` enqueues on creation.
+    queue.drain(Instant::now(), false, &mut packets);
+    packets.clear();
+    let t0 = Instant::now();
+
+    // Outside present (rules == None): never ticks.
+    assert_eq!(
+        tick_frozen_controller_mouse(&frozen, || (0, 0), t0, |run| run(&mut queue)),
+        None
+    );
+    queue.drain(t0, false, &mut packets);
+    assert!(packets.is_empty());
+
+    // Menu visible / pads disabled (rules.pads == false): never ticks.
+    let menu_rules = Rules { keys: None, clicks: None, pads: false };
+    lock(&frozen).rules = Some(menu_rules);
+    assert_eq!(
+        tick_frozen_controller_mouse(&frozen, || (0, 0), t0, |run| run(&mut queue)),
+        None
+    );
+    queue.drain(t0, false, &mut packets);
+    assert!(packets.is_empty());
+
+    // Presenting with pads allowed, but queued events ahead (held != (0, 0)): never ticks.
+    lock(&frozen).rules = Some(PRESENTING);
+    assert_eq!(
+        tick_frozen_controller_mouse(&frozen, || (1, 0), t0, |run| run(&mut queue)),
+        None
+    );
+    assert_eq!(
+        tick_frozen_controller_mouse(&frozen, || (0, 1), t0, |run| run(&mut queue)),
+        None
+    );
+    queue.drain(t0, false, &mut packets);
+    assert!(packets.is_empty());
+
+    // A barrier published after the fast pre-check is caught by the locked recheck before send.
+    let calls = Cell::new(0u32);
+    assert_eq!(
+        tick_frozen_controller_mouse(
+            &frozen,
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 0 { (0, 0) } else { (1, 1) }
+            },
+            t0,
+            |run| run(&mut queue),
+        ),
+        None
+    );
+    queue.drain(t0, false, &mut packets);
+    assert!(packets.is_empty(), "concurrent barrier must suppress controller-mouse send");
+
+    // A focus barrier or queued key arriving while waiting for the input queue lock is caught by
+    // the post-lock recheck inside `with_input` before mouse state advances.
+    let barrier = Cell::new((0u32, 0u32));
+    assert_eq!(
+        tick_frozen_controller_mouse(
+            &frozen,
+            || barrier.get(),
+            t0,
+            |run| {
+                barrier.set((1, 1));
+                run(&mut queue);
+            },
+        ),
+        None
+    );
+    queue.drain(t0, false, &mut packets);
+    assert!(
+        packets.is_empty(),
+        "barrier arriving while waiting on the input queue lock must suppress mouse advance"
+    );
+
+    // Main thread holds `Frozen` (e.g. `Loan::pads()` during overlay draw): non-blocking skip.
+    {
+        let _main_guard = lock(&frozen);
+        assert_eq!(
+            tick_frozen_controller_mouse(&frozen, || (0, 0), t0, |run| run(&mut queue)),
+            None
+        );
+    }
+
+    // Presenting, unblocked, due tick at t0: sends relative mouse motion and returns full 4 ms.
+    let next = tick_frozen_controller_mouse(&frozen, || (0, 0), t0, |run| run(&mut queue))
+        .expect("active controller mouse returns next tick delay");
+    assert_eq!(next, crate::controller_mouse::TICK_PERIOD);
+    queue.drain(t0, false, &mut packets);
+    assert!(
+        !packets.is_empty(),
+        "due controller-mouse tick during blocking present emitted relative mouse motion"
+    );
+    packets.clear();
+
+    // Deterministic +1 ms later (strictly before TICK_PERIOD): no send, returns 3 ms remaining.
+    let t1 = t0 + Duration::from_millis(1);
+    let mut called_t1 = false;
+    let rem = tick_frozen_controller_mouse(&frozen, || (0, 0), t1, |run| {
+        called_t1 = true;
+        run(&mut queue);
+    });
+    assert!(!called_t1, "must not double-tick before TICK_PERIOD elapses");
+    assert_eq!(rem, Some(crate::controller_mouse::TICK_PERIOD - Duration::from_millis(1)));
+    queue.drain(t1, false, &mut packets);
+    assert!(packets.is_empty());
+
+    // Deterministic +TICK_PERIOD + 1 ms later: ticks again AND emits a second relative mouse packet.
+    let t2 = t0 + crate::controller_mouse::TICK_PERIOD + Duration::from_millis(1);
+    let next2 = tick_frozen_controller_mouse(&frozen, || (0, 0), t2, |run| run(&mut queue));
+    assert_eq!(next2, Some(crate::controller_mouse::TICK_PERIOD));
+    queue.drain(t2, false, &mut packets);
+    assert!(
+        !packets.is_empty(),
+        "second due tick at t2 must emit a fresh relative mouse motion packet"
+    );
 }

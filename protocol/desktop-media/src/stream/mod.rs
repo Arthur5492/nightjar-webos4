@@ -593,6 +593,7 @@ pub struct Streaming {
     last_probe: Instant,
     window: Window,
     last_counters: (u64, u64, u64, u64, u64, u64, u64),
+    last_decode_samples: u64,
     last_video_bytes: u64,
     last_wire_bytes: u64,
     last_audio_bytes: u64,

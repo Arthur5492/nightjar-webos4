@@ -88,8 +88,12 @@ impl H264Parser {
         let mut cursor = Cursor::new(au);
         let mut first: Option<FirstSlice> = None;
         let mut slices: Vec<SliceInfo> = Vec::new();
+        let mut has_sei = false;
         while let Ok(nalu) = Nalu::next(&mut cursor) {
             match nalu.header.type_ {
+                NaluType::Sei => {
+                    has_sei = true;
+                }
                 NaluType::Sps => {
                     // Bounded type-1 POC pre-validation before cros sums the cycle
                     // offsets in i32 (see the module header).
@@ -284,7 +288,11 @@ impl H264Parser {
             ref_list_modification_l0: first.ref_list_modification_l0,
             ref_list_modification_l1: first.ref_list_modification_l1,
             slices,
-            sei: hdr::sei_metadata(Codec::H264, au),
+            sei: if has_sei {
+                hdr::sei_metadata(Codec::H264, au)
+            } else {
+                hdr::SeiMetadata::default()
+            },
         })
     }
 
@@ -1001,5 +1009,99 @@ mod tests {
             }
             other => panic!("crafted SPS must be refused before cros, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn h264_sei_gating_matches_full_scan_with_and_without_sei_nalu() {
+        let clip = crate::mp4::read(crate::latency_bench::H264_CLIP)
+            .expect("bundled H.264 clip");
+        let au = &clip.samples[0];
+
+        // Strip any existing type-6 SEI NALs (such as x264 user-data SEI) from sample 0 so the
+        // baseline genuinely exercises the `has_sei == false` fast path.
+        let mut no_sei_au = Vec::with_capacity(au.len());
+        let mut saw_stripped_sei = false;
+        let mut i = 0usize;
+        while i < au.len() {
+            let start_len = if au[i..].starts_with(&[0, 0, 0, 1]) {
+                4
+            } else if au[i..].starts_with(&[0, 0, 1]) {
+                3
+            } else {
+                i += 1;
+                continue;
+            };
+            let nal_start = i + start_len;
+            let mut next = nal_start;
+            while next < au.len() {
+                if au[next..].starts_with(&[0, 0, 0, 1]) || au[next..].starts_with(&[0, 0, 1]) {
+                    break;
+                }
+                next += 1;
+            }
+            if nal_start < next && (au[nal_start] & 0x1F) == 6 {
+                saw_stripped_sei = true;
+            } else {
+                no_sei_au.extend_from_slice(&au[i..next]);
+            }
+            i = next;
+        }
+        assert!(
+            saw_stripped_sei && !no_sei_au.is_empty(),
+            "baseline fixture must strip x264 SEI so no-SEI fast path is exercised"
+        );
+        // Confirm zero type-6 SEI NALs remain in `no_sei_au`.
+        let mut check = 0usize;
+        while check + 4 < no_sei_au.len() {
+            if no_sei_au[check..].starts_with(&[0, 0, 0, 1]) {
+                assert_ne!(no_sei_au[check + 4] & 0x1F, 6, "no SEI NAL may remain");
+                check += 4;
+            } else if no_sei_au[check..].starts_with(&[0, 0, 1]) {
+                assert_ne!(no_sei_au[check + 3] & 0x1F, 6, "no SEI NAL may remain");
+                check += 3;
+            } else {
+                check += 1;
+            }
+        }
+
+        let mut parser = H264Parser::default();
+        let plain = parser
+            .parse_access_unit(&no_sei_au)
+            .expect("SEI-free H.264 AU parses");
+        assert_eq!(plain.sei, hdr::sei_metadata(Codec::H264, &no_sei_au));
+        assert!(plain.sei.hdr10_plus_peak.is_none());
+
+        // Prepend a type-6 SEI NAL carrying an HDR10+ T.35 payload (MaxSCL = 1000 nits) and
+        // confirm the gated parse extracts the exact same metadata as the unconditional scan.
+        let t35_payload = [
+            0xB5, // itu_t_t35_country_code (US)
+            0x00, 0x3C, // provider code (Samsung / HDR10+)
+            0x00, 0x01, // provider oriented code
+            0x04, // application_identifier (4 = HDR10+)
+            0x00, // application_version (0)
+            0x40, // num_windows=1 (2b=01), targeted_system_display_max_luminance=0 (27b)
+            0x00, 0x00, 0x00, // ...
+            0x00, // targeted_max_lum low + targeted_actual_peak_flag=0
+            0x27, 0x10, 0x00, // maxscl[0]=10000 (1000.0 nits, 17b: 00010_01110001_0000)
+            0x00, 0x00, 0x00, // maxscl[1]=0
+            0x00, 0x00, 0x00, // maxscl[2]=0
+            0x00, 0x00, 0x00, // average_maxrgb + num_distributions=0
+            0x80, // trailing bits
+        ];
+        let mut with_sei = Vec::with_capacity(no_sei_au.len() + 64);
+        with_sei.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x06, 0x04, t35_payload.len() as u8]);
+        with_sei.extend_from_slice(&t35_payload);
+        with_sei.push(0x80);
+        with_sei.extend_from_slice(&no_sei_au);
+
+        let expected = hdr::sei_metadata(Codec::H264, &with_sei);
+        assert!(
+            expected.hdr10_plus_peak.is_some(),
+            "synthetic HDR10+ SEI fixture must parse"
+        );
+        let parsed = parser
+            .parse_access_unit(&with_sei)
+            .expect("H.264 AU with SEI parses");
+        assert_eq!(parsed.sei, expected);
     }
 }

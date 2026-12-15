@@ -1053,6 +1053,7 @@ fn dpb_create_flags_for(probed: vk::ImageCreateFlags) -> vk::ImageCreateFlags {
 /// order. A retained DST lease (see `Session::retained_dst`) is reachable
 /// exactly while its DPB image appears here: `show_existing_frame`
 /// resolves through a slot, never through a bare DPB index. Pure.
+#[cfg(test)]
 fn slot_dpb_names(mirror: &Av1SlotMirror) -> Vec<usize> {
     let mut names: Vec<usize> = Vec::new();
     for slot in 0..8 {
@@ -1070,12 +1071,23 @@ fn slot_dpb_names(mirror: &Av1SlotMirror) -> Vec<usize> {
 /// a show-existing picture again, so holding their DST slot out of the
 /// output pool would only starve later decodes into `PipelineFull`).
 /// Pure.
+#[cfg(test)]
 fn retained_dpbs_to_release(named: &[usize], retained: &[usize]) -> Vec<usize> {
     retained
         .iter()
         .copied()
         .filter(|dpb| !named.contains(dpb))
         .collect()
+}
+
+/// Releases any retained DST lease whose DPB index is no longer named by any of the 8 AV1
+/// reference slots, avoiding temporary heap allocations on every decoded frame.
+fn release_unnamed_retained<T>(mirror: &Av1SlotMirror, retained: &mut [Option<T>]) {
+    for (dpb, entry) in retained.iter_mut().enumerate() {
+        if entry.is_some() && !mirror.names_dpb(dpb) {
+            *entry = None;
+        }
+    }
 }
 
 /// Pure per-picture submit gates that need no session: show-existing
@@ -1133,6 +1145,69 @@ fn av1_packed_len(au: &[u8], info: &Av1PictureInfo) -> Option<usize> {
         }
     }
     Some(total)
+}
+
+/// Validates every fallible precondition of [`pack_av1_bitstream`] (AU ranges, tile raster
+/// ordering, offset/size bounds, and staging-buffer capacity) without mutating any session state
+/// or copying bitstream bytes, so malformed pictures fail before `retained_dst[setup_dpb]` is
+/// released.
+pub(super) fn validate_av1_bitstream_pack(
+    au: &[u8],
+    info: &Av1PictureInfo,
+    bitstream_capacity: usize,
+) -> Result<()> {
+    let header_range = info.frame.header_obu_range.clone();
+    let header_bytes = au
+        .get(header_range.clone())
+        .ok_or(VkAv1DecodeError::Overflow)?;
+    let mut out_len = header_bytes.len();
+    if out_len > bitstream_capacity {
+        return Err(VkAv1DecodeError::Overflow);
+    }
+    let embedded = info.tile_groups.len() == 1
+        && info.tile_groups[0].obu_range.start >= header_range.start
+        && info.tile_groups[0].obu_range.end <= header_range.end;
+    let mut expect_index: u32 = 0;
+    for group in &info.tile_groups {
+        let (packed_base, au_base) = if embedded {
+            (0usize, header_range.start)
+        } else {
+            let base = out_len;
+            let group_bytes = au
+                .get(group.obu_range.clone())
+                .ok_or(VkAv1DecodeError::Overflow)?;
+            out_len = out_len
+                .checked_add(group_bytes.len())
+                .ok_or(VkAv1DecodeError::Overflow)?;
+            if out_len > bitstream_capacity {
+                return Err(VkAv1DecodeError::Overflow);
+            }
+            (base, group.obu_range.start)
+        };
+        for tile in &group.tiles {
+            if tile.tile_index != expect_index {
+                return bad("AV1 tile groups are not in raster order \
+                     (tile_offsets would not address tiles sequentially)");
+            }
+            expect_index += 1;
+            let within = tile
+                .range
+                .start
+                .checked_sub(au_base)
+                .ok_or(VkAv1DecodeError::Overflow)?;
+            let offset = packed_base
+                .checked_add(within)
+                .ok_or(VkAv1DecodeError::Overflow)?;
+            let _ = u32::try_from(offset).map_err(|_| VkAv1DecodeError::Overflow)?;
+            let size = tile
+                .range
+                .end
+                .checked_sub(tile.range.start)
+                .ok_or(VkAv1DecodeError::Overflow)?;
+            let _ = u32::try_from(size).map_err(|_| VkAv1DecodeError::Overflow)?;
+        }
+    }
+    Ok(())
 }
 
 fn pack_av1_bitstream(
@@ -2224,29 +2299,14 @@ impl Session {
         // Claim the next ring slot before touching its bitstream buffer (see
         // the H.264 session): poll, and bounded-wait only at ring wrap.
         let ring_slot = self.begin_decode_submit()?;
-        let packed_pic = {
-            // SAFETY: the staging buffer is `self.bitstream_capacity` bytes of host-visible,
-            // coherent memory; `begin_decode_submit` above proved no GPU work reads this slot.
-            let mut mapped = unsafe {
-                MappedSlice::new(
-                    self.ring[ring_slot].bitstream_mapped,
-                    self.bitstream_capacity,
-                )
-            };
-            let pic = pack_av1_bitstream(au, info, &mut mapped)?;
-            mapped.zero_pad(padded);
-            pic
-        };
         if self.mode != OutputMode::Distinct {
             return unsupported(
                 "coincident DPB output cannot be leased; distinct output images are required",
             );
         }
-        // References resolve against the mirror as it stands before this
-        // picture's refresh; allocation likewise (both read-only here). The
-        // plan is the single allocation authority: the setup slot submitted
-        // below is built from `plan.setup_dpb`, and the refresh is applied
-        // with the index read back from that submitted slot.
+        // Validate references and reserve an output slot BEFORE packing the
+        // bitstream into staging memory so `PipelineFull` / `MissingReference`
+        // returns never waste a memcpy/zero-pad on retry.
         let plan = plan_av1_setup(&self.slot_mirror, &info.frame)?;
         let ref_names = plan.ref_names;
         let ref_dpbs = &plan.ref_dpbs;
@@ -2258,6 +2318,9 @@ impl Session {
                 self.active_reference_pictures
             ));
         }
+        // Validate tile ordering and all packing bounds BEFORE releasing any prior retained output
+        // slot, so a malformed picture cannot break the retained-output invariant on a tight DPB.
+        validate_av1_bitstream_pack(au, info, self.bitstream_capacity)?;
         let setup_dpb = plan.setup_dpb;
         // If `retained_dst[setup_dpb]` is uniquely held by this session, release it BEFORE
         // `output_pool.take()` so overwriting `setup_dpb` immediately returns its DST slot
@@ -2276,6 +2339,19 @@ impl Session {
             self.generation,
             Arc::clone(&self.output_pool),
         ));
+        let packed_pic = {
+            // SAFETY: the staging buffer is `self.bitstream_capacity` bytes of host-visible,
+            // coherent memory; `begin_decode_submit` above proved no GPU work reads this slot.
+            let mut mapped = unsafe {
+                MappedSlice::new(
+                    self.ring[ring_slot].bitstream_mapped,
+                    self.bitstream_capacity,
+                )
+            };
+            let pic = pack_av1_bitstream(au, info, &mut mapped)?;
+            mapped.zero_pad(padded);
+            pic
+        };
         // Reference infos, one per distinct DPB image, in name order, each
         // from the reference picture's tracked entry — including its whole
         // stored sign-bias mask (see `build_reference_info`).
@@ -2446,18 +2522,7 @@ impl Session {
         {
             *retained = Some(Arc::clone(&lease));
         }
-        let named = slot_dpb_names(&self.slot_mirror);
-        let retained_indices: Vec<usize> = self
-            .retained_dst
-            .iter()
-            .enumerate()
-            .filter_map(|(dpb, retained)| retained.is_some().then_some(dpb))
-            .collect();
-        for dpb in retained_dpbs_to_release(&named, &retained_indices) {
-            if let Some(retained) = self.retained_dst.get_mut(dpb) {
-                *retained = None;
-            }
-        }
+        release_unnamed_retained(&self.slot_mirror, &mut self.retained_dst);
         self.display = (info.frame.render_width, info.frame.render_height);
         Ok(DecodedPicture {
             slot: submitted_setup_dpb,
@@ -2515,18 +2580,7 @@ impl Session {
             .slot_mirror
             .apply_show_existing_keyframe(info.frame.frame_to_show_map_idx as usize)
         {
-            let named = slot_dpb_names(&self.slot_mirror);
-            let retained_indices: Vec<usize> = self
-                .retained_dst
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, retained)| retained.is_some().then_some(idx))
-                .collect();
-            for stale_dpb in retained_dpbs_to_release(&named, &retained_indices) {
-                if let Some(retained) = self.retained_dst.get_mut(stale_dpb) {
-                    *retained = None;
-                }
-            }
+            release_unnamed_retained(&self.slot_mirror, &mut self.retained_dst);
         }
         if info.frame.render_width > 0 && info.frame.render_height > 0 {
             self.display = (info.frame.render_width, info.frame.render_height);

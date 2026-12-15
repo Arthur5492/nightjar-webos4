@@ -3004,6 +3004,25 @@ impl Session {
         // Claim the next ring slot before touching its bitstream buffer (see
         // the H.264 session): poll, and bounded-wait only at ring wrap.
         let ring_slot = self.begin_decode_submit()?;
+        if self.mode != OutputMode::Distinct {
+            return unsupported(
+                "coincident DPB output cannot be leased; distinct output images are required",
+            );
+        }
+        // Take a free output slot before bitstream packing and POC table
+        // mutation (see `vk_decode::Session::decode_picture`): any error below
+        // drops the lease, returning the slot to the pool without repacking.
+        let Some(output_slot) = self.output_pool.take() else {
+            return Err(VkHevcDecodeError::PipelineFull);
+        };
+        let lease = Arc::new(OutputLease::new(
+            Arc::clone(&output_slot),
+            self.signalled + 1,
+            self.queue_family,
+            self.output_format,
+            self.generation,
+            Arc::clone(&self.output_pool),
+        ));
         let slice_offsets = {
             // SAFETY: the staging buffer is `self.bitstream_capacity` bytes of host-visible,
             // coherent memory; `begin_decode_submit` above proved no GPU work reads this slot.
@@ -3017,25 +3036,6 @@ impl Session {
             mapped.zero_pad(padded);
             offsets
         };
-        if self.mode != OutputMode::Distinct {
-            return unsupported(
-                "coincident DPB output cannot be leased; distinct output images are required",
-            );
-        }
-        // Take a free output slot before the POC table mutates (see
-        // `vk_decode::Session::decode_picture`): any error below drops the lease,
-        // which returns the slot to the pool.
-        let Some(output_slot) = self.output_pool.take() else {
-            return Err(VkHevcDecodeError::PipelineFull);
-        };
-        let lease = Arc::new(OutputLease::new(
-            Arc::clone(&output_slot),
-            self.signalled + 1,
-            self.queue_family,
-            self.output_format,
-            self.generation,
-            Arc::clone(&self.output_pool),
-        ));
         let slot_index = self.poc_dpb.apply(info, &refs)?;
         self.submit_scratch.clear();
         let SubmitScratch {

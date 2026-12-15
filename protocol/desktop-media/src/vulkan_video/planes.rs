@@ -114,7 +114,25 @@ impl Planes {
         chroma444: bool,
     ) -> Result<Self, String> {
         // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device outliving the planes.
-        unsafe { Self::make(gpu, width, height, ten_bit, chroma444, false) }
+        unsafe { Self::make(gpu, width, height, ten_bit, chroma444, false, true) }
+    }
+
+    /// Lightweight `Planes` for native Vulkan decode sampling (`sample_vk_image`), which samples
+    /// the decoder's leased images directly in place and never copies into intermediate planes:
+    /// skips allocating the unused 4K copy-plane images, GPU textures, and copy slots.
+    ///
+    /// # Safety
+    /// As `new`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub unsafe fn sampled_only(
+        gpu: *mut SDL_GPUDevice,
+        width: u32,
+        height: u32,
+        ten_bit: bool,
+        chroma444: bool,
+    ) -> Result<Self, String> {
+        // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device outliving the planes.
+        unsafe { Self::make(gpu, width, height, ten_bit, chroma444, false, false) }
     }
 
     /// The one image for mapped 4:4:4 VAAPI pictures (`interleaved_444`) of `width` x `height`,
@@ -129,7 +147,7 @@ impl Planes {
         ten_bit: bool,
     ) -> Result<Self, String> {
         // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device outliving the planes.
-        unsafe { Self::make(gpu, width, height, ten_bit, true, true) }
+        unsafe { Self::make(gpu, width, height, ten_bit, true, true, true) }
     }
 
     unsafe fn make(
@@ -139,6 +157,7 @@ impl Planes {
         ten_bit: bool,
         chroma444: bool,
         interleaved: bool,
+        allocate_copy: bool,
     ) -> Result<Self, String> {
         // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device outliving the planes.
         unsafe {
@@ -187,6 +206,9 @@ impl Planes {
                     None,
                 )
                 .map_err(|e| format!("a command pool cannot be created ({e})"))?;
+            if !allocate_copy {
+                return Ok(planes);
+            }
             let buffers = planes
                 .device
                 .allocate_command_buffers(
@@ -374,6 +396,12 @@ impl Planes {
         copied
     }
 
+    /// Whether this presenter allocated GPU copy-plane images and command slots (`false` for
+    /// [`Self::sampled_only`] native Vulkan presenters).
+    pub fn has_copy_planes(&self) -> bool {
+        !self.images.is_empty() && !self.slots.is_empty()
+    }
+
     /// `copy`, untimed.
     unsafe fn copy_picture(
         &mut self,
@@ -382,6 +410,9 @@ impl Planes {
     ) -> Result<(), String> {
         // SAFETY: Caller guarantees `frame` and `renderer` satisfy `copy`'s safety contract.
         unsafe {
+            if self.images.is_empty() || self.slots.is_empty() {
+                return Err("copy planes were not allocated for this sampled-only Vulkan presenter".into());
+            }
             let frames_ref = (*frame).hw_frames_ctx;
             let source = (*frame).data[0].cast::<VkFrame>();
             if frames_ref.is_null() || source.is_null() {

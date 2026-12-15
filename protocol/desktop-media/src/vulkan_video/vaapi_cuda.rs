@@ -28,6 +28,24 @@ use super::imports::SurfaceImports;
 use super::note;
 use super::{Extensions, INTEROP_EXTENSIONS};
 
+/// Typed VA-API to Vulkan mapping error separating a GPU surface decode error
+/// (`VA_STATUS_ERROR_DECODING_ERROR`, which must trigger stream recovery without disabling
+/// mapping) from an import/mapping incompatibility (`Fallback`, which drops the map and
+/// falls back to CPU memory).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaapiMapError {
+    DecodeError(String),
+    Fallback(String),
+}
+
+impl VaapiMapError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::DecodeError(msg) | Self::Fallback(msg) => msg,
+        }
+    }
+}
+
 /// VAAPI pictures mapped into Vulkan images of the renderer's device, for the presenter's GPU copy
 /// (`Planes::copy`) instead of the trip through memory. A two-plane (NV12, P010) surface's
 /// DMA-BUFs are imported once, on its first picture, and kept for the surface's later pictures
@@ -54,6 +72,38 @@ pub struct VaapiMap {
 
 // SAFETY: Owned FFmpeg references, used from the decoder thread only.
 unsafe impl Send for VaapiMap {}
+
+/// Syncs a VA-API surface using libva's typed sync helper so `VA_STATUS_ERROR_DECODING_ERROR`
+/// is surfaced as [`VaapiMapError::DecodeError`] even on the uncached `av_hwframe_map` path.
+#[cfg(target_os = "linux")]
+unsafe fn sync_vaapi_surface_typed(
+    source: *const AVFrame,
+) -> Result<Option<std::time::Instant>, VaapiMapError> {
+    // SAFETY: Caller guarantees `source` is a live `AV_PIX_FMT_VAAPI` frame.
+    unsafe {
+        let frame = &*source;
+        if frame.hw_frames_ctx.is_null() {
+            return Ok(None);
+        }
+        let frames = &*((*frame.hw_frames_ctx).data.cast::<AVHWFramesContext>());
+        if frames.device_ctx.is_null() {
+            return Ok(None);
+        }
+        let device: &AVHWDeviceContext = &*frames.device_ctx;
+        if device.hwctx.is_null() {
+            return Ok(None);
+        }
+        let display = *device.hwctx.cast::<*mut c_void>();
+        let surface = frame.data[3] as usize as std::ffi::c_uint;
+        match crate::dmabuf::sync_surface_typed(display, surface) {
+            Ok(()) => Ok(Some(std::time::Instant::now())),
+            Err(crate::dmabuf::ExportError::DecodeError(msg)) => {
+                Err(VaapiMapError::DecodeError(msg))
+            }
+            Err(crate::dmabuf::ExportError::Export(_)) => Ok(None),
+        }
+    }
+}
 
 impl VaapiMap {
     /// # Safety
@@ -141,15 +191,17 @@ impl VaapiMap {
 
     /// Maps the VAAPI picture `source` into `target`, an empty frame, as a Vulkan picture.
     /// Returns the timestamp right after `vaSyncSurface` completed when the kept-import
-    /// path ran so decode-stage telemetry separates GPU decode wait from Vulkan mapping.
+    /// path ran so decode-stage telemetry separates GPU decode wait from Vulkan mapping, and
+    /// distinguishes `VA_STATUS_ERROR_DECODING_ERROR` (`VaapiMapError::DecodeError`) from a
+    /// Vulkan import/mapping fallback (`VaapiMapError::Fallback`).
     ///
     /// # Safety
     /// `source` must be a live VAAPI frame and `target` an empty one.
-    pub unsafe fn map(
+    pub unsafe fn map_typed(
         &mut self,
         source: *const AVFrame,
         target: *mut AVFrame,
-    ) -> Result<Option<std::time::Instant>, String> {
+    ) -> Result<Option<std::time::Instant>, VaapiMapError> {
         unsafe extern "C" {
             fn av_buffer_ref(reference: *const AVBufferRef) -> *mut AVBufferRef;
         }
@@ -157,18 +209,18 @@ impl VaapiMap {
         unsafe {
             let vaapi_ref = (*source).hw_frames_ctx;
             if vaapi_ref.is_null() {
-                return Err("the VAAPI picture has no frames context".into());
+                return Err(VaapiMapError::Fallback("the VAAPI picture has no frames context".into()));
             }
             let vaapi = &*(*vaapi_ref).data.cast::<AVHWFramesContext>();
             let shape = (vaapi.width, vaapi.height, vaapi.sw_format);
             let interleaved = interleaved_444(shape.2);
             if !mappable(shape.2) && interleaved.is_none() {
-                return Err(format!(
+                return Err(VaapiMapError::Fallback(format!(
                     "VAAPI pictures of format {} are neither two planes nor one 4:4:4 plane the presenter copies",
                     shape.2
-                ));
+                )));
             }
-            self.ensure_frames(vaapi, shape, interleaved)?;
+            self.ensure_frames(vaapi, shape, interleaved).map_err(VaapiMapError::Fallback)?;
             // Whether the surface's kept import served the picture, when one of ours mapped it.
             #[allow(unused_mut)]
             let mut cached = None;
@@ -182,40 +234,57 @@ impl VaapiMap {
                         cached = Some(hit);
                         synced_at = Some(synced);
                     }
-                    Err(why) => {
+                    Err(VaapiMapError::DecodeError(why)) => {
+                        // GPU decode reported a damaged surface (`VA_STATUS_ERROR_DECODING_ERROR`):
+                        // keep `self.imports` intact and surface the decode error so the caller
+                        // suppresses publication and triggers recovery instead of falling back.
+                        return Err(VaapiMapError::DecodeError(why));
+                    }
+                    Err(VaapiMapError::Fallback(why)) => {
                         // `target` is empty again; drop custom `lock_frame`/`unlock_frame` hooks and
                         // recreate `self.frames` with FFmpeg's defaults before fallback mapping.
                         note(&format!("VAAPI pictures are imported into Vulkan anew for every picture from now on: {why}"));
                         self.imports = None;
                         av_buffer_unref(&mut self.frames);
                         self.shape = (0, 0, AV_PIX_FMT_NONE);
-                        self.ensure_frames(vaapi, shape, interleaved)?;
+                        self.ensure_frames(vaapi, shape, interleaved).map_err(VaapiMapError::Fallback)?;
                     }
                 }
             }
             if cached.is_none() {
+                // Preserve typed `VA_STATUS_ERROR_DECODING_ERROR` detection even when per-surface
+                // DMA-BUF caching is disabled (`NIGHTJAR_DMABUF_CACHE=0` or unavailable), so a
+                // damaged GPU decode requests recovery instead of permanently disabling Vulkan map.
+                #[cfg(target_os = "linux")]
+                if let Some(synced) = sync_vaapi_surface_typed(source)? {
+                    synced_at = Some(synced);
+                }
                 (*target).format = AV_PIX_FMT_VULKAN;
                 (*target).hw_frames_ctx = av_buffer_ref(self.frames);
                 if (*target).hw_frames_ctx.is_null() {
-                    return Err("FFmpeg cannot reference the Vulkan frames context".into());
+                    return Err(VaapiMapError::Fallback("FFmpeg cannot reference the Vulkan frames context".into()));
                 }
                 if interleaved.is_some() {
                     if let Err(why) = map_interleaved(target, source) {
                         av_frame_unref(target);
-                        return Err(why);
+                        return Err(VaapiMapError::Fallback(why));
                     }
                 } else {
                     let status = av_hwframe_map(target, source, AV_HWFRAME_MAP_READ as c_int);
                     if status < 0 {
                         av_frame_unref(target);
-                        return Err(format!("FFmpeg cannot map the VAAPI picture into a Vulkan image (error {status}); the driver may refuse its DRM format modifier"));
+                        return Err(VaapiMapError::Fallback(format!(
+                            "FFmpeg cannot map the VAAPI picture into a Vulkan image (error {status}); the driver may refuse its DRM format modifier"
+                        )));
                     }
                 }
             }
             let status = av_frame_copy_props(target, source);
             if status < 0 {
                 av_frame_unref(target);
-                return Err(format!("the mapped picture cannot take the VAAPI picture's properties (error {status})"));
+                return Err(VaapiMapError::Fallback(format!(
+                    "the mapped picture cannot take the VAAPI picture's properties (error {status})"
+                )));
             }
             let hit = cached == Some(true);
             self.pictures.0 += 1;
@@ -228,6 +297,20 @@ impl VaapiMap {
             }
             Ok(synced_at)
         }
+    }
+
+    /// Maps the VAAPI picture `source` into `target`, flattening errors to a message string.
+    ///
+    /// # Safety
+    /// As [`Self::map_typed`].
+    #[allow(dead_code)]
+    pub unsafe fn map(
+        &mut self,
+        source: *const AVFrame,
+        target: *mut AVFrame,
+    ) -> Result<Option<std::time::Instant>, String> {
+        // SAFETY: Caller upholds the `map_typed` safety contract.
+        unsafe { self.map_typed(source, target).map_err(VaapiMapError::into_message) }
     }
 }
 

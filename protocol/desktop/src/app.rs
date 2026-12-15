@@ -714,7 +714,11 @@ pub(crate) fn stream_sleep(duration: Duration, pad_wait: Option<Duration>) -> St
         };
         StreamSleep::EventTimeoutMs(ms)
     } else {
-        StreamSleep::DelayNs((duration.as_nanos() as u64).max(1_000))
+        let tail = match pad_wait {
+            Some(pad) => duration.min(pad),
+            None => duration,
+        };
+        StreamSleep::DelayNs((tail.as_nanos() as u64).max(1_000))
     }
 }
 
@@ -994,7 +998,9 @@ impl App {
                             }
                             StreamSleep::DelayNs(ns) => {
                                 SDL_DelayNS(ns);
-                                break;
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
                             }
                         }
                     }

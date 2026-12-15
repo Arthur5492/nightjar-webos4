@@ -81,6 +81,10 @@ pub struct PlanesPass {
     sampled_states: std::collections::HashMap<usize, (*mut SDL_GPURenderState, [*mut SDL_GPUTexture; 3])>,
     /// The state of the picture sampled last, which the next draw uses; null: the planes' copies.
     sampled_active: *mut SDL_GPURenderState,
+    /// Last fragment uniforms uploaded per live `SDL_GPURenderState` (keyed by pointer, bitwise
+    /// equality) so unchanged frames skip SDL's per-call uniform allocation/copy. Cleared whenever
+    /// any render state is destroyed or recreated.
+    last_uniforms: std::collections::HashMap<usize, direct::UniformsBits>,
     /// Frame Warp's HUD mask (`hudMask`, the fourth sampler slot), `MASK_ROW_BYTES` by
     /// `MASK_ROWS` R8 texels, made with the first mask a draw shifts with (`upload_mask`);
     /// null until then, the luma plane standing in.
@@ -279,6 +283,18 @@ impl PlanesPass {
         }
     }
 
+    /// The pass for native Vulkan video pictures sampled directly in place (`draw_sampled_textures`):
+    /// allocates only the shared shader/sampler without binding copy-plane textures or a copy render
+    /// state, saving the unused 4K copy-plane allocation.
+    ///
+    /// # Safety
+    /// `renderer` must be the live SDL GPU renderer of the calling thread.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub unsafe fn for_vulkan_sampled(renderer: *mut SDL_Renderer) -> Result<Self, String> {
+        // SAFETY: Caller guarantees `renderer` is live on the calling thread.
+        unsafe { Self::shader_only(renderer, [(0, 0); 3], 1) }
+    }
+
     /// Draws the textures a `for_vulkan` pass was made with, converted, over all of `target`
     /// (null: nothing yet, `draw_direct` draws them later).
     ///
@@ -310,6 +326,7 @@ impl PlanesPass {
     pub unsafe fn clear_sampled_states(&mut self) {
         self.sampled_active = ptr::null_mut();
         for (_, (state, _)) in self.sampled_states.drain() {
+            self.last_uniforms.remove(&(state as usize));
             // SAFETY: Caller guarantees GPU is idle and `state` was created on `self.renderer`.
             unsafe { SDL_DestroyGPURenderState(state) };
         }
@@ -375,6 +392,7 @@ impl PlanesPass {
             renderer, device, shader: ptr::null_mut(), sampler: ptr::null_mut(), textures: [ptr::null_mut(); 3],
             transfer: ptr::null_mut(), state: ptr::null_mut(), bound: [ptr::null_mut(); 3], sizes, sample_bytes, semi_planar: false,
             wrapped: None, handover: Handover::default(), sampled_states: Default::default(), sampled_active: ptr::null_mut(),
+            last_uniforms: Default::default(),
             mask: ptr::null_mut(), mask_made: None, mask_failed: false, decode_watchdog: DecodeWatchdog::default(),
         };
         // SAFETY: `device` is the live GPU device of `renderer` on the calling thread.
@@ -398,8 +416,13 @@ impl PlanesPass {
 
     /// The render state drawing `textures` in the shader's three plane slots.
     unsafe fn bind(&mut self, renderer: *mut SDL_Renderer, textures: [*mut SDL_GPUTexture; 3]) -> Result<(), String> {
+        let old = self.state;
         // SAFETY: Caller guarantees `renderer` and `textures` are live on the calling thread.
         self.state = unsafe { self.make_state(renderer, textures) }?;
+        if !old.is_null() {
+            self.last_uniforms.remove(&(old as usize));
+        }
+        self.last_uniforms.remove(&(self.state as usize));
         self.bound = textures;
         Ok(())
     }
@@ -409,6 +432,10 @@ impl PlanesPass {
     /// it lets the state go.
     unsafe fn rebind_mask(&mut self) -> Result<(), String> {
         let renderer = self.renderer;
+        // Clear the uniform cache BEFORE destroying/replacing any render state so a partial
+        // failure (after earlier states were destroyed and recycled by SDL) can never inherit a
+        // stale cache hit on a replacement state.
+        self.last_uniforms.clear();
         // SAFETY: `renderer` and its render states are live on the calling thread.
         unsafe {
             if !self.state.is_null() {
@@ -654,6 +681,7 @@ impl PlanesPass {
             self.decode_watchdog.clear();
             let Some(Wrapped { planes, sets, states }) = self.wrapped.take() else { return };
             for state in states.into_iter().filter(|state| !state.is_null()) {
+                self.last_uniforms.remove(&(state as usize));
                 SDL_DestroyGPURenderState(state);
             }
             for texture in sets.into_iter().flatten().filter(|texture| !texture.is_null()) {

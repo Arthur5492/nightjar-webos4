@@ -354,9 +354,7 @@ impl V4l2Direct {
             let ready = session::now_us();
             let counters = &self.shared.counters;
             counters.decoded.fetch_add(1, Ordering::Relaxed);
-            counters
-                .decode_us_total
-                .fetch_add(ready.saturating_sub(pending.input_us), Ordering::Relaxed);
+            counters.record_decode_us(ready.saturating_sub(pending.input_us));
             record_decode_window(&self.shared, pending.enqueue_us, pending.input_us, ready);
             self.stall_since_us = None;
             decoded_any = true;

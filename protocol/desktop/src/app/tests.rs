@@ -51,8 +51,10 @@ fn passive_controller_events_use_the_time_left_before_the_next_picture() {
 
 #[test]
 fn stream_sleep_avoids_busy_spin() {
-    // Sub-1.5 ms pacing tail uses kernel timer SDL_DelayNS, never SDL_DelayPrecise.
+    // Sub-1.5 ms pacing tail uses kernel timer SDL_DelayNS, clamped to an earlier pad_wait deadline.
     assert_eq!(stream_sleep(Duration::from_micros(800), None), StreamSleep::DelayNs(800_000));
+    assert_eq!(stream_sleep(Duration::from_micros(1_200), Some(Duration::from_micros(400))), StreamSleep::DelayNs(400_000));
+    assert_eq!(stream_sleep(Duration::from_micros(1_200), Some(Duration::from_micros(2_000))), StreamSleep::DelayNs(1_200_000));
     assert_eq!(stream_sleep(Duration::from_nanos(200), None), StreamSleep::DelayNs(1_000), "positive sub-us clamped to 1 us");
     // Longer waits use SDL_WaitEventTimeout, waking 1 ms early for frames or at exact pad cadence.
     assert_eq!(stream_sleep(Duration::from_millis(8), None), StreamSleep::EventTimeoutMs(7));

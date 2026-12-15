@@ -612,7 +612,7 @@ impl Decoder {
             let ready_us = session::now_us();
             let counters = &self.shared.counters;
             counters.decoded.fetch_add(1, Ordering::Relaxed);
-            counters.decode_us_total.fetch_add(ready_us - start, Ordering::Relaxed);
+            counters.record_decode_us(ready_us - start);
             let mut timing = lock(&self.shared.decode_window);
             timing.samples += 1;
             timing.queue_us += start.saturating_sub(frame.enqueue_time_us);
@@ -784,7 +784,7 @@ impl Decoder {
                 let own = take_in_flight(in_flight, (pts >> 32) as u32).unwrap_or(sent);
                 let counters = &shared.counters;
                 counters.decoded.fetch_add(1, Ordering::Relaxed);
-                counters.decode_us_total.fetch_add(ready.saturating_sub(own.input_us), Ordering::Relaxed);
+                counters.record_decode_us(ready.saturating_sub(own.input_us));
                 let mut timing = lock(&shared.decode_window);
                 if timing.samples == 0 { timing.first_us = ready; }
                 timing.last_us = ready;

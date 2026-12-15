@@ -29,7 +29,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
-use nightjar_core::input::queue::FAST_MOUSE_FLOOR;
+use nightjar_core::input::queue::{InputQueue, FAST_MOUSE_FLOOR};
 use nightjar_core::session::InputHandle;
 use sdl3_sys::everything::*;
 
@@ -132,6 +132,23 @@ fn poller_sleep_ns(now_us: u64, last_pad_us: u64) -> u64 {
     }
 }
 
+/// Minimum sleep (ns) when clamping the controller poller for an imminent controller-mouse tick,
+/// preventing busy-spins while preserving 250 Hz tick phase during blocking presents.
+const MOUSE_TICK_SLEEP_FLOOR_NS: u64 = 250_000;
+
+/// Sleep duration (ns) for the controller poller thread, clamped to the next due 250 Hz
+/// controller-mouse tick when lent controller mouse emulation is active.
+fn poller_sleep_ns_with_mouse(now_us: u64, last_pad_us: u64, mouse_next: Option<std::time::Duration>) -> u64 {
+    let base = poller_sleep_ns(now_us, last_pad_us);
+    match mouse_next {
+        Some(next) => {
+            let clamped = next.as_nanos().min(u64::MAX as u128) as u64;
+            base.min(clamped.max(MOUSE_TICK_SLEEP_FLOOR_NS))
+        }
+        None => base,
+    }
+}
+
 /// The mouse speed setting as a factor.
 pub fn speed_factor(mouse_speed: u32) -> f32 {
     mouse_speed.clamp(25, 400) as f32 / 100.0
@@ -188,9 +205,10 @@ struct SentDown { keys: HashSet<u16>, buttons: HashSet<u8> }
 /// The main loop's controllers on loan.
 struct Lent(Gamepads);
 
-// SAFETY: another thread only calls `Gamepads::handle` on them (event fields, controller state and
-// the input queue, no SDL call through the controllers' handles), under `Frozen`'s lock, while the
-// main loop waits in the present without them.
+// SAFETY: another thread only calls `Gamepads::handle`, `Gamepads::mouse_active`,
+// `Gamepads::mouse_next_tick_in`, and `Gamepads::update_mouse_at` on them (event fields,
+// controller state, pure Rust mouse emulation, and the input queue; no SDL calls through
+// controller handles), under `Frozen`'s lock, while the main loop waits in the present without them.
 unsafe impl Send for Lent {}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -388,17 +406,22 @@ unsafe fn route(shared: &Shared, event: &mut SDL_Event) -> bool {
                 if lock(&shared.pad_activity).is_active(event) {
                     shared.last_pad_activity_us.store(nightjar_core::session::now_us(), Ordering::Relaxed);
                 }
-                let view: &SDL_Event = event;
                 let applied = shared.direct(|rules, frozen| {
                     let Lent(pads) = frozen.pads.as_mut().filter(|_| direct_pad(Some(rules), held))?;
-                    Some(shared.input.input(|q| pads.handle(view, q)))
+                    let action = shared.input.input(|q| pads.handle(&*event, q));
+                    if let Some(action) = action {
+                        // Publish `queued_pads` BEFORE releasing `Frozen` so the controller poller
+                        // thread cannot observe post-action state before `held` reflects it.
+                        mark(event, acted_mark(action), Some(&shared.queued_pads));
+                    }
+                    Some(action)
                 });
                 match applied {
                     Some(None) => {
                         shared.sent_input.fetch_add(1, Ordering::Relaxed);
                         return false;
                     }
-                    Some(Some(action)) => mark(event, acted_mark(action), Some(&shared.queued_pads)),
+                    Some(Some(_)) => {}
                     None => mark(event, QUEUED_PAD, Some(&shared.queued_pads)),
                 }
             }
@@ -688,12 +711,12 @@ struct Poller {
 }
 
 impl Poller {
-    fn start(last_pad_us: Arc<AtomicU64>) -> Option<Self> {
+    fn start(direct_shared: Arc<Shared>) -> Option<Self> {
         let state = Arc::new((Mutex::new(PollState::default()), Condvar::new()));
         let barrier = global_poll_barrier().clone();
         let shared = state.clone();
         let shared_barrier = barrier.clone();
-        match std::thread::Builder::new().name("nightjar-controllers".into()).spawn(move || poll_controllers(&shared, &last_pad_us, &shared_barrier)) {
+        match std::thread::Builder::new().name("nightjar-controllers".into()).spawn(move || poll_controllers(&shared, &direct_shared, &shared_barrier)) {
             Ok(thread) => Some(Self { state, barrier, thread: Some(thread) }),
             Err(e) => {
                 eprintln!("nightjar: controllers wait for the main loop: no thread to read them ({e})");
@@ -724,11 +747,73 @@ impl Drop for Poller {
     }
 }
 
+/// Advances lent controller-emulated mouse ticks under `frozen` (non-blocking `try_lock`) when
+/// `read_held() == (0, 0)` and `rules.pads` is active. Rechecks `read_held()` after acquiring
+/// `frozen` AND again inside `with_input` (after acquiring the potentially blocking input queue
+/// lock) immediately before advancing mouse state so focus barriers, queued keys, or controller
+/// actions published concurrently cannot be overtaken. Returns the remaining delay until the next
+/// 250 Hz tick when controller mouse emulation is active and eligible to send directly, or `None`.
+fn tick_frozen_controller_mouse(
+    frozen: &Mutex<Frozen>,
+    read_held: impl Fn() -> (u32, u32),
+    now: std::time::Instant,
+    with_input: impl FnOnce(&mut dyn FnMut(&mut InputQueue)),
+) -> Option<std::time::Duration> {
+    if read_held() != (0, 0) {
+        return None;
+    }
+    let mut guard = frozen.try_lock().ok()?;
+    let rules = guard.rules?;
+    if !direct_pad(Some(rules), read_held()) {
+        return None;
+    }
+    let Lent(pads) = guard.pads.as_mut()?;
+    if !pads.mouse_active() {
+        return None;
+    }
+    if pads.mouse_next_tick_in(now) == Some(std::time::Duration::ZERO) {
+        if !direct_pad(Some(rules), read_held()) {
+            return None;
+        }
+        let mut ticked = false;
+        with_input(&mut |q| {
+            // Recheck after acquiring the input queue lock so a focus barrier or queued key that
+            // arrived while waiting on the lock cannot be overtaken by a direct mouse tick.
+            if !direct_pad(Some(rules), read_held()) {
+                return;
+            }
+            pads.update_mouse_at(now, q);
+            ticked = true;
+        });
+        ticked.then(|| pads.mouse_next_tick_in(now)).flatten()
+    } else {
+        pads.mouse_next_tick_in(now)
+    }
+}
+
+/// Advances lent controller-emulated mouse ticks from the controller poller thread while the main
+/// loop blocks inside `present`. Returns the remaining delay until the next 250 Hz tick when
+/// controller mouse emulation is active and eligible to send directly, or `None` otherwise.
+fn tick_lent_controller_mouse(shared: &Shared, now: std::time::Instant) -> Option<std::time::Duration> {
+    let read_held = || {
+        (
+            shared.ordered.load(Ordering::Acquire),
+            shared
+                .queued
+                .load(Ordering::Acquire)
+                .saturating_add(shared.queued_pads.load(Ordering::Acquire)),
+        )
+    };
+    tick_frozen_controller_mouse(&shared.frozen, read_held, now, |run| {
+        shared.input.input(|q| run(q));
+    })
+}
+
 fn poll_loop(
     state: &(Mutex<PollState>, Condvar),
     last_pad_us: &AtomicU64,
     barrier: &PollBarrier,
-    mut update: impl FnMut(),
+    mut update: impl FnMut() -> Option<std::time::Duration>,
     mut sleep: impl FnMut(u64),
 ) {
     let (state, wake) = state;
@@ -743,8 +828,12 @@ fn poll_loop(
             }
         }
         let sleep_ns = if let Some(_in_update) = barrier.try_enter_update() {
-            update();
-            poller_sleep_ns(nightjar_core::session::now_us(), last_pad_us.load(Ordering::Relaxed))
+            let mouse_next = update();
+            poller_sleep_ns_with_mouse(
+                nightjar_core::session::now_us(),
+                last_pad_us.load(Ordering::Relaxed),
+                mouse_next,
+            )
         } else {
             POLL_IDLE_NS
         };
@@ -752,7 +841,7 @@ fn poll_loop(
     }
 }
 
-fn poll_controllers(state: &(Mutex<PollState>, Condvar), last_pad_us: &AtomicU64, barrier: &PollBarrier) {
+fn poll_controllers(state: &(Mutex<PollState>, Condvar), shared: &Shared, barrier: &PollBarrier) {
     // SAFETY: sets this thread's priority.
     if !unsafe { SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH) } {
         let sdl = crate::sdl::error();
@@ -770,12 +859,16 @@ fn poll_controllers(state: &(Mutex<PollState>, Condvar), last_pad_us: &AtomicU64
     }
     poll_loop(
         state,
-        last_pad_us,
+        &shared.last_pad_activity_us,
         barrier,
         // SAFETY: SDL updates joysticks from any thread; their events go through the filter here.
         // `PollBarrier` guarantees the main thread is not tearing down or re-initializing
-        // `SDL_INIT_GAMEPAD` concurrently.
-        || unsafe { SDL_UpdateJoysticks() },
+        // `SDL_INIT_GAMEPAD` concurrently. Afterward, any due 250 Hz controller-mouse tick runs on
+        // the lent `Gamepads` so blocking presents never stall stick-driven cursor motion.
+        || {
+            unsafe { SDL_UpdateJoysticks() };
+            tick_lent_controller_mouse(shared, std::time::Instant::now())
+        },
         // SAFETY: plain high-resolution timer sleep (no CPU busy-spin).
         |sleep_ns| unsafe { SDL_DelayNS(sleep_ns) },
     );
@@ -852,7 +945,7 @@ impl DirectMotion {
             eprintln!("nightjar: mouse motion through the main loop (NIGHTJAR_DIRECT_MOTION=0)");
         }
         if direct_input {
-            poller = Poller::start(shared.last_pad_activity_us.clone());
+            poller = Poller::start(shared.clone());
         } else if installed {
             eprintln!("nightjar: keys, clicks and controllers through the main loop (NIGHTJAR_DIRECT_INPUT=0)");
         }

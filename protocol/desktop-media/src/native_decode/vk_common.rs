@@ -9,7 +9,7 @@
 
 use std::ffi::CStr;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
@@ -436,6 +436,56 @@ pub(super) struct QueueSubmitCtx<'a> {
     pub(super) fence_in_flight: &'a AtomicBool,
 }
 
+/// Wait threshold (µs) counted as a contention stall on SDL's shared Vulkan queue mutex.
+const QUEUE_LOCK_STALL_US: u64 = 250;
+
+struct QueueLockStats {
+    submits: AtomicU64,
+    stalls: AtomicU64,
+    total_wait_us: AtomicU64,
+    max_wait_us: AtomicU64,
+}
+
+impl QueueLockStats {
+    const fn new() -> Self {
+        Self {
+            submits: AtomicU64::new(0),
+            stalls: AtomicU64::new(0),
+            total_wait_us: AtomicU64::new(0),
+            max_wait_us: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, wait_us: u64) {
+        self.submits.fetch_add(1, Ordering::Relaxed);
+        self.total_wait_us.fetch_add(wait_us, Ordering::Relaxed);
+        if wait_us >= QUEUE_LOCK_STALL_US {
+            self.stalls.fetch_add(1, Ordering::Relaxed);
+        }
+        self.max_wait_us.fetch_max(wait_us, Ordering::Relaxed);
+    }
+
+    fn log_and_reset(&self) {
+        let submits = self.submits.swap(0, Ordering::Relaxed);
+        let stalls = self.stalls.swap(0, Ordering::Relaxed);
+        let total_us = self.total_wait_us.swap(0, Ordering::Relaxed);
+        let max_us = self.max_wait_us.swap(0, Ordering::Relaxed);
+        if submits >= 30 || stalls > 0 {
+            let avg_ms = if submits > 0 {
+                (total_us as f64 / submits as f64) / 1000.0
+            } else {
+                0.0
+            };
+            eprintln!(
+                "nightjar: native Vulkan decode queue lock: {submits} submits, avg {avg_ms:.3} ms, max {:.3} ms ({stalls} waits >= 0.25 ms)",
+                max_us as f64 / 1000.0
+            );
+        }
+    }
+}
+
+static QUEUE_LOCK_STATS: QueueLockStats = QueueLockStats::new();
+
 impl QueueSubmitCtx<'_> {
     /// Submits on `queue` of this session's device, taking the shared device's
     /// queue lock around the submit when there is one: on a shared (the
@@ -462,7 +512,9 @@ impl QueueSubmitCtx<'_> {
                 self.device.queue_submit2(queue, submits, fence)?;
             } else {
                 let lock = self.queue_lock.cast::<sdl3_sys::everything::SDL_Mutex>();
+                let wait_start = std::time::Instant::now();
                 sdl3_sys::everything::SDL_LockMutex(lock);
+                QUEUE_LOCK_STATS.record(wait_start.elapsed().as_micros() as u64);
                 let submitted = self.device.queue_submit2(queue, submits, fence);
                 sdl3_sys::everything::SDL_UnlockMutex(lock);
                 submitted?;
@@ -1249,11 +1301,10 @@ pub(super) fn poll_ring(
     statuses: &mut Vec<bool>,
 ) -> Result<u64> {
     statuses.clear();
-    let slots = tracker.outstanding_slots();
-    if slots.is_empty() {
+    if tracker.outstanding_len() == 0 {
         return Ok(tracker.confirmed());
     }
-    for slot in slots {
+    for slot in tracker.outstanding_slots_iter() {
         // SAFETY: `ring[slot].fence` is a live fence owned by `device`.
         statuses.push(unsafe { device.get_fence_status(ring[slot].fence) }?);
     }
@@ -2131,6 +2182,7 @@ pub(crate) fn reclaim_deferred_vulkan_device(target: vk::Device) -> bool {
 /// `handles.device` by the dropping session and must be freed at most once;
 /// `handles.quiesced` may be `true` only after GPU completion or device loss.
 pub(super) unsafe fn destroy_session_handles(handles: SessionDropHandles<'_>) {
+    QUEUE_LOCK_STATS.log_and_reset();
     if !handles.quiesced {
         eprintln!(
             "nightjar vk_decode: GPU quiescence did not confirm completion or device loss during Drop; \

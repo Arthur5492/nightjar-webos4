@@ -490,6 +490,7 @@ impl Streaming {
             last_probe: Instant::now(),
             window: Window::default(),
             last_counters: (0, 0, 0, 0, 0, 0, 0),
+            last_decode_samples: 0,
             last_video_bytes: 0,
             last_wire_bytes: 0,
             last_audio_bytes: 0,

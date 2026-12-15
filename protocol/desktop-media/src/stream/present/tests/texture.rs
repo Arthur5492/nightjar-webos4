@@ -1289,6 +1289,22 @@ fn planes_mode_mismatch_detects_vulkan_and_semi_planar_hlg_transitions() {
         Some(PlanesMode::Vulkan),
         PlanesMode::Vulkan
     ));
+    assert!(
+        planes_mode_mismatch(Some(PlanesMode::VulkanSampled), PlanesMode::Vulkan),
+        "native Vulkan sampled-only -> FFmpeg Vulkan must mismatch so copy planes are recreated"
+    );
+    assert!(
+        planes_mode_mismatch(Some(PlanesMode::Vulkan), PlanesMode::VulkanSampled),
+        "FFmpeg Vulkan -> native Vulkan sampled-only must mismatch so sampled-only pass replaces copy pass"
+    );
+    assert!(planes_mode_mismatch(
+        Some(PlanesMode::VulkanSampled),
+        PlanesMode::SemiPlanar
+    ));
+    assert!(!planes_mode_mismatch(
+        Some(PlanesMode::VulkanSampled),
+        PlanesMode::VulkanSampled
+    ));
     assert!(!planes_mode_mismatch(None, PlanesMode::SemiPlanar));
 }
 

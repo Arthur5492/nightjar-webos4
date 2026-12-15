@@ -1,2 +1,2 @@
 ## en
-- Lowest latency skips stale decoded pictures on Android, including with Vulkan. On supported devices, the optional Vulkan front buffer skips the presentation queue for MediaCodec and PyroWave but can cause tearing.
+- **Lowest latency & Vulkan front buffer:** Skips stale decoded frames on Android, with an opt-in Vulkan front buffer for MediaCodec and PyroWave (may tear).

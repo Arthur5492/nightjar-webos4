@@ -107,7 +107,11 @@ pub struct Counters {
     pub decode_errors: AtomicU64,
     /// Pictures dropped because a newer one was ready before they were shown.
     pub replaced: AtomicU64,
-    pub decode_us_total: AtomicU64,
+    /// Cumulative decode duration (µs) and sample count (one per decoded picture on
+    /// FFmpeg/PyroWave/VA-API/V4L2/VideoToolbox, one per submitted AU on native Vulkan/D3D12VA),
+    /// updated and snapshotted together under a single lock so reporting windows never split a
+    /// duration from its sample count across decoder transitions or AV1 multi-picture AUs.
+    decode_totals: Mutex<(u64, u64)>,
     /// The header's processing times (100 us units) of the received frames that carried one, and
     /// how many did: the overlay's Host processing, counted like Artemis does, before any decode.
     pub host_latency_total: AtomicU64,
@@ -139,6 +143,20 @@ pub struct Counters {
 }
 
 impl Counters {
+    /// Accumulates one decode duration (µs) and increments the decode sample count together under
+    /// a single lock so reporting windows always snapshot matching `(total_us, samples)` pairs
+    /// across every decoder path and mid-stream fallback.
+    pub fn record_decode_us(&self, us: u64) {
+        let mut totals = self.decode_totals.lock().unwrap_or_else(|e| e.into_inner());
+        totals.0 = totals.0.saturating_add(us);
+        totals.1 = totals.1.saturating_add(1);
+    }
+
+    /// Returns a consistent `(decode_us_total, decode_samples)` snapshot.
+    pub fn decode_totals(&self) -> (u64, u64) {
+        *self.decode_totals.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Counts one received frame's header processing time; frames without one are not counted.
     pub fn count_host_latency(&self, units: u16) {
         if units != 0 {
@@ -423,5 +441,37 @@ impl Listener for Events {
 
     fn log(&self, message: &str) {
         eprintln!("nightjar: {message}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_totals_never_split_duration_from_sample_count() {
+        const US_PER_SAMPLE: u64 = 1_750;
+        const SAMPLES: u64 = 4_000;
+        let counters = Arc::new(Counters::default());
+        let writer = Arc::clone(&counters);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..SAMPLES {
+                writer.record_decode_us(US_PER_SAMPLE);
+            }
+        });
+        loop {
+            let (total_us, samples) = counters.decode_totals();
+            assert_eq!(
+                total_us,
+                samples * US_PER_SAMPLE,
+                "snapshot must never split a recorded duration from its sample count"
+            );
+            if samples == SAMPLES {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        handle.join().unwrap();
+        assert_eq!(counters.decode_totals(), (SAMPLES * US_PER_SAMPLE, SAMPLES));
     }
 }

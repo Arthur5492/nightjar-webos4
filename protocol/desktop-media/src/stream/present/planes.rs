@@ -614,8 +614,20 @@ impl VideoTexture {
             )
         };
         if planes_mode_mismatch(self.planes_mode, PlanesMode::Vulkan) {
+            // Drop `planes` before `vulkan` so every SDL render state referencing wrapped
+            // textures is destroyed before the sampled-only or previous Vulkan backing goes.
             self.planes = None;
             self.planes_mode = None;
+            self.vulkan = None;
+            self.planes_invalidated = true;
+        }
+        if self.vulkan.as_ref().is_some_and(|planes| !planes.has_copy_planes()) {
+            // Native Vulkan left a sampled-only backing; drop any pass referencing it first and
+            // recreate full copy-capable planes for packed 4:4:4 reconstruction.
+            self.planes = None;
+            self.planes_mode = None;
+            self.packed = None;
+            self.vulkan = None;
             self.planes_invalidated = true;
         }
         if self.vulkan.is_none() {
@@ -749,6 +761,15 @@ impl VideoTexture {
                 if coded.ten_bit { 10 } else { 8 }
             )
         };
+        if self.vulkan.as_ref().is_some_and(|planes| !planes.has_copy_planes()) {
+            // Native Vulkan left a sampled-only backing; drop any pass referencing it first and
+            // recreate full copy-capable planes for packed 4:4:4 reconstruction.
+            self.planes = None;
+            self.planes_mode = None;
+            self.packed = None;
+            self.vulkan = None;
+            self.planes_invalidated = true;
+        }
         if self.vulkan.is_none() {
             let device =
                 crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER);

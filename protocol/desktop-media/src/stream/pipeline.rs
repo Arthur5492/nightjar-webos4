@@ -45,6 +45,8 @@ pub use audio::{
 pub use audio_list::{GuardedList, Lockable};
 pub use ffmpeg::MAC_CPU_INSTEAD;
 pub(super) use ffmpeg::{backends_after, map_to_vulkan};
+#[cfg(all(target_os = "linux", test))]
+pub(super) use vk_direct::shared_device as vk_shared_device;
 pub use shared::{Counters, DecodeWindow, Decoded, Events, GpuDevice, Notice, Shared};
 
 use super::pyrowave::Failure;

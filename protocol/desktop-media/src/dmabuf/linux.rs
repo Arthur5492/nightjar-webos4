@@ -11,6 +11,36 @@ use std::sync::{Arc, OnceLock};
 const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 0x4000_0000;
 const VA_EXPORT_SURFACE_READ_ONLY: u32 = 0x0001;
 const VA_EXPORT_SURFACE_SEPARATE_LAYERS: u32 = 0x0004;
+/// `VA_STATUS_ERROR_DECODING_ERROR` (`va/va.h`): GPU decode reported a damaged surface.
+pub const VA_STATUS_ERROR_DECODING_ERROR: c_int = 0x0000_0017;
+
+/// Typed VA-API sync vs DMA-BUF export failure so callers distinguish a damaged GPU decode
+/// (`DecodeError`, which must suppress publication and trigger recovery without disabling
+/// zero-copy) from an export/import incompatibility (`Export`, which may safely fall back to
+/// CPU memory mapping).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportError {
+    /// `vaSyncSurface` returned `VA_STATUS_ERROR_DECODING_ERROR`.
+    DecodeError(String),
+    /// `libva` lookup, another `vaSyncSurface` status, or DMA-BUF export failed.
+    Export(String),
+}
+
+impl ExportError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::DecodeError(msg) | Self::Export(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for ExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DecodeError(msg) | Self::Export(msg) => f.write_str(msg),
+        }
+    }
+}
 const EGL_EXTENSIONS: c_int = 0x3055;
 const EGL_LINUX_DMA_BUF_EXT: c_uint = 0x3270;
 const GL_TEXTURE_2D: c_uint = 0x0DE1;
@@ -112,18 +142,31 @@ unsafe fn export_surface(display: *mut c_void, surface: c_uint) -> Result<Descri
     Ok(descriptor)
 }
 
+/// Syncs one surface on `display` (`vaSyncSurface`), preserving `VA_STATUS_ERROR_DECODING_ERROR`
+/// separately from other failures.
+///
+/// # Safety
+/// `display` is a live `VADisplay` and `surface` belongs to it.
+pub(crate) unsafe fn sync_surface_typed(display: *mut c_void, surface: c_uint) -> Result<(), ExportError> {
+    let va = libva().map_err(ExportError::Export)?;
+    // SAFETY: Caller guarantees `display` is a live `VADisplay` and `surface` belongs to it.
+    let status = unsafe { (va.sync)(display, surface) };
+    if status == VA_STATUS_ERROR_DECODING_ERROR {
+        return Err(ExportError::DecodeError(format!("vaSyncSurface decoding error ({status:#x})")));
+    }
+    if status != 0 {
+        return Err(ExportError::Export(format!("vaSyncSurface failed ({status:#x})")));
+    }
+    Ok(())
+}
+
 /// Syncs one surface on `display` (`vaSyncSurface`): blocks until its decode finished.
 ///
 /// # Safety
 /// `display` is a live `VADisplay` and `surface` belongs to it.
 pub(crate) unsafe fn sync_surface(display: *mut c_void, surface: c_uint) -> Result<(), String> {
-    let va = libva()?;
-    // SAFETY: Caller guarantees `display` is a live `VADisplay` and `surface` belongs to it.
-    let status = unsafe { (va.sync)(display, surface) };
-    if status != 0 {
-        return Err(format!("vaSyncSurface failed ({status:#x})"));
-    }
-    Ok(())
+    // SAFETY: Caller upholds the `sync_surface_typed` safety contract.
+    unsafe { sync_surface_typed(display, surface).map_err(ExportError::into_message) }
 }
 
 /// Syncs a surface and exports it as a DMA-BUF [`Descriptor`]
@@ -157,6 +200,38 @@ pub unsafe fn export(frame: *const AVFrame, decline: &Arc<AtomicBool>) -> Result
     unsafe { export_timed(frame, decline).map(|(export, _)| export) }
 }
 
+/// Like [`export_timed`], returning [`ExportError`] so callers distinguish a VA-API GPU
+/// decode error (`VA_STATUS_ERROR_DECODING_ERROR`) from a DMA-BUF export incompatibility.
+///
+/// # Safety
+/// `frame` is a live `AV_PIX_FMT_VAAPI` frame with its frames context, which outlives the
+/// export (the export goes with the frame).
+pub unsafe fn export_timed_typed(
+    frame: *const AVFrame,
+    decline: &Arc<AtomicBool>,
+) -> Result<(Export, std::time::Instant), ExportError> {
+    // SAFETY: Caller guarantees `frame` is a live `AV_PIX_FMT_VAAPI` frame with its frames context.
+    unsafe {
+        let frame = &*frame;
+        if frame.hw_frames_ctx.is_null() {
+            return Err(ExportError::Export("the picture has no VAAPI frames context".into()));
+        }
+        let frames = &*((*frame.hw_frames_ctx).data.cast::<AVHWFramesContext>());
+        let device: &AVHWDeviceContext = &*frames.device_ctx;
+        // AVVAAPIDeviceContext begins with the VADisplay.
+        let display = *device.hwctx.cast::<*mut c_void>();
+        let surface = frame.data[3] as usize as c_uint;
+        sync_surface_typed(display, surface)?;
+        let synced_at = std::time::Instant::now();
+        let generation = Generation { frames: (*frame.hw_frames_ctx).data as usize, width: frame.width.max(0) as u32, height: frame.height.max(0) as u32 };
+        let export = Export { display, surface, frames: frame.hw_frames_ctx, generation, exported: std::cell::OnceCell::new(), decline: decline.clone() };
+        if !caching() {
+            export.descriptor().map_err(ExportError::Export)?;
+        }
+        Ok((export, synced_at))
+    }
+}
+
 /// Like [`export`], also returning the monotonic instant right after `vaSyncSurface` completes so
 /// decode stage telemetry can separate GPU-decode synchronization from DMA-BUF export/hand-off.
 ///
@@ -167,26 +242,8 @@ pub unsafe fn export_timed(
     frame: *const AVFrame,
     decline: &Arc<AtomicBool>,
 ) -> Result<(Export, std::time::Instant), String> {
-    // SAFETY: Caller guarantees `frame` is a live `AV_PIX_FMT_VAAPI` frame with its frames context.
-    unsafe {
-        let frame = &*frame;
-        if frame.hw_frames_ctx.is_null() {
-            return Err("the picture has no VAAPI frames context".into());
-        }
-        let frames = &*((*frame.hw_frames_ctx).data.cast::<AVHWFramesContext>());
-        let device: &AVHWDeviceContext = &*frames.device_ctx;
-        // AVVAAPIDeviceContext begins with the VADisplay.
-        let display = *device.hwctx.cast::<*mut c_void>();
-        let surface = frame.data[3] as usize as c_uint;
-        sync_surface(display, surface)?;
-        let synced_at = std::time::Instant::now();
-        let generation = Generation { frames: (*frame.hw_frames_ctx).data as usize, width: frame.width.max(0) as u32, height: frame.height.max(0) as u32 };
-        let export = Export { display, surface, frames: frame.hw_frames_ctx, generation, exported: std::cell::OnceCell::new(), decline: decline.clone() };
-        if !caching() {
-            export.descriptor()?;
-        }
-        Ok((export, synced_at))
-    }
+    // SAFETY: Caller upholds the `export_timed_typed` safety contract.
+    unsafe { export_timed_typed(frame, decline).map_err(ExportError::into_message) }
 }
 
 unsafe extern "C" {

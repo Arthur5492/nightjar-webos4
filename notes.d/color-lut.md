@@ -1,1 +1,2 @@
-- **Client-side 3D LUT color calibration (`.cube`):** Import per-display Adobe `.cube` 3D LUTs (up to 65×65×65, separate SDR and HDR10 slots) under **Settings → Video → More**, with an instant A/B toggle in the Control Center **Picture** tab. Runs once on the video image after upscaling, tone mapping, and Frame Warp without affecting overlays or adding cost when disabled; Dolby Vision and HLG bypass cleanly with a notice.
+## en
+- **3D LUT (`.cube`) color calibration:** Import per-display SDR/HDR10 LUTs under **Settings → Video → More** with an A/B toggle in Control Center (DV/HLG bypass).
