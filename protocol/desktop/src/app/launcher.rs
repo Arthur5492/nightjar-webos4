@@ -544,7 +544,7 @@ impl App {
         // Before a stream this frame may start, which holds the screen itself.
         self.screen_awake.apply(Instant::now());
         // Before anything this frame launches or draws: SDL lost its device (`recover_renderer`).
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.is_renderer_lost() {
             state_changed = true;
             self.recover_renderer();

@@ -737,9 +737,14 @@ pub(crate) fn choose_renderer_gpu(
     let vulkan_video = vulkan_video_possible(any_hardware_decoding(settings, hosts.iter()
         .flat_map(|host| host.settings.iter().chain(host.app_settings.values()))
         .chain(profiles.entries.iter().map(|profile| &profile.settings))), vulkan_choice, vaapi_map_switched_on());
-    // The Renderer setting decides, and at Auto what needs the GPU renderer.
+    // The Renderer setting decides, and at Auto what needs the GPU renderer (or capability-gated
+    // Vulkan Video on Linux desktop compositors, excluding direct KMS video planes).
     #[cfg(target_os = "linux")]
-    let gpu = handheld::starts_on_gpu(settings.renderer, settings.renderer == config::Renderer::Auto && (gpu || gpu_for_vulkan_video(vulkan_video, vulkan_choice)));
+    let gpu = handheld::starts_on_gpu(
+        settings.renderer,
+        settings.renderer == config::Renderer::Auto
+            && (gpu || gpu_for_vulkan_video(vulkan_video, vulkan_choice, !kms::active())),
+    );
     // Straight to the display, OpenGL keeps DRM master where the video planes can share it.
     #[cfg(target_os = "linux")]
     let gpu = match kms::active().then(|| kms::renderer_for(settings.renderer, true)).flatten() {

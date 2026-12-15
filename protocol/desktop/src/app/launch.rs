@@ -1147,8 +1147,7 @@ impl App {
         }
         // A stream that just ended may still be stopping: this launch's first request waits for it.
         let stopping = self.take_stopping();
-        self.attempts
-            .begin(Connecting::start(plan, self.waker.clone(), stopping));
+        self.begin_attempt(Connecting::start(plan, self.waker.clone(), stopping));
     }
 }
 

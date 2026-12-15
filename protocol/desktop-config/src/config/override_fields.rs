@@ -291,6 +291,7 @@ settings_fields!(
     bool windowed_launcher,
     bool align_video_top,
     bool vrr,
+    bool vrr_tear_free,
     bool vsync,
     bool fractional_vsync,
     bool overlay,

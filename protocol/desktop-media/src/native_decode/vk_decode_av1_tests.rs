@@ -623,8 +623,8 @@ fn open_refuses_formats_lacking_decode_features() {
     let dst = vk::FormatFeatureFlags::VIDEO_DECODE_OUTPUT_KHR;
     let storage = vk::FormatFeatureFlags::STORAGE_IMAGE;
     assert!(
-        format_features_refused(dpb, dst),
-        "DPB format without the OUTPUT feature refuses"
+        !format_features_refused(dpb, dst),
+        "distinct DPB format with VIDEO_DECODE_DPB alone suffices"
     );
     assert!(
         format_features_refused(dst, dpb),

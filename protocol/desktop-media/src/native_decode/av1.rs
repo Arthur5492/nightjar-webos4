@@ -400,9 +400,14 @@ impl Av1Parser {
                                 params.timing_info_present_flag = true;
                                 params.timing_info = Some(scanned.timing.clone());
                             }
+                            // AV1 permits repeating an identical sequence header within a coded
+                            // video sequence; only reset reference mirrors on an actual sequence
+                            // boundary so repeated headers do not erase live reference IDs/hints.
+                            if self.params.as_ref() != Some(&params) {
+                                self.slot_order_hints = [None; NUM_REF_FRAMES];
+                                self.slot_frame_ids = [0; NUM_REF_FRAMES];
+                            }
                             self.params = Some(params);
-                            self.slot_order_hints = [None; NUM_REF_FRAMES];
-                            self.slot_frame_ids = [0; NUM_REF_FRAMES];
                         }
                         Ok(_) => {
                             return Err(ParseError::Malformed(
@@ -452,8 +457,9 @@ impl Av1Parser {
                     pending_frame_ids = self.slot_frame_ids;
                     if fh.show_existing_frame {
                         *opened_header = false;
+                        let cros_fh = self.prepare_cros_ref_update(&fh);
                         self.cros
-                            .ref_frame_update(&fh)
+                            .ref_frame_update(&cros_fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
                         let frame_ids_present = self
@@ -527,8 +533,9 @@ impl Av1Parser {
                     let fh = frame_obu.header;
                     if walk.tg_end + 1 == walk_tiles_total(&probed.tile_info) {
                         *opened_header = false;
+                        let cros_fh = self.prepare_cros_ref_update(&fh);
                         self.cros
-                            .ref_frame_update(&fh)
+                            .ref_frame_update(&cros_fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
                         let frame_ids_present = self
@@ -590,8 +597,9 @@ impl Av1Parser {
                         let header_range = pending_header_range
                             .take()
                             .expect("pending carries its range");
+                        let cros_fh = self.prepare_cros_ref_update(&fh);
                         self.cros
-                            .ref_frame_update(&fh)
+                            .ref_frame_update(&cros_fh)
                             .map_err(|e| ParseError::Malformed(brief(e)))?;
                         self.apply_refresh(&fh);
                         let frame_ids_present = self
@@ -673,11 +681,39 @@ impl Av1Parser {
         })
     }
 
+    /// Normalizes a parsed `cros-codecs` frame header before calling `cros.ref_frame_update`:
+    /// - Pinned `cros-codecs 0.0.6` (`parser.rs:3946`) saves `fh.display_frame_id` (always 0 on
+    ///   coded frames) into `ref_info.display_frame_id`, then validates `show_existing_frame`
+    ///   against `ref_info.display_frame_id` (`parser.rs:3329`), breaking nonzero frame IDs.
+    /// - Its `load_reference_frame` also omits `order_hint` and `current_frame_id`, so showing an
+    ///   existing keyframe (`refresh_frame_flags == 0xFF`) would otherwise overwrite `cros`'s
+    ///   eight reference slots with zero `order_hint` and zero `ref_frame_id`.
+    fn prepare_cros_ref_update(&self, fh: &CrosFrameHeader) -> CrosFrameHeader {
+        let mut normalized = fh.clone();
+        if normalized.show_existing_frame {
+            let idx = normalized.frame_to_show_map_idx as usize;
+            if let Some(hint) = self.slot_order_hints[idx] {
+                normalized.order_hint = hint;
+            }
+            let frame_id = self.slot_frame_ids[idx];
+            normalized.current_frame_id = frame_id;
+            normalized.display_frame_id = frame_id;
+        } else {
+            normalized.display_frame_id = normalized.current_frame_id;
+        }
+        normalized
+    }
+
     /// The slot-mirror half of cros's `ref_frame_update` (same early-out).
     fn apply_refresh(&mut self, fh: &CrosFrameHeader) {
         if fh.show_existing_frame && fh.frame_type != CrosFrameType::KeyFrame {
             return;
         }
+        let refreshed_order_hint = if fh.show_existing_frame {
+            self.slot_order_hints[fh.frame_to_show_map_idx as usize].unwrap_or(fh.order_hint)
+        } else {
+            fh.order_hint
+        };
         let refreshed_frame_id = if fh.show_existing_frame {
             self.slot_frame_ids[fh.frame_to_show_map_idx as usize]
         } else {
@@ -685,7 +721,7 @@ impl Av1Parser {
         };
         for slot in 0..NUM_REF_FRAMES {
             if (fh.refresh_frame_flags >> slot) & 1 != 0 {
-                self.slot_order_hints[slot] = Some(fh.order_hint);
+                self.slot_order_hints[slot] = Some(refreshed_order_hint);
                 self.slot_frame_ids[slot] = refreshed_frame_id;
             }
         }
@@ -860,9 +896,21 @@ fn scan_sequence_header(payload: &[u8]) -> Result<Option<ScannedTimingInfo>, Par
             let strip_start = r.pos;
             let num_units_in_display_tick = r.read(32)?;
             let time_scale = r.read(32)?;
+            if num_units_in_display_tick == 0 || time_scale == 0 {
+                return Err(ParseError::Malformed(
+                    "AV1 timing_info num_units_in_display_tick and time_scale must be non-zero"
+                        .into(),
+                ));
+            }
             let equal_picture_interval = r.read(1)? == 1;
             let num_ticks_per_picture_minus_1 = if equal_picture_interval {
-                r.read_uvlc()?
+                let value = r.read_uvlc()?;
+                if value == u32::MAX {
+                    return Err(ParseError::Malformed(
+                        "AV1 timing_info num_ticks_per_picture_minus_1 must be < 2^32 - 1".into(),
+                    ));
+                }
+                value
             } else {
                 0
             };
@@ -2121,6 +2169,263 @@ mod tests {
             matches!(p3.parse_access_unit(&au_case3), Err(ParseError::Malformed(_))),
             "decoder_model_info_present_flag must remain rejected"
         );
+
+        // Case 4: zero display tick or time_scale is invalid per AV1 §6.4.1.
+        let au_zero_tick = build_au_with_timing(0, 60_000, false, 0, false);
+        let au_zero_scale = build_au_with_timing(1, 0, false, 0, false);
+        assert!(matches!(
+            Av1Parser::new().parse_access_unit(&au_zero_tick),
+            Err(ParseError::Malformed(_))
+        ));
+        assert!(matches!(
+            Av1Parser::new().parse_access_unit(&au_zero_scale),
+            Err(ParseError::Malformed(_))
+        ));
+
+        // Case 5: repeating an identical sequence header preserves reference slot hints/IDs.
+        let mut p5 = Av1Parser::new();
+        p5.parse_access_unit(&au_case1).expect("initial keyframe parses");
+        assert!(p5.slot_order_hints[0].is_some());
+        let obus1 = walk_obus(&au_case1).unwrap();
+        let seq1 = obus1.iter().find(|o| o.obu_type == 1).unwrap();
+        let mut repeated_seq_plus_inter = Vec::new();
+        repeated_seq_plus_inter.extend_from_slice(&au_case1[seq1.range.clone()]);
+        repeated_seq_plus_inter.extend_from_slice(&clip.samples[1]);
+        let inter_after_repeat = p5
+            .parse_access_unit(&repeated_seq_plus_inter)
+            .expect("repeated identical sequence header keeps live references");
+        assert_eq!(inter_after_repeat.frame.slot_order_hints[0], Some(0));
+    }
+
+    /// Regression test for `cros-codecs 0.0.6`'s `display_frame_id` & `show_existing_frame`
+    /// keyframe `order_hint` bugs:
+    /// 1. A coded hidden keyframe with `frame_id_numbers_present_flag=1`, nonzero
+    ///    `current_frame_id=7`, and nonzero `order_hint=12` followed by `show_existing_frame`
+    ///    carrying `display_frame_id=7` MUST parse cleanly and restore `order_hint=12` and
+    ///    `frame_id=7` into all 8 slots (both Nightjar's mirror and `cros`'s internal state).
+    /// 2. A `show_existing_frame` carrying wrong `display_frame_id=0` MUST be rejected.
+    /// 3. A subsequent inter frame referencing slot 0 MUST observe `expected_frame_id[0] == 7`
+    ///    and `slot_order_hints[0] == Some(12)`.
+    #[test]
+    fn show_existing_frame_with_nonzero_frame_id_and_keyframe_order_hint() {
+        #[derive(Default)]
+        struct BitWriter {
+            bytes: Vec<u8>,
+            cur: u8,
+            bits: u8,
+        }
+        impl BitWriter {
+            fn write_bits(&mut self, value: u32, count: u32) {
+                for shift in (0..count).rev() {
+                    self.cur = (self.cur << 1) | (((value >> shift) & 1) as u8);
+                    self.bits += 1;
+                    if self.bits == 8 {
+                        self.bytes.push(self.cur);
+                        self.cur = 0;
+                        self.bits = 0;
+                    }
+                }
+            }
+            fn finish_obu_payload(mut self) -> Vec<u8> {
+                // AV1 trailing_bits(): one 1-bit followed by zero padding to byte boundary.
+                self.write_bits(1, 1);
+                if self.bits > 0 {
+                    self.bytes.push(self.cur << (8 - self.bits));
+                }
+                self.bytes
+            }
+        }
+        fn wrap_obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(2 + payload.len());
+            out.push((obu_type << 3) | 0b10); // has_size_field = 1
+            assert!(payload.len() < 128);
+            out.push(payload.len() as u8);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // Minimal 64x64 8-bit 4:2:0 sequence header with frame_id_numbers_present_flag=1
+        // (delta_frame_id_length_minus_2=4 -> 6 bits, additional_frame_id_length_minus_1=2 -> 3 bits,
+        // total id_len = 9 bits) and enable_order_hint=1 (order_hint_bits_minus_1=7 -> 8 bits).
+        let seq_payload = {
+            let mut w = BitWriter::default();
+            w.write_bits(0, 3); // seq_profile = 0
+            w.write_bits(0, 1); // still_picture = 0
+            w.write_bits(0, 1); // reduced_still_picture_header = 0
+            w.write_bits(0, 1); // timing_info_present_flag = 0
+            w.write_bits(0, 1); // initial_display_delay_present_flag = 0
+            w.write_bits(0, 5); // operating_points_cnt_minus_1 = 0
+            w.write_bits(0, 12); // operating_point_idc[0]
+            w.write_bits(0, 5); // seq_level_idx[0] = 2.0
+            w.write_bits(6 - 1, 4); // frame_width_bits_minus_1 = 5 (6 bits -> max 64)
+            w.write_bits(6 - 1, 4); // frame_height_bits_minus_1 = 5
+            w.write_bits(63, 6); // max_frame_width_minus_1 = 63
+            w.write_bits(63, 6); // max_frame_height_minus_1 = 63
+            w.write_bits(1, 1); // frame_id_numbers_present_flag = 1
+            w.write_bits(4, 4); // delta_frame_id_length_minus_2 = 4 (delta=6)
+            w.write_bits(2, 3); // additional_frame_id_length_minus_1 = 2 (id_len=9)
+            w.write_bits(0, 1); // use_128x128_superblock = 0
+            w.write_bits(0, 1); // enable_filter_intra = 0
+            w.write_bits(0, 1); // enable_intra_edge_filter = 0
+            w.write_bits(0, 1); // enable_interintra_compound = 0
+            w.write_bits(0, 1); // enable_masked_compound = 0
+            w.write_bits(0, 1); // enable_warped_motion = 0
+            w.write_bits(0, 1); // enable_dual_filter = 0
+            w.write_bits(1, 1); // enable_order_hint = 1
+            w.write_bits(0, 1); // enable_jnt_comp = 0
+            w.write_bits(0, 1); // enable_ref_frame_mvs = 0
+            w.write_bits(1, 1); // seq_choose_screen_content_tools = 1
+            w.write_bits(1, 1); // seq_choose_integer_mv = 1
+            w.write_bits(7, 3); // order_hint_bits_minus_1 = 7 (8 bits)
+            w.write_bits(0, 1); // enable_superres = 0
+            w.write_bits(0, 1); // enable_cdef = 0
+            w.write_bits(0, 1); // enable_restoration = 0
+            // color_config(): 8-bit 4:2:0
+            w.write_bits(0, 1); // high_bitdepth = 0
+            w.write_bits(0, 1); // mono_chrome = 0
+            w.write_bits(0, 1); // color_description_present_flag = 0
+            w.write_bits(0, 1); // color_range = 0
+            w.write_bits(0, 2); // chroma_sample_position = 0
+            w.write_bits(0, 1); // separate_uv_delta_q = 0
+            w.write_bits(0, 1); // film_grain_params_present = 0
+            w.finish_obu_payload()
+        };
+        let seq_obu = wrap_obu(1, &seq_payload);
+
+        // Hidden keyframe (show_frame=0, showable_frame=1) in slot 2 with frame_id=7, order_hint=12.
+        let hidden_key_hdr = {
+            let mut w = BitWriter::default();
+            w.write_bits(0, 1); // show_existing_frame = 0
+            w.write_bits(0, 2); // frame_type = KEY_FRAME (0)
+            w.write_bits(0, 1); // show_frame = 0
+            w.write_bits(1, 1); // showable_frame = 1
+            w.write_bits(0, 1); // error_resilient_mode = 0
+            w.write_bits(1, 1); // disable_cdf_update = 1
+            w.write_bits(0, 1); // allow_screen_content_tools = 0
+            w.write_bits(7, 9); // current_frame_id = 7 (AV1 §5.9.2: before frame_size_override_flag)
+            w.write_bits(0, 1); // frame_size_override_flag = 0
+            w.write_bits(12, 8); // order_hint = 12
+            w.write_bits(1 << 2, 8); // refresh_frame_flags = slot 2 only (non-shown keyframe)
+            // render_size(): render_and_frame_size_different = 0
+            w.write_bits(0, 1);
+            // tile_info(): 1x1 tile (uniform_tile_spacing_flag = 1)
+            w.write_bits(1, 1);
+            // quantization_params(): base_q_idx=100, diff_uv_delta=0, delta_q_y_dc=0, delta_q_u_dc=0, delta_q_u_ac=0, using_qmatrix=0
+            w.write_bits(100, 8);
+            w.write_bits(0, 1); // y_dc
+            w.write_bits(0, 1); // u_dc
+            w.write_bits(0, 1); // u_ac
+            w.write_bits(0, 1); // using_qmatrix = 0
+            // segmentation_params(): segmentation_enabled = 0
+            w.write_bits(0, 1);
+            // delta_q_params(): delta_q_present = 0
+            w.write_bits(0, 1);
+            // loop_filter_params(): level[0..2]=0, sharpness=0, delta_enabled=0
+            w.write_bits(0, 6);
+            w.write_bits(0, 6);
+            w.write_bits(0, 3);
+            w.write_bits(0, 1);
+            // tx_mode_select = 0 (TX_MODE_LARGEST), reduced_tx_set = 0
+            w.write_bits(0, 1);
+            w.write_bits(0, 1);
+            w.finish_obu_payload()
+        };
+        let hidden_key_au = [
+            seq_obu.as_slice(),
+            &wrap_obu(3, &hidden_key_hdr),
+            &wrap_obu(4, &[0x80]), // minimal 1-tile tile group
+        ]
+        .concat();
+
+        let build_show_existing = |slot: u32, display_id: u32| -> Vec<u8> {
+            let mut w = BitWriter::default();
+            w.write_bits(1, 1); // show_existing_frame = 1
+            w.write_bits(slot, 3); // frame_to_show_map_idx
+            w.write_bits(display_id, 9); // display_frame_id
+            wrap_obu(3, &w.finish_obu_payload())
+        };
+
+        // Case A: wrong display_frame_id = 0 MUST be rejected (cros-codecs 0.0.6 used to accept 0).
+        let mut p_bad = Av1Parser::new();
+        p_bad
+            .parse_access_unit(&hidden_key_au)
+            .expect("hidden keyframe parses");
+        let bad_show = build_show_existing(2, 0);
+        assert!(
+            matches!(p_bad.parse_access_unit(&bad_show), Err(ParseError::Malformed(_))),
+            "wrong display_frame_id=0 must be rejected when slot holds frame_id=7"
+        );
+
+        // Case B: valid display_frame_id = 7 MUST succeed and refresh all 8 slots with hint=12, id=7.
+        let mut p_ok = Av1Parser::new();
+        p_ok.parse_access_unit(&hidden_key_au)
+            .expect("hidden keyframe parses");
+        let good_show = build_show_existing(2, 7);
+        let shown = p_ok
+            .parse_access_unit(&good_show)
+            .expect("show_existing_frame with matching display_frame_id=7 must succeed");
+        assert!(shown.frame.show_existing_frame);
+        assert_eq!(shown.frame.order_hint, 12);
+
+        // Inter frame with current_frame_id = 8, order_hint = 13, referencing slot 0 (which was
+        // refreshed to frame_id=7, order_hint=12 by the show_existing keyframe from slot 2).
+        // `cros` validates delta_frame_id=1 against `ref_info[0].ref_frame_id` AND computes
+        // `fh.order_hints[LAST]` from `ref_info[0].ref_order_hint`, proving BOTH `cros`'s
+        // internal state and Nightjar's mirror restored the keyframe's hint and frame ID.
+        let inter_hdr = {
+            let mut w = BitWriter::default();
+            w.write_bits(0, 1); // show_existing_frame = 0
+            w.write_bits(1, 2); // frame_type = INTER_FRAME (1)
+            w.write_bits(1, 1); // show_frame = 1
+            w.write_bits(0, 1); // error_resilient_mode = 0
+            w.write_bits(1, 1); // disable_cdf_update = 1
+            w.write_bits(0, 1); // allow_screen_content_tools = 0
+            w.write_bits(8, 9); // current_frame_id = 8 (AV1 §5.9.2: before frame_size_override_flag)
+            w.write_bits(0, 1); // frame_size_override_flag = 0
+            w.write_bits(13, 8); // order_hint = 13
+            w.write_bits(7, 3); // primary_ref_frame = PRIMARY_REF_NONE (7)
+            w.write_bits(0, 8); // refresh_frame_flags = 0
+            // frame_refs_short_signaling = 0, then 7 ref_frame_idx (3 bits each) + delta_frame_id_minus_1 (6 bits each)
+            w.write_bits(0, 1); // frame_refs_short_signaling = 0
+            for _ in 0..7 {
+                w.write_bits(0, 3); // ref_frame_idx[i] = slot 0
+                w.write_bits(0, 6); // delta_frame_id_minus_1 = 0 -> delta = 1 -> expected = 8 - 1 = 7
+            }
+            w.write_bits(0, 1); // render_and_frame_size_different = 0
+            w.write_bits(0, 1); // allow_high_precision_mv = 0
+            w.write_bits(1, 1); // is_filter_switchable = 1
+            w.write_bits(0, 1); // is_motion_mode_switchable = 0
+            w.write_bits(1, 1); // tile_info: uniform_tile_spacing_flag = 1
+            w.write_bits(100, 8); // base_q_idx
+            w.write_bits(0, 1); // y_dc
+            w.write_bits(0, 1); // u_dc
+            w.write_bits(0, 1); // u_ac
+            w.write_bits(0, 1); // using_qmatrix
+            w.write_bits(0, 1); // segmentation_enabled
+            w.write_bits(0, 1); // delta_q_present
+            w.write_bits(0, 6); // lf[0]
+            w.write_bits(0, 6); // lf[1]
+            w.write_bits(0, 3); // sharpness
+            w.write_bits(0, 1); // delta_enabled
+            w.write_bits(0, 1); // tx_mode_select
+            w.write_bits(0, 1); // reference_select = 0
+            w.write_bits(0, 1); // reduced_tx_set = 0
+            // global_motion_params(): 7 refs, each is_global = 0
+            for _ in 0..7 {
+                w.write_bits(0, 1);
+            }
+            w.finish_obu_payload()
+        };
+        let inter_au = [&wrap_obu(3, &inter_hdr)[..], &wrap_obu(4, &[0x80])[..]].concat();
+        let inter = p_ok
+            .parse_access_unit(&inter_au)
+            .expect("following inter frame must parse against restored slot 0 (hint=12, id=7)");
+        assert_eq!(inter.frame.slot_order_hints[0], Some(12));
+        assert_eq!(
+            inter.frame.order_hints[1], 12,
+            "cros's internal ref_info[0].ref_order_hint must be 12, not 0"
+        );
+        assert_eq!(inter.frame.expected_frame_id[0], 7);
     }
 
     #[test]

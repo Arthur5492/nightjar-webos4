@@ -72,8 +72,8 @@ use ui::{Combo, Command, ConnectingView, Dialog, Launcher, Screen, View};
 struct App {
     window: *mut SDL_Window,
     renderer: *mut SDL_Renderer,
-    /// Windows: D3D11 device-loss recovery, remake guard, lost devices, and deferred reconnect.
-    #[cfg(windows)]
+    /// Windows/Linux: render device-loss recovery, remake guard, and deferred reconnect.
+    #[cfg(any(windows, target_os = "linux"))]
     recovery: render_device::Recovery,
     gui: Gui,
     /// The software renderer of a stream's overlay plane (`kms_scanout`) the gui's textures are
@@ -1008,7 +1008,7 @@ fn init_app_inner(
     let mut app = App {
         window,
         renderer,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         recovery: render_device::Recovery::default(),
         gui,
         gui_overlay: std::ptr::null_mut(),

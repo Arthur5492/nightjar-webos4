@@ -555,8 +555,30 @@ pub(super) fn draw_video_sections(
             *ON_SURFACE_VARIANT,
         );
     }
-    setting_row(ui, s, rows, &["vrr"], "Variable refresh rate", "Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing).", |ui, s| {
-        toggle(ui, &mut s.vrr)
+    let vrr_help = if vrr_tear_free_applies() {
+        en("Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.")
+    } else {
+        en("Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing).")
+    };
+    setting_row(ui, s, rows, &["vrr", "vrr_tear_free"], "Variable refresh rate", vrr_help, |ui, s| {
+        if vrr_tear_free_applies() {
+            let current = vrr_choice(s);
+            let mut choice = current;
+            let response = Combo::from_id_salt("vrr")
+                .selected_text(vrr_choice_name(current))
+                .show_ui(ui, |ui| {
+                    for each in VrrChoice::OFFERED {
+                        ui.selectable_value(&mut choice, each, vrr_choice_name(each));
+                    }
+                })
+                .response;
+            if choice != current {
+                set_vrr_choice(s, choice);
+            }
+            response
+        } else {
+            toggle(ui, &mut s.vrr)
+        }
     });
     rows.always();
     let vrr = s.vrr && vrr_offered;

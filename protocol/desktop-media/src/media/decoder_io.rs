@@ -398,6 +398,21 @@ impl VideoDecoder {
         unsafe { avcodec_send_packet(self.context, ptr::null()) }
     }
 
+    /// Whether a VA-API -> Vulkan GPU mapping is currently active on this decoder (becomes false
+    /// if a picture failed mapping and fell back to CPU memory).
+    pub fn has_vulkan_map(&self) -> bool {
+        // Linux and macOS (unix) own the optional `vulkan_map` field; Windows has no VA-API map.
+        #[cfg(unix)]
+        {
+            self.vulkan_map.is_some()
+        }
+        // Non-Linux/macOS (Windows) has no VA-API -> Vulkan mapping.
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub fn receive(&mut self) -> Received {
         #[cfg(target_os = "linux")]
         let started = std::time::Instant::now();
@@ -418,6 +433,9 @@ impl VideoDecoder {
         decoded: &mut Option<std::time::Instant>,
         synced: &mut Option<std::time::Instant>,
     ) -> Received {
+        // Windows (non-Linux/macOS) has no VA-API export sync barrier; consume `synced` explicitly.
+        #[cfg(not(unix))]
+        let _ = synced;
         // The rav1d floor (AV1 software rung, no FFmpeg decoder): the same seam, its receive.
         if let Some(sw) = &mut self.sw {
             let received = sw.receive();

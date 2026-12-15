@@ -2206,3 +2206,5 @@
 ["3D LUT file could not be loaded; showing uncalibrated video.", "Não foi possível carregar o arquivo LUT 3D; exibindo vídeo sem calibração."]
 ["3D LUT color calibration could not be initialized on this GPU.", "Não foi possível inicializar a calibração de cores LUT 3D nesta GPU."]
 ["This display could not be identified; move the window to a named monitor to assign a 3D LUT.", "Não foi possível identificar esta tela; mova a janela para um monitor identificado para atribuir uma LUT 3D."]
+["Fastest", "Mais rápido"]
+["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "Sincroniza telas G-Sync, FreeSync ou adaptativas aos quadros recebidos (substitui Ritmo de quadros). Ativado evita rasgos com movimento uniforme; Mais rápido exibe quadros na hora e pode causar rasgos."]

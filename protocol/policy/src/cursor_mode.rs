@@ -350,6 +350,49 @@ impl Echoes {
             Classified::HostMove
         }
     }
+
+    /// Evaluates whether `report` is a delayed physical-mouse echo that should suppress controller
+    /// cursor following:
+    /// - Finds the closest sent physical position within `echo_tol`.
+    /// - Drains acknowledged entries through that match so stale echoes do not linger.
+    /// - If the closest match is the *latest* sent physical position AND `local` is already within
+    ///   `follow_tol` of it, the physical pointer already reached its destination, so returns
+    ///   `false` to allow any coalesced 1 px controller nudge away from `local` to be followed
+    ///   rather than swallowed.
+    /// - Otherwise returns `true` to suppress a lagging physical-mouse ACK that would warp the
+    ///   pointer backward.
+    pub fn suppresses_controller_follow(
+        &mut self,
+        report: (u16, u16),
+        local: Option<(u16, u16)>,
+        echo_tol: (u16, u16),
+        follow_tol: (u16, u16),
+    ) -> bool {
+        let best = self
+            .sent
+            .iter()
+            .enumerate()
+            .filter(|&(_, &sent)| {
+                sent.0.abs_diff(report.0) <= echo_tol.0 && sent.1.abs_diff(report.1) <= echo_tol.1
+            })
+            .min_by_key(|&(_, &sent)| {
+                u32::from(sent.0.abs_diff(report.0)) + u32::from(sent.1.abs_diff(report.1))
+            })
+            .map(|(idx, &sent)| (idx, sent));
+        let Some((at, sent)) = best else {
+            return false;
+        };
+        let is_latest = at + 1 == self.sent.len();
+        self.sent.drain(..=at);
+        if is_latest
+            && local.is_some_and(|l| {
+                l.0.abs_diff(sent.0) <= follow_tol.0 && l.1.abs_diff(sent.1) <= follow_tol.1
+            })
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// The echo tolerance per axis in normalized units: the largest of 3 stream pixels, 0.25 % of
@@ -491,15 +534,23 @@ impl AutomaticMouse {
         let mut follow = None;
         if state.visible && !state.composited {
             let position = (state.x_norm, state.y_norm);
-            let _ = self.echoes.classify(position, local, echo_tol);
-            let moved = local.is_none_or(|local| {
-                local.0.abs_diff(position.0) > follow_tol.0
-                    || local.1.abs_diff(position.1) > follow_tol.1
-            });
-            if moved {
-                follow = (self.decision.mode == Mode::Absolute
-                    && !self.policy.awaiting_relative(now_ms))
-                .then_some(position);
+            // Suppress delayed physical-mouse echoes before checking the fine 1 px controller
+            // follow tolerance so a lagging physical-mouse ACK never warps the pointer backward,
+            // while allowing coalesced 1 px controller nudges once local already reached the
+            // latest sent physical position.
+            if !self
+                .echoes
+                .suppresses_controller_follow(position, local, echo_tol, follow_tol)
+            {
+                let moved = local.is_none_or(|local| {
+                    local.0.abs_diff(position.0) > follow_tol.0
+                        || local.1.abs_diff(position.1) > follow_tol.1
+                });
+                if moved {
+                    follow = (self.decision.mode == Mode::Absolute
+                        && !self.policy.awaiting_relative(now_ms))
+                    .then_some(position);
+                }
             }
         }
         self.update(now_ms);

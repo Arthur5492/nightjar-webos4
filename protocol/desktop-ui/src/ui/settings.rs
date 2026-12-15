@@ -61,7 +61,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     &[&["width", "height", "native_scale"], &["fps"], &["bitrate_kbps"], &["hdr"], &["hdr_max_brightness"], &["lower_bitrate"], &["mobile_bitrate_kbps"], &["codec"], &["hdr_format"],
         &["prefer_yuv444"], &["sdr_10bit"], &["native_decoders"], &["frame_warp"], &["adaptive_quality"], &["quality_min_short_edge"], &["quality_min_fps"],
         &["hdr_desktop_brightness"], &["rtx_hdr"], &["rtx_video"]],
-    &[&["window_mode"], &["video_scaling"], &["stream_orientation"], &["safe_area_fit"], &["flip_screen"], &["vrr"],
+    &[&["window_mode"], &["video_scaling"], &["stream_orientation"], &["safe_area_fit"], &["flip_screen"], &["vrr", "vrr_tear_free"],
         &["frame_pacing"], &["vsync"], &["fractional_vsync"],
         &["upscaling"], &["upscale_sharpness"], &["align_video_top"], &["full_range"],
         &["host_display", "virtual_display"], &["virtual_display_scale"], &["virtual_display_dpi"]],
@@ -160,9 +160,11 @@ pub(super) use choices::{
     apply_preset, codec_name, display_choice, display_choice_name, display_scale_gate,
     display_scale_name, emulated_controller_name, enhancement_name, error_correction_name,
     fractional_vsync_applies, fractional_vsync_display_reason, hdr_format_name, host_display_name,
-    preset_current, preset_label, preset_section, preset_value, reset_to_defaults, sharp_color,
-    video_driver, Preview,
+    preset_current, preset_label, preset_section, preset_value, reset_to_defaults, set_vrr_choice,
+    sharp_color, video_driver, vrr_choice, vrr_tear_free_applies, Preview, VrrChoice,
 };
+#[cfg(test)]
+pub(super) use choices::vrr_choice_where;
 use super::settings_previews::{self, Mark, Picture};
 pub(super) use rows::{
     network_test_pc, set_start_screen, set_vibration_choice,
@@ -181,7 +183,7 @@ use choices::{
     enhancement_choice, lower_bitrate_name, mouse_name, no_results,
     offers_extended_emulated_controllers, picked_keys, preset_key, roaming_name, scrolling_name,
     sharp_color_name, short_edge_name, system_keys_name, unused_with, video_position_name,
-    window_name, EMULATED_CONTROLLER_BASE, EMULATED_CONTROLLER_EXTENDED,
+    vrr_choice_name, window_name, EMULATED_CONTROLLER_BASE, EMULATED_CONTROLLER_EXTENDED,
 };
 use rows::{
     audio_name, drawable_language_name, guide_hold_name, menu_combo_name,

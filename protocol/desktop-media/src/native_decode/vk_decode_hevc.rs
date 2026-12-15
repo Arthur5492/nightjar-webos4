@@ -2468,6 +2468,7 @@ impl Session {
                     vk::VideoCodecOperationFlagsKHR::DECODE_H265,
                     c"VK_KHR_video_decode_h265",
                     &coded,
+                    video_family_hint,
                 ) {
                     Ok(Some(found)) => found,
                     Ok(None) => continue,
@@ -2624,7 +2625,7 @@ impl Session {
             if format_features_refused(dpb_features, output_features) {
                 return unsupported(format!(
                     "picked picture formats lack the required optimal-tiling decode features \
-                     (dpb 0x{:x} must carry VIDEO_DECODE_DPB|VIDEO_DECODE_OUTPUT, output 0x{:x} \
+                     (dpb 0x{:x} must carry VIDEO_DECODE_DPB, output 0x{:x} \
                      must carry VIDEO_DECODE_OUTPUT); caps were: {}",
                     dpb_features.as_raw(),
                     output_features.as_raw(),

@@ -1368,15 +1368,13 @@ impl Av1SlotMirror {
     /// When `show_existing_frame` presents a stored keyframe, AV1 refreshes
     /// every reference slot with that keyframe (mirroring `av1.rs:576-584`).
     pub fn apply_show_existing_keyframe(&mut self, slot_idx: usize) -> bool {
-        let Some(entry) = self.entry(slot_idx).cloned() else {
+        let Some(entry) = self.entry(slot_idx).copied() else {
             return false;
         };
         if entry.frame_type != frame_type_raw(Av1FrameType::KeyFrame) {
             return false;
         }
-        for slot in &mut self.slots {
-            *slot = Some(entry.clone());
-        }
+        self.slots.fill(Some(entry));
         true
     }
 
@@ -1405,6 +1403,15 @@ struct Av1SetupPlan {
 
 fn plan_av1_setup(mirror: &Av1SlotMirror, frame: &Av1FrameInfo) -> Result<Av1SetupPlan> {
     let ref_names = mirror.resolve_ref_names(frame);
+    // An inter/switch frame referencing an unpopulated slot cannot be decoded validly;
+    // surface `MissingReference` before allocation/submit so the pipeline can recover via IDR.
+    if !matches!(
+        frame.frame_type,
+        Av1FrameType::KeyFrame | Av1FrameType::IntraOnlyFrame
+    ) && ref_names.contains(&-1)
+    {
+        return Err(VkAv1DecodeError::MissingReference);
+    }
     let ref_dpbs = mirror.reference_dpbs(frame);
     let setup_dpb = mirror.allocate(frame, &ref_dpbs)?;
     Ok(Av1SetupPlan {
@@ -1648,6 +1655,7 @@ impl Session {
                     vk::VideoCodecOperationFlagsKHR::DECODE_AV1,
                     c"VK_KHR_video_decode_av1",
                     &coded,
+                    video_family_hint,
                 ) {
                     Ok(Some(found)) => found,
                     Ok(None) => continue,
@@ -1782,7 +1790,7 @@ impl Session {
             if format_features_refused(dpb_features, output_features) {
                 return unsupported(format!(
                     "picked picture formats lack the required optimal-tiling decode features \
-                     (dpb 0x{:x} must carry VIDEO_DECODE_DPB|VIDEO_DECODE_OUTPUT, output 0x{:x} \
+                     (dpb 0x{:x} must carry VIDEO_DECODE_DPB, output 0x{:x} \
                      must carry VIDEO_DECODE_OUTPUT); caps were: {}",
                     dpb_features.as_raw(),
                     output_features.as_raw(),

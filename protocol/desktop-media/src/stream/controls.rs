@@ -1040,9 +1040,27 @@ impl Streaming {
     pub fn device_removed(&self) -> bool {
         self.plan.device.is_removed()
     }
+    /// Shared atomic latch set by any decoder thread that observes `VK_ERROR_DEVICE_LOST` or
+    /// `Notice::RenderDeviceLost`; kept by `Recovery` across asynchronous teardown so late device
+    /// loss after `Streaming` drops still triggers renderer recovery.
+    pub fn loss_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.shared.render_device_lost.clone()
+    }
+    /// Whether this stream observed render-device loss independently of which `Exit` reason won
+    /// `self.exit` (covers native Vulkan `VK_ERROR_DEVICE_LOST`, SDL render-device events, and
+    /// Windows D3D11 device removal).
+    pub fn render_device_lost(&self) -> bool {
+        self.render_device_lost
+            || self.shared.render_device_lost.load(Ordering::Acquire)
+            || self.device_removed()
+    }
     pub fn note_render_device_lost(&mut self, reason: String) {
-        self.retry_now = true;
-        self.exit.get_or_insert(Exit::RenderDeviceLost(reason));
+        record_render_device_lost(
+            &mut self.render_device_lost,
+            &mut self.retry_now,
+            &mut self.exit,
+            reason,
+        );
     }
     pub fn check_render_device_lost(&mut self) -> bool {
         let lost = crate::render_device::event_pending() || self.device_removed();
@@ -1051,6 +1069,19 @@ impl Streaming {
         }
         lost
     }
+}
+
+/// Records render-device loss independently of `exit`: an earlier termination or decoder error
+/// keeps its user-facing `exit` reason while the device-loss latch still forces renderer recovery.
+fn record_render_device_lost(
+    render_device_lost: &mut bool,
+    retry_now: &mut bool,
+    exit: &mut Option<Exit>,
+    reason: String,
+) {
+    *render_device_lost = true;
+    *retry_now = true;
+    exit.get_or_insert(Exit::RenderDeviceLost(reason));
 }
 
 /// Validates a local clipboard read before sending it to the PC: empty text refuses the send so
@@ -1250,5 +1281,28 @@ mod direct_motion_raise_keys_tests {
 
         assert_eq!(key_up_vks(&mut queue), vec![VK_LWIN, VK_RWIN]);
         assert_eq!(keys_down, HashSet::from([0xA2u16, 0xA0u16]));
+    }
+
+    #[test]
+    fn render_device_loss_latches_even_when_termination_already_claimed_exit() {
+        let mut lost = false;
+        let mut retry_now = false;
+        let mut exit = Some(Exit::Terminated(-1));
+
+        record_render_device_lost(&mut lost, &mut retry_now, &mut exit, "device lost".into());
+
+        assert!(lost, "render_device_lost must latch even if exit was already set");
+        assert!(retry_now);
+        assert!(
+            matches!(exit, Some(Exit::Terminated(-1))),
+            "first exit reason stays intact while recovery latch is recorded separately"
+        );
+
+        let shared = pipeline::Shared::new(Arc::new(|| {}), 2);
+        assert!(!shared.render_device_lost.load(Ordering::Acquire));
+        shared.notify(Notice::Terminated(-1));
+        assert!(!shared.render_device_lost.load(Ordering::Acquire));
+        shared.notify(Notice::RenderDeviceLost("VK_ERROR_DEVICE_LOST".into()));
+        assert!(shared.render_device_lost.load(Ordering::Acquire));
     }
 }

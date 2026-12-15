@@ -189,7 +189,7 @@ pub(crate) fn simple_current(s: &Settings, display: &Display, _caps: &simple::Ca
         latency_switches: true,
         drop_late_frames: true,
         host_frame_times: false,
-        real_vrr: s.vrr,
+        real_vrr: s.vrr && (!vrr_tear_free_applies() || s.vrr_tear_free),
         reduce_refresh: false,
         content_rate: false,
         bitrate_milli,
@@ -233,7 +233,11 @@ pub(crate) fn simple_apply_row(
                 simple::Pacing::Balanced => FramePacing::Balanced,
                 simple::Pacing::Smoothest => FramePacing::Smoothness,
             };
-            s.vrr = values.vrr;
+            if values.vrr {
+                set_vrr_choice(s, VrrChoice::On);
+            } else {
+                s.vrr = false;
+            }
             s.vsync = values.vsync;
             s.fractional_vsync = values.fractional_vsync;
         }
@@ -283,7 +287,11 @@ pub(crate) fn simple_apply(s: &mut Settings, display: &Display, caps: &simple::C
         simple::Pacing::Balanced => FramePacing::Balanced,
         simple::Pacing::Smoothest => FramePacing::Smoothness,
     };
-    s.vrr = values.vrr;
+    if values.vrr {
+        set_vrr_choice(s, VrrChoice::On);
+    } else {
+        s.vrr = false;
+    }
     s.vsync = values.vsync;
     s.fractional_vsync = values.fractional_vsync;
     // Set the codec first: PyroWave's own bitrate is not the conventional codec's, and "Best" would

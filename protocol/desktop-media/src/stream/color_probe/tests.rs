@@ -48,7 +48,7 @@ fn only_the_wanted_formats_are_decoded() {
 #[test]
 fn the_fixtures_are_above_every_backends_smallest_picture_and_stay_small() {
     for &(format, codec, name, data) in BASE_FIXTURES.iter().chain(&FIXTURES) {
-        let (info, _) = decode(media::Hardware::None, media::Pictures::default(), codec, data, &mut ProbeBudget::default())
+        let (info, _, _) = decode(media::Hardware::None, media::Pictures::default(), codec, data, &mut ProbeBudget::default())
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         assert!(info.width >= 256 && info.height >= 256, "{name}: {}x{}", info.width, info.height);
         assert_eq!(

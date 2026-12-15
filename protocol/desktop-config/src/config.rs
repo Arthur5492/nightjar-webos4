@@ -95,9 +95,13 @@ pub struct Settings {
     pub windowed_launcher: bool,
     pub video_scaling: VideoScaling,
     pub align_video_top: bool,
-    /// The display has variable refresh (G-Sync, FreeSync, HDMI VRR); enables Real VRR and
-    /// tear-free pacing automatically.
+    /// The display has variable refresh (G-Sync, FreeSync, HDMI VRR).
     pub vrr: bool,
+    /// Tear-free VRR (Windows and Linux, with `vrr`): On (`true`, default) waits out a scan
+    /// under way on Windows, commits synchronized flips on Linux KMS, and keeps `MAILBOX` on
+    /// Wayland; Fastest (`false`) presents immediately (`IMMEDIATE` on Wayland, async flips on
+    /// KMS, no scan-wait on Windows) for lowest latency and may tear.
+    pub vrr_tear_free: bool,
     /// Without VRR: wait for the display's refresh (no tearing).
     pub vsync: bool,
     /// Without VRR: how pictures wait for the display (Android's `frame_pacing`).

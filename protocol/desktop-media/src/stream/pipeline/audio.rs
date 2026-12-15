@@ -533,7 +533,8 @@ impl Audio {
                     counters.audio_underruns.fetch_add(1, Ordering::Relaxed);
                 }
                 if bursts_started {
-                    let target_lead_ms = (lead as f64) * 1000.0 / f64::from(self.sink_sample_rate().max(1));
+                    let target_lead_ms =
+                        (playout.target_lead() as f64) * 1000.0 / f64::from(self.sink_sample_rate().max(1));
                     eprintln!(
                         "nightjar: audio: packets arrive in late bursts, keeping them to grow the cushion ({:.1} ms queued before feed, target lead {:.1} ms, concealed {}, underruns {})",
                         f64::from(queued) / bytes_per_us / 1000.0,

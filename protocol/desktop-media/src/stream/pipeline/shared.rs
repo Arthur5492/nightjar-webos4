@@ -190,6 +190,10 @@ pub struct Shared {
     /// When the last of the pictures in a row the presenter could not show was ready (session
     /// clock, us; 0 for none): the decoder that made it gives way (`Decoder::presenter_refused`).
     pub present_refused: AtomicU64,
+    /// Latched true when a decoder thread observes `VK_ERROR_DEVICE_LOST` on the shared GPU
+    /// device, so stream exit or post-exit teardown always triggers renderer recovery even if
+    /// another exit won `Streaming::exit` first.
+    pub render_device_lost: Arc<std::sync::atomic::AtomicBool>,
     /// Monotonic counter incremented on `SDL_EVENT_AUDIO_DEVICE_ADDED`/`REMOVED` so the audio
     /// thread reopens hotplugged or recovered output streams without waiting for restart.
     pub audio_devices_changed: AtomicU64,
@@ -242,6 +246,7 @@ impl Shared {
             usb_pending: std::sync::atomic::AtomicBool::new(false),
             usb_native: Mutex::new(None),
             present_refused: AtomicU64::new(0),
+            render_device_lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             audio_devices_changed: AtomicU64::new(0),
             keep_decoder: std::sync::atomic::AtomicBool::new(false),
             background_muted: std::sync::atomic::AtomicBool::new(false),
@@ -282,6 +287,9 @@ impl Shared {
     }
 
     pub fn notify(&self, notice: Notice) {
+        if matches!(notice, Notice::RenderDeviceLost(_)) {
+            self.render_device_lost.store(true, Ordering::Release);
+        }
         lock(&self.notices).push(notice);
         self.wake();
     }
@@ -300,6 +308,9 @@ impl Shared {
             let mut notices = lock(&self.notices);
             if self.attempt.load(Ordering::SeqCst) != attempt {
                 return false;
+            }
+            if matches!(notice, Notice::RenderDeviceLost(_)) {
+                self.render_device_lost.store(true, Ordering::Release);
             }
             notices.push(notice);
         }

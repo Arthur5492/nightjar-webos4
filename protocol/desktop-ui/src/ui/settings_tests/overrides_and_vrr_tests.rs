@@ -156,6 +156,23 @@ fn the_vrr_rows_follow_their_own_gates() {
         windowed.drawn
     );
     assert!(!shows(&windowed, "Not used with Variable refresh rate"), "{:?}", windowed.drawn);
+    if crate::ui::settings::vrr_tear_free_applies() {
+        let mut f = display(Settings::default(), true);
+        assert!(row_words(&f, vrr_row).contains(&"On"), "{:?}", row_words(&f, vrr_row));
+        click_value(&mut f, vrr_row, "On");
+        click_last(&mut f, "Fastest");
+        f.settle();
+        assert_eq!((f.l.settings.vrr, f.l.settings.vrr_tear_free), (true, false));
+        assert!(row_words(&f, vrr_row).contains(&"Fastest"), "{:?}", row_words(&f, vrr_row));
+        click_value(&mut f, vrr_row, "Fastest");
+        click_last(&mut f, "Off");
+        f.settle();
+        assert!(!f.l.settings.vrr);
+        click_value(&mut f, vrr_row, "Off");
+        click_last(&mut f, "On");
+        f.settle();
+        assert_eq!((f.l.settings.vrr, f.l.settings.vrr_tear_free), (true, true));
+    }
 }
 
 /// Sharper colored text is one choice, Off or On; under PyroWave it has

@@ -120,16 +120,13 @@ pub(super) fn poc_offsets_valid(cycle: u32, poc_offsets_len: usize) -> bool {
     cycle == 0 || poc_offsets_len == cycle as usize
 }
 
-/// Whether a DPB format's optimal-tiling features carry both video features
-/// the setup/reference image is created with (`VIDEO_DECODE_DPB` for the
-/// reference slots, `VIDEO_DECODE_OUTPUT` — the DST-side feature — because
-/// the setup slot is the reconstruction target; Vulkan has no separate
-/// DST format-feature bit).
+/// Whether a distinct DPB format's optimal-tiling features carry
+/// `VIDEO_DECODE_DPB_KHR`. Distinct-mode DPB images are created with
+/// `VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR` only (never `VIDEO_DECODE_DST`,
+/// since `OutputMode::Coincide` is refused before this check), so Vulkan
+/// VUID-08333 / VUID-08334 requires only `VIDEO_DECODE_DPB_KHR` here.
 pub(super) fn dpb_format_features_ok(features: vk::FormatFeatureFlags) -> bool {
-    features.contains(
-        vk::FormatFeatureFlags::VIDEO_DECODE_DPB_KHR
-            | vk::FormatFeatureFlags::VIDEO_DECODE_OUTPUT_KHR,
-    )
+    features.contains(vk::FormatFeatureFlags::VIDEO_DECODE_DPB_KHR)
 }
 
 /// Whether an output format's optimal-tiling features carry the decode
@@ -158,9 +155,8 @@ pub(super) fn output_usage_with_storage(
 /// images with it (`libavcodec/vulkan_decode.c:1406-1407`); a combined
 /// `DPB | DST` query is refused with
 /// `ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR` by drivers whose formats support
-/// the two usages individually (observed on AMD), so DST support for a DPB
-/// image is verified through the format-features query instead (see
-/// [`dpb_format_features_ok`]), never through a combined usage query.
+/// the two usages individually (observed on AMD). Distinct DPB images only
+/// require `VIDEO_DECODE_DPB_KHR` (see [`dpb_format_features_ok`]).
 pub(super) fn dpb_format_query_usage() -> vk::ImageUsageFlags {
     vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
 }
@@ -195,6 +191,34 @@ pub(super) fn format_query_usage_not_supported(error: &VkDecodeError) -> bool {
         error,
         VkDecodeError::Vulkan(vk::Result::ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR)
     )
+}
+
+/// Picks the first video-decode queue family that supports `operation`, has `queueCount > 0`,
+/// and is present in SDL's created `enabled_mask` bitmask (`1 << family_index`), avoiding
+/// `VUID-vkGetDeviceQueue-queueFamilyIndex-00384` on devices with multiple video families.
+///
+/// # Safety
+/// `physical` must belong to `instance`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) unsafe fn pick_enabled_decode_family(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    operation: vk::VideoCodecOperationFlagsKHR,
+    enabled_mask: u32,
+) -> Option<u32> {
+    // SAFETY: Caller guarantees `physical` belongs to `instance`.
+    let families = unsafe { queue_families(instance, physical) };
+    families
+        .iter()
+        .enumerate()
+        .find(|&(index, &(flags, caps, count))| {
+            index < 32
+                && (enabled_mask & (1u32 << index)) != 0
+                && count > 0
+                && flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR)
+                && caps.contains(operation)
+        })
+        .map(|(index, _)| index as u32)
 }
 
 /// The first queue family decoding `operation` with a nonzero queue count
@@ -2113,8 +2137,14 @@ impl Session {
             )> = None;
             let mut first_refusal: Option<String> = None;
             for physical in physical_devices {
-                let probed = match probe_device(&instance, &instance_fns, physical, params, &coded)
-                {
+                let probed = match probe_device(
+                    &instance,
+                    &instance_fns,
+                    physical,
+                    params,
+                    &coded,
+                    video_family_hint,
+                ) {
                     Ok(Some(found)) => found,
                     Ok(None) => continue,
                     Err(e) => {
@@ -2231,7 +2261,7 @@ impl Session {
             if format_features_refused(dpb_features, output_features) {
                 return unsupported(format!(
                     "picked picture formats lack the required optimal-tiling decode features \
-                     (dpb 0x{:x} must carry VIDEO_DECODE_DPB|VIDEO_DECODE_OUTPUT, output 0x{:x} \
+                     (dpb 0x{:x} must carry VIDEO_DECODE_DPB, output 0x{:x} \
                      must carry VIDEO_DECODE_OUTPUT); caps were: {}",
                     dpb_features.as_raw(),
                     output_features.as_raw(),
@@ -3270,6 +3300,7 @@ unsafe fn probe_device(
     physical: vk::PhysicalDevice,
     params: &CodecParams,
     coded: &vk::Extent2D,
+    preferred_family: Option<u32>,
 ) -> Result<Option<(u32, Probe)>> {
     // SAFETY: Caller guarantees `physical` belongs to `instance`.
     unsafe {
@@ -3285,13 +3316,15 @@ unsafe fn probe_device(
             vk::VideoCodecOperationFlagsKHR::DECODE_H264,
             c"VK_KHR_video_decode_h264",
             coded,
+            preferred_family,
         )
     }
 }
 
 /// Probes one physical device for one codec's decode: the video-queue extensions
 /// (including this codec's `VK_KHR_video_decode_*`), a decode queue family advertising
-/// `operation`, and the capability answers for `profile`. `None` when the device has no
+/// `operation` (honoring `preferred_family` when a shared device constrains the created queue
+/// families), and the capability answers for `profile`. `None` when the device has no matching
 /// decode family for the codec at all (the caller logs each candidate's caps when it does).
 /// The H.264 wrapper above is this probe with the H.264 profile/extension, unchanged.
 ///
@@ -3306,6 +3339,7 @@ pub(super) unsafe fn probe_device_general(
     operation: vk::VideoCodecOperationFlagsKHR,
     codec_extension: &CStr,
     coded: &vk::Extent2D,
+    preferred_family: Option<u32>,
 ) -> Result<Option<(u32, Probe)>> {
     // SAFETY: Caller guarantees `physical` belongs to `instance`.
     unsafe {
@@ -3345,7 +3379,17 @@ pub(super) unsafe fn probe_device_general(
                 );
             }
         }
-        let Some(family) = pick_decode_family(&families, operation) else {
+        let Some(family) = (match preferred_family {
+            Some(wanted) => families
+                .get(wanted as usize)
+                .filter(|&&(flags, caps, count)| {
+                    count > 0
+                        && flags.contains(vk::QueueFlags::VIDEO_DECODE_KHR)
+                        && caps.contains(operation)
+                })
+                .map(|_| wanted),
+            None => pick_decode_family(&families, operation),
+        }) else {
             return Ok(None);
         };
         let queue_count = families[family as usize].2;

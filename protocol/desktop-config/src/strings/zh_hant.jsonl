@@ -2206,3 +2206,5 @@
 ["3D LUT file could not be loaded; showing uncalibrated video.", "無法載入 3D LUT 檔案；正在顯示未校準畫面。"]
 ["3D LUT color calibration could not be initialized on this GPU.", "無法在此 GPU 上初始化 3D LUT 色彩校準。"]
 ["This display could not be identified; move the window to a named monitor to assign a 3D LUT.", "無法辨識此顯示器；請將視窗移至已辨識的顯示器以指定 3D LUT。"]
+["Fastest", "最快"]
+["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "將 G-Sync、FreeSync 或自適應更新顯示器與收到的影格同步（取代影格調步）。開啟可防撕裂並保持均勻動作；最快會立即顯示影格但可能撕裂。"]

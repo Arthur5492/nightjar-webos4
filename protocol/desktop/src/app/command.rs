@@ -166,8 +166,7 @@ impl App {
                     plan.confirm_replace = true;
                     self.refresh_plan(&mut plan);
                     let stopping = self.take_stopping();
-                    self.attempts
-                        .begin(Connecting::start(*plan, self.waker.clone(), stopping));
+                    self.begin_attempt(Connecting::start(*plan, self.waker.clone(), stopping));
                 }
             }
             Command::Pair(host) => {

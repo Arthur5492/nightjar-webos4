@@ -117,6 +117,7 @@ pub(in crate::ui) fn value_text_for(key: &str, s: &Settings, display: &Display, 
         "capture_system_keys" | "system_keys_fullscreen_only" => tr(system_keys_name(SystemKeys::from_saved(s.capture_system_keys, s.system_keys_fullscreen_only))).to_owned(),
         "client_roaming" | "roaming_metered" => tr(roaming_name(Roaming::from_saved(s.client_roaming, s.roaming_metered))).to_owned(),
         "prefer_yuv444" => sharp_color_name(sharp_color(s)).to_owned(),
+        "vrr" | "vrr_tear_free" => vrr_choice_name(vrr_choice(s)).to_owned(),
         "align_video_top" => video_position_name(s.align_video_top).to_owned(),
         "width" | "height" | "native_scale" if s.width == 0 || s.height == 0 => {
             let scale = crate::stream_types::normalize_native_scale(s.native_scale);

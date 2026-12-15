@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 /// Total Android settings rows documented in `settings.toml`.
 pub const ANDROID_SETTING_COUNT: usize = 209;
 /// Total Desktop `Settings` fields declared in `settings.toml`.
-pub const DESKTOP_SETTING_COUNT: usize = 163;
+pub const DESKTOP_SETTING_COUNT: usize = 164;
 
 /// Default Hold Guide to open the Control Center duration in milliseconds.
 pub const DEFAULT_GUIDE_MENU_HOLD_MS: u32 = 1000;
@@ -144,7 +144,6 @@ pub const DESKTOP_RETIRED_KEYS: &[RetiredKey] = &[
     RetiredKey { key: "drop_late_frames", replacement: "" },
     RetiredKey { key: "host_frame_times", replacement: "" },
     RetiredKey { key: "present_at_host_times", replacement: "vrr" },
-    RetiredKey { key: "vrr_tear_free", replacement: "vrr" },
     RetiredKey { key: "vrr_wait", replacement: "" },
     RetiredKey { key: "early_decode", replacement: "" },
     RetiredKey { key: "vulkan_video_first", replacement: "" },

@@ -187,6 +187,9 @@ impl Streaming {
             true,
             crate::sdl::video_driver() == "wayland",
             crate::handheld::gamescope(),
+        ) && !super::wl_scanout::vrr_tearing(
+            settings.vrr_tear_free,
+            super::wl_scanout::env_on(super::wl_scanout::VRR_TEARING_ENV),
         );
         #[cfg(not(target_os = "linux"))]
         let keeps_mailbox = false;
@@ -199,7 +202,7 @@ impl Streaming {
         );
         let sync_env = std::env::var("NIGHTJAR_VRR_SYNC").ok();
         let vrr_sync = if connecting.plan.vrr {
-            present::VrrSync::choose(sync_env.as_deref(), true, cfg!(windows))
+            present::VrrSync::choose(sync_env.as_deref(), settings.vrr_tear_free, cfg!(windows))
         } else {
             present::VrrSync::Off
         };
@@ -388,6 +391,7 @@ impl Streaming {
             pipeline_rates: None,
             // A PC that set up no microphone gives Microphone only nothing to do.
             exit: mic_refused.then(|| Exit::Ended(Some(trf(MSG_MIC_NOT_ACCEPTED, &[&facts_host])))),
+            render_device_lost: false,
             toast: None,
             network_lost: false,
             network_moved: false,
@@ -673,7 +677,7 @@ impl Streaming {
         let session = self.session;
         (
             self.host_abr_stop.take(),
-            spawn_background(move || session.stop()),
+            reap_session(session),
         )
     }
 

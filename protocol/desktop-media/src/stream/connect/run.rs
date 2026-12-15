@@ -462,6 +462,9 @@ pub(crate) fn connect(
         interrupt,
     )
     .map_err(|e| {
+        if e.video_abandoned {
+            lock(&shared.teardowns).push(crate::stream::Teardown::abandoned());
+        }
         let host_failure = ((plan.recovery.is_none() || (packed444 && e.code == 400))
             && nightjar_policy::launch::refused_in_handshake(Some(e.stage.name())))
         .then(|| {
@@ -479,7 +482,7 @@ pub(crate) fn connect(
                 host_failure.as_deref(),
             );
         ConnectError {
-            retryable: recovery::transient_start(e.stage, e.code),
+            retryable: !e.video_abandoned && recovery::transient_start(e.stage, e.code),
             cause: start_cause(e.stage),
             message: start_failure_text(format!("Could not start the stream: {e}"), e.stage, || {
                 plan.recovery.is_none().then_some(host_failure).flatten()

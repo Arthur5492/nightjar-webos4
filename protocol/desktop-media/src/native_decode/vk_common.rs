@@ -39,8 +39,8 @@ pub(super) fn pool_initial_layout(is_dpb: bool) -> vk::ImageLayout {
     }
 }
 
-/// Whether the picked DPB/output formats' optimal-tiling features fail the
-/// decode-usage requirements (`VIDEO_DECODE_DPB|OUTPUT` on DPB,
+/// Whether the picked distinct DPB/output formats' optimal-tiling features fail
+/// the decode-usage requirements (`VIDEO_DECODE_DPB` on DPB,
 /// `VIDEO_DECODE_OUTPUT` on output).
 pub(super) fn format_features_refused(
     dpb_features: vk::FormatFeatureFlags,
@@ -1814,6 +1814,7 @@ pub(super) unsafe fn allocate_and_bind_session_memory(
 /// `device` and `open_guard` must refer to the same live Vulkan device,
 /// `queue_family`/`copy_family` must be valid on it, and `mem_props` must come
 /// from its physical device.
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn create_session_queue_objects(
     device: &ash::Device,
     queue_family: u32,

@@ -149,6 +149,14 @@ impl Drop for SessionLock {
 }
 
 #[cfg(target_os = "linux")]
+fn set_locked_if_running(sync: &LockSync, locked: bool) {
+    let guard = sync.0.lock().unwrap_or_else(PoisonError::into_inner);
+    if !guard.stop {
+        set_locked(locked);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn is_stopped(sync: &LockSync) -> bool {
     sync.0.lock().unwrap_or_else(PoisonError::into_inner).stop
 }
@@ -380,12 +388,12 @@ fn poll_logind_locked(sync: &LockSync) {
         };
         let session = {
             let _busy = DbusCallGuard::enter(sync);
-            Proxy::new(
-                &connection,
-                "org.freedesktop.login1",
-                path.as_str(),
-                "org.freedesktop.login1.Session",
-            )
+            zbus::blocking::proxy::Builder::<Proxy<'_>>::new(&connection)
+                .destination("org.freedesktop.login1")
+                .and_then(|b| b.path(path.as_str()))
+                .and_then(|b| b.interface("org.freedesktop.login1.Session"))
+                .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
+                .and_then(|b| b.build())
         };
         let session = match session {
             Ok(session) => session,
@@ -403,7 +411,7 @@ fn poll_logind_locked(sync: &LockSync) {
             };
             match locked {
                 Ok(locked) => {
-                    set_locked(locked);
+                    set_locked_if_running(sync, locked);
                     first_gen_failures = 0;
                     backoff = std::time::Duration::from_secs(1);
                 }

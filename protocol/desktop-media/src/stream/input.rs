@@ -1002,6 +1002,12 @@ impl Streaming {
     }
 }
 
+/// Whether audio output should be muted: a locked OS session always mutes (regardless of
+/// `mute_on_focus_loss`), while focus loss only mutes when `mute_on_focus_loss` is enabled.
+fn audio_should_mute(session_locked: bool, mute_on_focus_loss: bool, focused: bool) -> bool {
+    session_locked || (mute_on_focus_loss && !focused)
+}
+
 #[cfg(test)]
 mod mic_only_tests {
     use super::*;
@@ -1159,8 +1165,4 @@ mod mic_only_tests {
         assert!(audio_should_mute(false, true, false));
         assert!(!audio_should_mute(false, true, true));
     }
-}
-
-fn audio_should_mute(session_locked: bool, mute_on_focus_loss: bool, focused: bool) -> bool {
-    session_locked || (mute_on_focus_loss && !focused)
 }

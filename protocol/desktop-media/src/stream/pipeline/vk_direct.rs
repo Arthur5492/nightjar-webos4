@@ -98,6 +98,21 @@ unsafe fn shared_device(gpu: *mut c_void, codec: Codec) -> Result<SharedDevice, 
                  extensions (VK_KHR_video_queue, VK_KHR_video_decode_queue, {codec_label})"
             ));
         }
+        let decode_families = SDL_GetNumberProperty(
+            props,
+            c"SDL.gpu.device.vulkan.video_decode_queue_families".as_ptr(),
+            0,
+        ) as u32;
+        // SDL deliberately excludes its graphics queue family (`sdl.family`) from
+        // `video_decode_queue_families` because that family already has a created queue. The
+        // union of `decode_families` and `1 << sdl.family` is the exact set of queue families
+        // created on SDL's `VkDevice` (`VUID-vkGetDeviceQueue-queueFamilyIndex-00384`).
+        let enabled_families = decode_families | 1u32.checked_shl(sdl.family).unwrap_or(0);
+        let codec_op = match codec {
+            Codec::H264 => ash::vk::VideoCodecOperationFlagsKHR::DECODE_H264,
+            Codec::Hevc => ash::vk::VideoCodecOperationFlagsKHR::DECODE_H265,
+            Codec::Av1 => ash::vk::VideoCodecOperationFlagsKHR::DECODE_AV1,
+        };
         let get_instance_proc_addr = zero_copy::get_instance_proc_addr()?;
         let instance = ash::Instance::load(
             &ash::StaticFn {
@@ -105,12 +120,23 @@ unsafe fn shared_device(gpu: *mut c_void, codec: Codec) -> Result<SharedDevice, 
             },
             sdl.instance,
         );
+        let Some(video_family) = crate::native_decode::vk_decode::pick_enabled_decode_family(
+            &instance,
+            sdl.physical_device,
+            codec_op,
+            enabled_families,
+        ) else {
+            return Err(format!(
+                "no enabled queue family on SDL's Vulkan device supports {codec_label}"
+            ));
+        };
+        let video_queue_family = Some(video_family);
         let device = ash::Device::load(instance.fp_v1_0(), sdl.device);
         Ok(SharedDevice {
             instance,
             device,
             physical_device: sdl.physical_device,
-            video_queue_family: None,
+            video_queue_family,
             // SDL created its own graphics/present queue on `sdl.family`; passing it
             // avoids `copy_queue_family` picking a transfer-only family SDL never enabled
             // (`VUID-vkGetDeviceQueue-queueFamilyIndex-00384`).
@@ -171,21 +197,48 @@ enum NativeSession {
     Av1(Box<Av1Session>),
 }
 
+/// Failure classification returned by [`VkDirect::submit_frame`]: normal failures fall back to
+/// FFmpeg stickily, while confirmed Vulkan `VK_ERROR_DEVICE_LOST` on the shared render device
+/// stops decoding and propagates `Notice::RenderDeviceLost` so the launcher recovers the renderer
+/// instead of retrying FFmpeg on a dead device.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum VkDirectError {
+    Fallback(String),
+    DeviceLost(String),
+}
+
 impl NativeSession {
     /// Non-blocking GPU-confirmation poll (see each session's
-    /// `confirmed_decoded`): how many decodes' fences have signalled. An
-    /// error (device loss included) is the sticky-fallback FATAL path.
-    fn poll_confirmed(&mut self) -> Result<u64, String> {
+    /// `confirmed_decoded`): how many decodes' fences have signalled.
+    fn poll_confirmed(&mut self) -> Result<u64, VkDirectError> {
         match self {
-            NativeSession::H264(session) => session
-                .confirmed_decoded()
-                .map_err(|error| format!("native Vulkan video decode failed: {error}")),
-            NativeSession::Hevc(session) => session
-                .confirmed_decoded()
-                .map_err(|error| format!("native Vulkan HEVC decode failed: {error}")),
-            NativeSession::Av1(session) => session
-                .confirmed_decoded()
-                .map_err(|error| format!("native Vulkan AV1 decode failed: {error}")),
+            NativeSession::H264(session) => session.confirmed_decoded().map_err(|error| {
+                if matches!(error, VkDecodeError::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST)) {
+                    VkDirectError::DeviceLost(format!("native Vulkan video decode failed: {error}"))
+                } else {
+                    VkDirectError::Fallback(format!("native Vulkan video decode failed: {error}"))
+                }
+            }),
+            NativeSession::Hevc(session) => session.confirmed_decoded().map_err(|error| {
+                if matches!(
+                    error,
+                    VkHevcDecodeError::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST)
+                ) {
+                    VkDirectError::DeviceLost(format!("native Vulkan HEVC decode failed: {error}"))
+                } else {
+                    VkDirectError::Fallback(format!("native Vulkan HEVC decode failed: {error}"))
+                }
+            }),
+            NativeSession::Av1(session) => session.confirmed_decoded().map_err(|error| {
+                if matches!(
+                    error,
+                    VkAv1DecodeError::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST)
+                ) {
+                    VkDirectError::DeviceLost(format!("native Vulkan AV1 decode failed: {error}"))
+                } else {
+                    VkDirectError::Fallback(format!("native Vulkan AV1 decode failed: {error}"))
+                }
+            }),
         }
     }
 }
@@ -205,6 +258,8 @@ enum DecodeFail {
     /// `ReferenceEvicted`): fatal normally, but triggers one session rebuild
     /// when recovering from `awaiting_idr` on a keyframe.
     StaleDpb(String),
+    /// Shared Vulkan render device returned `VK_ERROR_DEVICE_LOST`.
+    DeviceLost(String),
     Fatal(String),
 }
 
@@ -251,6 +306,9 @@ fn decode_vk_picture(
                 error @ VkDecodeError::ReferenceEvicted => {
                     DecodeFail::StaleDpb(format!("native Vulkan video decode failed: {error}"))
                 }
+                error @ VkDecodeError::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST) => {
+                    DecodeFail::DeviceLost(format!("native Vulkan video decode failed: {error}"))
+                }
                 other => DecodeFail::Fatal(format!("native Vulkan video decode failed: {other}")),
             })
             .map(Some),
@@ -264,10 +322,13 @@ fn decode_vk_picture(
                 error if av1_rebuild_kind(&error) == super::RebuildKind::ParameterChange => {
                     DecodeFail::ParameterChange(format!("native Vulkan AV1 decode failed: {error}"))
                 }
-                error @ (VkAv1DecodeError::MissingReference | VkAv1DecodeError::DpbExhausted) => {
+                error @ VkAv1DecodeError::MissingReference => {
                     DecodeFail::StaleDpb(format!("native Vulkan AV1 decode failed: {error}"))
                 }
-                other => DecodeFail::Fatal(format!("native Vulkan video decode failed: {other}")),
+                error @ VkAv1DecodeError::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST) => {
+                    DecodeFail::DeviceLost(format!("native Vulkan AV1 decode failed: {error}"))
+                }
+                other => DecodeFail::Fatal(format!("native Vulkan AV1 decode failed: {other}")),
             })
             .map(Some),
         _ => Err(DecodeFail::Fatal(
@@ -338,6 +399,11 @@ fn hevc_attempt<T>(result: Result<Option<T>, VkHevcDecodeError>) -> Result<Optio
         Err(error @ (VkHevcDecodeError::MissingReference(_) | VkHevcDecodeError::DpbExhausted)) => {
             Err(DecodeFail::StaleDpb(format!(
                 "native Vulkan video decode failed: {error}"
+            )))
+        }
+        Err(error @ VkHevcDecodeError::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST)) => {
+            Err(DecodeFail::DeviceLost(format!(
+                "native Vulkan HEVC decode failed: {error}"
             )))
         }
         Err(other) => Err(DecodeFail::Fatal(format!(
@@ -411,10 +477,11 @@ impl VkDirect {
         finish_rebuild(&mut self.stall_since_us, &mut self.said_full, &mut self.rebuilds);
     }
 
-    /// Submits one access unit. `Err(reason)` means the native path cannot run for this
-    /// stream and the caller falls back to FFmpeg stickily; a picture whose output ring is
-    /// fully leased is counted replaced and dropped (`Ok`), mirroring the queue it came from.
-    pub(super) fn submit_frame(&mut self, frame: &Frame) -> Result<DecodeStatus, String> {
+    /// Submits one access unit. `Err(VkDirectError::Fallback(reason))` falls back to FFmpeg
+    /// stickily; `Err(VkDirectError::DeviceLost(reason))` propagates `Notice::RenderDeviceLost`
+    /// without retrying FFmpeg on a lost renderer; a picture whose output ring is fully leased is
+    /// counted replaced and dropped (`Ok`), mirroring the queue it came from.
+    pub(super) fn submit_frame(&mut self, frame: &Frame) -> Result<DecodeStatus, VkDirectError> {
         let now_us = session::now_us();
         // Stall accounting keys off GPU-confirmed decodes, never submit
         // returns: sync this session's confirmed count into the shared
@@ -423,12 +490,12 @@ impl VkDirect {
         if let Some(session) = self.session.as_mut() {
             let confirmed = match session.poll_confirmed() {
                 Ok(confirmed) => confirmed,
-                Err(message) => {
+                Err(err) => {
                     self.shared
                         .counters
                         .decode_errors
                         .fetch_add(1, Ordering::Relaxed);
-                    return Err(message);
+                    return Err(err);
                 }
             };
             let delta = confirmed_delta(self.applied_confirmed, confirmed);
@@ -441,7 +508,8 @@ impl VkDirect {
                 self.stall_since_us = None;
             }
         }
-        check_stall(self.stall_since_us, now_us, "native Vulkan video")?;
+        check_stall(self.stall_since_us, now_us, "native Vulkan video")
+            .map_err(VkDirectError::Fallback)?;
 
         let started = session::now_us();
         // Parse -> open -> decode, retried exactly once after an in-rung rebuild
@@ -475,10 +543,10 @@ impl VkDirect {
                         .counters
                         .decode_errors
                         .fetch_add(1, Ordering::Relaxed);
-                    return Err(format!(
+                    return Err(VkDirectError::Fallback(format!(
                         "native Vulkan {} could not parse the access unit: {error}",
                         codec_label(self.codec)
-                    ));
+                    )));
                 }
             };
             let au_is_keyframe = pictures
@@ -532,7 +600,7 @@ impl VkDirect {
                         .counters
                         .decode_errors
                         .fetch_add(1, Ordering::Relaxed);
-                    return Err(match self.codec {
+                    return Err(VkDirectError::Fallback(match self.codec {
                         Codec::Hevc => "native Vulkan HEVC only decodes 8- or 10-bit \
                          4:2:0/4:4:4 (other depths and chroma are refused here, not copied)"
                             .to_owned(),
@@ -540,7 +608,7 @@ impl VkDirect {
                          4:2:0/4:4:4 (other depths and chroma are refused here, not copied)"
                             .to_owned(),
                         _ => "native Vulkan video only decodes 8- or 10-bit 4:2:0 H.264".to_owned(),
-                    });
+                    }));
                 }
                 self.shapes.push((display_w, display_h, coded_w, coded_h, supported_shape, ten_bit));
             }
@@ -567,22 +635,37 @@ impl VkDirect {
                     // can sample its pictures there; without that device there is nothing to
                     // present on, and the rung refuses visibly (sticky FFmpeg fallback).
                     if self.gpu == 0 {
-                        return Err(
-                        "native Vulkan video needs the GPU renderer's Vulkan device, which this \
-                     renderer does not have"
-                            .into(),
-                    );
+                        return Err(VkDirectError::Fallback(
+                            "native Vulkan video needs the GPU renderer's Vulkan device, which this \
+                             renderer does not have"
+                                .into(),
+                        ));
                     }
                     // SAFETY: `gpu` is the renderer's live SDL GPU device, kept alive by the
                     // renderer for the stream's life (see `shared_device`).
                     let shared = unsafe { shared_device(self.gpu as *mut c_void, self.codec) }
-                        .map_err(|error| format!("native Vulkan video session refused: {error}"))?;
+                        .map_err(|error| {
+                            VkDirectError::Fallback(format!(
+                                "native Vulkan video session refused: {error}"
+                            ))
+                        })?;
                     let session = match (&self.codec, parsed) {
                         (Codec::H264, Parsed::H264(info)) => {
                             let session =
                                 H264Session::open_on_device(&info.params, capacity, shared)
                                     .map_err(|error| {
-                                        format!("native Vulkan video session refused: {error}")
+                                        if matches!(
+                                            error,
+                                            VkDecodeError::Vulkan(ash::vk::Result::ERROR_DEVICE_LOST)
+                                        ) {
+                                            VkDirectError::DeviceLost(format!(
+                                                "native Vulkan video session lost the device: {error}"
+                                            ))
+                                        } else {
+                                            VkDirectError::Fallback(format!(
+                                                "native Vulkan video session refused: {error}"
+                                            ))
+                                        }
                                     })?;
                             eprintln!(
                                 "nightjar: video decoder h264 native vulkan (direct, {})",
@@ -594,7 +677,20 @@ impl VkDirect {
                             let session =
                                 HevcSession::open_on_device(&info.params, capacity, shared)
                                     .map_err(|error| {
-                                        format!("native Vulkan video session refused: {error}")
+                                        if matches!(
+                                            error,
+                                            VkHevcDecodeError::Vulkan(
+                                                ash::vk::Result::ERROR_DEVICE_LOST
+                                            )
+                                        ) {
+                                            VkDirectError::DeviceLost(format!(
+                                                "native Vulkan HEVC session lost the device: {error}"
+                                            ))
+                                        } else {
+                                            VkDirectError::Fallback(format!(
+                                                "native Vulkan video session refused: {error}"
+                                            ))
+                                        }
                                     })?;
                             eprintln!(
                                 "nightjar: video decoder hevc native vulkan (direct, {})",
@@ -606,7 +702,20 @@ impl VkDirect {
                             let session =
                                 Av1Session::open_on_device(&info.params, capacity, shared)
                                     .map_err(|error| {
-                                        format!("native Vulkan video session refused: {error}")
+                                        if matches!(
+                                            error,
+                                            VkAv1DecodeError::Vulkan(
+                                                ash::vk::Result::ERROR_DEVICE_LOST
+                                            )
+                                        ) {
+                                            VkDirectError::DeviceLost(format!(
+                                                "native Vulkan AV1 session lost the device: {error}"
+                                            ))
+                                        } else {
+                                            VkDirectError::Fallback(format!(
+                                                "native Vulkan video session refused: {error}"
+                                            ))
+                                        }
                                     })?;
                             eprintln!(
                                 "nightjar: video decoder av1 native vulkan (direct, {})",
@@ -614,7 +723,11 @@ impl VkDirect {
                             );
                             NativeSession::Av1(Box::new(session))
                         }
-                        _ => return Err("native Vulkan parsed codec mismatch".to_owned()),
+                        _ => {
+                            return Err(VkDirectError::Fallback(
+                                "native Vulkan parsed codec mismatch".to_owned(),
+                            ));
+                        }
                     };
                     arm_stall_since(&mut self.stall_since_us, started);
                     self.session = Some(session);
@@ -758,7 +871,7 @@ impl VkDirect {
                             .counters
                             .decode_errors
                             .fetch_add(1, Ordering::Relaxed);
-                        return Err(message);
+                        return Err(VkDirectError::Fallback(message));
                     }
                     Err(DecodeFail::StaleDpb(message)) => {
                         if !rebuilt
@@ -787,14 +900,21 @@ impl VkDirect {
                             .counters
                             .decode_errors
                             .fetch_add(1, Ordering::Relaxed);
-                        return Err(message);
+                        return Err(VkDirectError::Fallback(message));
+                    }
+                    Err(DecodeFail::DeviceLost(message)) => {
+                        self.shared
+                            .counters
+                            .decode_errors
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(VkDirectError::DeviceLost(message));
                     }
                     Err(DecodeFail::Fatal(message)) => {
                         self.shared
                             .counters
                             .decode_errors
                             .fetch_add(1, Ordering::Relaxed);
-                        return Err(message);
+                        return Err(VkDirectError::Fallback(message));
                     }
                 }
             } // for (parsed, shape) in pictures
@@ -1006,6 +1126,12 @@ mod tests {
         assert!(matches!(
             hevc_attempt(Err::<Option<()>, _>(VkHevcDecodeError::PipelineFull)),
             Err(DecodeFail::Full)
+        ));
+        assert!(matches!(
+            hevc_attempt(Err::<Option<()>, _>(VkHevcDecodeError::Vulkan(
+                ash::vk::Result::ERROR_DEVICE_LOST
+            ))),
+            Err(DecodeFail::DeviceLost(_))
         ));
         assert!(matches!(
             hevc_attempt(Err::<Option<()>, _>(VkHevcDecodeError::BadParams("x"))),

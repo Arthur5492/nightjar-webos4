@@ -329,7 +329,7 @@ fn decode_family_pick_skips_zero_queue_count() {
 fn format_feature_gates_and_storage_follow_the_features() {
     let dpb = vk::FormatFeatureFlags::VIDEO_DECODE_DPB_KHR;
     let dst = vk::FormatFeatureFlags::VIDEO_DECODE_OUTPUT_KHR;
-    assert!(!dpb_format_features_ok(dpb), "DPB-only features refuse");
+    assert!(dpb_format_features_ok(dpb), "DPB-only features suffice for distinct DPB images");
     assert!(!dpb_format_features_ok(dst), "OUTPUT-only features refuse");
     assert!(dpb_format_features_ok(dpb | dst));
     assert!(output_format_features_ok(dst));

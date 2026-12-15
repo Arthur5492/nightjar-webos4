@@ -2206,3 +2206,5 @@
 ["3D LUT file could not be loaded; showing uncalibrated video.", "3D LUT dosyası yüklenemedi; kalibre edilmemiş video gösteriliyor."]
 ["3D LUT color calibration could not be initialized on this GPU.", "3D LUT renk kalibrasyonu bu GPU üzerinde başlatılamadı."]
 ["This display could not be identified; move the window to a named monitor to assign a 3D LUT.", "Bu ekran tanımlanamadı; 3D LUT atamak için pencereyi tanımlanan bir monitöre taşıyın."]
+["Fastest", "En hızlı"]
+["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "G-Sync, FreeSync veya uyarlanabilir ekranları gelen karelere eşitler (Kare zamanlamanın yerini alır). Açık, dengeli hareketle yırtılmayı önler; En hızlı, kareleri anında gösterir ve yırtılma olabilir."]

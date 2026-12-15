@@ -709,6 +709,9 @@ impl Pacer {
             // round: the clock forgets the frames it saw (its clock sync stays).
             self.clock.reset();
             self.clock_on_grid = self.host_grid();
+            if self.decode_queue_observed {
+                self.clock.observe_decode_queue(self.decode_queue);
+            }
         }
         let (present_us, hold_us, late) = match self.mode {
             PacingMode::HostTimes => {

@@ -437,6 +437,9 @@ pub struct StartError {
     pub stage: Stage,
     pub code: i32,
     pub message: String,
+    /// True if rolling back a partially-started session had to abandon a wedged video thread
+    /// that may still borrow the decoder / GPU device.
+    pub video_abandoned: bool,
 }
 
 impl std::fmt::Display for StartError {
@@ -527,7 +530,7 @@ impl Session {
                 parts.shared.started();
                 Ok(Session { parts })
             }
-            Err(error) => {
+            Err(mut error) => {
                 // One report per attempt: the stage failure, never a termination beside it.
                 if let Some(code) = parts.shared.start_failed() {
                     listener.log(&format!(
@@ -535,7 +538,7 @@ impl Session {
                     ));
                 }
                 listener.stage_failed(error.stage, error.code);
-                parts.teardown();
+                error.video_abandoned = !parts.teardown();
                 Err(error)
             }
         }
@@ -826,13 +829,20 @@ impl Session {
 
     /// `LiStopConnection`: stops every stream; no termination is reported afterwards.
     pub fn stop(mut self) {
-        self.parts.teardown();
+        let _ = self.parts.teardown();
+    }
+
+    /// Like [`Self::stop`], returning `true` when video threads stopped cleanly or `false` if a
+    /// wedged video thread was abandoned past the teardown deadline and may still hold the
+    /// decoder / GPU device.
+    pub fn stop_checked(mut self) -> bool {
+        self.parts.teardown()
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.parts.teardown();
+        let _ = self.parts.teardown();
     }
 }
 

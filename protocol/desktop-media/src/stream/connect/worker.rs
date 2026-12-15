@@ -103,6 +103,19 @@ pub(in crate::stream) fn wait_for_previous_until(
     let began = Instant::now();
     let mut refusal: Option<String> = None;
     for mut ended in previous {
+        if ended.is_abandoned() {
+            if !interrupt.is_interrupted() {
+                eprintln!(
+                    "nightjar: a previous session abandoned a wedged video thread; refusing to start while it holds the device"
+                );
+                refusal.get_or_insert_with(|| {
+                    "The previous stream is still ending. Please wait a moment and try again."
+                        .to_owned()
+                });
+            }
+            lock(&shared.teardowns).push(ended);
+            continue;
+        }
         let mut stopped = ended.join_until(Instant::now());
         while !stopped && !interrupt.is_interrupted() && Instant::now() < deadline {
             stopped = ended.join_until((Instant::now() + Duration::from_millis(20)).min(deadline));
@@ -136,6 +149,12 @@ impl Connecting {
     /// Sessions this attempt set aside to stop.
     pub fn take_teardowns(&self) -> Vec<crate::stream::Teardown> {
         std::mem::take(&mut *lock(&self.shared.teardowns))
+    }
+
+    /// Shared device-loss latch for this attempt's decoder/session threads, watched by `Recovery`
+    /// across start and asynchronous teardown.
+    pub fn loss_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.shared.render_device_lost.clone()
     }
 
     /// The game this stream plays, for the recent list.
@@ -212,24 +231,30 @@ impl Connecting {
                             crate::ios_bridge::deactivate_audio_session();
                             Err(message.into())
                         }
-                        Ok(()) => match connect_with_recovery(
-                            &mut worker_plan,
-                            worker_shared,
-                            &worker_interrupt,
-                        ) {
-                            Ok((session, _)) if worker_interrupt.is_interrupted() => {
-                                session.stop();
-                                #[cfg(target_os = "ios")]
-                                crate::ios_bridge::deactivate_audio_session();
-                                Err("Cancelled.".into())
+                        Ok(()) => {
+                            let teardown_shared = worker_shared.clone();
+                            match connect_with_recovery(
+                                &mut worker_plan,
+                                worker_shared,
+                                &worker_interrupt,
+                            ) {
+                                Ok((session, _)) if worker_interrupt.is_interrupted() => {
+                                    if !session.stop_checked() {
+                                        lock(&teardown_shared.teardowns)
+                                            .push(crate::stream::Teardown::abandoned());
+                                    }
+                                    #[cfg(target_os = "ios")]
+                                    crate::ios_bridge::deactivate_audio_session();
+                                    Err("Cancelled.".into())
+                                }
+                                Ok((session, facts)) => Ok((session, facts, worker_plan)),
+                                Err(e) => {
+                                    #[cfg(target_os = "ios")]
+                                    crate::ios_bridge::deactivate_audio_session();
+                                    Err(e)
+                                }
                             }
-                            Ok((session, facts)) => Ok((session, facts, worker_plan)),
-                            Err(e) => {
-                                #[cfg(target_os = "ios")]
-                                crate::ios_bridge::deactivate_audio_session();
-                                Err(e)
-                            }
-                        },
+                        }
                     }
                 };
                 if let Err(err) = sender.send(result) {

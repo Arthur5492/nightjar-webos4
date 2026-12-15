@@ -626,3 +626,62 @@ fn clip_sizes_are_measured_in_stream_pixels() {
     m.on_state(20, HostState { clip: Some(large), ..visible(0, 0) }, Some((0, 0)), TOL);
     assert!(!m.host_wants_relative(20), "10 % of the picture on both sides is not a lock");
 }
+
+#[test]
+fn controller_follow_suppresses_delayed_physical_mouse_echoes() {
+    let mut m = automatic();
+    let follow_tol = controller_follow_tolerance((3840, 2160));
+    let echo_tol = echo_tolerance((3840, 2160), 2.0);
+    // Physical mouse moves from 10000 -> 10500; client notes 10000 as sent.
+    m.note_sent(10000, 10000);
+    // Delayed echo of 10000 arrives while local cursor is already at 10500: must not warp back.
+    assert_eq!(
+        m.on_controller_mouse_state(50, visible(10000, 10000), Some((10500, 10000)), echo_tol, follow_tol),
+        None,
+        "delayed physical-mouse echo must be suppressed instead of warping backward"
+    );
+    // Genuine 1-pixel controller step (not in sent echoes) still follows smoothly.
+    let one_px = (65535u32 / 3839) as u16 + 1;
+    assert_eq!(
+        m.on_controller_mouse_state(60, visible(10500 + one_px, 10000), Some((10500, 10000)), echo_tol, follow_tol),
+        Some((10500 + one_px, 10000)),
+        "controller-driven 1 px move still follows"
+    );
+
+    // Coalesced echo: physical mouse moved 10460 -> 10500 (local already at 10500), then a
+    // 1 px controller nudge moves the host to 10500 + one_px BEFORE 10500 was separately ACKed.
+    // Because 10500 + one_px is still within 4K echo_tol (~164 units) of 10500, it must NOT be
+    // swallowed once local already reached the latest sent physical position.
+    let mut coalesced = automatic();
+    coalesced.note_sent(10460, 10000);
+    coalesced.note_sent(10500, 10000);
+    assert_eq!(
+        coalesced.on_controller_mouse_state(
+            70,
+            visible(10500 + one_px, 10000),
+            Some((10500, 10000)),
+            echo_tol,
+            follow_tol,
+        ),
+        Some((10500 + one_px, 10000)),
+        "coalesced physical ACK + 1 px controller nudge must not be swallowed"
+    );
+
+    // Conversely, if a delayed earlier step (10460) arrives while local is at 10500 (even though
+    // 10460 is within 4K echo_tol of 10500), it is closer to the earlier entry 10460 and MUST
+    // still be suppressed rather than warping the pointer backward.
+    let mut delayed_close = automatic();
+    delayed_close.note_sent(10460, 10000);
+    delayed_close.note_sent(10500, 10000);
+    assert_eq!(
+        delayed_close.on_controller_mouse_state(
+            80,
+            visible(10460, 10000),
+            Some((10500, 10000)),
+            echo_tol,
+            follow_tol,
+        ),
+        None,
+        "delayed earlier physical step within echo_tol must still be suppressed"
+    );
+}

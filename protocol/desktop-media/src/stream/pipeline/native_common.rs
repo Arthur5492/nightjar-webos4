@@ -308,10 +308,17 @@ pub(super) fn parsed_transfer_characteristics(parsed: &Parsed) -> Option<u32> {
     }
 }
 
-/// Whether this access unit may open a fresh session: the parsed picture is a keyframe for
-/// its codec (H.264/HEVC `is_idr`, AV1 `KeyFrame`), or the host signalled `FrameType::Idr`.
+/// Whether this access unit may open a fresh session: the parsed picture is an independently
+/// decodable keyframe for its codec (H.264/HEVC `is_idr`, coded AV1 `KeyFrame` — never a
+/// `show_existing_frame` keyframe that depends on prior DPB state), or the host signalled
+/// `FrameType::Idr` on a non-show-existing picture.
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 pub(super) fn parsed_is_keyframe(parsed: &Parsed, frame_type: FrameType) -> bool {
+    if let Parsed::Av1(info) = parsed
+        && info.frame.show_existing_frame
+    {
+        return false;
+    }
     frame_type == FrameType::Idr
         || match parsed {
             Parsed::H264(info) => info.is_idr,

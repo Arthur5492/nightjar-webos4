@@ -2206,3 +2206,5 @@
 ["3D LUT file could not be loaded; showing uncalibrated video.", "3D LUT ファイルを読み込めませんでした。未キャリブレーションの映像を表示します。"]
 ["3D LUT color calibration could not be initialized on this GPU.", "この GPU で 3D LUT カラーキャリブレーションを初期化できませんでした。"]
 ["This display could not be identified; move the window to a named monitor to assign a 3D LUT.", "このディスプレイを識別できませんでした。3D LUT を設定するにはウィンドウを識別可能なモニターへ移動してください。"]
+["Fastest", "最速"]
+["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "G-Sync、FreeSync、または可変リフレッシュ対応画面を受信フレームに同期します（フレームペーシングの代わり）。オンはティアリングを防いで滑らかに表示し、最速は即座に表示するためティアリングが生じる場合があります。"]

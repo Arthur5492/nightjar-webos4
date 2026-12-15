@@ -47,11 +47,13 @@ impl App {
         );
         // Without V-Sync the GPU renderer tears where it can (`prefers_immediate`); the property
         // holds for the stream, so the VRR pacing's later interval changes follow it too.
-        // Tear-free VRR (`MAILBOX`) is the default on Wayland; `NIGHTJAR_WAYLAND_VRR_TEARING=1`
-        // opts into tearing `IMMEDIATE` under VRR (`wl_scanout::vrr_tearing`).
+        // Without V-Sync the GPU renderer tears where it can (`prefers_immediate`); the property
+        // holds for the stream, so the VRR pacing's later interval changes follow it too.
+        // A VRR stream with `vrr_tear_free = false` ("Fastest") presents `IMMEDIATE` on Wayland
+        // unless `NIGHTJAR_WAYLAND_VRR_TEARING=0` overrides it (`wl_scanout::vrr_tearing`).
         #[cfg(target_os = "linux")]
         sdl::set_vrr_tearing(stream::wl_scanout::vrr_tearing(
-            false,
+            settings.vrr_tear_free,
             stream::wl_scanout::env_on(stream::wl_scanout::VRR_TEARING_ENV),
         ));
         // "HDR brightness follows the desktop": an installed description follows it in place.
@@ -357,7 +359,7 @@ impl App {
         {
             let wishes = stream::kms_scanout::Wishes {
                 tearing: pacing != stream::present::PacingMode::Vsync,
-                tear_free: true,
+                tear_free: settings.vrr_tear_free,
                 vrr: settings.vrr,
                 fps: streaming.facts.fps.max(1) as u32,
             };
@@ -742,7 +744,7 @@ impl App {
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed());
+                .is_some_and(|(s, _)| s.render_device_lost());
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
@@ -895,7 +897,7 @@ impl App {
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed());
+                .is_some_and(|(s, _)| s.render_device_lost());
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
@@ -1243,7 +1245,7 @@ impl App {
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed())
+                .is_some_and(|(s, _)| s.render_device_lost())
         {
             if crate::render_device::is_exit_event(kind)
                 && let Some((s, _)) = self.streaming.as_mut()

@@ -2206,3 +2206,5 @@
 ["3D LUT file could not be loaded; showing uncalibrated video.", "Không thể tải tệp 3D LUT; đang hiển thị video chưa hiệu chỉnh."]
 ["3D LUT color calibration could not be initialized on this GPU.", "Không thể khởi tạo hiệu chỉnh màu 3D LUT trên GPU này."]
 ["This display could not be identified; move the window to a named monitor to assign a 3D LUT.", "Không thể nhận diện màn hình này; hãy di chuyển cửa sổ sang màn hình có tên để gán 3D LUT."]
+["Fastest", "Nhanh nhất"]
+["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "Đồng bộ màn hình G-Sync, FreeSync hoặc tần số quét thích ứng với khung hình đến (thay thế Nhịp độ khung hình). Bật chống xé hình với chuyển động đều; Nhanh nhất hiển thị ngay và có thể xé hình."]

@@ -222,9 +222,9 @@ mod state;
 mod types;
 
 pub use types::{
-    host_client_for, prune_teardowns, reap_session, sheet_chord, spawn_background, Display, Exit,
-    Facts, HostDiagnostics, LaunchPlan, Overlay, OverlayChange, Sheet, SheetChord, Teardown, Wait,
-    LATENCY_CSV, TOAST_SHOWN,
+    host_client_for, prune_teardowns, reap_session, sheet_chord, spawn_background,
+    spawn_background_checked, Display, Exit, Facts, HostDiagnostics, LaunchPlan, Overlay,
+    OverlayChange, Sheet, SheetChord, Teardown, Wait, LATENCY_CSV, TOAST_SHOWN,
 };
 use state::*;
 use types::*;
@@ -424,6 +424,10 @@ pub struct Streaming {
     /// The host's latest pipeline frame rates; `None` until it sends them.
     pipeline_rates: Option<PipelineRatesReport>,
     pub exit: Option<Exit>,
+    /// Latched true whenever render-device loss is observed on this stream (SDL event, native
+    /// Vulkan `VK_ERROR_DEVICE_LOST`, or D3D11 removal), even if another exit reason already
+    /// populated `self.exit` so renderer recovery is never masked.
+    render_device_lost: bool,
     /// The Settings section to open once the stream has ended, as the Control Center's Controller settings asks.
     pub settings_after: Option<&'static str>,
     /// The Control Center's Controller settings was chosen once: the second choice leaves the stream.

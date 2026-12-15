@@ -62,16 +62,6 @@ impl FrameLock {
     }
 }
 
-struct TransitionSync {
-    pool: vk::CommandPool,
-    commands: vk::CommandBuffer,
-    fence: vk::Fence,
-}
-
-// SAFETY: `TransitionSync` sits inside `ImportDevice`'s `Mutex` and its Vulkan handles
-// are only used with `ImportDevice`'s `device`.
-unsafe impl Send for TransitionSync {}
-
 /// The renderer's device as the imports use it: its own functions, as `Planes` loads them.
 struct ImportDevice {
     instance: ash::Instance,
@@ -80,23 +70,20 @@ struct ImportDevice {
     memory_fd: ash::khr::external_memory_fd::Device,
     /// The property flags of each of the device's memory types.
     memory_types: Vec<vk::MemoryPropertyFlags>,
-    /// The renderer's queue, its family and the lock SDL holds around it: the queue the
-    /// map-time transition (`transition_imported`) is submitted on, under the lock as
-    /// every other queue use of this device (FFmpeg submits at map on its compute queue).
-    queue: vk::Queue,
-    family: u32,
-    lock: *mut SDL_Mutex,
-    /// Reusable command pool, primary buffer, and fence for `transition_imported` so
-    /// uncached imports do not create and destroy a pool + fence per picture.
-    transition: std::sync::Mutex<Option<TransitionSync>>,
+    /// SDL's queue mutex, taken around `vkDeviceWaitIdle` when draining retired imports on teardown.
+    sdl_lock: *mut SDL_Mutex,
+    /// Queue family index used for VA-API <-> Vulkan ownership transfers:
+    /// `VK_QUEUE_FAMILY_FOREIGN_EXT` when `VK_EXT_queue_family_foreign` is enabled on the SDL
+    /// device (required for unproven foreign producers), else `VK_QUEUE_FAMILY_EXTERNAL`.
+    external_queue_family: u32,
 }
 
 // SAFETY: `ImportDevice` is built once by `of` and only ever used through `&self` — no
 // method mutates it, so sharing it cannot race a writer: `instance`, `physical_device`,
 // `device` and `memory_fd` are ash handle/function-table wrappers (already `Send`+`Sync`,
 // as `SharedDevice`'s identical fields are), every call on them acts on a distinct object
-// the caller supplies, and `memory_types` is written once at construction and read
-// afterwards.
+// the caller supplies, `sdl_lock` is SDL's recursive mutex, and `memory_types` is written
+// once at construction and read afterwards.
 unsafe impl Send for ImportDevice {}
 unsafe impl Sync for ImportDevice {}
 
@@ -108,6 +95,15 @@ impl ImportDevice {
         // SAFETY: Caller guarantees `gpu` is a live SDL GPU device with Vulkan sharing properties.
         unsafe {
             let sdl = SdlVulkan::of_device(gpu)?;
+            let props = SDL_GetGPUDeviceProperties(gpu);
+            let extensions = super::Extensions(
+                SDL_GetNumberProperty(props, super::EXTENSIONS_PROPERTY.as_ptr(), 0) as u32,
+            );
+            let external_queue_family = if extensions.has_foreign_queue() {
+                vk::QUEUE_FAMILY_FOREIGN_EXT
+            } else {
+                vk::QUEUE_FAMILY_EXTERNAL
+            };
             let instance = ash::Instance::load(
                 &ash::StaticFn {
                     get_instance_proc_addr: zero_copy::get_instance_proc_addr()?,
@@ -127,18 +123,16 @@ impl ImportDevice {
                 device,
                 memory_fd,
                 memory_types,
-                queue: sdl.queue,
-                family: sdl.family,
-                lock: sdl.lock,
-                transition: std::sync::Mutex::new(None),
+                sdl_lock: sdl.lock,
+                external_queue_family,
             })
         }
     }
 
     /// Whether the driver imports a DMA-BUF of `modifier` as a `format` image with `usage` and
     /// `flags` (the copy reads it as TRANSFER_SRC; sampling needs SAMPLED plus `MUTABLE_FORMAT`
-    /// for multi-planar per-plane views), as hwcontext_vulkan asks before its own import; creating
-    /// one it does not would be undefined.
+    /// with a non-empty `VkImageFormatListCreateInfo` per `VUID-02313`), as hwcontext_vulkan asks
+    /// before its own import; creating one it does not would be undefined.
     unsafe fn check_importable(
         &self,
         format: vk::Format,
@@ -151,7 +145,18 @@ impl ImportDevice {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let info = vk::PhysicalDeviceImageFormatInfo2::default()
+        let mut format_list = if flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT) {
+            let Some(view_formats) = compatible_view_formats(format) else {
+                return Err(format!(
+                    "no compatible plane view format list for mutable DRM-modifier format {}",
+                    format.as_raw()
+                ));
+            };
+            Some(vk::ImageFormatListCreateInfo::default().view_formats(view_formats))
+        } else {
+            None
+        };
+        let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
             .format(format)
             .ty(vk::ImageType::TYPE_2D)
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
@@ -159,6 +164,9 @@ impl ImportDevice {
             .flags(flags)
             .push_next(&mut external)
             .push_next(&mut drm);
+        if let Some(list) = format_list.as_mut() {
+            info = info.push_next(list);
+        }
         let mut external_properties = vk::ExternalImageFormatProperties::default();
         let mut properties = vk::ImageFormatProperties2::default().push_next(&mut external_properties);
         // SAFETY: `self.instance` and `self.physical_device` are valid Vulkan handles.
@@ -246,137 +254,52 @@ impl ImportDevice {
             .is_ok()
     }
 
-    /// Executes the map-time transition FFmpeg's DMA-BUF sync mapping executes on a
-    /// freshly imported image (`sample_state::import_map_transition`, read-only):
-    /// one submit on the renderer's queue, under SDL's queue lock, waited for on a
-    /// fence — so the transition to GENERAL has actually happened, and been honoured
-    /// for the imported memory, before any copy or sampler reads the picture
-    /// (FFmpeg submits it on its compute queue at map and tracks GENERAL thereafter).
-    ///
-    /// # Safety
-    /// `image` is a live image of `self.device`, freshly created in UNDEFINED and bound
-    /// to its imported memory, not yet read or sampled.
-    unsafe fn transition_imported(&self, image: vk::Image) -> Result<(), String> {
-        // SAFETY: Caller guarantees `image` is a fresh import of this device.
-        unsafe {
-            let mut guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
-            let sync = match guard.take() {
-                Some(sync) => sync,
-                None => {
-                    let pool = self
-                        .device
-                        .create_command_pool(
-                            &vk::CommandPoolCreateInfo::default()
-                                .queue_family_index(self.family)
-                                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                            None,
-                        )
-                        .map_err(|e| {
-                            format!(
-                                "a command pool for the import's map-time transition cannot be created ({e})"
-                            )
-                        })?;
-                    let commands = match self.device.allocate_command_buffers(
-                        &vk::CommandBufferAllocateInfo::default()
-                            .command_pool(pool)
-                            .level(vk::CommandBufferLevel::PRIMARY)
-                            .command_buffer_count(1),
-                    ) {
-                        Ok(buffers) => buffers[0],
-                        Err(e) => {
-                            self.device.destroy_command_pool(pool, None);
-                            return Err(format!(
-                                "a command buffer for the import's map-time transition cannot be allocated ({e})"
-                            ));
-                        }
-                    };
-                    let fence = match self.device.create_fence(&vk::FenceCreateInfo::default(), None) {
-                        Ok(fence) => fence,
-                        Err(e) => {
-                            self.device.destroy_command_pool(pool, None);
-                            return Err(format!(
-                                "a fence for the import's map-time transition cannot be created ({e})"
-                            ));
-                        }
-                    };
-                    TransitionSync {
-                        pool,
-                        commands,
-                        fence,
-                    }
-                }
-            };
-            let barrier = super::sample_state::import_map_transition(image, self.family);
-            let run = || -> Result<(), String> {
-                self.device
-                    .begin_command_buffer(
-                        sync.commands,
-                        &vk::CommandBufferBeginInfo::default()
-                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                    )
-                    .map_err(|e| {
-                        format!("the import's map-time transition cannot be recorded ({e})")
-                    })?;
-                self.device.cmd_pipeline_barrier2(
-                    sync.commands,
-                    &vk::DependencyInfo::default().image_memory_barriers(&[barrier]),
-                );
-                self.device.end_command_buffer(sync.commands).map_err(|e| {
-                    format!("the import's map-time transition cannot be recorded ({e})")
-                })?;
-                let buffers = [sync.commands];
-                let submit = vk::SubmitInfo::default().command_buffers(&buffers);
-                SDL_LockMutex(self.lock);
-                let submitted = self.device.queue_submit(self.queue, &[submit], sync.fence);
-                SDL_UnlockMutex(self.lock);
-                submitted.map_err(|e| {
-                    format!("the import's map-time transition cannot be submitted ({e})")
-                })?;
-                self.device
-                    .wait_for_fences(&[sync.fence], true, COPY_WAIT.as_nanos() as u64)
-                    .map_err(|e| {
-                        format!("the import's map-time transition did not finish ({e})")
-                    })
-            };
-            match run() {
-                Ok(()) => {
-                    // Only re-park the sync objects once the fence has completed and resets
-                    // cleanly; otherwise drop or leak them rather than resetting in-flight state.
-                    let reset_ok = self.device.reset_fences(&[sync.fence]).and_then(|()| {
-                        self.device
-                            .reset_command_buffer(sync.commands, vk::CommandBufferResetFlags::empty())
-                    });
-                    if let Err(e) = reset_ok {
-                        self.device.destroy_fence(sync.fence, None);
-                        self.device.destroy_command_pool(sync.pool, None);
-                        return Err(format!(
-                            "the import's map-time transition state cannot be reset ({e})"
-                        ));
-                    }
-                    *guard = Some(sync);
-                    Ok(())
-                }
-                Err(e) => {
-                    // A failed submit/wait may leave the submit pending: keep the fence and
-                    // command pool allocated rather than destroying or reusing them.
-                    let _stays_allocated = std::mem::ManuallyDrop::new(sync);
-                    Err(e)
-                }
+    /// Non-blocking check whether every timeline semaphore recorded in `sem`/`sem_value` has
+    /// reached its target value.
+    unsafe fn semaphores_completed(&self, sem: &[vk::Semaphore; 4], values: &[u64; 4], count: usize) -> bool {
+        for index in 0..count.min(4) {
+            if sem[index] == vk::Semaphore::null() {
+                continue;
             }
+            // SAFETY: Caller guarantees `sem[index]` is a live timeline semaphore of `self.device`.
+            match unsafe { self.device.get_semaphore_counter_value(sem[index]) } {
+                Ok(current) if current >= values[index] => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Waits for `self.device` to become idle under SDL's queue lock (required by Vulkan external
+    /// synchronization rules for `vkDeviceWaitIdle`).
+    unsafe fn wait_device_idle(&self) -> bool {
+        // SAFETY: `self.sdl_lock` is SDL's recursive queue mutex and `self.device` is live.
+        unsafe {
+            SDL_LockMutex(self.sdl_lock);
+            let idle = self.device.device_wait_idle().is_ok();
+            SDL_UnlockMutex(self.sdl_lock);
+            idle
         }
     }
 }
 
-impl Drop for ImportDevice {
-    fn drop(&mut self) {
-        if let Some(sync) = self.transition.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
-            // SAFETY: The stored `TransitionSync` is only parked after its fence finished;
-            // `self.device` outlives `ImportDevice`.
-            unsafe {
-                self.device.destroy_fence(sync.fence, None);
-                self.device.destroy_command_pool(sync.pool, None);
-            }
-        }
+/// Compatible view formats for `VkImageFormatListCreateInfo` when creating a mutable DRM-modifier
+/// multi-planar image (`VUID-02313`, `VUID-02353`).
+pub(super) fn compatible_view_formats(format: vk::Format) -> Option<&'static [vk::Format]> {
+    const NV12: [vk::Format; 3] = [
+        vk::Format::G8_B8R8_2PLANE_420_UNORM,
+        vk::Format::R8_UNORM,
+        vk::Format::R8G8_UNORM,
+    ];
+    const P010: [vk::Format; 3] = [
+        vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+        vk::Format::R16_UNORM,
+        vk::Format::R16G16_UNORM,
+    ];
+    match format {
+        vk::Format::G8_B8R8_2PLANE_420_UNORM => Some(&NV12),
+        vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 => Some(&P010),
+        _ => None,
     }
 }
 
@@ -618,7 +541,18 @@ impl CachedImport {
             explicit.drm_format_modifier_plane_count = plan.plane_count;
             let mut external = vk::ExternalMemoryImageCreateInfo::default()
                 .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-            let info = vk::ImageCreateInfo::default()
+            let mut format_list = if create_flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT) {
+                let view_formats = compatible_view_formats(format).ok_or_else(|| {
+                    format!(
+                        "no compatible plane view format list for mutable DRM-modifier format {}",
+                        format.as_raw()
+                    )
+                })?;
+                Some(vk::ImageFormatListCreateInfo::default().view_formats(view_formats))
+            } else {
+                None
+            };
+            let mut info = vk::ImageCreateInfo::default()
                 .flags(create_flags)
                 .image_type(vk::ImageType::TYPE_2D)
                 .format(format)
@@ -632,6 +566,9 @@ impl CachedImport {
                 .initial_layout(vk::ImageLayout::UNDEFINED)
                 .push_next(&mut external)
                 .push_next(&mut explicit);
+            if let Some(list) = format_list.as_mut() {
+                info = info.push_next(list);
+            }
             let image = device
                 .create_image(&info, None)
                 .map_err(|e| format!("the surface (Vulkan format {}, modifier {:#x}) cannot be imported as one combined image ({e})", format.as_raw(), plan.modifier))?;
@@ -703,24 +640,14 @@ impl CachedImport {
                 .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline), None)
                 .map_err(|e| format!("a timeline semaphore cannot be created ({e})"))?;
             vkf.sem_value[0] = 0;
-            // Owned by VA-API, its contents those of the surface. Stored in its creation
-            // layout only until the map-time transition below has executed.
+            // Owned externally by VA-API in the canonical DMA-BUF interop layout (`GENERAL`),
+            // acquired directly on first use without a map-time round-trip barrier submission.
             vkf.layout[0] = super::sample_state::fresh_import_layout();
             vkf.access.set(0, vk::AccessFlags::empty());
-            vkf.queue_family[0] = vk::QUEUE_FAMILY_EXTERNAL;
-            // FFmpeg's sync shape (see `CachedImport::new`): execute the UNDEFINED ->
-            // GENERAL transition with read-only destination access on the renderer's
-            // queue and fence-wait it before the import is lent, and only then store
-            // GENERAL (with the transition's destination access, in the legacy flag
-            // width the `AVVkFrame` fields take until libavutil 61) — the layout every
-            // later acquire, the presenter's copy and the in-place sampler alike,
-            // truthfully starts from.
-            vulkan.transition_imported(image)?;
-            vkf.layout[0] = super::sample_state::layout_after_import_map(vkf.layout[0], true);
-            vkf.access.set(0, vk::AccessFlags::SHADER_READ);
+            vkf.queue_family[0] = vulkan.external_queue_family;
             #[cfg(test)]
             eprintln!(
-                "nightjar-diag: VAAPI import: map-time transition executed (UNDEFINED -> GENERAL, dstAccess SHADER_SAMPLED_READ): stored layout={:#x} access={:#x} queue_family={} image={:#x}",
+                "nightjar-diag: VAAPI import: ready for direct external acquire: stored layout={:#x} access={:#x} queue_family={} image={:#x}",
                 vkf.layout[0].as_raw(),
                 vkf.access.get(0).as_raw(),
                 vkf.queue_family[0],
@@ -964,10 +891,13 @@ impl ImportRef {
         lines.push(format!("vkGetImageSubresourceLayout2EXT present={} vkGetImageSubresourceLayout2KHR present={}", layout2_ext.is_some(), layout2_khr.is_some()));
         let layout2 = layout2_ext.is_some().then(|| ash::ext::image_compression_control::Device::new(&vulkan.instance, &vulkan.device));
         for plane in 0..self.plane_count() {
-            let aspect = if self.plane_count() == 2 {
-                if plane == 0 { vk::ImageAspectFlags::PLANE_0 } else { vk::ImageAspectFlags::PLANE_1 }
-            } else {
-                vk::ImageAspectFlags::COLOR
+            // `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` requires `MEMORY_PLANE_i_EXT` aspects
+            // for `vkGetImageSubresourceLayout*` (`VUID-09433` / `VUID-09435`).
+            let aspect = match plane {
+                0 => vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+                1 => vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+                2 => vk::ImageAspectFlags::MEMORY_PLANE_2_EXT,
+                _ => vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
             };
             let subresource = vk::ImageSubresource { aspect_mask: aspect, mip_level: 0, array_layer: 0 };
             let (supplied_offset, supplied_pitch) = self.layouts().get(plane as usize).copied().unwrap_or((0, 0));
@@ -1023,11 +953,43 @@ pub unsafe fn import_of(frame: *const AVFrame) -> Option<ImportRef> {
     registry().lock().unwrap_or_else(|e| e.into_inner()).get(&key)?.upgrade().map(ImportRef)
 }
 
+/// A lent VA-API picture whose GPU timeline semaphore wait timed out at drop time: retained
+/// (holding both `source` and `import`'s `lent` count) until the semaphore completes or the
+/// device goes idle at teardown so neither VA-API nor Vulkan destroys in-use memory.
+struct RetiredLent {
+    source: *mut AVFrame,
+    import: Arc<CachedImport>,
+    sem: [vk::Semaphore; 4],
+    sem_value: [u64; 4],
+    count: usize,
+}
+
+// SAFETY: `source` is an owned FFmpeg `AVFrame` reference exclusively accessed when retiring.
+unsafe impl Send for RetiredLent {}
+
+impl RetiredLent {
+    unsafe fn release(mut self) {
+        self.import.lent.fetch_sub(1, Ordering::Release);
+        // SAFETY: Owned `av_frame_clone` reference created in `lend()`.
+        unsafe { av_frame_free(&mut self.source) };
+    }
+}
+
+/// Synchronized retirement queue shared between `SurfaceImports` (strong owner) and `Lent`
+/// (weak handle). `SurfaceImports::drop` sets `closed = true` and drains `entries` under the
+/// same mutex acquisition so a concurrent `Lent::drop` can never enqueue after teardown drains.
+#[derive(Default)]
+struct RetiredQueue {
+    closed: bool,
+    entries: Vec<RetiredLent>,
+}
+
 /// What a mapped frame of a kept import holds (its `buf[0]`'s opaque): its VAAPI picture, so the
 /// surface is the presenter's until the frame is freed, and the import.
 struct Lent {
     source: *mut AVFrame,
     import: Arc<CachedImport>,
+    retired: std::sync::Weak<std::sync::Mutex<RetiredQueue>>,
 }
 
 fn import_by_frame(frame: *const VkFrame) -> Option<Arc<CachedImport>> {
@@ -1068,7 +1030,50 @@ impl Drop for Lent {
             // `CachedImport` is also active in another lent frame (e.g. AV1 `show_existing_frame`).
             let snapshot = self.import.lock.with(|| frame_now(self.import.frame));
             if !self.import.vulkan.wait(&snapshot) {
-                note("a mapped VAAPI picture's copy did not finish; its surface goes back to the decoder anyway");
+                let mut sem = [vk::Semaphore::null(); 4];
+                let mut sem_value = [0u64; 4];
+                let mut count = 0usize;
+                for index in 0..snapshot.sem.len().min(4) {
+                    if snapshot.sem[index] != vk::Semaphore::null() {
+                        sem[count] = snapshot.sem[index];
+                        sem_value[count] = snapshot.sem_value[index];
+                        count += 1;
+                    }
+                }
+                let enqueued = if let Some(queue) = self.retired.upgrade() {
+                    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.closed {
+                        // Retain the source reference and `lent` count in `SurfaceImports::retired`
+                        // until the semaphore finishes or teardown verifies `vkDeviceWaitIdle`.
+                        let source = std::mem::replace(&mut self.source, std::ptr::null_mut());
+                        guard.entries.push(RetiredLent {
+                            source,
+                            import: self.import.clone(),
+                            sem,
+                            sem_value,
+                            count,
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if enqueued {
+                    note("a mapped VAAPI picture's copy did not finish; retiring its surface until GPU completion");
+                    return;
+                }
+                if self.import.vulkan.wait_device_idle() {
+                    self.import.lent.fetch_sub(1, Ordering::Release);
+                    av_frame_free(&mut self.source);
+                    return;
+                }
+                // Device failed even `vkDeviceWaitIdle` (device lost): keep `source` and `lent`
+                // held so nothing recycles or destroys GPU-referenced memory.
+                note("a mapped VAAPI picture's copy did not finish and vkDeviceWaitIdle failed; quarantining its surface");
+                self.source = std::ptr::null_mut();
+                return;
             }
             // Release after `snapshot` and semaphore wait finish so `SurfaceImports::map`
             // never runs `ready_for_reuse` concurrently with this drop.
@@ -1097,9 +1102,41 @@ pub struct SurfaceImports {
     decline: Arc<AtomicBool>,
     /// New imports are made to be sampled where the driver takes them so (`SAMPLE_ENVIRONMENT`).
     sample: bool,
+    /// Surfaces whose `Lent::drop` timeline wait timed out; reaped once their semaphores complete
+    /// or closed and drained atomically via `vkDeviceWaitIdle` when `SurfaceImports` drops (no
+    /// `Arc` cycle with `ImportDevice`).
+    retired: Arc<std::sync::Mutex<RetiredQueue>>,
 }
 
 impl SurfaceImports {
+    /// Frees any retired lent imports whose GPU timeline semaphores have since reached their
+    /// release values.
+    fn reap_retired(&self) {
+        let mut ready = Vec::new();
+        {
+            let mut guard = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            let mut idx = 0;
+            while idx < guard.entries.len() {
+                // SAFETY: `self.vulkan` owns every retired semaphore while its `CachedImport` lives.
+                let done = unsafe {
+                    self.vulkan.semaphores_completed(
+                        &guard.entries[idx].sem,
+                        &guard.entries[idx].sem_value,
+                        guard.entries[idx].count,
+                    )
+                };
+                if done {
+                    ready.push(guard.entries.swap_remove(idx));
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        for entry in ready {
+            // SAFETY: Its timeline semaphores have completed; dropping releases `source` and `lent`.
+            unsafe { entry.release() };
+        }
+    }
     /// The imports for VAAPI pictures on the renderer `gpu`, unless `NIGHTJAR_DMABUF_CACHE=0`
     /// or its device cannot be loaded; which path the pictures take goes to the log.
     ///
@@ -1121,6 +1158,7 @@ impl SurfaceImports {
                     _pool: FramesRef::none(),
                     decline: Arc::new(AtomicBool::new(false)),
                     sample: sample_switched_on(std::env::var_os(SAMPLE_ENVIRONMENT).as_deref()),
+                    retired: Arc::new(std::sync::Mutex::new(RetiredQueue::default())),
                 })
             }
             Err(why) => {
@@ -1148,6 +1186,7 @@ impl SurfaceImports {
     ) -> Result<(bool, std::time::Instant), String> {
         // SAFETY: Caller guarantees `source`, `target`, and `frames` are live FFmpeg objects as documented.
         unsafe {
+            self.reap_retired();
             // Syncs the surface: the decode is done before any copy reads it.
             let (export, synced_at) = dmabuf::export_timed(source, &self.decline)?;
             let generation = export.generation();
@@ -1193,10 +1232,38 @@ impl SurfaceImports {
             // a newly created import keeps its creation layout (GENERAL, SHADER_READ) and an
             // already-lent cached import preserves the active holder's synchronization state.
             if reuse_ready {
-                import.lock.with(|| ready_for_reuse(&mut frame_fields(import.frame)));
+                let external_qf = self.vulkan.external_queue_family;
+                import.lock.with(|| ready_for_reuse(&mut frame_fields(import.frame), external_qf));
             }
-            lend(target, source, frames, import)?;
+            lend(target, source, frames, import, Arc::downgrade(&self.retired))?;
             Ok((hit, synced_at))
+        }
+    }
+}
+
+impl Drop for SurfaceImports {
+    fn drop(&mut self) {
+        self.reap_retired();
+        // Close and drain atomically under the mutex so a concurrent `Lent::drop` that already
+        // upgraded its weak handle sees `closed == true` and runs `wait_device_idle()` itself.
+        let remaining = {
+            let mut guard = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            std::mem::take(&mut guard.entries)
+        };
+        if remaining.is_empty() {
+            return;
+        }
+        // SAFETY: `self.vulkan` is live; wait for device idle before releasing retired VA-API
+        // surfaces and Vulkan imports so `vkDestroyDevice` sees no leaked objects (`VUID-05137`).
+        if unsafe { self.vulkan.wait_device_idle() } {
+            for entry in remaining {
+                // SAFETY: Device is idle, so no GPU command still reads `entry`.
+                unsafe { entry.release() };
+            }
+        } else {
+            note("vkDeviceWaitIdle failed while draining retired VAAPI imports; keeping them allocated");
+            std::mem::forget(remaining);
         }
     }
 }
@@ -1206,7 +1273,13 @@ impl SurfaceImports {
 ///
 /// # Safety
 /// As `SurfaceImports::map`.
-unsafe fn lend(target: *mut AVFrame, source: *const AVFrame, frames: *mut AVBufferRef, import: Arc<CachedImport>) -> Result<(), String> {
+unsafe fn lend(
+    target: *mut AVFrame,
+    source: *const AVFrame,
+    frames: *mut AVBufferRef,
+    import: Arc<CachedImport>,
+    retired: std::sync::Weak<std::sync::Mutex<RetiredQueue>>,
+) -> Result<(), String> {
     // SAFETY: Caller guarantees `target`, `source`, and `frames` are valid per `SurfaceImports::map`.
     unsafe {
         let held = av_frame_clone(source);
@@ -1215,7 +1288,11 @@ unsafe fn lend(target: *mut AVFrame, source: *const AVFrame, frames: *mut AVBuff
         }
         let vkf = import.frame;
         import.lent.fetch_add(1, Ordering::AcqRel);
-        let opaque = Box::into_raw(Box::new(Lent { source: held, import }));
+        let opaque = Box::into_raw(Box::new(Lent {
+            source: held,
+            import,
+            retired,
+        }));
         let buffer = av_buffer_create(vkf.cast(), StructLayout::linked().frame_size(), Some(give_back), opaque.cast(), 0);
         if buffer.is_null() {
             drop(Box::from_raw(opaque));
@@ -1360,9 +1437,9 @@ unsafe fn diagnostic_plane_copy(import: &ImportRef, gpu: *mut SDL_GPUDevice, ten
         if image == vk::Image::null() {
             return Err(format!("the import has no plane-{plane} subresource"));
         }
-        let external = now.queue_family[0] == vk::QUEUE_FAMILY_EXTERNAL;
+        let external = super::sample_state::is_external_queue_family(now.queue_family[0]);
         let (src_queue, dst_queue) = if external {
-            (vk::QUEUE_FAMILY_EXTERNAL, sdl.family)
+            (now.queue_family[0], sdl.family)
         } else {
             (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
         };

@@ -482,12 +482,6 @@ reason = "Real VRR is always enabled when Variable refresh rate is on"
 
 [[retired]]
 platform = "desktop"
-key = "vrr_tear_free"
-replacement = "vrr"
-reason = "Tear-free VRR pacing is always enabled when Variable refresh rate is on"
-
-[[retired]]
-platform = "desktop"
 key = "vrr_wait"
 replacement = ""
 reason = "Tear-free VRR wait strategy uses Automatic"
@@ -4264,6 +4258,13 @@ default_expr = "true"
 scope = "layer"
 override_allowed = true
 android_key = "checkbox_vrr"
+
+[[desktop_setting]]
+key = "vrr_tear_free"
+rust_type = "bool"
+default_expr = "true"
+scope = "layer"
+override_allowed = true
 
 [[desktop_setting]]
 key = "vsync"

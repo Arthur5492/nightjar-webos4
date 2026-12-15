@@ -383,14 +383,14 @@ pub(super) fn import_memory_type(fd_types: u32, image_types: u32, types: &[vk::M
 }
 
 /// Readies a kept import's frame for its surface's next picture: owned by VA-API again
-/// (`VK_QUEUE_FAMILY_EXTERNAL`, in GENERAL, nothing to make available), as the copy's release left
+/// (`external_queue_family`, in GENERAL, nothing to make available), as the copy's release left
 /// it (`after_copy`), whatever an earlier picture of it did not get to. The semaphores keep their
 /// values: the copy waits for the last one and signals one more.
-pub(super) fn ready_for_reuse(frame: &mut Frame) {
+pub(super) fn ready_for_reuse(frame: &mut Frame, external_queue_family: u32) {
     for index in 0..frame.img.len() {
         if frame.img[index] != vk::Image::null() {
             frame.layout[index] = vk::ImageLayout::GENERAL;
-            frame.queue_family[index] = vk::QUEUE_FAMILY_EXTERNAL;
+            frame.queue_family[index] = external_queue_family;
             frame.access.set(index, vk::AccessFlags::empty());
         }
     }

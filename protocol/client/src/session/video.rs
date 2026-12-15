@@ -29,7 +29,7 @@ use refresh::KeyFrameRequests;
 use sink::{Direct, Sink};
 
 use super::net::{self, NextSocket, PingHandle, Pinger, REBIND_WAIT};
-use super::shared::{join_bounded, TEARDOWN_JOIN_BUDGET};
+use super::shared::{join_bounded_outcome, JoinOutcome, TEARDOWN_JOIN_BUDGET};
 use super::trace::{PacketTrace, Stream};
 use super::{error, now_us, DecodeStatus, Shared, VideoDecoder};
 use crate::control::driver::ControlHandle;
@@ -328,7 +328,7 @@ impl VideoStream {
         self.pinger.as_ref().map(Pinger::handle)
     }
 
-    fn shutdown_inner(&mut self, deadline: Instant) -> Option<Box<dyn VideoDecoder>> {
+    fn shutdown_inner(&mut self, deadline: Instant) -> VideoShutdown {
         self.stop.store(true, Ordering::Release);
         self.shared.queue.shutdown();
         if let Some(mut pinger) = self.pinger.take() {
@@ -337,31 +337,47 @@ impl VideoStream {
         let session = self.session.clone();
         let log = |line: &str| session.warn(line);
         let mut decoder = None;
-        if let Some(thread) = self.receive.take()
-            && let Some(joined) = join_bounded(thread, "VideoRecv", deadline, &log)
-        {
-            decoder = joined;
+        let mut abandoned = false;
+        if let Some(thread) = self.receive.take() {
+            match join_bounded_outcome(thread, "VideoRecv", deadline, &log) {
+                JoinOutcome::Finished(joined) => decoder = joined,
+                JoinOutcome::Panicked => {}
+                JoinOutcome::Abandoned => abandoned = true,
+            }
         }
-        if let Some(thread) = self.decode.take()
-            && let Some(Some(joined)) = join_bounded(thread, "VideoDec", deadline, &log)
-        {
-            decoder = Some(joined);
+        if let Some(thread) = self.decode.take() {
+            match join_bounded_outcome(thread, "VideoDec", deadline, &log) {
+                JoinOutcome::Finished(Some(joined)) => decoder = Some(joined),
+                JoinOutcome::Finished(None) | JoinOutcome::Panicked => {}
+                JoinOutcome::Abandoned => abandoned = true,
+            }
         }
         // A thread abandoned at the deadline hands back nothing here, so the decoder it
-        // still holds is never stopped or cleaned up from this side.
-        decoder
+        // still holds is never stopped or cleaned up from this side. Publish abandonment onto
+        // the shared session state immediately so even a partial-startup `Drop` (before
+        // `parts.video` is assigned) propagates to `Parts::teardown` and `StartError`.
+        if abandoned {
+            self.session.video_abandoned.store(true, Ordering::Release);
+        }
+        VideoShutdown { decoder, abandoned }
     }
 
     /// Stops and joins the threads under the caller's teardown deadline, returning the
-    /// decoder for `stop` and `cleanup`.
-    pub(super) fn stop_until(mut self, deadline: Instant) -> Option<Box<dyn VideoDecoder>> {
+    /// decoder for `stop` and `cleanup` and whether any video thread had to be abandoned.
+    pub(super) fn stop_until(mut self, deadline: Instant) -> VideoShutdown {
         self.shutdown_inner(deadline)
     }
 }
 
+pub(super) struct VideoShutdown {
+    pub(super) decoder: Option<Box<dyn VideoDecoder>>,
+    pub(super) abandoned: bool,
+}
+
 impl Drop for VideoStream {
     fn drop(&mut self) {
-        if let Some(mut decoder) = self.shutdown_inner(Instant::now() + TEARDOWN_JOIN_BUDGET) {
+        let shutdown = self.shutdown_inner(Instant::now() + TEARDOWN_JOIN_BUDGET);
+        if let Some(mut decoder) = shutdown.decoder {
             decoder.stop();
             decoder.cleanup();
         }

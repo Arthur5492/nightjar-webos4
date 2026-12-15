@@ -1,6 +1,7 @@
 //! Public stream data types, teardown handles, and pure stream-control helpers.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -253,7 +254,7 @@ impl Exit {
     pub fn retryable(&self, video_started: bool) -> bool {
         match self {
             Self::NetworkReturned => video_started,
-            Self::RenderDeviceLost(_) => cfg!(windows) && video_started,
+            Self::RenderDeviceLost(_) => cfg!(any(windows, target_os = "linux")) && video_started,
             Self::Terminated(code) => recovery::recovers_termination(*code, video_started),
             _ => false,
         }
@@ -320,63 +321,152 @@ pub fn sheet_chord(menu_visible: bool, sheet: Option<Sheet>, session_page: Optio
 /// What the main loop should do next.
 pub enum Wait { Now, For(Duration) }
 
+const TEARDOWN_PENDING: u8 = 0;
+const TEARDOWN_CLEAN: u8 = 1;
+const TEARDOWN_ABANDONED: u8 = 2;
+
+enum TeardownState {
+    None,
+    Running {
+        handle: std::thread::JoinHandle<bool>,
+        /// Positively published (`Release`) by the worker after `work()` returns: `PENDING` until
+        /// completion, `CLEAN` only when every inner worker stopped cleanly, `ABANDONED` when a
+        /// wedged thread had to be abandoned. Pruning checks `Acquire == TEARDOWN_CLEAN` so
+        /// `JoinHandle::is_finished()` never races with abandonment publication on weak memory
+        /// orderings.
+        outcome: Arc<AtomicU8>,
+    },
+    /// A teardown thread could not be spawned (so the session was leaked live) or `Session::stop_checked`
+    /// abandoned a wedged video thread past its deadline. The GPU device may still be borrowed until
+    /// process exit, so this handle never reports `finished` or joins cleanly.
+    Abandoned,
+}
+
 /// A session's stop on a thread of its own, with the handle that lets an owner wait for it where
 /// it must: before the renderer it decodes on goes, or before the next launch's HTTP request. Every
 /// drop is a choice, so the handle is handed to the app and never silently detached.
 #[must_use = "a dropped teardown is a session still stopping on the renderer's device"]
-pub struct Teardown(Option<std::thread::JoinHandle<()>>);
+pub struct Teardown(TeardownState);
 
 impl Teardown {
     pub fn none() -> Self {
-        Self(None)
+        Self(TeardownState::None)
     }
 
-    /// Whether the teardown thread has ended (a handle that was never started counts as ended).
-    pub fn finished(&self) -> bool {
-        self.0.as_ref().is_none_or(std::thread::JoinHandle::is_finished)
+    /// A permanently unfinished teardown: a live worker/decoder thread was abandoned or leaked and
+    /// may still hold the renderer's GPU device until process exit.
+    pub fn abandoned() -> Self {
+        Self(TeardownState::Abandoned)
     }
 
-    /// Waits for the work to end, at most until `deadline`; true once it has (or there was none).
-    /// A teardown thread that panicked is finished too, and logged. One still running at the
-    /// deadline keeps its handle, so its owner can hand it on or join it later.
-    pub fn join_until(&mut self, deadline: Instant) -> bool {
-        let Some(handle) = self.0.take() else { return true };
-        while !handle.is_finished() {
-            if Instant::now() >= deadline {
-                self.0 = Some(handle);
-                return false;
+    /// Whether this teardown is already known to have permanently abandoned/leaked a live worker.
+    pub fn is_abandoned(&self) -> bool {
+        match &self.0 {
+            TeardownState::None => false,
+            TeardownState::Abandoned => true,
+            TeardownState::Running { outcome, .. } => {
+                outcome.load(Ordering::Acquire) == TEARDOWN_ABANDONED
             }
-            std::thread::sleep(Duration::from_millis(2));
         }
-        if handle.join().is_err() {
-            eprintln!("nightjar: a stream's teardown thread panicked");
+    }
+
+    /// Whether the teardown thread has ended cleanly (a handle that was never started counts as
+    /// ended; an abandoned, panicked, or spawn-failed teardown never prunes without joining).
+    pub fn finished(&self) -> bool {
+        match &self.0 {
+            TeardownState::None => true,
+            TeardownState::Abandoned => false,
+            TeardownState::Running { handle, outcome } => {
+                handle.is_finished() && outcome.load(Ordering::Acquire) == TEARDOWN_CLEAN
+            }
         }
-        true
+    }
+
+    /// Waits for the work to end cleanly, at most until `deadline`; true once it has (or there was
+    /// none). A teardown thread that panicked without abandoning a decoder is finished too, and
+    /// logged. One still running at the deadline, or one that abandoned/leaked a decoder thread,
+    /// keeps its handle/state and returns `false` so the renderer's GPU device is never destroyed
+    /// underneath it.
+    pub fn join_until(&mut self, deadline: Instant) -> bool {
+        match std::mem::replace(&mut self.0, TeardownState::None) {
+            TeardownState::None => true,
+            TeardownState::Abandoned => {
+                self.0 = TeardownState::Abandoned;
+                false
+            }
+            TeardownState::Running { handle, outcome } => {
+                while !handle.is_finished() {
+                    if Instant::now() >= deadline {
+                        self.0 = TeardownState::Running { handle, outcome };
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                match handle.join() {
+                    Ok(true) if outcome.load(Ordering::Acquire) == TEARDOWN_CLEAN => true,
+                    Ok(_) => {
+                        eprintln!(
+                            "nightjar: SEVERE: a stream teardown abandoned a wedged video thread; \
+                             keeping the GPU device alive until process exit"
+                        );
+                        self.0 = TeardownState::Abandoned;
+                        false
+                    }
+                    Err(_) => {
+                        eprintln!("nightjar: a stream's teardown thread panicked");
+                        if outcome.load(Ordering::Acquire) == TEARDOWN_ABANDONED {
+                            self.0 = TeardownState::Abandoned;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 /// Runs `work` on a thread of its own, for teardown that may block on a socket, a decoder or an
 /// audio device. The UI thread does not wait for it; a [`Teardown`] owner does where it must.
 pub fn spawn_background(work: impl FnOnce() + Send + 'static) -> Teardown {
+    spawn_background_checked(move || {
+        work();
+        true
+    })
+}
+
+/// Like [`spawn_background`], but `work` returns `true` only when every inner worker thread
+/// stopped cleanly (`false` marks the [`Teardown`] permanently abandoned).
+pub fn spawn_background_checked(work: impl FnOnce() -> bool + Send + 'static) -> Teardown {
     // Held in an `Arc` slot so a failed spawn can reclaim the work: `Builder::spawn`
     // consumes and drops its closure without running it when the thread cannot start,
     // and dropping the closure would drop `work` (and with it the session) here.
     let work = Arc::new(Mutex::new(Some(work)));
     let taken = work.clone();
+    let outcome = Arc::new(AtomicU8::new(TEARDOWN_PENDING));
+    let worker_outcome = outcome.clone();
     let spawned = std::thread::Builder::new()
         .name("nightjar teardown".into())
         .spawn(move || {
             let work = taken.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            if let Some(work) = work {
-                work();
-            }
+            let clean = match work {
+                Some(work) => work(),
+                None => true,
+            };
+            worker_outcome.store(
+                if clean { TEARDOWN_CLEAN } else { TEARDOWN_ABANDONED },
+                Ordering::Release,
+            );
+            clean
         });
     match spawned {
-        Ok(handle) => Teardown(Some(handle)),
+        Ok(handle) => Teardown(TeardownState::Running { handle, outcome }),
         Err(e) => {
             // Never let `work` drop here: it owns the session, and dropping it would run
             // the whole stop on this (UI) thread. Leak it instead — the session ends with
-            // the process — and say so loudly, so the restart it needs is obvious.
+            // the process — and return `Teardown::abandoned()` so renderer recovery/switching
+            // refuses to destroy the GPU device underneath the leaked session.
             eprintln!(
                 "nightjar: SEVERE: the teardown thread cannot start: {e}; leaking the \
                  session it owns instead of stopping it on the UI thread — restart \
@@ -386,14 +476,15 @@ pub fn spawn_background(work: impl FnOnce() + Send + 'static) -> Teardown {
             if let Some(work) = work {
                 std::mem::forget(work);
             }
-            Teardown::none()
+            Teardown::abandoned()
         }
     }
 }
 
-/// Stops a stream on a reaper thread (`spawn_background`), for a session that is not `finish`ed.
+/// Stops a stream on a reaper thread (`spawn_background_checked`), for a session that is not
+/// `finish`ed. Propagates video-thread abandonment so the renderer's GPU device stays safe.
 pub fn reap_session(session: Session) -> Teardown {
-    spawn_background(move || session.stop())
+    spawn_background_checked(move || session.stop_checked())
 }
 
 /// Drops the teardowns that have ended and says whether any is still stopping: the renderer, its

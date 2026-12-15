@@ -666,7 +666,23 @@ impl Decoder {
                 .submit_frame(frame);
             return match result {
                 Ok(status) => status,
-                Err(reason) => {
+                Err(super::vk_direct::VkDirectError::DeviceLost(reason)) => {
+                    eprintln!(
+                        "nightjar: native Vulkan decode lost the shared render device ({reason}); stopping decoder for renderer recovery"
+                    );
+                    // Publish loss BEFORE dropping `self.vk_direct` so renderer recovery observes
+                    // it even if destroying the dead Vulkan session blocks or runs during teardown.
+                    self.shared.render_device_lost.store(true, Ordering::Release);
+                    self.shared.notify(crate::stream::Notice::RenderDeviceLost(
+                        crate::strings::tr(crate::render_device::lost_reason()).to_owned(),
+                    ));
+                    self.vk_direct = None;
+                    self.decoder = None;
+                    self.in_flight.clear();
+                    self.failing.given_up = true;
+                    DecodeStatus::Ok
+                }
+                Err(super::vk_direct::VkDirectError::Fallback(reason)) => {
                     self.fallback_from_vk_direct(&reason);
                     DecodeStatus::NeedIdr
                 }
