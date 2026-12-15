@@ -14,6 +14,7 @@
     <string name="hardware_title">Hardware del PC (todas las GPUs)</string>
     <string name="hardware_cpu">CPU del PC: %1$s %%</string>
     <string name="hardware_gpu_summary">GPU %1$d del PC: %2$s %% · %3$s °C · %4$s W</string>
+    <string name="hardware_gpu_summary_named">%1$s: %2$s %% · %3$s °C · %4$s W</string>
     <string name="hardware_sample">Muestra del PC: %1$d ms desde la época Unix · Intervalo: %2$d ms</string>
     <string name="hardware_gpu_name">GPU %1$d · %2$s</string>
     <string name="hardware_gpu_unnamed">GPU sin nombre</string>

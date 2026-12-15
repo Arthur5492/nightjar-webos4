@@ -902,6 +902,142 @@ public class GameMouseInputTest {
     }
 
     @Test
+    public void capturedCompositeAndDexHardwareMiceEngageLocalMouseCursor() {
+        // Pointer-captured SOURCE_MOUSE_RELATIVE events from composite gaming mice, touch/stylus
+        // composite mice, or OS-routed virtual pointers engage physical mouse mode (nightjar#378).
+        assertTrue(GameMouseInput.isPhysicalMouseEventCandidate(
+                InputDevice.SOURCE_MOUSE_RELATIVE, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_UNKNOWN,
+                true, false, true,
+                InputDevice.SOURCE_MOUSE_RELATIVE | InputDevice.SOURCE_JOYSTICK,
+                false, false, "Razer Viper V3 Pro"));
+        assertTrue(GameMouseInput.isPhysicalMouseEventCandidate(
+                InputDevice.SOURCE_MOUSE_RELATIVE, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_MOUSE,
+                true, false, true,
+                InputDevice.SOURCE_MOUSE_RELATIVE | InputDevice.SOURCE_GAMEPAD,
+                false, false, "Logitech G502 X"));
+        assertTrue(GameMouseInput.isPhysicalMouseEventCandidate(
+                InputDevice.SOURCE_MOUSE_RELATIVE, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_UNKNOWN,
+                true, false, true,
+                InputDevice.SOURCE_MOUSE_RELATIVE | InputDevice.SOURCE_TOUCHSCREEN | InputDevice.SOURCE_STYLUS,
+                false, false, "Composite Wireless Mouse"));
+        assertTrue(GameMouseInput.isPhysicalMouseEventCandidate(
+                InputDevice.SOURCE_MOUSE_RELATIVE, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_UNKNOWN,
+                true, true, false,
+                InputDevice.SOURCE_KEYBOARD | InputDevice.SOURCE_DPAD,
+                false, false, "Virtual"));
+
+        // Samsung DeX / One UI desktop mode mouse (12290 = SOURCE_TOUCHSCREEN | SOURCE_MOUSE).
+        assertTrue(GameMouseInput.isPhysicalMouseEventCandidate(
+                12290, MotionEvent.ACTION_HOVER_MOVE, 0, MotionEvent.TOOL_TYPE_MOUSE,
+                true, false, true,
+                InputDevice.SOURCE_TOUCHSCREEN | InputDevice.SOURCE_MOUSE,
+                false, false, "Samsung DeX Mouse"));
+
+        // Uncaptured external composite gaming mouse (no gamepad sticks/face buttons) is accepted,
+        // while a real gamepad, internal sec_touchpad, OEM uinput virtual mouse, and stylus stay rejected.
+        assertTrue(GameMouseInput.isPhysicalMouseEventCandidate(
+                InputDevice.SOURCE_MOUSE, MotionEvent.ACTION_HOVER_MOVE, 0, MotionEvent.TOOL_TYPE_MOUSE,
+                true, false, true,
+                InputDevice.SOURCE_MOUSE | InputDevice.SOURCE_JOYSTICK,
+                false, false, "Logitech G502 X"));
+        assertFalse(GameMouseInput.isPhysicalMouseEventCandidate(
+                InputDevice.SOURCE_MOUSE, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_MOUSE,
+                true, false, true,
+                InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_MOUSE,
+                false, true, "Wireless Controller"));
+        assertFalse(GameMouseInput.isPhysicalMouseEventCandidate(
+                InputDevice.SOURCE_MOUSE, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_MOUSE,
+                true, false, false,
+                InputDevice.SOURCE_TOUCHSCREEN | InputDevice.SOURCE_KEYBOARD | InputDevice.SOURCE_MOUSE,
+                false, false, "sec_touchpad"));
+        assertFalse(GameMouseInput.isPhysicalMouseEventCandidate(
+                InputDevice.SOURCE_MOUSE_RELATIVE, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_MOUSE,
+                true, false, true,
+                InputDevice.SOURCE_MOUSE_RELATIVE,
+                false, false, "Retroid Pocket Virtual Mouse"));
+        assertFalse(GameMouseInput.isPhysicalMouseEventCandidate(
+                InputDevice.SOURCE_MOUSE_RELATIVE, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_STYLUS,
+                true, false, true,
+                InputDevice.SOURCE_MOUSE_RELATIVE,
+                false, false, "S-Pen"));
+    }
+
+    @Test
+    public void capturedGamingMouseEngagesLocalCursorAndSurvivesPointerCaptureSourceSwitch() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        PreferenceConfiguration prefs = ReflectionHelpers.getField(game, "prefConfig");
+        prefs.localMouseCursor = true;
+        prefs.mouseMode = com.limelight.preferences.MouseModeChoice.CAPTURED;
+        prefs.mouseSpeed = 100;
+        prefs.width = 1920;
+        prefs.height = 1080;
+
+        com.limelight.ui.StreamView streamView = new com.limelight.ui.StreamView(game);
+        streamView.layout(0, 0, 1920, 1080);
+        ReflectionHelpers.setField(game, "streamView", streamView);
+        ReflectionHelpers.setField(game, "grabbedInput", true);
+        com.limelight.ui.LocalCursorView cursorView = new com.limelight.ui.LocalCursorView(game);
+        com.limelight.binding.input.touch.TrackpadPointer pointer =
+                new com.limelight.binding.input.touch.TrackpadPointer(connection, streamView, cursorView, false, null, null);
+        pointer.setReferenceSize(1920, 1080);
+        ReflectionHelpers.setField(game, "trackpadPointer", pointer);
+        ReflectionHelpers.setField(game, "inputCaptureProvider", new InputCaptureProvider() {
+            @Override public boolean isCapturingActive() { return true; }
+            @Override public boolean eventHasRelativeMouseAxes(MotionEvent event) { return true; }
+            @Override public float getRelativeAxisX(MotionEvent event) { return event.getX(); }
+            @Override public float getRelativeAxisY(MotionEvent event) { return event.getY(); }
+        });
+
+        InputManager im = (InputManager) RuntimeEnvironment.getApplication().getSystemService(Context.INPUT_SERVICE);
+        InputDevice gamingMouse = inputDevice(
+                55, "Razer DeathAdder V3", 0x1532, 0x00b6, true,
+                InputDevice.SOURCE_MOUSE_RELATIVE | InputDevice.SOURCE_JOYSTICK,
+                InputDevice.KEYBOARD_TYPE_NONE);
+        Shadows.shadowOf(im).addInputDevice(gamingMouse);
+
+        MotionEvent.PointerProperties[] props = {new MotionEvent.PointerProperties()};
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_UNKNOWN;
+        MotionEvent.PointerCoords[] coords = {new MotionEvent.PointerCoords()};
+        coords[0].x = 24f;
+        coords[0].y = -12f;
+        MotionEvent move = MotionEvent.obtain(1000, 1016, MotionEvent.ACTION_MOVE, 1, props, coords,
+                0, 0, 1, 1, gamingMouse.getId(), 0, InputDevice.SOURCE_MOUSE_RELATIVE, 0);
+        GameMouseInput mouse = new GameMouseInput(game);
+        try {
+            mouse.handleMouseOrStylusEvent(false, move, InputDevice.SOURCE_MOUSE_RELATIVE, null, 1f, 0f, 0f);
+        } finally {
+            move.recycle();
+        }
+
+        assertTrue("Captured composite gaming mouse must engage physical mouse mode",
+                game.touchInput.physicalMouseActive());
+        assertTrue("Local mouse cursor must activate on first captured mouse move",
+                pointer.isMouseLocalCursor());
+        assertEquals("Local cursor view must become visible",
+                android.view.View.VISIBLE, cursorView.getVisibility());
+        assertEquals("Local mouse cursor must send clamped absolute position instead of host-only delta",
+                1, connection.positions.size());
+        assertTrue(connection.moves.isEmpty());
+
+        // Switching a standard mouse's InputDevice source from SOURCE_MOUSE to SOURCE_MOUSE_RELATIVE
+        // on pointer capture must not look like unplugging the mouse in onInputDevicesChanged().
+        InputDevice capturedStandardMouse = inputDevice(
+                56, "Logitech G Pro Wireless", 0x046d, 0xc088, true,
+                InputDevice.SOURCE_MOUSE_RELATIVE, InputDevice.KEYBOARD_TYPE_NONE);
+        Shadows.shadowOf(im).addInputDevice(capturedStandardMouse);
+        ReflectionHelpers.setField(game.touchInput, "hadExternalMouse", true);
+        game.touchInput.onInputDevicesChanged();
+        assertTrue("Pointer-captured mouse (SOURCE_MOUSE_RELATIVE) must still count as attached",
+                game.touchInput.hasExternalMouse());
+        assertTrue("Switching to SOURCE_MOUSE_RELATIVE must keep physicalMouseActive latched",
+                game.touchInput.physicalMouseActive());
+        assertTrue("Switching to SOURCE_MOUSE_RELATIVE must keep local mouse cursor enabled",
+                pointer.isMouseLocalCursor());
+    }
+
+    @Test
     public void metaKeyCaptureUnavailableLogsOncePerSessionIntoRedactedReport() {
         Game game = game(new RecordingConnection());
         String before = LimeLog.getRedactedLog();

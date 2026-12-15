@@ -526,13 +526,20 @@ public final class PerformanceOverlay {
             hardware.append('\n').append(context.getString(R.string.hardware_sample,
                     metrics.sampledAtUnixMs, metrics.intervalMs));
         }
-        for (HardwareMetrics.Gpu gpu : metrics.gpus) {
+        for (int i = 0; i < metrics.gpus.size(); i++) {
+            HardwareMetrics.Gpu gpu = metrics.gpus.get(i);
             Map<String, Double> values = gpu.metrics;
             if (!debug) {
-                hardware.append('\n').append(context.getString(R.string.hardware_gpu_summary, gpu.id,
-                        hardwareValue(locale, values, "gpu_usage_percent", "%.1f"),
-                        hardwareValue(locale, values, "gpu_temperature_c", "%.1f"),
-                        hardwareValue(locale, values, "gpu_power_w", "%.1f")));
+                String usage = hardwareValue(locale, values, "gpu_usage_percent", "%.1f");
+                String temp = hardwareValue(locale, values, "gpu_temperature_c", "%.1f");
+                String power = hardwareValue(locale, values, "gpu_power_w", "%.1f");
+                if (!gpu.label.isEmpty()) {
+                    hardware.append('\n').append(context.getString(R.string.hardware_gpu_summary_named,
+                            gpu.label, usage, temp, power));
+                } else {
+                    hardware.append('\n').append(context.getString(R.string.hardware_gpu_summary,
+                            i + 1, usage, temp, power));
+                }
                 // The encoder load is left out where the PC sends none, as older PCs do.
                 if (values.containsKey("gpu_encoder_percent")) {
                     hardware.append(" · ").append(context.getString(R.string.hardware_gpu_encoder_summary,
