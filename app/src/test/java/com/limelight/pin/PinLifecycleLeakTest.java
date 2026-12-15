@@ -50,22 +50,29 @@ public class PinLifecycleLeakTest {
         PinStore.clearForTests(app);
     }
 
-    private static int activeHandleCount() {
+    // Closing a token also drains unrelated phantom references. Their count can
+    // change during this test, so follow the registration owned by this store.
+    private static boolean isRegistered(PinStore store) {
+        HandleReaper.Token token = ReflectionHelpers.getField(store, "reaper");
+        Object ref = ReflectionHelpers.getField(token, "ref");
         Set<?> active = ReflectionHelpers.getStaticField(HandleReaper.class, "ACTIVE");
-        return active.size();
+        return active.contains(ref);
+    }
+
+    private static void assertClosed(PinStore store) {
+        AtomicBoolean closed = ReflectionHelpers.getField(store, "closed");
+        assertTrue("PinStore must close", closed.get());
+        assertFalse("PinStore must release its reaper registration", isRegistered(store));
     }
 
     @Test
     public void pinStoreCloseUnregistersHandleReaperTokenIdempotently() {
-        int before = activeHandleCount();
         PinStore store = new PinStore(app);
-        assertEquals(before + 1, activeHandleCount());
+        assertTrue(isRegistered(store));
         store.close();
-        assertEquals(before, activeHandleCount());
-        AtomicBoolean closed = ReflectionHelpers.getField(store, "closed");
-        assertTrue(closed.get());
+        assertClosed(store);
         store.close();
-        assertEquals(before, activeHandleCount());
+        assertClosed(store);
     }
 
     @Test
@@ -73,30 +80,30 @@ public class PinLifecycleLeakTest {
         try (PinStore setupStore = new PinStore(app)) {
             setupStore.setPinForTests("1234".getBytes(StandardCharsets.US_ASCII), 1);
         }
-        int before = activeHandleCount();
         Intent intent = new Intent(app, PinLockActivity.class)
                 .putExtra(PinLockActivity.EXTRA_PURPOSE, PinLockActivity.Purpose.VERIFY.name());
         try (ActivityController<PinLockActivity> controller =
                      Robolectric.buildActivity(PinLockActivity.class, intent).setup()) {
-            assertEquals("Active activity holds one PinStore handle", before + 1, activeHandleCount());
             PinLockActivity activity = controller.get();
+            PinStore store = ReflectionHelpers.getField(activity, "store");
+            assertTrue(isRegistered(store));
             controller.pause().stop().destroy();
             assertTrue(ReflectionHelpers.getField(activity, "destroyed"));
             assertNull(ReflectionHelpers.getField(activity, "store"));
-            assertEquals("Destroyed activity must not leak PinStore reaper entry", before, activeHandleCount());
+            assertClosed(store);
         }
     }
 
     @Test
     public void pinLockSettingsActivityOnDestroyClosesStoreAndClearsField() {
-        int before = activeHandleCount();
         try (ActivityController<PinLockSettingsActivity> controller =
                      Robolectric.buildActivity(PinLockSettingsActivity.class).setup()) {
             PinLockSettingsActivity activity = controller.get();
-            assertEquals(before + 1, activeHandleCount());
+            PinStore store = ReflectionHelpers.getField(activity, "store");
+            assertTrue(isRegistered(store));
             controller.pause().stop().destroy();
             assertNull(ReflectionHelpers.getField(activity, "store"));
-            assertEquals(before, activeHandleCount());
+            assertClosed(store);
         }
     }
 }

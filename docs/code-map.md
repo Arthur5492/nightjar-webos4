@@ -10,6 +10,10 @@ Nightjar is developed inside the [Rubylight](https://github.com/RamazanKara/Ruby
 
 All Rust is one Cargo workspace in `protocol/`.
 
+For library work, start with the [shared merge and filters](../protocol/policy/src/console/), [cached host snapshots](../protocol/client/src/console/repo.rs) and [desktop adapter](../protocol/desktop-ui/src/console.rs). The [native API reader](../protocol/policy/src/http/native_types.rs) and [library writer](../protocol/policy/src/http/library_json.rs) preserve game metadata across Android and disk cache round trips.
+
+From the Rubylight root, run `python3 tools/dev.py check --local --paths client/protocol/policy/src/console client/protocol/client/src/console client/protocol/desktop-ui/src/console.rs`. Add `--dry-run` to preview the selected crates.
+
 | Crate | Folder | Holds |
 | --- | --- | --- |
 | `rubylight-protocol` | `protocol/core/` | Wire formats shared with the host, `no_std`: each extension message in a module of its own (`fec_gf16.rs`, `session_cipher.rs`, `audio_ext.rs`, `hdr_calibration.rs`), every message id in [`ids.rs`](../protocol/core/src/ids.rs). |

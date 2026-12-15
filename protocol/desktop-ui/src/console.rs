@@ -204,10 +204,6 @@ pub fn is_hidden(source: &Source<'_>, install_id: &str, app_id: u32, hidden: &[F
     policy::is_hidden(&source.as_policy(), install_id, app_id, hidden)
 }
 
-pub fn not_hidden(sources: &[Source<'_>], host: u64, app_id: u32, hidden: &[Favourite]) -> bool {
-    policy::not_hidden(&to_policy(sources), host, app_id, hidden)
-}
-
 pub fn split_hidden(entries: Vec<Entry>, sources: &[Source<'_>], hidden: &[Favourite]) -> (Vec<Entry>, Vec<Entry>) {
     policy::split_hidden(entries, &to_policy(sources), hidden)
 }
@@ -276,13 +272,12 @@ impl Eq for Merged {}
 impl Merged {
     pub fn of(sources: &[Source<'_>], hidden: &[Favourite]) -> Self {
         let p = to_policy(sources);
-        let all = policy::merge_library(&p);
-        let (shown, away) = policy::split_hidden(all.clone(), &p, hidden);
-        let shown_meta = shown.iter().map(EntryMeta::of).collect();
-        let hidden_meta = away.iter().map(EntryMeta::of).collect();
-        let shown_by_copy = build_copy_index(&shown);
+        let inner = policy::Merged::of(&p, hidden);
+        let shown_meta = inner.shown().iter().map(EntryMeta::of).collect();
+        let hidden_meta = inner.hidden().iter().map(EntryMeta::of).collect();
+        let shown_by_copy = build_copy_index(inner.shown());
         Self {
-            inner: policy::Merged::from_parts(all, shown, away),
+            inner,
             generation: next_merged_generation(),
             shown_meta,
             hidden_meta,
@@ -484,10 +479,7 @@ impl LibraryMemo {
         }
         let playing = continue_playing(sources);
         let recent = recently_shown(sources, recents, &playing, hidden, recent_limit);
-        let starred = favourite_games(sources, favourites)
-            .into_iter()
-            .filter(|s| not_hidden(sources, s.host, s.app_id, hidden))
-            .collect();
+        let starred = policy::projections::favourites_shown(&to_policy(sources), favourites, hidden);
         let slices = Rc::new(HomeSlices { playing, recent, starred });
         let key = HomeKey {
             memo: MemoKey::from_sources(sources, hidden),
@@ -527,15 +519,15 @@ impl LibraryMemo {
             return Rc::clone(prev);
         }
         let mut shown: Vec<usize> = (0..apps.len()).collect();
+        let keys = policy::hidden::HiddenGames::new(&source.as_policy(), hidden);
         let any_hidden = if hidden.is_empty() {
             false
         } else if show_hidden_apps {
-            apps.iter()
-                .any(|app| is_hidden(source, &app.uuid, app.id as u32, hidden))
+            apps.iter().any(|app| keys.contains(&app.uuid, app.id as u32))
         } else {
             shown.retain(|&idx| {
                 let app = &apps[idx];
-                !is_hidden(source, &app.uuid, app.id as u32, hidden)
+                !keys.contains(&app.uuid, app.id as u32)
             });
             shown.len() != apps.len()
         };
@@ -660,6 +652,21 @@ impl<'a> Played<'a> {
     pub fn last(self, entry: &Entry) -> Option<u64> {
         last_played(entry, self.sources, self.recents)
     }
+}
+
+pub(crate) fn filtered_indices<'a>(
+    pool: &[Entry],
+    filter: &LibraryFilter,
+    sort: Sort,
+    played: Played<'_>,
+    matching_title: impl Fn(usize) -> Option<&'a str>,
+) -> Vec<usize> {
+    let sources = to_policy(played.sources);
+    policy::filters::filtered_indices(
+        pool, filter, sort.as_policy(),
+        policy::Played { sources: &sources, recents: played.recents },
+        matching_title,
+    )
 }
 
 pub fn filtered<'a>(

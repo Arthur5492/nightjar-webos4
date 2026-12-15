@@ -3,7 +3,7 @@
 use super::merge::{Copy, Entry, Merged, Source};
 use super::projections::last_played;
 use super::{Favourite, HomeGroup, HomeOrder, HomeSort, Recent};
-use crate::library_order::{self, Facts};
+use crate::library_order;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,14 +91,8 @@ impl LibraryFilter {
             Self::Installed => entry.added() && entry.installed(),
             Self::NotInstalled => entry.added() && !entry.installed(),
             Self::Store(s) => entry.added() && entry.store().is_some_and(|st| st == s),
-            Self::Collection(c) => {
-                entry.added()
-                    && entry
-                        .collections()
-                        .iter()
-                        .any(|col| same_collection(col, c))
-            }
-            Self::NoCollection => entry.added() && entry.collections().is_empty(),
+            Self::Collection(c) => entry.added() && entry.collection_names().any(|name| same_collection(name, c)),
+            Self::NoCollection => entry.added() && entry.collection_names().next().is_none(),
             Self::Games => entry.added() && entry.store().is_some(),
             Self::Other => entry.added() && entry.store().is_none(),
         }
@@ -219,120 +213,112 @@ pub fn store_name(key: &str, name: &str) -> String {
     }
 }
 
-/// Filter chips offered for the non-hidden `entries` slice (`All`, `Installed`/`NotInstalled`,
-/// individual stores, collections, `Unadded`). Empty when `entries` is empty.
-pub fn library_filters(entries: &[Entry]) -> Vec<FilterChip> {
-    if entries.is_empty() {
-        return Vec::new();
-    }
-    let added: Vec<&Entry> = entries.iter().filter(|e| e.added()).collect();
-    let unadded_count = entries.len() - added.len();
-    let mut chips = Vec::new();
-    if !added.is_empty() {
-        chips.push(FilterChip {
-            filter: LibraryFilter::All,
-            store_name: None,
-            count: added.len(),
-        });
-    }
-    let installed_count = added.iter().filter(|e| e.installed()).count();
-    let not_installed_count = added.len() - installed_count;
-    if installed_count > 0 && not_installed_count > 0 {
-        chips.push(FilterChip {
-            filter: LibraryFilter::Installed,
-            store_name: None,
-            count: installed_count,
-        });
-    }
-    if not_installed_count > 0 {
-        chips.push(FilterChip {
-            filter: LibraryFilter::NotInstalled,
-            store_name: None,
-            count: not_installed_count,
-        });
-    }
+#[derive(Default)]
+struct FilterCounts<'a> {
+    added: usize,
+    unadded: usize,
+    installed: usize,
+    no_store: usize,
+    no_collection: usize,
+    stores: BTreeMap<&'a str, (Option<&'a str>, usize)>,
+    collections: BTreeMap<String, (&'a str, usize, Option<usize>)>,
+}
 
-    let mut stores: BTreeMap<String, (String, usize)> = BTreeMap::new();
-    let mut no_store = 0usize;
-    let mut collections: BTreeMap<String, (String, usize)> = BTreeMap::new();
-    for entry in &added {
-        if let Some(s) = entry.store() {
-            let name = entry
-                .store_name()
-                .map_or_else(|| store_name(s, ""), str::to_owned);
-            let slot = stores.entry(s.to_owned()).or_insert((name, 0));
-            slot.1 += 1;
-        } else {
-            no_store += 1;
+impl<'a> FilterCounts<'a> {
+    fn of(entries: impl IntoIterator<Item = &'a Entry>) -> Self {
+        let mut counts = Self::default();
+        for (index, entry) in entries.into_iter().enumerate() {
+            if !entry.added() {
+                counts.unadded += 1;
+                continue;
+            }
+            counts.added += 1;
+            counts.installed += usize::from(entry.installed());
+            if let Some(id) = entry.store() {
+                let (_, count) = counts.stores.entry(id).or_insert_with(|| (entry.store_name(), 0));
+                *count += 1;
+            } else {
+                counts.no_store += 1;
+            }
+            let mut names = entry.collection_names().peekable();
+            counts.no_collection += usize::from(names.peek().is_none());
+            for name in names {
+                // Copies on several PCs can name the same collection. Count the title once.
+                let (_, count, last) = counts.collections.entry(collection_key(name)).or_insert((name, 0, None));
+                if *last != Some(index) {
+                    *count += 1;
+                    *last = Some(index);
+                }
+            }
         }
-        for c in entry.collections() {
-            let key = collection_key(&c);
-            let slot = collections.entry(key).or_insert_with(|| (c, 0));
-            slot.1 += 1;
-        }
+        counts
     }
-    if stores.len() > 1 || (!stores.is_empty() && no_store > 0) {
-        if stores.len() > 1 {
-            let total_games: usize = stores.values().map(|(_, count)| *count).sum();
-            chips.push(FilterChip {
-                filter: LibraryFilter::Games,
-                store_name: None,
-                count: total_games,
-            });
+}
+
+/// Update counts for an existing set of chips after a search. Keep the order and names
+/// of the original chips even when the results contain only one store or collection.
+pub fn recount_filters<'a>(
+    chips: &mut [FilterChip],
+    matching: impl IntoIterator<Item = &'a Entry>,
+    hidden_count: usize,
+) {
+    let counts = FilterCounts::of(matching);
+    for chip in chips {
+        chip.count = match &chip.filter {
+            LibraryFilter::All => counts.added,
+            LibraryFilter::Unadded => counts.unadded,
+            LibraryFilter::Installed => counts.installed,
+            LibraryFilter::NotInstalled => counts.added - counts.installed,
+            LibraryFilter::Games => counts.added - counts.no_store,
+            LibraryFilter::Other => counts.no_store,
+            LibraryFilter::Store(id) => counts.stores.get(id.as_str()).map_or(0, |v| v.1),
+            LibraryFilter::Collection(name) => counts.collections.get(&collection_key(name)).map_or(0, |v| v.1),
+            LibraryFilter::NoCollection => counts.no_collection,
+            LibraryFilter::Hidden => hidden_count,
+        };
+    }
+}
+
+/// Filter chips offered for the non-hidden entries, ordered by group, store size and collection name.
+pub fn library_filters(entries: &[Entry]) -> Vec<FilterChip> {
+    let counts = FilterCounts::of(entries);
+    let mut chips = Vec::new();
+    let mut push = |filter, store_name, count| {
+        if count > 0 {
+            chips.push(FilterChip { filter, store_name, count });
         }
-        let mut store_list: Vec<(String, String, usize)> = stores
-            .into_iter()
-            .map(|(id, (name, count))| (id, name, count))
+    };
+    push(LibraryFilter::All, None, counts.added);
+    if counts.installed < counts.added {
+        push(LibraryFilter::Installed, None, counts.installed);
+        push(LibraryFilter::NotInstalled, None, counts.added - counts.installed);
+    }
+    if counts.stores.len() > 1 || (!counts.stores.is_empty() && counts.no_store > 0) {
+        if counts.stores.len() > 1 {
+            push(LibraryFilter::Games, None, counts.added - counts.no_store);
+        }
+        let mut stores: Vec<_> = counts.stores.into_iter()
+            .map(|(id, (name, count))| (id, name.map_or_else(|| store_name(id, ""), str::to_owned), count))
             .collect();
-        store_list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
-        for (id, name, count) in store_list {
-            chips.push(FilterChip {
-                filter: LibraryFilter::Store(id),
-                store_name: Some(name),
-                count,
-            });
+        stores.sort_by_cached_key(|(_, name, count)| (std::cmp::Reverse(*count), name.to_lowercase()));
+        for (id, name, count) in stores {
+            push(LibraryFilter::Store(id.to_owned()), Some(name), count);
         }
-        if no_store > 0 {
-            chips.push(FilterChip {
-                filter: LibraryFilter::Other,
-                store_name: None,
-                count: no_store,
-            });
-        }
+        push(LibraryFilter::Other, None, counts.no_store);
     }
-    if !collections.is_empty() {
-        let without_collections = added
-            .iter()
-            .filter(|e| e.collections().is_empty())
-            .count();
-        for (_, (name, count)) in collections {
-            chips.push(FilterChip {
-                filter: LibraryFilter::Collection(name.clone()),
-                store_name: Some(name),
-                count,
-            });
+    if !counts.collections.is_empty() {
+        for (name, count, _) in counts.collections.into_values() {
+            push(LibraryFilter::Collection(name.to_owned()), Some(name.to_owned()), count);
         }
-        if without_collections > 0 {
-            chips.push(FilterChip {
-                filter: LibraryFilter::NoCollection,
-                store_name: None,
-                count: without_collections,
-            });
-        }
+        push(LibraryFilter::NoCollection, None, counts.no_collection);
     }
-    if unadded_count > 0 {
-        chips.push(FilterChip {
-            filter: LibraryFilter::Unadded,
-            store_name: None,
-            count: unadded_count,
-        });
-    }
+    push(LibraryFilter::Unadded, None, counts.unadded);
     chips
 }
 
 /// Which `HomeGroup` options make sense for `entries`.
 pub fn offered_groups(entries: &[Entry]) -> Vec<HomeGroup> {
-    let has_collections = entries.iter().any(|e| !e.collections().is_empty());
+    let has_collections = entries.iter().any(|e| e.collection_names().next().is_some());
     let installed_count = entries.iter().filter(|e| e.installed()).count();
     let has_both_install = installed_count > 0 && installed_count < entries.len();
     let mut out = vec![HomeGroup::Store, HomeGroup::Type];
@@ -389,19 +375,43 @@ pub fn effective_sort_for_filter(
     sort
 }
 
-pub fn sort_entries<'a>(entries: &mut Vec<&'a Entry>, sort: Sort, played: Played<'_>) {
-    let keys: Vec<Facts> = entries
-        .iter()
-        .map(|entry| Facts {
-            title: entry.title.clone(),
-            last_played: last_played(entry, played.sources, played.recents),
-            playtime_minutes: entry.playtime_minutes(),
-            host_order: entry.host_order(),
-        })
+fn sort_value(entry: &Entry, sort: HomeSort, played: Played<'_>) -> Option<u64> {
+    match sort {
+        HomeSort::LastPlayed => played.last(entry),
+        HomeSort::Playtime => entry.playtime_minutes(),
+        HomeSort::HostOrder => entry.host_order(),
+        HomeSort::Title => None,
+    }
+}
+
+pub fn sort_entries(entries: &mut [&Entry], sort: Sort, played: Played<'_>) {
+    library_order::sort_items(
+        entries, sort.by.key(), sort.order.direction(),
+        |entry| entry.title.to_lowercase(),
+        |entry| sort_value(entry, sort.by, played),
+    );
+}
+
+/// Filter before sorting when a caller has cached title keys. Return the original
+/// positions. The callback supplies a lowercase title, or None to exclude a search miss.
+pub fn filtered_indices<'a>(
+    pool: &[Entry],
+    filter: &LibraryFilter,
+    sort: Sort,
+    played: Played<'_>,
+    matching_title: impl Fn(usize) -> Option<&'a str>,
+) -> Vec<usize> {
+    let sort = effective_sort_for_filter(filter, sort, None);
+    let mut matched: Vec<_> = pool.iter().enumerate()
+        .filter(|(_, entry)| filter.matches(entry))
+        .filter_map(|(i, _)| Some((i, matching_title(i)?)))
         .collect();
-    let order = library_order::order(&keys, sort.by.key(), sort.order.direction());
-    let sorted: Vec<&'a Entry> = order.into_iter().map(|idx| entries[idx]).collect();
-    *entries = sorted;
+    library_order::sort_items(
+        &mut matched, sort.by.key(), sort.order.direction(),
+        |(_, title)| title,
+        |(i, _)| sort_value(&pool[i], sort.by, played),
+    );
+    matched.into_iter().map(|(i, _)| i).collect()
 }
 
 /// Filters `pool` by `filter` and sorts using `sort` + `played` (applying
@@ -427,11 +437,12 @@ pub fn home_rows<'a>(
     played: Played<'_>,
 ) -> Vec<HomeRow<'a>> {
     let sort_vec = |refs: Vec<&'a Entry>| -> Vec<&'a Entry> {
-        let mut installed: Vec<&'a Entry> = refs.iter().copied().filter(|e| e.installed()).collect();
-        let mut not_installed: Vec<&'a Entry> = refs.into_iter().filter(|e| !e.installed()).collect();
+        let (mut installed, mut not_installed): (Vec<_>, Vec<_>) =
+            refs.into_iter().partition(|e| e.installed());
         sort_entries(&mut installed, sort, played);
         sort_entries(&mut not_installed, sort, played);
-        installed.into_iter().chain(not_installed).collect()
+        installed.extend(not_installed);
+        installed
     };
     match shown_group(group, entries) {
         HomeGroup::None => {
@@ -506,25 +517,26 @@ pub fn home_rows<'a>(
             rows
         }
         HomeGroup::Collection => {
-            let mut cols: BTreeMap<String, (String, Vec<&Entry>)> = BTreeMap::new();
+            let mut cols = BTreeMap::new();
             let mut none = Vec::new();
-            for entry in entries {
-                let entry_cols = entry.collections();
-                if entry_cols.is_empty() {
+            for (index, entry) in entries.iter().enumerate() {
+                let mut names = entry.collection_names().peekable();
+                if names.peek().is_none() {
                     none.push(entry);
-                } else {
-                    for c in entry_cols {
-                        let key = collection_key(&c);
-                        let slot = cols.entry(key).or_insert_with(|| (c, Vec::new()));
-                        slot.1.push(entry);
+                }
+                for name in names {
+                    let (_, list, last) = cols.entry(collection_key(name)).or_insert_with(|| (name, Vec::new(), None));
+                    if *last != Some(index) {
+                        list.push(entry);
+                        *last = Some(index);
                     }
                 }
             }
             let mut rows: Vec<HomeRow> = cols
                 .into_values()
-                .map(|(name, list)| HomeRow {
-                    filter: LibraryFilter::Collection(name.clone()),
-                    kind: RowKind::Collection { name },
+                .map(|(name, list, _)| HomeRow {
+                    filter: LibraryFilter::Collection(name.to_owned()),
+                    kind: RowKind::Collection { name: name.to_owned() },
                     games: sort_vec(list),
                 })
                 .collect();
@@ -538,18 +550,15 @@ pub fn home_rows<'a>(
             rows
         }
         HomeGroup::Store => {
-            let mut stores: BTreeMap<String, (String, Vec<&Entry>)> = BTreeMap::new();
+            let mut stores: BTreeMap<&str, (String, Vec<&Entry>)> = BTreeMap::new();
             let mut other = Vec::new();
             for entry in entries {
                 if let Some(id) = entry.store() {
-                    let name = entry
-                        .store_name()
-                        .map_or_else(|| store_name(id, ""), str::to_owned);
-                    stores
-                        .entry(id.to_owned())
-                        .or_insert_with(|| (name, Vec::new()))
-                        .1
-                        .push(entry);
+                    let (_, list) = stores.entry(id).or_insert_with(|| {
+                        let name = entry.store_name().map_or_else(|| store_name(id, ""), str::to_owned);
+                        (name, Vec::new())
+                    });
+                    list.push(entry);
                 } else {
                     other.push(entry);
                 }
@@ -557,8 +566,8 @@ pub fn home_rows<'a>(
             let mut store_rows: Vec<HomeRow<'a>> = stores
                 .into_iter()
                 .map(|(id, (name, list))| HomeRow {
-                    filter: LibraryFilter::Store(id.clone()),
-                    kind: RowKind::Store { id, name },
+                    filter: LibraryFilter::Store(id.to_owned()),
+                    kind: RowKind::Store { id: id.to_owned(), name },
                     games: sort_vec(list),
                 })
                 .collect();
@@ -607,6 +616,23 @@ struct MemoSourceSig {
     session: Option<crate::http::native_api::session::Session>,
 }
 
+impl MemoSourceSig {
+    fn matches(&self, source: &Source<'_>) -> bool {
+        self.id == source.id
+            && self.unique_id == source.unique_id
+            && self.name == source.name
+            && self.online == source.online
+            && self.paired == source.paired
+            && self.classic == source.classic
+            && self.host_control == source.host_control
+            && self.session.as_ref() == source.session
+            && self.library.as_ref() == source.library
+            && self.last_played.as_ref() == source.last_played
+            && self.playtime_minutes.as_ref() == source.playtime_minutes
+            && self.collections.as_ref() == source.collections
+    }
+}
+
 type LibraryMemoEntry = (Vec<MemoSourceSig>, Vec<Favourite>, Merged);
 
 /// Simple frame-level memo cache for merged + hidden-split library on Desktop UI.
@@ -618,6 +644,13 @@ pub struct LibraryMemo {
 
 impl LibraryMemo {
     pub fn get(&self, sources: &[Source<'_>], hidden: &[Favourite]) -> Merged {
+        if let Some((prev_sig, prev_hidden, prev_merged)) = self.cached.borrow().as_ref()
+            && prev_hidden == hidden
+            && prev_sig.len() == sources.len()
+            && prev_sig.iter().zip(sources).all(|(sig, source)| sig.matches(source))
+        {
+            return prev_merged.clone();
+        }
         let sig: Vec<MemoSourceSig> = sources
             .iter()
             .map(|s| MemoSourceSig {
@@ -635,15 +668,7 @@ impl LibraryMemo {
                 session: s.session.cloned(),
             })
             .collect();
-        if let Some((prev_sig, prev_hidden, prev_merged)) = self.cached.borrow().as_ref()
-            && prev_sig == &sig
-            && prev_hidden == hidden
-        {
-            return prev_merged.clone();
-        }
-        let all = super::merge::merge_library(sources);
-        let (shown, hidden_entries) = super::hidden::split_hidden(all.clone(), sources, hidden);
-        let merged = Merged::from_parts(all, shown, hidden_entries);
+        let merged = Merged::of(sources, hidden);
         *self.merges.borrow_mut() += 1;
         *self.cached.borrow_mut() = Some((sig, hidden.to_vec(), merged.clone()));
         merged
@@ -734,10 +759,7 @@ pub fn project_home(
                 .copies
                 .iter()
                 .any(|c| c.host_name.to_lowercase().contains(&words))
-            || entry
-                .collections()
-                .iter()
-                .any(|c| c.to_lowercase().contains(&words))
+            || entry.collection_names().any(|c| c.to_lowercase().contains(&words))
     };
 
     let pool = if active_filter == LibraryFilter::Hidden {
@@ -783,10 +805,11 @@ pub fn project_home(
         .map(|entry| {
             host_ids_seen.clear();
             for copy in &entry.copies {
-                host_ids_seen.insert(copy.host_uid.clone());
+                host_ids_seen.insert(copy.host_uid.as_str());
             }
             let best = entry.best();
             let lp = last_played(entry, sources, recents);
+            let cover = entry.cover();
             ProjectedCard {
                 key: entry.key.clone(),
                 title: entry.title.clone(),
@@ -801,10 +824,8 @@ pub fn project_home(
                 host_count: host_ids_seen.len().max(1),
                 store_source: entry.store().map(str::to_owned),
                 store_name: entry.store_name().map(str::to_owned),
-                cover_path: entry.cover().and_then(|c| c.cover_path.clone()),
-                cover_version: entry
-                    .cover()
-                    .map_or_else(String::new, |c| c.cover_version.clone()),
+                cover_path: cover.and_then(|c| c.cover_path.clone()),
+                cover_version: cover.map_or_else(String::new, |c| c.cover_version.clone()),
                 last_played: lp,
                 playtime_minutes: entry.playtime_minutes(),
                 copies: entry.copies.clone(),

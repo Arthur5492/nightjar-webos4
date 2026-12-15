@@ -202,20 +202,17 @@ fn cached_all_games_shown(
         (entries, library.shown_meta())
     };
     let played = console::Played { sources, recents };
-    let sorted = console::filtered(pool, filter, console::Sort::shown(settings, entries), played);
     let has_facts_filter = genre.is_some() || length.is_some();
-    let mut indices = Vec::with_capacity(sorted.len());
-    for entry in sorted {
-        let idx = entry_index_in(pool, entry);
+    let indices = console::filtered_indices(pool, filter, console::Sort::shown(settings, entries), played, |idx| {
         let meta = &pool_meta[idx];
         if !words.is_empty() && !meta.title_lower.contains(words) {
-            continue;
+            return None;
         }
         if has_facts_filter && !nightjar_policy::game_info::library::shows(hosts.facts(&meta.facts_key), genre, length) {
-            continue;
+            return None;
         }
-        indices.push(idx);
-    }
+        Some(&meta.title_lower)
+    });
     let fresh = std::sync::Arc::new(AllGamesShown {
         library_gen: lib_gen,
         filter: filter.clone(),

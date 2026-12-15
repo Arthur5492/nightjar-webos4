@@ -1,3 +1,10 @@
+// Local dev checks supply a locked output directory shared by worktrees.
+// Android Studio, CI and release scripts use the normal app/build layout.
+def devAppBuildDir = providers.gradleProperty('rubylightAppBuildDir').orNull
+if (devAppBuildDir) {
+    layout.buildDirectory.set(file(devAppBuildDir))
+}
+
 apply plugin: 'com.android.application'
 
 def keystoreProperties = new Properties()
