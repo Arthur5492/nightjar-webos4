@@ -104,9 +104,10 @@ impl HostService {
         }
         // This PC's own global IPv6 addresses, at the socket's port: a peer on an
         // IPv6-only network reaches them directly, even when no STUN server answered
-        // over IPv6. Only an IPv6 (dual-stack) socket can be punched at them.
+        // over IPv6. Only a genuinely native IPv6 socket can be punched at them; an
+        // IPv4-mapped IPv6 bind (like `[::ffff:127.0.0.1]`) is an IPv4 socket.
         if let Some(local) = local
-            && local.is_ipv6()
+            && crate::node::unmap_ipv4(local).is_ipv6()
         {
             for ip in &self.shared.config.local_ipv6 {
                 let candidate = SocketAddr::new(IpAddr::V6(*ip), local.port());
@@ -339,5 +340,47 @@ impl HostService {
                 state.answered = Some(record.session);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A socket bound to an IPv4-mapped IPv6 address is an IPv4 socket: publishing the PC's
+    /// native IPv6 addresses at its port would advertise endpoints it cannot be punched at.
+    #[test]
+    fn mapped_ipv6_bind_does_not_advertise_native_ipv6_candidates() {
+        let candidate: Ipv6Addr = "2001:db8::5".parse().unwrap();
+        let config = HostConfig {
+            ports: Ports::default(),
+            service: "127.0.0.1".parse().unwrap(),
+            per_device_source: false,
+            bind: "[::ffff:127.0.0.1]:0".parse().unwrap(),
+            local_ipv6: vec![candidate],
+            stun_servers: Vec::new(),
+            bootstrap: Vec::new(),
+        };
+        let Ok(host) = HostService::start(config) else {
+            return;
+        };
+        let local = host.local_addr().unwrap();
+        if !local.is_ipv6() {
+            host.stop();
+            return;
+        }
+        assert!(
+            crate::node::unmap_ipv4(local).is_ipv4(),
+            "a mapped bind canonicalizes to IPv4: {local}"
+        );
+        let _ = host.discover();
+        let public = host.status().public;
+        assert!(
+            !public
+                .iter()
+                .any(|address| address.ip() == IpAddr::V6(candidate)),
+            "a mapped IPv6 bind must not advertise native IPv6 candidates: {public:?}"
+        );
+        host.stop();
     }
 }

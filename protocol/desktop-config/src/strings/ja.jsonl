@@ -2176,3 +2176,4 @@
 ["Could not hibernate {}", "{} を休止状態にできませんでした"]
 ["Home artwork", "ホームのアートワーク"]
 ["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "ホームの背面に注目ゲームのアートワークを表示します。オフにすると無地の背景になりますが、タイルのカバーやゲームページはそのままです。"]
+["Command+Q, Command+W and the Command key—and, where macOS allows, Command+Tab, Command+Space and Mission Control—go to the PC while it has your input. They work on this Mac again once you release input or open the Control Center; In full screen sends them only in full screen.", "入力を PC に渡している間、Command+Q、Command+W、Command キーに加え、macOS が許可する場合は Command+Tab、Command+Space、Mission Control も PC に送られます。入力を解放するかコントロールセンターを開くと、この Mac で再び使えます。「全画面のとき」は全画面のときだけ送ります。"]

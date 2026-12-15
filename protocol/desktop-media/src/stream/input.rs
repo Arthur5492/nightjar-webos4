@@ -227,18 +227,30 @@ impl Streaming {
             if self.touchpad_swallows(event) {
                 return;
             }
+            // macOS: hiding or minimizing gives the Mac's shortcuts back even when Microphone
+            // only drops the event below.
+            #[cfg(target_os = "macos")]
+            if self.plan.mic_only && matches!(kind, SDL_EVENT_WINDOW_MINIMIZED | SDL_EVENT_WINDOW_HIDDEN) {
+                self.direct_motion.set_mac_system_keys(window, false);
+            }
             if self.plan.mic_only && !mic_only_handles(kind) {
                 return;
             }
             match kind {
                 // Closing Microphone only's window goes back to the PCs; quitting still quits.
                 SDL_EVENT_WINDOW_CLOSE_REQUESTED if self.plan.mic_only => {
+                    #[cfg(target_os = "macos")]
+                    self.direct_motion.set_mac_system_keys(window, false);
                     self.exit = Some(Exit::User);
                 }
                 SDL_EVENT_QUIT if self.plan.mic_only => {
+                    #[cfg(target_os = "macos")]
+                    self.direct_motion.set_mac_system_keys(window, false);
                     self.exit.get_or_insert(Exit::CloseWindow);
                 }
                 SDL_EVENT_QUIT | SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
+                    #[cfg(target_os = "macos")]
+                    self.direct_motion.set_mac_system_keys(window, false);
                     self.exit = Some(Exit::CloseWindow);
                 }
                 SDL_EVENT_RENDER_DEVICE_RESET | SDL_EVENT_RENDER_DEVICE_LOST => {
@@ -266,6 +278,10 @@ impl Streaming {
                     }
                 }
                 SDL_EVENT_WINDOW_FOCUS_LOST => {
+                    // Unconditional: even without capture (or with a stale grab), losing focus is
+                    // never the PC's keyboard anymore.
+                    #[cfg(target_os = "macos")]
+                    self.direct_motion.set_mac_system_keys(window, false);
                     self.focused = false;
                     self.audio_follows_focus(false);
                     self.raise_all_keys_with_pad_mask(pads.active_mask());
@@ -277,6 +293,10 @@ impl Streaming {
                         self.set_capture(window, false);
                         self.captured = true; // recapture on focus
                     }
+                }
+                #[cfg(target_os = "macos")]
+                SDL_EVENT_WINDOW_MINIMIZED | SDL_EVENT_WINDOW_HIDDEN => {
+                    self.direct_motion.set_mac_system_keys(window, false);
                 }
                 SDL_EVENT_WINDOW_FOCUS_GAINED => {
                     self.focused = true;

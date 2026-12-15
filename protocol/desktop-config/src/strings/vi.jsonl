@@ -2176,3 +2176,4 @@
 ["Could not hibernate {}", "Không thể cho {} ngủ đông"]
 ["Home artwork", "Ảnh nền Trang chủ"]
 ["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "Hiển thị ảnh nền của trò chơi nổi bật phía sau Trang chủ. Tắt để dùng nền trơn; ảnh bìa ô và trang trò chơi không thay đổi."]
+["Command+Q, Command+W and the Command key—and, where macOS allows, Command+Tab, Command+Space and Mission Control—go to the PC while it has your input. They work on this Mac again once you release input or open the Control Center; In full screen sends them only in full screen.", "Command+Q, Command+W và phím Command — cùng Command+Tab, Command+Space và Mission Control khi macOS cho phép — được gửi đến PC khi PC đang nhận đầu vào. Chúng hoạt động lại trên máy Mac này khi giải phóng đầu vào hoặc mở Trung tâm điều khiển; \"Khi toàn màn hình\" chỉ gửi chúng khi toàn màn hình."]

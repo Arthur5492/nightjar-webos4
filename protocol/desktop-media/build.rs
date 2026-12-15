@@ -35,6 +35,7 @@ fn main() {
             ("macos_vt", "src/stream/macos_vt.m", true),
             ("macos_metal_present", "src/stream/macos_metal_present.m", true),
             ("macos_activity", "src/stream/macos_activity.m", true),
+            ("macos_system_keys", "src/stream/macos_system_keys.m", true),
             ("vt444_presenter", "src/metal/vt444_presenter.m", false),
         ];
         let mut objects = Vec::with_capacity(objc_sources.len());

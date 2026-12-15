@@ -2176,3 +2176,4 @@
 ["Could not hibernate {}", "無法讓 {} 進入休眠"]
 ["Home artwork", "首頁背景圖"]
 ["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "在首頁背景顯示精選遊戲的美術圖。關閉後改為素色背景，磚塊封面與遊戲頁面維持不變。"]
+["Command+Q, Command+W and the Command key—and, where macOS allows, Command+Tab, Command+Space and Mission Control—go to the PC while it has your input. They work on this Mac again once you release input or open the Control Center; In full screen sends them only in full screen.", "電腦接管輸入時，Command+Q、Command+W 和 Command 鍵（以及在 macOS 允許時的 Command+Tab、Command+空白鍵和指揮中心）會傳送到電腦。釋放輸入或打開控制中心後，它們在這台 Mac 上恢復作用；「全屏時」只在全螢幕時傳送。"]

@@ -2176,3 +2176,4 @@
 ["Could not hibernate {}", "{}을(를) 최대 절전 모드로 전환할 수 없습니다"]
 ["Home artwork", "홈 아트워크"]
 ["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "홈 뒤에 추천 게임 아트워크를 표시합니다. 끄면 단색 배경이 되며, 타일 커버와 게임 페이지는 그대로 유지됩니다."]
+["Command+Q, Command+W and the Command key—and, where macOS allows, Command+Tab, Command+Space and Mission Control—go to the PC while it has your input. They work on this Mac again once you release input or open the Control Center; In full screen sends them only in full screen.", "입력이 PC에 있는 동안 Command+Q, Command+W, Command 키와 macOS가 허용하는 경우 Command+Tab, Command+Space, Mission Control이 PC로 갑니다. 입력을 해제하거나 제어 센터를 열면 이 Mac에서 다시 작동합니다. '전체 화면에서'는 전체 화면일 때만 보냅니다."]

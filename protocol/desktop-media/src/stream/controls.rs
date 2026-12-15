@@ -529,6 +529,9 @@ impl Streaming {
             let grab = system_keys::keyboard_grab(on, self.system_keys());
             let sdl_grab = self.direct_motion.keyboard_grab(window, grab);
             system_keys::log_keyboard_grab_result(SDL_SetWindowKeyboardGrab(window, sdl_grab));
+            // The Mac's shortcuts are the session's: only while this window is in front.
+            #[cfg(target_os = "macos")]
+            self.direct_motion.set_mac_system_keys(window, grab && self.focused);
         }
         self.direct_motion.set_active(
             on && !self.absolute && self.focused,

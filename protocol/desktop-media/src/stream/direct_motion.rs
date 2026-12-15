@@ -810,6 +810,9 @@ pub struct DirectMotion {
     shell_keys: Option<super::system_keys::ShellKeyHook>,
     #[cfg(windows)]
     tab_guard: bool,
+    /// Gives the Mac's global shortcuts back when the stream or this filter drops.
+    #[cfg(target_os = "macos")]
+    mac_system_keys: Option<super::system_keys::macos::MacSystemKeysGuard>,
 }
 
 impl DirectMotion {
@@ -853,7 +856,18 @@ impl DirectMotion {
         } else if installed {
             eprintln!("nightjar: keys, clicks and controllers through the main loop (NIGHTJAR_DIRECT_INPUT=0)");
         }
-        Self { shared, installed, direct_input, poller, #[cfg(windows)] shell_keys: None, #[cfg(windows)] tab_guard: false }
+        Self {
+            shared,
+            installed,
+            direct_input,
+            poller,
+            #[cfg(windows)]
+            shell_keys: None,
+            #[cfg(windows)]
+            tab_guard: false,
+            #[cfg(target_os = "macos")]
+            mac_system_keys: None,
+        }
     }
 
     /// The keyboard grab ("Send system keys" while captured) changed: this stream's own hook
@@ -879,6 +893,28 @@ impl DirectMotion {
             }
         }
         grab
+    }
+
+    /// macOS: the stream holds the keyboard in `window` (its live SDL window) or no longer does.
+    /// The guard keeps ownership until this filter drops, so the Mac's global shortcuts are
+    /// restored even if `Streaming::finish` is bypassed.
+    #[cfg(target_os = "macos")]
+    pub fn set_mac_system_keys(&mut self, window: *mut SDL_Window, held: bool) {
+        if held {
+            // SAFETY: a live window on the main thread; SDL owns its NSWindow for the window's life.
+            let cocoa_window = unsafe {
+                SDL_GetPointerProperty(
+                    SDL_GetWindowProperties(window),
+                    SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
+                    std::ptr::null_mut(),
+                )
+            };
+            self.mac_system_keys
+                .get_or_insert_with(super::system_keys::macos::MacSystemKeysGuard::new);
+            super::system_keys::macos::hold(cocoa_window, true);
+        } else {
+            super::system_keys::macos::hold(std::ptr::null_mut(), false);
+        }
     }
 
     /// Whether the hook keeps the Tab of a stream hotkey Windows would take without the grab
@@ -1002,6 +1038,10 @@ impl Drop for DirectMotion {
         #[cfg(windows)]
         {
             self.shell_keys = None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_system_keys = None;
         }
     }
 }

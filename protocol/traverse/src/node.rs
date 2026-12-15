@@ -220,9 +220,11 @@ impl NodeProbe {
 
 struct Shared {
     socket: UdpSocket,
-    /// True when `socket` is an unspecified IPv6 socket with `IPV6_V6ONLY=false`; Windows and
-    /// BSD/macOS require IPv4 destinations to be passed as IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
-    /// on dual-stack sockets.
+    /// The bound socket's family after any IPv4 fallback: an IPv6 socket takes an IPv4
+    /// destination only in its mapped form (`::ffff:a.b.c.d`, see [`outgoing`]).
+    ipv6: bool,
+    /// True when `socket` is an unspecified IPv6 socket with `IPV6_V6ONLY=false`: its name
+    /// resolution offers both families.
     dual_stack: bool,
     clock: Instant,
     stop: AtomicBool,
@@ -277,14 +279,16 @@ impl Node {
             }
         };
         socket.set_nonblocking(true)?;
-        let dual_stack = socket
-            .local_addr()
-            .is_ok_and(|local| local.is_ipv6() && local.ip().is_unspecified())
+        let local = socket.local_addr()?;
+        let ipv6 = local.is_ipv6();
+        let dual_stack = ipv6
+            && local.ip().is_unspecified()
             && socket2::SockRef::from(&socket)
                 .only_v6()
                 .is_ok_and(|only| !only);
         let shared = Arc::new(Shared {
             socket,
+            ipv6,
             dual_stack,
             clock: Instant::now(),
             stop: AtomicBool::new(false),
@@ -326,15 +330,9 @@ impl Node {
         self.shared.congestion_drops.load(Ordering::Relaxed)
     }
 
-    /// Maps IPv4 destinations to IPv4-mapped IPv6 where a dual-stack socket requires it.
+    /// Maps IPv4 destinations to IPv4-mapped IPv6 on an IPv6 socket ([`outgoing`]).
     fn map_destination(&self, to: SocketAddr) -> SocketAddr {
-        if self.shared.dual_stack
-            && let SocketAddr::V4(v4) = to
-        {
-            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
-        } else {
-            to
-        }
+        outgoing(self.shared.ipv6, to)
     }
 
     fn note_send_error(&self, error: &io::Error) {
@@ -406,20 +404,36 @@ impl Node {
     fn resolve(&self, entry: &str) -> Vec<SocketAddr> {
         // A dual-stack socket is bound at the unspecified IPv6 address with `IPV6_V6ONLY=0`:
         // it resolves both families (two per family, so one dead address never hides the other).
-        // Any other socket resolves only its own family, as before.
+        // Any other socket resolves only its own family, as before; an IPv4-mapped IPv6 bind
+        // resolves as IPv4.
         let dual = self.shared.dual_stack;
-        let v4 = self.local_addr().map_or(true, |local| local.is_ipv4());
+        let v4 = self
+            .local_addr()
+            .map_or(true, |local| unmap_ipv4(local).is_ipv4());
         entry
             .to_socket_addrs()
             .map(|addresses| {
+                // Canonicalize IPv4-mapped IPv6 addresses before filtering and caching so mapped
+                // literals resolve on mapped binds and replies unmapped on receipt always match
+                // cached DHT peer addresses.
+                let mut normalized = Vec::new();
+                for address in addresses.map(unmap_ipv4) {
+                    if !normalized.contains(&address) {
+                        normalized.push(address);
+                    }
+                }
                 if dual {
-                    let all: Vec<SocketAddr> = addresses.collect();
-                    let mut out: Vec<SocketAddr> =
-                        all.iter().filter(|a| a.is_ipv4()).take(2).copied().collect();
-                    out.extend(all.iter().filter(|a| a.is_ipv6()).take(2).copied());
+                    let mut out: Vec<SocketAddr> = normalized
+                        .iter()
+                        .filter(|a| a.is_ipv4())
+                        .take(2)
+                        .copied()
+                        .collect();
+                    out.extend(normalized.iter().filter(|a| a.is_ipv6()).take(2).copied());
                     out
                 } else {
-                    addresses
+                    normalized
+                        .into_iter()
                         .filter(|address| address.is_ipv4() == v4)
                         .take(2)
                         .collect()
@@ -938,7 +952,22 @@ pub(crate) fn recv_error_backoff(
     Some(PERSISTENT_ERROR_BACKOFF)
 }
 
-fn unmap_ipv4(address: SocketAddr) -> SocketAddr {
+/// Where `send_to` sends a datagram for `to`. An IPv6 socket takes an IPv4 destination only
+/// in its mapped form (`::ffff:a.b.c.d`): macOS refuses a plain one with EINVAL and Windows
+/// with WSAEFAULT, so an IPv6 node would send IPv4 nothing at all.
+fn outgoing(socket_ipv6: bool, to: SocketAddr) -> SocketAddr {
+    match to {
+        SocketAddr::V4(v4) if socket_ipv6 => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
+        _ => to,
+    }
+}
+
+/// A sender as the DHT, STUN and the punched paths compare it: an IPv4 peer reached through an
+/// IPv6 socket arrives as `::ffff:a.b.c.d` and is named by its IPv4 address. Native IPv6
+/// addresses keep their scope ids.
+pub(crate) fn unmap_ipv4(address: SocketAddr) -> SocketAddr {
     match address {
         SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
             Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
@@ -1068,12 +1097,10 @@ mod tests {
     fn sockets_get_a_larger_receive_buffer_than_the_default() {
         let plain = UdpSocket::bind("127.0.0.1:0").unwrap();
         let sized = bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
-        let recv_size = |socket: &UdpSocket| {
-            socket2::SockRef::from(socket).recv_buffer_size().unwrap()
-        };
-        let send_size = |socket: &UdpSocket| {
-            socket2::SockRef::from(socket).send_buffer_size().unwrap()
-        };
+        let recv_size =
+            |socket: &UdpSocket| socket2::SockRef::from(socket).recv_buffer_size().unwrap();
+        let send_size =
+            |socket: &UdpSocket| socket2::SockRef::from(socket).send_buffer_size().unwrap();
         assert!(
             recv_size(&sized) > recv_size(&plain),
             "{} <= {}",
@@ -1135,10 +1162,7 @@ mod tests {
                 RECEIVE_BUFFER_MIN,
                 RECEIVE_BUFFER_STEP,
             );
-            assert!(
-                calls <= 18,
-                "cap {cap}: expected <= 18 calls, got {calls}"
-            );
+            assert!(calls <= 18, "cap {cap}: expected <= 18 calls, got {calls}");
             assert!(
                 granted <= cap && cap - granted <= RECEIVE_BUFFER_STEP,
                 "cap {cap}: granted {granted} outside 16 KiB tolerance"
@@ -1165,7 +1189,10 @@ mod tests {
             "SIO_UDP_CONNRESET should suppress WSAECONNRESET: {err:?}"
         );
         assert!(
-            matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock),
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
             "expected read timeout, got {err:?}"
         );
     }
@@ -1253,7 +1280,9 @@ mod tests {
                 node.resolve("127.0.0.1:9")
             );
             assert!(
-                node.resolve("[::1]:9").iter().any(|address| address.is_ipv6()),
+                node.resolve("[::1]:9")
+                    .iter()
+                    .any(|address| address.is_ipv6()),
                 "dual-stack socket resolves IPv6 names: {:?}",
                 node.resolve("[::1]:9")
             );
@@ -1285,14 +1314,7 @@ mod tests {
                 reply.extend_from_slice(&(from6.port() ^ 0x2112).to_be_bytes());
                 let mut mask = stun::COOKIE.to_be_bytes().to_vec();
                 mask.extend_from_slice(&transaction);
-                reply.extend(
-                    from6
-                        .ip()
-                        .octets()
-                        .iter()
-                        .zip(&mask)
-                        .map(|(a, b)| a ^ b),
-                );
+                reply.extend(from6.ip().octets().iter().zip(&mask).map(|(a, b)| a ^ b));
                 server.send_to(&reply, from).unwrap();
             }
         });
@@ -1431,9 +1453,10 @@ mod tests {
         assert!(is_transient_recv_error(&io::Error::from(
             io::ErrorKind::WouldBlock
         )));
-        assert!(
-            !is_transient_recv_error(&io::Error::new(io::ErrorKind::PermissionDenied, "fatal"))
-        );
+        assert!(!is_transient_recv_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "fatal"
+        )));
     }
 
     #[test]
@@ -2037,5 +2060,207 @@ mod tests {
         assert_eq!(node.congestion_drops(), after);
         drop(peer);
         node.stop();
+    }
+
+    fn wire_datagram(fill: u8) -> Vec<u8> {
+        let mut datagram = vec![fill; crate::wire::OVERHEAD];
+        datagram[..3].copy_from_slice(&crate::wire::MAGIC);
+        datagram[3] = crate::wire::VERSION;
+        datagram
+    }
+
+    /// A node bound to IPv4 loopback in its IPv6 form (`[::ffff:127.0.0.1]`): an IPv6 socket
+    /// that carries IPv4, as [`any_dual_stack`] binds one, without a wildcard listen. None
+    /// where the platform will not bind it.
+    fn mapped_loopback_node(bootstrap: Vec<String>) -> Option<Node> {
+        let node = Node::bind("[::ffff:127.0.0.1]:0".parse().unwrap(), bootstrap).ok()?;
+        node.local_addr()
+            .is_ok_and(|local| local.is_ipv6())
+            .then_some(node)
+    }
+
+    #[test]
+    fn ipv4_destinations_are_mapped_only_on_an_ipv6_socket_and_unmapped_on_receipt() {
+        let v4: SocketAddr = "203.0.113.5:40000".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:203.0.113.5]:40000".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::5]:40000".parse().unwrap();
+        let link_local: SocketAddr = "[fe80::5%3]:40000".parse().unwrap();
+        assert_eq!(outgoing(true, v4), mapped);
+        assert_eq!(outgoing(false, v4), v4);
+        assert_eq!(outgoing(true, v6), v6);
+        assert_eq!(outgoing(false, v6), v6);
+        assert_eq!(outgoing(true, link_local), link_local);
+        assert_eq!(unmap_ipv4(mapped), v4);
+        assert_eq!(unmap_ipv4(v4), v4);
+        assert_eq!(unmap_ipv4(v6), v6);
+        assert_eq!(unmap_ipv4(link_local), link_local, "a scope id is kept");
+    }
+
+    /// macOS (EINVAL) and Windows (WSAEFAULT) refuse a plain IPv4 destination on an IPv6
+    /// socket: the node sends IPv4 peers their mapped address (scalar and batched), and names
+    /// a peer that answers from `::ffff:a.b.c.d` by its IPv4 address.
+    #[test]
+    fn dual_stack_node_reaches_ipv4_peers_and_names_them_by_ipv4() {
+        let Some(node) = mapped_loopback_node(Vec::new()) else {
+            return;
+        };
+        assert!(node.shared.ipv6, "a mapped bind is an IPv6 socket");
+        assert!(
+            !node.shared.dual_stack,
+            "a mapped loopback bind is not a wildcard dual-stack socket"
+        );
+        let (tx, rx) = mpsc::channel();
+        node.set_handler(Box::new(move |_datagram, from| {
+            let _ = tx.send(from);
+        }));
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer_address = peer.local_addr().unwrap();
+        assert!(peer_address.is_ipv4());
+
+        let first = wire_datagram(1);
+        node.send(peer_address, &first);
+        let mut buffer = [0u8; 64];
+        let (length, _) = peer
+            .recv_from(&mut buffer)
+            .expect("an IPv4 peer receives what a dual-stack node sends it");
+        assert_eq!(&buffer[..length], &first[..]);
+
+        let second = wire_datagram(2);
+        let third = wire_datagram(3);
+        node.send_batch(peer_address, &[&second, &third]);
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (length, _) = peer
+                .recv_from(&mut buffer)
+                .expect("an IPv4 peer receives every datagram of a batch");
+            received.push(buffer[..length].to_vec());
+        }
+        let mut expected = vec![second.clone(), third.clone()];
+        received.sort();
+        expected.sort();
+        assert_eq!(received, expected);
+
+        let node_port = node.local_addr().unwrap().port();
+        let reply = wire_datagram(4);
+        peer.send_to(&reply, ("127.0.0.1", node_port)).unwrap();
+        let from = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the node receives the IPv4 peer");
+        assert_eq!(
+            from, peer_address,
+            "an IPv4 peer is named by its IPv4 address"
+        );
+        node.stop();
+    }
+
+    /// A put through a dual-stack node to an IPv4 DHT node is confirmed using the bootstrap
+    /// name alone: its literal IPv4 address is resolved for the mapped bind, and the answers
+    /// count although they arrive from `::ffff:127.0.0.1`.
+    #[test]
+    fn dual_stack_node_stores_an_item_on_an_ipv4_dht_node() {
+        let dht = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dht.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let dht_address = dht.local_addr().unwrap();
+        let Some(node) = mapped_loopback_node(vec![dht_address.to_string()]) else {
+            return;
+        };
+        assert_eq!(
+            node.resolve(&dht_address.to_string()),
+            vec![dht_address],
+            "an IPv4-mapped IPv6 bind resolves IPv4 bootstrap addresses"
+        );
+        let server = thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            for _ in 0..8 {
+                let Ok((length, from)) = dht.recv_from(&mut buffer) else {
+                    return false;
+                };
+                let Some(message) = crate::bencode::decode(&buffer[..length]) else {
+                    continue;
+                };
+                let Some(tid) = message.get(b"t").and_then(crate::bencode::Value::as_bytes) else {
+                    continue;
+                };
+                let query = message.get(b"q").and_then(crate::bencode::Value::as_bytes);
+                let mut answer = vec![("id", crate::bencode::Value::bytes([7u8; 20]))];
+                if query == Some(&b"get"[..]) {
+                    answer.push(("token", crate::bencode::Value::bytes(*b"tok")));
+                }
+                let reply = crate::bencode::Value::dict([
+                    ("t", crate::bencode::Value::bytes(tid)),
+                    ("y", crate::bencode::Value::bytes(*b"r")),
+                    ("r", crate::bencode::Value::dict(answer)),
+                ])
+                .encode();
+                let _ = dht.send_to(&reply, from);
+                if query == Some(&b"put"[..]) {
+                    return true;
+                }
+            }
+            false
+        });
+        let item = Item::sign(&[3; 32], b"salt".to_vec(), 1, b"value".to_vec());
+        let confirmed = node.put(&item);
+        assert!(server.join().unwrap(), "the IPv4 DHT node received the put");
+        assert_eq!(confirmed, 1, "the IPv4 DHT node's confirmation counts");
+        node.stop();
+    }
+
+    /// A native IPv6 bind is not dual-stack: it sends and receives IPv6 peers without mapping
+    /// and resolves only its own family.
+    #[test]
+    fn native_ipv6_socket_sends_and_receives_ipv6_without_mapping() {
+        let Ok(peer) = UdpSocket::bind("[::1]:0") else {
+            return;
+        };
+        let Ok(node) = Node::bind("[::1]:0".parse().unwrap(), Vec::new()) else {
+            return;
+        };
+        let local = node.local_addr().unwrap();
+        assert!(local.is_ipv6());
+        assert!(node.shared.ipv6);
+        assert!(!node.shared.dual_stack);
+        assert!(
+            node.resolve("127.0.0.1:9").is_empty(),
+            "a non-dual-stack IPv6 socket resolves only IPv6 names"
+        );
+        let peer_address = peer.local_addr().unwrap();
+        assert_eq!(node.resolve(&peer_address.to_string()), vec![peer_address]);
+
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        node.set_handler(Box::new(move |_datagram, from| {
+            let _ = tx.send(from);
+        }));
+        let datagram = wire_datagram(5);
+        node.send(peer_address, &datagram);
+        let mut buffer = [0u8; 64];
+        let (length, from) = peer
+            .recv_from(&mut buffer)
+            .expect("an IPv6 peer receives the datagram");
+        assert_eq!(&buffer[..length], &datagram[..]);
+        assert_eq!(from, local, "an IPv6 destination is not mapped");
+        peer.send_to(&datagram, local).unwrap();
+        let seen_from = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the node receives the IPv6 peer");
+        assert_eq!(seen_from, peer_address);
+        node.stop();
+    }
+
+    /// Mapped IPv6 bootstrap literals normalize to IPv4 before filtering and caching on both
+    /// mapped IPv6 binds and dual-stack sockets, so DHT replies (which unmap on receipt) match.
+    #[test]
+    fn resolve_normalizes_mapped_ipv6_literals_on_mapped_and_dual_stack_sockets() {
+        let expected: SocketAddr = "203.0.113.5:40000".parse().unwrap();
+        if let Some(node) = mapped_loopback_node(Vec::new()) {
+            assert_eq!(node.resolve("[::ffff:203.0.113.5]:40000"), vec![expected]);
+            node.stop();
+        }
+        if let Ok(dual) = Node::bind(any_dual_stack(), Vec::new()) {
+            assert_eq!(dual.resolve("[::ffff:203.0.113.5]:40000"), vec![expected]);
+            dual.stop();
+        }
     }
 }

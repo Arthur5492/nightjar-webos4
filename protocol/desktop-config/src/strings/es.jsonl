@@ -2176,3 +2176,4 @@
 ["Could not hibernate {}", "No se pudo hibernar {}"]
 ["Home artwork", "Fondo de Inicio"]
 ["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "Muestra el arte del juego destacado detrás de Inicio. Desactívalo para un fondo liso; las carátulas y páginas de juegos no cambian."]
+["Command+Q, Command+W and the Command key—and, where macOS allows, Command+Tab, Command+Space and Mission Control—go to the PC while it has your input. They work on this Mac again once you release input or open the Control Center; In full screen sends them only in full screen.", "Command+Q, Command+W y la tecla Command —y, cuando macOS lo permite, Command+Tab, Command+Espacio y Mission Control— van al PC mientras tiene la entrada. Vuelven a funcionar en este Mac al liberar la entrada o abrir el Centro de control; «En pantalla completa» solo los envía en pantalla completa."]

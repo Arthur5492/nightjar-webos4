@@ -447,6 +447,8 @@ public class UsbDriverService extends Service implements UsbDriverListener {
     private static boolean isControllerForDevice(AbstractController controller, UsbDevice device) {
         return (controller instanceof SteamController2026Driver &&
                 ((SteamController2026Driver)controller).getUsbDeviceId() == device.getDeviceId()) ||
+                (controller instanceof GameSirHidController &&
+                ((GameSirHidController)controller).getUsbDeviceId() == device.getDeviceId()) ||
                 (controller instanceof DualSenseController &&
                 ((DualSenseController)controller).getUsbDeviceId() == device.getDeviceId()) ||
                 (controller instanceof SwitchProController &&
@@ -531,6 +533,9 @@ public class UsbDriverService extends Service implements UsbDriverListener {
 
             if (SteamController2026Driver.canClaimDevice(device)) {
                 controller = new SteamController2026Driver(device, connection, nextDeviceId++, this);
+            }
+            else if (GameSirHidController.canClaimDevice(device)) {
+                controller = new GameSirHidController(device, connection, nextDeviceId++, this);
             }
             else if (DualSenseController.canClaimDevice(device)) {
                 boolean enableWaveform = waveformOverride
@@ -649,6 +654,10 @@ public class UsbDriverService extends Service implements UsbDriverListener {
         // Physical Steam Controller (2026) USB (28de:1302) and wireless puck (28de:1304) are plug-and-play.
         if (SteamController2026Driver.canClaimDevice(device)) {
             return true;
+        }
+        // GameSir G7 Pro 8K yellow HID mode (3537:10b8) is opt-in only.
+        if (GameSirHidController.canClaimDevice(device)) {
+            return config.usbDriver && config.bindAllUsb;
         }
         // Android's InputDevice API cannot apply DualSense adaptive trigger effects.
         if (DualSenseController.canClaimDevice(device)) {

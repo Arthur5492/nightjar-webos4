@@ -2176,3 +2176,4 @@
 ["Could not hibernate {}", "Не удалось перевести {} в режим гибернации"]
 ["Home artwork", "Фон на Главной"]
 ["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "Показывает фоновую графику выделенной игры на Главной. Отключите для чистого фона; обложки плиток и страницы игр не изменятся."]
+["Command+Q, Command+W and the Command key—and, where macOS allows, Command+Tab, Command+Space and Mission Control—go to the PC while it has your input. They work on this Mac again once you release input or open the Control Center; In full screen sends them only in full screen.", "Command+Q, Command+W и клавиша Command, а также — где это позволяет macOS — Command+Tab, Command+Пробел и Mission Control уходят на ПК, пока ввод у него. На этом Mac они снова работают после освобождения ввода или открытия Центра управления; «На полном экране» отправляет их только на полном экране."]

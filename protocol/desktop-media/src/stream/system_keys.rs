@@ -27,6 +27,11 @@
 //! menu open, input released or "Send system keys" off: the hook keeps that one Tab ([`tab_guard`],
 //! [`ShellKeyHook::guard`]). A stream that never grabbed has the hook only while the guard is on,
 //! so its window in front, and any key but Tab goes straight on ([`passes_by`]).
+//!
+//! On macOS ([`macos`]) the keyboard grab sends the Mac's own shortcuts too: the menu bar's
+//! Command+Q, Command+W, Command+H and Command+M, and WindowServer's Command+Tab, Command+Space,
+//! Mission Control, Spaces and screenshot keys, with the same rule for a main loop that stopped
+//! beating ([`mac_global_shortcuts`]).
 
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -299,11 +304,11 @@ pub fn route(grab: bool, vk: u32, scan: u32, extended: bool, down: bool, key: Ke
 
 /// How long the main loop may go without a beat before the hook lets every key through: above
 /// its longest wait (500 ms with no picture due) plus a slow frame.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub const ALIVE_MS: u64 = 1000;
 
 /// Whether the main loop's last beat at `beat_ms` is recent at `now_ms`.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub fn beating(now_ms: u64, beat_ms: u64) -> bool {
     now_ms.saturating_sub(beat_ms) < ALIVE_MS
 }
@@ -399,6 +404,145 @@ pub fn sent(system_keys: bool, fullscreen_only: bool, fullscreen: bool) -> bool 
     system_keys && (!fullscreen_only || fullscreen)
 }
 
+/// macOS: the change WindowServer's global shortcuts (Command+Tab, Command+Space, Mission Control,
+/// the screenshot keys) need, if any. They are off, going to the PC, while the stream holds the
+/// keyboard (`wanted`) and its main loop beats; a frozen stream gives them back to the Mac, as the
+/// Windows hook lets keys through. `off`: as they are now. Some(off) changes them.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn mac_global_shortcuts(off: bool, wanted: bool, beating: bool) -> Option<bool> {
+    let to_pc = wanted && beating;
+    (to_pc != off).then_some(to_pc)
+}
+
+/// macOS: whether the watcher keeps looking at the beat: the global shortcuts are off, or the
+/// stream still holds the keyboard and a stopped loop may beat again.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn mac_global_shortcuts_watched(off: bool, wanted: bool) -> bool {
+    off || wanted
+}
+
+/// macOS: WindowServer's global shortcuts are enabled (`CGSGlobalHotKeyEnable`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const MAC_HOTKEYS_ENABLE: i32 = 0;
+
+/// macOS: WindowServer's global shortcuts are disabled (`CGSGlobalHotKeyDisable`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub const MAC_HOTKEYS_DISABLE: i32 = 1;
+
+/// macOS: what the state machine wants WindowServer to do now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum MacGlobalAction {
+    /// Read WindowServer's current mode; unless the shortcuts are already off, turn them off to
+    /// the PC and take ownership of restoring the mode that was read.
+    Disable,
+    /// Put WindowServer's global shortcuts back to the saved mode.
+    Restore { mode: i32 },
+}
+
+/// macOS: the global shortcuts' state for the whole process.
+///
+/// The rules live here as a pure state machine so every failure path is testable without
+/// WindowServer:
+/// - `owned_disable`: this process disabled the shortcuts and owns restoring them.
+/// - `saved_mode`: the mode read from WindowServer before disabling and restored on release.
+/// - `disable_unavailable`: reading or disabling failed, so future disables are skipped. It NEVER
+///   suppresses restoring a mode this process owns (`owned_disable`).
+/// - `restore_refused`: a restore failed and already logged its warning; retries continue until
+///   WindowServer accepts the mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct MacGlobalState {
+    owned_disable: bool,
+    saved_mode: i32,
+    disable_unavailable: bool,
+    restore_refused: bool,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl MacGlobalState {
+    pub const fn new() -> Self {
+        Self {
+            owned_disable: false,
+            saved_mode: MAC_HOTKEYS_ENABLE,
+            disable_unavailable: false,
+            restore_refused: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn owned_disable(&self) -> bool {
+        self.owned_disable
+    }
+
+    #[allow(dead_code)]
+    pub fn saved_mode(&self) -> i32 {
+        self.saved_mode
+    }
+
+    pub fn disable_unavailable(&self) -> bool {
+        self.disable_unavailable
+    }
+
+    #[allow(dead_code)]
+    pub fn restore_refused(&self) -> bool {
+        self.restore_refused
+    }
+
+    /// What WindowServer action to take this pass, if any. Pure.
+    pub fn next_action(&self, wanted: bool, beating: bool) -> Option<MacGlobalAction> {
+        let wanted = wanted && !self.disable_unavailable;
+        match mac_global_shortcuts(self.owned_disable, wanted, beating) {
+            Some(true) => Some(MacGlobalAction::Disable),
+            Some(false) => Some(MacGlobalAction::Restore { mode: self.saved_mode }),
+            _ => None,
+        }
+    }
+
+    /// Whether the watcher thread must keep running: owned shortcuts still need restoring, or the
+    /// stream holds the keyboard and disabling is still possible (a stopped loop may beat again).
+    pub fn needs_watcher(&self, wanted: bool) -> bool {
+        mac_global_shortcuts_watched(self.owned_disable, wanted && !self.disable_unavailable)
+    }
+
+    /// The prior mode to save and disable from, given WindowServer's current mode (`None` when
+    /// the getter is unavailable or failed): `None` when the prior mode is unknown or already
+    /// disabled, so this stream never overwrites an unknown or externally-disabled mode.
+    pub fn disable_prior(current_mode: Option<i32>) -> Option<i32> {
+        match current_mode {
+            Some(MAC_HOTKEYS_DISABLE) | None => None,
+            Some(mode) => Some(mode),
+        }
+    }
+
+    /// `set_mode(MAC_HOTKEYS_DISABLE)` returned 0: take ownership of restoring `prior_mode`.
+    pub fn note_disabled(&mut self, prior_mode: i32) {
+        self.owned_disable = true;
+        self.saved_mode = prior_mode;
+        self.restore_refused = false;
+    }
+
+    /// Disabling failed (`-1` or a CGError), or a watcher could not start: leave the shortcuts
+    /// alone from now on. Never clears `owned_disable`, so a restore still owned is attempted.
+    pub fn note_disable_failed(&mut self) {
+        self.disable_unavailable = true;
+    }
+
+    /// Restoring returned 0: the Mac has its shortcuts back.
+    pub fn note_restored(&mut self) {
+        self.owned_disable = false;
+        self.restore_refused = false;
+    }
+
+    /// Restoring failed: keep ownership and retry. Returns true for the first failure so the
+    /// warning is logged once while retries continue.
+    pub fn note_restore_failed(&mut self) -> bool {
+        let first = !self.restore_refused;
+        self.restore_refused = true;
+        first
+    }
+}
+
 /// Logs an SDL keyboard-grab result and returns it unchanged, for the grab call sites: a
 /// discarded `SDL_SetWindowKeyboardGrab` failure used to pass silently, so "Send system keys"
 /// promised Alt+Tab/Super the compositor never handed over (Wayland especially). Callers keep
@@ -460,10 +604,13 @@ fn now_ms() -> u64 {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
 }
 
-/// The main loop beats once per pass: the hook keeps keys only while it does.
+/// The main loop beats once per pass: the hook keeps keys only while it does, and macOS's
+/// shortcuts go to the PC only while it does.
 pub fn alive() {
     #[cfg(windows)]
     BEAT.store(now_ms(), Ordering::Release);
+    #[cfg(target_os = "macos")]
+    macos::alive();
 }
 
 /// Sets each key from Windows' state when the hook starts: a key already down is Windows' until
@@ -773,6 +920,9 @@ impl Drop for ShellKeyHook {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub mod macos;
 
 #[cfg(test)]
 mod tests;

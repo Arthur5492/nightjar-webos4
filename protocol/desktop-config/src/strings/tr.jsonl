@@ -2176,3 +2176,4 @@
 ["Could not hibernate {}", "{} hazırda bekletilemedi"]
 ["Home artwork", "Ana sayfa görseli"]
 ["Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", "Ana sayfa arkasında öne çıkan oyunun görselini gösterir. Sade bir arka plan için kapatın; karo kapakları ve oyun sayfaları değişmez."]
+["Command+Q, Command+W and the Command key—and, where macOS allows, Command+Tab, Command+Space and Mission Control—go to the PC while it has your input. They work on this Mac again once you release input or open the Control Center; In full screen sends them only in full screen.", "Giriş bilgisayardayken Command+Q, Command+W ve Command tuşu ile macOS'in izin verdiği durumlarda Command+Tab, Command+Boşluk ve Mission Control bilgisayara gider. Giriş bırakılınca veya Kontrol Merkezi açılınca bu Mac'te yeniden çalışırlar; \"Tam ekranda\" bunları yalnızca tam ekranda gönderir."]
