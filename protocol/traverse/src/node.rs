@@ -9,7 +9,7 @@
 use crate::{
     Millis,
     dht::{self, Id, Item, Lookup, Message, Newest, Tid},
-    stun,
+    stun, udp,
 };
 use std::{
     collections::HashMap,
@@ -44,6 +44,9 @@ const KEPT_NODES: usize = 64;
 const BOOTSTRAP_KEPT: Millis = 30 * 60_000;
 /// A resolution that found nothing (no DNS yet, or the name is gone) is tried again after this.
 const BOOTSTRAP_RETRY: Millis = 10_000;
+/// How long the receive thread waits in `poll`/`WSAPoll` before refreshing the handler and
+/// checking for stop: the same 250 ms wake the old socket read timeout provided.
+const NODE_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 /// The receive buffer asked for the node's own internet play socket (STUN, DHT and the
 /// tunnel's datagrams share it). The OS may grant less; smaller sizes are tried down to
 /// [`RECEIVE_BUFFER_MIN`], as Nightjar's session sockets do.
@@ -231,9 +234,14 @@ struct Shared {
     handler_version: AtomicU64,
     /// The bootstrap names' addresses and when they were resolved ([`Node::seeds`]).
     resolved: Mutex<Option<(Millis, Vec<SocketAddr>)>>,
+    /// Outgoing datagrams dropped because the nonblocking send hit a full queue.
+    congestion_drops: AtomicU64,
     /// How many times the bootstrap names were resolved.
     #[cfg(test)]
     resolutions: AtomicU64,
+    /// How many poll waits the receive thread went through, for idle-spin tests.
+    #[cfg(test)]
+    receive_polls: AtomicU64,
 }
 
 type DhtAnswer = (Tid, SocketAddr, Message);
@@ -268,7 +276,7 @@ impl Node {
                 }
             }
         };
-        socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+        socket.set_nonblocking(true)?;
         let dual_stack = socket
             .local_addr()
             .is_ok_and(|local| local.is_ipv6() && local.ip().is_unspecified())
@@ -285,8 +293,11 @@ impl Node {
             state: Mutex::new(State::default()),
             handler_version: AtomicU64::new(0),
             resolved: Mutex::new(None),
+            congestion_drops: AtomicU64::new(0),
             #[cfg(test)]
             resolutions: AtomicU64::new(0),
+            #[cfg(test)]
+            receive_polls: AtomicU64::new(0),
         });
         let receiver = shared.clone();
         thread::Builder::new()
@@ -309,20 +320,51 @@ impl Node {
         let _ = self.try_send(to, datagram);
     }
 
-    pub(crate) fn try_send(&self, to: SocketAddr, datagram: &[u8]) -> io::Result<usize> {
-        let to = if self.shared.dual_stack
+    /// Outgoing datagrams dropped because the nonblocking socket reported congestion
+    /// (`WouldBlock`/`ENOBUFS`) instead of stalling the caller.
+    pub fn congestion_drops(&self) -> u64 {
+        self.shared.congestion_drops.load(Ordering::Relaxed)
+    }
+
+    /// Maps IPv4 destinations to IPv4-mapped IPv6 where a dual-stack socket requires it.
+    fn map_destination(&self, to: SocketAddr) -> SocketAddr {
+        if self.shared.dual_stack
             && let SocketAddr::V4(v4) = to
         {
-            SocketAddr::V6(SocketAddrV6::new(
-                v4.ip().to_ipv6_mapped(),
-                v4.port(),
-                0,
-                0,
-            ))
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
         } else {
             to
-        };
-        self.shared.socket.send_to(datagram, to)
+        }
+    }
+
+    fn note_send_error(&self, error: &io::Error) {
+        if udp::is_congestion_send_error(error) {
+            self.shared.congestion_drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn try_send(&self, to: SocketAddr, datagram: &[u8]) -> io::Result<usize> {
+        let to = self.map_destination(to);
+        let result = self.shared.socket.send_to(datagram, to);
+        if let Err(error) = &result {
+            self.note_send_error(error);
+        }
+        result
+    }
+
+    /// Sends already-sealed datagrams nonblocking, batching with `sendmmsg` where available.
+    /// Congestion drops never wait for room or retry already-sent datagrams.
+    pub(crate) fn send_batch(&self, to: SocketAddr, datagrams: &[&[u8]]) {
+        if datagrams.is_empty() {
+            return;
+        }
+        let to = self.map_destination(to);
+        let stats = udp::send_batch(&self.shared.socket, to, datagrams);
+        if stats.congestion_dropped > 0 {
+            self.shared
+                .congestion_drops
+                .fetch_add(stats.congestion_dropped as u64, Ordering::Relaxed);
+        }
     }
 
     pub fn set_handler(&self, handler: Handler) {
@@ -909,12 +951,12 @@ fn unmap_ipv4(address: SocketAddr) -> SocketAddr {
 fn receive(shared: Arc<Shared>) {
     #[cfg(windows)]
     raise_thread_priority();
-    let mut buffer = vec![0u8; UDP_BUFFER_SIZE];
+    let mut batch = udp::RecvBatch::new(udp::RECV_BATCH, UDP_BUFFER_SIZE);
     let mut handler: Option<Arc<Handler>> = None;
     let mut version = 0;
     let mut consecutive_errors: u32 = 0;
-    // Checked after every receive, timeouts included: a replaced handler (and the path it
-    // holds) goes within a read timeout, and one set during a wait takes what ended it.
+    // Checked after every poll wake, timeouts included: a replaced handler (and the path it
+    // holds) goes within the 250 ms wake, and one set during a wait takes what ended it.
     let mut refresh = |handler: &mut Option<Arc<Handler>>| {
         let current = shared.handler_version.load(Ordering::Acquire);
         if current != version {
@@ -923,50 +965,77 @@ fn receive(shared: Arc<Shared>) {
         }
     };
     while !shared.stop.load(Ordering::Acquire) {
-        let received = shared.socket.recv_from(&mut buffer);
-        refresh(&mut handler);
-        let (length, from) = match received {
-            Ok((length, from)) => {
+        #[cfg(test)]
+        shared.receive_polls.fetch_add(1, Ordering::Relaxed);
+        match udp::wait_readable(&shared.socket, NODE_POLL_TIMEOUT) {
+            Ok(false) => {
                 consecutive_errors = 0;
-                (length, unmap_ipv4(from))
+                refresh(&mut handler);
+                continue;
             }
-            Err(e) => {
-                if let Some(delay) = recv_error_backoff(&e, &mut consecutive_errors) {
+            Ok(true) => {}
+            Err(error) => {
+                refresh(&mut handler);
+                if let Some(delay) = recv_error_backoff(&error, &mut consecutive_errors) {
+                    thread::sleep(delay);
+                }
+                continue;
+            }
+        }
+        refresh(&mut handler);
+        let count = match batch.recv(&shared.socket) {
+            Ok(count) => {
+                if count > 0 {
+                    consecutive_errors = 0;
+                }
+                count
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // A datagram raced another reader or was consumed between poll readiness and
+                // the nonblocking drain: never spin or back off, just wait again.
+                consecutive_errors = 0;
+                continue;
+            }
+            Err(error) => {
+                if let Some(delay) = recv_error_backoff(&error, &mut consecutive_errors) {
                     thread::sleep(delay);
                 }
                 continue;
             }
         };
-        let datagram = &mut buffer[..length];
-        if crate::wire::is_wire(datagram) {
-            if let Some(handler) = &handler {
-                handler(datagram, from);
-            }
-        } else if stun::is_stun(datagram) {
-            let Some(transaction) = stun::transaction(datagram) else {
-                continue;
-            };
-            let Some(address) = stun::mapped_address(datagram, &transaction) else {
-                continue;
-            };
-            if let Some(sender) = shared.state.lock().unwrap().stun.remove(&transaction) {
-                let _ = sender.send((transaction, address));
-            }
-        } else if dht::is_krpc(datagram) {
-            let message = match dht::parse(datagram) {
-                Some(message @ (Message::Reply { .. } | Message::Error { .. })) => message,
-                _ => continue,
-            };
-            let tid = match &message {
-                Message::Reply { tid, .. } | Message::Error { tid, .. } => tid.clone(),
-                Message::Query => continue,
-            };
-            let Ok(tid) = <Tid>::try_from(tid.as_slice()) else {
-                continue;
-            };
-            let sender = shared.state.lock().unwrap().dht.get(&tid).cloned();
-            if let Some(sender) = sender {
-                let _ = sender.send((tid, from, message));
+        for index in 0..count {
+            let from = unmap_ipv4(batch.from(index));
+            let datagram = batch.datagram_mut(index);
+            if crate::wire::is_wire(datagram) {
+                if let Some(handler) = &handler {
+                    handler(datagram, from);
+                }
+            } else if stun::is_stun(datagram) {
+                let Some(transaction) = stun::transaction(datagram) else {
+                    continue;
+                };
+                let Some(address) = stun::mapped_address(datagram, &transaction) else {
+                    continue;
+                };
+                if let Some(sender) = shared.state.lock().unwrap().stun.remove(&transaction) {
+                    let _ = sender.send((transaction, address));
+                }
+            } else if dht::is_krpc(datagram) {
+                let message = match dht::parse(datagram) {
+                    Some(message @ (Message::Reply { .. } | Message::Error { .. })) => message,
+                    _ => continue,
+                };
+                let tid = match &message {
+                    Message::Reply { tid, .. } | Message::Error { tid, .. } => tid.clone(),
+                    Message::Query => continue,
+                };
+                let Ok(tid) = <Tid>::try_from(tid.as_slice()) else {
+                    continue;
+                };
+                let sender = shared.state.lock().unwrap().dht.get(&tid).cloned();
+                if let Some(sender) = sender {
+                    let _ = sender.send((tid, from, message));
+                }
             }
         }
     }
@@ -1879,5 +1948,94 @@ mod tests {
         assert_eq!((c1, c2), (1, 1));
         put_node.stop();
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn idle_node_waits_in_poll_without_spinning_on_would_block() {
+        let node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let before = node.shared.receive_polls.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(700));
+        let polls = node.shared.receive_polls.load(Ordering::Relaxed) - before;
+        assert!(polls >= 1, "receive thread did not tick its 250 ms wake");
+        assert!(
+            polls <= 5,
+            "idle node polled {polls} times in 700 ms (WouldBlock spin)"
+        );
+
+        // WouldBlock resets a streak of errors and never asks for a backoff sleep.
+        let mut consecutive = MAX_IMMEDIATE_RECV_ERRORS;
+        assert_eq!(
+            recv_error_backoff(
+                &io::Error::from(io::ErrorKind::WouldBlock),
+                &mut consecutive
+            ),
+            None
+        );
+        assert_eq!(consecutive, 0);
+
+        // A handler installed while idle is refreshed on the next wake and sees traffic.
+        let (tx, rx) = mpsc::channel();
+        node.set_handler(Box::new(move |datagram, _from| {
+            let _ = tx.send(datagram.to_vec());
+        }));
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut packet = vec![0u8; crate::wire::OVERHEAD];
+        packet[..3].copy_from_slice(&crate::wire::MAGIC);
+        packet[3] = crate::wire::VERSION;
+        sender.send_to(&packet, node.local_addr().unwrap()).unwrap();
+        let got = rx
+            .recv_timeout(Duration::from_millis(750))
+            .expect("handler refreshed and received the datagram");
+        assert_eq!(got, packet);
+        node.stop();
+    }
+
+    #[test]
+    fn nonblocking_send_to_unread_peer_is_bounded_and_counts_congestion_drops() {
+        let node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+        let _ = socket2::SockRef::from(&node.shared.socket).set_send_buffer_size(4096);
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let payload = vec![0x5a; 8192];
+        let started = Instant::now();
+        for _ in 0..2000 {
+            let _ = node.try_send(peer_addr, &payload);
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "nonblocking sends to an unread peer stalled for {elapsed:?}"
+        );
+
+        // Congestion errors increment the dedicated counter; route errors stay separate.
+        let before = node.congestion_drops();
+        node.note_send_error(&io::Error::from(io::ErrorKind::WouldBlock));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let enobufs = 105;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let enobufs = 55;
+        #[cfg(windows)]
+        let enobufs = 10055;
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )))]
+        let enobufs = 0;
+        if enobufs != 0 {
+            node.note_send_error(&io::Error::from_raw_os_error(enobufs));
+        }
+        let after = node.congestion_drops();
+        assert!(
+            after >= before + if enobufs != 0 { 2 } else { 1 },
+            "congestion drops did not increment: {before} -> {after}"
+        );
+        node.note_send_error(&io::Error::from(io::ErrorKind::NetworkUnreachable));
+        assert_eq!(node.congestion_drops(), after);
+        drop(peer);
+        node.stop();
     }
 }

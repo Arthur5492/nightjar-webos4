@@ -52,6 +52,7 @@ impl HostService {
                 .collect();
             if !closed.is_empty() {
                 self.shared.tunnels_version.fetch_add(1, Ordering::Release);
+                self.refresh_outer_routes(&tunnels);
             }
             closed
         };

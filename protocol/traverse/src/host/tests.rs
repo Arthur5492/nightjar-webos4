@@ -729,3 +729,123 @@ fn poll_device_finds_legacy_record_concurrently_without_waiting_on_dead_bucketed
     host.stop();
     responder.join().unwrap();
 }
+
+/// The lightweight outer query APIs follow authenticated connect, roam (IPv4 and IPv6),
+/// disconnect and replacement without `status()`, without locking every tunnel, and without
+/// allocating, while `outer_route_revision` advances monotonically on every change.
+#[test]
+fn outer_peer_family_and_route_revision_track_connect_roam_disconnect_and_replace() {
+    let host = HostService::start(config()).unwrap();
+    let device = Device {
+        id: "wan-dev".into(),
+        name: "Phone".into(),
+        secret: [0x51; 32],
+    };
+    host.set_devices(vec![device.clone()]);
+    let inner_ip: IpAddr = host.shared.config.service;
+    let mapped_inner: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+    let keys = Keys::new(device.secret);
+    let sealer_for = |session: [u8; 16]| {
+        let path = keys.path(&host.session(), &session);
+        wire::Sealer::new(&path.client_to_host, path.tag, session)
+    };
+    let initial_revision = host.outer_route_revision();
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = probe.local_addr().unwrap();
+    let now = unix_now();
+    let sealer = sealer_for([0x23; 16]);
+    let mut punch = sealer.seal(wire::Kind::Punch, 0, &wire::punch_stamp(now));
+    host.receive(&mut punch, from);
+    assert_eq!(paths(&host, 1).len(), 1);
+    let wait_outer = |expected: Option<SocketAddr>| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if host.outer_peer_for_inner_ip(inner_ip) == expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "outer peer did not become {expected:?}, stayed {:?}",
+                host.outer_peer_for_inner_ip(inner_ip)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_outer(Some(from));
+
+    // Queries must not touch status() or the tunnels lock.
+    {
+        let _status = host.shared.status.lock().unwrap();
+        let _tunnels = host.shared.tunnels.write().unwrap();
+        assert_eq!(host.outer_peer_for_inner_ip(inner_ip), Some(from));
+        assert_eq!(host.outer_peer_for_inner_ip(mapped_inner), Some(from));
+        assert_eq!(host.outer_is_ipv6_for_inner_ip(inner_ip), Some(false));
+        assert_eq!(host.outer_is_ipv6_for_inner_ip(mapped_inner), Some(false));
+    }
+    let after_connect = host.outer_route_revision();
+    assert!(
+        after_connect > initial_revision,
+        "connect did not advance revision: {initial_revision} -> {after_connect}"
+    );
+
+    // Authenticated roam to another IPv4 address advances the peer and revision.
+    let roamed_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let roamed = roamed_socket.local_addr().unwrap();
+    let mut keepalive = sealer.seal(wire::Kind::Keepalive, 0, &[]);
+    host.receive(&mut keepalive, roamed);
+    assert_eq!(host.outer_peer_for_inner_ip(inner_ip), Some(roamed));
+    assert_eq!(host.outer_is_ipv6_for_inner_ip(inner_ip), Some(false));
+    let after_roam = host.outer_route_revision();
+    assert!(after_roam > after_connect);
+
+    // Authenticated roam to an IPv6 outer endpoint flips the atomic family snapshot.
+    let v6_peer: SocketAddr = "[2001:db8::77]:40000".parse().unwrap();
+    let mut keepalive_v6 = sealer.seal(wire::Kind::Keepalive, 0, &[]);
+    host.receive(&mut keepalive_v6, v6_peer);
+    assert_eq!(host.outer_peer_for_inner_ip(inner_ip), Some(v6_peer));
+    assert_eq!(host.outer_is_ipv6_for_inner_ip(inner_ip), Some(true));
+    let after_roam_v6 = host.outer_route_revision();
+    assert!(after_roam_v6 > after_roam);
+
+    // Disconnect clears the peer and family, and advances revision even before prune.
+    let tunnels: Vec<Tunnel> = host
+        .shared
+        .tunnels
+        .read()
+        .unwrap()
+        .values()
+        .map(|(_, tunnel)| tunnel.clone())
+        .collect();
+    assert_eq!(tunnels.len(), 1);
+    tunnels[0].close("test disconnect");
+    assert_eq!(host.outer_peer_for_inner_ip(inner_ip), None);
+    assert_eq!(host.outer_is_ipv6_for_inner_ip(inner_ip), None);
+    let after_disconnect = host.outer_route_revision();
+    assert!(after_disconnect > after_roam_v6);
+
+    host.prune_closed();
+    assert_eq!(host.outer_peer_for_inner_ip(inner_ip), None);
+    let after_prune = host.outer_route_revision();
+    assert!(after_prune > after_disconnect);
+
+    // A newer session replaces the old tunnel (removal/insertion) and advances revision.
+    let new_from_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let new_from = new_from_socket.local_addr().unwrap();
+    let new_sealer = sealer_for([0x24; 16]);
+    let mut new_punch = new_sealer.seal(
+        wire::Kind::Punch,
+        0,
+        &wire::punch_stamp(unix_now().max(now) + 2),
+    );
+    host.receive(&mut new_punch, new_from);
+    wait_outer(Some(new_from));
+    assert_eq!(host.outer_is_ipv6_for_inner_ip(inner_ip), Some(false));
+    let after_replace = host.outer_route_revision();
+    assert!(
+        after_replace > after_prune,
+        "replacement did not advance revision: {after_prune} -> {after_replace}"
+    );
+
+    host.stop();
+}
