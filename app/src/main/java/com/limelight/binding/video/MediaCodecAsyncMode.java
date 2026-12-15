@@ -52,6 +52,7 @@ final class MediaCodecAsyncMode {
     private volatile boolean active;
     private volatile boolean modeCommitted;
     private volatile HandlerThread callbackThread;
+    private volatile int callbackThreadId;
     private volatile Handler callbackHandler;
     private volatile Thread drainThread;
     // Guarded by lifecycleLock. Detached workers cannot receive new work, but may
@@ -133,6 +134,8 @@ final class MediaCodecAsyncMode {
                 thread.start();
                 callbackThread = thread;
                 callbackHandler = new Handler(thread.getLooper());
+                // Cached once per callback thread instead of reading it on every frame.
+                callbackThreadId = thread.getThreadId();
             }
             if (availableInputBuffers == null) {
                 availableInputBuffers = new ArrayBlockingQueue<>(INPUT_QUEUE_CAPACITY);
@@ -503,6 +506,7 @@ final class MediaCodecAsyncMode {
             if (dThread != null) retiringDrain = dThread;
             callbackHandler = null;
             callbackThread = null;
+            callbackThreadId = 0;
             drainThread = null;
             // Finish resetting the queues before another setup can reuse them.
             synchronized (pendingOutputs) {
@@ -581,8 +585,8 @@ final class MediaCodecAsyncMode {
     private void drainLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
         DecoderPerformanceHints performanceHints = null;
-        boolean hintsActive = false;
-        boolean cpuTime = false;
+        boolean cpuTime = r.prefs.phonePerformanceHints &&
+                MediaCodecHelper.debugSwitch(DecoderPerformanceHints.CPU_TIME_SWITCH, true);
         try {
             while (active && !r.stopping) {
                 boolean initHints = false;
@@ -640,9 +644,6 @@ final class MediaCodecAsyncMode {
                         performanceHints.close();
                     }
                     performanceHints = new DecoderPerformanceHints(r.context, r.prefs.phonePerformanceHints, r.refreshRate);
-                    hintsActive = performanceHints.isActive();
-                    cpuTime = hintsActive && r.prefs.phonePerformanceHints &&
-                            MediaCodecHelper.debugSwitch(DecoderPerformanceHints.CPU_TIME_SWITCH, true);
                 }
 
                 if (doRecovery) {
@@ -655,12 +656,14 @@ final class MediaCodecAsyncMode {
                 }
 
                 long workCpuStartNs = 0;
+                boolean hintsActive = false;
                 try {
                     if (formatChange != null) {
                         r.framePresenter.onOutputFormatChanged(formatChange);
                     } else {
+                        hintsActive = performanceHints != null && performanceHints.isActive();
                         drainInfo.set(0, 0, ptsUs, 0);
-                        if (cpuTime) workCpuStartNs = Debug.threadCpuTimeNanos();
+                        if (hintsActive && cpuTime) workCpuStartNs = Debug.threadCpuTimeNanos();
                         long outputDrainStartNs = r.elapsedNs();
                         r.framePresenter.handleDecodedOutput(outIndex, workStartNs, drainInfo, outputDrainStartNs);
                     }
@@ -671,9 +674,8 @@ final class MediaCodecAsyncMode {
                         long workNs = cpuTime ? Debug.threadCpuTimeNanos() - workCpuStartNs :
                                 System.nanoTime() - workStartNs;
                         if (r.submitHints) {
-                            HandlerThread cbThread = callbackThread;
-                            int cbTid = cbThread != null ? cbThread.getThreadId() : 0;
-                            performanceHints.setSubmitThreads(r.submitWork.threadId(), r.submitWork.secondThreadId(), cbTid);
+                            performanceHints.setSubmitThreads(r.submitWork.threadId(), r.submitWork.secondThreadId(),
+                                    callbackThreadId);
                             workNs += r.submitWork.take();
                         }
                         performanceHints.reportWorkDuration(workNs, r.refreshRate);

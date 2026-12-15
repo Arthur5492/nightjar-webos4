@@ -17,10 +17,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub use queue::{FrameQueue, Item, StagedChunks, Waited, DECODE_UNIT_QUEUE_BOUND};
+pub use queue::{
+    ChunkBatch, DECODE_UNIT_QUEUE_BOUND, FrameQueue, StagedChunks, VideoChunk, Waited,
+};
 #[cfg(test)]
-pub use queue::{decode_queue_bound, Chunk};
-use queue::{Backlog, FrameReturns, RETURN_BATCH};
+pub use queue::decode_queue_bound;
+use queue::{Backlog, FrameReturns, POP_BATCH, RETURNED_CAPACITY};
+#[cfg(test)]
+use queue::RETURN_BATCH;
 use refresh::KeyFrameRequests;
 use sink::{Direct, Sink};
 
@@ -692,8 +696,11 @@ fn decode_loop(
     mut route_signals: impl FnMut(&mut Vec<VideoSignal>),
 ) -> Box<dyn VideoDecoder> {
     let mut signals = Vec::new();
-    // Chunk buffers go back to the queue with the next wait, in one lock.
-    let mut returned: Vec<Vec<u8>> = Vec::with_capacity(RETURN_BATCH);
+    // Chunk batches go back to the queue with the next wait or frame, in one lock. A wait can
+    // leave it one shy of RETURN_BATCH and add a full POP_BATCH run before the next wait.
+    let mut returned: Vec<ChunkBatch> = Vec::with_capacity(RETURNED_CAPACITY);
+    // The consecutive early chunks one wait took under one lock, handed to the decoder as runs.
+    let mut drained: Vec<ChunkBatch> = Vec::with_capacity(POP_BATCH);
     let mut backlog = Backlog::default();
     // A key frame was skipped: the next decoded frame stands in for it.
     let mut skipped_idr = false;
@@ -704,8 +711,42 @@ fn decode_loop(
         let deadline = refresh.held_until_us().map(|due| {
             Instant::now() + Duration::from_micros(due.saturating_sub(now_us()))
         });
-        let (item, behind) = match shared.queue.wait_behind(&mut returned, deadline) {
-            Waited::Item(item, behind) => (item, behind),
+        let (frame, behind) = match shared
+            .queue
+            .wait_batch(&mut returned, &mut drained, POP_BATCH, deadline)
+        {
+            Waited::Chunks {
+                behind,
+                cancel_generation,
+            } => {
+                // No frame is among a run, so every chunk of it shares one count. Fewer than
+                // two frames behind a chunk never make its frame one to skip.
+                let skip =
+                    behind >= 2 && decoder.intra_only() && backlog.skips_chunk(behind, now_us());
+                for batch in drained.drain(..) {
+                    // A flush or shutdown overtook the drained run while the decoder handled an
+                    // earlier batch: stop dispatching it and hand its buffers back untouched.
+                    if shared.queue.cancel_generation() != cancel_generation {
+                        returned.push(batch);
+                        continue;
+                    }
+                    if skip {
+                        shared
+                            .counters
+                            .chunks_skipped
+                            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    } else {
+                        let taken = decoder.chunk_batch(&batch);
+                        let taken = taken.clamp(0, batch.len() as i32) as usize;
+                        if taken < batch.len() {
+                            shared.counters.count_chunks_dropped(batch.len() - taken);
+                        }
+                    }
+                    returned.push(batch);
+                }
+                continue;
+            }
+            Waited::Frame(frame, behind) => (frame, behind),
             Waited::Shutdown => break,
             Waited::TimedOut => {
                 if refresh.request(false, now_us) {
@@ -722,19 +763,6 @@ fn decode_loop(
                 }
                 continue;
             }
-        };
-        let frame = match item {
-            Item::Chunk(chunk) => {
-                // Fewer than two frames behind a chunk never make its frame one to skip.
-                if behind >= 2 && decoder.intra_only() && backlog.skips_chunk(behind, now_us()) {
-                    shared.counters.chunks_skipped.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    decoder.chunk(chunk.first, chunk.flags, &chunk.data);
-                }
-                returned.push(chunk.data);
-                continue;
-            }
-            Item::Frame(frame) => frame,
         };
         // With nothing queued behind the frame this costs one comparison.
         if behind >= 1 && decoder.intra_only() && backlog.skips(behind, now_us()) {

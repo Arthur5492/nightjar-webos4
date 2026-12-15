@@ -184,6 +184,31 @@ impl Block {
         block
     }
 
+    /// Heap bytes this block holds, filled or not.
+    fn retained_bytes(&self) -> usize {
+        self.data.capacity()
+            + self.parity_data.capacity()
+            + self.have.capacity()
+            + self.parity_have.capacity()
+    }
+
+    /// Gives back the buffers this block holds past `data_need` and `parity_need` bytes by more
+    /// than [`RETAIN_FACTOR`]: a block of a jumbo frame does not keep 8 KiB shards for a stream
+    /// that went back to normal ones, while frames of one shard size keep their buffers for the
+    /// next.
+    fn trim_to(&mut self, data_need: usize, parity_need: usize) {
+        if self.data.capacity() > data_need.saturating_mul(RETAIN_FACTOR) {
+            self.data.truncate(data_need);
+            self.data.shrink_to(data_need);
+            self.data_len = self.data.len();
+        }
+        if self.parity_data.capacity() > parity_need.saturating_mul(RETAIN_FACTOR) {
+            self.parity_data.truncate(parity_need);
+            self.parity_data.shrink_to(parity_need);
+            self.parity_len = self.parity_data.len();
+        }
+    }
+
     /// Reshapes the block in place, reusing its existing backing allocations across frames
     /// without shrinking or re-zeroing when frame sizes vary.
     fn reset(&mut self, header: &BlockHeader, shard_bytes: usize) {
@@ -366,6 +391,19 @@ pub(crate) fn write_pyrowave_envelope<'a>(
     }
 }
 
+/// A recycled block keeps its buffers up to this multiple of what the next frame's shards need
+/// before they are given back, and only trims when the shard size itself dropped by more than
+/// this factor: frames of one shard size reuse their buffers across varying block shapes, a
+/// jumbo-to-normal shard-size drop does not.
+const RETAIN_FACTOR: usize = 2;
+
+/// Aggregate bytes the assembler keeps in recycled blocks. A real frame's blocks stay well
+/// under it (a 4K stream's frame is a few hundred KiB of shards, and its blocks' buffers are
+/// exactly the next frame's), so a steady stream never reallocates; a frame that leaves more
+/// than this behind drops its spare blocks rather than holding the memory. The per-block trim
+/// above is what takes a jumbo frame's 8 KiB-shard blocks back down to a normal stream's.
+const MAX_RECYCLED_BYTES: usize = 32 * 1024 * 1024;
+
 /// Puts GF(2^16) frames back together, one at a time: the packets of a newer frame drop the
 /// one in progress, and packets of an older or finished frame are ignored.
 #[derive(Default)]
@@ -406,12 +444,35 @@ impl Gf16FrameAssembler {
         self.last_frame_enveloped
     }
 
-    fn recycle_blocks(&mut self) {
+    /// Keeps the finished frame's blocks for the next one. A block from a substantially larger
+    /// shard size is trimmed toward the arriving frame's need (a jumbo frame's 8 KiB shards do
+    /// not stay for a normal stream's), while blocks of the same or a larger shard size keep
+    /// their buffers even when the first-arriving block is a multiblock frame's small final
+    /// block. The spares stay under [`MAX_RECYCLED_BYTES`] in all.
+    fn recycle_blocks(&mut self, header: &BlockHeader, shard_bytes: usize) {
+        let data_need = usize::from(header.data_shards) * shard_bytes;
+        let parity_need = usize::from(header.parity_shards) * shard_bytes;
         for block in self.blocks.drain(..).flatten() {
             if self.recycled.len() < fec_gf16::MAX_BLOCKS {
+                let mut block = block;
+                if block.shard_bytes > shard_bytes.saturating_mul(RETAIN_FACTOR) {
+                    block.trim_to(data_need, parity_need);
+                }
                 self.recycled.push(block);
             }
         }
+        let mut retained: usize = self.recycled.iter().map(Block::retained_bytes).sum();
+        while retained > MAX_RECYCLED_BYTES {
+            let Some(block) = self.recycled.pop() else {
+                break;
+            };
+            retained -= block.retained_bytes();
+        }
+    }
+
+    /// Heap bytes the assembler keeps for the next frame's blocks.
+    pub fn retained_bytes(&self) -> usize {
+        self.recycled.iter().map(Block::retained_bytes).sum()
     }
 
     /// Returns the frame index currently held by the assembler, if any.
@@ -494,7 +555,7 @@ impl Gf16FrameAssembler {
                 }
                 self.frame = Some(index);
                 self.finished = false;
-                self.recycle_blocks();
+                self.recycle_blocks(&header, payload.len());
                 self.blocks
                     .resize_with(usize::from(header.block_count), || None);
             }
@@ -605,4 +666,4 @@ impl Gf16FrameAssembler {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

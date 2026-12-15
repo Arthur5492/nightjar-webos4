@@ -247,7 +247,7 @@ impl Streaming {
                     self.note_render_device_lost(reason.into());
                 }
                 SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     {
                         self.last_output_size = (0, 0);
                     }

@@ -240,6 +240,16 @@ pub fn window_target_frames(renderer: *mut SDL_Renderer) -> i64 {
     unsafe { SDL_GetNumberProperty(SDL_GetRendererProperties(renderer), WINDOW_TARGET_FRAMES_PROPERTY.as_ptr(), 0) }
 }
 
+/// Whether SDL's current video driver is `name`, without [`video_driver`]'s String allocation.
+#[cfg(target_os = "linux")]
+pub fn video_driver_is(name: &str) -> bool {
+    // SAFETY: SDL returns a static string or null.
+    unsafe {
+        let driver = SDL_GetCurrentVideoDriver();
+        !driver.is_null() && CStr::from_ptr(driver).to_bytes() == name.as_bytes()
+    }
+}
+
 /// SDL's video driver ("wayland", "x11", ...), empty before SDL_Init.
 #[cfg(target_os = "linux")]
 pub fn video_driver() -> String {

@@ -33,7 +33,7 @@ pub use gauges::{AudioGauges, VideoGauges};
 pub use net::{is_nat64_with, is_on_link, is_private, ReceiveBuffer};
 pub use roam::{NetworkChange, NetworkHint, RoamingConfig};
 pub(crate) use shared::Shared;
-pub use video::DECODE_UNIT_QUEUE_BOUND;
+pub use video::{ChunkBatch, DECODE_UNIT_QUEUE_BOUND, VideoChunk};
 
 use shared::{io_code, HostWatch, Microphone, Parts};
 use start::start;
@@ -227,6 +227,41 @@ pub trait VideoDecoder: Send {
     /// [`crate::video::VideoSink::chunk`]. Chunks the decoder never sees (a full queue) are
     /// caught by the frame itself, which carries them all.
     fn chunk(&mut self, _first: bool, _flags: u32, _payload: &[u8]) {}
+    /// The early chunks of one batch in arrival order, when the receiver collected several
+    /// between two frames: the default hands them to [`VideoDecoder::chunk`] one at a time. A
+    /// decoder that takes a run of records at once overrides this and reads each chunk's
+    /// [`VideoChunk::framed`] bytes where they were staged, copying nothing; the batch's
+    /// [`ChunkBatch::framed_bytes`] is a whole run in the records envelope's layout. Returns how
+    /// many of the batch's chunks it took: the rest are dropped and counted, which the frame
+    /// itself makes harmless.
+    fn chunks(&mut self, chunks: &[VideoChunk<'_>]) -> i32 {
+        for chunk in chunks {
+            self.chunk(chunk.first, chunk.flags, chunk.data);
+        }
+        chunks.len() as i32
+    }
+    /// All the early chunks of one staged [`ChunkBatch`] in arrival order, the unit the decoder
+    /// thread drains from the queue. The default splits the batch into descriptor slices of up
+    /// to the receive batch size and hands each to [`VideoDecoder::chunks`]. A decoder that
+    /// wants zero-copy runs overrides this and uses [`ChunkBatch::framed_range`] to slice a
+    /// checked run straight out of the batch's single backing buffer, copying only what carries
+    /// over to a later submit. Returns how many of the batch's chunks it took: the rest are
+    /// dropped and counted, which the frame itself makes harmless.
+    fn chunk_batch(&mut self, batch: &ChunkBatch) -> i32 {
+        let mut taken = 0usize;
+        let mut slices = [VideoChunk::default(); net::RECEIVE_BATCH];
+        let mut start = 0;
+        while start < batch.len() {
+            let count = batch.fill_slices(start, &mut slices);
+            if count == 0 {
+                break;
+            }
+            let got = self.chunks(&slices[..count]);
+            taken += got.clamp(0, count as i32) as usize;
+            start += count;
+        }
+        taken.min(batch.len()) as i32
+    }
     /// Every frame decodes without the one before it (PyroWave), so a frame the decoder is
     /// behind on may give way to a newer one already queued: it then goes to
     /// [`VideoDecoder::skip`] instead of [`VideoDecoder::submit`], and early chunks of a frame

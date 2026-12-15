@@ -370,9 +370,10 @@ pub struct Streaming {
     scan_tally: scan_sync::Tally,
     /// Cached D3D11 event query for `scan_sync::finish_drawing`, dropped when the stream ends.
     scan_query: scan_sync::DrawQuery,
-    /// Last render output size seen on Windows: a change drops cached back-buffer RTVs and runs
-    /// one `SDL_RenderClear` so SDL flushes `D3D11_UpdateForWindowSizeChange`.
-    #[cfg(windows)]
+    /// Last render output size seen on Windows and Linux: on Windows a change drops cached
+    /// back-buffer RTVs and runs one `SDL_RenderClear` so SDL flushes `D3D11_UpdateForWindowSizeChange`;
+    /// on Linux OpenGL it keeps a resize frame from skipping the clear.
+    #[cfg(any(windows, target_os = "linux"))]
     last_output_size: (i32, i32),
     /// A `VrrSync::Scan` present has its drawing finished first and waits for the present before
     /// it to start its scan. `NIGHTJAR_VRR_SETTLE=0` leaves it to the beam's reading alone, as
@@ -866,6 +867,9 @@ impl Streaming {
             self.waitable_swapchain = None;
             self.waitable_probed = false;
             self.texture.release_back_buffers();
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
             self.last_output_size = (0, 0);
         }
         // The landing is the display's: the wait's budget measures it afresh on another one.

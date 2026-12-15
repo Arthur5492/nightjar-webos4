@@ -1597,6 +1597,20 @@ impl VideoDecoder for Decoder {
         }
     }
 
+    fn chunks(&mut self, chunks: &[session::VideoChunk<'_>]) -> i32 {
+        if let Some(decoder) = &mut self.pyrowave {
+            let start = session::now_us();
+            for chunk in chunks {
+                decoder.chunk(chunk.first, chunk.flags, chunk.data);
+            }
+            self.shared
+                .counters
+                .early_us_total
+                .fetch_add(session::now_us() - start, Ordering::Relaxed);
+        }
+        chunks.len() as i32
+    }
+
     /// PyroWave frames decode on their own, so one that a newer frame is already queued behind
     /// can go undecoded: a decoder slower than the stream then shows fewer frames, each of them
     /// fresh, where it would show every frame late.

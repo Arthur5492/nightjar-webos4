@@ -325,6 +325,86 @@ final class GameNativeTouchSender {
                 getRotationDegrees(event, pointerIndex, sample)) != MoonBridge.LI_ERR_UNSUPPORTED;
     }
 
+    // Reusable per-thread batch arrays for ACTION_MOVE, so steady touch streaming allocates
+    // nothing per event after the first sizes.
+    private static final class TouchBatchScratch {
+        byte[] events = new byte[0];
+        int[] ids = new int[0];
+        float[] xs = new float[0];
+        float[] ys = new float[0];
+        float[] pressures = new float[0];
+        float[] majors = new float[0];
+        float[] minors = new float[0];
+        short[] rotations = new short[0];
+
+        TouchBatchScratch ensureCapacity(int count) {
+            if (events.length >= count) {
+                return this;
+            }
+            int capacity = Math.max(count, Math.max(16, events.length * 2));
+            events = new byte[capacity];
+            ids = new int[capacity];
+            xs = new float[capacity];
+            ys = new float[capacity];
+            pressures = new float[capacity];
+            majors = new float[capacity];
+            minors = new float[capacity];
+            rotations = new short[capacity];
+            return this;
+        }
+    }
+
+    private static final ThreadLocal<TouchBatchScratch> TOUCH_BATCH =
+            ThreadLocal.withInitial(TouchBatchScratch::new);
+
+    // Sends an ACTION_MOVE's samples (sample-major: each batched sample's pointers, oldest
+    // first) in one JNI crossing, falling back to single events when the batch is unsupported.
+    private static boolean sendTouchMoveBatch(Game game, MotionEvent event, byte eventType,
+                                              float coordScale, float coordOffsetX, float coordOffsetY) {
+        int pointerCount = event.getPointerCount();
+        int samples = sampleCount(event);
+        int count = samples * pointerCount;
+        if (count <= 1) {
+            if (pointerCount == 0) {
+                return true;
+            }
+            return sendTouchEventForPointer(game, event, eventType, 0, NEWEST_SAMPLE,
+                    coordScale, coordOffsetX, coordOffsetY);
+        }
+        TouchBatchScratch scratch = TOUCH_BATCH.get().ensureCapacity(count);
+        int index = 0;
+        for (int s = 0; s < samples; s++) {
+            int sample = sampleAt(event, s);
+            for (int i = 0; i < pointerCount; i++) {
+                float orientation = getContactAreaOrientation(event, i, sample);
+                scratch.events[index] = eventType;
+                scratch.ids[index] = event.getPointerId(i);
+                scratch.xs[index] = getStreamViewRelativeNormalizedX(game, event, i, sample, coordScale, coordOffsetX);
+                scratch.ys[index] = getStreamViewRelativeNormalizedY(game, event, i, sample, coordScale, coordOffsetY);
+                scratch.pressures[index] = getPressureOrDistance(event, i, sample);
+                scratch.majors[index] = getStreamViewNormalizedContactAreaMajor(game, event, i, sample, orientation);
+                scratch.minors[index] = getStreamViewNormalizedContactAreaMinor(game, event, i, sample, orientation);
+                scratch.rotations[index] = getRotationDegrees(event, i, sample);
+                index++;
+            }
+        }
+        if (game.conn.sendTouchEvents(scratch.events, scratch.ids, scratch.xs, scratch.ys,
+                scratch.pressures, scratch.majors, scratch.minors, scratch.rotations, count)
+                != MoonBridge.LI_ERR_UNSUPPORTED) {
+            return true;
+        }
+        for (int s = 0; s < samples; s++) {
+            int sample = sampleAt(event, s);
+            for (int i = 0; i < pointerCount; i++) {
+                if (!sendTouchEventForPointer(game, event, eventType, i, sample,
+                        coordScale, coordOffsetX, coordOffsetY)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     static boolean trySendTouchEvent(Game game, View view, MotionEvent event) {
         return trySendTouchEvent(game, event, 1f, getStreamViewOffsetX(game, view), getStreamViewOffsetY(game, view));
     }
@@ -337,15 +417,7 @@ final class GameNativeTouchSender {
 
         if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
             // Move events may impact all active pointers, each batched sample in order
-            for (int s = 0, samples = sampleCount(event); s < samples; s++) {
-                for (int i = 0; i < event.getPointerCount(); i++) {
-                    if (!sendTouchEventForPointer(game, event, eventType, i, sampleAt(event, s),
-                            coordScale, coordOffsetX, coordOffsetY)) {
-                        return false;
-                    }
-                }
-            }
-            return true;
+            return sendTouchMoveBatch(game, event, eventType, coordScale, coordOffsetX, coordOffsetY);
         }
         else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
             // Cancel impacts all active pointers

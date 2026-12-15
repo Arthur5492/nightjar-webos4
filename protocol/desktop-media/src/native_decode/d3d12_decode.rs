@@ -2808,6 +2808,40 @@ mod session_impl {
         fence_value: u64,
     }
 
+    /// Reusable per-session scratch vectors for the decode submit and transient copy: barrier
+    /// batches, transition bookkeeping, and the slot-indexed reference-frame arguments. Cleared
+    /// and refilled per picture so every backing pointer passed to `DecodeFrame`/`ResourceBarrier`
+    /// stays put until the command list is closed.
+    struct SubmitScratch {
+        texture_slots: Vec<usize>,
+        ref_resources: Vec<Option<ID3D12Resource>>,
+        ref_subresources: Vec<u32>,
+        ref_heaps: Vec<Option<mf::ID3D12VideoDecoderHeap>>,
+        barriers: Vec<D3D12_RESOURCE_BARRIER>,
+        after_barriers: Vec<D3D12_RESOURCE_BARRIER>,
+        transitioned: Vec<usize>,
+        returned: Vec<usize>,
+        copy_barriers: Vec<D3D12_RESOURCE_BARRIER>,
+        copy_after_barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    }
+
+    impl SubmitScratch {
+        fn new(capacity: usize) -> Self {
+            Self {
+                texture_slots: reference_texture_slots(capacity),
+                ref_resources: Vec::with_capacity(capacity),
+                ref_subresources: vec![0; capacity],
+                ref_heaps: Vec::with_capacity(capacity),
+                barriers: Vec::with_capacity(capacity * 2 + 4),
+                after_barriers: Vec::with_capacity(capacity * 2 + 4),
+                transitioned: Vec::with_capacity(capacity),
+                returned: Vec::with_capacity(capacity),
+                copy_barriers: Vec::with_capacity(2),
+                copy_after_barriers: Vec::with_capacity(2),
+            }
+        }
+    }
+
     /// One prepared picture waiting for the shared submit tail: bitstream source and
     /// frame arguments (alive until every argument has been copied into the command
     /// recording), the DPB slot it decodes into, the reference slots its decode reads,
@@ -2898,6 +2932,8 @@ mod session_impl {
         retired: Vec<InFlightCommand>,
         free_decode_cmds: Vec<DecodeCommandPair>,
         free_copy_cmds: Vec<CopyCommandPair>,
+        /// Reusable per-picture barrier and decode-argument scratch.
+        scratch: SubmitScratch,
     }
 
     // SAFETY: the mapped upload pointer is only dereferenced from `&mut self` submits.
@@ -3417,6 +3453,7 @@ mod session_impl {
                 retired: Vec::new(),
                 free_decode_cmds: Vec::new(),
                 free_copy_cmds: Vec::new(),
+                scratch: SubmitScratch::new(capacity),
             })
         }
 
@@ -4059,17 +4096,28 @@ mod session_impl {
             // Reused or fresh command allocator + video-decode list.
             let cmd = self.acquire_decode_command()?;
             let list = &cmd.typed;
-            let mut barriers = Vec::new();
+            let SubmitScratch {
+                texture_slots,
+                ref_resources,
+                ref_subresources,
+                ref_heaps,
+                barriers,
+                after_barriers,
+                transitioned,
+                returned,
+                ..
+            } = &mut self.scratch;
+            barriers.clear();
             for &slot in &reference_slots {
                 Self::transition(
-                    &mut barriers,
+                    barriers,
                     &self.resources[slot],
                     self.states[slot],
                     ResourceState::DecodeRead,
                 );
             }
             Self::transition(
-                &mut barriers,
+                barriers,
                 &self.resources[output_index],
                 self.states[output_index],
                 ResourceState::DecodeWrite,
@@ -4080,7 +4128,7 @@ mod session_impl {
             // transitioned in this batch. They rest in COMMON between decodes
             // (the post-decode batch below returns them).
             if self.reference_only {
-                let mut transitioned: Vec<usize> = Vec::new();
+                transitioned.clear();
                 for &slot in &reference_slots {
                     if slot == output_index || transitioned.contains(&slot) {
                         continue;
@@ -4090,7 +4138,7 @@ mod session_impl {
                         .as_ref()
                         .expect("reference-only shadow validated at submit entry");
                     Self::transition(
-                        &mut barriers,
+                        barriers,
                         resource,
                         self.ref_only_states[slot],
                         ResourceState::DecodeRead,
@@ -4100,45 +4148,39 @@ mod session_impl {
                     .as_ref()
                     .expect("reference-only shadow validated at submit entry");
                 Self::transition(
-                    &mut barriers,
+                    barriers,
                     resource,
                     self.ref_only_states[output_index],
                     ResourceState::DecodeWrite,
                 );
             }
             if !barriers.is_empty() {
-                unsafe { list.ResourceBarrier(&barriers) };
+                unsafe { list.ResourceBarrier(barriers.as_slice()) };
             }
             // ReferenceFrames arrays are slot-indexed (entry `slot` = that slot's
             // resource, the current picture included at its slot), because the
             // driver dereferences `ppTexture2Ds` by the DXVA `CurrPic`/
             // `RefFrameList` slot indices — a compacted list would swap or
             // overrun references. Valid through Execute below.
-            let texture_slots = reference_texture_slots(capacity);
-            // In reference-only mode every slot (the current picture included,
-            // same slot-indexed order and count) names its individually allocated
-            // shadow; otherwise it names the decoder-heap slot resource, exactly
-            // as before.
-            let mut ref_resources: Vec<Option<ID3D12Resource>> = if self.reference_only {
-                texture_slots
-                    .iter()
-                    .map(|&s| self.ref_only[s].clone())
-                    .collect()
-            } else {
-                texture_slots
-                    .iter()
-                    .map(|&s| Some(self.resources[s].clone()))
-                    .collect()
-            };
-            let mut ref_subresources: Vec<u32> = vec![0; texture_slots.len()];
-            let mut ref_heaps: Vec<Option<mf::ID3D12VideoDecoderHeap>> = if self.reference_only {
-                Vec::new()
-            } else {
-                texture_slots
-                    .iter()
-                    .map(|_| Some(self.decoder_heap.clone()))
-                    .collect()
-            };
+            ref_resources.clear();
+            for &slot in texture_slots.iter() {
+                // In reference-only mode every slot (the current picture included,
+                // same slot-indexed order and count) names its individually allocated
+                // shadow; otherwise it names the decoder-heap slot resource, exactly
+                // as before.
+                let resource = if self.reference_only {
+                    self.ref_only[slot].clone()
+                } else {
+                    Some(self.resources[slot].clone())
+                };
+                ref_resources.push(resource);
+            }
+            ref_heaps.clear();
+            if !self.reference_only {
+                for _ in texture_slots.iter() {
+                    ref_heaps.push(Some(self.decoder_heap.clone()));
+                }
+            }
             let mut input = mf::D3D12_VIDEO_DECODE_INPUT_STREAM_ARGUMENTS {
                 CompressedBitstream: mf::D3D12_VIDEO_DECODE_COMPRESSED_BITSTREAM {
                     pBuffer: std::mem::ManuallyDrop::new(Some(
@@ -4235,22 +4277,22 @@ mod session_impl {
             // VIDEO_DECODE_READ there failed that list's Close (see
             // [`COPY_PRE_TRANSITIONS`]). Each referenced slot at most once, and never
             // the output slot (its own barrier follows).
-            let mut after_barriers = Vec::new();
-            let mut returned: Vec<usize> = Vec::new();
+            after_barriers.clear();
+            returned.clear();
             for &slot in &reference_slots {
                 if slot == output_index || returned.contains(&slot) {
                     continue;
                 }
                 returned.push(slot);
                 Self::transition(
-                    &mut after_barriers,
+                    after_barriers,
                     &self.resources[slot],
                     ResourceState::DecodeRead,
                     ResourceState::Common,
                 );
             }
             Self::transition(
-                &mut after_barriers,
+                after_barriers,
                 &self.resources[output_index],
                 ResourceState::DecodeWrite,
                 ResourceState::Common,
@@ -4259,7 +4301,7 @@ mod session_impl {
             // referenced shadows from VIDEO_DECODE_READ, the output shadow
             // from VIDEO_DECODE_WRITE, each at most once.
             if self.reference_only {
-                let mut transitioned: Vec<usize> = Vec::new();
+                transitioned.clear();
                 for &slot in &reference_slots {
                     if slot == output_index || transitioned.contains(&slot) {
                         continue;
@@ -4269,7 +4311,7 @@ mod session_impl {
                         .as_ref()
                         .expect("reference-only shadow validated at submit entry");
                     Self::transition(
-                        &mut after_barriers,
+                        after_barriers,
                         resource,
                         ResourceState::DecodeRead,
                         ResourceState::Common,
@@ -4279,14 +4321,14 @@ mod session_impl {
                     .as_ref()
                     .expect("reference-only shadow validated at submit entry");
                 Self::transition(
-                    &mut after_barriers,
+                    after_barriers,
                     resource,
                     ResourceState::DecodeWrite,
                     ResourceState::Common,
                 );
             }
             if !after_barriers.is_empty() {
-                unsafe { list.ResourceBarrier(&after_barriers) };
+                unsafe { list.ResourceBarrier(after_barriers.as_slice()) };
             }
             // Capture the Close result, release every ManuallyDrop clone unconditionally,
             // then propagate: an early `?` on Close leaked one clone per argument/barrier.
@@ -4391,20 +4433,25 @@ mod session_impl {
             );
             let copy_cmd = self.acquire_copy_command()?;
             let copy_list = &copy_cmd.typed;
-            let mut copy_barriers = Vec::new();
+            let SubmitScratch {
+                copy_barriers,
+                copy_after_barriers,
+                ..
+            } = &mut self.scratch;
+            copy_barriers.clear();
             Self::transition(
-                &mut copy_barriers,
+                copy_barriers,
                 &self.resources[output_index],
                 COPY_PRE_TRANSITIONS[0].0,
                 COPY_PRE_TRANSITIONS[0].1,
             );
             Self::transition(
-                &mut copy_barriers,
+                copy_barriers,
                 &self.resources[transient_index],
                 COPY_PRE_TRANSITIONS[1].0,
                 COPY_PRE_TRANSITIONS[1].1,
             );
-            unsafe { copy_list.ResourceBarrier(&copy_barriers) };
+            unsafe { copy_list.ResourceBarrier(copy_barriers.as_slice()) };
             // Both pools have one mip and one array slice. Subresource zero
             // contains only luma. Copy the UV plane separately so the shared
             // NV12 or P010 texture also receives the decoded colour.
@@ -4430,20 +4477,20 @@ mod session_impl {
                 std::mem::ManuallyDrop::drop(&mut src.pResource);
                 std::mem::ManuallyDrop::drop(&mut dst.pResource);
             }
-            let mut copy_after_barriers = Vec::new();
+            copy_after_barriers.clear();
             Self::transition(
-                &mut copy_after_barriers,
+                copy_after_barriers,
                 &self.resources[output_index],
                 COPY_PRE_TRANSITIONS[0].1,
                 COPY_PRE_TRANSITIONS[0].0,
             );
             Self::transition(
-                &mut copy_after_barriers,
+                copy_after_barriers,
                 &self.resources[transient_index],
                 COPY_PRE_TRANSITIONS[1].1,
                 COPY_PRE_TRANSITIONS[1].0,
             );
-            unsafe { copy_list.ResourceBarrier(&copy_after_barriers) };
+            unsafe { copy_list.ResourceBarrier(copy_after_barriers.as_slice()) };
             // Release the recording clones in the barriers even if Close fails.
             let copy_close = win(unsafe { copy_list.Close() }, "copy command list Close");
             for barrier in copy_barriers

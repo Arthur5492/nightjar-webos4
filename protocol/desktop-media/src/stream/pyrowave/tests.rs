@@ -132,10 +132,31 @@ fn coefficient_signs_swizzle_and_truncation() {
     block.push(0b10101010);
     block.resize(24, 0);
     let mut out = [0.0; 1024];
-    decode_block(&block, &mut out).unwrap();
+    let mut magnitudes = [0u32; 1024];
+    decode_block(&block, &mut out, 32, (32, 32), &mut magnitudes).unwrap();
     assert!(out[0] > 0.0 && out[64] < 0.0 && out[128] > 0.0 && out[192] < 0.0);
     assert_eq!(out.iter().filter(|v| **v != 0.0).count(), 8);
-    assert!(decode_block(&block[..19], &mut out).is_err());
+    assert!(decode_block(&block[..19], &mut out, 32, (32, 32), &mut magnitudes).is_err());
+}
+
+#[test]
+fn reused_magnitude_scratch_does_not_leak_into_an_empty_block_marker() {
+    // First record fills block 0's magnitudes; the second record has an active ballot
+    // entry with an all-zero control word (empty 8x8 block marker), which must decode
+    // to zero coefficients even with the same dirty scratch.
+    let mut filled = vec![1, 0, 6, 0, 128, 0, 0, 0, 0x55, 0x55, 0x60];
+    filled.extend_from_slice(&[1; 8]);
+    filled.push(0b10101010);
+    filled.resize(24, 0);
+    let mut empty = vec![1, 0, 6, 0, 128, 0, 0, 0, 0, 0, 0x60];
+    empty.resize(12, 0);
+    let mut scratch = [0u32; 1024];
+    let mut first = [0.0; 1024];
+    decode_block(&filled, &mut first, 32, (32, 32), &mut scratch).unwrap();
+    assert!(first.iter().any(|v| *v != 0.0));
+    let mut second = [0.0; 1024];
+    decode_block(&empty, &mut second, 32, (32, 32), &mut scratch).unwrap();
+    assert!(second.iter().all(|v| *v == 0.0), "empty block marker left stale values");
 }
 
 /// The legacy container of a fixture as one bitstream: the sequence header, then blocks.
@@ -436,9 +457,10 @@ fn cpu_costs_of_a_pyrowave_frame() {
         }
     }
     let mut out = [0.0; 1024];
+    let mut magnitudes = [0u32; 1024];
     let rounds: Vec<f64> = (0..200).map(|_| {
         let start = Instant::now();
-        for block in &blocks { decode_block(block, &mut out).unwrap(); }
+        for block in &blocks { decode_block(block, &mut out, 32, (32, 32), &mut magnitudes).unwrap(); }
         start.elapsed().as_secs_f64() * 1e3
     }).collect();
     println!("entropy decode: {:.2} ms per MB of blocks ({} blocks, {} bytes)", median(rounds) * 1e6 / bytes as f64, blocks.len(), bytes);

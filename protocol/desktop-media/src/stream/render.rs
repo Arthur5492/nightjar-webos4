@@ -174,22 +174,43 @@ impl Streaming {
             // The video texture's picture goes into the window's target as it is, by the plane
             // pass or SDL, not through an upscaler or AI enhancement.
             let unscaled = !self.texture.texture.is_null() && !use_upscaler && !ai;
-            #[cfg(windows)]
-            let skip_clear = {
+            #[cfg(any(windows, target_os = "linux"))]
+            let (has_video, output_changed) = {
                 let output_changed = self.last_output_size != (w, h);
                 if output_changed {
                     self.last_output_size = (w, h);
+                    #[cfg(windows)]
                     self.texture.release_back_buffers();
                 }
                 let has_video = !self.texture.texture.is_null()
                     && self.facts.role != AppRole::InputOnly
                     && !self.mic_only();
-                flip::skip_window_clear(has_video, &dst, (w, h), self.texture.warp.is_identity(), output_changed)
+                (has_video, output_changed)
             };
-            #[cfg(not(windows))]
+            #[cfg(windows)]
+            let skip_clear = flip::skip_window_clear(
+                has_video,
+                &dst,
+                (w, h),
+                self.texture.warp.is_identity(),
+                output_changed,
+            );
+            #[cfg(not(any(windows, target_os = "linux")))]
             let skip_clear = false;
             // The plane pass draws only a picture the display places one texel to one pixel.
-            self.clear_window(renderer, unscaled && present::draws_one_to_one(&dst, input), skip_clear);
+            let unscaled_draw = unscaled && present::draws_one_to_one(&dst, input);
+            #[cfg(target_os = "linux")]
+            self.clear_window(
+                renderer,
+                unscaled_draw,
+                has_video,
+                &dst,
+                (w, h),
+                self.texture.warp.is_identity(),
+                output_changed,
+            );
+            #[cfg(not(target_os = "linux"))]
+            self.clear_window(renderer, unscaled_draw, skip_clear);
             #[cfg(windows)]
             if !unscaled { self.texture.release_back_buffers(); }
             if !self.texture.texture.is_null() {

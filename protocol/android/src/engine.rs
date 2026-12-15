@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use nightjar_core::control::ClientMessage;
@@ -320,6 +320,9 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
     let controller_identity = params.controller_identity;
     let pen_barrel_roll = params.pen_barrel_roll;
     let audio_passthrough = params.config.stream.audio_passthrough;
+    // Bound right after the session starts, so per-packet audio reads take the session's
+    // lock-free gauge instead of `ENGINE.audio_gauges`.
+    let audio_gauges_slot = Arc::new(OnceLock::new());
     let id = ENGINE.sessions.fetch_add(1, Ordering::SeqCst) + 1;
     let events = Arc::new(Events::new(Arc::clone(&bridge), id));
     platform::info(&format!(
@@ -338,7 +341,11 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
             params.early_records,
             params.codec_direct,
         )),
-        Box::new(Audio::new(Arc::clone(&bridge), audio_passthrough)),
+        Box::new(Audio::new(
+            Arc::clone(&bridge),
+            audio_passthrough,
+            Arc::clone(&audio_gauges_slot),
+        )),
         events.clone(),
         &interrupt,
     ) {
@@ -360,6 +367,8 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
         }
     };
 
+    let gauges = session.audio_gauges();
+    let _ = audio_gauges_slot.set(gauges.clone());
     let outcome = session.outcome();
     let query_quick_suspend = should_query_quick_suspend(&outcome.host_control_messages);
     platform::info(&format!(
@@ -408,7 +417,7 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
     session.input(|q| q.set_pen_barrel_roll(pen_barrel_roll && outcome.host_pen_barrel_roll));
     let input_handle = session.input_handle();
     *lock(&ENGINE.video_gauges) = session.video_gauges();
-    *lock(&ENGINE.audio_gauges) = Some(session.audio_gauges());
+    *lock(&ENGINE.audio_gauges) = Some(gauges);
     // One publish, under the lock `stop` clears under: `stop` either lands wholly before
     // this (the generation moved, and the just-started session is stopped here instead
     // of being orphaned live) or wholly after it (and takes this session out itself).

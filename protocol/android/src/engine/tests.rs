@@ -176,6 +176,21 @@ fn the_decoders_own_reads_do_not_wait_for_the_session() {
 }
 
 #[test]
+fn session_owned_audio_gauges_read_pending_ms_without_engine_mutex() {
+    let _serial = lock(&ENGINE_TESTS);
+    let gauges = Arc::new(OnceLock::<AudioGauges>::new());
+    // Hold the global gauge mutex: the renderer's per-packet read must not wait on it.
+    let held = lock(&ENGINE.audio_gauges);
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(crate::renderers::pending_audio_ms(&gauges));
+    });
+    let read = finished.recv_timeout(std::time::Duration::from_secs(5));
+    drop(held);
+    assert_eq!(read, Ok(0));
+}
+
+#[test]
 fn jni_input_and_session_id_do_not_wait_for_the_session_lock() {
     let _serial = lock(&ENGINE_TESTS);
     let held = lock(&ENGINE.session);

@@ -540,13 +540,13 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
                 try (DecoderPerformanceHints performanceHints =
                              new DecoderPerformanceHints(context, prefs.phonePerformanceHints, refreshRate)) {
-                    boolean hintsActive = performanceHints.isActive();
-                    boolean cpuTime = hintsActive && prefs.phonePerformanceHints &&
+                    boolean cpuTime = prefs.phonePerformanceHints &&
                             MediaCodecHelper.debugSwitch(DecoderPerformanceHints.CPU_TIME_SWITCH, true);
                     BufferInfo info = new BufferInfo();
                     int idlePolls = 0;
                     while (!stopping) {
                         long workStartNs = 0, workCpuStartNs = 0;
+                        boolean hintsActive = false;
                         try {
                             // Idle streams poll slower than busy ones; stopping still lands
                             // within one poll, and recovery checks run in the finally below.
@@ -554,8 +554,9 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                             int outIndex = videoDecoder.dequeueOutputBuffer(info, pollUs);
                             idlePolls = outIndex == MediaCodec.INFO_TRY_AGAIN_LATER ? idlePolls + 1 : 0;
                             if (outIndex >= 0) {
+                                hintsActive = performanceHints.isActive();
                                 workStartNs = nowNs();
-                                if (cpuTime) workCpuStartNs = Debug.threadCpuTimeNanos();
+                                if (hintsActive && cpuTime) workCpuStartNs = Debug.threadCpuTimeNanos();
                                 long outputDrainStartNs = elapsedNs();
                                 outIndex = framePresenter.handleDecodedOutput(outIndex, workStartNs, info, outputDrainStartNs);
                             }
@@ -665,7 +666,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             return queueDecodeUnit(decodeUnitData, decodeUnitLength, decodeUnitType, frameNumber, frameType,
                     frameHostProcessingLatency, receiveTimeUs, enqueueTimeUs, receiveTimeNs, presentationTimeUs);
         } finally {
-            submitWork.add(Process.myTid(), Debug.threadCpuTimeNanos() - cpuStartNs);
+            submitWork.add(Debug.threadCpuTimeNanos() - cpuStartNs);
         }
     }
 

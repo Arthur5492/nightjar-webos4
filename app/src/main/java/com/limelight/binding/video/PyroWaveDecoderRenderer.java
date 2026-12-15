@@ -275,19 +275,23 @@ public final class PyroWaveDecoderRenderer {
                   float topRefreshRate, int pacingMode, boolean fullRange, boolean stretch,
                   UpscalingPolicy.Mode upscaling, int sharpness,
                   Context context, boolean maxClocks, boolean preacquire) {
+        DecoderPerformanceHints hintsToAwait;
+        boolean result;
         synchronized (nativeLock) {
             synchronized (this) {
-                return setupLocked(surface, format, width, height, fps, displayRefreshRate, topRefreshRate,
+                hintsToAwait = cleanupLocked(null);
+                result = setupLocked(surface, format, width, height, fps, displayRefreshRate, topRefreshRate,
                         pacingMode, fullRange, stretch, upscaling, sharpness, context, maxClocks, preacquire);
             }
         }
+        if (hintsToAwait != null) hintsToAwait.awaitClosed();
+        return result;
     }
 
     private boolean setupLocked(Surface surface, int format, int width, int height, int fps, float displayRefreshRate,
                                 float topRefreshRate, int pacingMode, boolean fullRange, boolean stretch,
                                 UpscalingPolicy.Mode upscaling, int sharpness,
                                 Context context, boolean maxClocks, boolean preacquire) {
-        cleanup();
         if (!LIBRARY_LOADED || surface == null || !surface.isValid()) return false;
         driverContext = context.getApplicationContext();
         customDriver = GpuDriverStore.isSupported() ? GpuDriverStore.selected(context) : null;
@@ -386,49 +390,62 @@ public final class PyroWaveDecoderRenderer {
                                  int frameNumber, long hostPresentationTimeUs,
                                  PyroWaveDisplayClock.Snapshot displayClock, FrameLatencyStats stats,
                                  Context context, boolean enablePerformanceHints, int frameRate) {
-        synchronized (nativeLock) {
-            lastSubmissionDurationNs = 0;
-            if (handle == 0) return -1;
-            Thread currentSubmissionThread = Thread.currentThread();
-            if (submissionThread != currentSubmissionThread) {
-                if (!setSubmissionThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) &&
-                        !setSubmissionThreadPriority(Process.THREAD_PRIORITY_DISPLAY)) {
-                    LimeLog.warning("PyroWave submission thread priority could not be raised");
+        DecoderPerformanceHints hintsToReport = null;
+        long reportDurationNs = 0;
+        int reportFrameRate = 0;
+        try {
+            synchronized (nativeLock) {
+                lastSubmissionDurationNs = 0;
+                if (handle == 0) return -1;
+                Thread currentSubmissionThread = Thread.currentThread();
+                if (submissionThread != currentSubmissionThread) {
+                    if (!setSubmissionThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) &&
+                            !setSubmissionThreadPriority(Process.THREAD_PRIORITY_DISPLAY)) {
+                        LimeLog.warning("PyroWave submission thread priority could not be raised");
+                    }
+                    if (performanceHints != null) {
+                        performanceHints.closeAsync();
+                        performanceHints = null;
+                    }
+                    submissionThread = currentSubmissionThread;
                 }
-                if (performanceHints != null) {
-                    performanceHints.close();
-                    performanceHints = null;
+                if (performanceHints == null) {
+                    performanceHints = new DecoderPerformanceHints(context, enablePerformanceHints, frameRate);
                 }
-                submissionThread = currentSubmissionThread;
-            }
-            if (performanceHints == null) {
-                performanceHints = new DecoderPerformanceHints(context, enablePerformanceHints, frameRate);
-            }
-            long vsyncNs = displayClock.vsyncNs;
-            long intervalNs = displayClock.intervalNs;
-            boolean hintsActive = performanceHints.isActive();
-            long workStartNs = hintsActive ? Debug.threadCpuTimeNanos() : 0;
-            long result;
-            long submissionStartNs = System.nanoTime();
-            try {
-                long packed = rawPtr != 0 ?
-                        nativeSubmitRawFrame(handle, rawPtr, length, ptsUs, frameNumber, frameWarp,
-                                hostPresentationTimeUs, vsyncNs, intervalNs) :
-                        directData != null ?
-                        nativeSubmitDirectFrame(handle, directData, length, ptsUs, frameNumber, frameWarp,
-                                hostPresentationTimeUs, vsyncNs, intervalNs) :
-                        nativeSubmitFrame(handle, data, length, ptsUs, frameNumber, frameWarp,
-                                hostPresentationTimeUs, vsyncNs, intervalNs);
-                lastRecordLossPercent = Float.intBitsToFloat((int) (packed >>> 32));
-                result = (int) packed;
-            } finally {
-                lastSubmissionDurationNs = System.nanoTime() - submissionStartNs;
-                if (hintsActive) {
-                    performanceHints.reportWorkDuration(earlyWork.take(Debug.threadCpuTimeNanos() - workStartNs), frameRate);
+                long vsyncNs = displayClock.vsyncNs;
+                long intervalNs = displayClock.intervalNs;
+                boolean hintsActive = performanceHints.isActive();
+                long workStartNs = hintsActive ? Debug.threadCpuTimeNanos() : 0;
+                long result;
+                long submissionStartNs = System.nanoTime();
+                try {
+                    long packed = rawPtr != 0 ?
+                            nativeSubmitRawFrame(handle, rawPtr, length, ptsUs, frameNumber, frameWarp,
+                                    hostPresentationTimeUs, vsyncNs, intervalNs) :
+                            directData != null ?
+                            nativeSubmitDirectFrame(handle, directData, length, ptsUs, frameNumber, frameWarp,
+                                    hostPresentationTimeUs, vsyncNs, intervalNs) :
+                            nativeSubmitFrame(handle, data, length, ptsUs, frameNumber, frameWarp,
+                                    hostPresentationTimeUs, vsyncNs, intervalNs);
+                    lastRecordLossPercent = Float.intBitsToFloat((int) (packed >>> 32));
+                    result = (int) packed;
+                } finally {
+                    lastSubmissionDurationNs = System.nanoTime() - submissionStartNs;
+                    if (hintsActive) {
+                        // Measured on this submit thread, posted after nativeLock is released so
+                        // the serialized ADPF owner never delays a submit.
+                        hintsToReport = performanceHints;
+                        reportDurationNs = earlyWork.take(Debug.threadCpuTimeNanos() - workStartNs);
+                        reportFrameRate = frameRate;
+                    }
                 }
+                pollEvents(handle, stats);
+                return result;
             }
-            pollEvents(handle, stats);
-            return result;
+        } finally {
+            if (hintsToReport != null) {
+                hintsToReport.reportWorkDuration(reportDurationNs, reportFrameRate);
+            }
         }
     }
 
@@ -630,19 +647,23 @@ public final class PyroWaveDecoderRenderer {
     }
 
     void cleanup(FrameLatencyStats stats) {
+        DecoderPerformanceHints hintsToAwait;
         synchronized (nativeLock) {
             synchronized (this) {
-                cleanupLocked(stats);
+                hintsToAwait = cleanupLocked(stats);
             }
         }
+        if (hintsToAwait != null) hintsToAwait.awaitClosed();
     }
 
-    private void cleanupLocked(FrameLatencyStats stats) {
+    private DecoderPerformanceHints cleanupLocked(FrameLatencyStats stats) {
+        DecoderPerformanceHints retiredHints = null;
         submissionThread = null;
         frameWarp = false;
         earlyWork.take(0);
         if (performanceHints != null) {
-            performanceHints.close();
+            retiredHints = performanceHints;
+            retiredHints.closeAsync();
             performanceHints = null;
         }
         // Join the completion/presentation workers and deliver their final events before the
@@ -666,6 +687,7 @@ public final class PyroWaveDecoderRenderer {
             driverContext = null;
             restoreClocks();
         }
+        return retiredHints;
     }
 
     /** Hands GPU clocks back to the driver if this stream forced them to maximum. */

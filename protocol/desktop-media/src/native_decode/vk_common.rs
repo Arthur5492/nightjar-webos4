@@ -362,6 +362,54 @@ pub(super) struct DecodeSubmitTarget<'a> {
     pub(super) next_signalled: u64,
 }
 
+/// Reusable per-session scratch vectors for building one decode submit, sized once at open and
+/// cleared/refilled per picture: reference info chains, picture resources, slots, barrier images,
+/// and ring-poll status flags. Keeping every backing allocation alive across pictures also keeps
+/// the raw pointers wired into the chained Vulkan structs valid until submission; all elements are
+/// pushed before any pointer is taken.
+pub(super) struct SubmitScratch<S, D> {
+    pub(super) std_references: Vec<S>,
+    pub(super) dpb_slot_infos: Vec<D>,
+    pub(super) resources: Vec<vk::VideoPictureResourceInfoKHR<'static>>,
+    pub(super) slots: Vec<vk::VideoReferenceSlotInfoKHR<'static>>,
+    pub(super) reference_slots: Vec<vk::VideoReferenceSlotInfoKHR<'static>>,
+    pub(super) begin_reference_slots: Vec<vk::VideoReferenceSlotInfoKHR<'static>>,
+    pub(super) barrier_images: Vec<(vk::Image, bool, u32)>,
+    pub(super) seen: Vec<vk::Image>,
+    pub(super) image_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
+    pub(super) statuses: Vec<bool>,
+}
+
+impl<S, D> SubmitScratch<S, D> {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            std_references: Vec::with_capacity(capacity),
+            dpb_slot_infos: Vec::with_capacity(capacity),
+            resources: Vec::with_capacity(capacity),
+            slots: Vec::with_capacity(capacity),
+            reference_slots: Vec::with_capacity(capacity + 1),
+            begin_reference_slots: Vec::with_capacity(capacity + 1),
+            barrier_images: Vec::with_capacity(capacity + 2),
+            seen: Vec::with_capacity(capacity + 2),
+            image_barriers: Vec::with_capacity(capacity + 2),
+            statuses: Vec::with_capacity(DECODE_RING_DEPTH),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.std_references.clear();
+        self.dpb_slot_infos.clear();
+        self.resources.clear();
+        self.slots.clear();
+        self.reference_slots.clear();
+        self.begin_reference_slots.clear();
+        self.barrier_images.clear();
+        self.seen.clear();
+        self.image_barriers.clear();
+        self.statuses.clear();
+    }
+}
+
 /// Session handles and extents needed for [`QueueSubmitCtx::copy_plane0_to_host`].
 pub(super) struct ReadbackParams<'a> {
     pub(super) instance: &'a ash::Instance,
@@ -778,12 +826,15 @@ impl QueueSubmitCtx<'_> {
     /// Every handle in `target`, `decode_info`, `reference_slots`, and
     /// `barrier_images` must belong to `self.device`, and `target.ring_slot`'s
     /// command buffer and fence must have been proven idle before staging.
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn submit_decode(
         &self,
         target: &DecodeSubmitTarget<'_>,
         decode_info: &vk::VideoDecodeInfoKHR<'_>,
         reference_slots: &[vk::VideoReferenceSlotInfoKHR<'_>],
         barrier_images: &[(vk::Image, bool, u32)],
+        seen: &mut Vec<vk::Image>,
+        image_barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
     ) -> Result<()> {
         // Ensure any previously timed-out auxiliary/readback submit has finished
         // before decoding reuses pool images.
@@ -818,8 +869,8 @@ impl QueueSubmitCtx<'_> {
                     vk::AccessFlags2::VIDEO_DECODE_READ_KHR
                         | vk::AccessFlags2::VIDEO_DECODE_WRITE_KHR,
                 );
-            let mut seen: Vec<vk::Image> = Vec::new();
-            let mut image_barriers: Vec<vk::ImageMemoryBarrier2<'_>> = Vec::new();
+            seen.clear();
+            image_barriers.clear();
             for &(image, is_dpb, layer_count) in barrier_images {
                 if seen.contains(&image) {
                     continue;
@@ -856,7 +907,7 @@ impl QueueSubmitCtx<'_> {
                 &vk::DependencyInfo::default()
                     .dependency_flags(vk::DependencyFlags::BY_REGION)
                     .memory_barriers(std::slice::from_ref(&mem_barrier))
-                    .image_memory_barriers(&image_barriers),
+                    .image_memory_barriers(image_barriers.as_slice()),
             );
             let begin = vk::VideoBeginCodingInfoKHR::default()
                 .video_session(target.video_session)
@@ -1186,17 +1237,18 @@ pub(super) fn poll_ring(
     device: &ash::Device,
     ring: &[DecodeRingSlot],
     tracker: &mut RingTracker,
+    statuses: &mut Vec<bool>,
 ) -> Result<u64> {
+    statuses.clear();
     let slots = tracker.outstanding_slots();
     if slots.is_empty() {
         return Ok(tracker.confirmed());
     }
-    let mut statuses = Vec::with_capacity(slots.len());
     for slot in slots {
         // SAFETY: `ring[slot].fence` is a live fence owned by `device`.
         statuses.push(unsafe { device.get_fence_status(ring[slot].fence) }?);
     }
-    Ok(tracker.advance(&statuses))
+    Ok(tracker.advance(statuses))
 }
 
 /// Bounded wait for one ring slot's fence (ring wrap / drain only). Never
@@ -1220,14 +1272,15 @@ pub(super) fn begin_decode_submit<E: From<VkDecodeError>>(
     device: &ash::Device,
     ring: &[DecodeRingSlot],
     tracker: &mut RingTracker,
+    statuses: &mut Vec<bool>,
     mut after_poll: impl FnMut() -> std::result::Result<(), E>,
 ) -> std::result::Result<usize, E> {
-    poll_ring(device, ring, tracker)?;
+    poll_ring(device, ring, tracker, statuses)?;
     after_poll()?;
     while tracker.outstanding_len() >= DECODE_RING_DEPTH {
         let (_, slot) = tracker.front().expect("a full ring has an oldest submit");
         wait_ring_fence(device, ring, slot)?;
-        poll_ring(device, ring, tracker)?;
+        poll_ring(device, ring, tracker, statuses)?;
         after_poll()?;
     }
     Ok(tracker.next_slot())
@@ -1959,7 +2012,8 @@ impl DeferredSessionCleanup {
                 Err(_) => false,
             }
         } else {
-            match poll_ring(&self.device, &self.ring, &mut self.tracker) {
+            let mut statuses = Vec::new();
+            match poll_ring(&self.device, &self.ring, &mut self.tracker, &mut statuses) {
                 Ok(_) => self.tracker.outstanding_len() == 0,
                 Err(VkDecodeError::Vulkan(e)) => is_lost(e),
                 Err(_) => false,

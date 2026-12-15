@@ -32,6 +32,23 @@
 #define AUDIO_WRITE_STALLED 1
 #define AUDIO_WRITE_STOPPED 2
 
+// nativeAudioDirectSubmit's and nativeAudioArraySubmit's packed status values (bits 0-7 of their
+// jlong results). DONE, STALLED and STOPPED match AUDIO_WRITE_* above; the rest are the Java
+// renderer's per-packet policy decisions now made in the same JNI crossing as the write.
+#define AUDIO_DIRECT_DONE 0
+#define AUDIO_DIRECT_STALLED 1
+#define AUDIO_DIRECT_STOPPED 2
+#define AUDIO_DIRECT_LATE_SKIPPED 3
+#define AUDIO_DIRECT_LATE_DROPPED 4
+#define AUDIO_DIRECT_DRIFT_TRIMMED 5
+#define AUDIO_DIRECT_FALLBACK 6
+// Packed jlong: bits 0-7 status, bits 8-39 queued frames (pre-write ring snapshot), bits 40-63
+// echo output ms (framesToMs(queuedFrames) when requested, else 0).
+#define AUDIO_DIRECT_STATUS_MASK 0xFFu
+#define AUDIO_DIRECT_QUEUED_SHIFT 8
+#define AUDIO_DIRECT_ECHO_MS_SHIFT 40
+#define AUDIO_DIRECT_ECHO_MS_MAX 0xFFFFFFu
+
 #define AUDIO_FUNCTIONS(X) \
     X(AAudio_createStreamBuilder) \
     X(AAudioStreamBuilder_delete) \
@@ -103,6 +120,12 @@ typedef struct {
     uint64_t lastPacketNs;
     // Stalled frames the concealment covered, whose packets the decode thread skips when they come.
     atomic_uint lateFrames, concealedFrames, skippedFrames;
+    // Decode thread only: the single DriftTrim state shared by both AAudio submission paths
+    // (direct native PCM and Java short[] array), reset on open (a new AudioOutput), reopen, and
+    // whenever the waiting audio drops to the trim line.
+    int64_t driftAboveFrames;
+    // Decode thread only: frames dropped by the shared late bound, for diagnostics.
+    atomic_uint lateDroppedFrames;
     // The most the reserve may grow to (the renderer's policy limit), and the ended gaps: jitter, which
     // the reserve can still grow to cover (the ring dry for at most the limit less the reserve), and
     // stalls (longer), which are concealed: a reserve grown for them would not cover the next one.
@@ -282,6 +305,66 @@ static bool audioSkipLate(AudioOutput* output, uint64_t nowNs, uint32_t frames, 
     return audioSkipLateWithQueued(output, nowNs, frames, pendingFrames, queued);
 }
 
+// The renderer's pendingFrames conversion: (int)((long)max(0, pendingMs) * sampleRate / 1000).
+static int32_t audioPendingFrames(int32_t pendingMs, uint32_t rate) {
+    if (pendingMs <= 0 || !rate) return 0;
+    return (int32_t)((int64_t)pendingMs * (int64_t)rate / 1000);
+}
+
+// AudioBufferPolicy.dropLate, with lateBoundMs passed from the Java policy constant: the network
+// queue plus the output's queued audio may wait that many ms beyond the output's reserve.
+static bool audioDropLate(AudioOutput* output, int32_t pendingMs, uint32_t queuedFrames,
+        int32_t reserveFrames, int32_t lateBoundMs) {
+    int32_t rate = (int32_t)output->rate;
+    if (rate <= 0) return pendingMs >= lateBoundMs;
+    int32_t queued = (int32_t)queuedFrames;
+    int64_t queuedMs = (queued > 0 ? (int64_t)queued : 0) * 1000 / rate;
+    int64_t reserveMs = (reserveFrames > 0 ? (int64_t)reserveFrames : 0) * 1000 / rate;
+    return (int64_t)pendingMs + queuedMs >= reserveMs + (int64_t)lateBoundMs;
+}
+
+// AudioBufferPolicy.DriftTrim: after trimAfterMs of packets in a row whose total waiting audio is
+// more than one packet above the reserve, drop a packet and start the count over; any packet within
+// one packet of the reserve starts it over too. A packet of no frames or a stream with no rate never
+// reads or resets the counter, matching the Java policy.
+static bool audioDriftTrim(AudioOutput* output, int32_t pendingMs, uint32_t queuedFrames,
+        int32_t reserveFrames, int32_t packetFrames, int32_t trimAfterMs) {
+    if (packetFrames <= 0 || (int32_t)output->rate <= 0) return false;
+    int32_t pendingFrames = audioPendingFrames(pendingMs, output->rate);
+    int32_t queued = (int32_t)queuedFrames;
+    int64_t excess = (int64_t)(pendingFrames > 0 ? pendingFrames : 0)
+            + (queued > 0 ? (int64_t)queued : 0)
+            - (reserveFrames > 0 ? (int64_t)reserveFrames : 0);
+    if (excess <= (int64_t)packetFrames) {
+        output->driftAboveFrames = 0;
+        return false;
+    }
+    output->driftAboveFrames += packetFrames;
+    int64_t threshold = (int64_t)(int32_t)output->rate * (int64_t)trimAfterMs / 1000;
+    if (output->driftAboveFrames < threshold) return false;
+    output->driftAboveFrames = 0;
+    return true;
+}
+
+// AudioOutputSupport.framesToMs clamped as directPlayedReturnCode does (max(0, framesToMs(queued))),
+// capped to the 24-bit echo field. The field occupies bits 40-63 of the packed jlong, so bit 63 can
+// set and the signed result can be negative; Java unpacks it unsigned with >>> 40 and a 24-bit mask.
+static uint32_t audioEchoOutputMs(uint32_t queuedFrames, uint32_t rate) {
+    int32_t frames = (int32_t)queuedFrames;
+    int32_t rateSigned = (int32_t)rate;
+    if (frames <= 0 || rateSigned <= 0) return 0;
+    uint64_t ms = (uint64_t)((int64_t)frames * 1000 / rateSigned);
+    return ms > AUDIO_DIRECT_ECHO_MS_MAX ? AUDIO_DIRECT_ECHO_MS_MAX : (uint32_t)ms;
+}
+
+static jlong packAudioDirectResult(uint32_t status, uint32_t queuedFrames, uint32_t echoOutputMs) {
+    uint64_t packed = ((uint64_t)status & AUDIO_DIRECT_STATUS_MASK)
+            | ((uint64_t)queuedFrames << AUDIO_DIRECT_QUEUED_SHIFT)
+            | ((uint64_t)(echoOutputMs > AUDIO_DIRECT_ECHO_MS_MAX ? AUDIO_DIRECT_ECHO_MS_MAX : echoOutputMs)
+                    << AUDIO_DIRECT_ECHO_MS_SHIFT);
+    return (jlong)packed;
+}
+
 static aaudio_data_callback_result_t audioData(AAudioStream* stream, void* data, void* buffer, int32_t frames) {
     (void)stream;
     AudioOutput* output = data;
@@ -331,6 +414,8 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeOpenAudio(JNIEnv* en
     atomic_init(&output->lateFrames, 0);
     atomic_init(&output->concealedFrames, 0);
     atomic_init(&output->skippedFrames, 0);
+    output->driftAboveFrames = 0;
+    atomic_init(&output->lateDroppedFrames, 0);
     atomic_init(&output->limitFrames, 0);
     atomic_init(&output->jitterGaps, 0);
     atomic_init(&output->stallGaps, 0);
@@ -425,6 +510,31 @@ static uint64_t monotonicNs(void) {
     return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
 }
 
+// Shared per-packet policy decision for both AAudio submission paths (direct native PCM and Java
+// short[]), on the output's single driftAboveFrames history: runs the late-skip once, then the
+// late-drop bound, DriftTrim and fallback check. Returns AUDIO_DIRECT_DONE when the caller should
+// write the packet, else the rejection status.
+static uint32_t audioSubmitPrecheck(AudioOutput* output, uint32_t frames, int32_t pendingMs,
+        uint32_t queued, int32_t reserveFrames, int32_t lateBoundMs, int32_t trimAfterMs,
+        bool needsFallback) {
+    int32_t pendingFrames = audioPendingFrames(pendingMs, output->rate);
+    if (audioSkipLateWithQueued(output, monotonicNs(), frames,
+            pendingFrames > 0 ? (uint32_t)pendingFrames : 0, queued)) {
+        return AUDIO_DIRECT_LATE_SKIPPED;
+    }
+    if (audioDropLate(output, pendingMs, queued, reserveFrames, lateBoundMs)) {
+        atomic_fetch_add_explicit(&output->lateDroppedFrames, frames, memory_order_relaxed);
+        return AUDIO_DIRECT_LATE_DROPPED;
+    }
+    if (audioDriftTrim(output, pendingMs, queued, reserveFrames, (int32_t)frames, trimAfterMs)) {
+        return AUDIO_DIRECT_DRIFT_TRIMMED;
+    }
+    if (needsFallback) {
+        return AUDIO_DIRECT_FALLBACK;
+    }
+    return AUDIO_DIRECT_DONE;
+}
+
 static uint32_t writeAudioFrames(AudioOutput* output, const int16_t* pcm, uint32_t frames, uint64_t* stallStartNs) {
     uint32_t channels = output->queue.channels;
     if (!channels) return 0;
@@ -500,6 +610,90 @@ Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudioDirect(JNI
     if (atomic_load(&output->stopped)) return AUDIO_WRITE_STOPPED;
     if (done == (uint32_t)frames) return AUDIO_WRITE_DONE;
     return audioStreamStopped(output) ? AUDIO_WRITE_STOPPED : AUDIO_WRITE_STALLED;
+}
+
+// Copies a Java short[] packet into the ring in stack-sized pieces, as nativeWriteAudio does;
+// returns the frames written.
+static uint32_t writeAudioArrayFrames(JNIEnv* env, AudioOutput* output, jshortArray samples,
+        uint32_t frames, uint32_t channels) {
+    jshort chunk[AUDIO_WRITE_CHUNK_SAMPLES];
+    uint32_t position = 0;
+    uint64_t stallStartNs = 0;
+    while (position < frames && !atomic_load_explicit(&output->stopped, memory_order_acquire)) {
+        uint32_t pieceFrames = frames - position;
+        uint32_t chunkFrames = AUDIO_WRITE_CHUNK_SAMPLES / channels;
+        if (pieceFrames > chunkFrames) pieceFrames = chunkFrames;
+        (*env)->GetShortArrayRegion(env, samples, (jsize)(position * channels),
+                (jsize)(pieceFrames * channels), chunk);
+        uint32_t done = writeAudioFrames(output, chunk, pieceFrames, &stallStartNs);
+        position += done;
+        if (done < pieceFrames) break;
+    }
+    return position;
+}
+
+// One JNI crossing for a direct stereo AAudio packet: snapshots the ring, runs the shared policy
+// decision (audioSubmitPrecheck: late-skip, drop-late bound, DriftTrim and fallback), then writes
+// the PCM straight from pcmPtr into the lock-free ring.
+// Parameters mirror AndroidAudioRenderer.playDecodedAudioDirectLocked:
+//   pendingMs     resolved pending network audio (pendingMs >= 0 ? pendingMs : pendingAudioMs())
+//   reserveFrames the current adaptive reserve in frames (setReserve)
+//   lateBoundMs   AudioBufferPolicy.LATE_BOUND_MS
+//   trimAfterMs   AudioBufferPolicy.DriftTrim.TRIM_AFTER_MS
+//   wantEchoMs    whether to compute echoOutputMs (sampleRate == EchoCanceller.RATE && AEC active)
+//   needsFallback bufferPolicy != null && bufferPolicy.needsFallback()
+// Returns packed jlong: bits 0-7 status (AUDIO_DIRECT_* above), bits 8-39 the pre-write queued
+// frames snapshot, bits 40-63 echoOutputMs when wantEchoMs else 0.
+JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioDirectSubmit(JNIEnv* env, jclass clazz,
+        jlong handle, jlong pcmPtr, jint frames, jint pendingMs, jint reserveFrames, jint lateBoundMs,
+        jint trimAfterMs, jboolean wantEchoMs, jboolean needsFallback) {
+    (void)env;
+    (void)clazz;
+    AudioOutput* output = (AudioOutput*)(intptr_t)handle;
+    const int16_t* pcm = (const int16_t*)(intptr_t)pcmPtr;
+    if (!output || !pcm || !output->queue.channels || frames < 0) {
+        return packAudioDirectResult(AUDIO_DIRECT_STOPPED, 0, 0);
+    }
+    uint32_t queued = atomic_load(&output->queue.writtenFrames) - atomic_load(&output->queue.readFrames);
+    uint32_t echoMs = wantEchoMs ? audioEchoOutputMs(queued, output->rate) : 0;
+    uint32_t status = audioSubmitPrecheck(output, (uint32_t)frames, pendingMs, queued,
+            reserveFrames, lateBoundMs, trimAfterMs, needsFallback != 0);
+    if (status == AUDIO_DIRECT_DONE) {
+        uint64_t stallStartNs = 0;
+        uint32_t done = writeAudioFrames(output, pcm, (uint32_t)frames, &stallStartNs);
+        if (atomic_load(&output->stopped)) status = AUDIO_DIRECT_STOPPED;
+        else if (done != (uint32_t)frames) status = audioStreamStopped(output) ? AUDIO_DIRECT_STOPPED : AUDIO_DIRECT_STALLED;
+    }
+    return packAudioDirectResult(status, queued, echoMs);
+}
+
+// One JNI crossing for a Java short[] AAudio packet (stereo fast-path crossfade fallback, surround,
+// or any non-direct path): runs the same shared policy decision and per-output DriftTrim state as
+// nativeAudioDirectSubmit, then copies and writes the array into the lock-free ring.
+// Returns packed jlong: bits 0-7 status, bits 8-39 the pre-write queued frames snapshot.
+JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioArraySubmit(JNIEnv* env, jclass clazz,
+        jlong handle, jshortArray samples, jint length, jint pendingMs, jint reserveFrames,
+        jint lateBoundMs, jint trimAfterMs, jboolean needsFallback) {
+    (void)clazz;
+    AudioOutput* output = (AudioOutput*)(intptr_t)handle;
+    uint32_t channels = output ? output->queue.channels : 0;
+    if (!output || !samples || channels == 0 || channels > AUDIO_MAX_CHANNELS || length < 0 ||
+            length > (*env)->GetArrayLength(env, samples) || length % (jint)channels) {
+        return packAudioDirectResult(AUDIO_DIRECT_STOPPED, 0, 0);
+    }
+    uint32_t queued = atomic_load(&output->queue.writtenFrames) - atomic_load(&output->queue.readFrames);
+    uint32_t frames = (uint32_t)length / channels;
+    uint32_t status = audioSubmitPrecheck(output, frames, pendingMs, queued, reserveFrames,
+            lateBoundMs, trimAfterMs, needsFallback != 0);
+    if (status == AUDIO_DIRECT_DONE) {
+        uint32_t position = writeAudioArrayFrames(env, output, samples, frames, channels);
+        if (atomic_load(&output->stopped)) status = AUDIO_DIRECT_STOPPED;
+        else if (position == frames) status = AUDIO_DIRECT_DONE;
+        else status = audioStreamStopped(output) ? AUDIO_DIRECT_STOPPED : AUDIO_DIRECT_STALLED;
+    }
+    return packAudioDirectResult(status, queued, 0);
 }
 
 // Copies the leading crossfade head from native PCM on the rare drift-trim packet.

@@ -22,7 +22,7 @@ const READ_BACK_PROPERTY: &std::ffi::CStr = c"SDL.renderer.gpu.read_back";
 /// integrated GPUs). Never skips when there is no opaque video texture, when Frame Warp may leave
 /// shifted edges, when the picture is letterboxed/pillarboxed, or on a frame that must flush a
 /// resize/display change (`force_clear`).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(super) fn skip_window_clear(
     has_video: bool,
     dst: &SDL_FRect,
@@ -40,6 +40,37 @@ pub(super) fn skip_window_clear(
         && dst.y <= 0.0
         && dst.x + dst.w >= output.0 as f32
         && dst.y + dst.h >= output.1 as f32
+}
+
+/// Whether Linux's OpenGL window clear can be skipped: only a confirmed SDL OpenGL renderer
+/// (never SDL GPU/Vulkan, Metal or KMS), not HDR/PQ or a read-back frame, and only when the
+/// opaque full-viewport video draw covers every pixel (`skip_window_clear`). The remaining
+/// conditions are gathered lazily so non-OpenGL renderers never query the driver, KMS, HDR or
+/// read-back state.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn skip_window_clear_opengl(renderer_opengl: bool, conditions: impl FnOnce() -> bool) -> bool {
+    renderer_opengl && conditions()
+}
+
+/// The Linux OpenGL clear-skip conditions besides the renderer backend (`skip_window_clear_opengl`).
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn skip_window_clear_opengl_conditions(
+    kms: bool,
+    pq_output: bool,
+    hdr: bool,
+    read_back: bool,
+    has_video: bool,
+    dst: &SDL_FRect,
+    output: (i32, i32),
+    warp_identity: bool,
+    output_changed: bool,
+) -> bool {
+    !kms
+        && !pq_output
+        && !hdr
+        && !read_back
+        && skip_window_clear(has_video, dst, output, warp_identity, output_changed)
 }
 
 impl Streaming {
@@ -149,11 +180,40 @@ impl Streaming {
     /// # Safety
     /// `renderer` is the live renderer of the presenting thread.
     #[cfg(target_os = "linux")]
-    pub(super) unsafe fn clear_window(&mut self, renderer: *mut SDL_Renderer, unscaled: bool, _skip_clear: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn clear_window(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        unscaled: bool,
+        has_video: bool,
+        dst: &SDL_FRect,
+        output: (i32, i32),
+        warp_identity: bool,
+        output_changed: bool,
+    ) {
         // SAFETY: caller guarantees `renderer` is the live renderer of the presenting thread.
         unsafe {
+            // Check the backend before gathering any other clear-skip condition: Vulkan/SDL GPU
+            // frames must not query the video driver or KMS/HDR state for a clear they keep.
+            let renderer_opengl = crate::sdl::renderer_is(renderer, "opengl");
             let props = SDL_GetRendererProperties(renderer);
             let pq_output = crate::sdl::output_decision() == Some(Ok(crate::handheld::Output::Pq));
+            let read_back = SDL_GetBooleanProperty(props, READ_BACK_PROPERTY.as_ptr(), false);
+            let skip_clear = skip_window_clear_opengl(renderer_opengl, || {
+                skip_window_clear_opengl_conditions(
+                    self.kms_engaged()
+                        || crate::kms::active()
+                        || crate::sdl::video_driver_is(crate::kms::KMS_DRIVER),
+                    pq_output,
+                    self.texture.is_hdr() || self.hdr_output.is_some(),
+                    read_back,
+                    has_video,
+                    dst,
+                    output,
+                    warp_identity,
+                    output_changed,
+                )
+            });
             let planes_direct = unscaled && self.texture.draws_planes_direct();
             // What `draw_overlay` in app/overlay.rs and `cursor.draw_overlay` draw: nothing, or
             // textured draws that write PQ themselves (`ui_pq`) where a frame could be video only
@@ -165,7 +225,7 @@ impl Streaming {
                 nothing_else: self.facts.role != nightjar_core::http::AppRole::InputOnly
                     && !self.mic_only()
                     && (!ui_draws || (pq_output && planes_direct && self.texture.ui_draws_pq(renderer))),
-                read_back: SDL_GetBooleanProperty(props, READ_BACK_PROPERTY.as_ptr(), false),
+                read_back,
             };
             let (asked, line) = self.texture.video_only().wanted(frame, session::now_us());
             if let Some(line) = line { eprintln!("{line}"); }
@@ -173,8 +233,10 @@ impl Streaming {
                 SDL_SetBooleanProperty(props, VIDEO_ONLY_FRAME_PROPERTY.as_ptr(), false);
                 SDL_SetBooleanProperty(props, VIDEO_ONLY_PROPERTY.as_ptr(), true);
             }
-            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
-            SDL_RenderClear(renderer);
+            if !skip_clear {
+                SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+                SDL_RenderClear(renderer);
+            }
             let mut pq_target = false;
             if asked {
                 // SDL_FlushRenderer's failure leaves the frame undecided, which the reset below settles

@@ -867,6 +867,14 @@ public class MoonBridge implements MoonBridgeConstants {
                 : LI_ERR_UNSUPPORTED;
     }
 
+    /** Batched touch samples in sample-major order under one input lock and wake. */
+    public static int sendTouchEvents(byte[] events, int[] ids, float[] xs, float[] ys, float[] pressures,
+                                      float[] majors, float[] minors, short[] rotations, int count) {
+        return NightjarJni.isAvailable()
+                ? NightjarJni.sendTouchEvents(events, ids, xs, ys, pressures, majors, minors, rotations, count)
+                : LI_ERR_UNSUPPORTED;
+    }
+
     /** How this stream takes a physical touchpad's fingers ("Touchpad gestures on the PC"). */
     public static int touchpadTransport() {
         return NightjarJni.isAvailable() ? NightjarJni.touchpadTransport() : TOUCHPAD_NONE;

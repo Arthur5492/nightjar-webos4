@@ -370,6 +370,8 @@ pub(super) struct VkDirect {
     /// counted for the log line, deliberately uncapped — see
     /// `pipeline::rebuild_decision`.
     rebuilds: u64,
+    /// Reusable per-access-unit picture-shape validation scratch.
+    shapes: Vec<(u32, u32, u32, u32, bool, bool)>,
 }
 
 impl VkDirect {
@@ -387,6 +389,7 @@ impl VkDirect {
             said_full: false,
             awaiting_idr: false,
             rebuilds: 0,
+            shapes: Vec::with_capacity(4),
         }
     }
 
@@ -493,8 +496,7 @@ impl VkDirect {
             // decoded, so a refused shape cannot leave an earlier picture of
             // the same AU already queued.
             // (`display_*, coded_*, ten_bit` below are per-picture.)
-            let mut shapes: Vec<(u32, u32, u32, u32, bool, bool)> =
-                Vec::with_capacity(pictures.len());
+            self.shapes.clear();
             for shape_parsed in &pictures {
                 let (display_w, display_h) = parsed_display_size(shape_parsed);
                 let (coded_w, coded_h) = parsed_coded_size(shape_parsed);
@@ -537,15 +539,15 @@ impl VkDirect {
                         _ => "native Vulkan video only decodes 8- or 10-bit 4:2:0 H.264".to_owned(),
                     });
                 }
-                shapes.push((display_w, display_h, coded_w, coded_h, supported_shape, ten_bit));
+                self.shapes.push((display_w, display_h, coded_w, coded_h, supported_shape, ten_bit));
             }
             // Whether any picture of this AU was already submitted in this
             // attempt: a parameter-change rebuild below re-parses and
             // re-decodes the whole AU, so it is only sound before the first
             // submit (see the `ParameterChange` arm).
             let mut submitted_any = false;
-            for (parsed, shape) in pictures.iter().zip(&shapes) {
-                let (display_w, display_h, coded_w, coded_h, _supported_shape, ten_bit) = *shape;
+            for (index, parsed) in pictures.iter().enumerate() {
+                let (display_w, display_h, coded_w, coded_h, _supported_shape, ten_bit) = self.shapes[index];
                 let sei = parsed_sei(parsed);
                 // The picture's parsed transfer rides its `VkMeta`
                 // (`meta_color_trc`): 18 for HLG, which the presenter routes

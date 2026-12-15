@@ -4,9 +4,36 @@
 
 #include "vulkan_renderer_internal.h"
 
+#include <array>
+
 namespace vkr {
 
 using namespace renderer_detail;
+
+namespace {
+
+// Frames dropped or replaced by one enqueue/vsync (at most FramePacer::kMaxQueuedFrames - 1).
+// Kept inline on the stack so the hot path never allocates; the vector is an overflow-only
+// fallback. Destruction happens after the queue lock is released so ~VideoFrame() never runs
+// while holding mutex_.
+class DeferredFrames {
+public:
+    void push(FramePtr frame) {
+        if (count_ < inline_.size()) {
+            inline_[count_++] = std::move(frame);
+        }
+        else {
+            overflow_.push_back(std::move(frame));
+        }
+    }
+
+private:
+    std::array<FramePtr, 8> inline_;
+    size_t count_ = 0;
+    std::vector<FramePtr> overflow_;
+};
+
+}  // namespace
 
 // ---------------------------------------------------------------------------------------------
 // Decoder side
@@ -99,7 +126,7 @@ void VulkanRenderer::onImageAvailable() {
 bool VulkanRenderer::enqueueFrame(FramePtr frame) {
     noteDecoded(*frame);
 
-    std::deque<FramePtr> dropped;
+    DeferredFrames dropped;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (closing_.load(std::memory_order_acquire)) return false;
@@ -107,7 +134,7 @@ bool VulkanRenderer::enqueueFrame(FramePtr frame) {
         trace_.frame(frame->timing, pending_.size() + 1, queueOverflowDrops_);
         pending_.push_back(std::move(frame));
         while (pending_.size() > pacer_.maxQueued()) {
-            dropped.push_back(std::move(pending_.front()));
+            dropped.push(std::move(pending_.front()));
             pending_.pop_front();
             queueOverflowDrops_++;
         }
@@ -392,7 +419,7 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
 
     FramePtr frame;
     uint64_t presentId = 0;
-    std::deque<FramePtr> skipped;
+    DeferredFrames skipped;
     if (!presentOnArrival_) {
         std::lock_guard<std::mutex> lock(mutex_);
         FrameTiming timings[FramePacer::kMaxQueuedFrames];
@@ -411,7 +438,7 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
                      callbackLateNs, presentId, hasDisplayTimingExt_ ? presentScheduler_.delayVsyncs() : 0);
         if (choice >= 0) {
             for (int i = 0; i < choice; i++) {
-                skipped.push_back(std::move(pending_.front()));
+                skipped.push(std::move(pending_.front()));
                 pending_.pop_front();
             }
             frame = std::move(pending_.front());

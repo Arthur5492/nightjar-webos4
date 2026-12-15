@@ -104,15 +104,16 @@ use super::types::{
 };
 use super::vk_common::{
     self, DecodeSubmitTarget, OpenedSource, OpenedVideoDevice, OwnedOpenGuard, PicturePoolParams,
-    QueueSubmitCtx, ReadbackParams, SessionDropHandles, format_features_refused,
+    QueueSubmitCtx, ReadbackParams, SessionDropHandles, SubmitScratch, format_features_refused,
 };
 use super::vk_decode::{
     BitstreamSink, DecodeRingSlot, DecodedPicture, DeviceGuard, DeviceOwnership, FreeList,
     MappedSlice, OpenSource, OutputLease, OutputMode, PictureSlot, Probe, RingTracker,
     SemaphoreGuard, SessionOpenGuard, SessionOpenParts, SharedDevice, SlotPool, VkDecodeError,
-    WAIT, annex_b_slices_len, copy_queue_family, format_optimal_features, layered_dpb_required,
-    next_session_generation, output_usage_with_storage, padded_bitstream_size,
-    probe_device_general, probe_formats_for_profile,
+    WAIT, annex_b_slices_len, copy_queue_family, fill_begin_reference_slots,
+    format_optimal_features, layered_dpb_required, next_session_generation,
+    output_usage_with_storage, padded_bitstream_size, probe_device_general,
+    probe_formats_for_profile,
 };
 
 /// Device extensions an owned HEVC session is created with.
@@ -2333,6 +2334,11 @@ pub struct Session {
     ring: Vec<DecodeRingSlot>,
     /// In-flight accounting for `ring` (see `vk_decode::RingTracker`).
     tracker: RingTracker,
+    /// Reusable per-picture submit scratch, sized at open.
+    submit_scratch: SubmitScratch<
+        StdVideoDecodeH265ReferenceInfo,
+        vk::VideoDecodeH265DpbSlotInfoKHR<'static>,
+    >,
     /// DecodeOnly leases parked until the timeline counter passes their
     /// value: dropping one returns its output slot to the pool for the next
     /// decode, exactly when the synchronous timeline wait used to release it.
@@ -2769,6 +2775,9 @@ impl Session {
                 pending_staging: Vec::new(),
                 ring: Vec::new(),
                 tracker: RingTracker::new(),
+                submit_scratch: SubmitScratch::new(
+                    (probe.max_active_reference_pictures as usize).max(1) + 2,
+                ),
                 pending_returns: std::collections::VecDeque::new(),
                 dpb_images: Vec::new(),
                 layered_dpb: layered_dpb_required(probe.capability_flags, probe.decode_flags),
@@ -2939,27 +2948,6 @@ impl Session {
         self.format
     }
 
-    /// The picture resource binding one pooled slot image for a decode submit.
-    fn picture_resource(&self, slot: &PictureSlot) -> vk::VideoPictureResourceInfoKHR<'static> {
-        vk_common::picture_resource(self.coded, slot)
-    }
-
-    /// Whether this session's DPB pool is the single layered image.
-    fn is_layered(&self) -> bool {
-        vk_common::is_layered(self.layered_dpb, self.mode)
-    }
-
-    /// The `(image, layer_count)` a DPB slot's barrier covers: the one layered
-    /// image (all layers) in layered mode, the slot's own image otherwise.
-    fn dpb_image_and_layers(&self, slot: usize) -> (vk::Image, u32) {
-        vk_common::dpb_image_and_layers(&self.dpb_images, self.is_layered(), slot)
-    }
-
-    /// The picture resource binding DPB `slot` for a decode submit.
-    fn dpb_picture_resource(&self, slot: usize) -> vk::VideoPictureResourceInfoKHR<'static> {
-        vk_common::dpb_picture_resource(&self.dpb_images, self.is_layered(), self.coded, slot)
-    }
-
     /// Decodes one access unit (`au` + its Phase-1 `info`) and acknowledges
     /// its submit on the async decode ring without waiting for the GPU (the
     /// lease's timeline value is the presenter's wait; see
@@ -3052,14 +3040,29 @@ impl Session {
             Arc::clone(&self.output_pool),
         ));
         let slot_index = self.poc_dpb.apply(info, &refs)?;
-        let mut std_references: Vec<StdVideoDecodeH265ReferenceInfo> = Vec::new();
-        let mut dpb_slot_infos: Vec<vk::VideoDecodeH265DpbSlotInfoKHR> = Vec::new();
-        let mut resources = Vec::new();
-        let mut slots = Vec::new();
+        self.submit_scratch.clear();
+        let SubmitScratch {
+            std_references,
+            dpb_slot_infos,
+            resources,
+            slots,
+            reference_slots,
+            begin_reference_slots,
+            barrier_images,
+            seen,
+            image_barriers,
+            ..
+        } = &mut self.submit_scratch;
+        let layered = vk_common::is_layered(self.layered_dpb, self.mode);
         for reference in &references {
-            resources.push(self.dpb_picture_resource(reference.slot));
+            resources.push(vk_common::dpb_picture_resource(
+                &self.dpb_images,
+                layered,
+                self.coded,
+                reference.slot,
+            ));
         }
-        for (index, reference) in references.iter().enumerate() {
+        for reference in &references {
             let mut flags = unsafe { std::mem::zeroed::<StdVideoDecodeH265ReferenceInfoFlags>() };
             flags.set_used_for_long_term_reference(u32::from(reference.long_term));
             flags.set_unused_for_reference(0);
@@ -3067,25 +3070,38 @@ impl Session {
                 flags,
                 PicOrderCntVal: reference.poc,
             });
-            dpb_slot_infos.push(vk::VideoDecodeH265DpbSlotInfoKHR::default());
-            slots.push(
-                vk::VideoReferenceSlotInfoKHR::default()
-                    .slot_index(reference.slot as i32)
-                    .picture_resource(&resources[index]),
-            );
         }
-        for (index, std_reference) in std_references.iter().enumerate() {
-            dpb_slot_infos[index] =
-                vk::VideoDecodeH265DpbSlotInfoKHR::default().std_reference_info(std_reference);
+        for index in 0..references.len() {
+            dpb_slot_infos.push(vk::VideoDecodeH265DpbSlotInfoKHR {
+                // SAFETY: all reference infos were pushed above and `index < len`; the vector
+                // is not reallocated before submission.
+                p_std_reference_info: unsafe { std_references.as_ptr().add(index) },
+                ..Default::default()
+            });
         }
-        let mut reference_slots = Vec::new();
+        for (index, reference) in references.iter().enumerate() {
+            slots.push(vk::VideoReferenceSlotInfoKHR {
+                slot_index: reference.slot as i32,
+                // SAFETY: all picture resources were pushed above and `index < len`; the
+                // vector is not reallocated before submission.
+                p_picture_resource: unsafe { resources.as_ptr().add(index) },
+                ..Default::default()
+            });
+        }
         for (index, slot) in slots.iter().enumerate() {
             let mut chained = *slot;
-            chained.p_next = ptr::from_ref(&dpb_slot_infos[index]).cast_mut().cast();
+            // SAFETY: all DPB slot infos were pushed above and `index < len`; the vector is
+            // not reallocated before submission.
+            chained.p_next = unsafe { dpb_slot_infos.as_ptr().add(index) }.cast();
             reference_slots.push(chained);
         }
-        let dpb_resource = self.dpb_picture_resource(slot_index);
-        let output_resource = self.picture_resource(&output_slot);
+        let dpb_resource = vk_common::dpb_picture_resource(
+            &self.dpb_images,
+            layered,
+            self.coded,
+            slot_index,
+        );
+        let output_resource = vk_common::picture_resource(self.coded, &output_slot);
         // `vkCmdDecodeVideoKHR` requires pSetupReferenceSlot whenever `maxDpbSlots > 0`,
         // even for a picture the bitstream does not mark as a reference (the slot then
         // serves only reconstruction), and always wants the reconstructed picture's
@@ -3098,22 +3114,16 @@ impl Session {
         );
         let setup_dpb_slot_info =
             vk::VideoDecodeH265DpbSlotInfoKHR::default().std_reference_info(&setup_reference);
-        let mut setup_slot = vk::VideoReferenceSlotInfoKHR::default()
-            .slot_index(slot_index as i32)
-            .picture_resource(&dpb_resource);
-        setup_slot.p_next = ptr::from_ref(&setup_dpb_slot_info).cast_mut().cast();
+        let setup_slot = vk::VideoReferenceSlotInfoKHR {
+            slot_index: slot_index as i32,
+            p_picture_resource: ptr::from_ref(&dpb_resource),
+            p_next: ptr::from_ref(&setup_dpb_slot_info).cast_mut().cast(),
+            ..Default::default()
+        };
         // Bind the reconstructed picture's resource in the coding scope as an inactive
         // reference (slotIndex -1) unless already active (see the H.264 session); the
         // decode activates the DPB slot inside the scope.
-        let mut begin_reference_slots = reference_slots.clone();
-        if !begin_reference_slots
-            .iter()
-            .any(|slot| slot.slot_index == slot_index as i32)
-        {
-            let mut inactive = setup_slot;
-            inactive.slot_index = -1;
-            begin_reference_slots.push(inactive);
-        }
+        fill_begin_reference_slots(begin_reference_slots, reference_slots.as_slice(), setup_slot);
         let output_image = lease.image();
         let mut h265_picture = vk::VideoDecodeH265PictureInfoKHR::default()
             .std_picture_info(&std_picture)
@@ -3122,7 +3132,7 @@ impl Session {
             .src_buffer(self.ring[ring_slot].bitstream_buffer)
             .src_buffer_offset(0)
             .src_buffer_range(padded as u64)
-            .reference_slots(&reference_slots)
+            .reference_slots(reference_slots.as_slice())
             .push_next(&mut h265_picture);
         decode_info.dst_picture_resource = output_resource;
         decode_info.p_setup_reference_slot = ptr::from_ref(&setup_slot);
@@ -3130,19 +3140,33 @@ impl Session {
         // in master): the setup DPB image, every reference DPB image, and the
         // distinct output image. Duplicates (the layered image, a slot that is
         // both setup and reference) are dropped inside `submit_decode`.
-        let (setup_image, setup_layers) = self.dpb_image_and_layers(slot_index);
-        let mut barrier_images: Vec<(vk::Image, bool, u32)> =
-            vec![(setup_image, true, setup_layers)];
+        let (setup_image, setup_layers) =
+            vk_common::dpb_image_and_layers(&self.dpb_images, layered, slot_index);
+        barrier_images.push((setup_image, true, setup_layers));
         for reference in &references {
-            let (image, layers) = self.dpb_image_and_layers(reference.slot);
+            let (image, layers) =
+                vk_common::dpb_image_and_layers(&self.dpb_images, layered, reference.slot);
             barrier_images.push((image, true, layers));
         }
         barrier_images.push((output_slot.image, false, 1));
-        self.submit_decode(
-            ring_slot,
+        Self::submit_decode_parts(
+            &self.device,
+            self.queue_lock,
+            self.fence,
+            &self.fence_in_flight,
+            &self.ring[ring_slot],
+            self.queue,
+            &self.video_queue,
+            &self.decode_queue,
+            self.video_session,
+            self.session_parameters,
+            self.semaphore,
+            self.signalled + 1,
             &decode_info,
-            &begin_reference_slots,
-            &barrier_images,
+            begin_reference_slots.as_slice(),
+            barrier_images.as_slice(),
+            seen,
+            image_barriers,
         )?;
         let value = self.signalled + 1;
         self.signalled = value;
@@ -3196,7 +3220,12 @@ impl Session {
     /// fence, advances the confirmed count over the signalled prefix, and
     /// drains parked DecodeOnly leases the timeline counter has passed.
     fn poll_ring(&mut self) -> Result<u64> {
-        vk_common::poll_ring(&self.device, &self.ring, &mut self.tracker)?;
+        vk_common::poll_ring(
+            &self.device,
+            &self.ring,
+            &mut self.tracker,
+            &mut self.submit_scratch.statuses,
+        )?;
         drain_pending_returns_inner(&self.device, self.semaphore, &mut self.pending_returns)?;
         Ok(self.tracker.confirmed())
     }
@@ -3213,9 +3242,13 @@ impl Session {
         let device = &self.device;
         let semaphore = self.semaphore;
         let pending = &mut self.pending_returns;
-        vk_common::begin_decode_submit(device, &self.ring, &mut self.tracker, || {
-            drain_pending_returns_inner(device, semaphore, pending)
-        })
+        vk_common::begin_decode_submit(
+            device,
+            &self.ring,
+            &mut self.tracker,
+            &mut self.submit_scratch.statuses,
+            || drain_pending_returns_inner(device, semaphore, pending),
+        )
     }
 
     /// Bounded-wait every outstanding ring fence, then drain parked leases
@@ -3245,30 +3278,51 @@ impl Session {
     /// Records barriers + begin/decode/end on ring `slot`'s command buffer
     /// and submits it, signalling the timeline semaphore one past
     /// [`Session::signalled`], without waiting for the fence.
-    fn submit_decode(
-        &mut self,
-        slot: usize,
+    #[allow(clippy::too_many_arguments)]
+    fn submit_decode_parts(
+        device: &ash::Device,
+        queue_lock: *mut std::ffi::c_void,
+        fence: vk::Fence,
+        fence_in_flight: &AtomicBool,
+        ring_slot: &DecodeRingSlot,
+        queue: vk::Queue,
+        video_queue: &ash::khr::video_queue::DeviceFn,
+        decode_queue: &ash::khr::video_decode_queue::DeviceFn,
+        video_session: vk::VideoSessionKHR,
+        session_parameters: vk::VideoSessionParametersKHR,
+        semaphore: vk::Semaphore,
+        next_signalled: u64,
         decode_info: &vk::VideoDecodeInfoKHR<'_>,
         reference_slots: &[vk::VideoReferenceSlotInfoKHR<'_>],
         barrier_images: &[(vk::Image, bool, u32)],
+        seen: &mut Vec<vk::Image>,
+        image_barriers: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
     ) -> Result<()> {
+        let ctx = QueueSubmitCtx {
+            device,
+            queue_lock,
+            fence,
+            fence_in_flight,
+        };
         // SAFETY: plain Vulkan calls on this session's handles; the ring
         // slot was proven free by `begin_decode_submit` before staging.
         unsafe {
-            self.submit_ctx().submit_decode(
+            ctx.submit_decode(
                 &DecodeSubmitTarget {
-                    ring_slot: &self.ring[slot],
-                    queue: self.queue,
-                    video_queue: &self.video_queue,
-                    decode_queue: &self.decode_queue,
-                    video_session: self.video_session,
-                    session_parameters: self.session_parameters,
-                    semaphore: self.semaphore,
-                    next_signalled: self.signalled + 1,
+                    ring_slot,
+                    queue,
+                    video_queue,
+                    decode_queue,
+                    video_session,
+                    session_parameters,
+                    semaphore,
+                    next_signalled,
                 },
                 decode_info,
                 reference_slots,
                 barrier_images,
+                seen,
+                image_barriers,
             )?;
         }
         Ok(())

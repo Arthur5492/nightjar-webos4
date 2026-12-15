@@ -775,5 +775,13 @@ public class GameTouchInputTest {
             } else if (event == MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL) heldTouches.clear();
             return 0;
         }
+
+        @Override public int sendTouchEvents(byte[] events, int[] ids, float[] xs, float[] ys, float[] pressures,
+                                             float[] majors, float[] minors, short[] rotations, int count) {
+            for (int i = 0; i < count; i++) {
+                sendTouchEvent(events[i], ids[i], xs[i], ys[i], pressures[i], majors[i], minors[i], rotations[i]);
+            }
+            return 0;
+        }
     }
 }
