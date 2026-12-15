@@ -53,7 +53,8 @@ import java.util.List;
 final class StreamSettingsChrome {
     // Kept by a reset: the language is applied by the OS, the others are actions
     private static final List<String> RESET_EXCLUDED_KEYS = Arrays.asList(
-            PreferenceConfiguration.LANGUAGE_PREF_STRING, "export_latency_csv", "about_app", "check_updates_now", "gpu_driver");
+            PreferenceConfiguration.LANGUAGE_PREF_STRING, "export_latency_csv", "about_app", "check_updates_now",
+            "gpu_driver", StreamSettings.COLOR_LUT_KEY);
 
     private final StreamSettings activity;
     com.limelight.console.PageChrome chrome;
@@ -413,6 +414,7 @@ final class StreamSettingsChrome {
         String key = preference.getKey();
         return TouchMode.PREF.equals(key) || VideoScaling.PREF.equals(key)
                 || OverlayChoice.ENABLED_KEY.equals(key) || AppTheme.THEME.equals(key) || "gpu_driver".equals(key)
+                || StreamSettings.COLOR_LUT_KEY.equals(key)
                 || SwitchPairChoice.forKey(key) != null;
     }
 

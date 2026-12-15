@@ -371,6 +371,24 @@ pub(super) fn draw_video_sections(
             })
             .inner
         });
+        rows.action("color_lut");
+        let lut_summary = ctx.color_lut_summary.clone();
+        setting_row(ui, s, rows, &[], "3D LUT color calibration", "Apply a per-display Adobe .cube 3D LUT for SDR or HDR10 streams without altering Nightjar's menus or overlays.", |ui, _| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&lut_summary)
+                        .font(regular(text::CAPTION))
+                        .color(*ON_SURFACE_VARIANT),
+                );
+                let button = quiet_button(ui, "Configure");
+                if button.clicked() {
+                    ctx.open_color_lut = true;
+                }
+                ctx.links.push(("color-lut-link", button.clone()));
+                button
+            })
+            .inner
+        });
     }
     // PyroWave's 4:4:4 is a codec of its own.
     rows.when(!s.codec.is_pyrowave());

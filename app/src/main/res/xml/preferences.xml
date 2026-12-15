@@ -130,6 +130,11 @@
             android:title="@string/hdr_calibration_title"
             android:summary="@string/hdr_calibration_summary"
             android:persistent="false" />
+        <Preference
+            android:key="color_lut"
+            android:title="@string/color_lut_title"
+            android:summary="@string/color_lut_summary"
+            android:persistent="false" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_hdr_max_brightness"
             android:title="@string/title_hdr_max_brightness"

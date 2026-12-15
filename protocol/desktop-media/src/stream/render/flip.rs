@@ -160,12 +160,29 @@ impl Streaming {
     // Windows and Unix (Linux and macOS): direct draw path; other targets fall back to SDL.
     #[cfg(any(windows, unix))]
     pub(in crate::stream) fn draw_direct(&mut self, renderer: *mut SDL_Renderer, dst: &SDL_FRect, texture: *mut SDL_Texture) -> bool {
+        if lut::gates_direct_paths(self.lut.is_active()) {
+            return false;
+        }
+        self.texture.draw_direct(renderer, dst, texture)
+    }
+
+    /// Direct draw fallback after a 3D LUT pass failed for the current frame, bypassing the LUT
+    /// direct-path gate so Windows retains accurate 10-bit SDR decoding and HDR direct tone mapping.
+    // Windows and Unix (Linux and macOS): direct draw fallback path; other targets fall back to SDL.
+    #[cfg(any(windows, unix))]
+    pub(in crate::stream) fn draw_direct_fallback(&mut self, renderer: *mut SDL_Renderer, dst: &SDL_FRect, texture: *mut SDL_Texture) -> bool {
         self.texture.draw_direct(renderer, dst, texture)
     }
 
     // Non-Windows, non-Unix (Linux/macOS) targets: no direct draw path.
     #[cfg(not(any(windows, unix)))]
     pub(in crate::stream) fn draw_direct(&mut self, _renderer: *mut SDL_Renderer, _dst: &SDL_FRect, _texture: *mut SDL_Texture) -> bool {
+        false
+    }
+
+    // Non-Windows, non-Unix (Linux/macOS) targets: no direct draw fallback path.
+    #[cfg(not(any(windows, unix)))]
+    pub(in crate::stream) fn draw_direct_fallback(&mut self, _renderer: *mut SDL_Renderer, _dst: &SDL_FRect, _texture: *mut SDL_Texture) -> bool {
         false
     }
 
@@ -214,7 +231,9 @@ impl Streaming {
                     output_changed,
                 )
             });
-            let planes_direct = unscaled && self.texture.draws_planes_direct();
+            let planes_direct = unscaled
+                && self.texture.draws_planes_direct()
+                && !lut::gates_direct_paths(self.lut.is_active());
             // What `draw_overlay` in app/overlay.rs and `cursor.draw_overlay` draw: nothing, or
             // textured draws that write PQ themselves (`ui_pq`) where a frame could be video only
             // but for them.

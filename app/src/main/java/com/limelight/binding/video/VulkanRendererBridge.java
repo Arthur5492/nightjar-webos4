@@ -25,6 +25,15 @@ public class VulkanRendererBridge {
     /** The output window refused HDR10+, for the rest of the stream; HDR10's static metadata stays. */
     public static final int HDR10_PLUS_REFUSED = 2;
 
+    /** {@link #getColorLutStatusState()}: no 3D LUT resident. */
+    public static final int LUT_STATUS_NONE = 0;
+    /** 3D LUT texture uploaded and bound; pipeline pending first frame. */
+    public static final int LUT_STATUS_UPLOADED = 1;
+    /** 3D LUT texture and graphics pipeline are active on the GPU. */
+    public static final int LUT_STATUS_ACTIVE = 2;
+    /** 3D LUT upload or pipeline creation failed on the GPU. */
+    public static final int LUT_STATUS_FAILED = 3;
+
     interface NativeOps {
         void loadLibrary();
         boolean probe(String customHooksDir, String customDriverDir, String customDriverName);
@@ -536,6 +545,98 @@ public class VulkanRendererBridge {
         }
     }
 
+    public boolean setColorLut(int size, float[] domainMin, float[] domainMax, byte[] rgba16f,
+                               boolean forHdr, boolean enabled, long revision) {
+        if (!gate.enter()) return false;
+        try {
+            if (handle == 0) return false;
+            nativeSetColorLut(handle, size, domainMin, domainMax, rgba16f, forHdr, enabled, revision);
+            return true;
+        } finally {
+            gate.exit();
+        }
+    }
+
+    public void setColorLutEnabled(boolean enabled) {
+        if (!gate.enter()) return;
+        try {
+            if (handle != 0) nativeSetColorLutEnabled(handle, enabled);
+        } finally {
+            gate.exit();
+        }
+    }
+
+    public boolean clearColorLut(long revision) {
+        if (!gate.enter()) return false;
+        try {
+            if (handle == 0) return false;
+            nativeClearColorLut(handle, revision);
+            return true;
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /**
+     * Instant atomic packed {@code (revision << 2) | (state & 3)} status read (never blocks),
+     * or {@code -1L} if the native presenter handle is closed.
+     */
+    public long getColorLutStatusPacked() {
+        if (!gate.enter()) return -1L;
+        try {
+            return handle != 0 ? nativeColorLutStatusPacked(handle) : -1L;
+        } finally {
+            gate.exit();
+        }
+    }
+
+    public long getColorLutStatusRevision() {
+        if (!gate.enter()) return 0;
+        try {
+            return handle != 0 ? nativeColorLutStatusRevision(handle) : 0;
+        } finally {
+            gate.exit();
+        }
+    }
+
+    public int getColorLutStatusState() {
+        if (!gate.enter()) return LUT_STATUS_NONE;
+        try {
+            return handle != 0 ? nativeColorLutStatusState(handle) : LUT_STATUS_NONE;
+        } finally {
+            gate.exit();
+        }
+    }
+
+    public boolean isColorLutActive() {
+        if (!gate.enter()) return false;
+        try {
+            return handle != 0 && nativeIsColorLutActive(handle);
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /** Confirmed swapchain output domain (true = native HDR passthrough, false = SDR or tone-mapped). */
+    public boolean isOutputHdr() {
+        if (!gate.enter()) return false;
+        try {
+            return handle != 0 && nativeIsOutputHdr(handle);
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /** Incremented whenever swapchain creation settles or changes {@link #isOutputHdr()}. */
+    public long getOutputDomainEpoch() {
+        if (!gate.enter()) return 0;
+        try {
+            return handle != 0 ? nativeOutputDomainEpoch(handle) : 0;
+        } finally {
+            gate.exit();
+        }
+    }
+
     /**
      * Capture latency since the last call, into out: the total time in nanoseconds from frames'
      * capture until they were decoded, how many frames that counts and how many of them were
@@ -723,6 +824,16 @@ public class VulkanRendererBridge {
     private static native boolean nativeIsFrontBufferActive(long handle);
     private static native boolean nativeIsHdrToneMapped(long handle);
     private static native boolean nativeDrawsFrameWarp(long handle);
+    private static native void nativeSetColorLut(long handle, int size, float[] domainMin, float[] domainMax,
+                                                 byte[] rgba16f, boolean forHdr, boolean enabled, long revision);
+    private static native void nativeSetColorLutEnabled(long handle, boolean enabled);
+    private static native void nativeClearColorLut(long handle, long revision);
+    private static native long nativeColorLutStatusPacked(long handle);
+    private static native long nativeColorLutStatusRevision(long handle);
+    private static native int nativeColorLutStatusState(long handle);
+    private static native boolean nativeIsColorLutActive(long handle);
+    private static native boolean nativeIsOutputHdr(long handle);
+    private static native long nativeOutputDomainEpoch(long handle);
     private static native void nativeTakeCaptureLatency(long handle, long[] out);
     private static native boolean nativeReportsPresentTimes(long handle);
     private static native int nativeTakePresentReports(long handle, long[] out);

@@ -516,6 +516,18 @@ impl Host<'_> {
                 });
                 if scaling != current.0 { s.set_video_scaling(scaling, top); }
             }
+            "color_lut" => {
+                if let Some((label, enabled)) = s.color_lut_toggle_available() {
+                    let mut on = enabled;
+                    let label = label.to_owned();
+                    if menu_style::switch(ui, Icon::Screen, tr("3D LUT color calibration"), &mut on).changed() {
+                        s.set_color_lut_session_enabled(on);
+                    }
+                    if !label.is_empty() {
+                        menu_style::note(ui, &label);
+                    }
+                }
+            }
             // The PC's night mode and headphone surround, as it answered when the Control Center opened.
             "night_mode" => {
                 for switch in s.host_audio.switches() {

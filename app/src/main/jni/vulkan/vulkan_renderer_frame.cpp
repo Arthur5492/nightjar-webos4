@@ -72,6 +72,16 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     }
     slotPresentIds_[slot] = 0;
 
+    // Process pending LUT uploads/clears before acquiring a swapchain image or waiting on the
+    // decoder semaphore so vkDeviceWaitIdle never runs with a live acquired image or pending WSI signal.
+    applyPendingLut();
+    if (wedged_ || deviceLost_) {
+        if (!quit_) {
+            setFatal(deviceLost_ ? "the GPU was lost (3D LUT)" : "the GPU did not become idle (3D LUT)");
+        }
+        return false;
+    }
+
     // Wait/import the decoder's fence before acquiring a swapchain image so a decoder timeout
     // never leaves imageAcquired_[slot] with a pending WSI signal or strands a swapchain image.
     bool decoderWait = false;
@@ -129,6 +139,25 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     }
 
     const int64_t acquiredNs = nowNs();
+
+    // Evaluate LUT eligibility and pipeline readiness AFTER image acquisition (and any out-of-date
+    // swapchain/render-pass rebuild that may have destroyed pipelines or changed outputHdr_).
+    bool useLut = false;
+    if (lutActive()) {
+        if (ensureLutPipeline() && lutPipeline_ != VK_NULL_HANDLE) {
+            useLut = true;
+            if (colorLutStatusState() != kLutStatusActive) {
+                publishLutStatus(lutRevision_, kLutStatusActive);
+            }
+        }
+        else {
+            lutUploaded_ = false;
+            lutEnabled_ = false;
+            hdr10PlusDirty_ = true;
+            publishLutStatus(lutRevision_, kLutStatusFailed);
+        }
+    }
+    colorLutActiveAtomic_.store(useLut, std::memory_order_relaxed);
 
     // Where the picture is within the buffer, which the decoder may pad
     PushConstants pc {};
@@ -256,14 +285,21 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
     VkRect2D scissor {{0, 0}, extent_};
     vk_.vkCmdSetViewport(cmd, 0, 1, &viewport);
     vk_.vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vk_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-    vk_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 1,
+    const VkPipeline activePipeline = useLut ? lutPipeline_ : pipeline_;
+    const VkPipelineLayout activeLayout = useLut ? lutPipelineLayout_ : pipelineLayout_;
+    vk_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipeline);
+    vk_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, 0, 1,
                                 &imported->descriptorSet, 0, nullptr);
     if (warpApi_) {
-        vk_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 1, 1,
+        vk_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, 1, 1,
                                     &warpMasks_[slot].set, 0, nullptr);
     }
-    vk_.vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+    if (useLut) {
+        const uint32_t lutSetIndex = warpApi_ ? 2u : 1u;
+        vk_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, lutSetIndex, 1,
+                                    &lutSet_, 0, nullptr);
+    }
+    vk_.vkCmdPushConstants(cmd, activeLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(pc), &pc);
     vk_.vkCmdDraw(cmd, 3, 1, 0, 0);
     vk_.vkCmdEndRenderPass(cmd);
@@ -397,7 +433,7 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
             }
         }
     }
-    passHdr10Plus(*frame);
+    passHdr10Plus(*frame, useLut);
     int64_t presentCallNs = 0;
     {
         std::lock_guard<std::mutex> lock(queueMutex_);

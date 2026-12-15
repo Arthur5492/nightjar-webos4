@@ -489,6 +489,26 @@ impl Frame {
         // SAFETY: A plain field of the live AVFrame.
         centred_chroma(unsafe { raw.as_ref() }.chroma_location)
     }
+
+    /// True when the decoded frame carries Dolby Vision RPU side data
+    /// (`AV_FRAME_DATA_DOVI_METADATA`), available across all platforms so client-side 3D LUT
+    /// gating never misclassifies Dolby Vision pictures as plain HDR10.
+    pub fn has_dolby_vision(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(meta) = &self.exported {
+            return meta.dolby_vision.is_some();
+        }
+        let Some(raw) = self.raw else {
+            return false;
+        };
+        // SAFETY: Read-only inspection of the live AVFrame's side data array.
+        unsafe {
+            if raw.as_ref().nb_side_data == 0 {
+                return false;
+            }
+            !av_frame_get_side_data(raw.as_ptr(), AV_FRAME_DATA_DOVI_METADATA).is_null()
+        }
+    }
 }
 
 /// A D3D11VA picture: the decoder's texture array and the picture's slice in it.

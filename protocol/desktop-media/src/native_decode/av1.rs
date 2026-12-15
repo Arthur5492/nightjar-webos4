@@ -343,6 +343,7 @@ impl Av1Parser {
         let mut pending_header_range: Option<Range<usize>> = None;
         let mut pending_snapshot: [Option<u32>; NUM_REF_FRAMES] = [None; NUM_REF_FRAMES];
         let mut pending_frame_ids: [u32; NUM_REF_FRAMES] = [0; NUM_REF_FRAMES];
+        let mut pending_sei = crate::native_decode::hdr::SeiMetadata::default();
         let mut pictures: Vec<Av1PictureInfo> = Vec::new();
         let mut tile_groups: Vec<Av1TileGroupInfo> = Vec::new();
 
@@ -466,8 +467,11 @@ impl Av1Parser {
                             frame_ids_present,
                             walked.range.clone(),
                         );
-                        pictures
-                            .push(self.completed_picture(frame, std::mem::take(&mut tile_groups))?);
+                        pictures.push(self.completed_picture(
+                            frame,
+                            std::mem::take(&mut tile_groups),
+                            std::mem::take(&mut pending_sei),
+                        )?);
                     } else {
                         pending_header_range = Some(walked.range.clone());
                         pending = Some(fh);
@@ -538,8 +542,11 @@ impl Av1Parser {
                             frame_ids_present,
                             walked.range.clone(),
                         );
-                        pictures
-                            .push(self.completed_picture(frame, std::mem::take(&mut tile_groups))?);
+                        pictures.push(self.completed_picture(
+                            frame,
+                            std::mem::take(&mut tile_groups),
+                            std::mem::take(&mut pending_sei),
+                        )?);
                     } else {
                         pending_header_range = Some(walked.range.clone());
                         pending = Some(fh);
@@ -598,15 +605,32 @@ impl Av1Parser {
                             frame_ids_present,
                             header_range,
                         );
-                        pictures
-                            .push(self.completed_picture(frame, std::mem::take(&mut tile_groups))?);
+                        pictures.push(self.completed_picture(
+                            frame,
+                            std::mem::take(&mut tile_groups),
+                            std::mem::take(&mut pending_sei),
+                        )?);
                     }
                 }
+                5 => {
+                    // Metadata OBU: extract HDR10+ and Dolby Vision 10.1 T.35 payloads so native
+                    // AV1 pipelines report dynamic HDR and bypass HDR10 3D LUTs on Dolby Vision.
+                    let meta = crate::native_decode::hdr::av1_metadata_obu_sei(
+                        &au[walked.payload_range.clone()],
+                    );
+                    if pending_sei.hdr10_plus_peak.is_none() {
+                        pending_sei.hdr10_plus_peak = meta.hdr10_plus_peak;
+                    }
+                    if pending_sei.dolby_vision.is_none() {
+                        pending_sei.dolby_vision = meta.dolby_vision;
+                    }
+                    self.cros
+                        .parse_obu(obu)
+                        .map_err(|e| ParseError::Malformed(brief(e)))?;
+                }
                 _ => {
-                    // Metadata (5), redundant frame header (7), tile list (8), reserved
-                    // and padding OBUs: cros accepts them without payload parsing; the
-                    // tile/picture state is untouched. Metadata payloads (HDR) are a
-                    // documented follow-up (module header).
+                    // Redundant frame header (7), tile list (8), reserved and padding OBUs:
+                    // cros accepts them without payload parsing; tile/picture state is untouched.
                     self.cros
                         .parse_obu(obu)
                         .map_err(|e| ParseError::Malformed(brief(e)))?;
@@ -632,6 +656,7 @@ impl Av1Parser {
         &self,
         frame: Av1FrameInfo,
         tile_groups: Vec<Av1TileGroupInfo>,
+        sei: crate::native_decode::hdr::SeiMetadata,
     ) -> Result<Av1PictureInfo, ParseError> {
         let params = self
             .params
@@ -644,9 +669,7 @@ impl Av1Parser {
             frame,
             tile_groups,
             slice_ranges,
-            // AV1 HDR10+ (T.35) extraction is a documented deferred follow-up, not
-            // implemented here (module header, "What Vulkan needs").
-            sei: Default::default(),
+            sei,
         })
     }
 
@@ -2098,5 +2121,32 @@ mod tests {
             matches!(p3.parse_access_unit(&au_case3), Err(ParseError::Malformed(_))),
             "decoder_model_info_present_flag must remain rejected"
         );
+    }
+
+    #[test]
+    fn dolby_vision_10_1_metadata_obu_populates_picture_sei() {
+        let av1 = include_bytes!("../../../../app/src/main/assets/packed444/av1-10.bin").as_slice();
+        assert_eq!(&av1[..2], &[0x12, 0]);
+        let mut plain_parser = Av1Parser::new();
+        let plain_pic = plain_parser
+            .parse_access_unit(av1)
+            .expect("plain AV1 parses");
+        assert_eq!(plain_pic.sei.dolby_vision, None);
+
+        let av1_dv = [
+            &av1[..2],
+            include_bytes!("../../tests/fixtures/dovi-101-rpu.bin"),
+            &av1[2..],
+        ]
+        .concat();
+        let mut dv_parser = Av1Parser::new();
+        let dv_pic = dv_parser
+            .parse_access_unit(&av1_dv)
+            .expect("AV1 with DV 10.1 OBU parses");
+        let dovi = dv_pic
+            .sei
+            .dolby_vision
+            .expect("AV1 parser must extract Dolby Vision 10.1 metadata");
+        assert_eq!(dovi.l1_max_pq, Some(3079));
     }
 }

@@ -124,6 +124,23 @@ pub enum Command {
     SaveHdrCalibration(nightjar_policy::hdr_calibration::HdrCalibrationVolume),
     /// Remove any saved HDR calibration for the current display.
     ClearHdrCalibration,
+    /// Open the system `.cube` file picker and import a 3D LUT into the captured display's slot.
+    ImportColorLut {
+        display_id: String,
+        display_name: String,
+        kind: nightjar_policy::color_lut::LutKind,
+    },
+    /// Enable or disable the captured display's SDR or HDR10 3D LUT slot without deleting it.
+    SetColorLutEnabled {
+        display_id: String,
+        kind: nightjar_policy::color_lut::LutKind,
+        enabled: bool,
+    },
+    /// Remove only the exact `(display_id, kind)` 3D LUT slot and GC unreferenced assets.
+    RemoveColorLut {
+        display_id: String,
+        kind: nightjar_policy::color_lut::LutKind,
+    },
     /// Check that the PC answers at its saved address (the details page's remote access test).
     RemoteCheck(u64),
     /// Read a PC's app list if it was never read: Home's Play starts from it.
@@ -374,6 +391,8 @@ pub enum Dialog {
     ConnectFailed { launch: ConnectingView, body: String, settings: Option<String>, test: launch_scene::CardTest },
     /// A synced Hub profile changed on two devices and needs user choice.
     HubConflict { host: u64, conflict: Box<nightjar_policy::hub_sync::ProfileConflict> },
+    /// Settings → Video → 3D LUT color calibration modal for the current display.
+    ColorLut,
 }
 
 /// The header's top-level destinations, left to right.

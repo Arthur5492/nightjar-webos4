@@ -489,6 +489,7 @@ pub fn gpu_need_label(need: &'static str) -> &'static str {
         "upscaling" => en("Upscaling"),
         "4:4:4" => en("4:4:4 full color"),
         "10-bit SDR" => en("10-bit SDR color"),
+        "color LUT" => en("3D LUT color calibration"),
         other => other,
     }
 }

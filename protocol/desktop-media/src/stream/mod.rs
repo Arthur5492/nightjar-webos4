@@ -44,6 +44,7 @@ mod touchpad;
 pub use present::macos_video_check::run as check_metal;
 
 mod shader;
+pub mod lut;
 mod upscale;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod metalfx;
@@ -613,12 +614,84 @@ pub struct Streaming {
     timings: VecDeque<(u32, u64)>,
     /// Frame Warp's shift for each present, while the stream runs it (`Facts::frame_warp`).
     frame_warp: Option<frame_warp::Presenter>,
+    /// Client-side 3D LUT color calibration state, GPU texture, and session A/B toggle.
+    lut: lut::StreamLut,
 }
 
 impl Streaming {
     /// Whether the compact overlay appends device battery percentage and local clock time.
     pub fn compact_overlay_device_info(&self) -> bool {
         self.settings.compact_overlay_device_info
+    }
+
+    /// Returns `Some((lut_label, enabled))` when a LUT-capable presenter has an eligible 3D LUT
+    /// loaded for the active display, driving the Control Center Picture tab A/B toggle.
+    pub fn color_lut_toggle_available(&self) -> Option<(&str, bool)> {
+        self.lut.toggle_available()
+    }
+
+    /// Toggles the session-only 3D LUT A/B bypass without unloading the GPU 3D texture.
+    pub fn set_color_lut_session_enabled(&mut self, enabled: bool) {
+        if self.lut.set_session_enabled(enabled) {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Resolves effective `(output_is_hdr, transfer)` and prepares the active 3D LUT pass BEFORE
+    /// KMS scanout, `video_only`/`pq_target`, and `draw_direct` run.
+    ///
+    /// `allow_packed_mode_change` must be `true` ONLY immediately before a fresh decoded picture
+    /// upload so redraw-only paths and A/B toggles never destroy an already-uploaded packed picture.
+    pub(super) fn prepare_color_lut(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        incoming: Option<&pipeline::Decoded>,
+        enhancer_sdr_to_hdr: bool,
+        allow_packed_mode_change: bool,
+    ) {
+        if !self.lut.has_any_enabled_for_display() {
+            if self.lut.is_active() {
+                // Ensure any stale GPU pass from a prior display is cleared.
+                // SAFETY: `renderer` is the live SDL renderer of the presenting thread.
+                let _ = unsafe {
+                    self.lut.prepare(
+                        renderer,
+                        false,
+                        nightjar_policy::color_lut::StreamTransfer::Sdr,
+                    )
+                };
+            }
+            if allow_packed_mode_change {
+                self.texture
+                    .set_direct_packed(self.settings.upscaling == config::Upscaling::Bilinear);
+            }
+            return;
+        }
+        let renderer_hdr = crate::sdl::hdr_available(renderer);
+        let debounced_hdr = self.hdr_output.map(|o| o.shown);
+        let (tex_hdr, tex_transfer) = if let Some(decoded) = incoming {
+            self.texture.incoming_hdr_and_transfer(decoded)
+        } else {
+            (self.texture.is_hdr(), self.texture.stream_transfer())
+        };
+        let (effective_hdr, effective_transfer) = lut::effective_lut_domain(
+            debounced_hdr,
+            tex_hdr,
+            tex_transfer,
+            enhancer_sdr_to_hdr,
+            renderer_hdr,
+        );
+        // SAFETY: `renderer` is the live SDL renderer of the presenting thread.
+        let outcome = unsafe { self.lut.prepare(renderer, effective_hdr, effective_transfer) };
+        if let Some(toast) = outcome.toast {
+            self.add_toast(toast);
+        }
+        if allow_packed_mode_change {
+            self.texture.set_direct_packed(
+                self.settings.upscaling == config::Upscaling::Bilinear
+                    && !lut::gates_direct_paths(outcome.active),
+            );
+        }
     }
 
     /// Whether the pictures are on a display plane now, so the overlay draws into its own plane.
@@ -881,6 +954,30 @@ impl Streaming {
         // Fractional V-Sync's turns count on the old display's refreshes: they start over.
         (self.held_anchor, self.held_clock, self.held_stats) = Default::default();
         self.display_change = Some(Instant::now());
+        // Re-resolve active 3D LUT when the stream window moves to another monitor; if the new
+        // display cannot be identified, clear eligibility so it never inherits another monitor's LUT.
+        // SAFETY: `renderer` is live on the presenting thread.
+        let win = unsafe { SDL_GetRenderWindow(renderer) };
+        let resolved_display = if !win.is_null() {
+            // SAFETY: SDL display name is copied immediately before any other SDL call.
+            let name = unsafe {
+                let raw = SDL_GetDisplayName(SDL_GetDisplayForWindow(win));
+                if raw.is_null() {
+                    None
+                } else {
+                    Some(std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned())
+                }
+            };
+            name.and_then(|name| nightjar_policy::display_profile::DisplayMatcher::new(&name, &name))
+        } else {
+            None
+        };
+        if let Some(matcher) = resolved_display {
+            self.lut.set_display(matcher.id, matcher.name);
+        } else {
+            self.lut.set_display(String::new(), String::new());
+        }
+        self.needs_redraw = true;
         if self.facts.display_caps && self.facts.role != AppRole::InputOnly {
             let os_caps = crate::sdl::display_caps(renderer);
             let caps = if self.settings.hdr && os_caps.hdr {

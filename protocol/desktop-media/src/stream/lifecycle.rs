@@ -278,6 +278,12 @@ impl Streaming {
             }),
             Instant::now(),
         );
+        let color_lut = lut::StreamLut::new(
+            connecting.plan.color_lut_store.clone(),
+            connecting.plan.lut_assets_dir.clone(),
+            connecting.plan.display_id.clone(),
+            connecting.plan.display_name.clone(),
+        );
         let mut streaming = Self {
             usb,
             usb_refused,
@@ -496,6 +502,7 @@ impl Streaming {
             hdr_output: hdr_stream.then(|| HdrOutput::new(true)),
             timings: VecDeque::new(),
             frame_warp: warp_presenter,
+            lut: color_lut,
         };
         streaming.report_keyboard_layout();
         streaming.query_quick_suspend();
@@ -582,6 +589,7 @@ impl Streaming {
         {
             self.enhancer = None;
         }
+        self.lut.destroy();
         self.texture.destroy();
         if self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
             eprintln!("nightjar: decoder {}", lock(&self.shared.decoder_name));

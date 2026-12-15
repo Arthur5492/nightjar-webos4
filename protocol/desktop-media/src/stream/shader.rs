@@ -9,6 +9,7 @@ pub(super) enum Shader {
     #[cfg(unix)]
     Planes,
     Packed,
+    Lut3d,
 }
 
 impl Shader {
@@ -17,6 +18,7 @@ impl Shader {
         match self {
             Self::Upscale => include_bytes!("../upscale.hlsl"),
             Self::Wavelet => include_bytes!("../pyrowave.hlsl"),
+            Self::Lut3d => include_bytes!("../lut3d.hlsl"),
             _ => unreachable!("not a texture filter"),
         }
     }
@@ -29,6 +31,7 @@ impl Shader {
                 Self::Wavelet => include_bytes!("../metal/pyrowave.metal"),
                 Self::Planes => include_bytes!("../metal/pyrowave-planes.metal"),
                 Self::Packed => include_bytes!("../metal/packed444.metal"),
+                Self::Lut3d => include_bytes!("../metal/lut3d.metal"),
             },
             c"nightjar_fragment",
             SDL_GPU_SHADERFORMAT_MSL,
@@ -57,6 +60,11 @@ impl Shader {
                 c"fragment",
                 SDL_GPU_SHADERFORMAT_SPIRV,
             ),
+            Self::Lut3d => (
+                include_bytes!("../lut3d.spv"),
+                c"fragment",
+                SDL_GPU_SHADERFORMAT_SPIRV,
+            ),
         };
         SDL_GPUShaderCreateInfo {
             code: code.as_ptr(),
@@ -69,6 +77,7 @@ impl Shader {
                 // Both Linux and macOS/iOS (unix): the three planes and Frame Warp's HUD mask.
                 #[cfg(unix)]
                 Self::Planes => 4,
+                Self::Lut3d => 2,
                 _ => 1,
             },
             num_uniform_buffers: 1,
@@ -91,6 +100,7 @@ mod tests {
             ("pyrowave", include_bytes!("../pyrowave.spv"), include_str!("../metal/pyrowave.metal")),
             ("pyrowave-planes", include_bytes!("../pyrowave-planes.spv"), include_str!("../metal/pyrowave-planes.metal")),
             ("packed444", include_bytes!("../packed444.spv"), include_str!("../metal/packed444.metal")),
+            ("lut3d", include_bytes!("../lut3d.spv"), include_str!("../metal/lut3d.metal")),
         ] {
             let digest: String = Sha256::digest(spirv).iter().map(|byte| format!("{byte:02x}")).collect();
             assert_eq!(

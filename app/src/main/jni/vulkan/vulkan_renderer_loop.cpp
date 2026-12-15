@@ -247,6 +247,10 @@ void VulkanRenderer::onWake() {
             swapchainDirty_ = true;
         }
     }
+    bool lutChanged = false;
+    if (flags & kWakeLut) {
+        lutChanged = applyPendingLut();
+    }
 
     if ((flags & kWakeFrame) && presentAhead_ && !presentOnArrival_) {
         presentAhead();
@@ -259,8 +263,8 @@ void VulkanRenderer::onWake() {
         // the display take whichever was presented last before each vsync
         presentNewest();
     }
-    else if ((flags & kWakeHdr) && current_ && renderFrame(current_)) {
-        // Redrawn in the new output format
+    else if (((flags & kWakeHdr) || lutChanged) && current_ && renderFrame(current_)) {
+        // Redrawn in the new output format or LUT calibration state
     }
 }
 

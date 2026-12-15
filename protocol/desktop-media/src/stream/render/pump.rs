@@ -373,6 +373,9 @@ impl Streaming {
 
     /// Whether a display plane may still take the pictures (`kms_scanout`).
     pub(super) fn kms_usable(&self) -> bool {
+        if lut::gates_direct_paths(self.lut.is_active()) {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         return self.kms.as_ref().is_some_and(kms_scanout::Scanout::usable);
         #[cfg(not(target_os = "linux"))]
@@ -383,6 +386,9 @@ impl Streaming {
     /// renderer, as before, with a notice the first time the planes give up.
     #[cfg(target_os = "linux")]
     pub(super) fn scan_out(&mut self, decoded: &pipeline::Decoded) -> bool {
+        if lut::gates_direct_paths(self.lut.is_active()) {
+            return false;
+        }
         let Some(kms) = self.kms.as_mut().filter(|kms| kms.usable()) else { return false };
         let (scaling, top) = (self.settings.video_scaling, self.settings.align_video_top);
         let result = match self.texture.scanout_hdr(decoded) {

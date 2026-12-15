@@ -449,6 +449,35 @@ fn a_dolby_vision_rpu_reaches_the_frame_as_its_peak() {
     }
 }
 
+#[test]
+fn has_dolby_vision_detects_hevc_and_av1_rpus_on_all_platforms() {
+    let hevc = include_bytes!("../../../../app/src/main/assets/packed444/hevc-10.bin").as_slice();
+    let av1 = include_bytes!("../../../../app/src/main/assets/packed444/av1-10.bin").as_slice();
+    let mut hevc_dv = hevc.to_vec();
+    hevc_dv.extend_from_slice(include_bytes!("../../tests/fixtures/dovi-81-rpu.bin"));
+    let av1_dv = [
+        &av1[..2],
+        include_bytes!("../../tests/fixtures/dovi-101-rpu.bin"),
+        &av1[2..],
+    ]
+    .concat();
+    for (codec, plain, with_rpu) in [
+        (Codec::Hevc, hevc, hevc_dv.as_slice()),
+        (Codec::Av1, av1, av1_dv.as_slice()),
+    ] {
+        let decode = |bytes: &[u8]| {
+            let mut decoder = VideoDecoder::open(codec, Hardware::None, 1, false).unwrap();
+            assert_eq!(decoder.send(bytes, 1), 0, "{codec:?}");
+            let Received::Frame(frame) = decoder.receive() else {
+                panic!("{codec:?}: no decoded frame")
+            };
+            frame.has_dolby_vision()
+        };
+        assert!(!decode(plain), "{codec:?} without an RPU");
+        assert!(decode(with_rpu), "{codec:?} with Dolby Vision RPU");
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn a_dolby_vision_peak_comes_from_l1_else_the_source_display_and_profile_5_is_ipt() {

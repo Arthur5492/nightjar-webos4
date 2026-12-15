@@ -356,6 +356,75 @@ Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeSetFrameWarp(JNIE
 }
 
 JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeSetColorLut(
+        JNIEnv *env, jclass, jlong handle, jint size, jfloatArray domainMin, jfloatArray domainMax,
+        jbyteArray rgba16f, jboolean forHdr, jboolean enabled, jlong revision) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    if (renderer == nullptr) return;
+    if (domainMin == nullptr || domainMax == nullptr || rgba16f == nullptr ||
+        env->GetArrayLength(domainMin) < 3 || env->GetArrayLength(domainMax) < 3) {
+        renderer->setColorLut(0, nullptr, nullptr, nullptr, 0, forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+        return;
+    }
+    float dMin[3] = {};
+    float dMax[3] = {};
+    env->GetFloatArrayRegion(domainMin, 0, 3, dMin);
+    env->GetFloatArrayRegion(domainMax, 0, 3, dMax);
+    if (env->ExceptionCheck()) {
+        renderer->setColorLut(0, nullptr, nullptr, nullptr, 0, forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+        return;
+    }
+    const jsize byteLen = env->GetArrayLength(rgba16f);
+    jbyte *bytes = env->GetByteArrayElements(rgba16f, nullptr);
+    if (bytes != nullptr) {
+        renderer->setColorLut(static_cast<uint32_t>(size), dMin, dMax,
+                              reinterpret_cast<const uint8_t *>(bytes), static_cast<size_t>(byteLen),
+                              forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+        env->ReleaseByteArrayElements(rgba16f, bytes, JNI_ABORT);
+    } else {
+        renderer->setColorLut(0, nullptr, nullptr, nullptr, 0, forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeSetColorLutEnabled(
+        JNIEnv *, jclass, jlong handle, jboolean enabled) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    if (renderer != nullptr) renderer->setColorLutEnabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeClearColorLut(
+        JNIEnv *, jclass, jlong handle, jlong revision) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    if (renderer != nullptr) renderer->clearColorLut(revision);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeColorLutStatusPacked(JNIEnv *, jclass, jlong handle) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    return renderer != nullptr ? static_cast<jlong>(renderer->colorLutStatusPacked()) : 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeColorLutStatusRevision(JNIEnv *, jclass, jlong handle) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    return renderer != nullptr ? renderer->colorLutStatusRevision() : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeColorLutStatusState(JNIEnv *, jclass, jlong handle) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    return renderer != nullptr ? renderer->colorLutStatusState() : Renderer::kLutStatusNone;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeIsColorLutActive(JNIEnv *, jclass, jlong handle) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    return renderer != nullptr && renderer->colorLutActive() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeDrain(JNIEnv *, jclass, jlong handle) {
     auto *renderer = reinterpret_cast<Renderer *>(handle);
     if (renderer != nullptr) renderer->drain();

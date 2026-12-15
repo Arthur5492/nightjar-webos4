@@ -12,11 +12,13 @@ use super::gpu_planes::{Lease, Planes};
 use super::pyrowave_sdk::FenceWatchdog;
 
 mod filter;
+mod lut;
 mod packed;
 mod resources;
 mod surface_cache;
 
 pub use filter::Filter;
+pub use lut::LutPass;
 pub use packed::Packed;
 pub use resources::BackBuffer;
 pub(crate) use resources::{hand_back, surface_parameters, surface_view};

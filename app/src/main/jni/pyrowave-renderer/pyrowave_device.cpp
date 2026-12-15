@@ -457,54 +457,68 @@ void Renderer::destroy() {
         rp_present_clock_free(presentClock);
         presentClock = nullptr;
     }
+    bool deviceIdle = true;
     if (device != VK_NULL_HANDLE) {
-        vk.DeviceWaitIdle(device);
+        const VkResult idle = vk.DeviceWaitIdle(device);
+        deviceIdle = (idle == VK_SUCCESS || idle == VK_ERROR_DEVICE_LOST);
+        if (!deviceIdle) {
+            LOGE("PyroWave vkDeviceWaitIdle failed (%d); leaking device to protect in-flight GPU work", idle);
+        }
     }
     // PyroWave objects before the VkDevice they borrow.
-    if (decoder != nullptr) {
+    if (deviceIdle && decoder != nullptr) {
         pyrowave_decoder_destroy(decoder);
         decoder = nullptr;
     }
-    if (pyroDevice != nullptr) {
+    if (deviceIdle && pyroDevice != nullptr) {
         pyrowave_device_destroy(pyroDevice);
         pyroDevice = nullptr;
     }
     if (device != VK_NULL_HANDLE) {
-        destroySwapchainResources();
-        // A fence with an acquire's signal on the way must not be destroyed.
-        if (acquireFence != VK_NULL_HANDLE && swapchain != VK_NULL_HANDLE &&
-            !imageHold.release([this] { return settleAcquireFence(); })) {
-            LOGE("PyroWave acquire fence never signalled before teardown");
-        }
-        if (swapchain != VK_NULL_HANDLE) vk.DestroySwapchainKHR(device, swapchain, nullptr);
-        if (acquireFence != VK_NULL_HANDLE) vk.DestroyFence(device, acquireFence, nullptr);
-        if (startupFence != VK_NULL_HANDLE) vk.DestroyFence(device, startupFence, nullptr);
-        if (decodeTimeline != VK_NULL_HANDLE) vk.DestroySemaphore(device, decodeTimeline, nullptr);
-        if (decodeSemaphore != VK_NULL_HANDLE) vk.DestroySemaphore(device, decodeSemaphore, nullptr);
-        for (auto &slot : slots) {
-            if (slot.decodeFence != VK_NULL_HANDLE) vk.DestroyFence(device, slot.decodeFence, nullptr);
-        }
-        destroyWarpResources();
-        if (commandPool != VK_NULL_HANDLE) vk.DestroyCommandPool(device, commandPool, nullptr);
-        if (drawCommandPool != VK_NULL_HANDLE) vk.DestroyCommandPool(device, drawCommandPool, nullptr);
-        if (pipeline != VK_NULL_HANDLE) vk.DestroyPipeline(device, pipeline, nullptr);
-        if (upscalePipeline != VK_NULL_HANDLE) vk.DestroyPipeline(device, upscalePipeline, nullptr);
-        if (upscaleLayout != VK_NULL_HANDLE) vk.DestroyPipelineLayout(device, upscaleLayout, nullptr);
-        if (descriptorPool != VK_NULL_HANDLE) vk.DestroyDescriptorPool(device, descriptorPool, nullptr);
-        if (pipelineLayout != VK_NULL_HANDLE) vk.DestroyPipelineLayout(device, pipelineLayout, nullptr);
-        if (setLayout != VK_NULL_HANDLE) vk.DestroyDescriptorSetLayout(device, setLayout, nullptr);
-        if (sampler != VK_NULL_HANDLE) vk.DestroySampler(device, sampler, nullptr);
-        if (renderPass != VK_NULL_HANDLE) vk.DestroyRenderPass(device, renderPass, nullptr);
-        for (auto &slot : slots) {
-            if (slot.drawFence != VK_NULL_HANDLE) vk.DestroyFence(device, slot.drawFence, nullptr);
-            for (auto &plane : slot.planes) {
-                if (plane.view != VK_NULL_HANDLE) vk.DestroyImageView(device, plane.view, nullptr);
-                if (plane.image != VK_NULL_HANDLE) vk.DestroyImage(device, plane.image, nullptr);
-                if (plane.memory != VK_NULL_HANDLE) vk.FreeMemory(device, plane.memory, nullptr);
+        if (!deviceIdle) {
+            // Drain only any uploads whose fence has already signalled; leave device/instance
+            // untouched rather than freeing resources under unconfirmed GPU work.
+            destroyLutResources(false);
+            device = VK_NULL_HANDLE;
+            instance = VK_NULL_HANDLE;
+        } else {
+            destroySwapchainResources();
+            // A fence with an acquire's signal on the way must not be destroyed.
+            if (acquireFence != VK_NULL_HANDLE && swapchain != VK_NULL_HANDLE &&
+                !imageHold.release([this] { return settleAcquireFence(); })) {
+                LOGE("PyroWave acquire fence never signalled before teardown");
             }
+            if (swapchain != VK_NULL_HANDLE) vk.DestroySwapchainKHR(device, swapchain, nullptr);
+            if (acquireFence != VK_NULL_HANDLE) vk.DestroyFence(device, acquireFence, nullptr);
+            if (startupFence != VK_NULL_HANDLE) vk.DestroyFence(device, startupFence, nullptr);
+            if (decodeTimeline != VK_NULL_HANDLE) vk.DestroySemaphore(device, decodeTimeline, nullptr);
+            if (decodeSemaphore != VK_NULL_HANDLE) vk.DestroySemaphore(device, decodeSemaphore, nullptr);
+            for (auto &slot : slots) {
+                if (slot.decodeFence != VK_NULL_HANDLE) vk.DestroyFence(device, slot.decodeFence, nullptr);
+            }
+            destroyWarpResources();
+            destroyLutResources(true);
+            if (commandPool != VK_NULL_HANDLE) vk.DestroyCommandPool(device, commandPool, nullptr);
+            if (drawCommandPool != VK_NULL_HANDLE) vk.DestroyCommandPool(device, drawCommandPool, nullptr);
+            if (pipeline != VK_NULL_HANDLE) vk.DestroyPipeline(device, pipeline, nullptr);
+            if (upscalePipeline != VK_NULL_HANDLE) vk.DestroyPipeline(device, upscalePipeline, nullptr);
+            if (upscaleLayout != VK_NULL_HANDLE) vk.DestroyPipelineLayout(device, upscaleLayout, nullptr);
+            if (descriptorPool != VK_NULL_HANDLE) vk.DestroyDescriptorPool(device, descriptorPool, nullptr);
+            if (pipelineLayout != VK_NULL_HANDLE) vk.DestroyPipelineLayout(device, pipelineLayout, nullptr);
+            if (setLayout != VK_NULL_HANDLE) vk.DestroyDescriptorSetLayout(device, setLayout, nullptr);
+            if (sampler != VK_NULL_HANDLE) vk.DestroySampler(device, sampler, nullptr);
+            if (renderPass != VK_NULL_HANDLE) vk.DestroyRenderPass(device, renderPass, nullptr);
+            for (auto &slot : slots) {
+                if (slot.drawFence != VK_NULL_HANDLE) vk.DestroyFence(device, slot.drawFence, nullptr);
+                for (auto &plane : slot.planes) {
+                    if (plane.view != VK_NULL_HANDLE) vk.DestroyImageView(device, plane.view, nullptr);
+                    if (plane.image != VK_NULL_HANDLE) vk.DestroyImage(device, plane.image, nullptr);
+                    if (plane.memory != VK_NULL_HANDLE) vk.FreeMemory(device, plane.memory, nullptr);
+                }
+            }
+            vk.DestroyDevice(device, nullptr);
+            device = VK_NULL_HANDLE;
         }
-        vk.DestroyDevice(device, nullptr);
-        device = VK_NULL_HANDLE;
     }
     if (instance != VK_NULL_HANDLE) {
         if (surface != VK_NULL_HANDLE) vk.DestroySurfaceKHR(instance, surface, nullptr);

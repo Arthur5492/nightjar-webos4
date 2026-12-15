@@ -642,6 +642,62 @@ public final class PyroWaveDecoderRenderer {
         }
     }
 
+    static final int LUT_STATUS_NONE = 0;
+    static final int LUT_STATUS_UPLOADED = 1;
+    static final int LUT_STATUS_ACTIVE = 2;
+    static final int LUT_STATUS_FAILED = 3;
+
+    boolean setColorLut(int size, float[] domainMin, float[] domainMax, byte[] rgba16f,
+                        boolean forHdr, boolean enabled, long revision) {
+        synchronized (nativeLock) {
+            if (handle == 0) return false;
+            nativeSetColorLut(handle, size, domainMin, domainMax, rgba16f, forHdr, enabled, revision);
+            return true;
+        }
+    }
+
+    void setColorLutEnabled(boolean enabled) {
+        synchronized (nativeLock) {
+            if (handle != 0) nativeSetColorLutEnabled(handle, enabled);
+        }
+    }
+
+    boolean clearColorLut(long revision) {
+        synchronized (nativeLock) {
+            if (handle == 0) return false;
+            nativeClearColorLut(handle, revision);
+            return true;
+        }
+    }
+
+    /**
+     * Instant atomic packed {@code (revision << 2) | (state & 3)} status read (never blocks),
+     * or {@code -1L} if the native presenter handle is closed.
+     */
+    long getColorLutStatusPacked() {
+        synchronized (nativeLock) {
+            return handle != 0 ? nativeColorLutStatusPacked(handle) : -1L;
+        }
+    }
+
+    long getColorLutStatusRevision() {
+        synchronized (nativeLock) {
+            return handle != 0 ? nativeColorLutStatusRevision(handle) : 0;
+        }
+    }
+
+    int getColorLutStatusState() {
+        synchronized (nativeLock) {
+            return handle != 0 ? nativeColorLutStatusState(handle) : LUT_STATUS_NONE;
+        }
+    }
+
+    boolean isColorLutActive() {
+        synchronized (nativeLock) {
+            return handle != 0 && nativeIsColorLutActive(handle);
+        }
+    }
+
     void cleanup() {
         cleanup(null);
     }
@@ -731,6 +787,14 @@ public final class PyroWaveDecoderRenderer {
     private static native void nativeSetHdrMode(long handle, boolean enabled, byte[] metadata);
     private static native void nativeSetTransfer(long handle, boolean hlg);
     private static native boolean nativeSetFrameWarp(long handle, long api);
+    private static native void nativeSetColorLut(long handle, int size, float[] domainMin, float[] domainMax,
+                                                 byte[] rgba16f, boolean forHdr, boolean enabled, long revision);
+    private static native void nativeSetColorLutEnabled(long handle, boolean enabled);
+    private static native void nativeClearColorLut(long handle, long revision);
+    private static native long nativeColorLutStatusPacked(long handle);
+    private static native long nativeColorLutStatusRevision(long handle);
+    private static native int nativeColorLutStatusState(long handle);
+    private static native boolean nativeIsColorLutActive(long handle);
     private static native void nativeDrain(long handle);
     private static native void nativeDestroy(long handle);
 }

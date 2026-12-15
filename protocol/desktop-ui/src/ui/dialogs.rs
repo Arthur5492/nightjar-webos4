@@ -282,7 +282,9 @@ impl Launcher {
             keys_on_screen: self.wants_text_pad(),
         };
         let mut dialog = std::mem::replace(&mut self.dialog, Dialog::None);
-        if !matches!(dialog, Dialog::ConnectFailed { .. }) {
+        if matches!(dialog, Dialog::ColorLut) {
+            self.draw_color_lut_dialog(ctx, commands, &mut flow);
+        } else if !matches!(dialog, Dialog::ConnectFailed { .. }) {
             let _ = self.draw_host_dialog(ctx, view, commands, &mut dialog, &mut flow)
                 || self.draw_pair_dialog(ctx, view, commands, &mut dialog, &mut flow)
                 || self.draw_session_dialog(ctx, view, commands, &mut dialog, &mut flow);

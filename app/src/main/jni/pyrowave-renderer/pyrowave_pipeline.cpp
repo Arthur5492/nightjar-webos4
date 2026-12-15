@@ -17,6 +17,26 @@ const uint32_t *warpSgsrFragSpv(size_t *sizeBytes) {
     return sgsr_warp_frag_spv;
 }
 
+const uint32_t *lutPlanarCscFragSpv(size_t *sizeBytes) {
+    *sizeBytes = sizeof(planar_csc_lut_frag_spv);
+    return planar_csc_lut_frag_spv;
+}
+
+const uint32_t *lutSgsrFragSpv(size_t *sizeBytes) {
+    *sizeBytes = sizeof(sgsr_lut_frag_spv);
+    return sgsr_lut_frag_spv;
+}
+
+const uint32_t *warpLutPlanarCscFragSpv(size_t *sizeBytes) {
+    *sizeBytes = sizeof(planar_csc_warp_lut_frag_spv);
+    return planar_csc_warp_lut_frag_spv;
+}
+
+const uint32_t *warpLutSgsrFragSpv(size_t *sizeBytes) {
+    *sizeBytes = sizeof(sgsr_warp_lut_frag_spv);
+    return sgsr_warp_lut_frag_spv;
+}
+
 bool Renderer::createSwapchain(bool allowEmpty) {
     // An image taken ahead goes with the old swapchain; its fence must signal before the
     // new swapchain's first acquire uses it.

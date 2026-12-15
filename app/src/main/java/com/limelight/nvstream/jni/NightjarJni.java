@@ -533,9 +533,30 @@ public final class NightjarJni {
         return nativeHdrCalibrationCall(request);
     }
 
+    public static String colorLutCall(String request) {
+        ensureLibraryLoaded();
+        return nativeColorLutCall(request);
+    }
+
+    public static byte[] colorLutCompileCube(byte[] cubeBytes, String[] metaOut) {
+        ensureLibraryLoaded();
+        return nativeColorLutCompileCube(cubeBytes, metaOut);
+    }
+
+    public static byte[] colorLutDecodeNjlut(byte[] njlutBytes, float[] headerOut) {
+        ensureLibraryLoaded();
+        return nativeColorLutDecodeNjlut(njlutBytes, headerOut);
+    }
+
     private static native String nativeCapabilitiesCall(String request);
 
     private static native String nativeUriCall(String request);
 
     private static native String nativeHdrCalibrationCall(String request);
+
+    private static native String nativeColorLutCall(String request);
+
+    private static native byte[] nativeColorLutCompileCube(byte[] cubeBytes, String[] metaOut);
+
+    private static native byte[] nativeColorLutDecodeNjlut(byte[] njlutBytes, float[] headerOut);
 }

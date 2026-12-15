@@ -100,6 +100,14 @@ pub struct LaunchPlan {
     /// Per-display HDR calibration volume (`rlHdrMinMillinits`, `rlHdrPeakNits`, `rlHdrMaxFallNits`),
     /// sent when the host advertises `Feature::HdrCalibration` and used for `DisplayCaps` (0x5531).
     pub hdr_calibration: Option<nightjar_policy::hdr_calibration::HdrCalibrationVolume>,
+    /// Per-display 3D LUT calibration store (`color-luts.json`).
+    pub color_lut_store: nightjar_policy::color_lut::ColorLutStore,
+    /// Directory containing immutable `<file_id>.njlut` binary 3D LUT assets.
+    pub lut_assets_dir: std::path::PathBuf,
+    /// Active display matcher ID at launch time (`DisplayMatcher::id`).
+    pub display_id: String,
+    /// Active human-readable display name at launch time (`DisplayMatcher::name`).
+    pub display_name: String,
     /// The player set the bitrate in the stream menu: `settings` start at it with automatic
     /// bitrate off, and automatic quality does not turn automatic bitrate on for itself
     /// ([`Streaming::keep_manual_bitrate`]). Holds the settings' bitrate from before, which

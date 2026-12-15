@@ -528,6 +528,178 @@ impl VideoTexture {
         }
     }
 
+    /// True when `texture` (either the decoded NV12/P010 texture or AMF-enhanced NV12/P010 output)
+    /// can be materialized into a pooled LUT RGB intermediate via `Direct::draw_warped`, preserving
+    /// 10-bit SDR decoding, HDR10+ dynamic peaks, measured histogram peaks, and Frame Warp.
+    #[cfg(windows)]
+    pub fn can_direct_materialize(&self, texture: *mut SDL_Texture) -> bool {
+        if self.direct_failed
+            || self.direct_planes.is_some()
+            || texture.is_null()
+            || !super::super::direct::enabled()
+            || self.picture().is_none()
+        {
+            return false;
+        }
+        if texture != self.texture {
+            // SAFETY: Live SDL texture owned by this stream's renderer.
+            let format = unsafe { (*texture).format };
+            if format != self.format {
+                return false;
+            }
+            // SAFETY: Live SDL texture owned by this stream's renderer.
+            let raw = unsafe {
+                SDL_GetPointerProperty(
+                    SDL_GetTextureProperties(texture),
+                    SDL_PROP_TEXTURE_D3D11_TEXTURE_POINTER,
+                    std::ptr::null_mut(),
+                )
+            };
+            return !raw.is_null();
+        }
+        true
+    }
+
+    /// Materializes `texture` (decoded NV12/P010 or AMF-enhanced NV12/P010) into the pooled RGB
+    /// intermediate `target_texture` using `Direct::draw_warped` (preserving 10-bit SDR decoding,
+    /// HDR10+ / measured-peak tone mapping, decoder fence/context sync, and Frame Warp).
+    #[cfg(windows)]
+    pub fn materialize_direct_for_lut(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        texture: *mut SDL_Texture,
+        target_texture: *mut SDL_Texture,
+        target_linear: bool,
+        target_headroom: f32,
+    ) -> bool {
+        if self.direct_failed
+            || self.direct_planes.is_some()
+            || texture.is_null()
+            || target_texture.is_null()
+            || !super::super::direct::enabled()
+        {
+            return false;
+        }
+        let Some(mut picture) = self.picture() else {
+            return false;
+        };
+        if texture != self.texture {
+            // AMF's HQ Scaler output: the same picture as NV12 or P010 at the output size.
+            // SAFETY: A live texture of this renderer.
+            let (format, w, h) = unsafe { ((*texture).format, (*texture).w, (*texture).h) };
+            if format != self.format {
+                return false;
+            }
+            // SAFETY: A live texture of this renderer.
+            picture.texture = unsafe {
+                SDL_GetPointerProperty(
+                    SDL_GetTextureProperties(texture),
+                    SDL_PROP_TEXTURE_D3D11_TEXTURE_POINTER,
+                    std::ptr::null_mut(),
+                )
+            };
+            if picture.texture.is_null() {
+                return false;
+            }
+            picture.slice = 0;
+            picture.size = (w as u32, h as u32);
+        }
+        // SAFETY: `target_texture` is a live pooled SDL_Texture on `renderer`.
+        let (target_w, target_h, raw_target) = unsafe {
+            (
+                (*target_texture).w,
+                (*target_texture).h,
+                SDL_GetPointerProperty(
+                    SDL_GetTextureProperties(target_texture),
+                    SDL_PROP_TEXTURE_D3D11_TEXTURE_POINTER,
+                    std::ptr::null_mut(),
+                ),
+            )
+        };
+        if target_w <= 0 || target_h <= 0 || raw_target.is_null() {
+            return false;
+        }
+        let raw_device = crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
+        if raw_device.is_null() {
+            return false;
+        }
+        let metadata = self.hdr_metadata.filter(|_| self.hdr_mode == Some(true));
+        let white_nits = 80.0 * self.white_level;
+        let tone = super::super::direct::Tone {
+            white_nits,
+            dolby_vision: self.dolby_vision,
+            hdr10_plus: self.hdr10_plus,
+            static_peak: hdr_properties(true, self.white_level, metadata)
+                .headroom
+                .map(|headroom| headroom * white_nits),
+        };
+        let output = super::super::direct::Output {
+            linear: target_linear,
+            // Intermediate RGB targets store 1.0 == white_nits; SDL applies SDR white point on present.
+            color_scale: 1.0,
+            headroom: target_headroom.max(1.0),
+        };
+        let viewport = [0.0, 0.0, target_w as f32, target_h as f32];
+        let drawn = direct_pass(&mut self.direct, renderer).and_then(|pass| {
+            let held = &self.held;
+            let bridge_id = held.as_ref().and_then(media::Frame::d3d11_bridge_id);
+            pass.sync_decoder_generation(super::super::pipeline::decoder_generation(), bridge_id);
+            if let Some(frame) = held
+                && frame
+                    .d3d11_surface()
+                    .is_some_and(|s| s.texture == picture.texture)
+            {
+                frame.wait_d3d11_ready()?;
+            }
+            // SAFETY: `renderer`, `raw_device`, and `raw_target` are live D3D11 objects on this thread.
+            unsafe {
+                use windows::core::Interface;
+                if !SDL_FlushRenderer(renderer) {
+                    return Err(format!("SDL_FlushRenderer: {}", crate::sdl::error()));
+                }
+                let device = windows::Win32::Graphics::Direct3D11::ID3D11Device::from_raw_borrowed(
+                    &raw_device,
+                )
+                .ok_or_else(|| "no D3D11 device".to_owned())?;
+                let tex = windows::Win32::Graphics::Direct3D11::ID3D11Texture2D::from_raw_borrowed(
+                    &raw_target,
+                )
+                .ok_or_else(|| "no D3D11 intermediate texture".to_owned())?;
+                let mut rtv = None;
+                device
+                    .CreateRenderTargetView(tex, None, Some(&mut rtv))
+                    .map_err(|e| format!("intermediate RTV: {e}"))?;
+                let rtv = rtv.ok_or_else(|| "no intermediate RTV".to_owned())?;
+                pass.draw_warped(
+                    &rtv,
+                    viewport,
+                    &picture,
+                    output,
+                    tone,
+                    &self.warp,
+                    |submit| lock_for(held, picture.texture, submit),
+                )
+            }
+        });
+        if let Some((_, pass)) = self.direct.as_mut()
+            && let Some(text) = pass.take_histogram_failure_notice()
+        {
+            self.histogram_failed = Some(text);
+        }
+        match drawn {
+            Ok(()) => true,
+            Err(error) => {
+                // Keep `self.direct` intact when LUT intermediate materialization fails so the
+                // immediate `draw_direct_fallback` path still retains accurate 10-bit SDR decoding
+                // and HDR direct tone mapping.
+                eprintln!(
+                    "nightjar: materializing direct picture for 3D LUT failed: {error}; falling back"
+                );
+                false
+            }
+        }
+    }
+
     /// The HDR histogram notice drained from the direct pass, taken once.
     #[cfg(windows)]
     pub fn take_histogram_failed(&mut self) -> Option<String> {

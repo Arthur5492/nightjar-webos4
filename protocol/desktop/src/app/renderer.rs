@@ -404,11 +404,29 @@ impl App {
         // may need the GPU renderer, as at start.
         // A stream on video planes (KMS) shows HDR and 10-bit pictures on the plane, not the renderer.
         let planes = kms_planned(settings, self.renderer);
-        let need = if planes { None } else { settings.gpu_need() }.or_else(|| {
-            (!gpu && !state.vulkan_video && vulkan_video && state.choice == config::Renderer::Auto && gpu_for_vulkan_video(vulkan_video, vulkan_choice))
+        let display_hdr = settings.hdr
+            && handheld::hdr_display(handheld::gamescope(), sdl::display_hdr_for(self.window));
+        let has_lut = !kms::active()
+            && stream::lut::display_needs_gpu_for_lut(
+                &self.launcher.color_lut_store,
+                &self.store.color_luts_dir(),
+                &self.launcher.current_display_id,
+                settings.hdr,
+                display_hdr,
+            );
+        let need = if planes { None } else { settings.gpu_need() }
+            .or_else(|| {
+                (!gpu
+                    && !state.vulkan_video
+                    && vulkan_video
+                    && state.choice == config::Renderer::Auto
+                    && gpu_for_vulkan_video(vulkan_video, vulkan_choice))
                 .then_some("Vulkan video")
-        });
-        let display_hdr = settings.hdr && handheld::hdr_display(handheld::gamescope(), sdl::display_hdr_for(self.window));
+            })
+            .or_else(|| {
+                (!gpu && state.choice == config::Renderer::Auto && has_lut)
+                    .then_some("color LUT")
+            });
         // A stream that still stops on the old device: wait for it before a switch this stream
         // needs, and refuse the start when it does not end in time instead of skipping the switch
         // silently. A switch the stream does not need waits for nothing.
@@ -621,10 +639,19 @@ impl App {
         {
             return;
         }
+        let has_lut = settings.upscaling != config::Upscaling::MetalFx
+            && stream::lut::display_needs_gpu_for_lut(
+                &self.launcher.color_lut_store,
+                &self.store.color_luts_dir(),
+                &self.launcher.current_display_id,
+                settings.hdr,
+                settings.hdr,
+            );
         let shaders = settings.codec.is_pyrowave()
             || settings.prefer_yuv444 || settings.upscaling.is_shader() || settings.upscaling == config::Upscaling::Ai
             || (settings.decoder == DecoderPreference::Software && (settings.hdr || settings.sdr_10bit))
-            || (settings.hdr && stream::hlg_requested());
+            || (settings.hdr && stream::hlg_requested())
+            || has_lut;
         let wanted = (sdl::renderer_name(self.renderer) == "gpu") != shaders
             || sdl::swapchain_takes_hdr(self.renderer) != settings.hdr;
         if wanted {
@@ -1395,6 +1422,10 @@ mod device_loss_tests {
             confirm_replace: false,
             display_luminance: None,
             hdr_calibration: None,
+            color_lut_store: Default::default(),
+            lut_assets_dir: std::path::PathBuf::new(),
+            display_id: String::new(),
+            display_name: String::new(),
             bitrate_before_manual: None,
             resume_bitrate_kbps: None,
             resume_quality: None,

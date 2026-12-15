@@ -224,6 +224,8 @@ pub(super) struct SectionsCtx<'a, 'h> {
     pub(super) open_page: Option<Screen>,
     pub(super) open_hdr_calibration: bool,
     pub(super) hdr_calibration_summary: String,
+    pub(super) open_color_lut: bool,
+    pub(super) color_lut_summary: String,
     pub(super) probe_device: usize,
     pub(super) gpu_mode: bool,
     pub(super) ten_bit: bool,
@@ -707,6 +709,7 @@ impl Launcher {
         let mut restart = false;
         let mut open_page: Option<Screen> = None;
         let open_hdr_cal;
+        let open_color_lut;
         {
             if searching {
                 ui.label(RichText::new(trf("Results for “{}”", &[&self.settings_view.query.trim()])).font(semibold(text::SECTION)).color(PAPER));
@@ -763,6 +766,11 @@ impl Launcher {
                     &self.hdr_calibration_store,
                     &self.current_display_id,
                 ),
+                open_color_lut: false,
+                color_lut_summary: color_lut::summary_for_display(
+                    &self.color_lut_store,
+                    &self.current_display_id,
+                ),
                 probe_device,
                 gpu_mode,
                 ten_bit,
@@ -789,6 +797,7 @@ impl Launcher {
             restart = ctx.restart;
             open_page = ctx.open_page;
             open_hdr_cal = ctx.open_hdr_calibration;
+            open_color_lut = ctx.open_color_lut;
             self.hdr_display = ctx.hdr_display;
             self.settings_view.hdr_probed = ctx.hdr_probed;
             rows.finish(ui);
@@ -862,6 +871,12 @@ impl Launcher {
         if open_hdr_cal {
             commands.push(Command::SaveSettings);
             self.open_hdr_calibration();
+        }
+        if open_color_lut {
+            commands.push(Command::SaveSettings);
+            self.color_lut_error = None;
+            self.dialog = Dialog::ColorLut;
+            self.focus_dialog = true;
         }
     }
 

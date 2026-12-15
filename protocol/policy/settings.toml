@@ -2216,6 +2216,14 @@ scope = "global"
 advice = "Opens an interactive 3-step HDR display calibration tool (minimum luminance / black floor, 10% window peak brightness, and full-frame sustained luminance). Saves the measured luminance volume per display and sends it to hosts that advertise `HdrCalibrationVersion` (Rubylight 7.4+) to configure virtual display HDR metadata and tone mapping."
 
 [[android_setting]]
+key = "color_lut"
+category = "category_basic_settings"
+tier = "more"
+kind = "action"
+scope = "global"
+advice = "Imports per-display Adobe .cube 3D LUT files (up to 65×65×65) with separate SDR and HDR10 slots for client-side color calibration. Applied once at the display output stage after upscaling, tone mapping, and Frame Warp without modifying overlays; Dolby Vision and HLG bypass automatically."
+
+[[android_setting]]
 key = "checkbox_hdr_max_brightness"
 category = "category_basic_settings"
 tier = "more"

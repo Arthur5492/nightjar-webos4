@@ -453,6 +453,176 @@ impl Store {
         self.write(&self.dir.join("hdr-calibration.json"), calibrations)
     }
 
+    /// Directory holding immutable binary `<file_id>.njlut` 3D LUT assets alongside
+    /// `color-luts.json` in Nightjar's config directory.
+    pub fn color_luts_dir(&self) -> PathBuf {
+        self.dir.join("color-luts")
+    }
+
+    /// Returns the validated asset path `<config_dir>/color-luts/<file_id>.njlut`, or `None` if
+    /// `file_id` is not a canonical 32-character lowercase hex identifier.
+    pub fn color_lut_asset_path(&self, file_id: &str) -> Option<PathBuf> {
+        color_lut_asset_path_in_dir(&self.color_luts_dir(), file_id)
+    }
+
+    /// True when `file_id` is canonical and its immutable `.njlut` asset exists on disk.
+    pub fn color_lut_asset_exists(&self, file_id: &str) -> bool {
+        self.color_lut_asset_path(file_id).is_some_and(|path| path.is_file())
+    }
+
+    /// Loads `color-luts.json` from the config directory. Unreadable files are left untouched so
+    /// defaults never overwrite user data.
+    pub fn color_luts(&self) -> nightjar_policy::color_lut::ColorLutStore {
+        let path = self.dir.join("color-luts.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return nightjar_policy::color_lut::ColorLutStore::default();
+            }
+            Err(e) => {
+                eprintln!(
+                    "nightjar: cannot read {} ({e}); it is left as it is",
+                    path.display()
+                );
+                self.leave_as_it_is(&path);
+                return nightjar_policy::color_lut::ColorLutStore::default();
+            }
+        };
+        match nightjar_policy::color_lut::ColorLutStore::from_json(&text) {
+            Some(store) => store,
+            None => {
+                eprintln!(
+                    "nightjar: ignoring unreadable {}; it is left as it is",
+                    path.display()
+                );
+                self.leave_as_it_is(&path);
+                nightjar_policy::color_lut::ColorLutStore::default()
+            }
+        }
+    }
+
+    /// Atomically saves `color-luts.json` and garbage-collects unreferenced `.njlut` files in
+    /// `color-luts/` after the index write succeeds.
+    pub fn save_color_luts(
+        &self,
+        luts: &nightjar_policy::color_lut::ColorLutStore,
+    ) -> std::io::Result<()> {
+        if self.read_only {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "config store is read-only",
+            ));
+        }
+        self.write(&self.dir.join("color-luts.json"), luts)?;
+        self.gc_color_lut_assets(luts);
+        Ok(())
+    }
+
+    /// Atomically writes `<config_dir>/color-luts/<file_id>.njlut` (`temp + sync_all + rename`).
+    pub fn write_color_lut_asset(
+        &self,
+        file_id: &str,
+        parsed: &nightjar_policy::color_lut::ParsedLut,
+    ) -> std::io::Result<PathBuf> {
+        if self.read_only {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "config store is read-only",
+            ));
+        }
+        let Some(path) = self.color_lut_asset_path(file_id) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid 3D LUT asset identifier",
+            ));
+        };
+        std::fs::create_dir_all(self.color_luts_dir())?;
+        let bytes = parsed.to_njlut_bytes();
+        write_private(&path, &bytes)?;
+        Ok(path)
+    }
+
+    /// Loads and validates an immutable `<file_id>.njlut` asset from this store.
+    pub fn load_color_lut_asset(
+        &self,
+        file_id: &str,
+    ) -> Result<nightjar_policy::color_lut::ParsedLut, String> {
+        load_color_lut_asset_from_dir(&self.color_luts_dir(), file_id)
+    }
+
+    /// Removes any `.njlut` files inside `color-luts/` that are no longer referenced by `luts`.
+    pub fn gc_color_lut_assets(&self, luts: &nightjar_policy::color_lut::ColorLutStore) {
+        if self.read_only {
+            return;
+        }
+        let dir = self.color_luts_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let referenced: std::collections::HashSet<&str> =
+            luts.referenced_file_ids().into_iter().collect();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("njlut") {
+                continue;
+            }
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if nightjar_policy::color_lut::is_valid_file_id(stem) && !referenced.contains(stem) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// Imports an Adobe `.cube` file (enforcing the 16 MiB cap before full allocation), writes its
+    /// immutable `.njlut` asset atomically before updating `color-luts.json`, preserves any
+    /// previous slot on failure, and garbage-collects obsolete `.njlut` files on success.
+    pub fn import_color_lut(
+        &self,
+        display_id: &str,
+        display_name: &str,
+        kind: nightjar_policy::color_lut::LutKind,
+        cube_path: &Path,
+        store: &mut nightjar_policy::color_lut::ColorLutStore,
+    ) -> Result<nightjar_policy::color_lut::LutSlot, String> {
+        if self.read_only {
+            return Err("Settings are read-only in this window.".to_owned());
+        }
+        let parsed = import_cube_file(cube_path)?;
+        let file_id = new_color_lut_file_id(&parsed);
+        let fallback_name = cube_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let raw_label = parsed
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(fallback_name.as_str());
+        let slot = nightjar_policy::color_lut::LutSlot::new(
+            file_id.clone(),
+            raw_label,
+            parsed.size,
+            true,
+        )
+        .ok_or_else(|| "Invalid 3D LUT metadata.".to_owned())?;
+
+        let asset_path = self
+            .write_color_lut_asset(&file_id, &parsed)
+            .map_err(|e| format!("Could not save 3D LUT asset: {e}"))?;
+
+        let mut next = store.clone();
+        if !next.set_slot(display_id, display_name, kind, slot.clone()) {
+            let _ = std::fs::remove_file(&asset_path);
+            return Err("Could not match the active display.".to_owned());
+        }
+        if let Err(e) = self.save_color_luts(&next) {
+            let _ = std::fs::remove_file(&asset_path);
+            return Err(format!("Could not save 3D LUT settings: {e}"));
+        }
+        *store = next;
+        Ok(slot)
+    }
+
     pub fn controller_mappings(&self) -> BTreeMap<String, crate::gamepad_types::Mapping> {
         let mut mappings: BTreeMap<String, crate::gamepad_types::Mapping> =
             self.read_or_keep_readable("controllers.json", keep_readable_controller_mappings);
@@ -848,6 +1018,101 @@ fn host_path_segment(host: &str) -> String {
     host_key(host).unwrap_or_else(|| "h-empty".to_owned())
 }
 
+/// Validates `file_id` (`[0-9a-f]{32}`) and resolves `<dir>/<file_id>.njlut`.
+pub fn color_lut_asset_path_in_dir(dir: &Path, file_id: &str) -> Option<PathBuf> {
+    if !nightjar_policy::color_lut::is_valid_file_id(file_id) {
+        return None;
+    }
+    Some(dir.join(format!("{file_id}.njlut")))
+}
+
+/// Reads and validates an Adobe `.cube` file from disk, enforcing [`MAX_CUBE_BYTES`] (16 MiB)
+/// before full allocation.
+pub fn import_cube_file(path: &Path) -> Result<nightjar_policy::color_lut::ParsedLut, String> {
+    use std::io::Read as _;
+    let max = nightjar_policy::color_lut::MAX_CUBE_BYTES;
+    let file = std::fs::File::open(path).map_err(|e| format!("Could not open LUT file: {e}"))?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max as u64
+    {
+        return Err(
+            nightjar_policy::color_lut::CubeError::FileTooLarge {
+                bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                max,
+            }
+            .to_string(),
+        );
+    }
+    let mut bytes = Vec::new();
+    file.take((max + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read LUT file: {e}"))?;
+    if bytes.len() > max {
+        return Err(
+            nightjar_policy::color_lut::CubeError::FileTooLarge {
+                bytes: bytes.len(),
+                max,
+            }
+            .to_string(),
+        );
+    }
+    nightjar_policy::color_lut::parse_cube_bytes(&bytes).map_err(|e| e.to_string())
+}
+
+/// Loads and validates an immutable `<file_id>.njlut` binary asset from `dir`.
+pub fn load_color_lut_asset_from_dir(
+    dir: &Path,
+    file_id: &str,
+) -> Result<nightjar_policy::color_lut::ParsedLut, String> {
+    use std::io::Read as _;
+    let Some(path) = color_lut_asset_path_in_dir(dir, file_id) else {
+        return Err("Invalid 3D LUT asset identifier.".to_owned());
+    };
+    let max_asset = nightjar_policy::color_lut::NJLUT_HEADER_BYTES
+        + nightjar_policy::color_lut::rgba16f_payload_len(
+            nightjar_policy::color_lut::MAX_LUT_SIZE,
+        )
+        .unwrap_or(0);
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("Missing or unreadable 3D LUT file: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take((max_asset + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read 3D LUT file: {e}"))?;
+    if bytes.len() > max_asset {
+        return Err("3D LUT asset exceeds maximum valid size.".to_owned());
+    }
+    nightjar_policy::color_lut::ParsedLut::from_njlut_bytes(&bytes).map_err(|e| e.to_string())
+}
+
+fn new_color_lut_file_id(parsed: &nightjar_policy::color_lut::ParsedLut) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let crc = nightjar_policy::color_lut::crc32_ieee(&parsed.size.to_le_bytes(), &parsed.rgba16f);
+
+    let mut hi: u64 = 0xcbf2_9ce4_8422_2325 ^ (nanos as u64) ^ pid.rotate_left(17);
+    let mut lo: u64 = 0xaf63_dc4c_8601_ec8c ^ ((nanos >> 64) as u64) ^ seq.rotate_left(29);
+    for &word in &[u64::from(crc), u64::from(parsed.size), seq, pid] {
+        hi = (hi ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+        lo = (lo ^ word.rotate_left(23)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for chunk in parsed.rgba16f.chunks(64).take(128) {
+        for &b in chunk {
+            hi = (hi ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            lo = (lo ^ u64::from(b).rotate_left(7)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{hi:016x}{lo:016x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,6 +1146,122 @@ mod tests {
         // Non-object root becomes empty instead of panicking.
         std::fs::write(dir.join("controllers.json"), "[1, 2, 3]").unwrap();
         assert!(store.controller_mappings().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn identity_cube_2() -> String {
+        let mut s = String::from("TITLE \"Test Identity\"\nLUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    s.push_str(&format!("{r}.0 {g}.0 {b}.0\n"));
+                }
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn color_lut_import_atomic_save_reload_gc_and_errors() {
+        use nightjar_policy::color_lut::{LutKind, MAX_CUBE_BYTES};
+
+        let dir = std::env::temp_dir().join(format!(
+            "nightjar-color-lut-store-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::at(dir.clone()).unwrap();
+        let mut luts = store.color_luts();
+        assert!(luts.displays.is_empty());
+
+        // Write a valid .cube file and import into SDR slot.
+        let cube1 = dir.join("cal1.cube");
+        std::fs::write(&cube1, identity_cube_2()).unwrap();
+        let slot1 = store
+            .import_color_lut("monitor-a", "Monitor A", LutKind::Sdr, &cube1, &mut luts)
+            .expect("valid cube import succeeds");
+        assert_eq!(slot1.size, 2);
+        assert_eq!(slot1.label, "Test Identity");
+        assert!(slot1.enabled);
+        assert!(store.color_lut_asset_exists(&slot1.file_id));
+
+        // Reload index and binary asset from disk.
+        let reloaded = store.color_luts();
+        assert_eq!(reloaded, luts);
+        let loaded_lut = store
+            .load_color_lut_asset(&slot1.file_id)
+            .expect("njlut round-trips");
+        assert_eq!(loaded_lut.size, 2);
+
+        // Replace SDR slot: new file_id created and previous unreferenced .njlut is GC'd,
+        // while an unrelated manually placed `backup.njlut` (non-canonical stem) is preserved.
+        let manual_backup = store.color_luts_dir().join("backup.njlut");
+        std::fs::write(&manual_backup, b"manual backup").unwrap();
+        let cube2 = dir.join("cal2.cube");
+        std::fs::write(&cube2, identity_cube_2().replace("Test Identity", "Second Cal")).unwrap();
+        let slot2 = store
+            .import_color_lut("monitor-a", "Monitor A", LutKind::Sdr, &cube2, &mut luts)
+            .expect("replacement cube import succeeds");
+        assert_ne!(slot1.file_id, slot2.file_id);
+        assert!(store.color_lut_asset_exists(&slot2.file_id));
+        assert!(
+            !store.color_lut_asset_exists(&slot1.file_id),
+            "replaced unreferenced .njlut must be garbage-collected"
+        );
+        assert!(
+            manual_backup.is_file(),
+            "non-canonical backup.njlut must not be removed by GC"
+        );
+
+        // Read-only store refuses save_color_luts consistently with write_color_lut_asset.
+        let ro_store = Store::at(dir.clone()).unwrap().read_only();
+        assert_eq!(
+            ro_store.save_color_luts(&luts).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        // Failed import (1D LUT) preserves existing slot and leaves no orphan asset.
+        let bad_cube = dir.join("bad1d.cube");
+        std::fs::write(&bad_cube, "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").unwrap();
+        let err = store
+            .import_color_lut("monitor-a", "Monitor A", LutKind::Sdr, &bad_cube, &mut luts)
+            .unwrap_err();
+        assert!(err.contains("1D"), "unexpected error: {err}");
+        assert_eq!(
+            luts.get_exact("monitor-a").unwrap().sdr.as_ref().unwrap().file_id,
+            slot2.file_id
+        );
+        assert!(store.color_lut_asset_exists(&slot2.file_id));
+
+        // Oversized (> 16 MiB) .cube is rejected before full allocation.
+        let huge = dir.join("huge.cube");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len((MAX_CUBE_BYTES + 1) as u64).unwrap();
+        let err = import_cube_file(&huge).unwrap_err();
+        assert!(err.contains("16 MiB"), "unexpected error: {err}");
+
+        // Path traversal / non-canonical file_id rejected on both read and write.
+        assert!(store.color_lut_asset_path("../evil").is_none());
+        assert!(store.load_color_lut_asset("../evil").is_err());
+        assert!(store.write_color_lut_asset("../evil", &loaded_lut).is_err());
+
+        // Corrupt .njlut payload fails CRC validation cleanly.
+        let asset_path = store.color_lut_asset_path(&slot2.file_id).unwrap();
+        let mut bytes = std::fs::read(&asset_path).unwrap();
+        bytes[42] ^= 0xFF;
+        std::fs::write(&asset_path, bytes).unwrap();
+        assert!(store.load_color_lut_asset(&slot2.file_id).is_err());
+
+        // Corrupt color-luts.json is left untouched (`leave_as_it_is`) rather than clobbered.
+        let store_corrupt = Store::at(dir.clone()).unwrap();
+        std::fs::write(dir.join("color-luts.json"), "{ not json").unwrap();
+        assert!(store_corrupt.color_luts().displays.is_empty());
+        assert!(store_corrupt.save_color_luts(&luts).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("color-luts.json")).unwrap(),
+            "{ not json"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

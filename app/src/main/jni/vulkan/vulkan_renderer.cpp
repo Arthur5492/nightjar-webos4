@@ -82,6 +82,16 @@ const uint32_t* warpFragShaderCode(size_t* sizeBytes) {
     return kVideoWarpFragSpv;
 }
 
+const uint32_t* lutFragShaderCode(size_t* sizeBytes) {
+    *sizeBytes = sizeof(kVideoLutFragSpv);
+    return kVideoLutFragSpv;
+}
+
+const uint32_t* warpLutFragShaderCode(size_t* sizeBytes) {
+    *sizeBytes = sizeof(kVideoWarpLutFragSpv);
+    return kVideoWarpLutFragSpv;
+}
+
 bool VulkanRenderer::ConversionKey::operator==(const ConversionKey& other) const {
     return externalFormat == other.externalFormat && format == other.format && ycbcr == other.ycbcr &&
            model == other.model && range == other.range &&

@@ -304,11 +304,14 @@ void Renderer::presentLoop() {
     // Like a game's render thread: frames must reach the compositor on time.
     setpriority(PRIO_PROCESS, 0, -8);
     while (true) {
-        int index;
+        int index = -1;
         int64_t redrawVsyncNs = 0;
+        bool lutPendingOnly = false;
         {
             std::unique_lock<std::mutex> lock(slotMutex);
-            const auto woken = [this] { return stopPresenter || failed || schedule.ready() >= 0; };
+            const auto woken = [this] {
+                return stopPresenter || failed || schedule.ready() >= 0 || pendingLut.hasUpdate;
+            };
             if (schedule.held() >= 0 && warpRedraws() && warpWantsVsync()) {
                 // Frame Warp: until a new picture, the one on screen may be drawn again at
                 // the next vsync (redrawSlot())
@@ -328,8 +331,18 @@ void Renderer::presentLoop() {
                 slotReady.wait(lock, woken);
             }
             if (stopPresenter || failed) return;
-            index = redrawVsyncNs != 0 ? schedule.beginRedraw() : schedule.beginPresent();
-            if (index < 0) continue;
+            if (redrawVsyncNs != 0) {
+                index = schedule.beginRedraw();
+            } else if (schedule.ready() >= 0) {
+                index = schedule.beginPresent();
+            } else if (pendingLut.hasUpdate) {
+                lutPendingOnly = true;
+            }
+            if (index < 0 && !lutPendingOnly) continue;
+        }
+        if (lutPendingOnly) {
+            applyPendingLut();
+            continue;
         }
         const bool ok = redrawVsyncNs != 0 ? redrawSlot(index, redrawVsyncNs) : presentSlot(index);
         {
@@ -351,6 +364,7 @@ void Renderer::presentLoop() {
 // Runs on the present thread, which owns the swapchain.
 bool Renderer::presentSlot(int index) {
     if (!applyPendingHdr()) return false;
+    applyPendingLut();
     if (surfaceEmpty) {
         if (surfaceSizeChanged(nowUs()) && !recreateSwapchain()) {
             dropSlot(index);
@@ -563,24 +577,50 @@ bool Renderer::recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *wa
     VkRect2D scissor = {{0, 0}, swapchainExtent};
     vk.CmdSetViewport(cmd, 0, 1, &viewport);
     vk.CmdSetScissor(cmd, 0, 1, &scissor);
+    bool useLut = false;
+    if (lutActive()) {
+        if (ensureLutPipelines(warp != nullptr, upscale)) {
+            useLut = true;
+            if (colorLutStatusState() != kLutStatusActive) {
+                publishLutStatus(lutRevision, kLutStatusActive);
+            }
+        } else {
+            lutUploaded = false;
+            lutEnabled = false;
+            publishLutStatus(lutRevision, kLutStatusFailed);
+        }
+    }
+    colorLutActiveAtomic.store(useLut, std::memory_order_relaxed);
+    VkPipelineLayout activeLayout = VK_NULL_HANDLE;
     if (upscale) {
         const PyroWaveSgsrParams params = {{1.0f / float(width), 1.0f / float(height), float(width), float(height)},
                                           edgeSharpness, fullRange, rotationQuarterTurns};
-        const VkPipelineLayout layout = warp == nullptr ? upscaleLayout : warpUpscaleLayout;
-        vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, warp == nullptr ? upscalePipeline : warpUpscalePipeline);
-        vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+        activeLayout = useLut ? (warp == nullptr ? lutUpscaleLayout : warpLutUpscaleLayout)
+                              : (warp == nullptr ? upscaleLayout : warpUpscaleLayout);
+        const VkPipeline activePipe = useLut ? (warp == nullptr ? lutUpscalePipeline : warpLutUpscalePipeline)
+                                             : (warp == nullptr ? upscalePipeline : warpUpscalePipeline);
+        vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipe);
+        vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, 0, 1,
                                  &slot.descriptorSet, 0, nullptr);
-        vk.CmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(params), &params);
+        vk.CmdPushConstants(cmd, activeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(params), &params);
     } else {
-        const VkPipelineLayout layout = warp == nullptr ? pipelineLayout : warpLayout;
-        vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, warp == nullptr ? pipeline : warpPipeline);
-        vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+        activeLayout = useLut ? (warp == nullptr ? lutLayout : warpLutLayout)
+                              : (warp == nullptr ? pipelineLayout : warpLayout);
+        const VkPipeline activePipe = useLut ? (warp == nullptr ? lutPipeline : warpLutPipeline)
+                                             : (warp == nullptr ? pipeline : warpPipeline);
+        vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipe);
+        vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout, 0, 1,
                                  &slot.descriptorSet, 0, nullptr);
-        vk.CmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(color), &color);
+        vk.CmdPushConstants(cmd, activeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(color), &color);
     }
     if (warp != nullptr) {
-        vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, upscale ? warpUpscaleLayout : warpLayout,
+        vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout,
                                  1, 1, &warpSlots[index].set, 0, nullptr);
+    }
+    if (useLut) {
+        const uint32_t lutSetIndex = warp != nullptr ? 2u : 1u;
+        vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activeLayout,
+                                 lutSetIndex, 1, &lutSet, 0, nullptr);
     }
     vk.CmdDraw(cmd, 3, 1, 0, 0);
     vk.CmdEndRenderPass(cmd);

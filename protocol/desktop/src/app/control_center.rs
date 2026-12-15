@@ -105,6 +105,7 @@ fn dock_now(s: &Streaming, overlay: &StreamOverlay, pads: &Gamepads, saved: usiz
         suspend: s.quick_suspend.tile(),
         dvr: s.dvr_menu().map(|[_, record]| record.op == rubylight_protocol::stream_dvr::Op::StopRecord),
         party_audio: s.party_audio_available(),
+        color_lut: s.color_lut_toggle_available().map(|(_, enabled)| enabled),
         exits: page_hosts::game_exits(s, overlay.hints),
     };
     // Instant Replay's cards on Clips and Party Audio on Audio: gated by host capabilities.

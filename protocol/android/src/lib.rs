@@ -11,6 +11,7 @@ pub mod audio_haptics;
 mod bridge;
 pub mod capabilities;
 pub mod collections;
+pub mod color_lut;
 pub mod connect;
 pub mod console;
 pub mod display_profile;

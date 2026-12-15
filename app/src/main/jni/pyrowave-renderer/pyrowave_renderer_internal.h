@@ -38,6 +38,23 @@ public:
     void pollRenderedFrames();
     void setHdrMode(bool enabled, const uint8_t *metadata);
     void setTransfer(bool hlgTransfer);
+    static constexpr int kLutStatusNone = 0;
+    static constexpr int kLutStatusUploaded = 1;
+    static constexpr int kLutStatusActive = 2;
+    static constexpr int kLutStatusFailed = 3;
+    void setColorLut(uint32_t size, const float domainMin[3], const float domainMax[3],
+                     const uint8_t *rgba16f, size_t byteLen, bool forHdr, bool enabled,
+                     int64_t revision);
+    void setColorLutEnabled(bool enabled);
+    void clearColorLut(int64_t revision);
+    uint64_t colorLutStatusPacked() const { return lutStatusPacked.load(std::memory_order_acquire); }
+    int64_t colorLutStatusRevision() const {
+        return static_cast<int64_t>(lutStatusPacked.load(std::memory_order_acquire) >> 2);
+    }
+    int colorLutStatusState() const {
+        return static_cast<int>(lutStatusPacked.load(std::memory_order_acquire) & 3ULL);
+    }
+    bool colorLutActive() const { return colorLutActiveAtomic.load(std::memory_order_relaxed); }
     void takeEvents(std::vector<jlong> &completed, std::vector<jlong> &released,
                     std::vector<jlong> &rendered);
 
@@ -175,6 +192,71 @@ private:
     void writeWarpDescriptors(const WarpSlot &slot);
     bool createWarpResources();
     void destroyWarpResources();
+
+    // Client-side 3D color LUT (nightjar#356), owned by the present thread.
+    struct PendingColorLut {
+        bool hasUpdate = false;
+        bool clear = false;
+        bool fail = false;
+        bool enabledOnly = false;
+        int64_t revision = 0;
+        uint32_t size = 0;
+        float domainMin[3] = {0.0f, 0.0f, 0.0f};
+        float domainMax[3] = {1.0f, 1.0f, 1.0f};
+        std::vector<uint8_t> rgba16f;
+        bool forHdr = false;
+        bool enabled = false;
+    };
+    struct AbandonedLutUpload {
+        VkFence fence = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkBuffer staging = VK_NULL_HANDLE;
+        VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+    PendingColorLut pendingLut;  // Under slotMutex
+    std::vector<AbandonedLutUpload> abandonedLutUploads;  // Present thread / teardown
+    LutFunctions lutVk;
+    VkSampler lutSampler = VK_NULL_HANDLE;
+    VkDescriptorSetLayout lutSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool lutPool = VK_NULL_HANDLE;
+    VkDescriptorSet lutSet = VK_NULL_HANDLE;
+    VkBuffer lutUbo = VK_NULL_HANDLE;
+    VkDeviceMemory lutUboMemory = VK_NULL_HANDLE;
+    void *lutUboMapped = nullptr;
+    VkImage lutImage = VK_NULL_HANDLE;
+    VkDeviceMemory lutMemory = VK_NULL_HANDLE;
+    VkImageView lutView = VK_NULL_HANDLE;
+    VkPipelineLayout lutLayout = VK_NULL_HANDLE;
+    VkPipelineLayout lutUpscaleLayout = VK_NULL_HANDLE;
+    VkPipelineLayout warpLutLayout = VK_NULL_HANDLE;
+    VkPipelineLayout warpLutUpscaleLayout = VK_NULL_HANDLE;
+    VkPipeline lutPipeline = VK_NULL_HANDLE;
+    VkPipeline lutUpscalePipeline = VK_NULL_HANDLE;
+    VkPipeline warpLutPipeline = VK_NULL_HANDLE;
+    VkPipeline warpLutUpscalePipeline = VK_NULL_HANDLE;
+    bool lutUploaded = false;
+    bool lutForHdr = false;
+    bool lutEnabled = false;
+    int64_t lutRevision = 0;
+    // Packed (revision << 2) | (state & 3) so revision and status are observed atomically.
+    std::atomic<uint64_t> lutStatusPacked{0};
+    std::atomic<bool> colorLutActiveAtomic{false};
+    void publishLutStatus(int64_t revision, int state);
+    void drainAbandonedLutUploads(bool forceDestroy);
+    bool lutActive() const;
+    bool loadLutFunctions();
+    int32_t lutMemoryType(uint32_t bits, VkMemoryPropertyFlags flags) const;
+    bool waitAllDrawFences();
+    bool ensureLutBaseResources();
+    bool ensureLutPipelines(bool withWarp, bool withUpscale);
+    bool uploadLutImage(uint32_t size, const float domainMin[3], const float domainMax[3],
+                        const uint8_t *rgba16f, size_t byteLen);
+    bool applyPendingLut();
+    void destroyLutImage();
+    void destroyLutResources(bool deviceIdle);
 
     PyroAcquire acquireImage(uint32_t *imageIndex, uint64_t timeoutNs);
     bool settleAcquireFence();

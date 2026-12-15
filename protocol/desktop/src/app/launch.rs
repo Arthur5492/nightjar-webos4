@@ -106,6 +106,10 @@ impl App {
             .map(nightjar_policy::hdr_calibration::to_display_luminance)
             .or_else(|| sdl::launch_luminance(self.renderer));
         plan.hdr_calibration = self.current_hdr_calibration();
+        plan.color_lut_store = self.launcher.color_lut_store.clone();
+        plan.lut_assets_dir = self.store.color_luts_dir();
+        plan.display_id = self.launcher.current_display_id.clone();
+        plan.display_name = self.launcher.current_display_name.clone();
         let mask = self.pads.launch_mask(&plan.settings);
         if mask != plan.gamepad_mask {
             let pads = self.pads.connected_names();
@@ -1118,6 +1122,10 @@ impl App {
                 .map(nightjar_policy::hdr_calibration::to_display_luminance)
                 .or_else(|| sdl::launch_luminance(self.renderer)),
             hdr_calibration: self.current_hdr_calibration(),
+            color_lut_store: self.launcher.color_lut_store.clone(),
+            lut_assets_dir: self.store.color_luts_dir(),
+            display_id: self.launcher.current_display_id.clone(),
+            display_name: self.launcher.current_display_name.clone(),
             bitrate_before_manual: None,
             resume_bitrate_kbps: None,
             resume_quality: None,

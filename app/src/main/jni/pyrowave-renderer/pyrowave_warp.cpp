@@ -115,6 +115,7 @@ bool Renderer::redrawSlot(int index, int64_t vsyncNs) {
         return true;
     }
     if (!applyPendingHdr()) return false;
+    applyPendingLut();
     if (surfaceEmpty) {
         if (surfaceSizeChanged(nowUs()) && !recreateSwapchain()) return false;
         if (surfaceEmpty) return true;

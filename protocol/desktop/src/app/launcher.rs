@@ -211,7 +211,34 @@ impl App {
                                     };
                                 }
                                 if self.streaming.is_none() && !self.attempts.is_connecting() && self.probe.is_none() {
-                                    let mut commands = Vec::new();
+                                    // Resolve the current window display BEFORE drawing modals or emitting LUT commands so
+        // mutations never race across monitor moves, and clear unknown displays immediately.
+        match screen_of(self.window) {
+            Some(screen) => {
+                if self.launcher.current_display_id != screen.id
+                    || self.launcher.current_display_name != screen.name
+                {
+                    self.launcher.current_display_id = screen.id.clone();
+                    self.launcher.current_display_name = screen.name.clone();
+                    self.launcher.profiles.screen = Some(screen);
+                    self.sync_color_lut_status();
+                }
+            }
+            None => {
+                if !self.launcher.current_display_id.is_empty()
+                    || !self.launcher.current_display_name.is_empty()
+                {
+                    self.launcher.current_display_id.clear();
+                    self.launcher.current_display_name.clear();
+                    self.launcher.profiles.screen = None;
+                    self.sync_color_lut_status();
+                }
+            }
+        }
+        if matches!(self.launcher.dialog, Dialog::ColorLut) {
+            self.sync_color_lut_status();
+        }
+        let mut commands = Vec::new();
                                     self.launcher.step_destination(&self.gui.ctx, action == Action::NextTab, &mut commands);
                                     for command in commands { self.command(command); }
                                 }
@@ -614,6 +641,36 @@ impl App {
                     self.launcher.toast(tr("Could not save the latency CSV."));
                 }
                 Err(e) => self.launcher.message(tr("File dialog unavailable"), e),
+            }
+        }
+        if let Some(result) = self.color_lut_file.as_ref().and_then(|(_, _, _, receiver)| receiver.try_recv().ok())
+            && let Some((kind, display_id, display_name, _)) = self.color_lut_file.take()
+        {
+            state_changed = true;
+            match result {
+                Ok(None) => {}
+                Ok(Some(path)) => match self.store.import_color_lut(
+                    &display_id,
+                    &display_name,
+                    kind,
+                    &path,
+                    &mut self.launcher.color_lut_store,
+                ) {
+                    Ok(slot) => {
+                        self.launcher.color_lut_error = None;
+                        self.sync_color_lut_status();
+                        self.launcher.toast(trf(
+                            "Imported 3D LUT {} ({}×{}×{}).",
+                            &[&slot.label, &slot.size, &slot.size, &slot.size],
+                        ));
+                    }
+                    Err(err) => {
+                        self.launcher.color_lut_error = Some(err);
+                    }
+                },
+                Err(err) => {
+                    self.launcher.color_lut_error = Some(err);
+                }
             }
         }
         if let Some(offers) = self.power_probe.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
@@ -1039,6 +1096,33 @@ impl App {
             self.launcher.hdr_calibration_notice =
                 ui::calibration_notice(hdr_active, kms::active());
         }
+        // Resolve the current window display BEFORE drawing modals or emitting LUT commands so
+        // mutations never race across monitor moves, and clear unknown displays immediately.
+        match screen_of(self.window) {
+            Some(screen) => {
+                if self.launcher.current_display_id != screen.id
+                    || self.launcher.current_display_name != screen.name
+                {
+                    self.launcher.current_display_id = screen.id.clone();
+                    self.launcher.current_display_name = screen.name.clone();
+                    self.launcher.profiles.screen = Some(screen);
+                    self.sync_color_lut_status();
+                }
+            }
+            None => {
+                if !self.launcher.current_display_id.is_empty()
+                    || !self.launcher.current_display_name.is_empty()
+                {
+                    self.launcher.current_display_id.clear();
+                    self.launcher.current_display_name.clear();
+                    self.launcher.profiles.screen = None;
+                    self.sync_color_lut_status();
+                }
+            }
+        }
+        if matches!(self.launcher.dialog, Dialog::ColorLut) {
+            self.sync_color_lut_status();
+        }
         let mut commands = Vec::new();
         let launcher = &mut self.launcher;
         let hosts_view = self.hosts.ui_view();
@@ -1090,13 +1174,6 @@ impl App {
         if self.launcher.screen == Screen::Settings && !self.hdr_probed_for_settings {
             self.refresh_hdr_display();
             self.hdr_probed_for_settings = true;
-        }
-        if let Some(screen) = screen_of(self.window)
-            && self.launcher.current_display_id != screen.id
-        {
-            self.launcher.current_display_id = screen.id.clone();
-            self.launcher.current_display_name = screen.name.clone();
-            self.launcher.profiles.screen = Some(screen);
         }
         let calibrating_after = self.launcher.screen == Screen::HdrCalibration;
         // Before the frame's commands, so a cover it asks for is sized for this window.
@@ -1181,6 +1258,68 @@ impl App {
         if swapchain_switched || was_calibrating != calibrating_after || was_calibrating != now_calibrating {
             self.window_changed = true;
             self.gui.ctx.request_repaint();
+        }
+    }
+
+    /// Refreshes the active display's missing-asset flags and renderer support note for the
+    /// Color LUT modal.
+    pub(crate) fn sync_color_lut_status(&mut self) {
+        let entry = self
+            .launcher
+            .color_lut_store
+            .resolve_display(&self.launcher.current_display_id)
+            .map(|(e, _, _)| e);
+        let sdr_missing = entry
+            .and_then(|e| e.sdr.as_ref())
+            .is_some_and(|slot| !self.store.color_lut_asset_exists(&slot.file_id));
+        let hdr_missing = entry
+            .and_then(|e| e.hdr.as_ref())
+            .is_some_and(|slot| !self.store.color_lut_asset_exists(&slot.file_id));
+        self.launcher.color_lut_missing_assets = (sdr_missing, hdr_missing);
+
+        #[cfg(target_os = "linux")]
+        {
+            let renderer_name = sdl::renderer_name(self.renderer);
+            self.launcher.color_lut_renderer_note = if self.launcher.settings.renderer
+                == config::Renderer::OpenGl
+            {
+                Some(
+                    tr("3D LUT color calibration requires the GPU renderer. Set Renderer to Automatic or GPU (Vulkan).")
+                        .to_owned(),
+                )
+            } else if kms::active() && !stream::lut::can_apply_lut_on_renderer(&renderer_name) {
+                Some(
+                    tr("3D LUT color calibration requires the GPU renderer and is unavailable on KMS video planes.")
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            self.launcher.color_lut_renderer_note =
+                if self.launcher.settings.upscaling == config::Upscaling::MetalFx {
+                    Some(
+                        tr("3D LUT color calibration requires the GPU renderer and is inactive while MetalFX upscaling is selected.")
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+        }
+        #[cfg(windows)]
+        {
+            let renderer_name = sdl::renderer_name(self.renderer);
+            self.launcher.color_lut_renderer_note =
+                if stream::lut::can_apply_lut_on_renderer(&renderer_name) {
+                    None
+                } else {
+                    Some(
+                        tr("3D LUT color calibration requires the GPU or Direct3D 11 renderer.")
+                            .to_owned(),
+                    )
+                };
         }
     }
 }

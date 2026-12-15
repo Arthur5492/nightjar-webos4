@@ -4,6 +4,7 @@ mod about;
 mod backdrop;
 mod cards;
 mod chrome;
+mod color_lut;
 pub mod control_center;
 pub mod control_center_cards;
 mod controller_studio;
@@ -266,6 +267,14 @@ pub struct Launcher {
     pub latency_bench: crate::latency_bench_state::Bench,
     /// Per-display HDR calibration store (`hdr-calibration.json`).
     pub hdr_calibration_store: nightjar_policy::hdr_calibration::CalibrationStore,
+    /// Per-display 3D LUT color calibration store (`color-luts.json`).
+    pub color_lut_store: nightjar_policy::color_lut::ColorLutStore,
+    /// Last plain-English `.cube` import/save error displayed inside the Color LUT modal.
+    pub color_lut_error: Option<String>,
+    /// Whether the active display's `(sdr, hdr)` assigned `.njlut` asset file is missing on disk.
+    pub color_lut_missing_assets: (bool, bool),
+    /// Renderer/mode note shown when 3D LUT calibration cannot run on the active renderer.
+    pub color_lut_renderer_note: Option<String>,
     /// Active 3-step interactive HDR calibration wizard state.
     pub hdr_calibration: nightjar_policy::hdr_calibration::CalibrationSession,
     /// Normalized display id (`DisplayMatcher::id`) for the window's active monitor.
@@ -415,6 +424,10 @@ impl Launcher {
             files: Default::default(),
             latency_bench: Default::default(),
             hdr_calibration_store: Default::default(),
+            color_lut_store: Default::default(),
+            color_lut_error: None,
+            color_lut_missing_assets: (false, false),
+            color_lut_renderer_note: None,
             hdr_calibration: Default::default(),
             current_display_id: "default".into(),
             current_display_name: String::new(),

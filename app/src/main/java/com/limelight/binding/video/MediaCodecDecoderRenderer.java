@@ -148,6 +148,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     final DisplayManager.DisplayListener displayListener = vsyncPacer.createDisplayListener();
     final CodecRecoverySteps.Codec recoveryCodec = recovery.createRecoveryCodec();
     final ScheduledRelease scheduledRelease = new ScheduledRelease(presentScheduler, inFlight, vsyncPacer.createReleasePort());
+    final MediaCodecColorLut colorLut = new MediaCodecColorLut(this);
 
     public MediaCodecDecoderRenderer(Activity activity, PreferenceConfiguration prefs,
                                      CrashListener crashListener, int consecutiveCrashCount,
@@ -213,6 +214,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     public LatencyProbe getLatencyProbe() { return frameLatencyStats.latencyProbe; }
     public int getThermalLevel() { return thermalLevel; }
     public void setHeatEffects(boolean holdsBitrate, boolean easesLoad) { heatHoldsBitrate = holdsBitrate; heatEasesLoad = easesLoad; }
+    public void onOutputDisplayChanged(Display display) { colorLut.onOutputDisplayChanged(display); }
+    public boolean canToggleColorLut() { return colorLut.canToggleInStream(); }
+    public boolean isColorLutSessionEnabled() { return colorLut.isSessionEnabled(); }
+    public boolean toggleColorLutSession() { return colorLut.toggleSessionEnabled(); }
     public void setStreamBitrateKbps(int kbps) { streamBitrateKbps = kbps; }
     private void noteVideoReceiveBuffer(long info) { telemetry.noteVideoReceiveBuffer(info); }
     private String thermalStats() { return telemetry.thermalStats(); }
@@ -496,6 +501,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                 }
                 if (result == 0) pyroWaveRenderer.setTransfer(getStreamTransfer() == MediaFormat.COLOR_TRANSFER_HLG);
                 if (result == 0 && currentHdrMode != null) pyroWaveRenderer.setHdrMode(currentHdrMode, currentHdrMetadata);
+                if (result == 0) colorLut.applyToActivePresenter();
                 if (result == 0) telemetry.updateDecoderDiagnostics();
             } else {
                 pyroWaveRenderer.cleanup();
@@ -615,7 +621,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
     private float maxDisplayRefreshRate() { return session.maxDisplayRefreshRate(); }
     public void prepareForStop() { session.prepareForStop(); }
     @Override public void stop() { session.stop(); }
-    @Override public void cleanup() { session.cleanup(); }
+    @Override public void cleanup() {
+        colorLut.shutdown();
+        session.cleanup();
+    }
     @Override public void setHdrMode(boolean enabled, byte[] hdrMetadata) { MediaCodecHdrControl.setHdrMode(this, enabled, hdrMetadata); }
     static HdrChange hdrChange(boolean previousMode, boolean enabled, byte[] previousMetadata, byte[] metadata, int sdkInt) { return HdrChange.values()[NightjarPolicyJni.videoHdrChange(previousMode, enabled, previousMetadata, metadata, sdkInt)]; }
     static boolean restartRecreates(String decoderName, List<String> tuningKeys) { return MediaCodecHdrControl.restartRecreates(decoderName, tuningKeys); }

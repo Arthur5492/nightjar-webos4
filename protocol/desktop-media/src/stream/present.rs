@@ -37,7 +37,7 @@ pub use color::hdr_negotiated;
 pub(in crate::stream) use color::{
     SDL_COLORSPACE_BT2020_SDR_FULL, SDL_COLORSPACE_BT2020_SDR_LIMITED,
 };
-pub(super) use color::{interleaved_flags, planar_hlg, planar_parameters, vulkan_flags};
+pub(super) use color::{hdr_white_level, interleaved_flags, planar_hlg, planar_parameters, vulkan_flags};
 // Both Linux and macOS route HLG hardware surfaces through the plane shader (tested everywhere).
 #[cfg(any(unix, test))]
 pub(super) use color::hlg_through_planes;
@@ -166,6 +166,8 @@ pub struct VideoTexture {
     hdr_frame: bool,
     /// The last picture carried the HLG transfer (ARIB STD-B67).
     hlg_frame: bool,
+    /// The last picture carried Dolby Vision metadata (independent of whether a usable peak was present).
+    dolby_vision_frame: bool,
     /// The last picture's chroma sat midway between luma columns (`media::centred_chroma`).
     centred_chroma: bool,
     /// Measurement: CPU time per PyroWave picture in `pyrowave_gpu`, kept across `destroy`.
@@ -251,6 +253,14 @@ pub struct VideoTexture {
     /// The current picture's Dolby Vision peak in nits (`media::Frame::dolby_vision`).
     #[cfg(windows)]
     dolby_vision: Option<f32>,
+    /// Cached Dolby Vision read from `incoming_hdr_and_transfer` (`(raw_ptr, pts, result)`) so
+    /// uploading the same FFmpeg `Frame` never repeats the side-data lookup.
+    #[cfg(windows)]
+    pending_dovi: Option<(usize, i64, Option<media::DolbyVision>)>,
+    /// Cached Dolby Vision presence from `incoming_hdr_and_transfer` (`(raw_ptr, pts, present)`)
+    /// on non-Windows targets so uploading the same FFmpeg `Frame` never repeats side-data lookup.
+    #[cfg(not(windows))]
+    pending_has_dovi: Option<(usize, i64, bool)>,
     /// A profile 5 (IPT) RPU was logged: its pictures are drawn as HDR10, once said.
     #[cfg(windows)]
     dolby_vision_ipt_said: bool,
@@ -321,6 +331,7 @@ impl Default for VideoTexture {
             logged_failure: None,
             hdr_frame: false,
             hlg_frame: false,
+            dolby_vision_frame: false,
             centred_chroma: false,
             pyrowave_stages: super::stage_times::Stages::new(
                 super::pyrowave_gpu::UPLOAD_AND_PASSES,
@@ -373,6 +384,10 @@ impl Default for VideoTexture {
             hdr10_plus: None,
             #[cfg(windows)]
             dolby_vision: None,
+            #[cfg(windows)]
+            pending_dovi: None,
+            #[cfg(not(windows))]
+            pending_has_dovi: None,
             #[cfg(windows)]
             dolby_vision_ipt_said: false,
             #[cfg(windows)]
@@ -481,6 +496,123 @@ impl VideoTexture {
                     .is_some_and(|parameters| parameters[7] != 0),
         )
     }
+
+    /// Effective stream transfer function for 3D LUT slot resolution (`color_lut.rs`).
+    pub fn stream_transfer(&self) -> nightjar_policy::color_lut::StreamTransfer {
+        use nightjar_policy::color_lut::StreamTransfer;
+        if !self.is_hdr() {
+            return StreamTransfer::Sdr;
+        }
+        if self.dolby_vision_frame {
+            return StreamTransfer::DolbyVision;
+        }
+        if self.hlg_frame {
+            StreamTransfer::Hlg
+        } else {
+            StreamTransfer::Pq
+        }
+    }
+
+    pub(super) fn frame_has_dolby_vision(frame: &media::Frame) -> bool {
+        frame.has_dolby_vision()
+    }
+
+    /// Authoritative HDR & transfer classification for an incoming decoded picture before upload,
+    /// honoring explicit host `hdr_mode` overrides and Dolby Vision metadata presence (including
+    /// Profile 5 / peakless RPUs). Caches any FFmpeg Dolby Vision side-data read for the immediate
+    /// subsequent upload of the same frame so FFmpeg side data is never scanned twice.
+    pub fn incoming_hdr_and_transfer(
+        &mut self,
+        decoded: &super::pipeline::Decoded,
+    ) -> (bool, nightjar_policy::color_lut::StreamTransfer) {
+        use nightjar_policy::color_lut::StreamTransfer;
+        #[cfg(windows)]
+        {
+            self.pending_dovi = None;
+        }
+        #[cfg(not(windows))]
+        {
+            self.pending_has_dovi = None;
+        }
+        let trc = match &decoded.picture {
+            media::Picture::Frame(frame) => frame.info().color_trc,
+            #[cfg(windows)]
+            media::Picture::D3d12Video { meta, .. } => meta.color_trc,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            media::Picture::VtPixelBuffer { meta, .. } => meta.color_trc,
+            media::Picture::VkVideo { meta, .. } => meta.color_trc,
+            #[cfg(target_os = "linux")]
+            media::Picture::V4l2Video { meta, .. } | media::Picture::VaapiVideo { meta, .. } => {
+                meta.color_trc
+            }
+            media::Picture::GpuPlanes { .. } | media::Picture::Taken => 0,
+        };
+        let is_hdr = shows_hdr(self.hdr_mode, self.hdr_stream, trc);
+        if !is_hdr {
+            return (false, StreamTransfer::Sdr);
+        }
+        let has_dv = match &decoded.picture {
+            media::Picture::Frame(frame) => {
+                #[cfg(windows)]
+                {
+                    let dovi = frame.dolby_vision();
+                    if let Some(raw) = frame.raw_ptr() {
+                        self.pending_dovi = Some((raw as usize, frame.info().pts, dovi));
+                    }
+                    dovi.is_some()
+                }
+                #[cfg(not(windows))]
+                {
+                    let has = frame.has_dolby_vision();
+                    if let Some(raw) = frame.raw_ptr() {
+                        self.pending_has_dovi = Some((raw as usize, frame.info().pts, has));
+                    }
+                    has
+                }
+            }
+            #[cfg(windows)]
+            media::Picture::D3d12Video { meta, .. } => meta.dolby_vision.is_some(),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            media::Picture::VtPixelBuffer { meta, .. } => meta.dolby_vision.is_some(),
+            media::Picture::VkVideo { meta, .. } => meta.dolby_vision.is_some(),
+            #[cfg(target_os = "linux")]
+            media::Picture::V4l2Video { meta, .. } | media::Picture::VaapiVideo { meta, .. } => {
+                meta.dolby_vision.is_some()
+            }
+            media::Picture::GpuPlanes { .. } | media::Picture::Taken => false,
+        };
+        let transfer = if has_dv {
+            StreamTransfer::DolbyVision
+        } else if trc == TRC_HLG {
+            StreamTransfer::Hlg
+        } else {
+            StreamTransfer::Pq
+        };
+        (true, transfer)
+    }
+
+    /// True when the current decoded video signal carries > 8 bits per channel (10-bit SDR or HDR).
+    pub fn is_ten_bit_source(&self) -> bool {
+        super::upscale::is_high_bit_depth_format(self.format)
+            || self.hdr_frame
+            || self.hlg_frame
+            || self.hdr_stream
+    }
+
+    /// Enables or disables direct-to-backbuffer packed 4:4:4 presentation on Windows (disabled
+    /// while a 3D LUT is active so packed 4:4:4 materializes into the RGB texture first).
+    #[cfg(windows)]
+    pub fn set_direct_packed(&mut self, direct_packed: bool) {
+        if self.direct_packed != direct_packed {
+            self.direct_packed = direct_packed;
+            if self.packed.is_some() {
+                self.destroy();
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn set_direct_packed(&mut self, _direct_packed: bool) {}
 
     /// The picture can only be shown on an HDR output. An HLG picture can be shown on an SDR one
     /// too: the draw pass and the plane shader draw it for HLG's reference display, tone mapped.
@@ -841,6 +973,11 @@ impl VideoTexture {
             // Facts about the stream, not the texture: `ensure` calls `destroy` before it reads them.
             hdr_frame: self.hdr_frame,
             hlg_frame: self.hlg_frame,
+            dolby_vision_frame: self.dolby_vision_frame,
+            #[cfg(windows)]
+            pending_dovi: self.pending_dovi.take(),
+            #[cfg(not(windows))]
+            pending_has_dovi: self.pending_has_dovi.take(),
             centred_chroma: self.centred_chroma,
             #[cfg(windows)]
             dolby_vision_ipt_said: self.dolby_vision_ipt_said,

@@ -100,6 +100,9 @@ pub struct Available {
     pub dvr: Option<bool>,
     /// Couch Party Audio, on a stream whose host offers `Feature::PartyAudio`.
     pub party_audio: bool,
+    /// Session-only 3D LUT A/B toggle, offered ONLY when a LUT-capable presenter has an eligible
+    /// LUT loaded for the active display.
+    pub color_lut: Option<bool>,
     /// The ways out that end the PC's session or game, beside Disconnect: End session (a More row)
     /// and Close or Quit game as the Session and graphics page offers them, Quit game on a PC
     /// without it.
@@ -161,6 +164,9 @@ pub fn offers(a: &Available) -> Vec<Offer> {
     }
     // One level down: the picture's settings, the rest of the clipboard and the session's extras.
     offers.push(Offer::action("picture"));
+    if let Some(on) = a.color_lut {
+        offers.push(Offer::switch("color_lut", on));
+    }
     if a.host_audio {
         // The PC's night mode and headphone surround draw as one group.
         offers.push(Offer::action("night_mode"));

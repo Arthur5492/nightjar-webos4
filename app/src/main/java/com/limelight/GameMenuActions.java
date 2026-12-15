@@ -278,6 +278,8 @@ final class GameMenuActions {
         options.streamHeight = game.streamHeight;
         options.streamFps = game.streamFps;
         options.videoFormat = game.decoderRenderer == null ? 0 : game.decoderRenderer.getActiveVideoFormat();
+        options.colorLutAvailable = game.decoderRenderer != null && game.decoderRenderer.canToggleColorLut();
+        options.colorLutEnabled = game.decoderRenderer != null && game.decoderRenderer.isColorLutSessionEnabled();
         options.hdr = game.streamHdr;
         options.overlayShown = game.prefConfig.enablePerfOverlay;
         options.overlayMode = game.overlayMode;
@@ -351,6 +353,7 @@ final class GameMenuActions {
         switch (item) {
             // The quick toggles change in place and leave the menu open.
             case OVERLAY: game.overlays.togglePerformanceOverlay(); return;
+            case COLOR_LUT: if (game.decoderRenderer != null) game.decoderRenderer.toggleColorLutSession(); return;
             case MICROPHONE: hostActions.toggleMicrophoneMute(); return;
             case NIGHT_MODE: hostActions.toggleHostAudio(com.limelight.nativeapi.NativeCapabilities.NIGHT_MODE); return;
             case HEADPHONE_SURROUND: hostActions.toggleHostAudio(com.limelight.nativeapi.NativeCapabilities.HEADPHONE_SURROUND); return;

@@ -171,6 +171,31 @@ public:
     // Frame Warp is drawn: the stream asked for it and its pass was set up (init())
     bool drawsFrameWarp() const { return warpApi_ != nullptr; }
 
+    // Client-side 3D color LUT (RGBA16F, R-fastest). Uploads happen on the render thread.
+    static constexpr int kLutStatusNone = 0;
+    static constexpr int kLutStatusUploaded = 1;
+    static constexpr int kLutStatusActive = 2;
+    static constexpr int kLutStatusFailed = 3;
+    void setColorLut(uint32_t size, const float domainMin[3], const float domainMax[3],
+                     const uint8_t* rgba16f, size_t byteLen, bool forHdr, bool enabled, int64_t revision);
+    // Instant A/B bypass toggle without freeing the uploaded 3D LUT texture.
+    void setColorLutEnabled(bool enabled);
+    // Clears the uploaded 3D LUT on the render thread.
+    void clearColorLut(int64_t revision);
+    uint64_t colorLutStatusPacked() const { return lutStatusPacked_.load(std::memory_order_acquire); }
+    int64_t colorLutStatusRevision() const {
+        return static_cast<int64_t>(lutStatusPacked_.load(std::memory_order_acquire) >> 2);
+    }
+    int colorLutStatusState() const {
+        return static_cast<int>(lutStatusPacked_.load(std::memory_order_acquire) & 3ULL);
+    }
+    // True when a matching 3D LUT is actively applied to the current output domain.
+    bool colorLutActive() const { return colorLutActiveAtomic_.load(std::memory_order_relaxed); }
+    // Confirmed swapchain output domain (true = native HDR passthrough, false = SDR / tone-mapped).
+    bool outputHdr() const { return outputHdrAtomic_.load(std::memory_order_acquire); }
+    // Incremented whenever swapchain creation settles or changes outputHdr_.
+    uint64_t outputDomainEpoch() const { return outputDomainEpoch_.load(std::memory_order_acquire); }
+
     // Capture latency since the last call: the time from each frame's origin (see
     // VideoFrame::originNs) until it was decoded, and until it reached the screen. Frames measured
     // without clock sync are counted apart, as their time leaves out the network transit.
@@ -359,8 +384,9 @@ private:
     nwds::DataspaceOutcome applyWindowDataspace(int32_t dataspace);
     void applyHdrMetadata();
     // Before a present: hands the frame's HDR10+ metadata to the output window if it differs from
-    // what the window holds, or clears it when HDR10 does not pass through. Under renderMutex_.
-    void passHdr10Plus(const VideoFrame& frame);
+    // what the window holds, or clears it when HDR10 does not pass through or a 3D LUT is active.
+    // Under renderMutex_.
+    void passHdr10Plus(const VideoFrame& frame, bool useLut);
 
     const NdkApi* ndk_;
     const RendererConfig config_;
@@ -448,6 +474,8 @@ private:
     // dataspace set to outputDataspace_ (output_format.h)
     bool outputHdr_ = false;
     int32_t outputDataspace_ = 0;
+    std::atomic<bool> outputHdrAtomic_ {false};
+    std::atomic<uint64_t> outputDomainEpoch_ {0};
     std::atomic<bool> hdrToneMapped_ {false};
     bool swapchainDirty_ = true;
     std::vector<VkImageView> swapchainViews_;
@@ -555,6 +583,63 @@ private:
     // Between pictures, at the vsync at vsyncNs: presents the one on screen again if its shift
     // moved; true if it did
     bool warpRefresh(int64_t vsyncNs);
+
+    // Client-side 3D color LUT (nightjar#356). Lazily created on the render thread under
+    // renderMutex_ only when a LUT is uploaded; zero resources allocated when unused.
+    struct PendingColorLut {
+        bool hasUpdate = false;
+        bool clear = false;
+        bool fail = false;
+        bool enabledOnly = false;
+        int64_t revision = 0;
+        uint32_t size = 0;
+        float domainMin[3] = {0.0f, 0.0f, 0.0f};
+        float domainMax[3] = {1.0f, 1.0f, 1.0f};
+        std::vector<uint8_t> rgba16f;
+        bool forHdr = false;
+        bool enabled = false;
+    };
+    struct AbandonedLutUpload {
+        VkFence fence = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkBuffer staging = VK_NULL_HANDLE;
+        VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+    PendingColorLut pendingLut_;  // Under mutex_
+    std::vector<AbandonedLutUpload> abandonedLutUploads_;  // Under renderMutex_
+    VkSampler lutSampler_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout lutSetLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool lutPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet lutSet_ = VK_NULL_HANDLE;
+    VkBuffer lutUbo_ = VK_NULL_HANDLE;
+    VkDeviceMemory lutUboMemory_ = VK_NULL_HANDLE;
+    void* lutUboMapped_ = nullptr;
+    VkImage lutImage_ = VK_NULL_HANDLE;
+    VkDeviceMemory lutMemory_ = VK_NULL_HANDLE;
+    VkImageView lutView_ = VK_NULL_HANDLE;
+    VkShaderModule lutFragShader_ = VK_NULL_HANDLE;
+    VkPipelineLayout lutPipelineLayout_ = VK_NULL_HANDLE;
+    VkPipeline lutPipeline_ = VK_NULL_HANDLE;
+    bool lutUploaded_ = false;
+    bool lutForHdr_ = false;
+    bool lutEnabled_ = false;
+    int64_t lutRevision_ = 0;
+    // Packed (revision << 2) | (state & 3) so revision and status are observed atomically.
+    std::atomic<uint64_t> lutStatusPacked_ {0};
+    std::atomic<bool> colorLutActiveAtomic_ {false};
+    void publishLutStatus(int64_t revision, int state);
+    void drainAbandonedLutUploads(bool forceDestroy);
+    bool lutActive() const;
+    bool ensureLutBaseResources();
+    bool ensureLutPipeline();
+    bool uploadLutImage(uint32_t size, const float domainMin[3], const float domainMax[3],
+                        const uint8_t* rgba16f, size_t byteLen);
+    bool applyPendingLut();
+    void destroyLutImage();
+    void destroyLutResources();
 
     // Decoder side
     AImageReader* reader_ = nullptr;

@@ -10,6 +10,7 @@ pub mod bitrate;
 pub mod choices;
 pub mod client_hint;
 pub mod collections;
+pub mod color_lut;
 pub mod connect_text;
 pub mod connection_test;
 pub mod console;

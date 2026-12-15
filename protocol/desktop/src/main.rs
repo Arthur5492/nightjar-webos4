@@ -134,6 +134,8 @@ struct App {
     shortcut_file: Option<(bool, sdl::FileChoice)>,
     /// Where Export latency CSV saves the last stream's measurements, being chosen.
     latency_csv_file: Option<sdl::FileChoice>,
+    /// Active `.cube` file picker request for importing a 3D LUT into `(kind, display_id, display_name)`.
+    color_lut_file: Option<(nightjar_policy::color_lut::LutKind, String, String, sdl::FileChoice)>,
     /// A folder to download into, or a file to upload, being chosen for the shared folder browser.
     folder_pick: Option<(FolderPick, sdl::FileChoice)>,
     /// The network read for a start, which waits for it.
@@ -809,12 +811,15 @@ fn init_app_inner(
     launcher.hdr_display = sdl::display_hdr_capable(window, renderer);
     launcher.profiles.screen = screen_of(window);
     launcher.hdr_calibration_store = store.hdr_calibrations();
+    launcher.color_lut_store = store.color_luts();
     if let Some(screen) = &launcher.profiles.screen {
         launcher.current_display_id = screen.id.clone();
         launcher.current_display_name = screen.name.clone();
     } else {
-        launcher.current_display_id = format!("display:{}x{}", display.width, display.height);
-        launcher.current_display_name = format!("{}x{}", display.width, display.height);
+        // Leave unknown displays unassigned rather than synthesizing a resolution-only ID that
+        // could accidentally share calibration across distinct monitors of the same resolution.
+        launcher.current_display_id.clear();
+        launcher.current_display_name.clear();
     }
     // SAFETY: a live window.
     launcher.fullscreen_modes = fullscreen_modes(unsafe { SDL_GetDisplayForWindow(window) });
@@ -1046,6 +1051,7 @@ fn init_app_inner(
         identity: None,
         shortcut_file: None,
         latency_csv_file: None,
+        color_lut_file: None,
         folder_pick: None,
         network_query: None,
         network_watch: network::Watch::start(waker.clone()),

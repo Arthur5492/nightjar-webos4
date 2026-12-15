@@ -298,7 +298,7 @@ pub(super) fn hdr_white_level_for(reported: f32, macos: bool) -> f32 {
 ///
 /// # Safety
 /// `renderer` must be a live `SDL_Renderer` owned by the presenting thread.
-pub(super) unsafe fn hdr_white_level(renderer: *mut SDL_Renderer) -> f32 {
+pub(in crate::stream) unsafe fn hdr_white_level(renderer: *mut SDL_Renderer) -> f32 {
     // SAFETY: Caller guarantees `renderer` is live on the presenting thread.
     let reported = unsafe {
         SDL_GetFloatProperty(

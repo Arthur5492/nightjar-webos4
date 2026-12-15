@@ -93,6 +93,7 @@ final class MediaCodecVulkanHelper {
         String fatal = vulkan.getFatalReason();
         if (fatal != null) failVulkan(fatal);
         logVulkanDiagnostics(vulkan);
+        r.colorLut.pollVulkanDomainAndStatus(vulkan);
         handBackToneMappedHdr(vulkan);
         drainVulkanPresentReports(vulkan);
     }
@@ -189,6 +190,7 @@ final class MediaCodecVulkanHelper {
         if (frameWarp) declineFrameWarp(R.string.frame_warp_reason_renderer);
         r.vulkanRenderer = null;
         if (vulkan != null) handedBackVulkan = vulkan;
+        r.colorLut.onPresenterHandedBackToDirect();
         // Frame Warp chooses Vulkan unasked; only a user who asked for it hears it is unused.
         if (r.prefs.vulkanRender) {
             // The standard renderer now shows the HDR: only say Vulkan is not used.
@@ -240,13 +242,21 @@ final class MediaCodecVulkanHelper {
             warpOffered = MoonBridge.isFrameWarpStream();
         }
         boolean pyroWave = (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0;
+        boolean hdrOrTenBit = Boolean.TRUE.equals(r.currentHdrMode) || (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0;
+        boolean colorLutRequested = r.colorLut.wantsLutForStream();
+        UpscalingPolicy.Mode choiceUpscaling = effectiveUpscalingForChoice(
+                r.prefs.upscalingMode, r.initialWidth, r.initialHeight, r.renderWidth, r.renderHeight,
+                r.prefs.stretchVideo, hdrOrTenBit, pyroWave, r.packing != null, colorLutRequested);
         VideoRendererChoice choice = VideoRendererChoice.choose(r.prefs.vulkanRender, pyroWave, Build.VERSION.SDK_INT,
-                VulkanRendererBridge::isSupported, r.packing != null, r.prefs.upscalingMode, warpOffered,
-                Boolean.TRUE.equals(r.currentHdrMode) || (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0);
+                VulkanRendererBridge::isSupported, r.packing != null, choiceUpscaling, warpOffered,
+                hdrOrTenBit, colorLutRequested);
         if (choice.frameWarpReason == VideoRendererChoice.FrameWarpReason.HDR) {
             declineFrameWarp(R.string.frame_warp_reason_hdr);
         } else if (choice.frameWarpReason == VideoRendererChoice.FrameWarpReason.FULL_CHROMA) {
             declineFrameWarp(R.string.frame_warp_reason_full_chroma);
+        }
+        if (choice.colorLutReason == VideoRendererChoice.ColorLutReason.UNSUPPORTED_HDR) {
+            r.colorLut.notifyUnsupportedHdr();
         }
         if (choice.renderer == VideoRendererChoice.Renderer.VULKAN) {
             r.wantVulkan = true;
@@ -277,6 +287,7 @@ final class MediaCodecVulkanHelper {
                 return;
             }
             if (r.upscalingPolicy.getReason() != UpscalingPolicy.Reason.NONE) closeUpscaler();
+            else r.colorLut.applyToActivePresenter();
             return;
         }
         if (r.packing != null) {
@@ -288,9 +299,23 @@ final class MediaCodecVulkanHelper {
                 candidate.close();
                 return;
             }
+            r.colorLut.applyToActivePresenter();
             return;
         }
         if (r.prefs.upscalingMode == UpscalingPolicy.Mode.OFF) {
+            if (choice.renderer == VideoRendererChoice.Renderer.GLES && choice.colorLut) {
+                // LUT-only bilinear GLES presenter when Vulkan is unavailable on SDR streams.
+                GlesUpscaler candidate = new GlesUpscaler(r.context, r.renderTarget, UpscalingPolicy.Mode.BILINEAR,
+                        r.initialWidth, r.initialHeight, r.prefs.stretchVideo, 0, r.upscalingPolicy, null, false,
+                        null, false, true);
+                if (!publishUpscaler(candidate)) {
+                    candidate.close();
+                    return;
+                }
+                if (r.upscalingPolicy.getReason() != UpscalingPolicy.Reason.NONE) closeUpscaler();
+                else r.colorLut.applyToActivePresenter();
+                return;
+            }
             r.upscalingPolicy.fail(UpscalingPolicy.Reason.DISABLED);
             return;
         }
@@ -301,10 +326,23 @@ final class MediaCodecVulkanHelper {
         }
         int[] viewport = UpscalingPolicy.viewport(r.initialWidth, r.initialHeight, r.renderWidth, r.renderHeight, r.prefs.stretchVideo);
         boolean hostHdr = Boolean.TRUE.equals(r.currentHdrMode);
-        boolean hdrOrTenBit = hostHdr || (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0;
         UpscalingPolicy.Reason reason = UpscalingPolicy.colorReason(UpscalingPolicy.unavailableReason(
                 r.prefs.upscalingMode, r.initialWidth, r.initialHeight, viewport[2], viewport[3], hdrOrTenBit, false, true),
                 hostHdr, r.codecSelector.sdr10);
+        if (reason == UpscalingPolicy.Reason.NO_UPSCALE && !hdrOrTenBit && choice.colorLut) {
+            // Native-resolution stream needs no upscaling, but keep a lightweight bilinear GLES pass
+            // so an active SDR 3D LUT is never silently dropped when an upscaling preference is set.
+            GlesUpscaler candidate = new GlesUpscaler(r.context, r.renderTarget, UpscalingPolicy.Mode.BILINEAR,
+                    r.initialWidth, r.initialHeight, r.prefs.stretchVideo, 0, r.upscalingPolicy, null, false,
+                    null, false, true);
+            if (!publishUpscaler(candidate)) {
+                candidate.close();
+                return;
+            }
+            if (r.upscalingPolicy.getReason() != UpscalingPolicy.Reason.NONE) closeUpscaler();
+            else r.colorLut.applyToActivePresenter();
+            return;
+        }
         r.upscalingPolicy.fail(reason);
         if (reason == UpscalingPolicy.Reason.NONE) {
             GlesUpscaler candidate = new GlesUpscaler(r.context, r.renderTarget, r.prefs.upscalingMode, r.initialWidth, r.initialHeight,
@@ -314,9 +352,32 @@ final class MediaCodecVulkanHelper {
                 return;
             }
             if (r.upscalingPolicy.getReason() != UpscalingPolicy.Reason.NONE) closeUpscaler();
+            else r.colorLut.applyToActivePresenter();
         } else {
             notifyUpscalingFallback();
         }
+    }
+
+    /**
+     * Resolves effective upscaling eligibility for {@link VideoRendererChoice}: when a 3D LUT is
+     * requested on a native-resolution SDR stream with FSR1/SGSR1 selected, upscaling will not run
+     * ({@link UpscalingPolicy.Reason#NO_UPSCALE}), so treat upscaling as {@code OFF} during renderer
+     * selection so Vulkan or the LUT-only bilinear GLES pass preserves calibration.
+     */
+    static UpscalingPolicy.Mode effectiveUpscalingForChoice(UpscalingPolicy.Mode preferred,
+                                                            int width, int height,
+                                                            int renderWidth, int renderHeight,
+                                                            boolean stretch, boolean hdrOrTenBit,
+                                                            boolean pyroWave, boolean packed444,
+                                                            boolean colorLutRequested) {
+        if (!colorLutRequested || preferred == UpscalingPolicy.Mode.OFF || pyroWave || packed444
+                || hdrOrTenBit || width <= 0 || height <= 0 || renderWidth <= 0 || renderHeight <= 0) {
+            return preferred;
+        }
+        int[] viewport = UpscalingPolicy.viewport(width, height, renderWidth, renderHeight, stretch);
+        UpscalingPolicy.Reason reason = UpscalingPolicy.unavailableReason(
+                preferred, width, height, viewport[2], viewport[3], false, false, true);
+        return reason == UpscalingPolicy.Reason.NO_UPSCALE ? UpscalingPolicy.Mode.OFF : preferred;
     }
 
     private String vulkanUnusedReason(VideoRendererChoice.Reason reason) {
@@ -432,6 +493,7 @@ final class MediaCodecVulkanHelper {
             if (handoverToVulkan || r.stopping) {
                 return;
             }
+            r.colorLut.onPresenterHandedBackToDirect();
             if (warp) {
                 declineFrameWarp(r.upscalingPolicy.getReason() == UpscalingPolicy.Reason.HDR ?
                         R.string.frame_warp_reason_hdr : R.string.frame_warp_reason_renderer);

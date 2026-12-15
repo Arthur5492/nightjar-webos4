@@ -171,6 +171,30 @@ pub fn choose_csv_file(window: *mut SDL_Window) -> FileChoice {
     receiver
 }
 
+/// Opens a system file picker filtered to Adobe `.cube` 3D LUT files (`pattern = "cube"`,
+/// matching SDL's extension-only filter syntax without wildcards).
+pub fn choose_cube_file(window: *mut SDL_Window) -> FileChoice {
+    struct Request {
+        sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
+        filter: SDL_DialogFileFilter,
+    }
+    unsafe extern "C" fn chosen(userdata: *mut std::ffi::c_void, files: *const *const c_char, _: i32) {
+        // SDL calls once; the request keeps the filter alive until this callback.
+        let request = unsafe { Box::from_raw(userdata.cast::<Request>()) };
+        let _ = request.sender.send(unsafe { chosen_path(files) });
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let request = Box::into_raw(Box::new(Request {
+        sender,
+        filter: SDL_DialogFileFilter { name: c"3D LUT files".as_ptr(), pattern: c"cube".as_ptr() },
+    }));
+    // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
+    unsafe {
+        SDL_ShowOpenFileDialog(Some(chosen), request.cast(), window, &(*request).filter, 1, std::ptr::null(), false);
+    }
+    receiver
+}
+
 /// A folder (`folder`) or a file of any type, to open.
 pub fn choose_path(window: *mut SDL_Window, folder: bool) -> FileChoice {
     type Sender = std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>;

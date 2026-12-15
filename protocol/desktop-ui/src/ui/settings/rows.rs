@@ -240,7 +240,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     // Video
     ("width", "list_resolution"), ("fps", "list_fps"), ("bitrate_kbps", "seekbar_bitrate_kbps"),
     ("lower_bitrate", "lower_bitrate"), ("mobile_bitrate", "list_mobile_bitrate_kbps"), ("codec", "video_format"),
-    ("hdr", "checkbox_enable_hdr"), ("hdr_format", "list_hdr_format"), ("hdr_calibration", "hdr_calibration"), ("prefer_yuv444", "sharp_color"), ("sdr_10bit", "checkbox_enable_sdr_10bit"),
+    ("hdr", "checkbox_enable_hdr"), ("hdr_format", "list_hdr_format"), ("hdr_calibration", "hdr_calibration"), ("color_lut", "color_lut"), ("prefer_yuv444", "sharp_color"), ("sdr_10bit", "checkbox_enable_sdr_10bit"),
     ("frame_warp", "checkbox_frame_warp"),
     ("rtx_hdr", "list_rtx_hdr"), ("rtx_video", "list_rtx_video"),
     ("adaptive_quality", "adaptive_quality_mode"), ("quality_min_short_edge", "adaptive_quality_min_resolution"),
@@ -306,7 +306,7 @@ pub(in crate::ui) const DESKTOP_MAIN: [&str; 4] = ["window_mode", "restart_night
 
 /// The action rows: they open a page or run a test and store nothing, so no setting key names them.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(in crate::ui) const ACTION_ROWS: [&str; 25] = ["mobile_bitrate", "hdr_calibration", "restart_nightjar", "controller_buttons", "controller_test", "keyboard_shortcuts", "stream_hotkeys",
+pub(in crate::ui) const ACTION_ROWS: [&str; 26] = ["mobile_bitrate", "hdr_calibration", "color_lut", "restart_nightjar", "controller_buttons", "controller_test", "keyboard_shortcuts", "stream_hotkeys",
     "connection_test", "pin_lock", "help", "report_problem", "check_updates_now", "sign_in", "about_app", "logs", "reset_all", "pyrowave_pace",
     "latency_benchmark", "export_latency_csv", "steamgriddb_key", "igdb_client_id", "igdb_client_secret",
     "simple_console", "simple_screen", "simple_back"];

@@ -591,7 +591,7 @@ impl Direct {
     /// # Safety
     /// As `draw`.
     #[allow(clippy::too_many_arguments)] // `draw`'s arguments plus the warp
-    unsafe fn draw_warped(&mut self, target: &ID3D11RenderTargetView, viewport: [f32; 4], picture: &Picture,
+    pub unsafe fn draw_warped(&mut self, target: &ID3D11RenderTargetView, viewport: [f32; 4], picture: &Picture,
         output: Output, tone: Tone, warp: &super::frame_warp::WarpDraw, mut lock: impl FnMut(&mut dyn FnMut())) -> Result<(), String> {
         // SAFETY: caller guarantees `target` and `picture.texture` belong to `self.device` on this thread.
         unsafe {

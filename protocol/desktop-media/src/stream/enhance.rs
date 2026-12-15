@@ -632,6 +632,8 @@ mod windows_impl {
         texture: *mut SDL_Texture,
         pass: Pass,
         pub label: String,
+        /// True when AI enhancement promotes SDR video into HDR10 PQ (NVIDIA RTX Video HDR).
+        pub sdr_to_hdr: bool,
     }
 
     /// Copies the SDR white point and HDR headroom of `from` into texture creation `props`.
@@ -701,7 +703,7 @@ mod windows_impl {
                         Ok::<_, String>(Pass::Amf { scaler, state: state.unwrap(), context, immediate, input, output, last_bridge: None })
                     })();
                     return match built {
-                        Ok(pass) => Ok(Self { key, texture, pass, label }),
+                        Ok(pass) => Ok(Self { key, texture, pass, label, sdr_to_hdr: plan.sdr_to_hdr }),
                         Err(e) => { SDL_DestroyTexture(texture); Err(e) }
                     };
                 }
@@ -710,7 +712,7 @@ mod windows_impl {
                     source.hdr().then_some(source.texture))?;
                 let picture = (source.picture.0 as u32, source.picture.1 as u32);
                 match Processor::new(device, &input, picture, &output, frame_rate, colors(source.colorspace, source.transfer, plan.hdr_output), Some((capability.engine, plan))) {
-                    Ok(processor) => Ok(Self { key, texture, pass: Pass::Processor(processor), label }),
+                    Ok(processor) => Ok(Self { key, texture, pass: Pass::Processor(processor), label, sdr_to_hdr: plan.sdr_to_hdr }),
                     Err(e) => { SDL_DestroyTexture(texture); Err(e) }
                 }
             }

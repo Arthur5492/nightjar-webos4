@@ -427,8 +427,26 @@ bool apiVersionSupported();
 Readiness probeVulkan(bool tenBit, VulkanLoader &vk, PyroProbeStage &stage);
 Readiness probeReadiness(bool tenBit, CustomDriverLibrary *custom);
 
-// Accessors for warp fragment SPIR-V so shaders_spv.h is compiled into a single TU.
+// Functions only the 3D color LUT pass uses, loaded independently of Frame Warp.
+struct LutFunctions {
+    bool loaded = false;
+    bool available = false;
+    PFN_vkCreateBuffer CreateBuffer = nullptr;
+    PFN_vkDestroyBuffer DestroyBuffer = nullptr;
+    PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements = nullptr;
+    PFN_vkBindBufferMemory BindBufferMemory = nullptr;
+    PFN_vkMapMemory MapMemory = nullptr;
+    PFN_vkUnmapMemory UnmapMemory = nullptr;
+    PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage = nullptr;
+    PFN_vkFreeCommandBuffers FreeCommandBuffers = nullptr;
+};
+
+// Accessors for warp and 3D LUT fragment SPIR-V so shaders_spv.h is compiled into a single TU.
 const uint32_t *warpPlanarCscFragSpv(size_t *sizeBytes);
 const uint32_t *warpSgsrFragSpv(size_t *sizeBytes);
+const uint32_t *lutPlanarCscFragSpv(size_t *sizeBytes);
+const uint32_t *lutSgsrFragSpv(size_t *sizeBytes);
+const uint32_t *warpLutPlanarCscFragSpv(size_t *sizeBytes);
+const uint32_t *warpLutSgsrFragSpv(size_t *sizeBytes);
 
 }  // namespace pyrowave_renderer

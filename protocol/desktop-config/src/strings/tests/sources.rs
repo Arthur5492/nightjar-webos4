@@ -1,7 +1,7 @@
 //! Source inventories for the desktop localization table tests (`SOURCES` and `MARKED_ONLY`).
 
 /// The UI sources, up to their test modules.
-pub(super) const SOURCES: [(&str, &str); 106] = [
+pub(super) const SOURCES: [(&str, &str); 107] = [
     ("strings.rs", include_str!("../../strings.rs")),
     ("app_types.rs", include_str!("../../app_types.rs")),
     ("gamepad_types.rs", include_str!("../../gamepad_types.rs")),
@@ -97,6 +97,7 @@ pub(super) const SOURCES: [(&str, &str); 106] = [
     ("ui/about.rs", include_str!("../../../../desktop-ui/src/ui/about.rs")),
     ("ui/latency_bench.rs", include_str!("../../../../desktop-ui/src/ui/latency_bench.rs")),
     ("ui/hdr_calibration.rs", include_str!("../../../../desktop-ui/src/ui/hdr_calibration.rs")),
+    ("ui/color_lut.rs", include_str!("../../../../desktop-ui/src/ui/color_lut.rs")),
     ("ui/control_center.rs", include_str!("../../../../desktop-ui/src/ui/control_center.rs")),
     ("ui/stream_hud.rs", include_str!("../../../../desktop-ui/src/ui/stream_hud.rs")),
     ("ui/doctor_card.rs", include_str!("../../../../desktop-ui/src/ui/doctor_card.rs")),
@@ -111,7 +112,7 @@ pub(super) const SOURCES: [(&str, &str); 106] = [
 ];
 
 /// Read for its marked texts and its toasts only: the stream code keeps its own overlay lines.
-pub(super) const MARKED_ONLY: [(&str, &str); 39] = [
+pub(super) const MARKED_ONLY: [(&str, &str); 40] = [
     ("app/launch_probe.rs", include_str!("../../../../desktop/src/app/launch_probe.rs")),
     ("stream/steamos_vrr/overlay_warning.rs", include_str!("../../../../desktop-media/src/stream/steamos_vrr/overlay_warning.rs")),
     ("stream/steamos_vrr/gr10_recovery.rs", include_str!("../../../../desktop-media/src/stream/steamos_vrr/gr10_recovery.rs")),
@@ -145,6 +146,7 @@ pub(super) const MARKED_ONLY: [(&str, &str); 39] = [
     ("stream/clipboard_sync.rs", include_str!("../../../../desktop-media/src/stream/clipboard_sync.rs")),
     ("stream/frame_warp.rs", include_str!("../../../../desktop-media/src/stream/frame_warp.rs")),
     ("stream/frame_warp/mesh.rs", include_str!("../../../../desktop-media/src/stream/frame_warp/mesh.rs")),
+    ("stream/lut.rs", include_str!("../../../../desktop-media/src/stream/lut.rs")),
     ("stream/touchpad.rs", include_str!("../../../../desktop-media/src/stream/touchpad.rs")),
     ("stream/pipeline.rs", include_str!("../../../../desktop-media/src/stream/pipeline.rs")),
     ("stream/pipeline/audio.rs", include_str!("../../../../desktop-media/src/stream/pipeline/audio.rs")),

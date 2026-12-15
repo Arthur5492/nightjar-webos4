@@ -170,6 +170,10 @@ bool VulkanRenderer::createSwapchain() {
     hdr10PlusDirty_ = true;
     outputDataspace_ = outputHdr_ ? choice.dataspaceOverride : 0;
     hdrToneMapped_ = hdrActive_ && !outputHdr_;
+    const bool prevOutputHdr = outputHdrAtomic_.exchange(outputHdr_, std::memory_order_release);
+    if (prevOutputHdr != outputHdr_ || outputDomainEpoch_.load(std::memory_order_relaxed) == 0) {
+        outputDomainEpoch_.fetch_add(1, std::memory_order_release);
+    }
     outputBits_ = chosen.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? 10 : 8;
     frontBuffer_ = shared;
     frontBufferUnavailable_ = frontBufferRequested_ && !shared;
@@ -396,9 +400,10 @@ void VulkanRenderer::applyHdrMetadata() {
     }
 }
 
-void VulkanRenderer::passHdr10Plus(const VideoFrame& frame) {
-    // HDR10+ describes PQ pictures only
-    const bool pq = outputHdr_ && config_.hdrTransfer == kHdrTransferPq;
+void VulkanRenderer::passHdr10Plus(const VideoFrame& frame, bool useLut) {
+    // HDR10+ describes uncalibrated PQ pictures only; omit dynamic metadata while a 3D LUT is
+    // actually applied to this frame so the display does not misinterpret the altered PQ signal.
+    const bool pq = outputHdr_ && config_.hdrTransfer == kHdrTransferPq && !useLut;
     const std::shared_ptr<const std::vector<uint8_t>> wanted = pq ? frame.hdr10Plus : nullptr;
     if (hdr10PlusWindow_.refused() || (wanted == hdr10PlusShown_ && !hdr10PlusDirty_)) {
         return;
@@ -413,15 +418,13 @@ void VulkanRenderer::passHdr10Plus(const VideoFrame& frame) {
             return;
         case Hdr10PlusResult::kSet:
         case Hdr10PlusResult::kCleared:
-            if (hdr10PlusCalls_++ == 0) {
+            if (result == Hdr10PlusResult::kSet && hdr10PlusCalls_++ == 0) {
                 ALOGI("HDR10+ metadata passed to the output window (%zu bytes, %.1f us)", wanted ? wanted->size() : 0,
                       callNs / 1e3);
             }
             hdr10PlusCallNs_ += callNs;
             hdr10PlusMaxCallNs_ = std::max(hdr10PlusMaxCallNs_, callNs);
-            if (result == Hdr10PlusResult::kSet) {
-                hdr10PlusState_ = kHdr10PlusPassed;
-            }
+            hdr10PlusState_ = result == Hdr10PlusResult::kSet ? kHdr10PlusPassed : kHdr10PlusNone;
             return;
         case Hdr10PlusResult::kUnsupported:
             ALOGE("HDR10+ not passed on: the output window is not the ANativeWindow this build knows (magic 0x%x, "
@@ -538,12 +541,16 @@ void VulkanRenderer::destroyConversion() {
     }
     imports_.clear();
 
+    if (lutPipeline_) vk_.vkDestroyPipeline(device_, lutPipeline_, nullptr);
+    if (lutPipelineLayout_) vk_.vkDestroyPipelineLayout(device_, lutPipelineLayout_, nullptr);
     if (pipeline_) vk_.vkDestroyPipeline(device_, pipeline_, nullptr);
     if (pipelineLayout_) vk_.vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
     if (descriptorPool_) vk_.vkDestroyDescriptorPool(device_, descriptorPool_, nullptr);
     if (setLayout_) vk_.vkDestroyDescriptorSetLayout(device_, setLayout_, nullptr);
     if (sampler_) vk_.vkDestroySampler(device_, sampler_, nullptr);
     if (conversion_) vk_.vkDestroySamplerYcbcrConversion(device_, conversion_, nullptr);
+    lutPipeline_ = VK_NULL_HANDLE;
+    lutPipelineLayout_ = VK_NULL_HANDLE;
     pipeline_ = VK_NULL_HANDLE;
     pipelineLayout_ = VK_NULL_HANDLE;
     descriptorPool_ = VK_NULL_HANDLE;
