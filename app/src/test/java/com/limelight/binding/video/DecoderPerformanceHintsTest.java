@@ -4,7 +4,6 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 
@@ -17,8 +16,8 @@ import static org.junit.Assert.assertTrue;
 @RunWith(RobolectricTestRunner.class)
 public class DecoderPerformanceHintsTest {
     private static String renderer() throws Exception {
-        return new String(Files.readAllBytes(
-                Paths.get("src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java")), StandardCharsets.UTF_8);
+        return Files.readString(Paths.get(
+                "src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java")).replace("\r\n", "\n");
     }
 
     private static String rendererLoop(String source) {
@@ -106,8 +105,8 @@ public class DecoderPerformanceHintsTest {
     @Test
     @org.robolectric.annotation.Config(sdk = 34, shadows = ThrowingHintSessionShadow.class)
     public void adpfGuardsZeroFrameRateAndPowerHalRuntimeExceptions() throws Exception {
-        String hints = new String(Files.readAllBytes(
-                Paths.get("src/main/java/com/limelight/binding/video/DecoderPerformanceHints.java")), StandardCharsets.UTF_8);
+        String hints = Files.readString(Paths.get(
+                "src/main/java/com/limelight/binding/video/DecoderPerformanceHints.java")).replace("\r\n", "\n");
         assertTrue(hints.contains("enabled && frameRate > 0"));
         assertTrue(hints.contains("if (frameRate > 0)"));
 

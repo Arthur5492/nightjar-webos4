@@ -68,7 +68,7 @@ public class RustEngineJniParityTest {
     }
 
     private static String read(String name) throws IOException {
-        return new String(Files.readAllBytes(new File(rustSources(), name).toPath()), StandardCharsets.UTF_8);
+        return Files.readString(new File(rustSources(), name).toPath()).replace("\r\n", "\n");
     }
 
     /** A Rust export: JNI parameter types and names after JNIEnv and the class, and the return type. */

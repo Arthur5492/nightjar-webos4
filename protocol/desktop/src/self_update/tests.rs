@@ -146,7 +146,7 @@ fn the_silent_setup_keeps_its_folder_and_starts_nightjar_again() {
 
 #[test]
 fn the_setup_keeps_what_the_update_relies_on() {
-    let iss = include_str!("../../packaging/windows/nightjar.iss");
+    let iss = include_str!("../../packaging/windows/nightjar.iss").replace("\r\n", "\n");
     assert!(iss.contains("PrivilegesRequired=lowest"), "no UAC prompt");
     assert!(iss.contains("AppId={{6A3C8F12-5E7B-4D2A-9C41-7B0E8D3F2A65}"), "the same install is upgraded");
     assert!(iss.contains("DisableDirPage=yes") && !iss.contains("UsePreviousAppDir=no"), "the same folder");
