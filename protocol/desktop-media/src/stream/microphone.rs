@@ -489,6 +489,130 @@ fn canceller_failed(fail: &std::sync::mpsc::Sender<String>, shared: &Shared, err
     }
 }
 
+/// How long the background Windows microphone opener (`nightjar-mic-open`) waits for a retiring
+/// `nightjar-voice-capture` thread to release `CLSID_CWMAUDIOAEC` and `IMMNotificationClient`
+/// before falling back to plain SDL capture. Never waited on the main UI thread (nightjar#376).
+#[cfg(any(windows, test))]
+const VOICE_RETIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Lightweight completion signal used so `VoiceCapture::drop` never blocks the main UI thread on
+/// `thread.join()` while a background `nightjar-mic-open` thread can still wait (bounded) for the
+/// previous capture thread's COM teardown before opening a new DSP (nightjar#376).
+#[cfg(any(windows, test))]
+#[derive(Clone)]
+pub(super) struct CompletionSignal(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+#[cfg(any(windows, test))]
+impl CompletionSignal {
+    pub(super) fn new() -> Self {
+        Self(Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())))
+    }
+
+    pub(super) fn finish(&self) {
+        let mut done = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.0.1.notify_all();
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut done = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, result) = self
+                .0
+                .1
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if result.timed_out() && !*done {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// RAII guard that fires [`CompletionSignal::finish`] on drop (even on early return or panic),
+/// declared first in the worker thread so it runs after COM objects and watchers drop.
+#[cfg(any(windows, test))]
+pub(super) struct CompletionGuard(CompletionSignal);
+
+#[cfg(any(windows, test))]
+impl CompletionGuard {
+    pub(super) fn new(signal: CompletionSignal) -> Self {
+        Self(signal)
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+/// Tracks the most recent retiring `VoiceCapture` thread so `VoiceCapture::drop` stays
+/// non-blocking on the main thread while `nightjar-mic-open` serializes COM teardown off-thread.
+#[cfg(any(windows, test))]
+struct RetireSlot(std::sync::Mutex<Option<CompletionSignal>>);
+
+#[cfg(any(windows, test))]
+impl RetireSlot {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    fn register(&self, signal: CompletionSignal) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(signal);
+    }
+
+    fn wait_previous(&self, timeout: std::time::Duration) -> bool {
+        let pending = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(signal) = pending else {
+            return true;
+        };
+        let finished = signal.wait_timeout(timeout);
+        if finished {
+            let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(&cur.0, &signal.0)) {
+                *slot = None;
+            }
+        }
+        finished
+    }
+}
+
+#[cfg(windows)]
+static VOICE_RETIRE: RetireSlot = RetireSlot::new();
+
+/// Records an unfinished `nightjar-voice-capture` thread from `VoiceCapture::drop` without
+/// blocking the caller (main UI) thread.
+#[cfg(windows)]
+pub(super) fn note_voice_retiring(signal: CompletionSignal) {
+    VOICE_RETIRE.register(signal);
+}
+
+/// Consumes `reopen_requested` only when no asynchronous microphone open is currently in flight,
+/// so rapid multi-event audio hotplug bursts coalesce into a single reopen after the active open
+/// settles instead of spawning overlapping opener threads (nightjar#376).
+fn take_reopen_when_ready(opening: bool, reopen_requested: &std::sync::atomic::AtomicBool) -> bool {
+    if opening {
+        return false;
+    }
+    reopen_requested.swap(false, Ordering::AcqRel)
+}
+
 /// Windows: what opening the echo canceller came to, on its own thread.
 #[cfg(windows)]
 enum Opened {
@@ -574,7 +698,11 @@ impl Microphone {
 
     /// Returns whether audio endpoint hotplug asked to reopen this microphone.
     pub fn take_reopen_requested(&self) -> bool {
-        self.reopen_requested.swap(false, Ordering::AcqRel)
+        #[cfg(windows)]
+        let opening = matches!(self.voice, Voice::Opening(_));
+        #[cfg(not(windows))]
+        let opening = false;
+        take_reopen_when_ready(opening, &self.reopen_requested)
     }
 
     /// Opens the microphone with echo cancellation as `echo` asks, where this system has it. On
@@ -701,18 +829,33 @@ impl Microphone {
         #[cfg(windows)]
         if let Voice::Opening(answer) = &self.voice {
             match answer.try_recv() {
-                Ok(Opened::Voice(voice, failed)) => self.voice = Voice::Running { _capture: voice, failed },
+                Ok(Opened::Voice(voice, failed)) => {
+                    if self.reopen_requested.load(Ordering::Acquire) {
+                        // Another audio device change arrived while this capture was opening:
+                        // retire it non-blockingly and let `route_microphones` perform one clean
+                        // reopen against the settled default devices.
+                        self.voice = Voice::None;
+                        drop(voice);
+                        self.shared.wake();
+                    } else {
+                        self.voice = Voice::Running { _capture: voice, failed };
+                    }
+                }
                 Ok(Opened::Plain(why)) => {
                     self.voice = Voice::None;
-                    if let Some(why) = why {
-                        without_echo_cancellation(&self.shared, crate::strings::trf("Echo cancellation could not start: {}. The microphone is sent without it.", &[&why]));
-                    } else if self.echo == MicEcho::Auto && self._default_watch.is_none() {
-                        self._default_watch = super::voice_capture::DefaultAudioWatch::start(
-                            self.reopen_requested.clone(),
-                            self.shared.waker(),
-                        );
+                    if self.reopen_requested.load(Ordering::Acquire) {
+                        self.shared.wake();
+                    } else {
+                        if let Some(why) = why {
+                            without_echo_cancellation(&self.shared, crate::strings::trf("Echo cancellation could not start: {}. The microphone is sent without it.", &[&why]));
+                        } else if self.echo == MicEcho::Auto && self._default_watch.is_none() {
+                            self._default_watch = super::voice_capture::DefaultAudioWatch::start(
+                                self.reopen_requested.clone(),
+                                self.shared.waker(),
+                            );
+                        }
+                        self.start_sdl(SDL_AUDIO_DEVICE_DEFAULT_RECORDING)?;
                     }
-                    self.start_sdl(SDL_AUDIO_DEVICE_DEFAULT_RECORDING)?;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -743,11 +886,20 @@ impl Microphone {
         let spawned = std::thread::Builder::new().name("nightjar-mic-open".into()).spawn(move || {
             let wanted = echo.wanted(echo == MicEcho::Auto && super::voice_capture::private_output());
             let opened = if plan(wanted, true, &[]) == Source::VoiceCapture {
-                match Self::start_voice(shared.clone(), sender, gain, cleanup, reopen_requested) {
-                    Ok((voice, failed)) => Opened::Voice(voice, failed),
-                    Err(error) => {
-                        eprintln!("nightjar: Windows' echo cancellation cannot run ({error}); the microphone is sent without it");
-                        Opened::Plain(Some(error))
+                if !VOICE_RETIRE.wait_previous(VOICE_RETIRE_TIMEOUT) {
+                    let error = format!(
+                        "the previous echo canceller did not close within {} s",
+                        VOICE_RETIRE_TIMEOUT.as_secs()
+                    );
+                    eprintln!("nightjar: Windows' echo cancellation cannot reopen ({error}); the microphone is sent without it");
+                    Opened::Plain(Some(error))
+                } else {
+                    match Self::start_voice(shared.clone(), sender, gain, cleanup, reopen_requested) {
+                        Ok((voice, failed)) => Opened::Voice(voice, failed),
+                        Err(error) => {
+                            eprintln!("nightjar: Windows' echo cancellation cannot run ({error}); the microphone is sent without it");
+                            Opened::Plain(Some(error))
+                        }
                     }
                 }
             } else {
@@ -793,12 +945,14 @@ impl Microphone {
                 &scaled[..]
             };
             match encoder.encode(samples) {
-                Ok(packet) => {
-                    if sender.try_send(packet).is_ok() {
+                Ok(packet) => match sender.try_send(packet) {
+                    Ok(()) => {
                         frames_shared.wake();
+                        true
                     }
-                    true
-                }
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+                },
                 Err(error) => {
                     frames_shared.notify(Notice::MicrophoneFailed(error));
                     false
@@ -1484,5 +1638,51 @@ mod tests {
             PermissionStep::OpenNow
         );
         assert!(new_dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn voice_retire_slot_is_non_blocking_on_register_and_bounded_on_wait() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let slot = RetireSlot::new();
+        assert!(slot.wait_previous(Duration::from_millis(20)));
+
+        // Registering a still-running capture returns immediately without blocking.
+        let fast = CompletionSignal::new();
+        let fast_guard = CompletionGuard::new(fast.clone());
+        let reg_start = Instant::now();
+        slot.register(fast.clone());
+        assert!(reg_start.elapsed() < Duration::from_millis(50));
+
+        // Background opener waits cleanly for a fast teardown and clears the slot.
+        let finisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            drop(fast_guard);
+        });
+        assert!(slot.wait_previous(Duration::from_secs(1)));
+        assert!(fast.is_finished());
+        finisher.join().unwrap();
+
+        // A wedged capture times out within the bounded budget instead of hanging, then clears
+        // once the stuck thread eventually finishes.
+        let wedged = CompletionSignal::new();
+        slot.register(wedged.clone());
+        let wait_start = Instant::now();
+        assert!(!slot.wait_previous(Duration::from_millis(30)));
+        assert!(wait_start.elapsed() < Duration::from_millis(500));
+
+        wedged.finish();
+        assert!(slot.wait_previous(Duration::from_millis(50)));
+        assert!(VOICE_RETIRE_TIMEOUT >= Duration::from_secs(1));
+        assert!(VOICE_RETIRE_TIMEOUT <= Duration::from_secs(5));
+
+        // Rapid audio hotplug bursts while an async open is in flight stay armed without
+        // triggering duplicate concurrent reopens until opening finishes.
+        let reopen = AtomicBool::new(true);
+        assert!(!take_reopen_when_ready(true, &reopen));
+        assert!(reopen.load(Ordering::Acquire), "flag stays armed for post-open reopen");
+        assert!(take_reopen_when_ready(false, &reopen));
+        assert!(!reopen.load(Ordering::Acquire));
     }
 }

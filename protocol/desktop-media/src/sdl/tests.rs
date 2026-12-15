@@ -364,8 +364,8 @@ fn exclusive_fullscreen_mode_selection_matches_physical_pixels_for_hidpi() {
         refresh_rate,
     };
 
-    // macOS BetterDisplay HiDPI 2240x1260@2x (4480x2520 backing) covers a 2560x1440 stream
-    // even though logical points 2240x1260 < 2560x1440 (nightjar#355).
+    // HiDPI-only 2240x1260@2x (4480x2520 backing) covers a 2560x1440 stream
+    // even though logical points 2240x1260 < 2560x1440.
     let hidpi_only = [
         mode(1920, 1080, 1.0, 240.0),
         mode(2240, 1260, 2.0, 240.0),
@@ -403,4 +403,27 @@ fn exclusive_fullscreen_mode_selection_matches_physical_pixels_for_hidpi() {
         pick_exclusive_fullscreen_mode(&smaller, 2560, 1440, 120.0, None),
         None
     );
+}
+
+#[test]
+fn macos_keeps_scaled_desktop_geometry_and_checks_the_completed_transition() {
+    let current = Some((2240, 1260, 2.0));
+    assert!(compatible_fullscreen_geometry(true, current, (2240, 1260, 2.0)));
+    assert!(!compatible_fullscreen_geometry(true, current, (1280, 720, 2.0)));
+    assert!(!compatible_fullscreen_geometry(true, current, (2560, 1440, 1.0)));
+    assert!(compatible_fullscreen_geometry(false, current, (2560, 1440, 1.0)));
+    assert!(compatible_fullscreen_geometry(true, Some((1920, 1080, 1.0)), (2560, 1440, 1.0)));
+
+    // Exact match, secondary-monitor origin, and 1-point fractional-scale rounding pass.
+    assert!(fullscreen_covers_display((0, 0), (2240, 1260), (0, 0, 2240, 1260)));
+    assert!(fullscreen_covers_display((2560, 0), (2240, 1260), (2560, 0, 2240, 1260)));
+    assert!(fullscreen_covers_display((1, -1), (2239, 1261), (0, 0, 2240, 1260)));
+
+    // Vertical offset from stale mainDisplayHeight (e.g. 2240x1260 -> 2560x1440) fails.
+    assert!(!fullscreen_covers_display((0, -180), (2560, 1440), (0, 0, 2560, 1440)));
+    // Shrunk 1280x720 window left on a 2240x1260 HiDPI desktop fails.
+    assert!(!fullscreen_covers_display((0, 220), (1280, 720), (0, 0, 2240, 1260)));
+    // Degenerate bounds fail safely.
+    assert!(!fullscreen_covers_display((0, 0), (0, 0), (0, 0, 2240, 1260)));
+    assert!(!fullscreen_covers_display((0, 0), (2240, 1260), (0, 0, 0, 0)));
 }
