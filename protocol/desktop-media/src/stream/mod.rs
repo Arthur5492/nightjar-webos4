@@ -464,6 +464,8 @@ pub struct Streaming {
     last_command: Option<Instant>,
     audio_status: ([u8; 16], Instant),
     controller_mouse_active: bool,
+    /// When the next 250 Hz controller-mouse tick is due, so `wait()` wakes right on cadence.
+    controller_mouse_next_tick: Option<Instant>,
     /// A Guide held for the setting's time asks for the stream menu; main opens it with the window.
     guide_menu: bool,
     /// A Guide press waits on the loop's tick, so the loop wakes often.

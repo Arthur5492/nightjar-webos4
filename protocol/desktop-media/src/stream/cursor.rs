@@ -123,14 +123,32 @@ impl OverlaySprite {
     }
 }
 
-/// The OS cursor surface's scale: surface pixels per stream pixel. SDL draws a color cursor
-/// surface in points on macOS (a 32-pixel surface shows as 64 physical pixels on a 2x display)
-/// but in physical pixels elsewhere, where SDL's DPI-scaled cursors are opt-in and off by
-/// default. `dst_w` is the picture's width in render pixels.
-fn os_cursor_scale(dst_w: f32, stream_w: i32, pixel_density: f32) -> f32 {
+/// Whether SDL sizes `SDL_CreateColorCursor` surfaces in logical points rather than physical
+/// pixels: macOS/iOS (`NSImage` points) and Linux Wayland (`Wayland_ShowCursor` sets
+/// `wp_viewport_set_destination` to the custom surface's dimensions in logical surface units when
+/// the window uses `SDL_WINDOW_HIGH_PIXEL_DENSITY`). Windows and X11 draw them in physical pixels.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn os_cursor_in_points() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn os_cursor_in_points() -> bool {
+    crate::sdl::video_driver_is("wayland")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+fn os_cursor_in_points() -> bool {
+    false
+}
+
+/// The OS cursor surface's scale: surface pixels per stream pixel. `dst_w` is the picture's width
+/// in render pixels, and `in_points` is true when SDL interprets the cursor surface in logical
+/// points (macOS/iOS and Linux Wayland) so it must be divided by `pixel_density`.
+fn os_cursor_scale_for(dst_w: f32, stream_w: i32, pixel_density: f32, in_points: bool) -> f32 {
     let pixels = dst_w / stream_w as f32;
-    if cfg!(any(target_os = "macos", target_os = "ios")) {
-        // Render pixels per point: an NSImage cursor is sized in points.
+    if in_points {
+        // Render pixels per logical point: macOS NSImage and Wayland wp_viewport cursors are sized in points.
         let density = if pixel_density.is_finite() {
             pixel_density.clamp(1.0, 4.0)
         } else {
@@ -140,6 +158,10 @@ fn os_cursor_scale(dst_w: f32, stream_w: i32, pixel_density: f32) -> f32 {
     } else {
         pixels
     }
+}
+
+fn os_cursor_scale(dst_w: f32, stream_w: i32, pixel_density: f32) -> f32 {
+    os_cursor_scale_for(dst_w, stream_w, pixel_density, os_cursor_in_points())
 }
 
 /// One cached OS cursor (`SDL_CreateColorCursor`) with the compact received image it was made
@@ -1283,9 +1305,10 @@ mod tests {
             w: 3456.0,
             h: 2234.0,
         };
-        // macOS cursors are surfaces in points; elsewhere they are physical pixels.
+        // macOS and Wayland cursors are surfaces in logical points; elsewhere they are physical pixels.
+        let in_points = os_cursor_in_points();
         let expected = |width: f32| {
-            if cfg!(target_os = "macos") {
+            if in_points {
                 width / 2.0 / 3456.0
             } else {
                 width / 3456.0
@@ -1300,6 +1323,10 @@ mod tests {
         // No picture: the last scale stays.
         cursor.set_picture(&dst, (0, 0), 2.0);
         assert_eq!(cursor.picture_scale, Some(expected(1728.0)));
+        // Logical-point backends (macOS, Linux Wayland HiDPI) divide by pixel density so fractional
+        // or integer Wayland scales (e.g. 2.65x on 4K) do not double-scale the host cursor.
+        assert!((os_cursor_scale_for(3840.0, 3840, 2.65, true) - (1.0 / 2.65)).abs() < 1e-6);
+        assert_eq!(os_cursor_scale_for(3840.0, 3840, 2.65, false), 1.0);
     }
 
     #[test]

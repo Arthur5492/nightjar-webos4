@@ -271,11 +271,14 @@ impl Streaming {
             }
         }
         self.controller_mouse_active = false;
+        self.controller_mouse_next_tick = None;
         if self.settings.controllers && self.facts.role != AppRole::RemoteMonitor && !self.menu_visible && (self.focused || self.settings.background_controllers) {
             // Only while a controller drives the mouse: a pad's mouse sends nothing otherwise, and
             // each input lock wakes the control thread.
             if pads.mouse_active() {
                 self.session.input(|q| self.controller_mouse_active = pads.update_mouse(q));
+                let now = Instant::now();
+                self.controller_mouse_next_tick = pads.mouse_next_tick_in(now).map(|due| now + due);
             }
             // Only while a Guide press is pending: otherwise no input lock or control-thread wake per loop.
             if pads.guide_waiting() {

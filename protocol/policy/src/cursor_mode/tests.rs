@@ -441,6 +441,38 @@ fn the_controller_mouse_is_followed_and_never_switches() {
     assert_eq!(m.decision().mode, Mode::Absolute);
 }
 
+#[test]
+fn controller_mouse_follows_one_pixel_steps_at_4k_without_recentre_capture() {
+    let picture = (3840, 2160);
+    let follow_tol = controller_follow_tolerance(picture);
+    let to_norm = |px: u32, extent: u32| ((u64::from(px) * 65535 + u64::from(extent - 1) / 2) / u64::from(extent - 1)) as u16;
+    for density in [2.0_f64, 2.65_f64] {
+        let echo_tol = echo_tolerance(picture, density);
+        let mut m = AutomaticMouse::new(picture);
+        let mut local = (to_norm(1920, picture.0), to_norm(1080, picture.1));
+        m.on_state(0, visible(local.0, local.1), Some(local), echo_tol);
+        // 1-pixel increments stay well under echo_tolerance (~9.6 px at 4K) yet must still be
+        // followed immediately without tripping game recentring detection.
+        for step in 1..=12u32 {
+            let next = (to_norm(1920 + step, picture.0), local.1);
+            assert_eq!(
+                m.on_controller_mouse_state(
+                    u64::from(step) * 8,
+                    visible(next.0, next.1),
+                    Some(local),
+                    echo_tol,
+                    follow_tol,
+                ),
+                Some(next),
+                "step={step} density={density}"
+            );
+            local = next;
+            assert!(!m.awaiting_relative(u64::from(step) * 8));
+        }
+        assert_eq!(m.decision().mode, Mode::Absolute);
+    }
+}
+
 /// A game that keeps its visible cursor on one spot and puts it back after every move: the host
 /// reports that spot again after each move it injects. Those reports are host moves, also when
 /// the client's own first move landed on that spot and the host acknowledged it, so the next

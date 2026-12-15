@@ -204,6 +204,11 @@ impl Gamepads {
         active
     }
 
+    /// Remaining time until the next 250 Hz controller-mouse tick, or `None` when inactive.
+    pub fn mouse_next_tick_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.pads.iter().filter_map(|pad| pad.mouse.next_tick_in(now)).min()
+    }
+
     /// What the user chose for the controller's buttons in the stream menu.
     pub fn menu_buttons(&self) -> &nightjar_policy::stream_menu::Buttons {
         &self.menu_buttons

@@ -335,17 +335,30 @@ impl Streaming {
                     Wait::For(Duration::from_micros(due - now))
                 }
             }
-            None => Wait::For(Duration::from_millis(if self.controller_mouse_active || self.guide_waiting || self.audio_status.0.iter().any(|flags| *flags != 0) { 20 } else if self.overlay_visible { 250 } else { 500 })),
+            None => Wait::For(Duration::from_millis(if self.guide_waiting || self.audio_status.0.iter().any(|flags| *flags != 0) { 20 } else if self.overlay_visible { 250 } else { 500 })),
         };
         // A hide from the PC waiting out its delay, a held shortcut's release, the launch
-        // curtain's quiet watch, an idle overlay fallback and the end of automatic mouse mode's
-        // recentring window wake the loop when due.
+        // curtain's quiet watch, an idle overlay fallback, the 250 Hz controller-mouse tick,
+        // and the end of automatic mouse mode's recentring window wake the loop when due.
         let now = Instant::now();
         let overlay_wake = self
             .overlay_redraw_at
             .filter(|_| self.overlay_visible)
             .map(|due| due.saturating_duration_since(now));
-        let wake = [self.cursor.hide_in(now), self.shortcut_release_in(now), self.curtain_wake_in(now), overlay_wake, self.mouse_update_in()]
+        let controller_mouse_wake = self
+            .controller_mouse_active
+            .then(|| {
+                self.controller_mouse_next_tick
+                    .map_or(crate::controller_mouse::TICK_PERIOD, |due| due.saturating_duration_since(now))
+            });
+        let wake = [
+            self.cursor.hide_in(now),
+            self.shortcut_release_in(now),
+            self.curtain_wake_in(now),
+            overlay_wake,
+            controller_mouse_wake,
+            self.mouse_update_in(),
+        ]
             .into_iter()
             .flatten()
             .min();
