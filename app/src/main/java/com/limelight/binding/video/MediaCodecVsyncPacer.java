@@ -791,7 +791,7 @@ final class MediaCodecVsyncPacer {
 
     private long fastDisplayNs(long releaseNs, long vsyncNs, long intervalNs, long leadNs, boolean restart) {
         long previousTurnNs = restart ? 0 : refreshSlot.vsyncNs;
-        long previousTargetNs = previousTurnNs != 0 ? refreshSlot.targetNs : 0;
+        long previousTargetNs = refreshSlot.vsyncNs != 0 ? refreshSlot.targetNs : 0;
         long slackNs = latchSlackNs(releaseNs, vsyncNs, intervalNs, leadNs);
         // A frame arriving early can still take its predecessor's turn. Keep the
         // claim across jitter, letting the planner shed a sustained offset.
@@ -811,7 +811,8 @@ final class MediaCodecVsyncPacer {
         boolean atEdge = previousTurnNs != 0 && slackNs > intervalNs - intervalNs / 16 &&
                 Math.abs(refreshSlot.vsyncNs - previousTurnNs - intervalNs) < intervalNs / 2;
         if (refreshSlot.holdNs == 0 && !atEdge) {
-            // Return to immediate timestamps without reversing a pending pair.
+            // Return to immediate timestamps without reversing a pending pair,
+            // including when a tight burst restarts right after a held frame.
             refreshSlot.targetNs = Math.max(releaseNs, previousTargetNs + 1);
         }
         return refreshSlot.targetNs;
@@ -1049,7 +1050,8 @@ final class MediaCodecVsyncPacer {
             }
             r.framePresenter.releaseOutputFrame(r.heldIndex, releaseNs);
             // Sample the final output after any scheduler replacement and before codec handoff.
-            reportPhaseSlack(nowNs);
+            // Never report 60 Hz phase slack when the stream runs above the reported display rate.
+            if (!streamExceedsDisplayRefresh()) reportPhaseSlack(nowNs);
         }
     }
 

@@ -42,6 +42,10 @@ public class MediaCodecPhaseReportTest {
     @Before public void resetBridge() {
         SlackBridge.slacks.clear();
         SlackBridge.intervals.clear();
+        SlackBridge.hostClockSchedules = 0;
+        SlackBridge.gridSchedules = 0;
+        SlackBridge.hostClockOffsetNs = 0;
+        SlackBridge.lastScheduledPresentNs = 0;
         OneFrameCodec.onHandoff = null;
     }
 
@@ -214,6 +218,90 @@ public class MediaCodecPhaseReportTest {
                 assertEquals(i * period < 300_000_000L ? period : 0L, hold);
                 if (i == 0) assertEquals(tick + 3 * period - period / 2, stamp);
                 if (i == 49) assertEquals(ready, stamp);
+            }
+        }
+    }
+
+    @Test public void fastPanelBurstRestartAfterAHeldTurnDoesNotReverseTimestamp() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            for (int rate : new int[] {120_000, 144_000}) {
+                long period = 1_000_000_000_000L / rate;
+                MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+                renderer.setStreamFrameRateMilliHz(rate);
+                renderer.vsyncIntervalNs = period;
+                renderer.refreshSlotsEnabled = true;
+                renderer.onFrameTimeline(VSYNC_NS, VSYNC_NS + 2 * period, VSYNC_NS + period);
+                long first = VSYNC_NS + 100_000L;
+                assertEquals(first, renderer.vsyncPacer.latencyDisplayNs(first));
+                // Second frame lands before the same latch -> held one refresh in the future.
+                long heldReady = VSYNC_NS + period / 2;
+                long heldStamp = renderer.vsyncPacer.latencyDisplayNs(heldReady);
+                assertTrue("held frame must be stamped ahead of readiness at " + rate, heldStamp > heldReady + period);
+                // Tight decoder-drain burst (< interval / 4) triggers restart while heldStamp is still pending.
+                long burstReady = heldReady + 200_000L;
+                long burstStamp = renderer.vsyncPacer.latencyDisplayNs(burstReady);
+                assertEquals("tight burst after a held turn must not reverse timestamp at " + rate,
+                        heldStamp + 1, burstStamp);
+            }
+        }
+    }
+
+    /**
+     * Nightjar #379: when the stream runs faster than Android's reported display mode (e.g. 90 fps
+     * on a 60 Hz-reporting TV), Real VRR / PC frame times still paces via HostFrameClock without
+     * 60 Hz vsync grid clamping or 60 Hz phase reports, while VRR-off stays immediate.
+     */
+    @Test public void realVrrAboveReportedDisplayRefreshPacesOnHostClockWithoutGridOrPhaseReports() throws Exception {
+        long interval60 = 16_666_667L;
+        int[] modes = {
+                PreferenceConfiguration.FRAME_PACING_MIN_LATENCY,
+                PreferenceConfiguration.FRAME_PACING_BALANCED,
+                PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS,
+                PreferenceConfiguration.FRAME_PACING_CAP_FPS
+        };
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            for (boolean hostFrameTimes : new boolean[] {false, true}) {
+                for (int mode : modes) {
+                    SlackBridge.slacks.clear();
+                    SlackBridge.intervals.clear();
+                    SlackBridge.hostClockSchedules = 0;
+                    SlackBridge.gridSchedules = 0;
+                    SlackBridge.hostClockOffsetNs = 4_000_000L;
+                    SlackBridge.lastScheduledPresentNs = 0;
+
+                    MediaCodecDecoderRenderer renderer = renderer(controller.get(), hostFrameTimes);
+                    PreferenceConfiguration prefs = ReflectionHelpers.getField(renderer, "prefs");
+                    prefs.framePacing = mode;
+                    prefs.vrr = hostFrameTimes;
+                    renderer.setStreamFrameRateMilliHz(90_000);
+                    ReflectionHelpers.setField(renderer, "vsyncTimeNs", VSYNC_NS);
+                    ReflectionHelpers.setField(renderer, "vsyncIntervalNs", interval60);
+                    ReflectionHelpers.setField(renderer, "vsyncPresentationDeadlineNs", DEADLINE_NS);
+                    ReflectionHelpers.setField(renderer, "outputVsyncAvailable", true);
+                    ReflectionHelpers.setField(renderer, "outputHasArrSupport", false);
+                    HostFrameClock clock = ReflectionHelpers.getField(renderer, "hostFrameClock");
+                    ReflectionHelpers.setField(clock, "scheduling", hostFrameTimes);
+                    clock.onQueued(1L, 11_111L);
+                    renderer.videoDecoder = MediaCodec.createDecoderByType("video/avc");
+                    try {
+                        assertTrue(renderer.vsyncPacer.streamExceedsDisplayRefresh());
+                        long ready = VSYNC_NS + 5_000_000L;
+                        long stamp = releaseOutput(renderer, 0, ready);
+                        String label = "hostFrameTimes=" + hostFrameTimes + ", mode=" + mode;
+                        assertTrue(label + ": must not send 60 Hz phase reports", SlackBridge.slacks.isEmpty());
+                        assertEquals(label + ": must not quantize onto 60 Hz grid", 0, SlackBridge.gridSchedules);
+                        if (hostFrameTimes) {
+                            assertEquals(label + ": must pace via HostFrameClock", 1, SlackBridge.hostClockSchedules);
+                            assertEquals(label + ": must release at host-clock timestamp",
+                                    SlackBridge.lastScheduledPresentNs, stamp);
+                        } else {
+                            assertEquals(label + ": VRR-off must stay immediate", 0, SlackBridge.hostClockSchedules);
+                            assertEquals(label + ": VRR-off must release immediately", ready, stamp);
+                        }
+                    } finally {
+                        renderer.videoDecoder.release();
+                    }
+                }
             }
         }
     }
@@ -735,14 +823,27 @@ public class MediaCodecPhaseReportTest {
     public static class SlackBridge {
         static final List<Long> slacks = new ArrayList<>();
         static final List<Long> intervals = new ArrayList<>();
+        static int hostClockSchedules;
+        static int gridSchedules;
+        static long hostClockOffsetNs;
+        static long lastScheduledPresentNs;
         @Implementation protected static void __staticInitializer__() { }
         @Implementation protected static boolean reportFrameSlack(long slackNs, long intervalNs) {
             slacks.add(slackNs);
             intervals.add(intervalNs);
             return false;
         }
+        @Implementation protected static boolean presentClockSchedule(long hostUs, long readyNs, long[] out) {
+            hostClockSchedules++;
+            out[0] = readyNs + hostClockOffsetNs;
+            out[1] = hostClockOffsetNs / 1000L;
+            out[2] = hostClockOffsetNs / 1000L;
+            lastScheduledPresentNs = out[0];
+            return true;
+        }
         @Implementation protected static boolean presentClockScheduleOnGrid(long hostUs, long readyNs,
                 long anchorNs, long intervalNs, long leadNs, long slackNs, long[] out) {
+            gridSchedules++;
             out[0] = readyNs;
             out[1] = anchorNs + intervalNs;
             out[2] = 1;

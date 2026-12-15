@@ -290,7 +290,9 @@ final class MediaCodecFramePresenter {
         int drained = 0;
         boolean shown = true;
         boolean exceedsRefresh = r.vsyncPacer.streamExceedsDisplayRefresh();
-        boolean scheduled = cachedSchedulesFrames() && !exceedsRefresh;
+        // ReleasePort.timing() disables the vsync grid when streamExceedsDisplayRefresh() is true,
+        // letting VRR / host frame times pace via HostFrameClock.presentNs() without 60 Hz clamping (nightjar#379).
+        boolean scheduled = cachedSchedulesFrames();
         boolean smooth = cachedRecoversDebt();
         if (cadenceGuard.consumePendingFlush()) {
             resetAccumulators();
@@ -406,7 +408,14 @@ final class MediaCodecFramePresenter {
             boolean displayQueueDrop = !exceedsRefresh && displayQueueDropDue(releaseNs);
             long displayAtNs;
             long handoffAtNs;
-            if (exceedsRefresh) {
+            if (r.hostFrameTimes && (exceedsRefresh ||
+                    (r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS &&
+                     r.prefs.framePacing != PreferenceConfiguration.FRAME_PACING_CAP_FPS))) {
+                // Real VRR / PC frame times: pace on the host frame clock without quantizing to a
+                // lower reported display refresh (e.g. 90/120 fps on a 60 Hz-reporting TV, nightjar#379).
+                displayAtNs = r.hostFrameClock.presentNs(lastPtsUs, releaseNs);
+                handoffAtNs = displayAtNs;
+            } else if (exceedsRefresh) {
                 // Stream runs faster than Android's reported display refresh (e.g. 90/120 fps on a TV
                 // reporting 60 Hz UI mode, nightjar#231): release immediately instead of quantizing to 60 Hz.
                 displayAtNs = releaseNs;
@@ -415,9 +424,6 @@ final class MediaCodecFramePresenter {
                     r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_CAP_FPS) {
                 displayAtNs = r.vsyncPacer.smoothDisplayNs(releaseNs);
                 handoffAtNs = r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
-            } else if (r.hostFrameTimes) {
-                displayAtNs = r.hostFrameClock.presentNs(lastPtsUs, releaseNs);
-                handoffAtNs = displayAtNs;
             } else if (r.prefs.framePacing == PreferenceConfiguration.FRAME_PACING_BALANCED) {
                 displayAtNs = displayQueueDrop ? 0 : r.vsyncPacer.planRefreshSlot(releaseNs);
                 handoffAtNs = displayQueueDrop ? 0 : r.vsyncPacer.refreshSlotHandoffNs(releaseNs, displayAtNs);
