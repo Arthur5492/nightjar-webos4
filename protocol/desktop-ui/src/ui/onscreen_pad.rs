@@ -229,6 +229,13 @@ fn rect_of(bounds: PadBounds, id: ControlId, placement: ControlPlacement, global
     Rect::from_center_size(pos2(cx, cy), vec2(w, h))
 }
 
+/// What the controls stand on in the pane below iPhone Duo's fold, lighter than they are: on the bare
+/// black there their dark faces could not be told from it.
+pub fn draw_deck(ctx: &Context, pane: Rect) {
+    ctx.layer_painter(egui::LayerId::background())
+        .rect_filled(pane, 0.0, Color32::from_rgb(38, 40, 52));
+}
+
 /// Paints the live non-interactive virtual on-screen gamepad over the stream video.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_overlay(

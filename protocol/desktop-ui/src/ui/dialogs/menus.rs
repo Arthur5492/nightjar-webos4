@@ -126,7 +126,7 @@ pub(super) fn stored_favourite<'a>(host: &Host, app: u32, favourites: &'a [crate
 /// "Waking <PC>…" while the wake packets go out or a wake relay is asked, with a way to stop.
 pub(in crate::ui) fn waking(ctx: &egui::Context, waking: &WakingView, commands: &mut Vec<Command>) {
     modal(ctx, "waking", |ui| {
-        ui.set_width(400.0);
+        dialog_width(ui, 400.0);
         ui.label(RichText::new(trf("Waking {}…", &[&waking.host])).font(semibold(text::SECTION)));
         ui.add_space(space::M);
         ui.horizontal(|ui| {
@@ -625,7 +625,8 @@ fn menu_row(ui: &mut Ui, row: &MenuRow) -> Response {
     icons::paint(painter, row.icon, Rect::from_center_size(Pos2::new(rect.left() + 21.0, top), Vec2::splat(18.0)), icon_ink);
     let words = painter.layout_no_wrap(label.to_owned(), semibold(text::LABEL), ink);
     painter.galley(Pos2::new(rect.left() + 42.0, top - words.size().y / 2.0), words, ink);
-    if let Some(hint) = row.hint {
+    // A finger on iPhone Duo has no use for a key's name.
+    if let Some(hint) = row.hint.filter(|_| crate::ui::safe_area::shows_focus(ui.ctx())) {
         let keys = painter.layout_no_wrap(tr(hint).to_owned(), regular(text::CAPTION), *OUTLINE);
         painter.galley(Pos2::new(rect.right() - 14.0 - keys.size().x, top - keys.size().y / 2.0), keys, *OUTLINE);
     }

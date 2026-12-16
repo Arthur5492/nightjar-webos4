@@ -54,8 +54,17 @@ mod ffi {
     unsafe extern "C" {
         pub fn nj_ios_display_info(ui_window: *mut c_void, out: *mut DisplayInfo) -> bool;
         pub fn nj_ios_reduces_motion() -> bool;
+        pub fn nj_ios_is_foldable(ui_window: *mut c_void) -> bool;
+        pub fn nj_ios_known_foldable() -> bool;
+        pub fn nj_ios_regain_key(ui_window: *mut c_void) -> bool;
+        pub fn nj_ios_match_screen_scale(ui_window: *mut c_void) -> bool;
+        pub fn nj_ios_touch_radius(touch: *mut c_void) -> f32;
+        pub fn nj_ios_hold_full_rate(hold: bool);
+        pub fn nj_ios_fold_division(ui_window: *mut c_void, out_rect: *mut f32) -> bool;
         pub fn nj_ios_set_hdr_brightness(ui_window: *mut c_void, boost: bool);
         pub fn nj_ios_request_orientation(ui_window: *mut c_void, mode: i32);
+        pub fn nj_ios_orientations_changed(ui_window: *mut c_void, stay_sideways: bool);
+        pub fn nj_ios_window_turned(ui_window: *mut c_void);
         pub fn nj_ios_audio_configure(with_mic: bool, allow_bluetooth: bool) -> bool;
         pub fn nj_ios_audio_deactivate();
         pub fn nj_ios_audio_route_generation() -> u64;
@@ -146,6 +155,128 @@ pub fn display_info(ui_window: *mut c_void) -> Option<DisplayInfo> {
     }
 }
 
+/// Whether this is a phone that folds (iPhone Duo): every Duo-only behaviour checks this, so other
+/// iPhones and iPads keep theirs.
+pub fn is_foldable(ui_window: *mut c_void) -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `ui_window` is null or a live `UIWindow*`; main-thread UIKit query.
+        unsafe { ffi::nj_ios_is_foldable(ui_window) }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = ui_window;
+        false
+    }
+}
+
+/// iPhone Duo: takes the keyboard focus back for a window a fold left in front without it. False
+/// while the app is not active or an alert has the focus. Main thread only.
+pub fn regain_key(ui_window: *mut c_void) -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: the app's live window, or null, on the main thread.
+        unsafe { ffi::nj_ios_regain_key(ui_window) }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = ui_window;
+        false
+    }
+}
+
+/// iPhone Duo: draws at the scale of the screen the window is on, where SDL keeps that of the screen
+/// the renderer was made on. True when a fold had left the two apart. Main thread only.
+pub fn match_screen_scale(ui_window: *mut c_void) -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: the app's live window, or null, on the main thread.
+        known_foldable() && unsafe { ffi::nj_ios_match_screen_scale(ui_window) }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = ui_window;
+        false
+    }
+}
+
+/// What [`is_foldable`] has found so far, without a UIKit query: for checks made every frame.
+pub fn known_foldable() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: reads a flag the bridge keeps.
+        unsafe { ffi::nj_ios_known_foldable() }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        false
+    }
+}
+
+/// Radii in points of the last fingers on the glass, by SDL finger id, the oldest first.
+static FINGERS: std::sync::Mutex<Vec<(u64, f32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps the radius of the contact behind SDL's finger `id`, which on iOS is its `UITouch`.
+///
+/// # Safety
+/// Only while UIKit delivers that touch (from an SDL event watch, as SDL pushes the event): later
+/// the object may be gone.
+pub unsafe fn note_finger(id: u64) {
+    #[cfg(target_os = "ios")]
+    if let Ok(mut fingers) = FINGERS.lock() {
+        // SAFETY: the caller's: a live UITouch.
+        let radius = unsafe { ffi::nj_ios_touch_radius(id as usize as *mut c_void) };
+        match fingers.iter_mut().find(|(known, _)| *known == id) {
+            Some(finger) => finger.1 = radius,
+            None => {
+                // Fingers that left are pushed out by new ones: no hand needs more.
+                if fingers.len() >= 16 {
+                    fingers.remove(0);
+                }
+                fingers.push((id, radius));
+            }
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = id;
+}
+
+/// The last radius [`note_finger`] kept for a finger, in points.
+pub fn finger_radius(id: u64) -> Option<f32> {
+    let fingers = FINGERS.lock().ok()?;
+    fingers.iter().find(|(known, _)| *known == id).map(|(_, radius)| *radius)
+}
+
+/// Keeps the screen at its full refresh rate while `hold`: iOS lowers it in the middle of a scroll
+/// otherwise. Call on the main thread; asking again for what already holds costs nothing.
+pub fn hold_full_rate(hold: bool) {
+    #[cfg(target_os = "ios")]
+    // SAFETY: called on the main thread, where the bridge keeps its display link.
+    unsafe {
+        ffi::nj_ios_hold_full_rate(hold);
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = hold;
+}
+
+/// iPhone Duo: the active fold across the window (the division reserved region, active only while
+/// the phone is partially open) in window points; `None` when flat, closed, or on other devices.
+pub fn fold_division(ui_window: *mut c_void) -> Option<nightjar_policy::panel_follow::Rect> {
+    #[cfg(target_os = "ios")]
+    {
+        let mut rect = [0.0f32; 4];
+        // SAFETY: `rect` holds the four floats written; `ui_window` is null or a live `UIWindow*`.
+        unsafe { ffi::nj_ios_fold_division(ui_window, rect.as_mut_ptr()) }.then(|| {
+            nightjar_policy::panel_follow::Rect { x: rect[0], y: rect[1], w: rect[2], h: rect[3] }
+        })
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = ui_window;
+        None
+    }
+}
+
 /// Returns whether iOS Accessibility Reduce Motion is enabled.
 pub fn reduces_motion() -> bool {
     #[cfg(target_os = "ios")]
@@ -170,6 +301,37 @@ pub fn set_hdr_brightness(ui_window: *mut c_void, boost: bool) {
     {
         let _ = (ui_window, boost);
     }
+}
+
+/// The orientations the window may take, as SDL's hint names them.
+pub const ANY_ORIENTATION: &std::ffi::CStr = c"LandscapeLeft LandscapeRight Portrait PortraitUpsideDown";
+
+/// iPhone Duo: the window may turn any way when `free`, else only between the two landscapes, where
+/// it turns at once. Main thread only.
+pub fn allow_turning(ui_window: *mut c_void, free: bool) {
+    #[cfg(target_os = "ios")]
+    if known_foldable() {
+        let allowed = if free { ANY_ORIENTATION } else { c"LandscapeLeft LandscapeRight" };
+        crate::sdl::set_hint(sdl3_sys::everything::SDL_HINT_ORIENTATIONS, allowed);
+        // SAFETY: the app's live window, or null, on the main thread.
+        unsafe { ffi::nj_ios_orientations_changed(ui_window, !free) };
+        if !free {
+            request_orientation(ui_window, nightjar_policy::touch_modes::StreamOrientation::LandscapeFlip);
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = (ui_window, free);
+}
+
+/// iPhone Duo: the window took another size. Main thread only.
+pub fn window_turned(ui_window: *mut c_void) {
+    #[cfg(target_os = "ios")]
+    if known_foldable() {
+        // SAFETY: the app's live window, or null, on the main thread.
+        unsafe { ffi::nj_ios_window_turned(ui_window) };
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = ui_window;
 }
 
 /// Requests an interface orientation update matching [`nightjar_policy::touch_modes::StreamOrientation`].

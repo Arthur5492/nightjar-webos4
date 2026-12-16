@@ -69,9 +69,95 @@ pub(crate) fn display_of_with_info(
     }
 }
 
+/// The screen a stream starts at: the window's own, and on an iPhone Duo always its inner one.
+pub(crate) fn stream_display_of(window: *mut SDL_Window) -> Display {
+    duo_inner(display_of(window))
+}
+
+/// The pixels of iPhone Duo's inner screen, lying down, as iOS gives them (`nativeBounds`).
+const DUO_INNER: (u32, u32) = (2670, 1878);
+
+/// On an iPhone Duo, `display` at the size of the inner screen lying down, whichever screen is lit
+/// and however the phone is held. One size for the whole stream lets the picture follow a fold at
+/// once, scaled, where another size would take a new start. The outer screen and the pane above the
+/// fold have nearly the same shape, so the bars beside the picture are thin. Other devices keep
+/// `display`.
+pub(crate) fn duo_inner(display: Display) -> Display {
+    if ios_bridge::known_foldable() {
+        Display { width: DUO_INNER.0, height: DUO_INNER.1, ..display }
+    } else {
+        display
+    }
+}
+
+/// On an iPhone Duo, the pixel size of the screen the window stands on now (the window's own, as
+/// [`display_of`] gives it); `None` on every other iPhone and iPad, which keep their behaviour,
+/// and when UIKit has no answer.
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_phone_panel(window: *mut SDL_Window) -> Option<(u32, u32)> {
+    let ui_window = ios_bridge::uikit_window(window);
+    if !ios_bridge::is_foldable(ui_window) {
+        return None;
+    }
+    ios_bridge::window_turned(ui_window);
+    if ios_bridge::match_screen_scale(ui_window) {
+        eprintln!("nightjar: drawing at the scale of the screen now lit");
+    }
+    let info = ios_bridge::display_info(ui_window)?;
+    if info.is_pad {
+        return None;
+    }
+    let display = display_of_with_info(window, Some(info));
+    Some((display.width, display.height))
+}
+
+/// Marks the HDR event [`follow_headroom`] sends (`data2`): only the renderer needs it, the display
+/// is still the same one.
+#[cfg(target_os = "ios")]
+pub(crate) const HEADROOM_ONLY: i32 = 0x4844;
+
+/// iPhone Duo: tells the renderer how much brighter than white the screen can go now. SDL reads it
+/// once, when the app starts and no HDR is on the screen yet (1.2 of a possible 8), and maps every
+/// HDR picture into that: white at little more than half its brightness, and flat highlights.
+#[cfg(target_os = "ios")]
+pub(crate) fn follow_headroom(window: *mut SDL_Window) {
+    thread_local!(static LOOKED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+    if !ios_bridge::known_foldable()
+        || LOOKED.get().is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(100))
+    {
+        return;
+    }
+    LOOKED.set(Some(std::time::Instant::now()));
+    let Some(info) = ios_bridge::display_info(ios_bridge::uikit_window(window)) else { return };
+    // SAFETY: live SDL window on the main thread; the event is plain data.
+    unsafe {
+        let props = SDL_GetWindowProperties(window);
+        let drawn = SDL_GetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0);
+        let Some(headroom) = nightjar_policy::panel_follow::headroom_to_draw(drawn, info.edr_current) else { return };
+        SDL_SetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, headroom);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, true);
+        // SDL's renderer reads the property again on this event.
+        let mut event: SDL_Event = std::mem::zeroed();
+        event.window.r#type = SDL_EVENT_WINDOW_HDR_STATE_CHANGED;
+        event.window.windowID = SDL_GetWindowID(window);
+        event.window.data1 = 1;
+        event.window.data2 = HEADROOM_ONLY;
+        SDL_PushEvent(&mut event);
+        // One line for each clear change: a brightness ramp passes through many small steps.
+        thread_local!(static LOGGED: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) });
+        if !(0.75..1.33).contains(&(headroom / LOGGED.get())) {
+            LOGGED.set(headroom);
+            eprintln!("nightjar: HDR headroom {headroom:.2} of {:.2} (drawn for {drawn:.2} before)", info.edr_potential);
+        }
+    }
+}
+
 /// Captures live safe-area insets, soft keyboard height, and phone/tablet form factor for egui.
-pub(crate) fn mobile_context(window: *mut SDL_Window, zoom: f32) -> ui::safe_area::MobileContext {
-    mobile_context_with_info(window, zoom, None)
+pub(crate) fn mobile_context(window: *mut SDL_Window, zoom: f32, rail_right: bool) -> ui::safe_area::MobileContext {
+    let (mut w, mut h) = (0, 0);
+    // SAFETY: live SDL window on the main thread.
+    unsafe { SDL_GetWindowSize(window, &mut w, &mut h) };
+    mobile_context_with_info(window, zoom, None).with_rail_room(egui::vec2(w as f32, h as f32) / zoom.max(0.1), rail_right)
 }
 
 /// Like [`mobile_context`], reusing a cached [`ios_bridge::DisplayInfo`] when already queried this frame.
@@ -113,7 +199,21 @@ pub(crate) fn mobile_context_with_info(
         keyboard_bottom: kb_pt / zoom,
         form: ui::safe_area::classify_form_factor(true, is_pad, width_pt, height_pt),
         touch_device: true,
+        duo: duo_layout(window, zoom),
     }
+}
+
+/// What iPhone Duo's own layouts need, in egui points; `None` on every other device, which keeps its
+/// layout.
+fn duo_layout(window: *mut SDL_Window, zoom: f32) -> Option<ui::safe_area::Duo> {
+    let ui_window = ios_bridge::uikit_window(window);
+    ios_bridge::is_foldable(ui_window).then(|| ui::safe_area::Duo {
+        fold: ios_bridge::fold_division(ui_window)
+            .map(|f| egui::Rect::from_min_size(egui::pos2(f.x, f.y) / zoom, egui::vec2(f.w, f.h) / zoom)),
+        // Both are the launcher's: the rail's side is set with its room (`with_rail_room`).
+        rail_right: false,
+        finger: false,
+    })
 }
 
 /// macOS with Own Space (`sdl::fullscreen_spaces_on`): the rows of the window's panel, `height`
@@ -635,10 +735,7 @@ pub(crate) fn init_sdl() -> Result<(), String> {
     #[cfg(target_os = "ios")]
     {
         sdl::set_hint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, c"2");
-        sdl::set_hint(
-            SDL_HINT_ORIENTATIONS,
-            c"LandscapeLeft LandscapeRight Portrait PortraitUpsideDown",
-        );
+        sdl::set_hint(SDL_HINT_ORIENTATIONS, ios_bridge::ANY_ORIENTATION);
         sdl::set_hint(SDL_HINT_RETURN_KEY_HIDES_IME, c"1");
         ios_bridge::start_network_monitor();
     }

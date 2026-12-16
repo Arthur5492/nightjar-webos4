@@ -526,6 +526,32 @@ pub(super) fn draw_controls_sections(
         setting_row(ui, s, rows, &["home_artwork"], "Home artwork", "Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", |ui, s| {
             toggle(ui, &mut s.home_artwork)
         });
+        // iPhone Duo only: folded, the bar fills the strip beside the camera and has no choice of side.
+        if crate::ui::safe_area::duo(ui.ctx()).is_some() {
+            setting_row(ui, s, rows, &["duo_rail_right"], "Side bar position", "Which side of the open screen the side bar stands on. Folded, it stays beside the camera.", |ui, s| {
+                // Both choices in the open, sized as the page's other buttons: no list to
+                // open over the row above.
+                let gap = space::S;
+                let words = |name: &str| ui.painter().layout_no_wrap(name.to_owned(), semibold(Size::CONTROL.font), *ON_SURFACE).size().x;
+                let width = (words(tr("Left")).max(words(tr("Right"))) + 2.0 * Size::CONTROL.pad).ceil();
+                let row = ui.allocate_ui_with_layout(vec2(2.0 * width + gap, Size::CONTROL.height), Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let mut side = |ui: &mut Ui, name: &str, right: bool| {
+                        let chosen = s.duo_rail_right == right;
+                        let tone = if chosen { Tone::Selected } else { Tone::Chip };
+                        let mut response = button_at_least(ui, None, None, name, None, tone, Size::CONTROL, width);
+                        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, name));
+                        if response.clicked() && !chosen {
+                            s.duo_rail_right = right;
+                            response.mark_changed();
+                        }
+                        response
+                    };
+                    side(ui, tr("Left"), false).union(side(ui, tr("Right"), true))
+                });
+                row.response.union(row.inner)
+            });
+        }
         setting_row(ui, s, rows, &["show_debug_settings"], "Show debug settings", "Reveal the Debug section for troubleshooting and benchmarking. Any changed Debug setting stays visible even when off.", |ui, s| {
             toggle(ui, &mut s.show_debug_settings)
         });

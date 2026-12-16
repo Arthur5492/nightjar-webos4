@@ -365,6 +365,9 @@ impl Launcher {
                 crate::hosts::cover_used(&ctx, tex);
                 Some(tex)
             }
+            // iPhone Duo: no cover blown up to the window's width behind the title. Its logo or
+            // lettering made the title unreadable; the page's own tint of the cover stays.
+            _ if safe_area::duo(&ctx).is_some() => None,
             _ => match art {
                 Some(Art::Ready(tex)) => {
                     crate::hosts::cover_used(&ctx, tex);
@@ -373,8 +376,16 @@ impl Launcher {
                 _ => None,
             },
         };
-        let page_top = (origin.y - chrome::PAGE_TOP - chrome::BACK_SIZE - space::L).min(window.top());
-        let banner_h = (window.height() * 0.48).clamp(280.0, 420.0);
+        // iPhone Duo has no header row here (its Back stands on the side rail).
+        let header = if safe_area::duo(&ctx).is_some() { 0.0 } else { chrome::BACK_SIZE + space::L };
+        let page_top = (origin.y - chrome::PAGE_TOP - header).min(window.top());
+        // iPhone Duo half open like a laptop: the art, the title and Play fill the upper half, and the
+        // rows start below the fold.
+        let fold = safe_area::duo_fold_across(&ctx).map(|fold| fold.translate(vec2(0.0, origin.y - chrome::PAGE_TOP - header)));
+        let banner_h = match fold {
+            Some(fold) => fold.bottom() - page_top,
+            None => (window.height() * 0.48).clamp(280.0, 420.0),
+        };
         if let Some(tex) = banner_tex {
             let banner = Rect::from_min_max(
                 pos2(window.left(), page_top),
@@ -412,7 +423,13 @@ impl Launcher {
         } else {
             0.0
         };
-        let header_origin = pos2(origin.x, origin.y + hero_pad_top);
+        let mut header_origin = pos2(origin.x, origin.y + hero_pad_top);
+        // As tall as the title and the buttons were last time.
+        let head_h_id = Id::unique(("duo-game-head", host_id, app_id));
+        let head_h = fold.and_then(|_| ctx.data(|d| d.get_temp::<f32>(head_h_id)));
+        if let (Some(fold), Some(head_h)) = (fold, head_h) {
+            header_origin.y = header_origin.y.max(fold.top() - space::S - head_h);
+        }
         let cover_w = (width * 0.085).clamp(84.0, 98.0).floor();
         let cover_h = (cover_w * 1.5).floor();
         let cover_radius = 12.0;
@@ -722,7 +739,15 @@ impl Launcher {
             end
         };
 
-        let below_y = band_bottom + 20.0;
+        let mut below_y = band_bottom + 20.0;
+        if let Some(fold) = fold {
+            below_y = below_y.max(fold.bottom());
+            let drawn = band_bottom - header_origin.y;
+            if head_h.is_none_or(|h| (h - drawn).abs() > 0.5) {
+                ctx.data_mut(|d| d.insert_temp(head_h_id, drawn));
+                ctx.request_repaint();
+            }
+        }
         let has_details = facts.is_some_and(game_detail_cards::has_detail_cards);
         let rows = self.game_rows(host, source, game, &state, &sources);
 

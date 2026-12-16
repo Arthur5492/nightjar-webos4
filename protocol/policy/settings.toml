@@ -5014,6 +5014,13 @@ override_allowed = false
 android_key = "checkbox_small_icon_mode"
 
 [[desktop_setting]]
+key = "duo_rail_right"
+rust_type = "bool"
+default_expr = "true"
+scope = "global"
+override_allowed = false
+
+[[desktop_setting]]
 key = "home_sort"
 rust_type = "HomeSort"
 default_expr = "HomeSort::Title"

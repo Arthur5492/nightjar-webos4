@@ -9,7 +9,7 @@ mod art;
 use egui::layers::ShapeIdx;
 use egui::{Rangef, Shape};
 
-use super::chrome::{capsule_width, danger_capsule, icon_capsule, info_chip, play_button, play_width};
+use super::chrome::{capsule_width, danger_capsule, icon_capsule, info_chip, measure, play_button, play_width};
 use super::design_tokens as t;
 use super::glass;
 use super::home::Hero;
@@ -68,9 +68,13 @@ pub(in crate::ui) fn stage_height(window_h: f32) -> f32 {
 
 /// Places the cinematic hero stage on `page` within `window`.
 pub(in crate::ui) fn place(page: Rect, window: Rect) -> Placed {
+    place_as_tall(page, stage_height(window.height()))
+}
+
+/// [`place`] with a stage `height` tall.
+fn place_as_tall(page: Rect, height: f32) -> Placed {
     let stage_w = page.width().min(t::LAYOUT_STAGE_MAX_WIDTH);
     let left = page.center().x - stage_w / 2.0;
-    let height = stage_height(window.height());
     let stage = Rect::from_min_size(pos2(left, page.top()), vec2(stage_w, height));
     let words_w = (stage_w * 0.56).clamp(380.0_f32.min(stage_w), EDITORIAL_MAX_W).min(stage_w);
     let header_h = PILL_H + PILLS_TO_TITLE + HERO_TITLE_LINE + TITLE_TO_FACTS + t::TYPE_BODY_LINE;
@@ -221,8 +225,14 @@ fn hero_store_pill(ui: &Ui, left: f32, center_y: f32, kind: StoreKind, label: &s
 
 /// The title on one line in Figtree Bold with a subtle drop shadow for razor-sharp contrast over key art.
 fn hero_title(ui: &Ui, left: f32, top: f32, width: f32, title: &str) -> Rect {
+    // iPhone Duo's columns are narrow: a long title gets smaller there before it is cut.
+    let mut font_size = HERO_TITLE_SIZE;
+    if safe_area::duo(ui.ctx()).is_some() {
+        let wide = measure(ui, title, bold(HERO_TITLE_SIZE)) * 1.02;
+        font_size *= (width / wide.max(1.0)).clamp(0.62, 1.0);
+    }
     let format = egui::TextFormat {
-        font_id: bold(HERO_TITLE_SIZE),
+        font_id: bold(font_size),
         color: *ON_SURFACE,
         extra_letter_spacing: t::TYPE_HERO_TRACK,
         ..Default::default()
@@ -234,7 +244,7 @@ fn hero_title(ui: &Ui, left: f32, top: f32, width: f32, title: &str) -> Rect {
     let pos = pos2(left, top + (HERO_TITLE_LINE - size.y) / 2.0);
     if look() != Look::Day && !high_contrast() {
         let shadow_fmt = egui::TextFormat {
-            font_id: bold(HERO_TITLE_SIZE),
+            font_id: bold(font_size),
             color: Color32::from_black_alpha(132),
             extra_letter_spacing: t::TYPE_HERO_TRACK,
             ..Default::default()
@@ -282,8 +292,17 @@ impl Launcher {
     ) {
         let window = ui.ctx().content_rect();
         let page = ui.available_rect_before_wrap();
-        let at = place(page, window);
-        let _ = ui.allocate_exact_size(vec2(page.width(), at.stage.height() + FOOT), Sense::hover());
+        let mut at = place(page, window);
+        let mut foot = FOOT;
+        // iPhone Duo half open like a laptop: the stage fills the upper half, the shelves start below.
+        if let Some(fold) = safe_area::duo_fold_across(ui.ctx()) {
+            let height = fold.top() - space::S - (page.top() - under.page_top);
+            if height > at.stage.height() {
+                at = place_as_tall(page, height);
+                foot = fold.height() + space::S;
+            }
+        }
+        let _ = ui.allocate_exact_size(vec2(page.width(), at.stage.height() + foot), Sense::hover());
         let source = sources.iter().find(|s| s.id == hero.host);
         let game = source
             .and_then(|s| s.library)

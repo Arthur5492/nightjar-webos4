@@ -85,7 +85,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
     &[&["overlay", "overlay_mode"], &["overlay_position"], &["overlay_opacity"], &["auto_reconnect"],
         &["client_roaming", "roaming_metered"], &["network_grace_ms"], &["jumbo_frames"], &["internet_play"], &["wake_on_lan"], &["hide_connection_warnings"],
         &["compact_overlay_device_info"], &["floating_stream_button"], &["dual_screen"], &["second_screen_width", "second_screen_height"], &["input_only_any_host"], &["wake_relay"]],
-    &[&["theme"], &["language"], &["open_on_start", "console_home"], &["quick_resume"], &["ui_sounds"], &["check_updates"], &["windowed_launcher"], &["minimize_to_tray"], &["home_card_size"], &["home_artwork"],
+    &[&["theme"], &["language"], &["open_on_start", "console_home"], &["quick_resume"], &["ui_sounds"], &["check_updates"], &["windowed_launcher"], &["minimize_to_tray"], &["home_card_size"], &["home_artwork"], &["duo_rail_right"],
         &["show_debug_settings"], &["ui_zoom"], &["high_contrast"], &["reduce_motion"]],
     &[&["graphics_card"], &["renderer"], &["display_output"], &["steamos_dock_vrr_recovery"]],
     &[&["error_correction"],
@@ -100,6 +100,8 @@ pub(super) const RESOLUTIONS: [(u32, u32); 15] = [
     (1280, 800), (1920, 1200), (2560, 1600), (3840, 2400),
     (2560, 1080), (3440, 1440), (5120, 1440),
 ];
+
+pub(super) use crate::config::DUO_RESOLUTION;
 
 /// The Second screen resolution menu after the screen's own size: Android's
 /// `resolution_screen2_values`.
@@ -355,8 +357,15 @@ impl Launcher {
                 return;
             }
         }
-        let wide = ui.available_width() >= SIDE_LIST_FROM;
+        // iPhone Duo open and held sideways has little height to give away to a search field and chips
+        // over the rows, and width enough for the list beside them.
+        let duo = safe_area::duo(ui.ctx()).is_some();
+        let fold = safe_area::duo_column_gap(ui.ctx(), ui.ctx().content_rect());
+        let wide = ui.available_width() >= SIDE_LIST_FROM || fold.is_some();
         let page = ui.available_rect_before_wrap();
+        // The list's right edge and the rows' left one: there, the two sides of the fold.
+        let (list_right, rows_left) = fold
+            .map_or((page.left() + SIDE_LIST_W, page.left() + SIDE_LIST_W + space::XL), |fold| (fold.min, fold.max));
         let mut entries: Vec<(&'static str, Id)> = Vec::new();
         let mut side_bottom = page.top();
         let mut profiles = false;
@@ -368,7 +377,7 @@ impl Launcher {
             let view_top = ui.clip_rect().top() + chrome::PAGE_TOP;
             let fits = height <= ui.clip_rect().bottom() - view_top;
             let top = if fits { page.top().max(view_top) } else { page.top() };
-            let list = Rect::from_min_max(Pos2::new(page.left(), top), Pos2::new(page.left() + SIDE_LIST_W, page.bottom()));
+            let list = Rect::from_min_max(Pos2::new(page.left(), top), Pos2::new(list_right, page.bottom()));
             let mut side = ui.new_child(UiBuilder::new().id_salt("settings-sections").max_rect(list).layout(Layout::top_down(Align::Min)));
             self.search_field(&mut side);
             side.add_space(space::M);
@@ -376,26 +385,30 @@ impl Launcher {
             let drawn = side.min_rect().height();
             ui.data_mut(|d| d.insert_temp(height_id, drawn));
             side_bottom = page.top() + drawn;
-            Rect::from_min_max(Pos2::new(page.left() + SIDE_LIST_W + space::XL, page.top()), page.max)
+            Rect::from_min_max(Pos2::new(rows_left, page.top()), page.max)
         } else {
             self.search_field(ui);
             ui.add_space(space::S);
-            ui.horizontal_wrapped(|ui| {
+            let size = if duo { Size::DUO_CHIP } else { Size::CHIP };
+            let section_chips = |ui: &mut Ui| {
                 // The list's order on a wide window: the simple sections, More settings, then
                 // Profiles (a page of its own, not a section) and the sections of detail.
                 let open = layered || self.settings_view.rail_open();
                 let mut toggled = false;
+                let mut opened_at = None;
+                let mut current_at = None;
                 for folded in [false, true] {
                     if folded && !layered {
                         if !self.settings_view.searching() {
-                            let more = section_chip(ui, en("More settings"), false);
+                            let more = section_chip(ui, en("More settings"), false, size);
                             more.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, tr("More settings")));
                             self.focus_item(&more, "rail-more", false);
                             chips.push(more.id);
                             toggled = more.clicked();
+                            opened_at = (toggled && !open).then_some(more.rect.left());
                         }
                         if open {
-                            let chip = chip(ui, "Profiles");
+                            let chip = section_chip(ui, en("Profiles"), false, size);
                             self.focus_item(&chip, "profiles-link", false);
                             chips.push(chip.id);
                             profiles = chip.clicked();
@@ -406,7 +419,10 @@ impl Launcher {
                             break;
                         }
                         let current = !self.settings_view.searching() && self.settings_view.section == *name;
-                        let chip = section_chip(ui, name, current);
+                        let chip = section_chip(ui, name, current, size);
+                        if current {
+                            current_at = Some(chip.rect);
+                        }
                         entries.push((*name, chip.id));
                         chips.push(chip.id);
                         if chip.clicked() {
@@ -417,7 +433,52 @@ impl Launcher {
                 if toggled {
                     self.toggle_more_settings(commands);
                 }
-            });
+                (opened_at, current_at)
+            };
+            if duo {
+                // One line that scrolls sideways: wrapped, the chips take two or three lines of a
+                // folded Duo's short screen.
+                let go_to = Id::unique("duo-section-chips-go-to");
+                let mut line = egui::ScrollArea::horizontal()
+                    .id_salt("duo-section-chips")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                // Once the line has been drawn with its new chips: before, the place is past its
+                // end, and the line springs back.
+                match ui.data_mut(|d| d.remove_temp::<(f32, bool)>(go_to)) {
+                    Some((offset, true)) => line = line.horizontal_scroll_offset(offset),
+                    Some((offset, false)) => {
+                        ui.data_mut(|d| d.insert_temp(go_to, (offset, true)));
+                        ui.ctx().request_repaint();
+                    }
+                    None => {}
+                }
+                let line = line.show(ui, |ui| ui.horizontal(section_chips).inner);
+                scroll_right_fade(ui, &line);
+                // More settings adds its chips past the line's end, out of sight: it moves to the
+                // start, so they come into view beside it.
+                let (opened_at, current_at) = line.inner;
+                // Another section, or this one kept from the open phone's list: its chip comes into
+                // view, with the end of the one before it.
+                let seen = Id::unique("duo-section-chips-seen");
+                let now = (self.settings_view.section, ui.ctx().content_rect().width());
+                let new = current_at.is_some() && ui.data(|d| d.get_temp::<(&'static str, f32)>(seen)) != Some(now);
+                if new {
+                    ui.data_mut(|d| d.insert_temp(seen, now));
+                }
+                let hidden = current_at
+                    .filter(|r| new && (r.left() < line.inner_rect.left() || r.right() > line.inner_rect.right() - 2.0 * space::XL))
+                    .map(|r| r.left() - 2.0 * space::XL);
+                if let Some(left) = opened_at.or(hidden) {
+                    let end = (line.content_size.x - line.inner_rect.width()).max(0.0);
+                    let offset = line.state.clamped_offset().x + left - line.inner_rect.left();
+                    // More settings' new chips make the line longer than it is known to be yet.
+                    let offset = if opened_at.is_some() { offset } else { offset.clamp(0.0, end) };
+                    ui.data_mut(|d| d.insert_temp(go_to, (offset, false)));
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                ui.horizontal_wrapped(section_chips);
+            }
             ui.add_space(space::S);
             let rest = ui.available_rect_before_wrap();
             Rect::from_min_max(rest.min, page.max)
@@ -537,7 +598,7 @@ impl Launcher {
             let mut measured = wide;
             let mut chip = |ui: &mut Ui, at: usize| {
                 let preset = Preset::ALL[at];
-                let chip = section_chip(ui, preset_label(preset), chosen == Some(preset));
+                let chip = section_chip(ui, preset_label(preset), chosen == Some(preset), Size::CHIP);
                 name_for_readers(ui, &chip, preset_label(preset), en("One-tap sets of resolution, frame rate and bitrate."));
                 self.focus_item(&chip, preset_key(preset), false);
                 measured[at] = chip.rect.width();

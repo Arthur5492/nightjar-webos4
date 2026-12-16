@@ -40,6 +40,7 @@ pub mod mic_route;
 pub mod onscreen_pad;
 pub mod open_play;
 pub mod overlay;
+pub mod panel_follow;
 pub mod party_audio;
 pub mod permissions;
 pub mod pin;

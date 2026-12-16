@@ -146,6 +146,9 @@ impl App {
         #[cfg(target_os = "ios")]
         {
             let ui_win = ios_bridge::uikit_window(self.window);
+            if let Some(size) = startup::ios_phone_panel(self.window) {
+                streaming.set_panel_size(size);
+            }
             let with_mic = settings.microphone
                 && !streaming.microphone_muted
                 && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor
@@ -179,6 +182,10 @@ impl App {
         if !self.is_renderer_lost() {
             streaming.display_changed(self.renderer);
         }
+        // iPhone Duo: learn now, while the stream may start on the inner screen whose fold
+        // marks the phone, that a later close is a move to the other screen.
+        #[cfg(target_os = "ios")]
+        let _ = ios_bridge::is_foldable(ios_bridge::uikit_window(self.window));
         if stream::own_lowering_at_start(
             manual_bitrate,
             settings.lower_bitrate.keeps(),
@@ -540,7 +547,12 @@ impl App {
         // Microphone only has no video; it is going once connected.
         let reconnect = if matches!(exit, Exit::Reconnect)
             || exit.retryable(streaming.video_started() || streaming.mic_only())
+            || streaming.lost_while_away(&exit)
         {
+            if streaming.lost_while_away(&exit) {
+                // The player is waiting in front of the last picture, and the network is there.
+                streaming.reconnect_at_once();
+            }
             // SAFETY: the window lives as long as the app.
             let away = unsafe {
                 SDL_GetWindowFlags(self.window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) != 0
@@ -641,6 +653,7 @@ impl App {
         #[cfg(target_os = "ios")]
         {
             let ui_win = ios_bridge::uikit_window(self.window);
+            ios_bridge::allow_turning(ui_win, true);
             ios_bridge::request_orientation(
                 ui_win,
                 nightjar_policy::touch_modes::StreamOrientation::Rotate,
@@ -755,13 +768,66 @@ impl App {
         };
         #[cfg(target_os = "ios")]
         if let Some(info) = ios_info {
+            let safe = nightjar_policy::panel_follow::Insets {
+                top: info.safe_top.max(0.0),
+                bottom: info.safe_bottom.max(0.0),
+                left: info.safe_left.max(0.0),
+                right: info.safe_right.max(0.0),
+            };
+            if streaming.settings.hdr {
+                startup::follow_headroom(window);
+            }
+            // iPhone Duo half open with the fold lying across the window (a stream in portrait):
+            // the picture stands above the fold and the on-screen controls below it. With the
+            // fold standing upright (a stream in landscape) the picture keeps the whole screen: a
+            // half would show it at about a quarter of its size however little the phone is bent.
+            let half_open = ios_bridge::known_foldable()
+                .then(|| ios_bridge::fold_division(ios_bridge::uikit_window(window)))
+                .flatten();
+            // A landscape the player picked holds half open too.
+            use nightjar_policy::touch_modes::StreamOrientation;
+            let orientation = streaming.settings.stream_orientation;
+            let may_stand = half_open.is_some() && orientation == StreamOrientation::Auto;
+            if ios_bridge::known_foldable()
+                && !matches!(orientation, StreamOrientation::Portrait | StreamOrientation::Rotate)
+                && let Some(free) = streaming.mobile.turn_lock.step(may_stand, turn_start)
+            {
+                eprintln!("nightjar: the stream {}", if free { "may turn upright" } else { "stays sideways" });
+                ios_bridge::allow_turning(ios_bridge::uikit_window(window), free);
+            }
+            let fold = half_open.filter(|fold| fold.w > fold.h);
+            let (insets, controls) = match fold {
+                Some(fold) => {
+                    let (mut w, mut h) = (0, 0);
+                    // SAFETY: live SDL window on the main thread.
+                    unsafe { SDL_GetWindowSize(window, &mut w, &mut h) };
+                    let size = (w as f32, h as f32);
+                    (
+                        nightjar_policy::panel_follow::pane_above_fold(size, safe, fold)
+                            .unwrap_or_else(|| nightjar_policy::panel_follow::pane_beside_fold(size, safe, fold)),
+                        nightjar_policy::panel_follow::pane_below_fold(size, safe, fold),
+                    )
+                }
+                None => (safe, None),
+            };
+            streaming.mobile.controls_pane = controls.map(|pane| stream::mobile_runtime::SafeInsets {
+                top: pane.top,
+                bottom: pane.bottom,
+                left: pane.left,
+                right: pane.right,
+            });
+            if fold.is_some() != streaming.mobile.fold_active {
+                eprintln!("nightjar: fold {}", if fold.is_some() { "half open" } else { "flat or closed" });
+                streaming.mobile.last_video_rect = None;
+            }
+            streaming.mobile.fold_active = fold.is_some();
             streaming
                 .mobile
                 .set_cached_safe_insets(stream::mobile_runtime::SafeInsets {
-                    top: info.safe_top.max(0.0),
-                    bottom: info.safe_bottom.max(0.0),
-                    left: info.safe_left.max(0.0),
-                    right: info.safe_right.max(0.0),
+                    top: insets.top,
+                    bottom: insets.bottom,
+                    left: insets.left,
+                    right: insets.right,
                 });
         }
         // SAFETY: the window lives as long as the app.
@@ -822,11 +888,12 @@ impl App {
         streaming.follow_fullscreen(window);
         // Automatic mouse mode: the PC's cursor states the notices brought, with the window.
         streaming.follow_mouse(window);
+        streaming.keep_focus_on_duo(window);
         streaming.follow_curtain(window, &mut self.pads);
         #[cfg(windows)]
         streaming.follow_tab_chord(window);
         streaming.pump();
-        streaming.follow_display(display);
+        streaming.follow_display(startup::duo_inner(display));
         if streaming.export_statistics {
             streaming.save_statistics(&self.store.dir().join("statistics"));
         }
@@ -955,13 +1022,7 @@ impl App {
                     streaming.needs_redraw = true;
                 }
                 FingerTapAction::OnScreenControls => {
-                    streaming.settings.show_onscreen_controls =
-                        !streaming.settings.show_onscreen_controls;
-                    if !streaming.settings.show_onscreen_controls {
-                        streaming.release_virtual_pad(&self.pads);
-                        streaming.mobile.osc_was_active = false;
-                    }
-                    streaming.needs_redraw = true;
+                    streaming.toggle_onscreen_controls(&self.pads);
                 }
                 FingerTapAction::RightClick => {
                     streaming.session.input(|q| {
@@ -1274,13 +1335,42 @@ impl App {
         ) {
             self.overlay.zoom_dirty = true;
         }
+        // iPhone Duo's own headroom updates leave the display as it was (`startup::follow_headroom`).
+        #[cfg(target_os = "ios")]
+        // SAFETY: the window member is read for a window event only.
+        let headroom_only = kind == SDL_EVENT_WINDOW_HDR_STATE_CHANGED
+            && unsafe { event.window.data2 } == startup::HEADROOM_ONLY;
+        #[cfg(not(target_os = "ios"))]
+        let headroom_only = false;
         if matches!(
             kind,
             SDL_EVENT_WINDOW_HDR_STATE_CHANGED
                 | SDL_EVENT_WINDOW_DISPLAY_CHANGED
                 | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
-        ) {
+        ) && !headroom_only
+        {
             streaming.display_changed(self.renderer);
+        }
+        // iPhone Duo: opening or closing the phone moves the app between its outer and inner
+        // screens, which UIKit reports as a resize of the window, not a display change. The
+        // stream then follows the new screen as it follows a display change: its size, rate,
+        // HDR headroom and display link (`startup::ios_phone_panel`).
+        #[cfg(target_os = "ios")]
+        if matches!(kind, SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
+            && let Some(size) = startup::ios_phone_panel(self.window)
+            && streaming.panel_resized(size)
+        {
+            // Settings shows the screen's size once the stream ends.
+            self.launcher.display = stream_display_of(self.window);
+            streaming.display_changed(self.renderer);
+            // The fingers were on the other screen, and the orb lay in another place: both start over.
+            streaming.forget_fingers(&self.pads);
+            self.gui.clear_touch_state();
+            self.overlay.floating_orb_finger = None;
+            self.overlay.floating_orb.last_rect = None;
+            if self.overlay.floating_orb.reset_interaction() {
+                self.gui.pointer_gone();
+            }
         }
         if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
             self.gui.clear_touch_state();

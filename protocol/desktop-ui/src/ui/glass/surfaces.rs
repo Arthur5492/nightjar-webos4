@@ -238,6 +238,9 @@ pub(super) fn slice_middle(side: egui::Rangef, baked: f32) -> (f32, f32) {
 /// dark / `#111318` day / 4 px `#FFFFFF` high contrast), and a subtle outer halo (none in HC).
 /// Under [`with_halo_reach`] the halo fades out within that reach.
 pub fn focus(out: &mut Vec<Shape>, ctx: &Context, rect: Rect, r: f32, on_moon: bool) {
+    if !crate::ui::safe_area::shows_focus(ctx) {
+        return;
+    }
     let high = high_contrast();
     let (ring, width, gap) = if high {
         (
@@ -626,7 +629,7 @@ pub struct Feel {
 /// under the pointer, the press scale while held. With reduced motion nothing scales.
 pub fn feel(ctx: &Context, response: &egui::Response, focus_scale: f32, hover_scale: f32) -> Feel {
     let (hovered, focused, pressed) = (
-        response.hovered(),
+        crate::ui::safe_area::shows_hover(ctx, response.hovered()),
         response.has_focus(),
         response.is_pointer_button_down_on(),
     );

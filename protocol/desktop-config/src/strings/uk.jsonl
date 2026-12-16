@@ -1424,6 +1424,8 @@
 ["Theme", "Тема"]
 ["This replaces resolution, frame rate, bitrate, frame pacing, upscaling, VRR and performance settings with this preset’s values. Codec and HDR choices stay as they are.", "Роздільна здатність, частота кадрів, бітрейт, рівномірність кадрів, масштабування, VRR і параметри продуктивності буде замінено значеннями цього пресета. Кодек і HDR залишаться без змін."]
 ["Compact game grid", "Компактна сітка ігор"]
+["Side bar position", "Розташування бічної панелі"]
+["Which side of the open screen the side bar stands on. Folded, it stays beside the camera.", "З якого боку розкритого екрана розташована бічна панель. У складеному стані вона залишається поруч із камерою."]
 ["Version {} · Based on Moonlight (GPL-3.0)", "Версія {} · На основі Moonlight (GPL-3.0)"]
 ["App version, open-source licenses, and credits.", "Версія застосунку, ліцензії з відкритим кодом та подяки."]
 ["You have the latest version", "Встановлено останню версію"]

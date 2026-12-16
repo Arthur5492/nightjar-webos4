@@ -189,6 +189,21 @@ pub struct MobileRuntime {
     /// Per-frame cached iOS safe-area insets in window points (avoids repeated ObjC queries).
     pub cached_safe_insets: SafeInsets,
     pub has_cached_safe_insets: bool,
+    /// iPhone Duo standing half open: `cached_safe_insets` keep the picture above the fold
+    /// (`nightjar_policy::panel_follow::pane_beside_fold`), whatever the Safe-Area fit setting.
+    pub fold_active: bool,
+    /// Whether the window may turn upright during the stream, on an iPhone Duo.
+    pub turn_lock: super::orientation::TurnLock,
+    /// The insets, in window points, of the pane below the fold while `fold_active`: the on-screen
+    /// controls' own (`nightjar_policy::panel_follow::pane_below_fold`).
+    pub controls_pane: Option<SafeInsets>,
+    /// The player closed the gamepad that fills the pane below the fold, so it stays away for the
+    /// rest of this stream (`Streaming::toggle_onscreen_controls`).
+    pub fold_pad_off: bool,
+    /// iPhone Duo: since when the stream is without the focus (`Streaming::keep_focus_on_duo`).
+    pub unfocused_since: Option<std::time::Instant>,
+    /// When the app last came back to the front (`Streaming::lost_while_away`).
+    pub resumed_at: Option<std::time::Instant>,
     /// Reusable scratch buffer for `TouchStateMachine` output actions (zero alloc per motion).
     pub touch_actions_scratch: Vec<TouchAction>,
     pub pending_gestures: Vec<FingerTapAction>,
@@ -230,6 +245,12 @@ impl MobileRuntime {
             ui_zoom_factor: 1.0,
             cached_safe_insets: SafeInsets::default(),
             has_cached_safe_insets: false,
+            fold_active: false,
+            turn_lock: super::orientation::TurnLock::default(),
+            controls_pane: None,
+            fold_pad_off: false,
+            unfocused_since: None,
+            resumed_at: None,
             touch_actions_scratch: Vec::new(),
             pending_gestures: Vec::new(),
             pcm_ring: Arc::new(SpscPcmRing::new()),
@@ -291,6 +312,26 @@ impl MobileRuntime {
             // SAFETY: caller guarantees `window` is null or a live `SDL_Window` on the main thread.
             unsafe { SafeInsets::of_window(window) }
         }
+    }
+
+    /// iPhone Duo half open with the fold across the window: where the picture goes, in pixels
+    /// (`panel_follow::picture_above_fold`). `None` in every other posture and on other devices.
+    pub fn picture_above_fold(&self, picture: (i32, i32), area: (i32, i32), density: f32) -> Option<SDL_FRect> {
+        let controls = self.controls_pane.filter(|_| self.fold_active && self.has_cached_safe_insets)?;
+        let safe = self.cached_safe_insets;
+        let pane = nightjar_policy::panel_follow::Insets {
+            top: safe.top * density,
+            bottom: safe.bottom * density,
+            left: safe.left * density,
+            right: safe.right * density,
+        };
+        nightjar_policy::panel_follow::picture_above_fold(
+            (picture.0 as f32, picture.1 as f32),
+            (area.0 as f32, area.1 as f32),
+            pane,
+            controls.top * density,
+        )
+        .map(|r| SDL_FRect { x: r.x, y: r.y, w: r.w, h: r.h })
     }
 
     /// Builds a normalized [`VideoViewport`] from the cached adjusted video rectangle, falling back

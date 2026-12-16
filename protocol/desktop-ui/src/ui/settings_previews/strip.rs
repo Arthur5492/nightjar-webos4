@@ -90,7 +90,8 @@ pub(in crate::ui) fn recommended_strip(
     let avail = ui.available_width().clamp(180.0, crate::ui::SETTINGS_W);
     let cols = if avail >= 600.0 {
         3
-    } else if avail >= 390.0 {
+    } else if avail >= 390.0 && crate::ui::safe_area::duo(ui.ctx()).is_none() {
+        // iPhone Duo's column beside the fold is too narrow for two: "Auto (recommended)" was cut.
         2
     } else {
         1

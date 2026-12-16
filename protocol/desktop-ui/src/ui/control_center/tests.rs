@@ -1037,3 +1037,20 @@ fn overflowing_control_center_page_emits_scroll_fade_and_clears_footer() {
         }
     }
 }
+
+/// iPhone Duo half open: the Control Center never lies across the fold. Flat, it keeps its usual place.
+#[test]
+fn on_a_half_open_duo_the_control_center_keeps_to_one_side_of_the_fold() {
+    use crate::ui::safe_area::{Duo, SafeAreaInsets};
+    let safe = SafeAreaInsets { bottom: 34.0, ..SafeAreaInsets::ZERO };
+    let standing = Rect::from_min_size(pos2(0.0, 0.0), vec2(669.0, 951.0));
+    let across = Rect::from_min_size(pos2(0.0, 455.5), vec2(669.0, 40.0));
+    let g = duo_geometry(standing, safe, Duo { fold: Some(across), ..Duo::default() }).expect("half open");
+    assert_eq!((g.placement, g.panel.top()), (Placement::Sheet, across.bottom()));
+    assert!(g.panel.contains_rect(g.content) && g.content.bottom() <= 951.0 - 34.0);
+    let sideways = Rect::from_min_size(pos2(0.0, 0.0), vec2(951.0, 669.0));
+    let upright = Rect::from_min_size(pos2(455.5, 0.0), vec2(40.0, 669.0));
+    let g = duo_geometry(sideways, safe, Duo { fold: Some(upright), ..Duo::default() }).expect("half open");
+    assert_eq!((g.placement, g.panel.left()), (Placement::Dock, upright.right()));
+    assert!(duo_geometry(sideways, safe, Duo::default()).is_none());
+}

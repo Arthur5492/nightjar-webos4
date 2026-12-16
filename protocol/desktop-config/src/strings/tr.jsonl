@@ -1424,6 +1424,8 @@
 ["Theme", "Tema"]
 ["This replaces resolution, frame rate, bitrate, frame pacing, upscaling, VRR and performance settings with this preset’s values. Codec and HDR choices stay as they are.", "Bu işlem çözünürlük, kare hızı, bit hızı, kare zamanlama, ölçeklendirme, VRR ve performans ayarlarını bu hazır ayarın değerleriyle değiştirir. Codec ve HDR seçimleri olduğu gibi kalır."]
 ["Compact game grid", "Kompakt oyun ızgarası"]
+["Side bar position", "Yan çubuğun konumu"]
+["Which side of the open screen the side bar stands on. Folded, it stays beside the camera.", "Yan çubuğun açık ekranın hangi tarafında duracağı. Telefon katlıyken kameranın yanında kalır."]
 ["Version {} · Based on Moonlight (GPL-3.0)", "Sürüm {} · Moonlight tabanlı (GPL-3.0)"]
 ["App version, open-source licenses, and credits.", "Uygulama sürümü, açık kaynak lisansları ve emeği geçenler."]
 ["You have the latest version", "En son sürümü kullanıyorsunuz"]

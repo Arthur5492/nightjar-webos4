@@ -343,6 +343,15 @@ pub fn show(ui: &mut Ui, pieces: &[Piece]) -> Rect {
     rect
 }
 
+/// [`show`] in a wrapped row: it may go on to the next line after an "or", so a long shortcut never
+/// makes a narrow page wider.
+pub fn show_wrapped(ui: &mut Ui, pieces: &[Piece]) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for way in pieces.split_inclusive(|piece| matches!(piece, Piece::Or)) {
+        show(ui, way);
+    }
+}
+
 /// Line icons for the stream controls and the Help page, drawn with the painter (Figtree has no
 /// symbols) in one stroke weight on an 18-point grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

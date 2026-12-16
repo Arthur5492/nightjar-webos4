@@ -416,7 +416,7 @@ impl App {
                             .kind(&self.launcher.profiles.home_wifi),
                     ),
                 );
-                let (_, _, fps, bitrate) = stream::stream_mode(&settings, display_of(self.window));
+                let (_, _, fps, bitrate) = stream::stream_mode(&settings, stream_display_of(self.window));
                 self.network_test = Some(network_test::Test::start(
                     id,
                     client,

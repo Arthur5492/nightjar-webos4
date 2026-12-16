@@ -37,6 +37,7 @@ pub mod guests;
 pub mod party_audio;
 pub mod quick_suspend;
 pub mod mobile_runtime;
+pub mod orientation;
 mod touch;
 /// Touchpad passthrough: Raw Input on Windows, evdev on Linux, trackpad touches on macOS.
 mod touchpad;
@@ -528,6 +529,9 @@ pub struct Streaming {
     /// The sizes decoded pictures are cropped to past an encoder's alignment padding.
     stream_sizes: render::StreamSizes,
     display_change: Option<Instant>,
+    /// The window's pixel size on the screen it last stood on: a fold or unfold of a phone that
+    /// folds (iPhone Duo) moves it to the other screen ([`Self::panel_resized`]).
+    panel_size: (u32, u32),
     last_arrival: Option<(u32, u64)>,
     /// Emptied buffer `pump` swaps with the decoder's queue, so taking a frame allocates nothing
     /// and holds the decoder's lock only for the swap.
@@ -926,6 +930,28 @@ impl Streaming {
         let text = text.into();
         let joined = joined_toast(self.toast.as_ref().map(|(shown, at)| (shown.as_str(), at.elapsed())), &text);
         self.show_toast(joined);
+    }
+
+    /// The window took `size` (its pixels): true when it now stands on another screen, a phone
+    /// that folds (iPhone Duo) opened or closed, and the stream should follow it as it follows a
+    /// display change ([`Self::display_changed`]). The last picture's place is forgotten, so a
+    /// touch before the next picture maps onto the new window instead of the old one.
+    pub fn panel_resized(&mut self, size: (u32, u32)) -> bool {
+        let before = std::mem::replace(&mut self.panel_size, size);
+        let moved = nightjar_policy::panel_follow::is_new_panel(before, size, false);
+        if moved {
+            eprintln!("nightjar: screen changed {}x{} -> {}x{}", before.0, before.1, size.0, size.1);
+            self.mobile.last_video_rect = None;
+            // The picture on screen takes its new place now, also while the PC sends no other.
+            self.needs_redraw = true;
+        }
+        moved
+    }
+
+    /// The whole window's pixel size, when the stream started at a part of it: what the next
+    /// [`Self::panel_resized`] compares with.
+    pub fn set_panel_size(&mut self, size: (u32, u32)) {
+        self.panel_size = size;
     }
 
     pub fn display_changed(&mut self, renderer: *mut SDL_Renderer) {

@@ -1424,6 +1424,8 @@
 ["Theme", "主題"]
 ["This replaces resolution, frame rate, bitrate, frame pacing, upscaling, VRR and performance settings with this preset’s values. Codec and HDR choices stay as they are.", "這會以此預設組合的值取代解析度、影格速率、位元速率、影格調步、升頻、VRR 和效能設定。轉碼器和 HDR 選擇會維持不變。"]
 ["Compact game grid", "精簡遊戲格線"]
+["Side bar position", "側邊欄位置"]
+["Which side of the open screen the side bar stands on. Folded, it stays beside the camera.", "展開螢幕時側邊欄放在哪一側。闔上時，它始終在相機旁邊。"]
 ["Version {} · Based on Moonlight (GPL-3.0)", "版本 {} · 以 Moonlight 為基礎 (GPL-3.0)"]
 ["App version, open-source licenses, and credits.", "應用程式版本、開放原始碼授權與致謝資訊。"]
 ["You have the latest version", "已是最新版本"]

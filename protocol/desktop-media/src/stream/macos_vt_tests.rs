@@ -194,6 +194,7 @@ fn av1_obu_extracts_sequence_header_into_av1c_record() {
     assert!(!av1c_hdr10.twelve_bit && !av1c_hdr10.monochrome);
     assert!(av1c_hdr10.chroma_subsampling_x && av1c_hdr10.chroma_subsampling_y);
     assert_eq!(av1c_hdr10.chroma_sample_position, 2);
+    assert_eq!(av1c_hdr10.color, [9, 16, 9], "BT.2020, PQ, BT.2020 for the format description");
     assert_eq!(&av1c_hdr10.bytes[..4], &[0x81, 0x0D, 0x4E, 0x00]);
     assert_eq!(&av1c_hdr10.bytes[4..], &hdr10_obu[2..]);
 

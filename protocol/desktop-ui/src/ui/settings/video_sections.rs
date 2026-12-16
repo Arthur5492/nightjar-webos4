@@ -158,11 +158,17 @@ pub(super) fn draw_video_sections(
         trf("Native {}% ({}x{})", &[&pct, &w, &h])
     };
     let is_native = s.width == 0 || s.height == 0;
-    let custom_size = !is_native && (*custom_size_on == Some(screen) || !RESOLUTIONS.contains(&(s.width, s.height)));
+    // iPhone Duo has one more size, named after the phone.
+    let duo_size = safe_area::duo(ui.ctx()).map(|_| DUO_RESOLUTION);
+    let offered = |size: (u32, u32)| RESOLUTIONS.contains(&size) || duo_size == Some(size);
+    let duo_label = |(w, h): (u32, u32)| format!("iPhone Duo ({w}x{h})");
+    let custom_size = !is_native && (*custom_size_on == Some(screen) || !offered((s.width, s.height)));
     let current = if is_native {
         if native_scale == 100 { native.clone() } else { scaled_label(native_scale) }
     } else if custom_size {
         trf("Custom ({}x{})", &[&s.width, &s.height])
+    } else if duo_size == Some((s.width, s.height)) {
+        duo_label((s.width, s.height))
     } else {
         format!("{}x{}", s.width, s.height)
     };
@@ -175,6 +181,11 @@ pub(super) fn draw_video_sections(
             .show_ui(ui, |ui| {
                 if ui.selectable_label(is_native && native_scale == 100, native).clicked() {
                     ((s.width, s.height, s.native_scale), chose) = ((0, 0, 100), Some(false));
+                }
+                if let Some((w, h)) = duo_size
+                    && ui.selectable_label(!is_native && !custom_size && (s.width, s.height) == (w, h), duo_label((w, h))).clicked()
+                {
+                    ((s.width, s.height, s.native_scale), chose) = ((w, h, 100), Some(false));
                 }
                 for pct in crate::stream_types::NATIVE_SCALES {
                     let (sw, sh) = crate::stream_types::scaled_native_resolution(display, pct);
@@ -202,7 +213,7 @@ pub(super) fn draw_video_sections(
     if let Some(custom) = chose { *custom_size_on = custom.then_some(screen); }
     // Read again after the menu: a row drawn at Native or Display would clamp it to its range
     // (Native's 0x0 to 320x240, saved as a custom size). Stepping onto a preset keeps the row.
-    if s.width != 0 && s.height != 0 && (*custom_size_on == Some(screen) || !RESOLUTIONS.contains(&(s.width, s.height))) {
+    if s.width != 0 && s.height != 0 && (*custom_size_on == Some(screen) || !offered((s.width, s.height))) {
         let before = (s.width, s.height);
         setting_row(ui, s, rows, &["width", "height", "native_scale"], "Custom resolution", "Width and height in pixels.", |ui, s| {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -265,7 +276,8 @@ pub(super) fn draw_video_sections(
         r
     });
     if !automatic {
-        let max_mbps = nightjar_policy::bitrate::max_bitrate_kbps(s.codec.is_pyrowave()) as f32 / 1000.0;
+        let codec_max = nightjar_policy::bitrate::max_bitrate_kbps(s.codec.is_pyrowave());
+        let max_mbps = crate::stream_overlay_widgets::slider_ceiling(ui.ctx(), codec_max, bitrate) as f32 / 1000.0;
         let mut mbps = bitrate as f32 / 1000.0;
         // A chosen bitrate below PyroWave's minimum stays; the row says what it costs.
         if let Some(warning) = pyrowave_bitrate_warning(s, w, h, fps) {

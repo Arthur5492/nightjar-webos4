@@ -37,7 +37,7 @@ strip_bin=$(xcrun --sdk "$sdk" --find strip)
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ffmpeg_patches=("$here"/ffmpeg-patches/macos/*.patch)
-sdl_patches=("$here"/../vendor/sdl3-src/patches/metal-command-queue.patch)
+sdl_patches=("$here"/../vendor/sdl3-src/patches/metal-command-queue.patch "$here"/../vendor/sdl3-src/patches/metal-highlight-shoulder.patch "$here"/../vendor/sdl3-src/patches/metal-sharp-downscale.patch)
 stamp=$(cat "$0" "${ffmpeg_patches[@]}" "${sdl_patches[@]}" | shasum -a 256 | cut -c1-12)
 work="$cache/$sdk-$arch-$IPHONEOS_DEPLOYMENT_TARGET-$stamp"
 prefix="$work/prefix"
@@ -70,6 +70,9 @@ for change in "${sdl_patches[@]}"; do
   patch -d "$work/SDL" -p1 -f <"$change" >&2
   echo "ios-deps: SDL patch applied: ${change##*/}" >&2
 done
+# metal-highlight-shoulder.patch, metal-sharp-downscale.patch: the patched shaders as text, for the renderer to compile on iPhone Duo.
+(cd "$work/SDL/src/render/metal" && cp SDL_shaders_metal.metal sdl_shaders_source && xxd -i sdl_shaders_source |
+  sed 's/^unsigned /static const unsigned /' > SDL_shaders_metal_source.h && rm sdl_shaders_source)
 fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
 for change in "${ffmpeg_patches[@]}"; do
   patch -d "$work/ffmpeg" -p1 -f <"$change" >&2

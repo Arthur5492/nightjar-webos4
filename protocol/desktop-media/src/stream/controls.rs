@@ -114,6 +114,10 @@ impl Streaming {
             plan
         };
         plan.microphone_muted = self.microphone_muted;
+        if crate::ios_bridge::known_foldable() {
+            // The touch mode the player picked during the stream holds after a reconnect.
+            plan.settings.touch_mode = self.settings.touch_mode;
+        }
         // The packets the running session negotiated: a resume of it asks for the same size and
         // probes nothing while the old one may still be live.
         plan.negotiated_packet_size =
@@ -491,6 +495,69 @@ impl Streaming {
         }
     }
 
+    /// iPhone Duo: whether the PC gave this stream up while iOS held the app still, as it does when
+    /// the phone is folded and put down. The PC names no reason a reconnect goes by, but the player
+    /// is back at the stream: it reconnects as after a lost network, where Settings allows that.
+    pub fn lost_while_away(&self, exit: &Exit) -> bool {
+        const JUST_BACK: Duration = Duration::from_secs(10);
+        crate::ios_bridge::known_foldable()
+            && self.video_started()
+            && matches!(exit, Exit::Terminated(code) if host_ended_stream(*code))
+            && self.mobile.resumed_at.is_some_and(|at| at.elapsed() < JUST_BACK)
+    }
+
+    /// The next automatic reconnect starts without the first delay.
+    pub fn reconnect_at_once(&mut self) {
+        self.retry_now = true;
+    }
+
+    /// Whether the stream's own display link runs, which asks iOS for the full refresh rate.
+    #[cfg(target_os = "ios")]
+    pub fn asks_for_full_rate(&self) -> bool {
+        self.macos_display_link.is_some()
+    }
+
+    /// iPhone Duo, once a pass: moving to its other screen takes the focus for a moment, and the
+    /// stream drops every touch until it is back. Where the app stands in front and the focus did not
+    /// return by itself, the stream takes it again.
+    pub fn keep_focus_on_duo(&mut self, window: *mut SDL_Window) {
+        const PATIENCE: Duration = Duration::from_millis(300);
+        if !crate::ios_bridge::known_foldable() {
+            return;
+        }
+        // SAFETY: a live window.
+        let has = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+        if has && self.focused {
+            self.mobile.unfocused_since = None;
+            return;
+        }
+        let since = *self.mobile.unfocused_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < PATIENCE {
+            return;
+        }
+        self.mobile.unfocused_since = None;
+        if !has {
+            // SDL answers with the window's focus event, which the stream takes as any other.
+            if crate::ios_bridge::regain_key(crate::ios_bridge::uikit_window(window)) {
+                eprintln!("nightjar: the focus did not come back after a fold, taking it");
+            }
+            return;
+        }
+        eprintln!("nightjar: the stream missed the focus coming back, taking input again");
+        self.focused = true;
+        self.audio_follows_focus(true);
+        if self.captured && !self.menu_visible {
+            self.set_capture(window, true);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// iPhone Duo: the fingers held as the app moved to its other screen are gone, whether or not
+    /// UIKit said so. One kept would make every later tap a second finger's.
+    pub fn forget_fingers(&mut self, pads: &Gamepads) {
+        self.raise_all_keys_with_pad_mask(pads.active_mask());
+    }
+
     /// Mouse capture: relative motion with a hidden, confined pointer.
     pub fn set_capture(&mut self, window: *mut SDL_Window, on: bool) {
         self.focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
@@ -595,6 +662,41 @@ impl Streaming {
         if let Some(auto) = self.mouse_auto.as_mut() {
             auto.policy.set_buttons_held(recovery::now_ms(), false);
         }
+    }
+
+    /// Whether the on-screen gamepad is on: the player's own switch, and on iPhone Duo half open also
+    /// without it, since the pane below the fold has nothing else to hold.
+    pub fn onscreen_controls_on(&self) -> bool {
+        self.settings.show_onscreen_controls
+            || (self.mobile.controls_pane.is_some() && !self.mobile.fold_pad_off)
+    }
+
+    /// Whether the on-screen gamepad shows now. One the fold alone brought always gives way to a
+    /// physical controller.
+    pub fn onscreen_pad_shown(&self, pads: &Gamepads) -> bool {
+        let chosen = self.settings.show_onscreen_controls;
+        nightjar_policy::onscreen_pad::should_show_onscreen_pad(
+            self.onscreen_controls_on(),
+            self.settings.osc_auto_hide || !chosen,
+            self.settings.osc_only_l3_r3 && chosen,
+            pads.connected_count() > 0,
+        ) && self.sends_controllers()
+    }
+
+    /// The player's switch for the on-screen gamepad.
+    pub fn toggle_onscreen_controls(&mut self, pads: &Gamepads) {
+        let on = !self.onscreen_controls_on();
+        if self.mobile.controls_pane.is_some() {
+            self.mobile.fold_pad_off = !on;
+            self.settings.show_onscreen_controls &= on;
+        } else {
+            self.settings.show_onscreen_controls = on;
+        }
+        if !on {
+            self.release_virtual_pad(pads);
+            self.mobile.osc_was_active = false;
+        }
+        self.needs_redraw = true;
     }
 
     /// Clears and flushes the virtual on-screen gamepad while preserving any physical controller
@@ -791,6 +893,11 @@ impl Streaming {
         }
         self.menu_visible = !self.menu_visible;
         if self.menu_visible {
+            // iPhone Duo: its keyboard has no key that closes it, and it came back with the menu
+            // closed for as long as the PC's field had the focus (Start's search keeps it).
+            if crate::ios_bridge::known_foldable() {
+                self.text_field.put_away();
+            }
             pads.stop_rumble();
             self.refresh_host_audio();
         } else {

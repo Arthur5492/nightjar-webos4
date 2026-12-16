@@ -39,6 +39,21 @@ const PYROWAVE_SEGMENTS: [(u32, u32); 10] = [
     (4_000_000, 250_000),
     (8_000_000, 500_000),
 ];
+/// iPhone Duo: where the bitrate sliders end, see [`slider_ceiling`].
+const DUO_MAX_KBPS: u32 = 300_000;
+
+/// The bitrate a slider ends at, for a codec that takes up to `codec_max`. On iPhone Duo that is
+/// 300 Mbps, well past what Wi-Fi carries steadily: the rail is 150 points short, and at its end a
+/// slip of the finger asked for the codec's 2 Gbps. A higher bitrate already set stays until it is
+/// moved, and PyroWave, which needs such rates, keeps its own end.
+pub fn slider_ceiling(ctx: &egui::Context, codec_max: u32, set_kbps: u32) -> u32 {
+    if crate::ui::safe_area::duo(ctx).is_some() && codec_max <= MAX_KBPS {
+        codec_max.min(DUO_MAX_KBPS.max(set_kbps))
+    } else {
+        codec_max
+    }
+}
+
 /// The idle time after the last keyboard or gamepad step before the bitrate is sent.
 pub const COMMIT_DELAY: Duration = Duration::from_millis(450);
 
@@ -639,6 +654,17 @@ mod tests {
         assert!(!scrub.step(false, false, false, now + Duration::from_millis(700)), "450 ms after the last step only");
         assert!(scrub.step(false, false, false, now + Duration::from_millis(750)));
         assert!(!scrub.step(false, false, false, now + Duration::from_secs(5)), "once");
+    }
+
+    #[test]
+    fn only_an_iphone_duos_bitrate_slider_ends_at_300_mbps() {
+        use crate::ui::safe_area::{Duo, MobileContext, set_mobile_context};
+        let ctx = egui::Context::default();
+        assert_eq!(slider_ceiling(&ctx, MAX_KBPS, 80_000), MAX_KBPS);
+        set_mobile_context(&ctx, MobileContext { duo: Some(Duo::default()), ..MobileContext::default() });
+        assert_eq!(slider_ceiling(&ctx, MAX_KBPS, 80_000), 300_000);
+        assert_eq!(slider_ceiling(&ctx, MAX_KBPS, MAX_KBPS), MAX_KBPS, "a bitrate already set is not lowered by looking at it");
+        assert_eq!(slider_ceiling(&ctx, PYROWAVE_MAX_KBPS, 80_000), PYROWAVE_MAX_KBPS);
     }
 
     #[test]

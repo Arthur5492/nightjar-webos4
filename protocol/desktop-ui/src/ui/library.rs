@@ -866,7 +866,7 @@ impl Launcher {
         // unless selected so Genre and Length sit cleanly on the same line without orphan wrapping).
         // On All games (not searching), the header dropdown triggers replace the redundant chip strip.
         if self.search_open {
-            ui.horizontal_wrapped(|ui| {
+            let quick_filters = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
 
                 for chip in chips {
@@ -952,7 +952,20 @@ impl Launcher {
                     }
                     length_anchor = Some(r.rect);
                 }
-            });
+            };
+            if safe_area::duo(ui.ctx()).is_some() {
+                // iPhone Duo: one line that scrolls sideways, as the settings' sections do. A library
+                // with many collections wrapped them onto four lines, and with the keyboard up no
+                // result was left in sight.
+                let line = egui::ScrollArea::horizontal()
+                    .id_salt("duo-search-filters")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| ui.horizontal(quick_filters));
+                let screen = ui.ctx().content_rect();
+                scroll_right_fade_into(ui, &line, |rect| super::search::dissolve_right(screen, rect));
+            } else {
+                ui.horizontal_wrapped(quick_filters);
+            }
             ui.add_space(space::M);
         }
 

@@ -71,7 +71,17 @@ pub struct Gui {
     deferred_events: Vec<Event>,
     /// True while routing the current touch-down batch into `deferred_events`.
     deferring_touch_frame: bool,
+    /// Where and when the finger SDL makes its virtual mouse of went down; again from where it last moved to.
+    resting: Option<(Pos2, Instant)>,
+    /// iPhone Duo: the finger that taps while another only rests on the glass (`take_over`).
+    tapping: Option<u64>,
 }
+
+/// How long the first finger has to have rested, and how little it may have moved meanwhile in
+/// points, before another finger's tap counts beside it: past egui's longest click, so that letting
+/// go of the first never clicks.
+const RESTED: Duration = Duration::from_millis(850);
+const REST_SLOP: f32 = 10.0;
 
 /// What a stream overlay pass drew: the digest of its inputs, and the shapes themselves.
 #[derive(Default)]
@@ -364,6 +374,8 @@ impl Gui {
             touch_release_pending: false,
             deferred_events: Vec::new(),
             deferring_touch_frame: false,
+            resting: None,
+            tapping: None,
         }
     }
 
@@ -479,6 +491,48 @@ impl Gui {
         self.touch_button_down = false;
         self.touch_cleared_this_release = false;
         self.touch_release_pending = false;
+        self.resting = None;
+        self.tapping = None;
+    }
+
+    /// iPhone Duo: SDL's virtual mouse follows the first finger alone, so one that only holds the
+    /// phone, as a hand does while it folds it, made every other finger's taps do nothing. A finger
+    /// that comes down while the first has rested becomes the pointer until it lifts. Returns
+    /// whether it did.
+    ///
+    /// Folding can also lose a finger's release with the screen it was on. SDL then holds its
+    /// virtual mouse for that finger for good and no later one gets a press: a finger that comes
+    /// down without one (SDL sends it first) is the pointer itself.
+    fn take_over(&mut self, finger: u64, at: Pos2) -> bool {
+        if self.tapping.is_none()
+            && !self.touch_button_down
+            && nightjar_desktop_ui::ui::safe_area::duo(&self.ctx).is_some()
+        {
+            self.tapping = Some(finger);
+            self.begin_touch_clear_if_needed();
+            self.push_event(Event::PointerMoved(at));
+            self.push_primary(at, true);
+            return true;
+        }
+        let Some((held, since)) = self.resting else { return false };
+        if self.tapping.is_some()
+            || !self.touch_button_down
+            || since.elapsed() < RESTED
+            || nightjar_desktop_ui::ui::safe_area::duo(&self.ctx).is_none()
+        {
+            return false;
+        }
+        self.tapping = Some(finger);
+        // The resting finger lets go of what it is on: held this long, that is no click.
+        self.push_primary(held, false);
+        self.begin_touch_clear_if_needed();
+        self.push_event(Event::PointerMoved(at));
+        self.push_primary(at, true);
+        true
+    }
+
+    fn push_primary(&mut self, pos: Pos2, pressed: bool) {
+        self.push_event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: self.modifiers });
     }
 
     /// Drains queued events for one egui pass, appending `PointerGone` if a touch ended without
@@ -546,6 +600,12 @@ impl Gui {
                 SDL_EVENT_MOUSE_MOTION => {
                     let m = event.motion;
                     if m.which == SDL_TOUCH_MOUSEID {
+                        if self.tapping.is_some() {
+                            return true;
+                        }
+                        if self.resting.is_some_and(|(from, _)| from.distance(point(m.x, m.y)) > REST_SLOP) {
+                            self.resting = Some((point(m.x, m.y), Instant::now()));
+                        }
                         // In real SDL3 (`SDL_touch.c`), touch-down emits `MOUSE_MOTION(TOUCH)`
                         // right BEFORE `MOUSE_BUTTON_DOWN(TOUCH)` and `FINGER_DOWN`, while
                         // touch-up emits `MOUSE_BUTTON_UP(TOUCH)` BEFORE `FINGER_UP`. Drop only
@@ -578,8 +638,18 @@ impl Gui {
                         SDL_BUTTON_MIDDLE => PointerButton::Middle,
                         _ => return false,
                     };
+                    if b.which == SDL_TOUCH_MOUSEID && self.tapping.is_some() {
+                        // The resting finger lifts, or another comes down, while one taps.
+                        self.touch_button_down = b.down;
+                        self.resting = None;
+                        return true;
+                    }
                     if b.which == SDL_TOUCH_MOUSEID {
+                        if !b.down {
+                            self.resting = None;
+                        }
                         if b.down {
+                            self.resting = Some((point(b.x, b.y), Instant::now()));
                             self.touch_button_down = true;
                             self.touch_cleared_this_release = false;
                             self.touch_release_pending = false;
@@ -627,6 +697,20 @@ impl Gui {
                 // The finger itself is the touch egui tracks for that, never a second pointer.
                 SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_MOTION | SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_CANCELED => {
                     let f = event.tfinger;
+                    let at = point(f.x * scale.size.x, f.y * scale.size.y);
+                    if self.tapping == Some(f.fingerID.0) {
+                        match kind {
+                            SDL_EVENT_FINGER_MOTION => self.push_event(Event::PointerMoved(at)),
+                            SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_CANCELED => {
+                                self.push_primary(at, false);
+                                self.push_event(Event::PointerGone);
+                                self.tapping = None;
+                            }
+                            _ => {}
+                        }
+                    } else if kind == SDL_EVENT_FINGER_DOWN {
+                        self.take_over(f.fingerID.0, at);
+                    }
                     let phase = match kind {
                         SDL_EVENT_FINGER_DOWN => {
                             let id = f.fingerID.0;
@@ -648,7 +732,7 @@ impl Gui {
                         device_id: egui::TouchDeviceId(f.touchID.0),
                         id: egui::TouchId(f.fingerID.0),
                         phase,
-                        pos: point(f.x * scale.size.x, f.y * scale.size.y),
+                        pos: at,
                         force: Some(f.pressure.clamp(0.0, 1.0)),
                     });
                     if matches!(kind, SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_CANCELED) {

@@ -19,6 +19,8 @@ thread_local! {
     static LAUNCHER_WAKE_EVENTS: Cell<u64> = const { Cell::new(0) };
     /// True once the launcher UI has rendered at least one visible frame.
     static LAUNCHER_DRAWN_ONCE: Cell<bool> = const { Cell::new(false) };
+    /// When the launcher last drew, for [`App::hold_full_rate`].
+    static LAUNCHER_DREW: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Inputs deciding whether the launcher should run egui layout/paint/present on this iteration
@@ -67,6 +69,15 @@ pub(crate) const fn should_run_launcher_ui(g: LauncherUiGate) -> bool {
     let animation_tick =
         g.animations_seen && (g.busy_or_animating || g.repaint_due || g.controller_test);
     real_update || animation_tick
+}
+
+/// Whether the pass egui asked for, `wait` from now, belongs to this turn of the loop. iPhone Duo's
+/// turns come `once_per_refresh`, and each looks a moment earlier after the last pass than a whole
+/// `frame`: held to the full frame it would skip to the next turn at random, and a page coasting
+/// after a flick moved by one and two refreshes in turn, which shook. There less than half a frame
+/// early is now.
+fn repaint_is_due(wait: Duration, frame: Duration, once_per_refresh: bool) -> bool {
+    if once_per_refresh { wait < frame / 2 } else { wait.is_zero() }
 }
 
 /// Maps a launcher `SDL_EVENT_KEY_DOWN` keyboard payload to its launcher hotkey action,
@@ -153,6 +164,16 @@ pub(crate) fn refreshes_hdr_display(kind: SDL_EventType) -> bool {
 }
 
 impl App {
+    /// iPhone Duo: keeps the screen at its full refresh rate while a page is under a finger, coasts or
+    /// animates (the launcher drew within the last moment), and in a stream without a display link of
+    /// its own. A real Duo kept 120 Hz in a stream without this hold.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn hold_full_rate(&self) {
+        let moving = LAUNCHER_DREW.with(Cell::get).is_some_and(|drew| drew.elapsed() < Duration::from_millis(500));
+        let unasked = self.streaming.as_ref().is_some_and(|(streaming, _)| !streaming.asks_for_full_rate());
+        ios_bridge::hold_full_rate(unasked || moving);
+    }
+
     /// Refreshes `launcher.hdr_display` from the single-source-of-truth display HDR probe.
     pub(crate) fn refresh_hdr_display(&mut self) {
         let capable = sdl::display_hdr_capable(self.window, self.renderer);
@@ -375,6 +396,14 @@ impl App {
         if another_display(kind) {
             self.gui.set_refresh(display_of(self.window).refresh_hz);
             self.launcher.profiles.screen = screen_of(self.window);
+        }
+        // A phone that folds (iPhone Duo) changes screens as a resize of its window: the size
+        // Settings shows follows it.
+        #[cfg(target_os = "ios")]
+        if matches!(kind, SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
+            && startup::ios_phone_panel(self.window).is_some()
+        {
+            self.launcher.display = stream_display_of(self.window);
         }
         if refreshes_hdr_display(kind) {
             if kind != SDL_EVENT_WINDOW_FOCUS_GAINED {
@@ -1017,7 +1046,7 @@ impl App {
         let repaint_due = animations_seen_now && {
             let frame =
                 Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
-            self.gui.repaint_in(frame).is_some_and(|wait| wait.is_zero())
+            self.gui.repaint_in(frame).is_some_and(|wait| repaint_is_due(wait, frame, ios_bridge::known_foldable()))
         };
         if !should_run_launcher_ui(LauncherUiGate {
             shown: shown_now,
@@ -1035,6 +1064,7 @@ impl App {
             return;
         }
         LAUNCHER_DRAWN_ONCE.with(|drawn| drawn.set(true));
+        LAUNCHER_DREW.with(|drew| drew.set(Some(Instant::now())));
 
         let launch_notice = match (&self.steamos_vrr_overlay_note, &self.dock_vrr_note) {
             (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
@@ -1143,10 +1173,11 @@ impl App {
             self.gui.set_over_video(true);
         }
         let ui_renderer = kms_cal_renderer.unwrap_or(self.renderer);
-        ui::safe_area::set_mobile_context(
-            &self.gui.ctx,
-            startup::mobile_context(self.window, self.gui.ctx.zoom_factor()),
-        );
+        let mut mobile = startup::mobile_context(self.window, self.gui.ctx.zoom_factor(), launcher.settings.duo_rail_right);
+        if let Some(duo) = mobile.duo.as_mut() {
+            duo.finger = launcher.input_source == crate::input_source::InputSource::None;
+        }
+        ui::safe_area::set_mobile_context(&self.gui.ctx, mobile);
         ui::feedback_hook::set_sounds_enabled(&self.gui.ctx, launcher.settings.ui_sounds);
         let output = self.gui.run(self.window, ui_renderer, |ui| {
             #[cfg(feature = "demo-library")]
@@ -1382,7 +1413,18 @@ pub(crate) fn finish_folder_pick(
 
 #[cfg(test)]
 mod idle_gate_tests {
-    use super::{LauncherUiGate, should_run_launcher_ui};
+    use super::{LauncherUiGate, repaint_is_due, should_run_launcher_ui};
+    use std::time::Duration;
+
+    #[test]
+    fn a_duo_draws_a_coasting_page_at_every_refresh() {
+        let frame = Duration::from_micros(8_333);
+        let early = Duration::from_micros(400);
+        assert!(repaint_is_due(early, frame, true));
+        assert!(repaint_is_due(Duration::ZERO, frame, true));
+        assert!(!repaint_is_due(Duration::from_millis(50), frame, true), "a later pass still waits");
+        assert!(!repaint_is_due(early, frame, false), "other devices keep their pace");
+    }
 
     const IDLE_FOCUSED: LauncherUiGate = LauncherUiGate {
         shown: true,

@@ -308,6 +308,10 @@ impl Streaming {
             pacer: Pacer::with_backlog(connecting.pacing, min_interval, backlog)
                 .with_frame_pacing(settings.frame_pacing, stream_fps)
                 .with_drop_late_frames(true)
+                .with_steady_turns(
+                    crate::ios_bridge::known_foldable()
+                        && settings.simple_smoothness == nightjar_policy::simple_profile::Smoothness::Auto,
+                )
                 .with_host_frame_times(false),
             texture: VideoTexture::new(connecting.settings.upscaling == config::Upscaling::Bilinear, hdr_stream),
             upscaler: None,
@@ -449,6 +453,7 @@ impl Streaming {
             mode_before: None,
             stream_sizes: render::StreamSizes::new((i32::from(mode.width), i32::from(mode.height))),
             display_change: None,
+            panel_size: (connecting.plan.display.width, connecting.plan.display.height),
             last_arrival: None,
             taken_frames: VecDeque::new(),
             jitter_ms: -1.0,
@@ -771,6 +776,7 @@ impl Streaming {
     /// IDR keyframe when iOS returns to the foreground.
     pub fn resume_from_foreground(&mut self, window: *mut SDL_Window) {
         self.shared.background_muted.store(false, Ordering::Relaxed);
+        self.mobile.resumed_at = Some(Instant::now());
         #[cfg(target_os = "ios")]
         {
             let with_mic = self.settings.microphone
@@ -791,6 +797,7 @@ impl Streaming {
             crate::ios_bridge::set_device_motion_enabled(true);
         }
         crate::ios_bridge::request_orientation(ui_window, self.settings.stream_orientation);
+        self.mobile.turn_lock.forget();
         self.session.request_idr_frame();
         self.needs_redraw = true;
     }

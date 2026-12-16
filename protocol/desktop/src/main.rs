@@ -282,6 +282,23 @@ mod ios_main {
         events: Mutex<Vec<SDL_Event>>,
     }
 
+    /// iPhone Duo: keeps the size of each finger on the glass, which only its UITouch knows and only
+    /// while UIKit delivers it: SDL pushes the event, and runs this, in that moment.
+    unsafe extern "C" fn note_finger(_: *mut c_void, event: *mut SDL_Event) -> bool {
+        // SAFETY: SDL's event; the type selects the union member.
+        let (kind, finger) = unsafe { (SDL_EventType((*event).r#type), (*event).tfinger) };
+        // Only a real touch's finger id is a UITouch: SDL makes fingers of mice and pens too.
+        if matches!(kind, SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_MOTION)
+            && finger.touchID != SDL_MOUSE_TOUCHID
+            && finger.touchID != SDL_PEN_TOUCHID
+            && ios_bridge::known_foldable()
+        {
+            // SAFETY: UIKit is delivering this touch.
+            unsafe { ios_bridge::note_finger(finger.fingerID.0) };
+        }
+        true
+    }
+
     pub(super) fn enter() {
         LAUNCH.get_or_init(std::time::Instant::now);
         nightjar_core::http::set_app_version(VERSION);
@@ -339,6 +356,7 @@ mod ios_main {
                 // SAFETY: `appstate` is owned by SDL until `app_quit` reclaims it.
                 unsafe {
                     *appstate = Box::into_raw(state).cast();
+                    SDL_AddEventWatch(Some(note_finger), std::ptr::null_mut());
                 }
                 SDL_APP_CONTINUE
             }
@@ -460,6 +478,9 @@ mod ios_main {
             app.pending_ios_events.append(&mut q);
         }
         app.step();
+        if ios_bridge::known_foldable() {
+            app.hold_full_rate();
+        }
         let keep_running = app.running;
         drop(app);
         // Drain any background suspend deferred while `app.step()` held the `RefCell` borrow,
@@ -728,6 +749,7 @@ fn init_app_inner(
         nightjar_core::hosts::HostStore::open(store.dir()).with_read_only(store.is_read_only());
     let identity_store =
         nightjar_core::hosts::IdentityStore::open(store.dir()).with_read_only(store.is_read_only());
+    let new_install = store.is_new();
     let settings = store.settings();
     // Whole frames under VRR Automatic starts on Windows V-Sync for a monitor an earlier run found
     // not refreshing on present, and this run keeps the monitors it finds (`stream::scan_sync`).
@@ -803,7 +825,7 @@ fn init_app_inner(
     }
     startup::show_window(window, defer_fullscreen);
     theme::apply(&gui.ctx);
-    let display = display_of(window);
+    let display = stream_display_of(window);
     gui.set_refresh(display.refresh_hz);
     shortcuts::set_hotkeys(store.hotkeys());
     let mut launcher = Launcher::new(settings.clone(), profiles, store.shortcuts(), display);
@@ -877,6 +899,12 @@ fn init_app_inner(
         && let Err(e) = store.save_settings(&launcher.settings)
     {
         eprintln!("nightjar: saving settings failed: {e}");
+    }
+    if new_install && ios_bridge::known_foldable() {
+        launcher.settings.start_on_duo();
+        if let Err(e) = store.save_settings(&launcher.settings) {
+            eprintln!("nightjar: saving settings failed: {e}");
+        }
     }
     // The demo library looks for nobody, and the second screen streams from the first's PC.
     let mut hosts = if cfg!(feature = "demo-library") || second_screen::this_process() {

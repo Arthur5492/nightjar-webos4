@@ -745,3 +745,84 @@ fn real_mouse_still_works_after_stranded_finger_down() {
         "real mouse motion must recover after stranded finger: {events:?}"
     );
 }
+
+/// iPhone Duo: a fold can lose a finger's release, and SDL then makes no mouse of any later finger.
+#[test]
+fn a_finger_taps_after_a_fold_lost_the_release_of_another_on_a_duo() {
+    use nightjar_desktop_ui::ui::safe_area::{set_mobile_context, Duo, MobileContext};
+    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    for duo in [true, false] {
+        let mut gui = Gui::new();
+        set_mobile_context(&gui.ctx, MobileContext { touch_device: true, duo: duo.then(Duo::default), ..MobileContext::default() });
+        gui.prime_touch(true);
+        scroll_page(&mut gui, 0.0);
+        scroll_page(&mut gui, 0.05);
+        for tap in 0..2 {
+            let start = 1.0 + tap as f64;
+            let mut clicks = 0;
+            gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 2 + tap as u64, 0.25, 0.15), scale);
+            for n in 0..3 {
+                clicks += u32::from(scroll_page(&mut gui, start + 0.02 * n as f64).1);
+            }
+            gui.handle(&finger_event(SDL_EVENT_FINGER_UP, 2 + tap as u64, 0.25, 0.15), scale);
+            for n in 3..6 {
+                clicks += u32::from(scroll_page(&mut gui, start + 0.02 * n as f64).1);
+            }
+            assert_eq!(clicks, u32::from(duo), "tap {tap}, on a Duo: {duo}");
+        }
+    }
+}
+
+/// iPhone Duo: a finger that only holds the phone, as while folding it, does not stop another's taps.
+#[test]
+fn a_finger_taps_beside_one_that_rests_on_a_duo() {
+    use nightjar_desktop_ui::ui::safe_area::{set_mobile_context, Duo, MobileContext};
+    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    for (duo, rested, taps) in [(true, true, true), (true, false, false), (false, true, false)] {
+        let mut gui = Gui::new();
+        set_mobile_context(&gui.ctx, MobileContext { touch_device: true, duo: duo.then(Duo::default), ..MobileContext::default() });
+        gui.prime_touch(true);
+        scroll_page(&mut gui, 0.0);
+        scroll_page(&mut gui, 0.05);
+        // The first finger, low on the page, and the mouse SDL makes of it.
+        gui.handle(&touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 250.0, false), scale);
+        gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 200.0, 250.0, true), scale);
+        gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 1, 0.5, 250.0 / 300.0), scale);
+        scroll_page(&mut gui, 0.1);
+        scroll_page(&mut gui, 0.15);
+        if rested {
+            let (at, since) = gui.resting.expect("the first finger");
+            gui.resting = Some((at, since - Duration::from_secs(1)));
+        }
+        // Two taps of another finger on the button: SDL makes no mouse of them.
+        for tap in 0..2 {
+            let start = 2.0 + f64::from(tap);
+            gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 2, 0.25, 0.15), scale);
+            let mut clicks = 0;
+            for n in 0..3 {
+                clicks += u32::from(scroll_page(&mut gui, start + 0.02 * f64::from(n)).1);
+            }
+            assert_eq!(clicks, 0, "no click before the finger lifts");
+            gui.handle(&finger_event(SDL_EVENT_FINGER_UP, 2, 0.25, 0.15), scale);
+            for n in 3..6 {
+                let (offset, clicked) = scroll_page(&mut gui, start + 0.02 * f64::from(n));
+                assert_eq!(offset, 0.0, "the page stays");
+                clicks += u32::from(clicked);
+            }
+            assert_eq!(clicks, u32::from(taps), "tap {tap}, on a Duo: {duo}, rested: {rested}");
+        }
+        // The first finger lifts: nothing clicks, and the next single finger taps as ever.
+        gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 200.0, 250.0, false), scale);
+        gui.handle(&finger_event(SDL_EVENT_FINGER_UP, 1, 0.5, 250.0 / 300.0), scale);
+        assert!(!scroll_page(&mut gui, 5.0).1);
+        scroll_page(&mut gui, 5.05);
+        gui.handle(&touch_mouse(SDL_EVENT_MOUSE_MOTION, 100.0, 45.0, false), scale);
+        gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 100.0, 45.0, true), scale);
+        gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 3, 0.25, 0.15), scale);
+        scroll_page(&mut gui, 5.1);
+        scroll_page(&mut gui, 5.15);
+        gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 100.0, 45.0, false), scale);
+        gui.handle(&finger_event(SDL_EVENT_FINGER_UP, 3, 0.25, 0.15), scale);
+        assert!(scroll_page(&mut gui, 5.2).1, "one finger alone");
+    }
+}

@@ -437,6 +437,14 @@ pub fn create_renderer_with(window: *mut SDL_Window, shaders: bool, _: bool) -> 
         if HDR_STREAM.load(std::sync::atomic::Ordering::Relaxed) {
             SDL_SetNumberProperty(props, SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER, SDL_COLORSPACE_SRGB_LINEAR.0.into());
         }
+        // iPhone Duo: an HDR stream keeps its white at full brightness and only its highlights bend
+        // (`vendor/sdl3-src/patches/metal-highlight-shoulder.patch`), and a picture drawn smaller, as
+        // on the outer screen, or a little larger keeps its small text (`metal-sharp-downscale.patch`).
+        #[cfg(target_os = "ios")]
+        let shoulder = !shaders
+            && crate::ios_bridge::is_foldable(crate::ios_bridge::uikit_window(window));
+        #[cfg(target_os = "ios")]
+        SDL_SetBooleanProperty(SDL_GetWindowProperties(window), HIGHLIGHT_SHOULDER.as_ptr(), shoulder);
         let mut renderer = SDL_CreateRendererWithProperties(props);
         if renderer.is_null() && !shaders {
             eprintln!("nightjar: Metal renderer unavailable ({}); trying SDL's default SDR renderer", super::error());
@@ -445,8 +453,33 @@ pub fn create_renderer_with(window: *mut SDL_Window, shaders: bool, _: bool) -> 
             renderer = SDL_CreateRendererWithProperties(props);
         }
         SDL_DestroyProperties(props);
+        #[cfg(target_os = "ios")]
+        if shoulder && !renderer.is_null() {
+            let used = SDL_GetBooleanProperty(SDL_GetWindowProperties(window), HIGHLIGHT_SHOULDER_USED.as_ptr(), false);
+            eprintln!("nightjar: Duo video shaders: {}", if used { "in use" } else { "SDL's own, the shaders did not compile" });
+        }
         renderer
     }
+}
+
+/// The patched SDL's window properties (`metal-highlight-shoulder.patch`): asked for before a
+/// renderer is made, and whether that renderer has it.
+#[cfg(any(target_os = "ios", test))]
+const HIGHLIGHT_SHOULDER: &std::ffi::CStr = c"SDL.window.metal.highlight_shoulder";
+#[cfg(any(target_os = "ios", test))]
+const HIGHLIGHT_SHOULDER_USED: &std::ffi::CStr = c"SDL.window.metal.highlight_shoulder_used";
+
+#[cfg(test)]
+#[test]
+fn the_highlight_patch_has_the_properties_asked_for_and_is_built_for_ios_only() {
+    let patch = include_str!("../../../vendor/sdl3-src/patches/metal-highlight-shoulder.patch");
+    for name in [HIGHLIGHT_SHOULDER, HIGHLIGHT_SHOULDER_USED] {
+        assert!(patch.contains(&format!("\"{}\"", name.to_str().unwrap())));
+    }
+    assert!(include_str!("../../ios-deps.sh").contains("metal-highlight-shoulder.patch"));
+    assert!(!include_str!("../../macos-deps.sh").contains("metal-highlight-shoulder.patch"));
+    assert!(include_str!("../../ios-deps.sh").contains("metal-sharp-downscale.patch"));
+    assert!(!include_str!("../../macos-deps.sh").contains("metal-sharp-downscale.patch"));
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]

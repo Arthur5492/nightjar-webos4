@@ -1424,6 +1424,8 @@
 ["Theme", "Tema"]
 ["This replaces resolution, frame rate, bitrate, frame pacing, upscaling, VRR and performance settings with this preset’s values. Codec and HDR choices stay as they are.", "Isto substitui resolução, taxa de quadros, taxa de bits, ritmo de quadros, upscaling, VRR e configurações de desempenho pelos valores desta predefinição. As escolhas de codec e HDR permanecem como estão."]
 ["Compact game grid", "Grade de jogos compacta"]
+["Side bar position", "Posição da barra lateral"]
+["Which side of the open screen the side bar stands on. Folded, it stays beside the camera.", "Em qual lado da tela aberta fica a barra lateral. Com o aparelho dobrado, ela permanece ao lado da câmera."]
 ["Version {} · Based on Moonlight (GPL-3.0)", "Versão {} · Baseado no Moonlight (GPL-3.0)"]
 ["App version, open-source licenses, and credits.", "Versão do app, licenças de código aberto e créditos."]
 ["You have the latest version", "Você já tem a versão mais recente"]

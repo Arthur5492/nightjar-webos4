@@ -248,7 +248,15 @@ impl Launcher {
                     if this.setup_card(ui, view) {
                         commands.push(Command::SaveSettings);
                     }
+                    // iPhone Duo held sideways: the game at hand left of the fold, the library right of it.
+                    let columns_at = ui.cursor().top();
+                    let page = ui.available_rect_before_wrap();
+                    let gap = safe_area::duo_column_gap(ui.ctx(), ui.ctx().content_rect());
+                    if let Some(gap) = gap {
+                        ui.set_max_width(gap.min - page.left());
+                    }
                     let width = ui.available_width();
+                    let card_w = card_grid_on(ui, CARD_GAP).1;
                     match &hero {
                         Some(hero) => {
                             let entry = entry_for(hero.host, hero.app);
@@ -258,12 +266,12 @@ impl Launcher {
                         None if entries.is_empty() && !loading => this.empty_stage(ui, view, commands),
                         None => {}
                     }
-                    let (columns, cover_w) = grid_up_to(width, POSTER_MAX_W * this.settings.home_card_size.scale());
-                    let (_, card_w) = card_grid(width, CARD_GAP);
                     let mut actions_shown = false;
                     if !recent_shelf.is_empty() {
                         this.shelf_head(ui, tr("Recently played"), None, &mut actions_shown);
-                        let width = recent::card_width(width, recent_shelf.len());
+                        // A Duo's screens are narrow enough for the cards to fill the row.
+                        let widest = if safe_area::duo(ui.ctx()).is_some() { f32::INFINITY } else { recent::WIDEST };
+                        let width = recent::card_width(width, recent_shelf.len(), widest);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::splat(CARD_GAP);
                             for item in &recent_shelf {
@@ -273,6 +281,14 @@ impl Launcher {
                             }
                         });
                     }
+                    let mut beside = gap.map(|gap| {
+                        let column = Rect::from_min_max(egui::pos2(gap.max, columns_at), page.max);
+                        ui.new_child(egui::UiBuilder::new().id_salt("duo-library").max_rect(column).layout(Layout::top_down(Align::Min)))
+                    });
+                    let left_column = ui;
+                    let ui = beside.as_mut().unwrap_or(&mut *left_column);
+                    let width = ui.available_width();
+                    let (columns, cover_w) = grid_up_to(width, POSTER_MAX_W * this.settings.home_card_size.scale());
                     if !starred.is_empty() {
                         this.shelf_head(ui, tr("Favourites"), None, &mut actions_shown);
                         ui.horizontal_wrapped(|ui| {
@@ -431,8 +447,10 @@ impl Launcher {
                             });
                         });
                     }
-                    this.shelf_head(ui, tr("PCs"), None, &mut actions_shown);
-                    ui.horizontal_wrapped(|ui| {
+                    // In two columns the PCs go under the game at hand, where the left one has room: below
+                    // the library they would start under the screen's edge.
+                    this.shelf_head(left_column, tr("PCs"), None, &mut actions_shown);
+                    left_column.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::splat(CARD_GAP);
                         for (host, source) in view.hosts.list.iter().zip(sources) {
                             // A PC to pair has no games to speak of yet: its state alone fits the card.
@@ -448,6 +466,9 @@ impl Launcher {
                             }
                         }
                     });
+                    if let Some(beside) = beside {
+                        left_column.advance_cursor_after_rect(beside.min_rect());
+                    }
         });
         self.page_scrolled = scrolled;
     }

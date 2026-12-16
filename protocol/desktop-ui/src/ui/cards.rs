@@ -106,6 +106,16 @@ pub(super) fn card_grid(width: f32, gap: f32) -> (usize, f32) {
     (columns as usize, ((width - gap * (columns - 1.0)) / columns).floor().clamp(CARD_W.min(width), CARD_MAX_W))
 }
 
+/// [`card_grid`] for `ui`'s row. On iPhone Duo a card that has the row to itself takes all of it: its
+/// screens are narrow enough, and a card that stops short leaves a gap beside it.
+pub(super) fn card_grid_on(ui: &Ui, gap: f32) -> (usize, f32) {
+    let width = ui.available_width();
+    match card_grid(width, gap) {
+        (1, _) if super::safe_area::duo(ui.ctx()).is_some() => (1, width.floor()),
+        grid => grid,
+    }
+}
+
 /// Where a cover's ⋮ goes on `shown`, the cover as it stands this frame. Logotypes sit at the top or
 /// the bottom left, so it takes the bottom right; only a running cover has its dot there, and that one
 /// takes the bottom left.

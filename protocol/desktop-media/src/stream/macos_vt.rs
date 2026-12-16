@@ -807,6 +807,8 @@ pub struct Av1ConfigRecord {
     pub chroma_subsampling_x: bool,
     pub chroma_subsampling_y: bool,
     pub chroma_sample_position: u8,
+    /// The header's colour primaries, transfer and matrix (CICP codes; 2 where it names none).
+    pub color: [u8; 3],
     pub bytes: Vec<u8>,
 }
 
@@ -885,6 +887,7 @@ struct ParsedSeqHeader {
     chroma_subsampling_x: bool,
     chroma_subsampling_y: bool,
     chroma_sample_position: u8,
+    color: [u8; 3],
 }
 
 /// Parses an AV1 Sequence Header OBU payload per AV1 Bitstream Specification §5.5.1–§5.5.5.
@@ -1036,6 +1039,7 @@ fn parse_av1_sequence_header(payload: &[u8]) -> Option<ParsedSeqHeader> {
         chroma_subsampling_x,
         chroma_subsampling_y,
         chroma_sample_position,
+        color: [color_primaries, transfer_characteristics, matrix_coefficients],
     })
 }
 
@@ -1104,6 +1108,7 @@ pub fn extract_av1c_config(obu_stream: &[u8]) -> Option<Av1ConfigRecord> {
                 chroma_subsampling_x: parsed.chroma_subsampling_x,
                 chroma_subsampling_y: parsed.chroma_subsampling_y,
                 chroma_sample_position: parsed.chroma_sample_position,
+                color: parsed.color,
                 bytes,
             });
         }
@@ -1262,6 +1267,7 @@ pub mod native {
             height: i32,
             av1c: *const u8,
             av1c_len: usize,
+            color: *const u8,
             pixel_format: u32,
             require_hw: bool,
             cb: VtOutputCallback,
@@ -1619,13 +1625,22 @@ pub mod native {
                         .ok()
                         .filter(|&h| h > 0)
                         .unwrap_or(height);
-                    // SAFETY: `av1c.bytes` stays alive across `nj_vt_create_av1`; `state` outlives `raw`.
+                    // VideoToolbox does not read the colour from an AV1 stream: without a colour in
+                    // the format description it marks every picture as SDR (BT.601 or BT.709), so an
+                    // HDR stream was drawn gray. Told on iPhone Duo only so far; null leaves it out.
+                    let color = if crate::ios_bridge::known_foldable() {
+                        av1c.color.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    };
+                    // SAFETY: `av1c` stays alive across `nj_vt_create_av1`; `state` outlives `raw`.
                     unsafe {
                         nj_vt_create_av1(
                             av1_width,
                             av1_height,
                             av1c.bytes.as_ptr(),
                             av1c.bytes.len(),
+                            color,
                             fourcc,
                             require_hw,
                             on_vt_output,

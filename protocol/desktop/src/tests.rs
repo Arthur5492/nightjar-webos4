@@ -408,21 +408,29 @@ fn menu_keys_ignore_repeats_and_back_leaves_the_drawn_page() {
 #[test]
 fn the_overlay_sits_in_its_corner() {
     use config::OverlayCorner;
+    use ui::safe_area::SafeAreaInsets;
+    let none = SafeAreaInsets::ZERO;
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::TopLeft),
+        super::overlay_anchor(OverlayCorner::TopLeft, none),
         (egui::Align2::LEFT_TOP, egui::vec2(16.0, 16.0))
     );
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::BottomRight),
+        super::overlay_anchor(OverlayCorner::BottomRight, none),
         (egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
     );
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::TopRight).0,
+        super::overlay_anchor(OverlayCorner::TopRight, none).0,
         egui::Align2::RIGHT_TOP
     );
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::BottomLeft).0,
+        super::overlay_anchor(OverlayCorner::BottomLeft, none).0,
         egui::Align2::LEFT_BOTTOM
+    );
+    // iPhone Duo closed in landscape: the camera is in the top left corner.
+    let camera = SafeAreaInsets { left: 84.0, ..none };
+    assert_eq!(
+        super::overlay_anchor(OverlayCorner::TopLeft, camera),
+        (egui::Align2::LEFT_TOP, egui::vec2(100.0, 16.0))
     );
 }
 

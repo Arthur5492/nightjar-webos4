@@ -1424,6 +1424,8 @@
 ["Theme", "テーマ"]
 ["This replaces resolution, frame rate, bitrate, frame pacing, upscaling, VRR and performance settings with this preset’s values. Codec and HDR choices stay as they are.", "解像度、フレームレート、ビットレート、フレームペーシング、アップスケーリング、VRR、パフォーマンスの設定がこのプリセットの値に置き換わります。コーデックと HDR の選択はそのままです。"]
 ["Compact game grid", "コンパクトなゲームグリッド"]
+["Side bar position", "サイドバーの位置"]
+["Which side of the open screen the side bar stands on. Folded, it stays beside the camera.", "開いた画面のどちら側にサイドバーを置くかを選びます。閉じているときはカメラの横に表示されます。"]
 ["Version {} · Based on Moonlight (GPL-3.0)", "バージョン {} · Moonlight（GPL-3.0）ベース"]
 ["App version, open-source licenses, and credits.", "アプリバージョン、オープンソースライセンス、クレジット。"]
 ["You have the latest version", "最新バージョンです"]

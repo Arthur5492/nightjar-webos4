@@ -565,9 +565,10 @@ impl Launcher {
         let under = ui.painter().clone();
         let backdrop_slot = under.add(egui::Shape::Noop);
         let margin = chrome::page_margin(full.width());
+        let (left, right) = safe_area::page_sides(&ctx, margin);
         let content = Rect::from_min_max(
-            Pos2::new(full.left() + margin, full.top() + chrome::PAGE_TOP),
-            Pos2::new(full.right() - margin, full.bottom() - 16.0),
+            Pos2::new(full.left() + left, full.top() + chrome::PAGE_TOP),
+            Pos2::new(full.right() - right, full.bottom() - 16.0),
         );
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)));
         let ui = &mut child;
@@ -686,6 +687,8 @@ impl Launcher {
         self.button_hints(&ctx, &view);
         if safe_area::uses_bottom_tab_bar(&ctx, full) {
             self.bottom_tab_bar(&ctx, blocked, &mut commands);
+        } else if let Some(duo) = safe_area::duo(&ctx) {
+            self.side_rail(&ctx, duo, blocked, &mut commands);
         }
         // A Files page left while it transfers: its transfers go on, and this opens it again. One
         // that failed meanwhile keeps it until the page shows the failure.
@@ -761,23 +764,38 @@ impl Launcher {
             Screen::LatencyBenchmark => tr("Latency benchmark").to_owned(),
             Screen::HdrCalibration => tr("HDR display calibration").to_owned(),
         };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            ui.set_min_height(chrome::BACK_SIZE);
-            // Back names where it leads when that is a destination's page, so a screen reader tells
-            // it from the destination of the same name in the row above.
-            let said = match self.screen {
-                Screen::Apps(_) if self.trail.last().is_none_or(|(s, _)| *s == Screen::Hosts) => en("Back to PCs"),
-                Screen::Profiles | Screen::Controllers | Screen::Shortcuts | Screen::StreamHotkeys | Screen::About | Screen::LatencyBenchmark | Screen::HdrCalibration => en("Back to Settings"),
-                _ => en("Back"),
-            };
-            let (slot, _) = ui.allocate_exact_size(Vec2::splat(chrome::BACK_SIZE), Sense::hover());
+        // Back names where it leads when that is a destination's page, so a screen reader tells
+        // it from the destination of the same name in the row above.
+        let said = match self.screen {
+            Screen::Apps(_) if self.trail.last().is_none_or(|(s, _)| *s == Screen::Hosts) => en("Back to PCs"),
+            Screen::Profiles | Screen::Controllers | Screen::Shortcuts | Screen::StreamHotkeys | Screen::About | Screen::LatencyBenchmark | Screen::HdrCalibration => en("Back to Settings"),
+            _ => en("Back"),
+        };
+        // iPhone Duo's Back stands on the side rail: the row keeps no room for it, and a page with
+        // nothing else in its row has no row.
+        let on_rail = safe_area::duo(ui.ctx()).is_some();
+        if on_rail {
+            let slot = Rect::from_min_size(ui.cursor().min, Vec2::splat(chrome::BACK_SIZE));
             if self.sticky_back(ui, slot, tr(said)).clicked() {
                 self.back_pressed = true;
             }
-            if !title.is_empty() {
-                // A long name ends in an ellipsis before the page's actions.
-                let room = ui.available_width() - self.header_width - 2.0 * space::M;
+            if title.is_empty() {
+                return;
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.set_min_height(chrome::BACK_SIZE);
+            if !on_rail {
+                let (slot, _) = ui.allocate_exact_size(Vec2::splat(chrome::BACK_SIZE), Sense::hover());
+                if self.sticky_back(ui, slot, tr(said)).clicked() {
+                    self.back_pressed = true;
+                }
+            }
+            // A long name ends in an ellipsis before the page's actions.
+            let room = ui.available_width() - self.header_width - 2.0 * space::M;
+            // A folded Duo held upright has room for the actions alone: no title rather than three dots.
+            if !title.is_empty() && (!on_rail || room >= 2.0 * chrome::BACK_SIZE) {
                 ui.allocate_ui(vec2(room.max(0.0), chrome::BACK_SIZE), |ui| {
                     ui.add(egui::Label::new(RichText::new(title).font(bold(chrome::PAGE_TITLE)).color(PAPER)).truncate());
                 });

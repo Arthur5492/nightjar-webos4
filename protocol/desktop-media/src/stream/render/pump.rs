@@ -230,6 +230,9 @@ impl Streaming {
                 let pending = self.pending_mode.map(|(mode, at)| ((i32::from(mode.width), i32::from(mode.height)), at));
                 let ((width, height), confirmed, late) = self.stream_sizes.arrive_mode(coded, pending, Instant::now());
                 decoded.visible = Some((width, height));
+                if (self.facts.width, self.facts.height) != (width, height) && crate::ios_bridge::known_foldable() {
+                    eprintln!("nightjar: the picture is now {width}x{height}");
+                }
                 self.facts.width = width;
                 self.facts.height = height;
                 if confirmed || late {

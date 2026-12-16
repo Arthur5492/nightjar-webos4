@@ -82,7 +82,7 @@ fn dock_now(s: &Streaming, overlay: &StreamOverlay, pads: &Gamepads, saved: usiz
         pc_keyboard: is_ios || overlay.pc_keyboard.visible,
         touch_mode: is_ios,
         zoom_reset: s.mobile.zoom_scale > 1.01,
-        onscreen_controls: is_ios.then_some(s.settings.show_onscreen_controls),
+        onscreen_controls: is_ios.then_some(s.onscreen_controls_on()),
         controls_layout: is_ios,
         flip_screen: is_ios.then_some(s.settings.flip_screen),
         audio_haptics: is_ios.then_some(s.settings.audio_haptics),

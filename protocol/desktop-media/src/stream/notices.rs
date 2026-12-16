@@ -462,6 +462,7 @@ impl Streaming {
                 );
             }
             ControlEvent::Roam(event) => eprintln!("nightjar: {event}"),
+            ControlEvent::TextInput(notice) if crate::ios_bridge::known_foldable() => self.text_field.notice_on_duo(&notice),
             ControlEvent::TextInput(notice) => self.text_field.notice(&notice),
             ControlEvent::ClipboardSync(frame) => {
                 if let Some(step) = self.clipboard_sync.as_mut().map(|sync| sync.received(frame, Instant::now())) {

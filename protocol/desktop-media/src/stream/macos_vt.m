@@ -248,11 +248,43 @@ void *nj_vt_create_hevc(
     }
 }
 
+/// The format description's colour extensions for an AV1 header's CICP primaries, transfer and
+/// matrix. A code without a CoreMedia name is left out.
+static void nj_vt_add_cicp_color(NSMutableDictionary *extensions, const uint8_t *color) {
+    CFStringRef primaries = NULL, transfer = NULL, matrix = NULL;
+    switch (color[0]) {
+        case 1: primaries = kCMFormatDescriptionColorPrimaries_ITU_R_709_2; break;
+        case 5: primaries = kCMFormatDescriptionColorPrimaries_EBU_3213; break;
+        case 6: primaries = kCMFormatDescriptionColorPrimaries_SMPTE_C; break;
+        case 9: primaries = kCMFormatDescriptionColorPrimaries_ITU_R_2020; break;
+        default: break;
+    }
+    switch (color[1]) {
+        case 1: case 6: transfer = kCMFormatDescriptionTransferFunction_ITU_R_709_2; break;
+        case 13: transfer = kCMFormatDescriptionTransferFunction_sRGB; break;
+        case 14: case 15: transfer = kCMFormatDescriptionTransferFunction_ITU_R_2020; break;
+        case 16: transfer = kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ; break;
+        case 18: transfer = kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG; break;
+        default: break;
+    }
+    switch (color[2]) {
+        case 1: matrix = kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2; break;
+        case 5: case 6: matrix = kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4; break;
+        case 9: case 10: matrix = kCMFormatDescriptionYCbCrMatrix_ITU_R_2020; break;
+        default: break;
+    }
+    if (primaries) extensions[(__bridge NSString *)kCMFormatDescriptionExtension_ColorPrimaries] = (__bridge NSString *)primaries;
+    if (transfer) extensions[(__bridge NSString *)kCMFormatDescriptionExtension_TransferFunction] = (__bridge NSString *)transfer;
+    if (matrix) extensions[(__bridge NSString *)kCMFormatDescriptionExtension_YCbCrMatrix] = (__bridge NSString *)matrix;
+}
+
+/// `color`: the stream's three CICP codes for the format description, or null to leave them out.
 void *nj_vt_create_av1(
     int32_t width,
     int32_t height,
     const uint8_t *av1c,
     size_t av1c_len,
+    const uint8_t *color,
     uint32_t pixel_format,
     bool require_hw,
     NJVTOutputCallback cb,
@@ -264,9 +296,11 @@ void *nj_vt_create_av1(
         }
         NSData *av1cData = [NSData dataWithBytes:av1c length:av1c_len];
         NSDictionary *atoms = @{ @"av1C": av1cData };
-        NSDictionary *extensions = @{
-            (__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: atoms,
-        };
+        NSMutableDictionary *extensions = [NSMutableDictionary dictionaryWithObject:atoms
+            forKey:(__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms];
+        if (color) {
+            nj_vt_add_cicp_color(extensions, color);
+        }
         CMVideoFormatDescriptionRef formatDesc = NULL;
         OSStatus status = CMVideoFormatDescriptionCreate(
             kCFAllocatorDefault,

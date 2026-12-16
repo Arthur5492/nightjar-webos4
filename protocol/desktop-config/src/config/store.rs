@@ -323,6 +323,11 @@ impl Store {
         })
     }
 
+    /// Whether nothing has saved settings here yet.
+    pub fn is_new(&self) -> bool {
+        !self.dir.join("settings.json").exists()
+    }
+
     pub fn settings(&self) -> Settings {
         let path = self.dir.join("settings.json");
         let mut settings = match std::fs::read_to_string(&path) {

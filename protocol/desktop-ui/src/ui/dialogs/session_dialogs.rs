@@ -18,7 +18,7 @@ impl Launcher {
         match dialog {
             Dialog::ConfirmReplace { app, running } => {
                 modal(ctx, "confirm-replace", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(trf("Close {} and start {}?", &[&running, &app])).font(semibold(text::SECTION)));
                     ui.label(RichText::new(tr("The PC asks before it closes the running app. Unsaved progress in it is lost.")).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
@@ -39,7 +39,7 @@ impl Launcher {
             Dialog::ContinueHere { host, app, resume, name, device, join } => {
                 let (host, app, resume, join) = (*host, *app, *resume, *join);
                 modal(ctx, "continue-here", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(trf("{} is playing on {}", &[&name, &device])).font(semibold(text::SECTION)));
                     dialog_buttons(ui, |ui| {
                         let here = primary_button(ui, "Continue here");
@@ -63,7 +63,7 @@ impl Launcher {
             Dialog::NowPlaying { host, app, device } => {
                 let (host, app) = (*host, *app);
                 modal(ctx, "now-playing", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(now_playing_title(device)).font(semibold(text::SECTION)));
                     dialog_buttons(ui, |ui| {
                         let ok = primary_button(ui, "OK");
@@ -82,7 +82,7 @@ impl Launcher {
             Dialog::GameCameBack { host, app } => {
                 let (host, app) = (*host, *app);
                 modal(ctx, "game-came-back", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(tr("The game came back to this device")).font(semibold(text::SECTION)));
                     dialog_buttons(ui, |ui| {
                         let resume = primary_button(ui, "Resume");
@@ -103,7 +103,7 @@ impl Launcher {
             Dialog::MoveFailed { host, app } => {
                 let (host, app) = (*host, *app);
                 modal(ctx, "move-failed", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(tr("The game did not move to the other device")).font(semibold(text::SECTION)));
                     dialog_buttons(ui, |ui| {
                         let too = primary_button(ui, "Stream here too");
@@ -121,7 +121,7 @@ impl Launcher {
             }
             Dialog::ConfirmAction { host, app, name } => {
                 modal(ctx, "host-action", |ui| {
-                    ui.set_width(420.0);
+                    dialog_width(ui, 420.0);
                     ui.label(RichText::new(format!("{name}?")).font(semibold(text::SECTION)));
                     ui.label(RichText::new(tr("This changes the session running on the PC. Ending an app can lose unsaved progress.")).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
@@ -140,7 +140,7 @@ impl Launcher {
             }
             Dialog::Otp { host, pin, passphrase, error } => {
                 modal(ctx, "otp", |ui| {
-                    ui.set_width(420.0);
+                    dialog_width(ui, 420.0);
                     ui.label(RichText::new(tr("Pair with one-time PIN")).font(semibold(text::SECTION)));
                     ui.label(RichText::new(tr("Enter the PIN and passphrase created on the PC.")).color(ON_SURFACE_VARIANT));
                     ui.add_space(space::S);
@@ -194,7 +194,7 @@ impl Launcher {
             }
             Dialog::AddHost { text, error } => {
                 modal(ctx, "add-host", |ui| {
-                    ui.set_width(420.0);
+                    dialog_width(ui, 420.0);
                     let title = ui.label(RichText::new(tr("Add a PC")).font(semibold(text::SECTION)));
                     ui.add_space(8.0);
                     let edit = ui.add(
@@ -261,7 +261,7 @@ impl Launcher {
             }
             Dialog::Message { title, body } => {
                 modal(ctx, "message", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(title.as_str()).font(semibold(text::SECTION)));
                     ui.label(RichText::new(tr(body.as_str())).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
@@ -279,7 +279,7 @@ impl Launcher {
             Dialog::WakeFailed { host, title, body } => {
                 let host = *host;
                 modal(ctx, "wake-failed", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(title.as_str()).font(semibold(text::SECTION)));
                     ui.add(egui::Label::new(RichText::new(body.as_str()).color(ON_SURFACE_VARIANT)).wrap());
                     dialog_buttons(ui, |ui| {
@@ -302,7 +302,7 @@ impl Launcher {
             Dialog::ConfirmClose { host, name } => {
                 let (host, name) = (*host, name.clone());
                 modal(ctx, "confirm-close", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(tr("Quit the game on the PC?")).font(semibold(text::SECTION)));
                     ui.label(RichText::new(trf("{} quits on the PC. Unsaved progress is lost.", &[&name])).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
@@ -326,7 +326,7 @@ impl Launcher {
             Dialog::ConfirmQuit { host, start, running, resume, named } => {
                 let (host, start, running, resume, named) = (*host, start.clone(), running.clone(), *resume, *named);
                 modal(ctx, "confirm-quit", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     let title = match &start {
                         Some((_, name)) => trf("Quit {} and start {}?", &[&running, &name]),
                         None => trf("Quit {}?", &[&running]),
@@ -370,7 +370,7 @@ impl Launcher {
             Dialog::ConfirmUsbGiveBack { count } => {
                 let count = *count;
                 modal(ctx, "confirm-usb-give-back", |ui| {
-                    ui.set_width(440.0);
+                    dialog_width(ui, 440.0);
                     ui.label(RichText::new(tr("Give USB devices back to Windows?")).font(semibold(text::SECTION)));
                     ui.label(RichText::new(trf("When Nightjar closed, it was still sharing USB devices through usbipd-win ({}). Windows asks for administrator rights to give them back to their own drivers. Not now leaves them shared; the Control Center’s USB devices section offers this again.", &[&count])).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {

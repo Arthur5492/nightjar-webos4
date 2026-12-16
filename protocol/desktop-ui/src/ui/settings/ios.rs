@@ -73,6 +73,7 @@ pub(super) const IOS_ONLY_KEYS: &[&str] = &[
     "audio_haptics_target",
     "audio_haptics_intensity",
     "mic_allow_bluetooth",
+    "duo_rail_right",
 ];
 
 pub(super) fn hides(id: &str) -> bool {

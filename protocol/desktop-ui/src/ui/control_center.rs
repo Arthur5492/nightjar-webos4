@@ -176,6 +176,22 @@ pub fn geometry_for(screen: Rect, form: FormFactor, safe: super::safe_area::Safe
     }
 }
 
+/// iPhone Duo half open: the Control Center keeps to one side of the fold, the pane below it while the
+/// phone stands with the picture above, else the pane at its right. `None` when flat or closed.
+fn duo_geometry(screen: Rect, safe: super::safe_area::SafeAreaInsets, duo: super::safe_area::Duo) -> Option<Geometry> {
+    let (placement, panel) = match duo.lower_pane(screen) {
+        Some(pane) => (Placement::Sheet, pane),
+        None => (Placement::Dock, duo.right_pane(screen)?),
+    };
+    let left = if placement == Placement::Sheet { safe.left } else { 0.0 };
+    let top = if placement == Placement::Dock { safe.top } else { 0.0 };
+    let content = Rect::from_min_max(
+        pos2(panel.left() + MARGIN + left, panel.top() + MARGIN + top),
+        pos2(panel.right() - MARGIN - safe.right, panel.bottom() - MARGIN - safe.bottom),
+    );
+    Some(Geometry { placement, panel, content })
+}
+
 /// What one frame of the Control Center shows around its page.
 #[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
@@ -453,7 +469,10 @@ pub fn show(
     footer: impl FnOnce(&mut Ui),
 ) -> Shown {
     let screen = ctx.content_rect();
-    let g = geometry_for(screen, super::safe_area::form_factor(ctx), super::safe_area::safe_area(ctx));
+    let safe = super::safe_area::safe_area(ctx);
+    let g = super::safe_area::duo(ctx)
+        .and_then(|duo| duo_geometry(screen, safe, duo))
+        .unwrap_or_else(|| geometry_for(screen, super::safe_area::form_factor(ctx), safe));
     if !state.open {
         state.open = true;
         if let Some(id) = state.focus {

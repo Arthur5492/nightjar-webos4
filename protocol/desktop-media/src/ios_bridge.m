@@ -12,11 +12,14 @@
 #import <CoreMotion/CoreMotion.h>
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/runtime.h>
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sys/utsname.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -141,6 +144,198 @@ bool nj_ios_display_info(void *ui_window, NJIosDisplayInfo *out) {
     }
 }
 
+// iPhone Duo: the active fold (a division reserved region, active only while the phone is
+// partially open) across the window, in window points, as x, y, width, height. False when there
+// is none, before iOS 27.1, or when built with an SDK older than iOS 27.1.
+static bool nj_ios_query_fold(UIWindow *win, float *out_rect) {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+    if (@available(iOS 27.1, *)) {
+        @autoreleasepool {
+            UIView *view = win.rootViewController.view ?: win;
+            NSArray<UIViewReservedRegion *> *regions =
+                [view reservedRegionsOfKind:[UIViewReservedRegionKind divisionRegionKind]];
+            for (UIViewReservedRegion *region in regions) {
+                if (!region.isActive) {
+                    continue;
+                }
+                CGRect frame = [view convertRect:region.frame toView:win];
+                out_rect[0] = (float)frame.origin.x;
+                out_rect[1] = (float)frame.origin.y;
+                out_rect[2] = (float)frame.size.width;
+                out_rect[3] = (float)frame.size.height;
+                return true;
+            }
+        }
+    }
+#else
+    (void)win;
+    (void)out_rect;
+#endif
+    return false;
+}
+
+// nj_ios_query_fold for callers that ask every frame: UIKit is asked again after a tenth of a
+// second, or at once when the window's size changed. Main thread only.
+bool nj_ios_fold_division(void *ui_window, float *out_rect) {
+    static CFTimeInterval asked = 0.0;
+    static CGSize size;
+    static bool folded = false;
+    static float rect[4];
+    if (!out_rect) {
+        return false;
+    }
+    UIWindow *win = nj_ios_active_window(ui_window);
+    if (!win) {
+        return false;
+    }
+    CFTimeInterval now = CACurrentMediaTime();
+    CGSize current = win.bounds.size;
+    if (asked == 0.0 || now - asked >= 0.1 || !CGSizeEqualToSize(size, current)) {
+        asked = now;
+        size = current;
+        folded = nj_ios_query_fold(win, rect);
+    }
+    if (folded) {
+        memcpy(out_rect, rect, sizeof(rect));
+    }
+    return folded;
+}
+
+// Whether this phone folds (iPhone Duo): known by its model, or by a division reserved region in its
+// window, active or not. The region alone is not enough: closed, the outer screen's window has none,
+// so an app started closed would not know the phone. Nightjar changes its behaviour only where this
+// is true. Remembered once seen.
+static bool g_foldable = false;
+
+static bool nj_ios_model_folds(void) {
+    static bool folds = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        struct utsname machine;
+        NSString *model = uname(&machine) == 0 ? @(machine.machine) : nil;
+#if TARGET_OS_SIMULATOR
+        model = NSProcessInfo.processInfo.environment[@"SIMULATOR_MODEL_IDENTIFIER"] ?: model;
+#endif
+        folds = [model isEqualToString:@"iPhone19,4"];
+    });
+    return folds;
+}
+
+// What is known so far, without asking UIKit (cheap, every frame).
+bool nj_ios_known_foldable(void) {
+    return g_foldable || nj_ios_model_folds();
+}
+
+// The contact radius of a UITouch that UIKit is delivering now, in points.
+float nj_ios_touch_radius(void *touch) {
+    UITouch *live = (__bridge UITouch *)touch;
+    return live ? (float)live.majorRadius : 0.0f;
+}
+
+// Asks iOS for the screen's full refresh rate while `hold`, and lets go after. SDL's own display link
+// accepts anything from two thirds of it up, so iOS drops a 120 Hz screen to 80 Hz in the middle of a
+// scroll and pages shake; a second link that takes nothing less keeps the screen, and with it SDL's
+// link, at full rate. Main thread only.
+@interface NJFullRateHold : NSObject
+@property (nonatomic, strong) CADisplayLink *link;
+- (void)tick:(CADisplayLink *)sender;
+@end
+@implementation NJFullRateHold
+- (void)tick:(CADisplayLink *)sender {
+    (void)sender;
+}
+@end
+
+void nj_ios_hold_full_rate(bool hold) {
+    static NJFullRateHold *holder = nil;
+    if (!holder) {
+        if (!hold) {
+            return;
+        }
+        holder = [NJFullRateHold new];
+        holder.link = [CADisplayLink displayLinkWithTarget:holder selector:@selector(tick:)];
+        holder.link.paused = YES;
+        [holder.link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
+    if (holder.link.paused != hold) {
+        return;
+    }
+    if (hold) {
+        // Read again at each start: the two screens of an iPhone Duo may differ.
+        float full = (float)UIScreen.mainScreen.maximumFramesPerSecond;
+        holder.link.preferredFrameRateRange = CAFrameRateRangeMake(full, full, full);
+    }
+    holder.link.paused = !hold;
+}
+
+// iPhone Duo: the window takes the keyboard focus again when a fold left the app in front without it.
+// SDL follows the key window's notifications only, so one is sent again where UIKit still counts the
+// window as key. Does nothing while the app is not active or another window (an alert) is key.
+bool nj_ios_regain_key(void *ui_window) {
+    @autoreleasepool {
+        UIWindow *win = nj_ios_active_window(ui_window);
+        UIWindowScene *scene = win.windowScene;
+        if (!scene || scene.activationState != UISceneActivationStateForegroundActive) {
+            return false;
+        }
+        for (UIWindow *other in scene.windows) {
+            if (other != win && other.isKeyWindow) {
+                return false;
+            }
+        }
+        if (win.isKeyWindow) {
+            [[NSNotificationCenter defaultCenter] postNotificationName:UIWindowDidBecomeKeyNotification object:win];
+        } else {
+            [win makeKeyWindow];
+        }
+        return true;
+    }
+}
+
+// iPhone Duo: SDL gives its Metal layer the scale of the screen it was made on and keeps it, while it
+// counts the window's pixels with the scale of the screen the window is on now. The two screens differ
+// (3 outside, about 2.81 inside), so after a fold the picture missed the edges or ran past them. The
+// layer takes the lit screen's scale; true when that changed it.
+bool nj_ios_match_screen_scale(void *ui_window) {
+    @autoreleasepool {
+        UIWindow *win = nj_ios_active_window(ui_window);
+        UIView *view = win.rootViewController.view;
+        CGFloat scale = win.windowScene.screen.nativeScale;
+        if (scale <= 0 || ![view.layer isKindOfClass:[CAMetalLayer class]] || fabs(view.layer.contentsScale - scale) < 0.001) {
+            return false;
+        }
+        view.layer.contentsScale = scale;
+        // SDL sets the drawable's size as it lays the view out.
+        [view setNeedsLayout];
+        [view layoutIfNeeded];
+        return true;
+    }
+}
+
+bool nj_ios_is_foldable(void *ui_window) {
+    if (nj_ios_known_foldable()) {
+        return true;
+    }
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270100
+    if (@available(iOS 27.1, *)) {
+        @autoreleasepool {
+            UIWindow *win = nj_ios_active_window(ui_window);
+            if (!win) {
+                return false;
+            }
+            UIView *view = win.rootViewController.view ?: win;
+            NSArray<UIViewReservedRegion *> *regions =
+                [view reservedRegionsOfKind:[UIViewReservedRegionKind divisionRegionKind]
+                                    options:UIViewReservedRegionQueryOptionsIncludeInactive];
+            g_foldable = regions.count > 0;
+        }
+    }
+#else
+    (void)ui_window;
+#endif
+    return g_foldable;
+}
+
 bool nj_ios_reduces_motion(void) {
     @autoreleasepool {
         return UIAccessibilityIsReduceMotionEnabled() ? true : false;
@@ -169,6 +364,111 @@ void nj_ios_set_hdr_brightness(void *ui_window, bool boost) {
             g_brightness_boosted = false;
             g_saved_brightness = -1.0;
         }
+    }
+}
+
+// iPhone Duo: SDL answers UIKit from its orientation hint, which holds the outer screen only. On the
+// inner one iOS turns the window all the same, as on an iPad, unless the view controller asks for its
+// orientation to be locked (iOS 26). SDL's has no such answer, so it gets one here.
+static bool g_stay_sideways = false;
+
+// The lock holds one landscape, not both: it lets go for as long as a turn to the other one takes.
+static bool g_turning_around = false;
+
+static BOOL nj_ios_prefers_lock(UIViewController *controller, SEL selector) {
+    (void)selector;
+    CGSize size = controller.view.bounds.size;
+    // A window still upright has to turn first.
+    return g_stay_sideways && !g_turning_around && size.width > size.height;
+}
+
+// Whether the hand holds the phone the other way around than the sideways window stands. The outer
+// screen is an iPhone's: the device's left is the interface's right. The inner one is built in a
+// quarter turn from it, so there the device counts as upright while that screen lies sideways.
+static bool nj_ios_is_turned_around(void) {
+    UIWindow *window = nj_ios_active_window(NULL);
+    UIInterfaceOrientation now = window.windowScene.interfaceOrientation;
+    UIDeviceOrientation held = UIDevice.currentDevice.orientation;
+    CGSize size = window.bounds.size;
+    bool inner = MIN(size.width, size.height) >= 600.0;
+    UIDeviceOrientation against_left = inner ? UIDeviceOrientationPortraitUpsideDown : UIDeviceOrientationLandscapeLeft;
+    UIDeviceOrientation against_right = inner ? UIDeviceOrientationPortrait : UIDeviceOrientationLandscapeRight;
+    return (held == against_left && now == UIInterfaceOrientationLandscapeLeft)
+        || (held == against_right && now == UIInterfaceOrientationLandscapeRight);
+}
+
+void nj_ios_orientations_changed(void *ui_window, bool stay_sideways);
+
+static void nj_ios_set_turning_around(bool turning) {
+    g_turning_around = turning;
+    nj_ios_orientations_changed(NULL, true);
+}
+
+// Looks every quarter second during a stream whether the hand turned the phone around. Twice in a
+// row before it acts: folding and opening the phone report the other landscape for a moment.
+static const unsigned kLooksToTurn = 2;
+static const unsigned kLooksToHold = 4;
+
+static void nj_ios_watch_the_hand(void) {
+    static dispatch_source_t timer;
+    static unsigned looks = 0;
+    // Nothing to look for while the window may turn, as after a stream.
+    if (!g_stay_sideways) {
+        if (timer) {
+            dispatch_source_cancel(timer);
+            timer = nil;
+        }
+        looks = 0;
+        g_turning_around = false;
+        return;
+    }
+    if (timer) {
+        return;
+    }
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        if (g_turning_around) {
+            // By then the window has turned, and is held there.
+            if (++looks >= kLooksToHold) {
+                looks = 0;
+                nj_ios_set_turning_around(false);
+            }
+        } else if (!nj_ios_is_turned_around()) {
+            looks = 0;
+        } else if (++looks >= kLooksToTurn) {
+            looks = 0;
+            nj_ios_set_turning_around(true);
+        }
+    });
+    dispatch_resume(timer);
+}
+
+// UIKit asks again which ways the window may turn: after SDL's hint changed, and after the window
+// took another size.
+void nj_ios_orientations_changed(void *ui_window, bool stay_sideways) {
+    @autoreleasepool {
+        g_stay_sideways = stay_sideways;
+        if (@available(iOS 26.0, *)) {
+            nj_ios_watch_the_hand();
+        }
+        UIViewController *controller = nj_ios_active_window(ui_window).rootViewController;
+        if (!controller) {
+            return;
+        }
+        if (@available(iOS 26.0, *)) {
+            class_addMethod([controller class], @selector(prefersInterfaceOrientationLocked), (IMP)nj_ios_prefers_lock, "B@:");
+            // By name, as the iOS 18 SDK does not declare it.
+            [controller performSelector:@selector(setNeedsUpdateOfPrefersInterfaceOrientationLocked)];
+        }
+        [controller setNeedsUpdateOfSupportedInterfaceOrientations];
+    }
+}
+
+// The window took another size: one that has just turned sideways can be held there.
+void nj_ios_window_turned(void *ui_window) {
+    if (g_stay_sideways) {
+        nj_ios_orientations_changed(ui_window, true);
     }
 }
 

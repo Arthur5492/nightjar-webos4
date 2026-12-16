@@ -1424,6 +1424,8 @@
 ["Theme", "Giao diện"]
 ["This replaces resolution, frame rate, bitrate, frame pacing, upscaling, VRR and performance settings with this preset’s values. Codec and HDR choices stay as they are.", "Thao tác này thay độ phân giải, tốc độ khung hình, tốc độ bit, nhịp độ khung hình, nâng cấp độ phân giải, VRR và cài đặt hiệu năng bằng giá trị của cấu hình sẵn này. Lựa chọn codec và HDR được giữ nguyên."]
 ["Compact game grid", "Lưới trò chơi thu gọn"]
+["Side bar position", "Vị trí thanh bên"]
+["Which side of the open screen the side bar stands on. Folded, it stays beside the camera.", "Thanh bên nằm ở phía nào của màn hình khi mở. Khi gập lại, thanh này vẫn ở cạnh camera."]
 ["Version {} · Based on Moonlight (GPL-3.0)", "Phiên bản {} · Dựa trên Moonlight (GPL-3.0)"]
 ["App version, open-source licenses, and credits.", "Phiên bản ứng dụng, giấy phép mã nguồn mở và ghi nhận đóng góp."]
 ["You have the latest version", "Bạn đang dùng phiên bản mới nhất"]

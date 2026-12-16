@@ -477,6 +477,9 @@ pub struct Pacer {
     /// Frames waiting in the decode queue as the next picture is accepted.
     decode_queue: usize,
     decode_queue_observed: bool,
+    /// Lowest latency shows every picture in turn while the stream runs at the display's rate
+    /// ([`Pacer::with_steady_turns`]).
+    steady_turns: bool,
 }
 
 impl Pacer {
@@ -510,6 +513,7 @@ impl Pacer {
             held_refreshes: 1,
             decode_queue: 0,
             decode_queue_observed: false,
+            steady_turns: false,
         }
     }
 
@@ -536,6 +540,29 @@ impl Pacer {
         self.frame_pacing = frame_pacing;
         self.set_fps(fps);
         self
+    }
+
+    /// For a display the app draws once per refresh (iPhone Duo: UIKit calls it from a display
+    /// link), with a stream at the display's rate. The PC does not steer the arrival of a game that
+    /// runs at the stream's rate, so pictures drift onto the moment the app takes one. There, half a
+    /// millisecond of jitter puts none in one refresh and two in the next, and lowest latency drops
+    /// one and repeats another. With this on they go out in turn, one a refresh: the first late one
+    /// becomes at most a refresh of delay, and later jitter is no longer seen.
+    pub fn with_steady_turns(mut self, steady_turns: bool) -> Self {
+        self.steady_turns = steady_turns;
+        self
+    }
+
+    /// Whether [`Self::with_steady_turns`] shapes this stream now: only lowest latency at V-Sync,
+    /// and only within 2% of a picture a refresh.
+    fn takes_steady_turns(&self) -> bool {
+        let refresh_us = self.min_interval_us.max(0) as u64;
+        self.steady_turns
+            && !self.host_frame_times
+            && self.paced(FramePacing::Latency)
+            && self.held_refreshes == 1
+            && refresh_us > 0
+            && (refresh_us * 98..=refresh_us * 102).contains(&self.frame_us.saturating_mul(100))
     }
 
     /// Keep only the newest frame, for Balanced frame pacing.
@@ -602,11 +629,12 @@ impl Pacer {
 
     /// Whether this stream's frame pacing shows every picture in turn while the mode is V-Sync.
     pub fn in_order(&self) -> bool {
-        in_order_pacing(
-            self.frame_pacing,
-            self.drop_late_frames,
-            self.host_frame_times,
-        )
+        self.takes_steady_turns()
+            || in_order_pacing(
+                self.frame_pacing,
+                self.drop_late_frames,
+                self.host_frame_times,
+            )
     }
 
     /// Updates the display's shortest refresh interval (µs) after a display change.
@@ -634,6 +662,11 @@ impl Pacer {
     /// scheduling jitter so steady V-Sync pacing never falsely drops frames (#175).
     pub(super) fn stale_frame_us(&self) -> u64 {
         let refresh_us = self.min_interval_us.max(0) as u64;
+        if self.takes_steady_turns() {
+            // Half a refresh past the turn: a picture that waits one is a whole refresh old, and
+            // its jitter must not read as a backlog.
+            return refresh_us + refresh_us / 2;
+        }
         let turn_us = refresh_us.saturating_mul(u64::from(self.held_refreshes.max(1)));
         if turn_us > 0 && turn_us.saturating_mul(100) >= self.frame_us.saturating_mul(98) {
             turn_us.max(self.frame_us).saturating_add(2_000)

@@ -104,7 +104,7 @@ impl Launcher {
         }
         // The shortcut, where the field is empty and waiting, and only where the placeholder ends
         // before it: a long one (French) in a narrow column keeps the field to itself.
-        if view.query.is_empty() && !focused {
+        if view.query.is_empty() && !focused && safe_area::shows_focus(ui.ctx()) {
             let shortcut = if cfg!(target_os = "macos") { "Cmd+F" } else { tr("Ctrl+F") };
             let key = ui.painter().layout_no_wrap(shortcut.to_owned(), regular(text::CAPTION), *OUTLINE);
             let at = Pos2::new(rect.right() - 14.0 - key.size().x, rect.center().y - key.size().y / 2.0);
@@ -671,17 +671,22 @@ pub(super) fn rail_fold_item(ui: &mut Ui, open: bool) -> Response {
 
 /// A section's chip on a narrow window, where the list beside the rows has no room, and a preset's
 /// chip. The current one differs only in colour: the same size and type as the others.
-pub(super) fn section_chip(ui: &mut Ui, name: &str, current: bool) -> Response {
-    if !current {
-        return chip(ui, name);
-    }
-    button(ui, None, tr(name), Tone::Selected, Size::CHIP)
+pub(super) fn section_chip(ui: &mut Ui, name: &str, current: bool, size: Size) -> Response {
+    button(ui, None, tr(name), if current { Tone::Selected } else { Tone::Chip }, size)
 }
 
 /// A card across the page above the rows: words on the left, an action on the right.
 pub(super) fn banner(ui: &mut Ui, words: impl FnOnce(&mut Ui), action: impl FnOnce(&mut Ui) -> Response) -> Response {
     let mut out = None;
     group_row(ui, |ui| {
+        if safe_area::duo_narrow(ui.ctx()) {
+            ui.vertical(|ui| {
+                words(ui);
+                ui.add_space(space::XS);
+                out = Some(action(ui));
+            });
+            return;
+        }
         // The words take the action's middle. A column starts at its top, so how far down comes from
         // their height, known from the last pass.
         let memory = ui.next_auto_id().with("banner-words");

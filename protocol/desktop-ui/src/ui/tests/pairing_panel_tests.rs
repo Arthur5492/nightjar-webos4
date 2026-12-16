@@ -165,3 +165,27 @@ fn the_panels_fit_a_short_window_and_the_largest_interface_size() {
         assert_fits(&f, &format!("{name} at 150 %"), true);
     }
 }
+
+/// On iPhone Duo a tap on the side rail, or folding the phone, leaves a waiting PIN where it is:
+/// the PC would keep the request and refuse the next one.
+#[test]
+fn neither_the_rail_nor_a_fold_ends_a_waiting_pairing_on_a_duo() {
+    use super::super::safe_area::{nav_rail_rect, safe_area, set_mobile_context, Duo, MobileContext};
+    let mut f = pairing("4071");
+    let duo = Duo::default();
+    set_mobile_context(&f.ctx, MobileContext { touch_device: true, duo: Some(duo), ..MobileContext::default() });
+    for size in [vec2(951.0, 669.0), vec2(466.0, 678.0), vec2(951.0, 669.0)] {
+        f.size = size;
+        let mut sent = f.settle();
+        sent.extend(f.settle());
+        let rail = nav_rail_rect(f.ctx.content_rect(), safe_area(&f.ctx), duo, 4);
+        for tab in 0..4 {
+            let at = Pos2::new(rail.center().x, rail.top() + rail.height() * (tab as f32 + 0.5) / 4.0);
+            sent.extend(f.click_at(at, egui::PointerButton::Primary));
+            sent.extend(f.settle());
+        }
+        assert!(!sent.iter().any(|c| matches!(c, Command::CancelPair)), "{size:?} cancelled the pairing");
+        assert!(matches!(&f.l.dialog, Dialog::Pairing { pin, .. } if pin == "4071"), "{size:?} closed the PIN");
+        assert!(shows(&f, "Pair with Studio"), "{size:?} hides the PIN");
+    }
+}

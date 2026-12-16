@@ -238,6 +238,30 @@ fn backdrop(ctx: &Context) -> Backdrop {
     ctx.data(|d| d.get_temp(backdrop_id())).unwrap_or_default()
 }
 
+/// The screen's backdrop over `rect` again, nothing at its left and whole at its right: what a line
+/// that scrolls sideways there dissolves into.
+pub fn dissolve_right(ctx: &Context, rect: Rect) -> Vec<Shape> {
+    let over = |layer: Option<Layer>, color: Color32| {
+        let (texture, area) = layer.map_or((egui::TextureId::default(), None), |l| (l.texture, Some(l.area)));
+        let mut mesh = egui::Mesh::with_texture(texture);
+        for (pos, whole) in [(rect.left_top(), false), (rect.right_top(), true), (rect.left_bottom(), false), (rect.right_bottom(), true)] {
+            let uv = area.map_or(egui::epaint::WHITE_UV, |a| ((pos - a.min) / a.size()).to_pos2());
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: if whole { color } else { Color32::TRANSPARENT } });
+        }
+        mesh.indices.extend([0, 1, 2, 1, 3, 2]);
+        Shape::mesh(mesh)
+    };
+    if crate::theme::high_contrast() {
+        return vec![over(None, *crate::theme::NIGHT)];
+    }
+    let behind = backdrop(ctx);
+    let layers: Vec<Layer> = [behind.base, behind.top].into_iter().flatten().collect();
+    if layers.is_empty() {
+        return vec![over(None, crate::theme::shade::COLOR_CANVAS.get())];
+    }
+    layers.into_iter().map(|l| over(Some(l), Color32::WHITE.gamma_multiply(l.alpha))).collect()
+}
+
 /// The boundary between content and chrome, on the lens and live tiers: everything painted before
 /// it is what the chain blurs. No shape at all on the other tiers.
 pub fn boundary(painter: &Painter, regions: Vec<Rect>) {

@@ -401,6 +401,9 @@ impl Streaming {
                     if SDL_GetTouchDeviceType(f.touchID) != SDL_TOUCH_DEVICE_DIRECT {
                         return;
                     }
+                    if crate::ios_bridge::known_foldable() {
+                        self.text_field.finger(kind, f.fingerID.0, f.x, f.y);
+                    }
                     if cfg!(target_os = "ios") {
                         let mut win_size = (0, 0);
                         SDL_GetWindowSize(window, &mut win_size.0, &mut win_size.1);
@@ -418,18 +421,16 @@ impl Streaming {
                         let py = f.y * logical_h;
 
                         // 1. Virtual on-screen touch gamepad consumes touches over active pad controls.
-                        let osc_active = nightjar_policy::onscreen_pad::should_show_onscreen_pad(
-                            self.settings.show_onscreen_controls,
-                            self.settings.osc_auto_hide,
-                            self.settings.osc_only_l3_r3,
-                            pads.connected_count() > 0,
-                        ) && self.sends_controllers();
+                        let osc_active = self.onscreen_pad_shown(pads);
                         if self.mobile.osc_was_active && !osc_active {
                             self.release_virtual_pad(pads);
                         }
                         self.mobile.osc_was_active = osc_active;
                         if osc_active {
-                            let safe_pt = self.mobile.safe_insets_for(window);
+                            // The pane below iPhone Duo's fold is wider than tall: the landscape layout's.
+                            let pane = self.mobile.controls_pane;
+                            let portrait = portrait && pane.is_none();
+                            let safe_pt = pane.unwrap_or_else(|| self.mobile.safe_insets_for(window));
                             let safe = super::mobile_runtime::SafeInsets {
                                 top: safe_pt.top / zoom,
                                 bottom: safe_pt.bottom / zoom,
@@ -581,6 +582,11 @@ impl Streaming {
                         let rect = viewport(picture, area, self.settings.video_scaling, self.settings.align_video_top);
                         (rect, area)
                     });
+                    // iPhone Duo: Windows gets the finger's real size (elsewhere none is known).
+                    let contact = crate::ios_bridge::known_foldable()
+                        .then(|| crate::ios_bridge::finger_radius(f.fingerID.0))
+                        .flatten();
+                    self.touch.set_contact(contact.map(|radius| radius * 2.0));
                     if self.settings.flip_screen && cfg!(target_os = "ios") {
                         let mut flipped = *event;
                         flipped.tfinger.x = 1.0 - f.x;

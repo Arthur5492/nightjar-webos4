@@ -747,3 +747,56 @@ fn set_min_interval_us_propagates_to_present_clock() {
         "HostTimes uses updated 240 Hz floor, not initial 60 Hz"
     );
 }
+
+// iPhone Duo: the app takes one picture per refresh, and a game at the stream's rate arrives
+// unsteered, here right at the moment the picture is taken, 3 ms to either side.
+#[test]
+fn steady_turns_stop_jitter_at_the_refresh_from_dropping_pictures() {
+    let refresh = 16_667u64;
+    let run = |steady: bool| {
+        let mut pacer = Pacer::new(PacingMode::Vsync, refresh as i64)
+            .with_frame_pacing(FramePacing::Latency, 60)
+            .with_steady_turns(steady);
+        let jitter = [0i64, 2_500, -1_800, 3_000, -3_000, 900, -2_200, 1_400];
+        let arrivals: Vec<u64> = (1..=600u64)
+            .map(|n| (n * refresh).saturating_add_signed(jitter[n as usize % jitter.len()]))
+            .collect();
+        let (mut next, mut dropped, mut empty) = (0, 0, 0);
+        for tick in 1..=600u64 {
+            let now = tick * refresh;
+            while next < arrivals.len() && arrivals[next] <= now {
+                pacer.accept(decoded(arrivals[next]));
+                next += 1;
+            }
+            let (picture, skipped) = pacer.take_due(now);
+            dropped += skipped;
+            empty += u32::from(picture.is_none());
+        }
+        (dropped, empty)
+    };
+    let (dropped, empty) = run(false);
+    assert!(dropped > 100 && empty > 100, "{dropped} {empty}");
+    assert_eq!(run(true), (0, 1), "one refresh of delay, then every picture in turn");
+}
+
+#[test]
+fn steady_turns_catch_up_after_a_stall_and_leave_other_streams_alone() {
+    let steady = |refresh, fps| {
+        Pacer::new(PacingMode::Vsync, refresh)
+            .with_frame_pacing(FramePacing::Latency, fps)
+            .with_steady_turns(true)
+    };
+    let mut pacer = steady(16_667, 60);
+    for ready in [1_000, 2_000, 3_000, 4_000] {
+        pacer.accept(decoded(ready));
+    }
+    let (picture, dropped) = pacer.take_due(40_000);
+    assert_eq!((picture.unwrap().decoded.ready_us, dropped), (4_000, 3), "a stall's backlog goes");
+    assert!(steady(8_333, 120).in_order());
+    assert!(!steady(8_333, 60).in_order(), "60 fps on 120 Hz has refreshes to spare");
+    assert!(!steady(16_667, 120).in_order(), "more pictures than refreshes");
+    assert!(
+        !steady(16_667, 60).with_host_frame_times(true).in_order(),
+        "the PC's frame times place the pictures"
+    );
+}

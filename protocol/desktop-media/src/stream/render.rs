@@ -155,15 +155,18 @@ impl Streaming {
             } else {
                 super::mobile_runtime::SafeInsets::default()
             };
+            // iPhone Duo half open: the picture fills the pane above the fold.
+            let above_fold = self.mobile.picture_above_fold(self.texture.size(), (w, h), density);
             let dst = super::mobile_runtime::adjust_video_rect(
-                base_dst,
+                above_fold.unwrap_or(base_dst),
                 (w, h),
                 safe_insets,
                 density,
-                super::mobile_runtime::effective_safe_area_fit(
-                    self.settings.safe_area_fit && cfg!(target_os = "ios"),
-                    self.settings.video_scaling,
-                ),
+                above_fold.is_none()
+                    && (super::mobile_runtime::effective_safe_area_fit(
+                        self.settings.safe_area_fit && cfg!(target_os = "ios"),
+                        self.settings.video_scaling,
+                    ) || self.mobile.fold_active),
                 self.settings.picture_position_x,
                 self.settings.picture_position_y,
                 self.mobile.zoom_scale,

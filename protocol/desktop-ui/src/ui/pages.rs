@@ -6,7 +6,7 @@ use super::*;
 
 impl Launcher {
     pub(super) fn shortcuts_page(&mut self, ui: &mut Ui, commands: &mut Vec<Command>) {
-        ui.horizontal(|ui| {
+        button_line(ui, |ui| {
             let button = primary_button(ui, "New shortcut");
             if std::mem::take(&mut self.focus_screen) { button.request_focus(); }
             if button.clicked() {
@@ -22,7 +22,7 @@ impl Launcher {
             let last = self.shortcuts.data.len().saturating_sub(1);
             for (index, shortcut) in self.shortcuts.data.iter().enumerate() {
                 row(ui, &shortcut.name, &shortcut.keys.join(" + "), |ui| {
-                    ui.horizontal(|ui| {
+                    button_line(ui, |ui| {
                         if ui.add_enabled_ui(index > 0, |ui| quiet_button(ui, "Move up")).inner.clicked() {
                             moved = Some((shortcut.id.clone(), index - 1));
                         }
@@ -68,7 +68,7 @@ impl Launcher {
                     (None, None) => tr("Off").to_owned(),
                 };
                 row(ui, action.label(), &keys, |ui| {
-                    ui.horizontal(|ui| {
+                    button_line(ui, |ui| {
                         let change = quiet_button(ui, "Change");
                         if std::mem::take(&mut focus) { change.request_focus(); }
                         if change.clicked() {
@@ -502,7 +502,8 @@ impl Launcher {
             ui.label(RichText::new(trf(template, &[&transfer.name, &size_text(done), &size_text(total)])).color(ON_SURFACE_VARIANT));
             ui.horizontal(|ui| {
                 let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
-                ui.add(egui::ProgressBar::new(fraction).desired_width(320.0));
+                let wide = if safe_area::duo_narrow(ui.ctx()) { 180.0 } else { 320.0 };
+                ui.add(egui::ProgressBar::new(fraction).desired_width(wide));
                 cancel = quiet_button(ui, "Cancel").clicked();
             });
             ui.label(RichText::new(tr("Leaving this page cancels the transfer.")).font(regular(text::CAPTION)).color(OUTLINE));
@@ -644,7 +645,7 @@ impl Launcher {
                 ui.label(tr("macOS restricts Wi-Fi network names (SSIDs) without Location Services permission, so Wi-Fi connections match Other Wi-Fi instead of Home Wi-Fi."));
             }
             ui.add_enabled_ui(self.ssid_supported, |ui| {
-                ui.horizontal(|ui| {
+                button_line(ui, |ui| {
                     let edit = ui.add(egui::TextEdit::singleline(&mut self.home_wifi_name).hint_text(tr("Wi-Fi name")).char_limit(32));
                     // Trimmed, so a name typed with stray spaces is added as it will be matched, and
                     // Enter in the field adds it as the button does.
@@ -740,6 +741,13 @@ impl Launcher {
 /// A folder or file of the shared folder browser: its name as the PC spells it (never
 /// translated), what it is, and its button.
 pub(super) fn folder_line(ui: &mut Ui, name: &str, info: &str, control: impl FnOnce(&mut Ui) -> Response) -> Response {
+    if safe_area::duo_narrow(ui.ctx()) {
+        ui.label(RichText::new(name).font(semibold(text::BODY)).color(ON_SURFACE));
+        ui.label(RichText::new(info).font(regular(text::CAPTION)).color(ON_SURFACE_VARIANT));
+        let response = control(ui);
+        ui.add_space(space::S);
+        return response;
+    }
     ui.horizontal(|ui| {
         ui.label(RichText::new(name).font(semibold(text::BODY)).color(ON_SURFACE));
         ui.label(RichText::new(info).font(regular(text::CAPTION)).color(ON_SURFACE_VARIANT));

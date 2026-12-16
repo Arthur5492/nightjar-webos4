@@ -67,7 +67,7 @@ pub(crate) fn paint_focus_ring(painter: &egui::Painter, rect: Rect, radius: u8) 
 pub(crate) fn lift_shapes(out: &mut Vec<egui::Shape>, ctx: &egui::Context, rect: Rect, r: f32, hovered: bool, pressed: bool) {
     let lift = if pressed {
         shade::PRESS_FILL_LIFT.get()
-    } else if hovered {
+    } else if super::safe_area::shows_hover(ctx, hovered) {
         shade::HOVER_FILL_LIFT.get()
     } else {
         return;
@@ -153,6 +153,8 @@ pub(crate) struct Size {
 impl Size {
     pub(crate) const CONTROL: Size = Size { height: CONTROL_HEIGHT, pad: 16.0, radius: 22, font: text::LABEL };
     pub(crate) const CHIP: Size = Size { height: 34.0, pad: 14.0, radius: 17, font: text::LABEL };
+    /// iPhone Duo's section chips, a size down, so more of the one line they stand on shows.
+    pub(crate) const DUO_CHIP: Size = Size { height: 32.0, pad: 11.0, radius: 16, font: text::CAPTION };
 }
 
 /// A button drawn the launcher's way: solid amber for the one main action, a tinted capsule with its
@@ -286,13 +288,32 @@ pub(crate) const DIALOG_SCRIM: Color32 = Color32::from_rgba_premultiplied(0, 0, 
 /// comes through here, so they are one surface. On the live tier the page under the bar and the
 /// dim is blurred too (`glass::page_behind`); elsewhere, and over a stream, the dim is all there is.
 pub(crate) fn modal(ctx: &egui::Context, name: &str, add: impl FnOnce(&mut Ui)) {
-    egui::Modal::new(egui::Id::unique(name))
+    let id = egui::Id::unique(name);
+    let mut dialog = egui::Modal::new(id);
+    if super::safe_area::duo(ctx).is_some() {
+        // Where it was drawn last, for its size; a dialog's first pass is not shown.
+        let size = ctx.memory(|m| m.area_rect(id)).map_or(Vec2::ZERO, |r| r.size());
+        let middle = super::safe_area::duo_dialog_room(ctx, size).center() - ctx.content_rect().center();
+        dialog = dialog.area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, middle));
+    }
+    dialog
         .frame(egui::Frame::new().inner_margin(egui::Margin::same(DIALOG_MARGIN as i8)))
         .backdrop_color(DIALOG_SCRIM)
         .show(ctx, |ui| {
             glass::page_behind(ui.ctx(), ui.opacity());
             glass_behind(ui, glass::Material::Panel, design_tokens::RADIUS_PANEL, DIALOG_MARGIN, add)
         });
+}
+
+/// Makes a dialog `width` wide. iPhone Duo's outer screen is narrower than most dialogs: there one
+/// is as wide as the screen leaves room for, so its text and its buttons stay on it.
+pub(crate) fn dialog_width(ui: &mut Ui, width: f32) {
+    let width = if super::safe_area::duo(ui.ctx()).is_some() {
+        width.min(ui.ctx().content_rect().width() - 2.0 * (DIALOG_MARGIN + space::M))
+    } else {
+        width
+    };
+    ui.set_width(width);
 }
 
 /// Draws `add` with a glass `material` under it, sized to what it drew, `margin` around that.
@@ -455,11 +476,6 @@ pub(super) fn how_to_connect(ui: &mut Ui, commands: &mut Vec<Command>) -> Respon
     help
 }
 
-/// A small pill that jumps to a section of the settings.
-pub(super) fn chip(ui: &mut Ui, text: &str) -> Response {
-    button(ui, None, tr(text), Tone::Chip, Size::CHIP)
-}
-
 /// A spinning arc. With reduced motion (egui's animation time is 0) the arc stands still and
 /// nothing asks for the next frame.
 pub(super) fn spinner(ui: &mut Ui, radius: f32) {
@@ -500,19 +516,28 @@ pub(super) fn page_scroll(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debu
 /// [`page_scroll`] for a page whose head starts `top` down, with no chrome to clear.
 pub(crate) fn page_scroll_from(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug + Copy, to_top: ToTop, top: f32, add: impl FnOnce(&mut Ui)) -> f32 {
     let full = ui.ctx().content_rect();
-    let margin = chrome::page_margin(full.width());
+    let (left, right) = super::safe_area::page_sides(ui.ctx(), chrome::page_margin(full.width()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
         let mut area = egui::ScrollArea::vertical().id_salt(id).auto_shrink(false);
         if to_top == ToTop::Now {
             area = area.vertical_scroll_offset(0.0);
         }
+        // iPhone Duo: the bar only shows how far the page is, beside the rail rather than in the strip
+        // outside it, where a thumb aiming at the rail dragged the page instead. The page itself
+        // scrolls under the finger.
+        let bar_margin = ui.spacing().scroll.bar_outer_margin;
+        if super::safe_area::duo(ui.ctx()).is_some() {
+            area = area.scroll_source(egui::scroll_area::ScrollSource { scroll_bar: false, ..Default::default() });
+            ui.spacing_mut().scroll.bar_outer_margin = super::safe_area::page_bar_margin(ui.ctx(), right);
+        }
         let list = area.show(ui, |ui| {
+            ui.spacing_mut().scroll.bar_outer_margin = bar_margin;
             crate::gui::follow_focus_under(ui, id, top);
             let page = ui.available_rect_before_wrap();
             if to_top == ToTop::Glide {
                 ui.scroll_to_rect(Rect::from_min_size(page.min, Vec2::splat(1.0)), Some(Align::TOP));
             }
-            let inside = Rect::from_min_max(Pos2::new(page.left() + margin, page.top()), Pos2::new(page.right() - margin, page.bottom()));
+            let inside = Rect::from_min_max(Pos2::new(page.left() + left, page.top()), Pos2::new(page.right() - right, page.bottom()));
             ui.scope_builder(egui::UiBuilder::new().max_rect(inside), |ui| {
                 ui.add_space(top);
                 add(ui);
@@ -520,6 +545,7 @@ pub(crate) fn page_scroll_from(ui: &mut Ui, id: impl std::hash::Hash + std::fmt:
                 ui.add_space(space::XXL);
             });
         });
+        ui.spacing_mut().scroll.bar_outer_margin = bar_margin;
         scroll_bottom_fade(ui, &list, crate::theme::shade::TINT_FADE.get());
         list.state.clamped_offset().y
     })
@@ -584,6 +610,23 @@ pub(super) fn scroll_bottom_fade<R>(ui: &Ui, list: &egui::scroll_area::ScrollAre
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(1, 3, 2);
         ui.painter().add(mesh);
+    }
+}
+
+/// Dissolves the right end of a line that scrolls sideways into the screen's backdrop, while the
+/// line has more beyond it.
+pub(super) fn scroll_right_fade<R>(ui: &Ui, line: &egui::scroll_area::ScrollAreaOutput<R>) {
+    scroll_right_fade_into(ui, line, |rect| super::glass::dissolve_right(ui.ctx(), rect));
+}
+
+/// [`scroll_right_fade`] into the backdrop `dissolve` draws.
+pub(super) fn scroll_right_fade_into<R>(ui: &Ui, line: &egui::scroll_area::ScrollAreaOutput<R>, dissolve: impl FnOnce(Rect) -> Vec<egui::Shape>) {
+    // The area is as tall as the page; the line itself only as its content.
+    let view = Rect::from_min_size(line.inner_rect.min, vec2(line.inner_rect.width(), line.content_size.y));
+    let hidden = line.content_size.x - view.width();
+    if line.state.clamped_offset().x < hidden - 0.5 {
+        let rect = Rect::from_min_max(Pos2::new(view.right() - 2.0 * space::XL, view.top()), view.max);
+        ui.painter().extend(dissolve(rect));
     }
 }
 
@@ -721,7 +764,8 @@ pub(crate) fn group_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Rect {
         },
     };
     let rect = Frame::new()
-        .inner_margin(Margin::symmetric(16, 6))
+        // iPhone Duo: room between the controls of two rows for a fingertip.
+        .inner_margin(Margin::symmetric(16, if super::safe_area::duo(ui.ctx()).is_some() { 12 } else { 6 }))
         .show(ui, |ui| {
             // The frame's margin comes on top of the width set inside it.
             ui.set_width(width - 2.0 * 16.0);
@@ -781,6 +825,14 @@ impl<'a> Combo<'a> {
         });
         let response = &shown.inner.response;
         focus_first_option(ui, response, first_option);
+        if super::safe_area::duo(ui.ctx()).is_some() && ui.layer_id().order == egui::Order::Background && egui::ComboBox::is_open(ui.ctx(), response.id) {
+            // iPhone Duo: a tap beside the open list only closes it. Over the page and under the list,
+            // this takes the tap that would also have worked the control it landed on.
+            let screen = ui.ctx().content_rect();
+            egui::Area::new(response.id.with("list-shield")).order(egui::Order::Middle).fixed_pos(screen.min).show(ui.ctx(), |ui| {
+                ui.allocate_exact_size(screen.size(), Sense::click());
+            });
+        }
         let (rect, round) = (response.rect, response.rect.height() / 2.0);
         let mut shapes = Vec::new();
         glass::control(&mut shapes, ui.ctx(), rect, round);
@@ -813,11 +865,41 @@ fn focus_first_option(ui: &Ui, button: &Response, first_option: Option<egui::Id>
 
 pub(super) const COMBO_HEIGHT: f32 = 36.0;
 
+/// Buttons side by side, which go on in a second line where iPhone Duo's closed screen has no room.
+pub(super) fn button_line<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    if super::safe_area::duo_narrow(ui.ctx()) { ui.horizontal_wrapped(add) } else { ui.horizontal(add) }
+}
+
+/// Whether a row's control, as wide as it was drawn last, has room beside `label` alone.
+fn fits_beside(ui: &Ui, label: &str) -> bool {
+    let control = ui.data(|d| d.get_temp::<f32>(Id::unique(("row-control-width", label)))).unwrap_or(0.0);
+    let words = ui.painter().layout_no_wrap(tr(label).to_owned(), semibold(text::BODY), *ON_SURFACE).size().x;
+    words + control + 3.0 * space::L <= ui.available_width()
+}
+
 /// A settings row: label and description on the left, the control on the right.
 /// Every row takes the settings column's width at most, so rows line up on every page.
 pub(crate) fn row(ui: &mut Ui, label: &str, description: &str, control: impl FnOnce(&mut Ui) -> Response) -> Response {
     let mut out = None;
+    let under = super::safe_area::duo_narrow(ui.ctx()) && (!description.is_empty() || !fits_beside(ui, label));
+    let room = Id::unique(("row-control-width", label));
     group_row(ui, |ui| {
+        if under {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(tr(label)).font(semibold(text::BODY)).color(ON_SURFACE));
+                if !description.is_empty() {
+                    ui.label(RichText::new(tr(description)).font(regular(text::CAPTION)).color(ON_SURFACE_VARIANT));
+                }
+                ui.add_space(space::XS);
+                let held = ui.horizontal(|ui| {
+                    let response = control(ui);
+                    name_for_readers(ui, &response, label, description);
+                    out = Some(response);
+                });
+                ui.data_mut(|d| d.insert_temp(room, held.response.rect.width()));
+            });
+            return;
+        }
         ui.horizontal(|ui| {
             let control_width = 240.0;
             if description.is_empty() {
@@ -835,6 +917,9 @@ pub(crate) fn row(ui: &mut Ui, label: &str, description: &str, control: impl FnO
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let response = control(ui);
                 name_for_readers(ui, &response, label, description);
+                if super::safe_area::duo_narrow(ui.ctx()) {
+                    ui.data_mut(|d| d.insert_temp(room, response.rect.width()));
+                }
                 out = Some(response);
             });
         });
@@ -914,5 +999,107 @@ mod tests {
             _ => false,
         });
         assert!(has_mesh, "standalone group_row background must be flushed at end of pass");
+    }
+
+    #[test]
+    fn a_tap_beside_an_open_list_only_closes_it_on_a_duo() {
+        use super::super::safe_area::{set_mobile_context, Duo, MobileContext};
+        for duo in [true, false] {
+            let ctx = egui::Context::default();
+            set_mobile_context(&ctx, MobileContext { touch_device: true, duo: duo.then(Duo::default), ..MobileContext::default() });
+            let (mut on, mut right, mut time) = (false, false, 0.0);
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 0.05;
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 600.0))), time: Some(time), events, ..Default::default() };
+                let (mut switch, mut list) = (Rect::NOTHING, None);
+                let mut output = ctx.run_ui(input, |ui| {
+                    group_row(ui, |ui| switch = toggle(ui, &mut on).rect);
+                    group_row(ui, |ui| {
+                        let shown = Combo::from_id_salt("side").selected_text("Left").show_ui(ui, |ui| {
+                            ui.selectable_value(&mut right, true, "Right");
+                        });
+                        list = Some(shown.response);
+                    });
+                });
+                output.textures_delta.clear();
+                let list = list.expect("the list's button");
+                (switch, list.rect, egui::ComboBox::is_open(&ctx, list.id), on)
+            };
+            let tap = |pos| {
+                let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                [vec![egui::Event::PointerMoved(pos), button(true)], vec![button(false), egui::Event::PointerGone], vec![], vec![]]
+            };
+            frame(vec![]);
+            let (switch, list, ..) = frame(vec![]);
+            assert_eq!(list.top() - switch.bottom() > 20.0, duo, "{switch:?} {list:?}");
+            for events in tap(list.center()) {
+                frame(events);
+            }
+            assert!(frame(vec![]).2, "the list opened");
+            for events in tap(switch.center()) {
+                frame(events);
+            }
+            let (_, _, open, on) = frame(vec![]);
+            assert!(!open, "the tap closed the list");
+            assert_eq!(on, !duo, "the switch under it, on a Duo: {duo}");
+            for events in tap(switch.center()) {
+                frame(events);
+            }
+            assert_eq!(frame(vec![]).3, duo, "the next tap reaches the switch");
+        }
+    }
+
+    #[test]
+    fn a_fingertip_that_rolls_a_little_still_taps_on_a_duo() {
+        use super::super::safe_area::{set_mobile_context, Duo, MobileContext};
+        for (duo, moved, taps) in [(true, 8.5, true), (true, 14.0, false), (false, 8.5, false)] {
+            let ctx = egui::Context::default();
+            set_mobile_context(&ctx, MobileContext { touch_device: true, duo: duo.then(Duo::default), ..MobileContext::default() });
+            let (mut clicked, mut time) = (false, 0.0);
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 0.05;
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), time: Some(time), events, ..Default::default() };
+                let mut rect = Rect::NOTHING;
+                let mut output = ctx.run_ui(input, |ui| {
+                    let response = button_at_least(ui, None, None, "Right", None, Tone::Chip, Size::CONTROL, 120.0);
+                    clicked |= response.clicked();
+                    rect = response.rect;
+                });
+                output.textures_delta.clear();
+                rect
+            };
+            frame(vec![]);
+            let from = frame(vec![]).center();
+            let to = from + vec2(0.0, moved);
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+            frame(vec![egui::Event::PointerMoved(to)]);
+            frame(vec![button(to, false), egui::Event::PointerGone]);
+            assert_eq!(clicked, taps, "on a Duo: {duo}, moved {moved}");
+        }
+    }
+
+    /// On iPhone Duo's closed screen a row's button goes under its words, which it used to cover.
+    #[test]
+    fn a_rows_button_goes_under_its_words_on_a_closed_duo() {
+        use super::super::safe_area::{set_mobile_context, Duo, MobileContext};
+        for (duo, width, under) in [(true, 466.0, true), (true, 951.0, false), (false, 466.0, false)] {
+            let ctx = egui::Context::default();
+            set_mobile_context(&ctx, MobileContext { touch_device: true, duo: duo.then(Duo::default), ..MobileContext::default() });
+            let (mut page, mut button, mut last) = (Rect::NOTHING, Rect::NOTHING, Rect::NOTHING);
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 678.0))), ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    ui.set_max_width(width - 120.0);
+                    page = ui.max_rect();
+                    button = row(ui, "The PC's web UI", "Manage the PC's apps, paired devices and streaming settings in its web UI.", |ui| quiet_button(ui, "Open in browser")).rect;
+                    last = row(ui, "Frame limiter", "", |ui| quiet_button(ui, "Edit")).rect;
+                });
+                output.textures_delta.clear();
+            }
+            assert_eq!(button.left() - page.left() < 40.0, under, "on a Duo: {duo}, {width} wide: {button:?}");
+            assert!(page.contains_rect(button), "{button:?} in {page:?}");
+            assert!(last.left() > page.center().x, "a short label keeps its control beside it");
+        }
     }
 }

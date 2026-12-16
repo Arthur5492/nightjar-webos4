@@ -319,6 +319,8 @@ pub struct Settings {
     pub home_layout: HomeLayout,
     pub home_group: HomeGroup,
     pub home_card_size: CardSize,
+    /// iPhone Duo open: the launcher's side bar stands at the right edge, not the left.
+    pub duo_rail_right: bool,
     /// What Home's rows and All games sort by, and which way.
     pub home_sort: HomeSort,
     pub home_order: HomeOrder,
@@ -462,7 +464,28 @@ pub fn step_zoom(percent: u32, direction: i32) -> u32 {
     UI_ZOOM_STEPS[at as usize]
 }
 
+/// iPhone Duo: offered right after Native there, and what it starts with. As wide as the open
+/// screen, and low enough that a maximised window's close sign clears the round corner when Fit draws
+/// it pixel for pixel; under Native the corner hides most of it. Only the picture's outermost corners
+/// are still cut.
+pub const DUO_RESOLUTION: (u32, u32) = (2670, 1808);
+
+/// The bitrate an iPhone Duo starts with.
+pub const DUO_BITRATE_KBPS: u32 = 80_000;
+
 impl Settings {
+    /// What a new install starts with on an iPhone Duo instead of the usual defaults; an install
+    /// that has settings keeps them. Multi-touch, the glass being the size of a small tablet's. The
+    /// keyboard stays down when a text field on the PC takes the focus, as it covers half of the
+    /// picture; the Control Center opens it. The picture has the size made for the open screen
+    /// ([`DUO_RESOLUTION`]) at [`DUO_BITRATE_KBPS`].
+    pub fn start_on_duo(&mut self) {
+        self.touch_mode = nightjar_policy::touch_modes::TouchMode::MultiTouch;
+        self.keyboard_follows_text_fields = false;
+        (self.width, self.height) = DUO_RESOLUTION;
+        self.bitrate_kbps = DUO_BITRATE_KBPS;
+    }
+
     /// Whether these settings draw through the GPU renderer, which Linux picks at start: SDL's
     /// "gpu" renderer runs the shader passes (packed full chroma, HDR, PyroWave, upscaling, and
     /// the plane pass that 4:4:4 and 10-bit pictures need).
