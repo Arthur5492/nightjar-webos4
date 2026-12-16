@@ -1,5 +1,0 @@
-## desktop
-- **Linux desktop Vulkan default:** Auto renderer now defaults to Vulkan when verified Vulkan video/import support is available, keeping zero-copy VA-API-to-Vulkan presentation and falling back cleanly when unavailable.
-- **VRR tearing control setting:** Restored **VRR presentation mode** (`Off`, `On`, `Fastest`) in desktop Video settings, giving explicit control over low-latency tearing / Wayland `IMMEDIATE` presentation on VRR displays.
-- **Native Vulkan Video AV1 decode:** Fixed AV1 sequence timing header parsing, `frame_id_numbers_present_flag` / `show_existing_frame` reference tracking, and IDR recovery for native Vulkan Video decoding, plus reduced 4K VRAM usage and per-frame allocations on the native Vulkan path.
-- **250 Hz controller mouse & Wayland polish:** Upgraded desktop controller-emulated mouse to 250 Hz with sub-pixel tracking and poller-thread ticking during blocking presents, added HiDPI Wayland OS cursor scaling, and made Linux session-lock audio muting work independently of focus-loss mute.
