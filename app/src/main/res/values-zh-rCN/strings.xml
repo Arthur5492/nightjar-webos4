@@ -747,4 +747,6 @@
     <string name="title_vulkan_front_buffer">Vulkan 前缓冲区</string>
     <string name="summary_vulkan_front_buffer">在“最低延迟”模式下，使用 PyroWave 或“通过 Vulkan 渲染”可直接绘制到当前显示的图像上。如果出现画面撕裂或使用帧生成叠加层，请关闭此选项。</string>
     <string name="vulkan_front_buffer_unavailable">此串流无法使用前缓冲区，已改用标准 Vulkan 呈现方式。</string>
+    <string name="title_phase_lock">显示相位锁定</string>
+    <string name="summary_phase_lock">向兼容的电脑报告屏幕刷新时序，使画面在扫描输出前及时到达，在不增加延迟的情况下降低延迟与卡顿。除非屏幕刷新时序不稳定，否则请保持开启。</string>
 </resources>

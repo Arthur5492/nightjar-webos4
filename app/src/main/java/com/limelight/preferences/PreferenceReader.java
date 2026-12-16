@@ -80,7 +80,9 @@ final class PreferenceReader {
                     && !Surround714.playable(context)) {
                 config.audioConfiguration = MoonBridge.AUDIO_CONFIGURATION_71_SURROUND;
             }
-            config.vrr &= com.limelight.binding.video.DisplayFrameRatePolicy.vrrOffered(context);
+            if (profile.vrr != null) {
+                config.vrrRequested = profile.vrr;
+            }
             StreamLayers.Source resolution = layers.source(HostStreamProfile.Field.RESOLUTION);
             config.fromPcProfile = resolution == StreamLayers.Source.PC || resolution == StreamLayers.Source.GAME;
             if (config.resolutionFollowsScreen && !followedScreen) {
@@ -99,8 +101,13 @@ final class PreferenceReader {
             }
             config.pcSettings = layers.pcApplied ? input.pcValues : null;
             SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
-            config.framePacing = layeredFramePacing(context, config, profile.pacing);
-            config.reduceRefreshRate = !config.vrr && prefs.getBoolean(REDUCE_REFRESH_RATE_PREF_STRING, DEFAULT_REDUCE_REFRESH_RATE);
+            config.baseFramePacing = profile.pacing != null
+                    ? PreferenceResolution.framePacingValue(profile.pacing)
+                    : PreferenceResolution.getFramePacingValue(context);
+            config.baseReduceRefreshRate = prefs.getBoolean(REDUCE_REFRESH_RATE_PREF_STRING, DEFAULT_REDUCE_REFRESH_RATE);
+            config.baseContentRateFrameRate = prefs.getBoolean(CONTENT_RATE_FRAME_RATE_PREF_STRING, false);
+            config.baseLaunchRefreshRateX100 = config.launchRefreshRateX100;
+            config.applyVrrAvailability(com.limelight.binding.video.DisplayFrameRatePolicy.vrrOffered(context));
             config.enableHdr &= !PreferenceConfiguration.isShieldAtvFirmwareWithBrokenHdr();
         }
         if (config.videoFormat == PreferenceConfiguration.FormatOption.FORCE_PYROWAVE
@@ -451,6 +458,7 @@ final class PreferenceReader {
         config.phonePerformanceHints = prefs.getBoolean(PHONE_PERFORMANCE_HINTS_PREF_STRING, true);
         config.decoderCpuWarmup = prefs.getString(DECODER_CPU_WARMUP_PREF_STRING, "off");
         config.fractionalVsync = prefs.getBoolean(FRACTIONAL_VSYNC_PREF_STRING, DEFAULT_FRACTIONAL_VSYNC);
+        config.phaseLock = prefs.getBoolean(PHASE_LOCK_PREF_STRING, DEFAULT_PHASE_LOCK);
         config.clientRoaming = prefs.getBoolean(CLIENT_ROAMING_PREF_STRING, true);
         config.roamingMetered = prefs.getBoolean(ROAMING_METERED_PREF_STRING, false);
         config.jumboFrames = prefs.getBoolean(JUMBO_FRAMES_PREF_STRING, false);
@@ -461,20 +469,17 @@ final class PreferenceReader {
         config.virtualDisplayDpi = PreferenceResolution.virtualDisplayDpi(prefs.getString(VIRTUAL_DISPLAY_DPI_PREF_STRING, "0"));
         config.rtxHdr = parseEnhancementChoice(prefs.getString(RTX_HDR_PREF_STRING, "host"));
         config.rtxVideo = parseEnhancementChoice(prefs.getString(RTX_VIDEO_PREF_STRING, "host"));
-        config.vrr = prefs.getBoolean(VRR_PREF_STRING, false)
-                && com.limelight.binding.video.DisplayFrameRatePolicy.vrrOffered(context);
+        config.vrrRequested = prefs.getBoolean(VRR_PREF_STRING, false);
+        config.baseFramePacing = config.framePacing;
+        config.baseReduceRefreshRate = config.reduceRefreshRate;
+        config.baseContentRateFrameRate = prefs.getBoolean(CONTENT_RATE_FRAME_RATE_PREF_STRING, false);
+        config.baseLaunchRefreshRateX100 = config.launchRefreshRateX100;
         config.upscalingMode = UpscalingPolicy.Mode.fromPreference(prefs.getString(UPSCALING_PREF_STRING, "off"));
         config.upscalingSharpness = Math.max(0, Math.min(100, prefs.getInt(UPSCALING_SHARPNESS_PREF_STRING, 50)));
         config.vulkanRender = prefs.getBoolean(VULKAN_RENDER_PREF_STRING, false);
         config.vulkanFrontBuffer = prefs.getBoolean(VULKAN_FRONT_BUFFER_PREF_STRING, false);
         config.debugHdrHlgOnly = prefs.getBoolean(DEBUG_HDR_HLG_ONLY_PREF_STRING, false);
-        if (config.vrr) {
-            config.framePacing = FRAME_PACING_MIN_LATENCY;
-            config.reduceRefreshRate = false;
-        }
-        config.contentRateFrameRate = com.limelight.binding.video.DisplayFrameRatePolicy.tracksContentRate(
-                prefs.getBoolean(CONTENT_RATE_FRAME_RATE_PREF_STRING, false), config.reduceRefreshRate,
-                config.vrr, false);
+        config.applyVrrAvailability(com.limelight.binding.video.DisplayFrameRatePolicy.vrrOffered(context));
     }
 
     /** Parses a global RTX enhancement preference ("on", "off", or "host"/null). */

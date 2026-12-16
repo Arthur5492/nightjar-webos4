@@ -2208,3 +2208,5 @@
 ["This display could not be identified; move the window to a named monitor to assign a 3D LUT.", "Không thể nhận diện màn hình này; hãy di chuyển cửa sổ sang màn hình có tên để gán 3D LUT."]
 ["Fastest", "Nhanh nhất"]
 ["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "Đồng bộ màn hình G-Sync, FreeSync hoặc tần số quét thích ứng với khung hình đến (thay thế Nhịp độ khung hình). Bật chống xé hình với chuyển động đều; Nhanh nhất hiển thị ngay và có thể xé hình."]
+["Display phase lock", "Khóa pha màn hình"]
+["Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter with no extra delay. Leave on unless display refresh timing is unstable.", "Báo thời điểm làm mới màn hình cho PC tương thích để khung hình đến ngay trước khi quét, giảm độ trễ và giật hình mà không thêm độ trễ. Giữ bật trừ khi nhịp làm mới màn hình không ổn định."]

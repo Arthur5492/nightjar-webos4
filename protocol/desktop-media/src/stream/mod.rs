@@ -304,6 +304,9 @@ pub struct Streaming {
     #[cfg(target_os = "linux")]
     phase_first_miss_us: Option<u64>,
     phase: phase::Phase,
+    /// True once at least one phase-lock report was sent in the current fixed-refresh stretch,
+    /// so switching back to active VRR or turning V-Sync off sends [`Report::RELEASE`] once.
+    phase_reported: bool,
     /// Whether racing the display's beam can work here, once the beam race is on and a picture is
     /// shown; on a VRR stream that tears, whether the display refreshes on present (`sync_vrr`).
     race_probe: Option<race_probe::RaceProbe>,
@@ -938,6 +941,47 @@ impl Streaming {
             self.phase_missing_logged = false;
             self.phase_first_miss_us = None;
             self.gamescope_fifo.restart();
+            // Re-evaluate live VRR eligibility when the stream moves between fixed-refresh and
+            // VRR-capable displays so launching on a fixed panel with VRR enabled in settings can
+            // still upgrade to VRR once moved fullscreen onto a VRR display.
+            // SAFETY: `renderer` is live on the presenting thread.
+            let win = unsafe { SDL_GetRenderWindow(renderer) };
+            let display_id = if !win.is_null() {
+                // SAFETY: live window.
+                unsafe { SDL_GetDisplayForWindow(win) }.0
+            } else {
+                0
+            };
+            let capable = if self.settings.vrr && display_id != 0 {
+                drm_vrr::display_vrr_capable(display_id, crate::handheld::gamescope())
+            } else {
+                None
+            };
+            let was_vrr = self.plan.vrr && self.vrr.display_vrr();
+            let eligible = self.vrr.update_for_display_vrr(
+                &self.settings,
+                capable != Some(false),
+                self.plan.packed_modes != 0,
+                &mut self.pacer.mode,
+                env_flag("NIGHTJAR_VRR_CHECK") != Some(false),
+            );
+            if eligible != self.plan.vrr {
+                self.vrr.sync = if eligible {
+                    present::VrrSync::choose(std::env::var("NIGHTJAR_VRR_SYNC").ok().as_deref(), self.settings.vrr_tear_free, false)
+                } else {
+                    present::VrrSync::Off
+                };
+                self.plan.vrr = eligible;
+            }
+            // A recheck runs only after the next present. Drop the old probe now so the
+            // first frame cannot restore pacing from the previous monitor's verdict.
+            self.race_probe = None;
+            self.glass.reset_timing(session::now_us());
+            // A fixed panel with V-Sync off and an adaptive one can both use interval 0.
+            // SDL must still reselect IMMEDIATE or MAILBOX for the new display.
+            if was_vrr != self.vrr.display_vrr() {
+                self.sync_vrr(renderer, true);
+            }
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
@@ -1065,10 +1109,15 @@ impl Streaming {
                 self.macos_display_link =
                     unsafe { macos_metal_present::native::DisplayLinkLatch::new(native_window) };
             }
+            let _ = now_us;
+            let sample_now_us = session::now_us();
             if let Some((latch, now_media)) =
                 self.macos_display_link.as_ref().and_then(|link| link.latest())
-                && let Some(timing) =
-                    macos_metal_present::PromotionPacer::phase_timing(latch, now_media, now_us)
+                && let Some(timing) = macos_metal_present::PromotionPacer::phase_timing(
+                    latch,
+                    now_media,
+                    sample_now_us,
+                )
             {
                 return Some(timing);
             }

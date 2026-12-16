@@ -62,7 +62,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["prefer_yuv444"], &["sdr_10bit"], &["native_decoders"], &["frame_warp"], &["adaptive_quality"], &["quality_min_short_edge"], &["quality_min_fps"],
         &["hdr_desktop_brightness"], &["rtx_hdr"], &["rtx_video"]],
     &[&["window_mode"], &["video_scaling"], &["stream_orientation"], &["safe_area_fit"], &["flip_screen"], &["vrr", "vrr_tear_free"],
-        &["frame_pacing"], &["vsync"], &["fractional_vsync"],
+        &["frame_pacing"], &["vsync"], &["fractional_vsync"], &["phase_lock"],
         &["upscaling"], &["upscale_sharpness"], &["align_video_top"], &["full_range"],
         &["host_display", "virtual_display"], &["virtual_display_scale"], &["virtual_display_dpi"]],
     // Controller, the controller editor: its main rows, then Controllers, Stream menu and USB.
@@ -206,6 +206,7 @@ pub(super) struct SectionsCtx<'a, 'h> {
     pub(super) layered: bool,
     pub(super) open: &'static str,
     pub(super) vrr_offered: bool,
+    pub(super) vrr_capable: bool,
     pub(super) mobile_shown: bool,
     pub(super) jumbo_offered: bool,
     pub(super) mobile_limit: u32,
@@ -501,8 +502,8 @@ impl Launcher {
     fn presets_row(&mut self, ui: &mut Ui) {
         /// The least the label keeps beside the chips.
         const LABEL_MIN: f32 = 120.0;
-        let vrr_offered = self.vrr_offered();
-        let chosen = presets::chosen(&preset_current(&self.settings, vrr_offered));
+        let vrr_capable = self.vrr_capable();
+        let chosen = presets::chosen(&preset_current(&self.settings, vrr_capable));
         let value = chosen.map_or_else(|| tr("Custom").to_owned(), preset_value);
         let mut asked = None;
         group_row(ui, |ui| {
@@ -673,9 +674,14 @@ impl Launcher {
             ios: self.ios,
         };
         let screen = self.screen;
-        // Variable refresh rate needs tearing on Windows: where the swap chain can't, the row is not
-        // drawn and the rows that apply without VRR are.
-        let vrr_offered = Self::vrr_offered_for(self.tearing_supported);
+        // Variable refresh rate needs tearing on Windows and VRR capability on Linux: where the
+        // display can't, VRR is not active (`vrr_capable = false`) even if opt-in Linux dock
+        // recovery keeps the VRR toggle offered (`vrr_offered = true`).
+        let vrr_capable = Self::vrr_offered_for(self.tearing_supported);
+        let vrr_offered = Self::vrr_offered_for(
+            self.tearing_supported
+                || (cfg!(target_os = "linux") && self.settings.steamos_dock_vrr_recovery),
+        );
         // Bitrate on mobile data is the profiles' cap, for every stream: on the main settings, once
         // this device was on mobile data or a cap is set (Android's mobileBitrateShown).
         let mut mobile_limit = self.profiles.mobile_limit_kbps;
@@ -746,6 +752,7 @@ impl Launcher {
                 layered,
                 open,
                 vrr_offered,
+                vrr_capable,
                 mobile_shown,
                 jumbo_offered,
                 mobile_limit,

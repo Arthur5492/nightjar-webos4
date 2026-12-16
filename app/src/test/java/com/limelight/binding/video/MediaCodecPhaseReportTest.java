@@ -46,6 +46,8 @@ public class MediaCodecPhaseReportTest {
         SlackBridge.gridSchedules = 0;
         SlackBridge.hostClockOffsetNs = 0;
         SlackBridge.lastScheduledPresentNs = 0;
+        SlackBridge.phaseResets = 0;
+        SlackBridge.phaseReleases = 0;
         OneFrameCodec.onHandoff = null;
     }
 
@@ -807,6 +809,129 @@ public class MediaCodecPhaseReportTest {
         }
     }
 
+    @Test public void invalidFrameTimelineKeepsLastGoodDeadlineWhileModeChangeRestoresFixed() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            long fixedDeadlineNs = 3_500_000L;
+            ReflectionHelpers.setField(renderer, "vsyncIntervalNs", INTERVAL_NS);
+            ReflectionHelpers.setField(renderer, "vsyncPresentationDeadlineNs", fixedDeadlineNs);
+            ReflectionHelpers.setField(renderer.vsyncPacer, "reportedPresentationDeadlineNs", fixedDeadlineNs);
+
+            // Valid timeline replaces deadline with live 6 ms lead.
+            renderer.onFrameTimeline(VSYNC_NS, VSYNC_NS + 2 * INTERVAL_NS, VSYNC_NS + 2 * INTERVAL_NS - 6_000_000L);
+            assertEquals(6_000_000L, renderer.vsyncPresentationDeadlineNs);
+
+            // A single invalid timeline sample keeps the last good live deadline (MediaCodecArrTimingTest).
+            renderer.onFrameTimeline(VSYNC_NS + INTERVAL_NS, VSYNC_NS - INTERVAL_NS, VSYNC_NS);
+            assertEquals(6_000_000L, renderer.vsyncPresentationDeadlineNs);
+
+            // A real display timing update restores the display's fixed deadline and resets vsyncTimeNs.
+            ReflectionHelpers.setField(renderer, "streamDisplay", controller.get().getWindowManager().getDefaultDisplay());
+            ReflectionHelpers.callInstanceMethod(renderer, "updateDisplayTiming");
+            assertEquals(0L, renderer.vsyncTimeNs);
+            assertEquals(controller.get().getWindowManager().getDefaultDisplay().getPresentationDeadlineNanos(),
+                    renderer.vsyncPresentationDeadlineNs);
+        }
+    }
+
+    @Test public void vulkanPublishSyncsConcurrentStreamFrameRateUpdates() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            List<Integer> appliedRates = new ArrayList<>();
+            VulkanRendererBridge stubVulkan = new VulkanRendererBridge(0L) {
+                @Override public void setStreamFrameRateMilliHz(int fpsMilliHz) {
+                    appliedRates.add(fpsMilliHz);
+                }
+            };
+            // Interleaving 1: UI changes rate from 60,000 -> 120,000 mHz BEFORE renderer publishes.
+            renderer.streamFrameRateMilliHz = 60_000;
+            renderer.reconfigure.setStreamFrameRateMilliHz(120_000);
+            assertTrue("unpublished Vulkan must not receive rate yet", appliedRates.isEmpty());
+            renderer.reconfigure.publishVulkanRenderer(stubVulkan);
+            assertEquals(Collections.singletonList(120_000), appliedRates);
+            // Interleaving 2: UI updates rate to 90,000 mHz AFTER Vulkan is published.
+            renderer.reconfigure.setStreamFrameRateMilliHz(90_000);
+            assertEquals(java.util.Arrays.asList(120_000, 90_000), appliedRates);
+        }
+    }
+
+    @Test public void displayTimingResetRejectsZeroVsyncAndClearsStaleHeldAnchor() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), false);
+            samplePhase(renderer);
+            ReflectionHelpers.setField(renderer.vsyncPacer, "heldAnchorNs", VSYNC_NS);
+            renderer.heldAnchorRefreshes = 2;
+
+            // Even if heldAnchorNs was populated, vsyncTimeNs == 0 must not enter heldReportGrid or emit slack.
+            renderer.vsyncTimeNs = 0;
+            report(renderer, VSYNC_NS - 2_000_000L);
+            assertTrue("zero vsyncTimeNs must never report slack even with held anchor", SlackBridge.slacks.isEmpty());
+
+            // updateDisplayTiming clears heldAnchorNs/heldAnchorRefreshes and resets native phase lock.
+            ReflectionHelpers.setField(renderer, "streamDisplay",
+                    controller.get().getWindowManager().getDefaultDisplay());
+            ReflectionHelpers.setField(renderer.vsyncPacer, "heldAnchorNs", VSYNC_NS);
+            renderer.heldAnchorRefreshes = 2;
+            renderer.vsyncPacer.updateDisplayTiming();
+            assertEquals(0L, (long) ReflectionHelpers.getField(renderer.vsyncPacer, "heldAnchorNs"));
+            assertEquals(1, renderer.heldAnchorRefreshes);
+            assertEquals(0L, renderer.vsyncTimeNs);
+            assertEquals(1, SlackBridge.phaseResets);
+        }
+    }
+
+    @Test public void rateChangeDropsHeldTurnsAndInFlightBalancedReportButKeepsVsync() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            long interval = 8_333_333L;
+            MediaCodecDecoderRenderer renderer = smoothRenderer(controller.get(), interval);
+            assertTrue(smoothDisplayNs(renderer, VSYNC_NS + 1_000_000L) > 0);
+            assertEquals(2, renderer.heldAnchorRefreshes);
+            int before = ReflectionHelpers.getField(renderer.vsyncPacer, "displayTimingGen");
+            int resets = SlackBridge.phaseResets;
+            renderer.setStreamFrameRateMilliHz(60_000);
+            assertEquals(2, renderer.heldAnchorRefreshes);
+            assertEquals(resets, SlackBridge.phaseResets);
+
+            renderer.setStreamFrameRateMilliHz(40_000);
+            assertEquals(1, renderer.heldAnchorRefreshes);
+            assertEquals(0L, (long) ReflectionHelpers.getField(renderer.vsyncPacer, "heldAnchorNs"));
+            assertEquals(VSYNC_NS, renderer.vsyncTimeNs);
+            assertEquals(resets + 1, SlackBridge.phaseResets);
+            for (int gen : new int[]{before, before + 1}) {
+                ReflectionHelpers.callInstanceMethod(renderer.vsyncPacer, "reportBalancedPhaseSlack",
+                        ReflectionHelpers.ClassParameter.from(long.class, VSYNC_NS - 2_500_000L),
+                        ReflectionHelpers.ClassParameter.from(long.class, VSYNC_NS),
+                        ReflectionHelpers.ClassParameter.from(int.class, gen));
+            }
+            assertEquals(Collections.singletonList(3 * interval), SlackBridge.intervals);
+        }
+    }
+
+    @Test public void adaptiveDisplayReleasesLockAndFixedDisplayWaitsForFreshSample() {
+        try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(controller.get(), true);
+            renderer.streamDisplay = controller.get().getWindowManager().getDefaultDisplay();
+            renderer.prefs.vrr = true;
+            samplePhase(renderer);
+            DisplayFrameRatePolicy.arrScreenOverride = true;
+            renderer.vsyncPacer.updateDisplayTiming();
+            assertEquals(1, SlackBridge.phaseReleases);
+            samplePhase(renderer);
+            report(renderer, VSYNC_NS + 5_000_000L);
+            assertTrue(SlackBridge.slacks.isEmpty());
+            DisplayFrameRatePolicy.arrScreenOverride = false;
+            renderer.vsyncPacer.updateDisplayTiming();
+            assertEquals(1, SlackBridge.phaseResets);
+            report(renderer, VSYNC_NS + 5_000_000L);
+            assertTrue(SlackBridge.slacks.isEmpty());
+            samplePhase(renderer);
+            report(renderer, VSYNC_NS + 5_000_000L);
+            assertEquals(Collections.singletonList(INTERVAL_NS), SlackBridge.intervals);
+        } finally {
+            DisplayFrameRatePolicy.arrScreenOverride = null;
+        }
+    }
+
     private static MediaCodecDecoderRenderer smoothRenderer(Activity activity, long interval) {
         MediaCodecDecoderRenderer renderer = renderer(activity, false);
         PreferenceConfiguration prefs = ReflectionHelpers.getField(renderer, "prefs");
@@ -880,11 +1005,19 @@ public class MediaCodecPhaseReportTest {
         static int gridSchedules;
         static long hostClockOffsetNs;
         static long lastScheduledPresentNs;
+        static int phaseResets;
+        static int phaseReleases;
         @Implementation protected static void __staticInitializer__() { }
         @Implementation protected static boolean reportFrameSlack(long slackNs, long intervalNs) {
             slacks.add(slackNs);
             intervals.add(intervalNs);
             return false;
+        }
+        @Implementation protected static void resetPhaseLock() {
+            phaseResets++;
+        }
+        @Implementation protected static void releasePhaseLock() {
+            phaseReleases++;
         }
         @Implementation protected static boolean presentClockSchedule(long hostUs, long readyNs, long[] out) {
             hostClockSchedules++;

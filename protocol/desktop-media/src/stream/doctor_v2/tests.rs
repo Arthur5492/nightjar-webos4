@@ -330,3 +330,20 @@ fn metalfx_is_judged_only_on_macos() {
     );
     assert_eq!(platform() == Platform::MacOs, cfg!(target_os = "macos"));
 }
+
+#[test]
+fn doctor_vrr_active_requires_effective_plan_vrr_without_fallback() {
+    use config::WindowMode;
+    assert!(doctor_vrr_active(true, false, WindowMode::Fullscreen, false, false));
+    assert!(doctor_vrr_active(true, false, WindowMode::Windowed, true, false));
+    assert!(doctor_vrr_active(true, false, WindowMode::Windowed, false, true));
+    assert!(!doctor_vrr_active(true, false, WindowMode::Windowed, false, false));
+    assert!(
+        !doctor_vrr_active(false, false, WindowMode::Fullscreen, true, false),
+        "fixed-refresh display with plan.vrr=false must not report VRR active in Stream Doctor"
+    );
+    assert!(
+        !doctor_vrr_active(true, true, WindowMode::Fullscreen, true, false),
+        "runtime VRR fallback must clear Stream Doctor VRR warnings"
+    );
+}

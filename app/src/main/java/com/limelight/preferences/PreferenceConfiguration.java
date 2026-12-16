@@ -249,6 +249,8 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean phonePerformanceHints;
     public String decoderCpuWarmup = "off";
     public boolean fractionalVsync;
+    /** Display phase lock (0x5530): report display latch timing to compatible hosts. */
+    public boolean phaseLock = true;
     public boolean clientRoaming, roamingMetered;
     /** Jumbo video packets (Rubylight's MaxVideoPacket and x-rl-max-packet-size). Off by default. */
     public boolean jumboFrames;
@@ -257,7 +259,42 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     /** Whether Nightjar is allowed to send Wake-on-LAN magic packets. */
     public boolean wakeOnLan = true;
     public boolean virtualDisplay, enableYuv444, vrr;
+    /** Layered VRR choice before gating by the target video display's ARR capability. */
+    public boolean vrrRequested;
+    /** Layered frame pacing before VRR forces lowest-latency pacing. */
+    public int baseFramePacing;
+    /** Saved reduce-refresh-rate setting before VRR suppresses it. */
+    public boolean baseReduceRefreshRate;
+    /** Saved content-rate setting before VRR suppresses it. */
+    public boolean baseContentRateFrameRate;
+    /** Layered launch refresh rate (x100) before VRR overrides it to panel max Hz. */
+    public int baseLaunchRefreshRateX100;
     public boolean contentRateFrameRate;
+
+    /**
+     * Applies VRR availability for the target display, keeping or restoring the user's underlying
+     * frame pacing and refresh-rate settings whenever VRR is unavailable or turned off.
+     */
+    public void applyVrrAvailability(boolean vrrOffered) {
+        this.vrr = vrrRequested && vrrOffered;
+        this.framePacing = this.vrr ? FRAME_PACING_MIN_LATENCY : baseFramePacing;
+        this.reduceRefreshRate = !this.vrr && baseReduceRefreshRate;
+        this.contentRateFrameRate = com.limelight.binding.video.DisplayFrameRatePolicy.tracksContentRate(
+                baseContentRateFrameRate, this.reduceRefreshRate, this.vrr, false);
+    }
+
+    /**
+     * Re-resolves VRR and its pacing/FPS overrides against the actual video output display
+     * (such as an external presentation display or after fallback to the handset display).
+     */
+    public void resolveVrrForDisplay(Display outputDisplay, int requestedFrameRate) {
+        boolean offered = com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedForDisplay(outputDisplay);
+        applyVrrAvailability(offered);
+        if (!this.vrr) {
+            this.fps = requestedFrameRate;
+            this.launchRefreshRateX100 = baseLaunchRefreshRateX100;
+        }
+    }
     public int virtualDisplayScale;
     public int virtualDisplayDpi;
     /** RTX HDR and RTX Video enhancement for this PC's streams (rlRtxHdr, rlRtxVideo). */

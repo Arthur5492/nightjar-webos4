@@ -747,4 +747,6 @@
     <string name="title_vulkan_front_buffer">Przedni bufor Vulkan</string>
     <string name="summary_vulkan_front_buffer">W trybie „Najniższe opóźnienie” PyroWave lub „Renderowanie przez Vulkan” pozwalają rysować bezpośrednio na wyświetlanym obrazie. Wyłącz, jeśli obraz się rozrywa lub używasz nakładki do generowania klatek.</string>
     <string name="vulkan_front_buffer_unavailable">Przedni bufor jest niedostępny dla tego strumienia. Vulkan używa standardowej prezentacji.</string>
+    <string name="title_phase_lock">Blokada fazy ekranu</string>
+    <string name="summary_phase_lock">Przekazuje zgodnemu komputerowi taktowanie odświeżania ekranu, aby klatki trafiały tuż przed wyświetleniem, zmniejszając opóźnienie i zacięcia bez dodatkowego opóźnienia. Pozostaw włączone, chyba że taktowanie ekranu jest niestabilne.</string>
 </resources>

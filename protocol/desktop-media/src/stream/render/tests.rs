@@ -225,3 +225,15 @@ fn non_opengl_renderers_skip_the_linux_clear_skip_checks() {
     assert!(!checked, "non-OpenGL renderers must not evaluate the remaining clear-skip conditions");
     assert!(skip_window_clear_opengl(true, || true));
 }
+
+#[test]
+fn desktop_phase_lock_requires_host_support_client_setting_and_vsync_mode() {
+    use super::phase_lock_active;
+    use crate::stream::present::PacingMode;
+
+    assert!(phase_lock_active(true, true, PacingMode::Vsync));
+    assert!(!phase_lock_active(true, false, PacingMode::Vsync));
+    assert!(!phase_lock_active(false, true, PacingMode::Vsync));
+    assert!(!phase_lock_active(true, true, PacingMode::HostTimes));
+    assert!(!phase_lock_active(true, true, PacingMode::Immediate));
+}

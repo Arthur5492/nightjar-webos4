@@ -463,6 +463,21 @@ public class VulkanRendererBridge {
     }
 
     /**
+     * Updates the stream's target frame rate mid-stream (e.g. host 0x553C rate change) so the
+     * native Vulkan pacer recalculates Balanced turn cadence, held multiples, and phase slots.
+     */
+    public void setStreamFrameRateMilliHz(int fpsMilliHz) {
+        if (!gate.enter()) return;
+        try {
+            if (handle != 0) {
+                nativeSetStreamFrameRateMilliHz(handle, fpsMilliHz);
+            }
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /**
      * How long after the display's vsync Choreographer's frame times are
      * ({@link android.view.Display#getAppVsyncOffsetNanos()}), which changes with the display mode
      */
@@ -817,6 +832,7 @@ public class VulkanRendererBridge {
     private static native int nativeHdr10PlusState(long handle);
     private static native void nativeSetJitterBuffer(long handle, int jitterBuffer);
     private static native void nativeSetAdaptiveRefresh(long handle, boolean adaptive);
+    private static native void nativeSetStreamFrameRateMilliHz(long handle, int fpsMilliHz);
     private static native void nativeSetVsyncOffset(long handle, long offsetNs);
     private static native int nativeTakePresentedFrames(long handle);
     private static native boolean nativeIsFrontBufferUnavailable(long handle);

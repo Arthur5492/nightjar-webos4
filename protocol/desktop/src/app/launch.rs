@@ -91,9 +91,79 @@ impl App {
             .get(&self.launcher.current_display_id)
     }
 
+    /// Computes `(vrr_for_recovery, vrr_for_launch)` for preflight checks.
+    /// Opt-in Linux dock VRR recovery may run when the connector currently reports no VRR, but
+    /// post-preflight warnings and final stream pacing gate strictly on `tearing_supported`.
+    pub(crate) fn vrr_launch_flags(
+        small: bool,
+        mic_only: bool,
+        settings: &config::Settings,
+        tearing_supported: bool,
+        fullscreen_like: bool,
+    ) -> (bool, bool) {
+        let base = !small && !mic_only && settings.vrr && fullscreen_like;
+        let recovery_override = cfg!(target_os = "linux") && settings.steamos_dock_vrr_recovery;
+        (base && (tearing_supported || recovery_override), base && tearing_supported)
+    }
+
+    /// Synchronizes the cached SteamOS Performance Overlay VRR warning with `vrr_for_launch`:
+    /// clears any stale warning once VRR is inactive (for example after moving to a fixed-refresh
+    /// display before confirming replace or reconnecting) and populates it when VRR is active.
+    /// Returns true when a fresh warning was just populated.
+    pub(crate) fn sync_vrr_overlay_note(
+        note: &mut Option<String>,
+        vrr_for_launch: bool,
+        check: impl FnOnce(bool) -> Option<String>,
+    ) -> bool {
+        if !vrr_for_launch {
+            *note = None;
+            return false;
+        }
+        if note.is_none() {
+            *note = check(true);
+            return note.is_some();
+        }
+        false
+    }
+
+    /// Recomputes a `LaunchPlan`'s effective VRR flag and pacing mode against `tearing_supported`
+    /// without allowing opt-in dock-recovery flags to override an explicit negative probe.
+    pub(crate) fn apply_plan_vrr_pacing(plan: &mut LaunchPlan, tearing_supported: bool) {
+        let (pacing, vrr) = stream::present::pacing_for(
+            &plan.settings,
+            tearing_supported,
+            plan.packed_modes != 0,
+        );
+        plan.pacing = pacing;
+        plan.vrr = vrr;
+    }
+
     /// A plan made earlier, with this moment's display and controllers.
     pub(crate) fn refresh_plan(&mut self, plan: &mut LaunchPlan) {
         plan.display = display_of(self.window);
+        self.launcher.display = plan.display;
+        // SAFETY: a live window.
+        self.launcher.fullscreen_modes =
+            fullscreen_modes(unsafe { SDL_GetDisplayForWindow(self.window) });
+        #[cfg(target_os = "linux")]
+        crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
+        Self::apply_plan_vrr_pacing(plan, self.launcher.tearing_supported);
+        let fullscreen_like = plan.settings.window_mode != config::WindowMode::Windowed
+            || handheld::gamescope()
+            || kms::active();
+        let vrr_for_launch = plan.vrr
+            && !plan.small_stream_input_only
+            && !plan.mic_only
+            && fullscreen_like;
+        if Self::sync_vrr_overlay_note(
+            &mut self.steamos_vrr_overlay_note,
+            vrr_for_launch,
+            stream::steamos_vrr::overlay_warning::live_vrr_overlay_warning,
+        ) {
+            eprintln!(
+                "nightjar: steamos: Steam Performance Overlay is off with VRR enabled; set it to level 1 or higher if Gamescope VRR pacing stalls"
+            );
+        }
         // The renderer's device now: SDL makes it again after a driver reset, and the old one is
         // only kept alive, not drawn on.
         plan.hardware = self.hardware(&plan.settings);
@@ -696,29 +766,23 @@ impl App {
         };
         // Effective VRR state for this launch: under Gamescope or KMS Nightjar always presents
         // fullscreen regardless of `window_mode`; mic-only and small input-only have no VRR video.
-        let vrr_for_launch = !small
-            && !mic_only
-            && settings.vrr
-            && self.launcher.tearing_supported
-            && (settings.window_mode != config::WindowMode::Windowed
-                || handheld::gamescope()
-                || kms::active());
-        // Non-blocking SteamOS Gamescope Performance Overlay VRR check: warns clearly if level 0
-        // is detected while VRR is enabled, without blocking launch or overriding VRR.
-        if self.steamos_vrr_overlay_note.is_none() {
-            self.steamos_vrr_overlay_note =
-                stream::steamos_vrr::overlay_warning::live_vrr_overlay_warning(vrr_for_launch);
-            if self.steamos_vrr_overlay_note.is_some() {
-                eprintln!(
-                    "nightjar: steamos: Steam Performance Overlay is off with VRR enabled; set it to level 1 or higher if Gamescope VRR pacing stalls"
-                );
-            }
-        }
+        #[cfg(target_os = "linux")]
+        crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
+        let fullscreen_like = settings.window_mode != config::WindowMode::Windowed
+            || handheld::gamescope()
+            || kms::active();
+        let (vrr_for_recovery, vrr_for_launch) = Self::vrr_launch_flags(
+            small,
+            mic_only,
+            &settings,
+            self.launcher.tearing_supported,
+            fullscreen_like,
+        );
         // Opt-in SteamOS BenQ GR10 pre-stream dock VRR recovery runs off the UI thread before
         // presentation probing and host launch; zero side effects when disabled or off Linux.
         if cfg!(target_os = "linux")
             && settings.steamos_dock_vrr_recovery
-            && vrr_for_launch
+            && vrr_for_recovery
             && !self.dock_vrr_checked
         {
             eprintln!("nightjar: running opt-in BenQ GR10 dock VRR preflight off the UI thread");
@@ -726,7 +790,7 @@ impl App {
             self.probe = Some(LaunchProbe::start(
                 ProbeWork::DockVrrRecovery {
                     enabled: settings.steamos_dock_vrr_recovery,
-                    vrr_active: vrr_for_launch,
+                    vrr_active: vrr_for_recovery,
                     cancel,
                 },
                 media::DeviceRef::of_device(self.renderer_device()),
@@ -735,6 +799,18 @@ impl App {
                 Hardware::None,
             ));
             return;
+        }
+        // Non-blocking SteamOS Gamescope Performance Overlay VRR check: warns clearly if level 0
+        // is detected while VRR is genuinely enabled on this display, clearing any stale warning
+        // if VRR is inactive.
+        if Self::sync_vrr_overlay_note(
+            &mut self.steamos_vrr_overlay_note,
+            vrr_for_launch,
+            stream::steamos_vrr::overlay_warning::live_vrr_overlay_warning,
+        ) {
+            eprintln!(
+                "nightjar: steamos: Steam Performance Overlay is off with VRR enabled; set it to level 1 or higher if Gamescope VRR pacing stalls"
+            );
         }
         self.gpu_failure = None;
         // Sharper colored text without the GPU renderer starts without it (`full_chroma::decide`), as
@@ -1064,6 +1140,11 @@ impl App {
         // SAFETY: a live window.
         self.launcher.fullscreen_modes =
             fullscreen_modes(unsafe { SDL_GetDisplayForWindow(self.window) });
+        // Re-probe DRM connector VRR capability after any preflight dock recovery has completed;
+        // do NOT let `steamos_dock_vrr_recovery` override a negative connector result for final
+        // pacing if recovery was skipped, failed, or timed out.
+        #[cfg(target_os = "linux")]
+        crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
         let (pacing, vrr) = stream::present::pacing_for(
             &settings,
             self.launcher.tearing_supported,

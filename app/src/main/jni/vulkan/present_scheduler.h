@@ -5,6 +5,14 @@
 
 namespace vkr {
 
+// VK_GOOGLE_display_timing gives us the low 32 bits. Pending presents span only
+// a few hundred IDs, so a backwards report is stale. Zero is always untagged,
+// including at wrap, and cannot retire earlier presents as missed.
+inline uint64_t resolvePresentId(uint32_t reported, uint64_t oldest) {
+    const uint32_t distance = reported - static_cast<uint32_t>(oldest);
+    return reported != 0 && distance < (1u << 31) ? oldest + distance : 0;
+}
+
 // Acquisition and presentation are paired. A continuous-refresh image remains
 // acquired after its first successful present. Further draws only wait for the
 // decoder, never for a new WSI signal, and have no present to consume a signal.
@@ -161,6 +169,33 @@ public:
     void onSwapchainCreated() {
         settling_ = kSettlingPresents;
         hwPhaseLocked_ = false;
+    }
+
+    // A confirmed display refresh-rate transition invalidates learned hardware scanout phase,
+    // miss/lowering windows, and guard history so pre-switch presents never skew the new mode.
+    // Restores any adaptive lowering and resets the adaptive guard to fit the new period while
+    // preserving explicit user overrides (`delayFixed_`, `guardFixed_`).
+    void onRefreshRateChanged(int64_t newPeriodNs = 0) {
+        if (loweredLast_ && !delayFixed_) {
+            undoLowering();
+        }
+        if (!guardFixed_) {
+            guardNs_ = newPeriodNs > 0
+                ? std::min(kInitialGuardNs, std::max(kMinGuardNs, newPeriodNs / 2))
+                : kInitialGuardNs;
+        }
+        settling_ = kSettlingPresents;
+        aheadSeen_ = false;
+        hwPhaseLocked_ = false;
+        hwOffsetNs_ = 0;
+        hwPhasePeriodNs_ = 0;
+        loweredLast_ = false;
+        guardBeforeLower_ = 0;
+        loweredGuardCapNs_ = 0;
+        lastReportVsyncNs_ = 0;
+        resumingPresents_ = 0;
+        resetWindows();
+        resetGuardHistory();
     }
 
     // How long before its vsync a frame presented ahead must be presented. With less time than

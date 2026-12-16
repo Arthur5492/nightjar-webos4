@@ -258,10 +258,11 @@ final class GameVideoOutput {
         game.streamView.initializeSurface(false);
     }
 
-    private void updateDisplayRefreshConfig(Display display) {
+    void updateDisplayRefreshConfig(Display display) {
+        game.prefConfig.resolveVrrForDisplay(display, game.requestedFrameRate);
         game.panelMaxRefreshRate = DisplayFrameRatePolicy.maxRefreshRate(display,
                 game.prefConfig.width, game.prefConfig.height);
-        boolean arrSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && display.hasArrSupport();
+        boolean arrSupported = DisplayFrameRatePolicy.arrDisplay(display);
         game.useArr = DisplayFrameRatePolicy.useAdaptiveRefreshRate(
                 Build.VERSION.SDK_INT, game.prefConfig.vrr, arrSupported);
         game.vrrRefreshRate = DisplayFrameRatePolicy.vrrRefreshRate(game.prefConfig.vrr, game.useArr,

@@ -747,4 +747,6 @@
     <string name="title_vulkan_front_buffer">Buffer frontal do Vulkan</string>
     <string name="summary_vulkan_front_buffer">Em “Menor latência”, o PyroWave ou a opção “Renderizar com Vulkan” permitem desenhar diretamente na imagem exibida. Desative se notar cortes na imagem ou usar uma sobreposição de geração de quadros.</string>
     <string name="vulkan_front_buffer_unavailable">Buffer frontal indisponível para esta transmissão. Usando a apresentação padrão do Vulkan.</string>
+    <string name="title_phase_lock">Bloqueio de fase da tela</string>
+    <string name="summary_phase_lock">Informa o tempo de atualização da tela a um PC compatível para os quadros chegarem logo antes da exibição, reduzindo latência e engasgos sem atraso extra. Deixe ativado, a menos que a atualização da tela seja instável.</string>
 </resources>

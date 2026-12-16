@@ -432,7 +432,8 @@ bool VulkanRenderer::renderFrame(const FramePtr& frame, uint64_t presentId, int6
 
         // Slack from commit (render wait can take ms on Pixel 10 Pro and skew the learned guard).
         PendingPresent entry {plan.hwVsyncNs, presentScheduler_.delayVsyncs(), ahead,
-                              ahead ? rawVsyncNs - (commitNs != 0 ? commitNs : nowNs()) : 0, rawVsyncNs};
+                              ahead ? rawVsyncNs - (commitNs != 0 ? commitNs : nowNs()) : 0, rawVsyncNs,
+                              currentPeriodNs_, displayGen_};
         entry.onArrival = onArrival;
         taggedPresentId = presentId;
         if (!frame->presentCounted) {
@@ -570,61 +571,64 @@ void VulkanRenderer::collectPresentTimings() {
     }
     for (uint32_t i = 0; i < count; i++) {
         const VkPastPresentationTimingGOOGLE& t = timings[i];
+        if (pendingPresents_.empty()) continue;
+        const uint64_t resolvedId = resolvePresentId(t.presentID, pendingPresents_.front().key);
+        // Popping the prefix of this fixed ring leaves the matched entry in place.
+        PendingPresent* pending = pendingPresents_.find(resolvedId);
+        if (pending == nullptr) continue;
 
         // Reports come in present order, so earlier presents still without one were dropped
-        while (!pendingPresents_.empty() && pendingPresents_.front().key < t.presentID) {
+        while (!pendingPresents_.empty() && pendingPresents_.front().key < resolvedId) {
             const PendingPresent& missed = pendingPresents_.front().value;
-            if (!missed.replaced && !missed.onArrival) {
+            if (!missed.replaced && !missed.onArrival && missed.displayGen == displayGen_ && missed.periodNs > 0) {
                 presentScheduler_.onMissed(missed.ahead, missed.slackNs, missed.vsyncNs,
-                                           missed.delayVsyncs, currentPeriodNs_, presentsAhead());
+                                           missed.delayVsyncs, missed.periodNs, presentsAhead());
             }
             reportPresent(missed.hostPtsNs, 0, 0);
             pendingPresents_.popFront();
         }
 
-        PendingPresent* pending = pendingPresents_.find(t.presentID);
-        if (pending != nullptr && !pending->onArrival && t.actualPresentTime > 0) {
+        const bool sameDisplay = pending->displayGen == displayGen_ && pending->periodNs > 0;
+        if (sameDisplay && !pending->onArrival && t.actualPresentTime > 0) {
             presentScheduler_.observeHardwareVsync(pending->rawVsyncNs,
-                                                   static_cast<int64_t>(t.actualPresentTime), currentPeriodNs_);
+                                                   static_cast<int64_t>(t.actualPresentTime), pending->periodNs);
         }
-        if (pending != nullptr && pending->ahead && !pending->replaced) {
+        if (sameDisplay && pending->ahead && !pending->replaced) {
             presentScheduler_.onAheadOutcome(pending->slackNs, pending->vsyncNs,
                                              pending->delayVsyncs, true,
                                              static_cast<int64_t>(t.actualPresentTime),
                                              static_cast<int64_t>(t.earliestPresentTime),
-                                             static_cast<int64_t>(t.presentMargin), currentPeriodNs_);
+                                             static_cast<int64_t>(t.presentMargin), pending->periodNs);
         }
 
         // With frames presented ahead, the delay is tuned for those. A frame that arrived late,
         // and so was presented at its vsync or with less time than the guard, may miss; that
         // frame is late on screen whatever the delay, and it shouldn't raise the delay for all
         // the others.
-        const bool counts = pending != nullptr && !pending->onArrival &&
+        const bool counts = sameDisplay && !pending->onArrival &&
                 (!presentsAhead() || (pending->ahead && pending->slackNs >= presentScheduler_.guardNs()));
         if (counts) {
-            presentScheduler_.onPresented(pending->vsyncNs, pending->delayVsyncs, currentPeriodNs_,
+            presentScheduler_.onPresented(pending->vsyncNs, pending->delayVsyncs, pending->periodNs,
                                           static_cast<int64_t>(t.actualPresentTime),
                                           static_cast<int64_t>(t.earliestPresentTime),
                                           static_cast<int64_t>(t.presentMargin),
                                           pending->ahead ? pending->slackNs : -1);
         }
-        if (pending != nullptr) {
-            // A frame replaced at its vsync never reached the screen
-            if (!pending->replaced) {
-                if (pending->originNs != 0) {
-                    std::lock_guard<std::mutex> lock(latencyMutex_);
-                    countLatency(captureLatency_.presented,
-                                 static_cast<int64_t>(t.actualPresentTime) - pending->originNs,
-                                 pending->originSynced);
-                }
-                reportPresent(pending->hostPtsNs, pending->queuedNs,
-                              static_cast<int64_t>(t.actualPresentTime));
+        // A frame replaced at its vsync never reached the screen
+        if (!pending->replaced) {
+            if (pending->originNs != 0) {
+                std::lock_guard<std::mutex> lock(latencyMutex_);
+                countLatency(captureLatency_.presented,
+                             static_cast<int64_t>(t.actualPresentTime) - pending->originNs,
+                             pending->originSynced);
             }
-            else {
-                reportPresent(pending->hostPtsNs, 0, 0);
-            }
-            pendingPresents_.erase(t.presentID);
+            reportPresent(pending->hostPtsNs, pending->queuedNs,
+                          static_cast<int64_t>(t.actualPresentTime));
         }
+        else {
+            reportPresent(pending->hostPtsNs, 0, 0);
+        }
+        pendingPresents_.popFront();
     }
 
     std::lock_guard<std::mutex> lock(mutex_);

@@ -2208,3 +2208,5 @@
 ["This display could not be identified; move the window to a named monitor to assign a 3D LUT.", "이 디스플레이를 식별할 수 없습니다. 3D LUT를 지정하려면 창을 이름이 확인되는 모니터로 옮기세요."]
 ["Fastest", "가장 빠르게"]
 ["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "G-Sync, FreeSync 또는 가변 주사율 디스플레이를 수신 프레임에 동기화합니다(프레임 페이싱 대체). 켜기는 티어링 없이 부드럽게 표시하고, 가장 빠르게는 즉시 표시하지만 티어링이 생길 수 있습니다."]
+["Display phase lock", "디스플레이 위상 고정"]
+["Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter with no extra delay. Leave on unless display refresh timing is unstable.", "호환 PC에 디스플레이 주사 타이밍을 전달해 스캔아웃 직전에 프레임이 도착하도록 하여 추가 지연 없이 지연 시간과 끊김을 줄입니다. 디스플레이 주사 타이밍이 불안정한 경우가 아니면 켜 두세요."]

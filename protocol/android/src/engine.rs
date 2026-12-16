@@ -96,6 +96,60 @@ impl CaptureLatencyState {
     }
 }
 
+/// Serializes phase-lock report collection, dispatch, reset, and explicit VRR/ARR release so a
+/// concurrent flush can never transmit an obsolete report after `Report::RELEASE`. Locked before
+/// `ENGINE.session` when both are held (same lock order as `clipboard`).
+#[derive(Default)]
+struct PhaseLockState {
+    reports: PhaseLockReports,
+    reported: bool,
+}
+
+impl PhaseLockState {
+    fn reset(&mut self) {
+        self.reports.reset();
+    }
+
+    fn clear_all(&mut self) {
+        self.reports.reset();
+        self.reported = false;
+    }
+
+    fn flush_with(
+        &mut self,
+        now_ms: u64,
+        mut send_fn: impl FnMut(ClientMessage) -> bool,
+    ) -> bool {
+        let Some(report) = self.reports.take(now_ms) else {
+            return false;
+        };
+        if send_fn(ClientMessage::PhaseLockReport(report)) {
+            self.reported = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_with(
+        &mut self,
+        supported: bool,
+        mut send_fn: impl FnMut(ClientMessage) -> bool,
+    ) -> bool {
+        self.reports.reset();
+        if supported
+            && self.reported
+            && send_fn(ClientMessage::PhaseLockReport(
+                rubylight_protocol::phase_lock::Report::RELEASE,
+            ))
+        {
+            self.reported = false;
+            return true;
+        }
+        false
+    }
+}
+
 struct Engine {
     /// Held only for one short call (a query, a send, microphone). Stop takes the session out
     /// before tearing it down, so callbacks that query it while threads join cannot deadlock.
@@ -115,7 +169,7 @@ struct Engine {
     /// session and active id move together with stop's clear — never interleaved.
     publish: Mutex<()>,
     interrupt: Mutex<Interrupt>,
-    phase_lock: Mutex<PhaseLockReports>,
+    phase_lock: Mutex<PhaseLockState>,
     phase_lock_lead_us: AtomicI32,
     microphone: Mutex<Option<Microphone>>,
     microphone_state: AtomicI32,
@@ -155,7 +209,10 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| Engine {
     stop_generation: AtomicU64::new(0),
     publish: Mutex::new(()),
     interrupt: Mutex::new(Interrupt::default()),
-    phase_lock: Mutex::new(PhaseLockReports::default()),
+    phase_lock: Mutex::new(PhaseLockState {
+        reports: PhaseLockReports::default(),
+        reported: false,
+    }),
     phase_lock_lead_us: AtomicI32::new(i32::MIN),
     microphone: Mutex::new(None),
     microphone_state: AtomicI32::new(MIC_STATE_OFF),
@@ -290,7 +347,7 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
     // Captured after that stop: any stop from here on bumps the generation, and the
     // publish below refuses (and stops the just-started session) when it moved.
     let start_generation = ENGINE.stop_generation.load(Ordering::SeqCst);
-    *lock(&ENGINE.phase_lock) = PhaseLockReports::default();
+    lock(&ENGINE.phase_lock).clear_all();
     ENGINE.phase_lock_lead_us.store(i32::MIN, Ordering::SeqCst);
     *lock(&ENGINE.microphone) = None;
     ENGINE
@@ -569,21 +626,30 @@ pub fn report_frame_slack(slack_ns: i64, period_ns: i64) -> bool {
     if !ENGINE.phase_lock_supported.load(Ordering::SeqCst) {
         return false;
     }
-    let mut reports = lock(&ENGINE.phase_lock);
-    let ready = reports.push(slack_ns, period_ns, now_ms());
-    if ready {
-        ENGINE
-            .phase_lock_lead_us
-            .store(reports.lead_us(), Ordering::SeqCst);
+    let mut state = lock(&ENGINE.phase_lock);
+    let ready = state.reports.push(slack_ns, period_ns, now_ms());
+    let lead = state.reports.lead_us();
+    if ready || lead == i32::MIN {
+        ENGINE.phase_lock_lead_us.store(lead, Ordering::SeqCst);
     }
     ready
 }
 
+pub fn reset_phase_lock() {
+    lock(&ENGINE.phase_lock).reset();
+    ENGINE.phase_lock_lead_us.store(i32::MIN, Ordering::SeqCst);
+}
+
+pub fn release_phase_lock() {
+    let mut state = lock(&ENGINE.phase_lock);
+    ENGINE.phase_lock_lead_us.store(i32::MIN, Ordering::SeqCst);
+    let supported = ENGINE.phase_lock_supported.load(Ordering::SeqCst);
+    state.release_with(supported, send);
+}
+
 pub fn flush_phase_lock_report() {
-    let report = lock(&ENGINE.phase_lock).take(now_ms());
-    if let Some(report) = report {
-        send(ClientMessage::PhaseLockReport(report));
-    }
+    let mut state = lock(&ENGINE.phase_lock);
+    state.flush_with(now_ms(), send);
 }
 
 pub fn phase_lock_lead_us() -> i32 {

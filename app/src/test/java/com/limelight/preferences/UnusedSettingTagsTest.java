@@ -35,21 +35,26 @@ public class UnusedSettingTagsTest {
 
     @Test @Config(sdk = 30)
     public void frontBufferNamesTheSettingThatPreventsDirectDrawing() {
-        String key = PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING;
-        assertEquals("Not used without Render through Vulkan", reason(key));
-        prefs.edit().putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, true).commit();
-        assertNull(reason(key));
-        prefs.edit().putString("frame_pacing", "balanced").commit();
-        assertEquals("Not used without Lowest latency", reason(key));
-        prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
-        assertEquals("Not used with Variable refresh rate", reason(key));
-        prefs.edit().putString("video_format", "forcepyrowave")
-                .putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false).commit();
-        assertEquals("Not used with Variable refresh rate", reason(key));
-        prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, false).commit();
-        assertEquals("Not used without Lowest latency", reason(key));
-        prefs.edit().remove("frame_pacing").commit();
-        assertNull(reason(key));
+        com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = true;
+        try {
+            String key = PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING;
+            assertEquals("Not used without Render through Vulkan", reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, true).commit();
+            assertNull(reason(key));
+            prefs.edit().putString("frame_pacing", "balanced").commit();
+            assertEquals("Not used without Lowest latency", reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
+            assertEquals("Not used with Variable refresh rate", reason(key));
+            prefs.edit().putString("video_format", "forcepyrowave")
+                    .putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false).commit();
+            assertEquals("Not used with Variable refresh rate", reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, false).commit();
+            assertEquals("Not used without Lowest latency", reason(key));
+            prefs.edit().remove("frame_pacing").commit();
+            assertNull(reason(key));
+        } finally {
+            com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = null;
+        }
     }
 
     @Test
@@ -185,6 +190,32 @@ public class UnusedSettingTagsTest {
         prefs.edit().putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, true).commit();
         assertTrue(reason(key).startsWith("Not used with "));
         assertNotEquals("Not used with Frame Warp", reason(key));
+    }
+
+    @Test
+    @Config(sdk = 29)
+    public void phaseLockSaysWhyWhereUnusedAndDisablingItMarksFractionalVsync() {
+        String key = SettingRules.PHASE_LOCK;
+        screenAt(120f);
+        assertNull(reason(key));
+        prefs.edit().putString("upscaling_mode", "fsr1").commit();
+        assertTrue(reason(key).startsWith("Not used with "));
+        prefs.edit().putString("upscaling_mode", "off")
+                .putString("video_format", "forcepyrowave").commit();
+        assertEquals("Not used with PyroWave", reason(key));
+        prefs.edit().putString("video_format", "auto")
+                .putBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, true).commit();
+        assertEquals("Not used with Frame Warp", reason(key));
+        prefs.edit().putBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, false)
+                .putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, true).commit();
+        assertTrue(reason(key).startsWith("Not used with "));
+        prefs.edit().putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false)
+                .putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
+        if (SettingRules.vrrOn(RuntimeEnvironment.getApplication(), prefs)) {
+            assertEquals("Not used with Variable refresh rate", reason(key));
+        }
+        prefs.edit().clear().putBoolean(SettingRules.PHASE_LOCK, false).commit();
+        assertEquals("Not used without Display phase lock", reason(SettingRules.FRACTIONAL_VSYNC));
     }
 
     @Test

@@ -109,15 +109,22 @@ final class MediaCodecOverlayReport {
                 (r.vulkanOutputs > 0 ? ", Vulkan renderer " + r.vulkanOutputs + " outputs" : "") +
                 // Fractional V-Sync, or Smoothest and the FPS limit at a whole multiple (smoothDisplayNs).
                 (r.heldAnchorRefreshes > 1 ? ", each frame held " + r.heldAnchorRefreshes + " refreshes" : "") +
-                ", PC frame times " + onOff(r.hostFrameTimes) +
+                ", PC frame times " + describeHostFrameTimes(r) +
                 ", " + timedToScreen(r) +
                 ", ARR screen " + onOff(r.outputHasArrSupport) +
                 ", VRR " + onOff(r.prefs.vrr) +
                 ", vsync " + (refreshNs > 0 ? String.format(Locale.ROOT, "%.2f ms", refreshNs / 1e6) : "unknown");
     }
 
+    private static String describeHostFrameTimes(MediaCodecDecoderRenderer r) {
+        if (!r.hostFrameTimes) return "off";
+        String summary = r.hostFrameClock.summary();
+        return summary != null ? "on (" + summary + ")" : "on";
+    }
+
     private static String timedToScreen(MediaCodecDecoderRenderer r) {
-        String off = !r.hostPhaseLock ? "other PC" : r.phaseReports > 0 ? null :
+        String off = !r.prefs.phaseLock ? "off in settings" : !r.hostPhaseLock ? "other PC" :
+                r.vsyncPacer.adaptiveInUse() ? "adaptive screen" : r.phaseReports > 0 ? null :
                 r.telemetry.phaseLockOff != null ? r.telemetry.phaseLockOff :
                 r.vulkanOutputs > 0 ? "Vulkan" : r.balancedOnVsync > 0 ? "Balanced queue" : "no reports";
         return "timed to your screen " + (off == null ? "on" : "off (" + off + ")") + ", report batches " + r.phaseReports;

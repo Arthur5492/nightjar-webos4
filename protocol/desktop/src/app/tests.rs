@@ -705,3 +705,123 @@ fn join_running_target_resolves_without_loaded_apps_or_reported_running_game() {
     hosts.list[0].apps = Apps::Loaded(Arc::new(vec![listed.clone()]));
     assert_eq!(launch::join_running_target(&hosts.list[0], 77, Some("GAME-UUID")), listed);
 }
+
+#[test]
+fn dock_vrr_recovery_does_not_force_vrr_pacing_and_refresh_recomputes_plan_vrr() {
+    use std::sync::Arc;
+    use crate::stream::present::PacingMode;
+    use crate::stream::LaunchPlan;
+
+    let settings = config::Settings {
+        vrr: true,
+        vsync: true,
+        steamos_dock_vrr_recovery: true,
+        ..config::Settings::default()
+    };
+
+    // Finding #4: opt-in dock VRR recovery may initiate preflight when connector reports no VRR,
+    // but post-preflight overlay warnings and final pacing gate strictly on `tearing_supported`.
+    let (for_recovery, for_launch) = App::vrr_launch_flags(false, false, &settings, false, true);
+    assert_eq!(for_recovery, cfg!(target_os = "linux"));
+    assert!(!for_launch, "negative connector capability must not activate VRR overlay warning");
+    assert_eq!(App::vrr_launch_flags(false, false, &settings, true, true), (true, true));
+    assert_eq!(App::vrr_launch_flags(true, false, &settings, true, true), (false, false));
+    assert_eq!(App::vrr_launch_flags(false, true, &settings, true, true), (false, false));
+
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>PC</hostname><uniqueid>uid</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state></root>"#;
+    let (pacing, vrr) = stream::present::pacing_for(&settings, true, false);
+    let mut plan = LaunchPlan {
+        host_id: 1,
+        record: Default::default(),
+        host_name: "PC".into(),
+        info: nightjar_core::http::ServerInfo::parse(xml, 47989).expect("valid xml"),
+        native: None,
+        listed: true,
+        app: nightjar_core::http::App {
+            name: "Game".into(),
+            id: 1,
+            hdr_supported: false,
+            uuid: String::new(),
+            host_index: None,
+            art_version: String::new(),
+            control: nightjar_core::http::AppControl::None,
+            monitor_resume: false,
+        },
+        resume: false,
+        negotiated_packet_size: 0,
+        join: false,
+        small_stream_input_only: false,
+        mic_only: false,
+        settings,
+        identity: Arc::new(ClientIdentity::generate().expect("identity")),
+        display: Display {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 120.0,
+            refresh_reported: true,
+        },
+        hardware: Hardware::None,
+        device: Default::default(),
+        dmabuf: false,
+        kms_planes: false,
+        metal_renderer: false,
+        gpu_renderer: false,
+        gpu_decoder: None,
+        packed_modes: 0,
+        color_decodable: (0, String::new()),
+        base_decodable: stream::color_probe::Base::software(),
+        pacing,
+        vrr,
+        gamepad_mask: 0,
+        playstation_mask: 0,
+        prepared_controllers: String::new(),
+        controllers_from: Default::default(),
+        microphone_muted: false,
+        bitrate_limit_kbps: 0,
+        network: Default::default(),
+        pace: None,
+        host_link_mbps: 0,
+        recovery: None,
+        video_shown: false,
+        confirm_replace: false,
+        display_luminance: None,
+        hdr_calibration: None,
+        color_lut_store: Default::default(),
+        lut_assets_dir: std::path::PathBuf::new(),
+        display_id: String::new(),
+        display_name: String::new(),
+        bitrate_before_manual: None,
+        resume_bitrate_kbps: None,
+        resume_quality: None,
+    };
+    assert!(plan.vrr);
+    assert_eq!(plan.pacing, PacingMode::HostTimes);
+
+    // Finding #5: moving to a fixed-refresh monitor before ConfirmReplace or reconnect clears
+    // stale VRR and falls back to the user's non-VRR pacing even with dock recovery enabled.
+    App::apply_plan_vrr_pacing(&mut plan, false);
+    assert!(!plan.vrr);
+    assert_eq!(plan.pacing, PacingMode::Vsync);
+
+    // Respects V-Sync off when falling back from VRR.
+    plan.settings.vsync = false;
+    App::apply_plan_vrr_pacing(&mut plan, false);
+    assert!(!plan.vrr);
+    assert_eq!(plan.pacing, PacingMode::Immediate);
+
+    // Moving back to a VRR-capable monitor restores VRR and HostTimes pacing.
+    App::apply_plan_vrr_pacing(&mut plan, true);
+    assert!(plan.vrr);
+    assert_eq!(plan.pacing, PacingMode::HostTimes);
+
+    // Cached SteamOS overlay warning clears when a refreshed plan drops VRR (e.g. moved from
+    // VRR monitor to fixed-refresh monitor before ConfirmReplace or reconnect) and re-checks
+    // once VRR becomes active again.
+    let mut overlay_note = None;
+    assert!(App::sync_vrr_overlay_note(&mut overlay_note, true, |_| Some("overlay off".into())));
+    assert_eq!(overlay_note.as_deref(), Some("overlay off"));
+    assert!(!App::sync_vrr_overlay_note(&mut overlay_note, false, |_| Some("should not fire".into())));
+    assert_eq!(overlay_note, None);
+    assert!(App::sync_vrr_overlay_note(&mut overlay_note, true, |_| Some("overlay off again".into())));
+    assert_eq!(overlay_note.as_deref(), Some("overlay off again"));
+}

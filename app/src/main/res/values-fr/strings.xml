@@ -747,4 +747,6 @@
     <string name="title_vulkan_front_buffer">Tampon frontal Vulkan</string>
     <string name="summary_vulkan_front_buffer">En mode « Latence minimale », PyroWave ou « Rendu via Vulkan » dessinent directement dans l’image affichée. Désactivez cette option en cas de déchirement ou si vous utilisez une surcouche de génération d’images.</string>
     <string name="vulkan_front_buffer_unavailable">Tampon frontal indisponible pour ce flux. Vulkan utilise l’affichage standard.</string>
+    <string name="title_phase_lock">Verrouillage de phase d\'affichage</string>
+    <string name="summary_phase_lock">Communique le rythme de rafraîchissement de l\'écran à un PC compatible pour livrer les images juste avant le balayage, réduisant la latence et les saccades sans délai supplémentaire. Laissez activé sauf si le rafraîchissement de l\'écran est instable.</string>
 </resources>

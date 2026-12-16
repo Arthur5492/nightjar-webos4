@@ -605,6 +605,14 @@ public class MoonBridge implements MoonBridgeConstants {
         if (NightjarJni.isAvailable()) NightjarJni.flushPhaseLockReport();
     }
 
+    public static void resetPhaseLock() {
+        if (NightjarJni.isAvailable()) NightjarJni.resetPhaseLock();
+    }
+
+    public static void releasePhaseLock() {
+        if (NightjarJni.isAvailable()) NightjarJni.releasePhaseLock();
+    }
+
     // The video socket's receive buffer in bytes: asked in the top 32 bits, what the system granted in
     // the bottom. -1 when unknown.
     public static long getVideoReceiveBufferInfo() {

@@ -294,6 +294,7 @@ settings_fields!(
     bool vrr_tear_free,
     bool vsync,
     bool fractional_vsync,
+    bool phase_lock,
     bool overlay,
     bool compact_overlay_device_info,
     bool mouse_nav_buttons,

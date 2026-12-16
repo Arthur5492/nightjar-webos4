@@ -146,6 +146,15 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetAdaptiveRefresh(J
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetStreamFrameRateMilliHz(JNIEnv*, jclass, jlong handle,
+                                                                                      jint fpsMilliHz) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (renderer) {
+        renderer->setStreamFrameRateMilliHz(fpsMilliHz);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetVsyncOffset(JNIEnv*, jclass, jlong handle,
                                                                           jlong offsetNs) {
     VulkanRenderer* renderer = fromHandle(handle);

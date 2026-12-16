@@ -166,19 +166,7 @@ final class GameStreamUiSetup {
         game.streamRecovery.restoreSessionBitrate();
         game.requestedFrameRate = game.prefConfig.fps;
         Display streamDisplay = game.videoOutput.getVideoDisplay();
-        game.panelMaxRefreshRate = DisplayFrameRatePolicy.maxRefreshRate(
-                streamDisplay, game.prefConfig.width, game.prefConfig.height);
-        boolean arrSupportedAtStart = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
-                streamDisplay.hasArrSupport();
-        game.useArr = DisplayFrameRatePolicy.useAdaptiveRefreshRate(
-                Build.VERSION.SDK_INT, game.prefConfig.vrr, arrSupportedAtStart);
-        game.vrrRefreshRate = DisplayFrameRatePolicy.vrrRefreshRate(game.prefConfig.vrr, game.useArr,
-                game.requestedFrameRate, game.panelMaxRefreshRate,
-                DisplayFrameRatePolicy.maxRefreshRate(streamDisplay), game.prefConfig.unlockFps);
-        if (game.prefConfig.vrr) {
-            game.prefConfig.fps = DisplayFrameRatePolicy.streamFrameRate(game.vrrRefreshRate);
-            game.prefConfig.launchRefreshRateX100 = Math.max(100, Math.min(100000, Math.round(game.vrrRefreshRate * 100)));
-        }
+        game.videoOutput.updateDisplayRefreshConfig(streamDisplay);
         RedactedLog.addSecret(game.getIntent().getStringExtra(Game.EXTRA_PC_NAME));
         RedactedLog.addSecret(game.getIntent().getStringExtra(Game.EXTRA_HOST));
         LimeLog.info(LaunchSource.describe(game.getIntent()));

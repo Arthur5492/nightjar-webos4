@@ -55,12 +55,28 @@ impl Streaming {
     /// Turns a VRR stream to the pacing it would have without VRR once the display check finds the
     /// display scanning at its own rate (`present::VrrPacing`), and gives the renderer the sync
     /// interval the pacing and `NIGHTJAR_VRR_SYNC` ask for.
-    pub(super) fn sync_vrr(&mut self, renderer: *mut SDL_Renderer) {
+    pub(super) fn sync_vrr(&mut self, renderer: *mut SDL_Renderer, refresh_output: bool) {
         let before = self.pacer.mode;
         let display_vrr = self.vrr.display_vrr();
         let now = session::now_us();
-        // Fractional V-Sync follows the display's refresh and the stream's rate as they change.
-        let held = self.vrr.held(self.pacer.mode);
+        let probe = self.race_probe.as_ref();
+        if let Some(probe) = probe { Self::distrust_scan_line(&mut self.vrr, probe); }
+        #[cfg(target_os = "linux")]
+        let kms_verdict = self
+            .kms
+            .as_ref()
+            .and_then(kms_scanout::Scanout::vrr_engaged)
+            .map(|kms_vrr| present::kms_vrr_verdict(self.vrr.probe_tears(self.pacer.mode), kms_vrr));
+        #[cfg(not(target_os = "linux"))]
+        let kms_verdict: Option<scanline::Verdict> = None;
+        let verdict = kms_verdict.as_ref().or_else(|| probe.map(race_probe::RaceProbe::verdict));
+        let interval = self.vrr.step(&mut self.pacer.mode, verdict, now);
+        #[cfg(target_os = "linux")]
+        if let Some(kms) = self.kms.as_mut().filter(|kms| kms.engaged()) {
+            kms.set_tearing(self.pacer.mode != PacingMode::Vsync);
+        }
+        // Use the effective mode on the very first frame after a VRR verdict.
+        let held = self.vrr.held(before);
         let refreshes = self.vsync_refreshes();
         // The turns are on a new grid, and a display mode may restart its refresh count: the old
         // grid's aim and lateness say nothing about them. A stream at one rate keeps its turns.
@@ -71,30 +87,27 @@ impl Streaming {
             self.held_clock = phase::HeldClock::default();
         }
         self.vrr.set_refreshes(refreshes);
-        let probe = self.race_probe.as_ref();
         // Once per hold: a swap chain whose statistics failed tries the hold again every few seconds.
         if self.vrr.held(self.pacer.mode) != held && self.vrr.refreshes > 1
             && std::mem::replace(&mut self.held_logged, self.vrr.refreshes) != self.vrr.refreshes {
             eprintln!("nightjar: pacing: fractional V-Sync, each picture shown for {} refreshes", self.vrr.refreshes);
         }
-        if let Some(probe) = probe { Self::distrust_scan_line(&mut self.vrr, probe); }
-        let interval = self.vrr.step(&mut self.pacer.mode, probe.map(race_probe::RaceProbe::verdict), now);
         self.pacer.set_held_refreshes(self.vrr.held(self.pacer.mode));
         // MAILBOX for VRR on Wayland only while the display refreshes on present; a fixed refresh
         // one tears like any stream without V-Sync (`prefers_immediate`). SDL picks the mode
         // again when it is given a sync interval, the current one if it did not change.
         #[cfg(target_os = "linux")]
-        let interval = if self.vrr.display_vrr() != display_vrr {
+        if self.vrr.display_vrr() != display_vrr || refresh_output {
             let wayland = crate::sdl::video_driver() == "wayland";
             crate::sdl::prefer_immediate(renderer, present::prefers_immediate(self.vrr.display_vrr(), wayland, crate::handheld::gamescope()));
-            interval.or(Some(self.vrr.interval))
-        } else { interval };
+        }
         #[cfg(target_os = "linux")]
-        let interval = interval.map(|interval| self.gamescope_interval(renderer, interval));
+        let interval = self.vrr.renderer_interval(interval, display_vrr, refresh_output)
+            .map(|interval| self.gamescope_interval(renderer, interval));
         #[cfg(not(target_os = "linux"))]
-        let _ = display_vrr;
+        let _ = (display_vrr, refresh_output);
         if self.pacer.mode != before {
-            let line = probe.map_or(String::new(), race_probe::RaceProbe::line);
+            let line = kms_verdict.map_or_else(|| self.race_probe.as_ref().map_or(String::new(), race_probe::RaceProbe::line), |v| v.line());
             if self.vrr.fell_back {
                 eprintln!("nightjar: pacing: {}, this display does not refresh on present (display check: {line})", self.pacer.mode.label());
             } else {
@@ -446,7 +459,7 @@ impl Streaming {
         // The display probe reads the scan line around the present (nothing without a VRR check or
         // VRR sync on the scan).
         if let (Some(topic), true, true) = (display_probe(&self.vrr), probe, self.race_probe.is_none()) {
-            self.race_probe = Some(race_probe::RaceProbe::begin(renderer, self.pacer.mode != PacingMode::Vsync, f64::from(self.facts.fps), topic));
+            self.race_probe = Some(race_probe::RaceProbe::begin(renderer, self.vrr.probe_tears(self.pacer.mode), f64::from(self.facts.fps), topic));
         }
         // Keys, clicks and controllers leave from their own threads while V-Sync holds the present,
         // and while a VRR present waits for the picture's drawing and the scan under way: nearly
@@ -580,7 +593,11 @@ impl Streaming {
                 self.needs_redraw = true;
             }
         }
-        self.sync_vrr(renderer);
+        self.sync_vrr(renderer, false);
+        if !self.phase_lock_enabled() {
+            self.phase.reset();
+            self.maybe_release_phase_lock();
+        }
         self.sync_keeper();
         if self.pacer.host_grid() { self.sync_host_grid(renderer); }
         let now = session::now_us();
@@ -667,43 +684,63 @@ impl Streaming {
         let kms_was_engaged = self.kms_engaged();
         let mut upload_failed: Option<present::Pending> = None;
         if let Some(p) = &mut picture {
-            if self.facts.phase_lock && self.pacer.mode == PacingMode::Vsync && self.focused && !self.menu_visible {
-                // With no refreshes to spare a picture has to make the desktop's deadline, which comes before the refresh.
-                let refresh_hz = self.plan.display.refresh_hz;
-                let skipping = self.no_wait_present && !self.skipped.waits() && self.pacer.skips_instead_of_waiting(refresh_hz);
-                let exclusive = exclusive_fullscreen(renderer);
-                let room_us = if self.pacer.host_grid() { present::HOST_GRID_LATCH_ROOM_US } else { 0 };
-                let held = self.vrr.held(self.pacer.mode);
-                let refresh_us = (1e6 / f64::from(refresh_hz.max(1.0))) as u64;
-                // A hold longer than a report's period (20 fps held 3 refreshes of 60 Hz) reports
-                // over a refresh instead.
-                let mut report_held = if self.held_report_refresh { 1 } else { nightjar_policy::vsync::report_refreshes(held, refresh_us * 1000) };
-                // Elsewhere a held stream's grid is the clocked one (`phase::HeldClock`); until its
-                // clock knows a picture's time nothing is held, and the report counts refreshes.
-                let clocked = if !cfg!(windows) && report_held > 1 { self.held_clock.timing(begin, report_held, refresh_us) } else { None };
-                let unclocked = !cfg!(windows) && held > 1 && clocked.is_none();
-                if unclocked { report_held = 1; }
-                let timing = clocked.or_else(|| self.display_timing(renderer, begin, refresh_hz, report_held, true));
-                // Fractional V-Sync: the lock aims at the hold's own target, the present lead
-                // (`phase::held_present_lead_us`, the guard `held_guard_us` into the refresh), not at
-                // the deadline the turn must make: aimed at the deadline, the host delivered the
-                // picture after the refresh that opens its turn, so the hold never waited and its
-                // present raced the refresh.
-                let aim_us = if held > 1 && !unclocked {
-                    phase::held_present_lead_us(refresh_us, self.held_guard_us) as i64
-                } else {
-                    present::phase_lock_aim_us(skipping, exclusive, self.present_deadline_us, refresh_hz) + room_us
-                };
-                let timing = phase::aimed(timing, aim_us);
-                let steady_windows = if skipping { self.phase_steady_windows } else { 0 };
-                if let Some(report) = self.phase.sample(p.decoded.ready_us, begin, timing, steady_windows) {
-                    if self.timing_csv.is_some() {
-                        eprintln!("nightjar: phase report: lead {} us, spread {} us, period {} us, aim {aim_us} us, held {held}",
-                            report.lead_ns / 1000, report.spread_ns / 1000, report.period_ns / 1000);
+            if self.phase_lock_enabled() && self.focused && !self.menu_visible {
+                if !p.phase_sampled {
+                    p.phase_sampled = true;
+                    // With no refreshes to spare a picture has to make the desktop's deadline, which comes before the refresh.
+                    let refresh_hz = self.active_refresh_hz();
+                    let skipping = self.no_wait_present && !self.skipped.waits() && self.pacer.skips_instead_of_waiting(refresh_hz);
+                    let exclusive = exclusive_fullscreen(renderer);
+                    let room_us = if self.pacer.host_grid() { present::HOST_GRID_LATCH_ROOM_US } else { 0 };
+                    let held = self.vrr.held(self.pacer.mode);
+                    let fallback_refresh_ns = (1e9 / f64::from(refresh_hz.max(1.0))).round() as i64;
+                    #[cfg(target_os = "linux")]
+                    let refresh_ns = if self.kms_engaged() {
+                        fallback_refresh_ns
+                    } else {
+                        self.glass.refresh_ns(refresh_hz).unwrap_or(fallback_refresh_ns)
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let refresh_ns = fallback_refresh_ns;
+                    let refresh_us = ((refresh_ns + 500) / 1000).max(1) as u64;
+                    // A hold longer than a report's period (20 fps held 3 refreshes of 60 Hz) reports
+                    // over a refresh instead.
+                    let mut report_held = if self.held_report_refresh { 1 } else { nightjar_policy::vsync::report_refreshes(held, refresh_ns.max(1) as u64) };
+                    // Elsewhere a held stream's grid is the clocked one (`phase::HeldClock`); separate
+                    // whether a valid physical hold anchor exists from whether `held` fits inside a
+                    // single wire phase report (`report_held`).
+                    let has_hold_anchor = cfg!(windows) || (held > 1 && self.held_clock.has_anchor(begin, held, refresh_ns));
+                    let clocked = if !cfg!(windows) && report_held > 1 { self.held_clock.timing_ns(begin, report_held, refresh_ns) } else { None };
+                    if !cfg!(windows) && held > 1 && clocked.is_none() { report_held = 1; }
+                    let timing = clocked.or_else(|| self.display_timing(renderer, begin, refresh_hz, report_held, true));
+                    // Fractional V-Sync: the lock aims at the hold's own target, the present lead
+                    // (`phase::held_present_lead_us`, the guard `held_guard_us` into the refresh), not at
+                    // the deadline the turn must make: aimed at the deadline, the host delivered the
+                    // picture after the refresh that opens its turn, so the hold never waited and its
+                    // present raced the refresh.
+                    let aim_us = if held > 1 && has_hold_anchor {
+                        phase::held_present_lead_us(refresh_us, self.held_guard_us) as i64
+                    } else {
+                        present::phase_lock_aim_us(skipping, exclusive, self.present_deadline_us, refresh_hz) + room_us
+                    };
+                    let timing = phase::aimed(timing, aim_us);
+                    // Steady-report suppression requires a miss signal (`MissWatch` -> `phase.missed()`)
+                    // so real refresh misses break through immediately; only Windows has `MissWatch`.
+                    let steady_windows = if cfg!(windows) && skipping { self.phase_steady_windows } else { 0 };
+                    if let Some(report) = self.phase.sample(p.decoded.ready_us, begin, timing, steady_windows) {
+                        if self.timing_csv.is_some() {
+                            eprintln!("nightjar: phase report: lead {} us, spread {} us, period {} us, aim {aim_us} us, held {held}",
+                                report.lead_ns / 1000, report.spread_ns / 1000, report.period_ns / 1000);
+                        }
+                        if self.session.send(ClientMessage::PhaseLockReport(report)).is_ok() {
+                            self.phase_reported = true;
+                        }
                     }
-                    let _ = self.session.send(ClientMessage::PhaseLockReport(report));
                 }
-            } else { self.phase.reset(); }
+            } else {
+                self.phase.reset();
+                self.maybe_release_phase_lock();
+            }
             // Only a picture on the screen counts as the stream's video (`has_picture`, the
             // no-video watchdog, `video_started`). A refused `skipped_picture` was already
             // uploaded into `self.texture` / `direct_planes` / `held`, so retrying it must not
@@ -749,6 +786,7 @@ impl Streaming {
                     hold_us: p.hold_us,
                     late: p.late,
                     uploaded: false,
+                    phase_sampled: p.phase_sampled,
                 });
             }
         }
@@ -795,6 +833,12 @@ impl Streaming {
         };
         #[cfg(not(target_os = "linux"))]
         let (glass_row, to_glass) = (crate::timing_csv::Glass::default(), false);
+        // The first prepare may have committed a different display mode. Apply its
+        // VRR verdict before the first hold and flip. Later frames already did so above.
+        #[cfg(target_os = "linux")]
+        if !kms_was_engaged && self.kms_engaged() {
+            self.scanout_changed(renderer, false);
+        }
         // Fractional V-Sync holds the picture before Frame Warp's shift, so the shift is as fresh as
         // without the hold. Without Frame Warp it holds after the draw (`render_flip`, `kms_flip`),
         // whose time then stays out of the hold's margin.
@@ -806,9 +850,10 @@ impl Streaming {
         let draw_begin_us = session::now_us();
         // Frame Warp's shift for the picture, predicted forward to mid-scanout (half a refresh,
         // capped at 8 ms) so right-stick and gyro turns align with photons on screen.
+        let refresh_hz = self.active_refresh_hz();
         if let Some(warp) = self.frame_warp.as_mut() {
             if let Some(p) = &picture { warp.picture(p.decoded.number, p.decoded.ready_us); }
-            warp.set_refresh_hz(self.plan.display.refresh_hz);
+            warp.set_refresh_hz(refresh_hz);
             self.texture.warp = warp.draw();
         }
         if self.kms_engaged() != kms_was_engaged {
@@ -826,6 +871,12 @@ impl Streaming {
                 (flipped, true)
             }
             None => {
+                // A failed prepare, or a failed flip even on the first frame, hands
+                // presentation back to SDL. Reapply the interval to its swap chain.
+                #[cfg(target_os = "linux")]
+                if kms_was_engaged || scanned_out {
+                    self.scanout_changed(renderer, true);
+                }
                 if scanned_out && let Some(p) = picture.as_mut() {
                     if !p.decoded.picture.is_taken() && self.texture.upload_take(renderer, &mut p.decoded) {
                         p.uploaded = true;
@@ -990,6 +1041,17 @@ impl Streaming {
         true
     }
 
+    #[cfg(target_os = "linux")]
+    fn scanout_changed(&mut self, renderer: *mut SDL_Renderer, returning_to_sdl: bool) {
+        self.kms_last_flip_us = None;
+        self.race_probe = None;
+        self.phase.reset();
+        (self.held_anchor, self.held_clock, self.held_stats) = Default::default();
+        self.pacer.set_min_interval_us(self.active_display().refresh_interval_us().unwrap_or(0));
+        self.sync_vrr(renderer, returning_to_sdl);
+        self.maybe_release_phase_lock();
+    }
+
     /// Shows the readied picture on its display plane, the overlay drawn into its own plane above
     /// it, in one commit; None while the planes do not show the stream, or when they just gave up
     /// (then the renderer draws this frame).
@@ -1037,7 +1099,33 @@ impl Streaming {
     fn kms_flip(&mut self, _window: *mut SDL_Window, _draw_overlay: &mut impl FnMut(&mut Self, *mut SDL_Renderer), _picture: bool) -> Option<Flipped> {
         None
     }
+
+    pub(super) fn phase_lock_enabled(&self) -> bool {
+        phase_lock_active(self.facts.phase_lock, self.settings.phase_lock, self.pacer.mode)
+    }
+
+    /// Sends a reliable Phase Lock release sentinel once a stream that previously reported fixed-
+    /// refresh timing leaves V-Sync pacing (e.g. VRR becomes active) or disables Phase Lock, even
+    /// while no new picture is arriving. Preserves `phase_reported` if enqueue fails so a later
+    /// tick retries.
+    fn maybe_release_phase_lock(&mut self) {
+        if !self.phase_lock_enabled()
+            && self.phase_reported
+            && self
+                .session
+                .send(ClientMessage::PhaseLockReport(
+                    rubylight_protocol::phase_lock::Report::RELEASE,
+                ))
+                .is_ok()
+        {
+            self.phase_reported = false;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn phase_lock_active(host_supported: bool, setting_enabled: bool, mode: PacingMode) -> bool {
+    host_supported && setting_enabled && mode == PacingMode::Vsync
+}

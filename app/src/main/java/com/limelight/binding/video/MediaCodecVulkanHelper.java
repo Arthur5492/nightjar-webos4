@@ -486,6 +486,10 @@ final class MediaCodecVulkanHelper {
                     (vulkanPresentReports ? "supported for queued frames" : "unavailable"));
             renderer.setVsyncOffset(r.outputDisplay.getAppVsyncOffsetNanos());
             renderer.setAdaptiveRefresh(r.vsyncPacer.holdsNothingForVrr());
+            if (r.streamFrameRateMilliHz >= FramePacingPolicy.MIN_FPS_MILLI_HZ
+                    && r.streamFrameRateMilliHz <= FramePacingPolicy.MAX_FPS_MILLI_HZ) {
+                renderer.setStreamFrameRateMilliHz(r.streamFrameRateMilliHz);
+            }
             // A 10-bit stream starts in HDR10 before the PC's HDR report arrives, as the decoder is
             // configured (assumesHdr), so the report doesn't recreate the swapchain a second in.
             if (r.currentHdrMode != null ? r.currentHdrMode : r.codecSelector.assumesHdr()) {

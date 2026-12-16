@@ -337,6 +337,7 @@ impl Streaming {
             #[cfg(target_os = "linux")]
             phase_first_miss_us: None,
             phase: phase::Phase::default(),
+            phase_reported: false,
             race_probe: None,
             // The sync interval as `App::begin_stream` set it.
             vrr: vrr_pacing,
@@ -818,6 +819,7 @@ mod pipeline_finish_cleanup_tests {
             hold_us: 0,
             late: false,
             uploaded: false,
+            phase_sampled: false,
         });
 
         clear_shared_pictures(&shared);

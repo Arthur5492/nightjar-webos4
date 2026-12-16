@@ -802,4 +802,6 @@
     <string name="title_vulkan_front_buffer">Vulkan front buffer</string>
     <string name="summary_vulkan_front_buffer">In Lowest latency, PyroWave or Render through Vulkan can draw straight into the displayed image. Turn this off if you see tearing or use a frame-generation overlay.</string>
     <string name="vulkan_front_buffer_unavailable">Front buffer unavailable for this stream. Using standard Vulkan presentation.</string>
+    <string name="title_phase_lock">Display phase lock</string>
+    <string name="summary_phase_lock">Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter with no extra delay. Leave on unless display refresh timing is unstable.</string>
 </resources>

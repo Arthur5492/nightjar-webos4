@@ -2,6 +2,17 @@
 
 use super::*;
 
+#[test]
+fn vrr_only_falls_back_for_a_window_that_can_actually_be_windowed() {
+    use crate::{config::WindowMode, platform_hooks::PlatformHooks};
+
+    let desktop = PlatformHooks::default();
+    assert!(desktop.windowed_stream(WindowMode::Windowed));
+    assert!(!desktop.windowed_stream(WindowMode::Borderless));
+    let fullscreen = PlatformHooks { fills_screen: || true, ..desktop };
+    assert!(!fullscreen.windowed_stream(WindowMode::Windowed));
+}
+
 /// The profile notice's line sits beside its button's middle, not at the button's top.
 #[test]
 fn the_profile_notice_lines_up_with_its_button() {
@@ -42,9 +53,10 @@ fn the_section_key_table_is_what_the_page_draws() {
         // Only where a saved PC offers more than stock packets; the fixture PC has no serverinfo.
         "jumbo_frames" => false,
         "frame_pacing" => !vrr,
-        // Separate V-Sync and Fractional V-Sync switches, always shown with status notes where unused.
+        // Separate V-Sync, Fractional V-Sync, and Display phase lock switches, always shown with status notes where unused.
         "vsync" => true,
         "fractional_vsync" => true,
+        "phase_lock" => true,
         "renderer" | "display_output" | "steamos_dock_vrr_recovery" => cfg!(target_os = "linux"),
         "swap_macos_modifiers" => cfg!(any(target_os = "macos", target_os = "ios")),
         "graphics_card" => graphics_card_here(),
@@ -134,10 +146,25 @@ fn the_vrr_rows_follow_their_own_gates() {
     }
     let f = display(Settings { vrr: false, frame_pacing: crate::config::FramePacing::Balanced, ..Settings::default() }, true);
     assert!(shows(&f, pacing) && shows(&f, vsync), "a pacing that waits keeps V-Sync on, its cadence still a choice: {:?}", f.drawn);
-    if cfg!(windows) {
-        let f = display(Settings { vrr: true, frame_pacing: crate::config::FramePacing::Latency, ..Settings::default() }, false);
-        assert!(!shows(&f, vrr_row) && shows(&f, pacing) && shows(&f, vsync), "{:?}", f.drawn);
-    }
+    let f = display(Settings { vrr: true, frame_pacing: crate::config::FramePacing::Latency, ..Settings::default() }, false);
+    assert!(!shows(&f, vrr_row) && shows(&f, pacing) && shows(&f, vsync), "{:?}", f.drawn);
+    // On Linux with opt-in dock VRR recovery and a non-VRR display (`tearing_supported = false`),
+    // the VRR toggle remains offered so the user can configure preflight recovery, while Frame
+    // pacing stays visible and V-Sync / Fractional V-Sync / Display phase lock are NOT falsely
+    // marked unused with VRR.
+    let dock_recovery = display(
+        Settings {
+            vrr: true,
+            steamos_dock_vrr_recovery: true,
+            frame_pacing: crate::config::FramePacing::Balanced,
+            vsync: true,
+            ..Settings::default()
+        },
+        false,
+    );
+    assert_eq!(shows(&dock_recovery, vrr_row), cfg!(target_os = "linux"), "{:?}", dock_recovery.drawn);
+    assert!(shows(&dock_recovery, pacing) && shows(&dock_recovery, vsync), "{:?}", dock_recovery.drawn);
+    assert!(!shows(&dock_recovery, "Not used with Variable refresh rate"), "{:?}", dock_recovery.drawn);
     // Windowed VRR falls back to V-Sync, so Variable refresh rate notes the fallback and V-Sync
     // does not falsely claim it is unused with Variable refresh rate.
     let windowed = display(

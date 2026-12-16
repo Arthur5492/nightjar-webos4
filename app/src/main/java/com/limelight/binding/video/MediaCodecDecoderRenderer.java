@@ -604,7 +604,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
         hostFrameTimes = prefs.vrr;
         boolean trackContentRate = prefs.contentRateFrameRate && hostAnnouncesClockSync();
         session.trackContentRate = trackContentRate;
-        hostPhaseLock = MoonBridge.hostSupportsControlMessage(MoonBridge.CONTROL_MESSAGE_PHASE_LOCK);
+        hostPhaseLock = prefs.phaseLock
+                && MoonBridge.hostSupportsControlMessage(MoonBridge.CONTROL_MESSAGE_PHASE_LOCK);
         refreshSlotsEnabled = MediaCodecHelper.debugSwitch("refresh_slots", true);
         boolean adaptive;
         synchronized (vsyncMonitor) {

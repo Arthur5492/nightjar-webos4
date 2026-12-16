@@ -111,6 +111,9 @@ pub struct Settings {
     /// refreshes (`nightjar_policy::vsync::refreshes_per_frame`). The client holds each picture until
     /// the refresh that opens its turn and keeps the swap chain's sync interval at 1.
     pub fractional_vsync: bool,
+    /// Display phase lock (Android's `checkbox_phase_lock`): send display-latch timing reports
+    /// (`0x5530`) to compatible hosts so captures land right before scanout.
+    pub phase_lock: bool,
     /// The performance overlay is on (Android's `checkbox_enable_perf_overlay`), showing
     /// `overlay_mode` in the `overlay_position` corner. The stream menu and its shortcut change
     /// these and keep them.

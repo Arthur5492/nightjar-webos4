@@ -18,6 +18,7 @@ import com.limelight.binding.video.VideoRendererChoice;
  */
 final class SettingRules {
     static final String FRACTIONAL_VSYNC = PreferenceConfiguration.FRACTIONAL_VSYNC_PREF_STRING;
+    static final String PHASE_LOCK = PreferenceConfiguration.PHASE_LOCK_PREF_STRING;
     static final String FRAME_PACING = PreferenceConfiguration.FRAME_PACING_PREF_STRING;
     static final String ADAPTIVE_QUALITY = "adaptive_quality_mode";
     static final String ADAPTIVE_QUALITY_MIN_RESOLUTION = "adaptive_quality_min_resolution";
@@ -58,7 +59,7 @@ final class SettingRules {
     /** The switches whose summary says why they do nothing ({@link #unusedReason}); they have no other summary. */
     static final java.util.Set<String> TAGGED_SWITCHES = new java.util.HashSet<>(java.util.Arrays.asList(
             PreferenceConfiguration.THERMAL_PROTECTION_PREF_STRING,
-            "checkbox_onscreen_own_player", "checkbox_audio_passthrough", FRACTIONAL_VSYNC,
+            "checkbox_onscreen_own_player", "checkbox_audio_passthrough", FRACTIONAL_VSYNC, PHASE_LOCK,
             PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING));
 
     /**
@@ -116,7 +117,20 @@ final class SettingRules {
                     return context.getString(R.string.tag_unused_with, StreamSettings.entryFor(context,
                             R.array.frame_pacing_choice_names, R.array.frame_pacing_choice_values, FramePacingChoice.read(prefs)));
                 }
+                if (!prefs.getBoolean(PHASE_LOCK, PreferenceConfiguration.DEFAULT_PHASE_LOCK)) {
+                    return context.getString(R.string.tag_unused_without, context.getString(R.string.title_phase_lock));
+                }
                 return fractionalVsyncRefreshReason(context, prefs);
+            case PHASE_LOCK: {
+                if (vrrOn(context, prefs)) return unusedWith(context, R.string.title_vrr);
+                int phaseVulkan = vulkanPathTitle(prefs);
+                if (phaseVulkan != 0) return unusedWith(context, phaseVulkan);
+                if (pyroWaveChosen(prefs)) return context.getString(R.string.tag_unused_with, PYROWAVE);
+                if (!"off".equals(prefs.getString("upscaling_mode", "off"))) {
+                    return unusedWith(context, R.string.title_upscaling);
+                }
+                return null;
+            }
             default:
                 return null;
         }

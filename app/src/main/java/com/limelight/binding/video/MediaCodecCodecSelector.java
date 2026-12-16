@@ -77,8 +77,7 @@ final class MediaCodecCodecSelector {
         r.activity = activity;
         r.prefs = prefs;
         r.frameLatencyStats.setDisplayQueueWatch(r.framePresenter.displayQueue);
-        r.outputHasArrSupport = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
-                outputDisplay.hasArrSupport();
+        r.outputHasArrSupport = DisplayFrameRatePolicy.arrDisplay(outputDisplay);
         r.crashListener = crashListener;
         r.consecutiveCrashCount = consecutiveCrashCount;
         r.glRenderer = glRenderer;

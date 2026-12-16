@@ -14,6 +14,7 @@ pub(super) fn draw_video_sections(
     let wayland = ctx.wayland;
     let open = ctx.open;
     let vrr_offered = ctx.vrr_offered;
+    let vrr_capable = ctx.vrr_capable;
     let mobile_shown = ctx.mobile_shown;
     let mut mobile_limit = ctx.mobile_limit;
     let custom_size_on = &mut *ctx.custom_size_on;
@@ -30,14 +31,14 @@ pub(super) fn draw_video_sections(
             }
             ctx.hdr_probed = true;
         }
-        let caps = simple_caps(&display, ctx.hdr_display, vrr_offered);
+        let caps = simple_caps(&display, ctx.hdr_display, vrr_capable);
         if open == en("Recommended") && !rows.searching() {
-            settings_previews::recommended_strip(ui, s, &display, vrr_offered, ctx.hdr_display);
+            settings_previews::recommended_strip(ui, s, &display, vrr_capable, ctx.hdr_display);
             ui.add_space(space::M);
         }
         // Stream smoothness
-        let (mut choices, _) = simple_state(s, &display, &caps, vrr_offered);
-        let smoothness_custom = simple_row_custom(s, &display, &caps, vrr_offered, SimpleRow::Smoothness);
+        let (mut choices, _) = simple_state(s, &display, &caps, vrr_capable);
+        let smoothness_custom = simple_row_custom(s, &display, &caps, vrr_capable, SimpleRow::Smoothness);
         let mut smoothness = choices.smoothness;
         let smoothness_text = if smoothness_custom { tr("Custom") } else { tr(simple_smoothness_name(smoothness)) };
         rows.defer_reset();
@@ -63,8 +64,8 @@ pub(super) fn draw_video_sections(
             simple_apply_row(s, &display, &caps, choices, SimpleRow::Smoothness);
         }
         // Picture quality
-        let (mut choices, _) = simple_state(s, &display, &caps, vrr_offered);
-        let picture_custom = simple_row_custom(s, &display, &caps, vrr_offered, SimpleRow::Picture);
+        let (mut choices, _) = simple_state(s, &display, &caps, vrr_capable);
+        let picture_custom = simple_row_custom(s, &display, &caps, vrr_capable, SimpleRow::Picture);
         let mut picture = choices.picture;
         let picture_text = if picture_custom { tr("Custom") } else { tr(simple_picture_name(picture)) };
         rows.defer_reset();
@@ -95,8 +96,8 @@ pub(super) fn draw_video_sections(
             "Uses this display's native resolution and refresh rate. Lower them in Video if the stream stutters.",
             |ui, _| ui.label(RichText::new(trf("{0}×{1} at {2} Hz", &[&display.width, &display.height, &(display.refresh_hz.round() as u32)])).color(*ON_SURFACE)));
         // HDR
-        let (mut choices, _) = simple_state(s, &display, &caps, vrr_offered);
-        let hdr_custom = simple_row_custom(s, &display, &caps, vrr_offered, SimpleRow::Hdr);
+        let (mut choices, _) = simple_state(s, &display, &caps, vrr_capable);
+        let hdr_custom = simple_row_custom(s, &display, &caps, vrr_capable, SimpleRow::Hdr);
         let mut hdr = choices.hdr;
         let hdr_text = if hdr_custom { tr("Custom") } else { tr(simple_hdr_name(hdr)) };
         rows.defer_reset();
@@ -546,8 +547,8 @@ pub(super) fn draw_video_sections(
             toggle(ui, &mut s.flip_screen)
         });
     }
-    let windowed_vrr_fallback =
-        s.vrr && vrr_offered && s.window_mode == crate::config::WindowMode::Windowed;
+    let windowed = crate::platform_hooks::hooks().windowed_stream(s.window_mode);
+    let windowed_vrr_fallback = s.vrr && vrr_capable && windowed;
     rows.when(vrr_offered);
     if windowed_vrr_fallback {
         rows.note(
@@ -581,8 +582,8 @@ pub(super) fn draw_video_sections(
         }
     });
     rows.always();
-    let vrr = s.vrr && vrr_offered;
-    let vrr_active = vrr && s.window_mode != crate::config::WindowMode::Windowed;
+    let vrr = s.vrr && vrr_capable;
+    let vrr_active = vrr && !windowed;
     rows.when(!vrr_active);
     if !vrr_active && !s.vsync && s.frame_pacing.forces_vsync() {
         rows.note(trf("Not used without {}", &[&tr("V-Sync")]), *ON_SURFACE_VARIANT);
@@ -625,6 +626,14 @@ pub(super) fn draw_video_sections(
     }
     setting_row(ui, s, rows, &["fractional_vsync"], "Fractional V-Sync", "Holds each frame evenly on fixed-refresh displays running at 2x-4x stream FPS (such as 60 FPS on 120 Hz) to reduce stutter for slight extra delay. Has no effect or delay on 1:1, non-multiple, or VRR displays.", |ui, s| {
         toggle(ui, &mut s.fractional_vsync)
+    });
+    if vrr_active {
+        unused_with(rows, tr("Variable refresh rate"));
+    } else if !s.vsync {
+        rows.note(trf("Not used without {}", &[&tr("V-Sync")]), *ON_SURFACE_VARIANT);
+    }
+    setting_row(ui, s, rows, &["phase_lock"], "Display phase lock", "Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter with no extra delay. Leave on unless display refresh timing is unstable.", |ui, s| {
+        toggle(ui, &mut s.phase_lock)
     });
     rows.always();
     rows.group(en("Image"));

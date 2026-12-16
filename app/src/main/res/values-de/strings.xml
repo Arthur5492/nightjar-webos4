@@ -747,4 +747,6 @@
     <string name="title_vulkan_front_buffer">Vulkan-Frontbuffer</string>
     <string name="summary_vulkan_front_buffer">Mit „Niedrigste Latenz“ zeichnen PyroWave oder „Über Vulkan rendern“ direkt ins angezeigte Bild. Bei Bildrissen oder einem Overlay zur Frame-Generierung ausschalten.</string>
     <string name="vulkan_front_buffer_unavailable">Frontbuffer für diesen Stream nicht verfügbar. Vulkan verwendet die normale Bildausgabe.</string>
+    <string name="title_phase_lock">Display-Phasensynchronisation</string>
+    <string name="summary_phase_lock">Meldet das Bildwiederholungs-Timing des Displays an einen kompatiblen PC, sodass Bilder kurz vor der Ausgabe eintreffen und Latenz sowie Ruckeln ohne zusätzliche Verzögerung sinken. Eingeschaltet lassen, sofern das Display-Timing stabil ist.</string>
 </resources>

@@ -211,6 +211,30 @@ public class RecentStreamRowTest {
     }
 
     @Test
+    public void adaptiveDisplayReleaseTakesPrecedenceOverEarlierReportBatches() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        renderer.prefs.phaseLock = true;
+        renderer.prefs.vrr = true;
+        renderer.outputHasArrSupport = true;
+        renderer.hostPhaseLock = true;
+        renderer.phaseReports = 42;
+        renderer.cleanup();
+        String section = RecentStreams.section();
+        assertTrue(section, section.contains("timed to your screen off (adaptive screen), report batches 42"));
+    }
+
+    @Test
+    public void theRowSaysWhenPhaseLockIsOffInSettings() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        PreferenceConfiguration prefs = ReflectionHelpers.getField(renderer, "prefs");
+        prefs.phaseLock = false;
+        ReflectionHelpers.setField(renderer, "hostPhaseLock", false);
+        renderer.cleanup();
+        String section = RecentStreams.section();
+        assertTrue(section, section.contains("timed to your screen off (off in settings), report batches 0"));
+    }
+
+    @Test
     public void pacingDropsOverlayLineFormatsDropsAndSharedSlots() {
         assertNull(MediaCodecOverlayReport.formatPacingDropsLine("none", 0));
         assertNull(MediaCodecOverlayReport.formatPacingDropsLine(null, 0));
@@ -296,6 +320,56 @@ public class RecentStreamRowTest {
         String section = RecentStreams.section();
         assertTrue(section, section.contains("HDR off full range"));
         assertTrue(section, section.contains("output 2944x1840 color 2130708361 standard 1 transfer 3 range 2"));
+    }
+
+    @Test
+    public void theRowIncludesHostFrameTimeSummaryAfterStop() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        ReflectionHelpers.setField(renderer, "hostFrameTimes", true);
+        HostFrameClock clock = new HostFrameClock(new HostFrameClock.Bridge() {
+            boolean running;
+            @Override public void start(int minIntervalUs, boolean adaptive) { running = true; }
+            @Override public void stop() { running = false; }
+            @Override public void reset() { }
+            @Override public boolean schedule(long hostUs, long readyNs, long[] out) {
+                out[0] = readyNs + 5_000_000L;
+                out[1] = 5_000;
+                out[2] = -1;
+                return true;
+            }
+            @Override public boolean stats(long[] out) {
+                if (!running) return false;
+                out[0] = 2;
+                out[1] = 1;
+                out[2] = -1;
+                return true;
+            }
+            @Override public boolean offset(long[] out) { return false; }
+            @Override public void probe() { }
+            @Override public boolean scheduleOnGrid(long hostUs, long readyNs, long anchorNs, long intervalNs,
+                    long leadNs, long slackNs, long[] out) {
+                out[0] = readyNs + 2_000_000L;
+                out[1] = anchorNs + intervalNs;
+                out[2] = 1;
+                out[3] = 1;
+                out[4] = 2_000;
+                out[5] = -1;
+                out[6] = 1_500;
+                return true;
+            }
+            @Override public void observe(long hostUs) { }
+            @Override public int contentRate() { return 0; }
+        }, 60_000);
+        clock.start(120, true, false);
+        clock.onQueued(1_000, 90_000_000L);
+        clock.onQueued(1_001, 90_011_111L);
+        clock.presentNs(1_000, 1_000_000_000L);
+        clock.presentOnGrid(1_001, 1_011_111_000L, 1_000_000_000L, 8_333_333L, 2_000_000L, 0L,
+                new HostFrameClock.GridPlan());
+        ReflectionHelpers.setField(renderer, "hostFrameClock", clock);
+        renderer.cleanup();
+        String section = RecentStreams.section();
+        assertTrue(section, section.contains("PC frame times on (avg hold 3.5 ms, late 1/2),"));
     }
 
     @Test

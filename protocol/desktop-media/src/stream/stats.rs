@@ -307,7 +307,7 @@ impl Streaming {
             pacing.push_str(&format!(", {} replaced", w.dropped_pacing));
         }
         lines.push(("Pacing".into(), pacing));
-        if self.facts.phase_lock && self.pacer.mode == PacingMode::Vsync {
+        if self.phase_lock_enabled() {
             // The phase lock, named as Android's overlay names it.
             lines.push(("Timed to your screen".into(), self.phase.lead_us.map_or_else(|| "Waiting for display timing".into(),
                 |lead| format!("ready {:.2} ms before its refresh", f64::from(lead) / 1000.0))));

@@ -443,6 +443,11 @@ void VulkanRenderer::setAdaptiveRefresh(bool adaptive) {
     pacer_.setAdaptiveRefresh(adaptive);
 }
 
+void VulkanRenderer::setStreamFrameRateMilliHz(int fpsMilliHz) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pacer_.setStreamFrameRateMilliHz(fpsMilliHz);
+}
+
 std::string VulkanRenderer::rendererText() {
     std::lock_guard<std::mutex> lock(mutex_);
 

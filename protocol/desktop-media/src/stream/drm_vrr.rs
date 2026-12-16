@@ -253,6 +253,31 @@ pub(crate) fn open_card_non_master(card: &str) -> std::io::Result<std::fs::File>
     sys::open_card_non_master(card)
 }
 
+/// Whether `display`'s matched DRM connector and CRTC can actually engage VRR (`Some(true)` =
+/// `vrr_capable == 1` with `VRR_ENABLED` present on the CRTC, `Some(false)` = `vrr_capable == 0`
+/// or CRTC lacks `VRR_ENABLED`, `None` = output unknown, ambiguous, or lacks `vrr_capable` while
+/// `VRR_ENABLED` is present).
+pub fn vrr_capable_in(outputs: Result<&[Output], &str>, display: &Display, gamescope: bool) -> Option<bool> {
+    let outputs = outputs.ok()?;
+    let output = select_for_vblank(outputs, display, gamescope).ok()?;
+    match (output.vrr_capable, output.vrr_enabled) {
+        (Some(1), Some(_)) => Some(true),
+        (Some(0), _) | (_, None) => Some(false),
+        _ => None,
+    }
+}
+
+/// Queries DRM KMS for whether SDL display `display_id` has a VRR-capable connector.
+/// Returns `Some(true)` when `vrr_capable == 1`, `Some(false)` when `vrr_capable == 0`, or
+/// `None` when `/dev/dri` cannot be read, the output is ambiguous, or no `vrr_capable` property
+/// is exposed.
+#[cfg(target_os = "linux")]
+pub fn display_vrr_capable(display_id: u32, gamescope: bool) -> Option<bool> {
+    let display = describe_display(display_id);
+    let found = outputs();
+    vrr_capable_in(found.as_deref().map_err(String::as_str), &display, gamescope)
+}
+
 /// Reads the `vrr_capable` DRM connector property on `card_path` (e.g. `/dev/dri/card0`) for
 /// `connector_id`, dropping DRM master immediately if acquired. Returns `None` if the card or
 /// property cannot be read.
@@ -716,5 +741,27 @@ mod tests {
         assert!(select_for_vblank(&deck, &display(Some("XWAYLAND0"), (2560, 1600), 60.0), true).is_err());
         let two = [deck[0].clone(), output("card0", "DP-1", (1920, 1080), 89.89, Some(0))];
         assert!(select_for_vblank(&two, &supersampled, true).is_err());
+    }
+
+    #[test]
+    fn vrr_capable_in_distinguishes_capable_fixed_and_unknown_connectors() {
+        let mut capable = output("card0", "DP-1", (2560, 1440), 144.0, Some(0));
+        capable.vrr_capable = Some(1);
+        let mut fixed = output("card0", "eDP-1", (1920, 1080), 60.0, Some(0));
+        fixed.vrr_capable = Some(0);
+        let mut unknown = output("card0", "HDMI-A-1", (3840, 2160), 60.0, Some(0));
+        unknown.vrr_capable = None;
+        let mut no_crtc_vrr = output("card0", "DP-2", (1920, 1080), 60.0, None);
+        no_crtc_vrr.vrr_capable = Some(1);
+        let mut missing_both = output("card0", "HDMI-A-2", (1920, 1080), 60.0, None);
+        missing_both.vrr_capable = None;
+        let all = [capable, fixed, unknown, no_crtc_vrr, missing_both];
+
+        assert_eq!(vrr_capable_in(Ok(&all), &display(Some("DP-1"), (2560, 1440), 144.0), false), Some(true));
+        assert_eq!(vrr_capable_in(Ok(&all), &display(Some("eDP-1"), (1920, 1080), 60.0), false), Some(false));
+        assert_eq!(vrr_capable_in(Ok(&all), &display(Some("HDMI-A-1"), (3840, 2160), 60.0), false), None);
+        assert_eq!(vrr_capable_in(Ok(&all), &display(Some("DP-2"), (1920, 1080), 60.0), false), Some(false));
+        assert_eq!(vrr_capable_in(Ok(&all), &display(Some("HDMI-A-2"), (1920, 1080), 60.0), false), Some(false));
+        assert_eq!(vrr_capable_in(Err("no /dev/dri"), &display(Some("DP-1"), (2560, 1440), 144.0), false), None);
     }
 }

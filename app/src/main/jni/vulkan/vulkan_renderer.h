@@ -129,6 +129,10 @@ public:
     // (FramePacer::setAdaptiveRefresh)
     void setAdaptiveRefresh(bool adaptive);
 
+    // Live stream frame-rate update (0x553C) so Balanced turns, held multiples and phase slots
+    // follow the new cadence immediately without restarting the Vulkan renderer.
+    void setStreamFrameRateMilliHz(int fpsMilliHz);
+
     // How long after the display's vsync Choreographer's frame times are (Display's app vsync
     // offset), which a front buffer has to allow for to know when the scan starts
     void setVsyncOffsetNs(int64_t offsetNs) { vsyncOffsetNs_ = offsetNs; }
@@ -315,7 +319,8 @@ private:
     // draw that finishes as the next scan it can make starts
     void scheduleAlignedDraw();
     int64_t alignedLeadNs() const;
-    void trackVsyncPeriod(int64_t frameTimeNanos);
+    void refreshRateChanged();
+    uint64_t nextPresentId();
 
     static void onImageAvailableThunk(void* context, AImageReader* reader);
     void onImageAvailable();
@@ -441,12 +446,15 @@ private:
     PresentScheduler presentScheduler_;
     int64_t currentVsyncNs_ = 0;
     int64_t currentPeriodNs_ = 0;
+    uint64_t displayGen_ = 0;  // Incremented under renderMutex_ on confirmed refresh-rate changes
     struct PendingPresent {
         int64_t vsyncNs;     // Hardware-aligned vsync used for desiredPresentTime and PresentScheduler
         int delayVsyncs;
         bool ahead;
         int64_t slackNs;     // How long before its Choreographer vsync a frame presented ahead was committed
         int64_t rawVsyncNs = 0;  // Choreographer frameTimeNanos / showVsyncNs, for tracking hardware phase
+        int64_t periodNs = 0;    // Display period active when this present was queued
+        uint64_t displayGen = 0; // Refresh-rate generation active when this present was queued
         bool replaced = false;  // Another frame was presented for the same vsync
         int64_t originNs = 0;   // For the capture to present statistic, if it's counted at this present
         bool originSynced = false;
@@ -679,8 +687,6 @@ private:
     std::mutex renderMutex_;
     bool renderStopped_ = false;  // Under renderMutex_: the swapchain and window are gone
     int64_t lastVsyncNs_ = 0;
-    std::deque<int64_t> vsyncDeltas_;
-    std::vector<int64_t> sortScratch_;  // trackVsyncPeriod()'s reused median buffer, render thread only
 
     // Render thread, aligned front buffer: the timer for the next draw, the scan it's for, and
     // how long recent draws took from starting to being submitted to the GPU

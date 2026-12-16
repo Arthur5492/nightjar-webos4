@@ -53,7 +53,7 @@ public class SettingsKeysTest {
             "checkbox_enable_pip", "list_languages", "checkbox_small_icon_mode", "help", "latency_benchmark",
             "report_problem", "about_app", "reset_all", "frame_pacing",
             "checkbox_phone_performance_hints",
-            "checkbox_fractional_vsync", "checkbox_unlock_fps",
+            "checkbox_fractional_vsync", "checkbox_phase_lock", "checkbox_unlock_fps",
             "checkbox_reduce_refresh_rate", "checkbox_full_range", "checkbox_usb_driver", "checkbox_usb_dualsense",
             "checkbox_usb_dualsense_haptics", "checkbox_usb_bind_all",
             "checkbox_disable_warnings", "export_latency_csv", "checkbox_quick_resume", "checkbox_ui_sounds",
@@ -420,6 +420,7 @@ public class SettingsKeysTest {
         reads.put("checkbox_phone_performance_hints", new Read(true, false, c -> c.phonePerformanceHints));
         reads.put("list_decoder_cpu_warmup", new Read("off", "strong", c -> c.decoderCpuWarmup));
         reads.put("checkbox_fractional_vsync", new Read(true, false, c -> c.fractionalVsync));
+        reads.put("checkbox_phase_lock", new Read(true, false, c -> c.phaseLock));
         reads.put("checkbox_vulkan_render", new Read(false, true, c -> c.vulkanRender));
         reads.put("checkbox_vulkan_front_buffer", new Read(false, true, c -> c.vulkanFrontBuffer));
         reads.put("checkbox_unlock_fps", new Read(false, true, c -> c.unlockFps));

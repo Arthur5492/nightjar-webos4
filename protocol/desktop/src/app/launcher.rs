@@ -221,6 +221,8 @@ impl App {
                     self.launcher.current_display_id = screen.id.clone();
                     self.launcher.current_display_name = screen.name.clone();
                     self.launcher.profiles.screen = Some(screen);
+                    #[cfg(target_os = "linux")]
+                    crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
                     self.sync_color_lut_status();
                 }
             }
@@ -1106,6 +1108,8 @@ impl App {
                     self.launcher.current_display_id = screen.id.clone();
                     self.launcher.current_display_name = screen.name.clone();
                     self.launcher.profiles.screen = Some(screen);
+                    #[cfg(target_os = "linux")]
+                    crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
                     self.sync_color_lut_status();
                 }
             }

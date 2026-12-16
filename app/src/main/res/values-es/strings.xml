@@ -747,4 +747,6 @@
     <string name="title_vulkan_front_buffer">Búfer frontal de Vulkan</string>
     <string name="summary_vulkan_front_buffer">En «Mínima latencia», PyroWave o «Renderizar con Vulkan» dibujan directamente en la imagen visible. Desactívalo si la imagen se corta o usas una superposición de generación de fotogramas.</string>
     <string name="vulkan_front_buffer_unavailable">Búfer frontal no disponible para esta transmisión. Se usará la presentación normal de Vulkan.</string>
+    <string name="title_phase_lock">Bloqueo de fase de pantalla</string>
+    <string name="summary_phase_lock">Envía la sincronización de refresco de la pantalla a un PC compatible para que los fotogramas lleguen justo antes del barrido, reduciendo la latencia y los tirones sin retraso adicional. Déjalo activado salvo que el refresco de la pantalla sea inestable.</string>
 </resources>

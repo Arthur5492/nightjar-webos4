@@ -46,7 +46,7 @@ pub(in crate::ui) fn recommended_strip(
     } else {
         tr(simple_smoothness_name(choices.smoothness)).to_owned()
     };
-    let vrr_active = s.vrr && vrr_offered && s.window_mode != crate::config::WindowMode::Windowed;
+    let vrr_active = s.vrr && vrr_offered && !crate::platform_hooks::hooks().windowed_stream(s.window_mode);
     let pacing_pic = if vrr_active {
         Picture::PacingVrr
     } else {

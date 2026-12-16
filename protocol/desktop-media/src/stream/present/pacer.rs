@@ -434,6 +434,9 @@ pub struct Pending {
     /// (so retrying a refused `skipped_picture` presents directly without re-uploading a
     /// consumed `GpuPlanes` `Lease` or `Picture::Taken`).
     pub uploaded: bool,
+    /// True once this picture's readiness was already fed to `stream::phase::Phase` so a
+    /// refused `skipped_picture` retry never double-samples the same frame.
+    pub phase_sampled: bool,
 }
 
 pub struct Pacer {
@@ -737,6 +740,7 @@ impl Pacer {
             hold_us,
             late,
             uploaded: false,
+            phase_sampled: false,
         });
     }
 

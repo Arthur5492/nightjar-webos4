@@ -661,7 +661,9 @@ public class HostStreamSettings extends NightjarActivity {
             if (HdrPolicy.hasHdr10(HdrPolicy.displayHdrTypes(activity.getWindowManager().getDefaultDisplay()))) {
                 row(stream, "hdr_format", R.string.title_hdr_format, this::showHdrFormat);
             }
-            row(stream, "vrr", R.string.title_vrr, this::showVrr);
+            if (DisplayFrameRatePolicy.vrrOffered(activity)) {
+                row(stream, "vrr", R.string.title_vrr, this::showVrr);
+            }
             row(stream, "pacing", R.string.title_frame_pacing, this::showPacing);
             row(stream, "yuv444", R.string.title_sharp_color, () -> showSwitch("yuv444", R.string.title_sharp_color));
             row(stream, "full_range", R.string.title_full_range, () -> showSwitch("full_range", R.string.title_full_range));

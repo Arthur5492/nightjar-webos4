@@ -32,6 +32,20 @@ pub enum Answer {
     },
 }
 
+/// Whether VRR is actually active for Stream Doctor overlay warnings: requires the launch plan's
+/// effective VRR flag, no runtime VRR fallback, and fullscreen/Gamescope/KMS presentation.
+pub(crate) fn doctor_vrr_active(
+    plan_vrr: bool,
+    fell_back: bool,
+    window_mode: config::WindowMode,
+    gamescope: bool,
+    kms: bool,
+) -> bool {
+    plan_vrr
+        && !fell_back
+        && (window_mode != config::WindowMode::Windowed || gamescope || kms)
+}
+
 /// The platform this build runs on.
 pub fn platform() -> Platform {
     if cfg!(target_os = "macos") {
@@ -151,10 +165,13 @@ impl Streaming {
                 .receive_buffer
                 .map(|b| (bytes(b.granted), bytes(b.asked))),
         };
-        let vrr_active = self.settings.vrr
-            && (self.settings.window_mode != config::WindowMode::Windowed
-                || crate::handheld::gamescope()
-                || crate::kms::active());
+        let vrr_active = doctor_vrr_active(
+            self.plan.vrr,
+            self.vrr.fell_back,
+            self.settings.window_mode,
+            crate::handheld::gamescope(),
+            crate::kms::active(),
+        );
         let steamos_vrr_hint = self.doctor_v2.cached_vrr_overlay_warning(
             vrr_active,
             Instant::now(),

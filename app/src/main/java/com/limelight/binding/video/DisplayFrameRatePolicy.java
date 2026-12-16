@@ -30,11 +30,19 @@ public final class DisplayFrameRatePolicy {
     @VisibleForTesting
     public static Boolean arrScreenOverride;
 
+    public static boolean arrDisplay(Display display) {
+        if (arrScreenOverride != null) return arrScreenOverride;
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA
+                && display != null && display.hasArrSupport();
+    }
+
     public static boolean arrScreen(Context context) {
         if (arrScreenOverride != null) return arrScreenOverride;
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) return false;
-        Display display = com.limelight.preferences.PreferenceConfiguration.defaultDisplay(context);
-        return display != null && display.hasArrSupport();
+        Display display = com.limelight.preferences.PreferenceConfiguration.activeDisplay(context);
+        if (display == null) {
+            display = com.limelight.preferences.PreferenceConfiguration.defaultDisplay(context);
+        }
+        return arrDisplay(display);
     }
 
     public static boolean adaptiveInUse(boolean arrSupported, boolean vrr, boolean arrFixedTiming) {
@@ -43,7 +51,13 @@ public final class DisplayFrameRatePolicy {
 
     public static boolean vrrOffered(Context context) {
         if (vrrOfferedOverride != null) return vrrOfferedOverride;
-        return true;
+        return arrScreen(context);
+    }
+
+    /** Whether VRR can activate for the specific video output display (e.g. external presentation vs handset). */
+    public static boolean vrrOfferedForDisplay(Display display) {
+        if (vrrOfferedOverride != null) return vrrOfferedOverride;
+        return arrDisplay(display);
     }
 
     public enum ArrState {

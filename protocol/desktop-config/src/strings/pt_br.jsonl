@@ -2208,3 +2208,5 @@
 ["This display could not be identified; move the window to a named monitor to assign a 3D LUT.", "Não foi possível identificar esta tela; mova a janela para um monitor identificado para atribuir uma LUT 3D."]
 ["Fastest", "Mais rápido"]
 ["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "Sincroniza telas G-Sync, FreeSync ou adaptativas aos quadros recebidos (substitui Ritmo de quadros). Ativado evita rasgos com movimento uniforme; Mais rápido exibe quadros na hora e pode causar rasgos."]
+["Display phase lock", "Bloqueio de fase da tela"]
+["Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter with no extra delay. Leave on unless display refresh timing is unstable.", "Informa o tempo de atualização da tela a um PC compatível para os quadros chegarem logo antes da exibição, reduzindo latência e engasgos sem atraso extra. Deixe ativado, a menos que a atualização da tela seja instável."]

@@ -2208,3 +2208,5 @@
 ["This display could not be identified; move the window to a named monitor to assign a 3D LUT.", "Не удалось определить этот экран; переместите окно на распознанный монитор, чтобы назначить 3D LUT."]
 ["Fastest", "Быстрее всего"]
 ["Syncs G-Sync, FreeSync, or adaptive displays to incoming frames (replaces Frame pacing). On prevents tearing with even motion; Fastest shows frames immediately and may tear.", "Синхронизирует экраны G-Sync, FreeSync и адаптивной частоты с входящими кадрами (заменяет Синхронизацию кадров). Вкл. убирает разрывы и даёт ровное движение; Быстрее всего показывает кадры сразу, но возможны разрывы."]
+["Display phase lock", "Фазовая синхронизация экрана"]
+["Reports display refresh timing to a compatible PC so frames arrive right before scanout, lowering latency and stutter with no extra delay. Leave on unless display refresh timing is unstable.", "Передаёт совместимому ПК тайминг обновления экрана, чтобы кадры приходили прямо перед выводом, снижая задержку и рывки без дополнительного буфера. Оставьте включённой, если частота обновления экрана стабильна."]

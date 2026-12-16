@@ -633,9 +633,10 @@ pub(crate) fn connect(
             & nightjar_core::control::negotiation::feature::PEN_TOUCH_EVENTS
             != 0
             && role != AppRole::RemoteMonitor,
-        phase_lock: outcome
-            .host_control_messages
-            .contains(&rubylight_protocol::phase_lock::REPORT_MESSAGE_TYPE),
+        phase_lock: settings.phase_lock
+            && outcome
+                .host_control_messages
+                .contains(&rubylight_protocol::phase_lock::REPORT_MESSAGE_TYPE),
         early_decode: early_state(
             early,
             outcome.negotiated_video_format & VIDEO_FORMAT_MASK_PYROWAVE != 0,

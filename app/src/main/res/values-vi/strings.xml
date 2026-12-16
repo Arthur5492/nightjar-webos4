@@ -747,4 +747,6 @@
     <string name="title_vulkan_front_buffer">Bộ đệm trước Vulkan</string>
     <string name="summary_vulkan_front_buffer">Ở chế độ “Độ trễ thấp nhất”, PyroWave hoặc “Kết xuất qua Vulkan” cho phép vẽ trực tiếp lên hình ảnh đang hiển thị. Tắt nếu thấy xé hình hoặc dùng lớp phủ tạo khung hình.</string>
     <string name="vulkan_front_buffer_unavailable">Luồng này không dùng được bộ đệm trước. Đang dùng cách hiển thị Vulkan thông thường.</string>
+    <string name="title_phase_lock">Khóa pha màn hình</string>
+    <string name="summary_phase_lock">Báo thời điểm làm mới màn hình cho PC tương thích để khung hình đến ngay trước khi quét, giảm độ trễ và giật hình mà không thêm độ trễ. Giữ bật trừ khi nhịp làm mới màn hình không ổn định.</string>
 </resources>

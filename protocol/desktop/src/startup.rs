@@ -452,6 +452,7 @@ pub(crate) fn register_hooks() {
         audio_recording_devices: stream::audio_recording_devices,
         self_update_checks: || self_update::current().checks(),
         kms_active: kms::active,
+        fills_screen: handheld::fills_screen,
         fullscreen_spaces: sdl::fullscreen_spaces_on,
         gpu_pair: || {
             #[cfg(windows)]
@@ -854,6 +855,20 @@ pub(crate) fn prime_gui_touch(gui: &mut Gui) {
     }
 }
 
+/// Re-probes Linux DRM connector VRR capability for `window`'s current display so moving
+/// between fixed-refresh and VRR monitors updates VRR availability live.
+#[cfg(target_os = "linux")]
+pub(crate) fn refresh_linux_vrr_support(window: *mut SDL_Window, launcher: &mut Launcher) {
+    // SAFETY: SDL's live window on the main thread.
+    let display_id = unsafe { SDL_GetDisplayForWindow(window).0 };
+    let capable = if display_id != 0 {
+        stream::drm_vrr::display_vrr_capable(display_id, handheld::gamescope())
+    } else {
+        None
+    };
+    launcher.tearing_supported = capable != Some(false);
+}
+
 /// Probes display tearing / VRR support for the launcher and logs the active renderer and display.
 pub(crate) fn configure_display_tearing(
     window: *mut SDL_Window,
@@ -861,7 +876,7 @@ pub(crate) fn configure_display_tearing(
     launcher: &mut Launcher,
     display: Display,
 ) {
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(windows)]
     let _ = window;
     #[cfg(target_os = "ios")]
     {
@@ -886,7 +901,7 @@ pub(crate) fn configure_display_tearing(
     }
     #[cfg(target_os = "linux")]
     {
-        launcher.tearing_supported = true;
+        refresh_linux_vrr_support(window, launcher);
     }
     #[cfg(target_os = "macos")]
     {

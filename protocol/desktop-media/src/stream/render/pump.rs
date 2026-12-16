@@ -318,7 +318,7 @@ impl Streaming {
         };
         // Frame Warp's next look at whether the held picture goes out again with a new shift.
         let repeat = self.frame_warp.as_ref()
-            .and_then(|warp| warp.repeat_due_us(refresh_period_us(self.plan.display.refresh_hz)));
+            .and_then(|warp| warp.repeat_due_us(refresh_period_us(self.active_refresh_hz())));
         let due = match (due, repeat) {
             (Some(due), Some(repeat)) => Some(due.min(repeat)),
             (due, repeat) => due.or(repeat),

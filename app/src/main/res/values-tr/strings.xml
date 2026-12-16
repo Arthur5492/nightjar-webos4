@@ -747,4 +747,6 @@
     <string name="title_vulkan_front_buffer">Vulkan ön tamponu</string>
     <string name="summary_vulkan_front_buffer">“En düşük gecikme” modunda PyroWave veya “Vulkan ile işle” ile doğrudan ekrandaki görüntüye çizim yapılır. Görüntüde yırtılma olursa veya kare üretimi için bir katman kullanıyorsanız kapatın.</string>
     <string name="vulkan_front_buffer_unavailable">Bu yayın için ön tampon kullanılamıyor. Standart Vulkan sunumu kullanılıyor.</string>
+    <string name="title_phase_lock">Ekran faz kilidi</string>
+    <string name="summary_phase_lock">Uyumlu bir PC\'ye ekran yenileme zamanlamasını bildirerek karelerin tarama öncesinde ulaşmasını sağlar, ek gecikme olmadan gecikmeyi ve takılmayı azaltır. Ekran yenileme zamanlaması kararsız değilse açık bırakın.</string>
 </resources>

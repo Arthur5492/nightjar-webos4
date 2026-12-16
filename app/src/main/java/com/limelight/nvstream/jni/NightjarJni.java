@@ -249,6 +249,10 @@ public final class NightjarJni {
 
     public static native void flushPhaseLockReport();
 
+    public static native void resetPhaseLock();
+
+    public static native void releasePhaseLock();
+
     public static native int getPhaseLockLeadUs();
 
     public static native boolean getAudioStreamStats(long[] out);

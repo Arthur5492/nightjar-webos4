@@ -250,7 +250,12 @@ impl App {
         let decoder_notes: Vec<String> = Vec::new();
         let packed_note = self.packed_note.take();
         let pyrowave_note = self.pyrowave_note.take();
-        let steamos_vrr_overlay_note = self.steamos_vrr_overlay_note.take();
+        let steamos_vrr_overlay_note = if streaming.plan.vrr {
+            self.steamos_vrr_overlay_note.take()
+        } else {
+            self.steamos_vrr_overlay_note = None;
+            None
+        };
         let dock_vrr_note = self.dock_vrr_note.take();
         let kms_notes = std::mem::take(&mut self.kms_notes);
         let notices: Vec<&str> = hdr_note

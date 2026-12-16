@@ -236,6 +236,12 @@
             android:title="@string/title_fractional_vsync"
             android:dialogMessage="@string/summary_fractional_vsync"
             android:defaultValue="true" />
+        <!-- Display phase lock (0x5530): reports display latch timing to compatible hosts. -->
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_phase_lock"
+            android:title="@string/title_phase_lock"
+            android:dialogMessage="@string/summary_phase_lock"
+            android:defaultValue="true" />
         <!-- Off, On or On, matched to the game: writes checkbox_reduce_refresh_rate and
              checkbox_content_rate_frame_rate (LowerRefreshChoice). The game's rate needs a host that sends frame
              times, and a vote never changes the mode with a blank screen. Hidden with Variable refresh rate. -->

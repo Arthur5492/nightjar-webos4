@@ -145,14 +145,15 @@ final class HostStreamProfileSummary {
             hdrFormat.setSummary(summary(activity, HostStreamProfile.Field.HDR_FORMAT, own.hdrFormat != null,
                     formats[config.hdrFormat.ordinal()]) + "\n" + activity.getString(R.string.summary_hdr_format));
         }
-        fragment.findPreference("vrr").setSummary(
-                summary(activity, HostStreamProfile.Field.VRR, own.vrr != null, vrrText(activity, config)));
+        Preference vrr = fragment.findPreference("vrr");
+        if (vrr != null) {
+            vrr.setSummary(summary(activity, HostStreamProfile.Field.VRR, own.vrr != null, vrrText(activity, config))
+                    + "\n" + activity.getString(R.string.summary_vrr));
+            vrr.setEnabled(true);
+        }
         String pacing = summary(activity, HostStreamProfile.Field.PACING,
                 own.has(HostStreamProfile.Field.PACING), pacingText(activity, config));
         fragment.findPreference("pacing").setSummary(config.vrr ? pacing + "\n" + activity.getString(R.string.layers_pacing_vrr) : pacing);
-        Preference vrr = fragment.findPreference("vrr");
-        vrr.setEnabled(true);
-        vrr.setSummary(vrr.getSummary() + "\n" + activity.getString(R.string.summary_vrr));
 
         updateDisplayAndExtraSummaries(fragment, activity, config, own);
         activity.updateSaveState();
