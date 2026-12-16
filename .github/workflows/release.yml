@@ -935,8 +935,7 @@ jobs:
     # KosmicKrisp builds against the macOS 26 SDK, hence that leg's runner. The Intel app has none.
     needs: preflight
     if: needs.preflight.outputs.promote_run == ''
-    # A Mac failure shows as a failed leg, and the final job's check names the missing archive as a
-    # warning, so Windows, Linux and Android still ship.
+    # Let the release audit report missing Apple packages and enforce stable completeness.
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -1367,8 +1366,7 @@ jobs:
     # .ipa (Payload/Nightjar.app), and verifies it with verify_ios_bundle.py.
     needs: preflight
     if: needs.preflight.outputs.promote_run == ''
-    # An iOS runner or Xcode failure shows as a failed leg and a warning at the release, so
-    # Android, Windows, Linux, macOS and webOS still ship.
+    # The release audit applies the same policy as for the universal Mac package.
     continue-on-error: true
     runs-on: macos-15
     timeout-minutes: 75
@@ -1671,8 +1669,7 @@ jobs:
           version = os.environ["VERSION"]
           publish = os.environ.get("PUBLISH") == "true"
           is_prerelease = "-" in version
-          is_stable_publish = publish and not is_prerelease
-          allow_incomplete = os.environ.get("ALLOW_INCOMPLETE") == "true"
+          allow_incomplete = publish and os.environ.get("ALLOW_INCOMPLETE") == "true"
           promote_run = os.environ.get("PROMOTE_RUN", "")
 
           groups = [
@@ -1752,20 +1749,18 @@ jobs:
                       print(f"::error::{m} is missing ({label})")
                   hard_errors.append(f"{label}: {', '.join(missing)}")
               elif tier == "stable-required":
-                  if is_stable_publish and not allow_incomplete:
-                      status = "MISSING (blocks stable publish)"
+                  if not is_prerelease and not allow_incomplete:
+                      status = "MISSING (blocks stable publish)" if publish else "MISSING (blocks promotion)"
                       for m in missing:
-                          print(
-                              f"::error::Refusing to publish incomplete stable release v{version}: "
-                              f"{m} is missing ({label} leg failed). Re-run once fixed, or dispatch manually "
-                              f"with dry_run=false and allow_incomplete=true to override."
-                          )
+                          hint = (" Re-run once fixed, or dispatch manually with dry_run=false and "
+                                  "allow_incomplete=true to override." if publish else
+                                  " Re-run the failed jobs before tagging.")
+                          print(f"::error::{m} is missing ({label} leg failed).{hint}")
                       hard_errors.append(f"{label}: {', '.join(missing)}")
                   else:
                       status = "MISSING (warning)"
-                      extra = " (dry run will not be eligible for stable tag promotion)" if not publish and not is_prerelease else ""
                       for m in missing:
-                          print(f"::warning::{m} is missing: the {label} leg failed{extra}")
+                          print(f"::warning::{m} is missing: the {label} leg failed")
               else:
                   status = "MISSING (optional warning)"
                   for m in missing:
@@ -1824,7 +1819,7 @@ jobs:
               ], True),
               ("desktop-macos-universal", "desktop", [
                   f"nightjar-desktop-{version}-macos-universal.dmg",
-              ], False),
+              ], True),
               ("android-release", "android", [
                   f"nightjar-{version}.apk",
                   "nightjar.apk",
@@ -1838,7 +1833,7 @@ jobs:
               ], True),
               ("ios-release", "ios", [
                   f"nightjar-ios-{version}-arm64.ipa",
-              ], False),
+              ], True),
           ]
 
           artifacts = {}
@@ -1882,19 +1877,7 @@ jobs:
           out_dir.mkdir(parents=True, exist_ok=True)
           (out_dir / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
 
-          required_for_promotion = [
-              "desktop-linux-x86_64",
-              "windows-release",
-              "desktop-macos-universal",
-              "android-release",
-              "webos-release",
-              "ios-release",
-          ]
-          missing = [name for name in required_for_promotion if name not in artifacts]
-          if missing:
-              print(f"::warning::Dry-run provenance uploaded, but missing {', '.join(missing)} so tag v{version} will run a full build instead of promoting.")
-          else:
-              print(f"::notice::Dry-run provenance uploaded for v{version} ({os.environ['GITHUB_SHA']}); eligible for verified tag promotion for up to 5 days.")
+          print(f"::notice::Dry-run provenance uploaded for v{version} ({os.environ['GITHUB_SHA']}); eligible for verified tag promotion for up to 5 days.")
           PY
       - name: Upload release provenance
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run && github.ref == 'refs/heads/main' && !contains(needs.preflight.outputs.version, '-') && needs.preflight.outputs.promote_run == ''
