@@ -57,8 +57,7 @@ export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER="$tools/zig-cc"
 # convention but lets the compiler use the FPU, as plx-native's shipping webOS Rust app does.
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_RUSTFLAGS="-C target-cpu=cortex-a9 -C target-feature=-neon,-soft-float"
 
-cargo build --manifest-path "$here/Cargo.toml" -p nightjar-webos --release --target "$target" \
-    --config 'profile.release.strip="symbols"'
+cargo build --manifest-path "$here/Cargo.toml" -p nightjar-webos --profile webos --target "$target"
 
 sdl_release=release-2.30.12-webos.8
 sdl_archive=SDL2-2.30.12-webos.tar.gz
@@ -94,7 +93,7 @@ case "${NIGHTJAR_WEBOS_SDL:-}" in
     *) extra+=(--sdl "$NIGHTJAR_WEBOS_SDL") ;;
 esac
 python3 "$root/scripts/package-webos.py" \
-    --binary "$here/target/$target/release/nightjar" \
+    --binary "$here/target/$target/webos/nightjar" \
     --package-dir "$here/webos/package" \
     --version "$version" \
     --out "$out" \
