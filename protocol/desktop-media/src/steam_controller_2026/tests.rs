@@ -1917,3 +1917,114 @@ fn sc26_open_failure_notifies_once_and_rearms_only_on_a_granted_open() {
     assert_eq!(async_mgr.take_permission_notice(), None);
     async_mgr.shutdown();
 }
+
+#[test]
+fn sc26_flush_orders_trackpad_move_and_up_before_controller_state_and_down_after() {
+    use nightjar_policy::sc26_hid;
+
+    let mut q = sunshine_queue();
+    let make_input =
+        |left_stick_x: i16, touches: [Option<sc26_hid::TrackpadEvent>; 2]| Sc26Drained {
+            events: vec![Sc26QueuedEvent::Input {
+                index: 0,
+                slot: 0,
+                decoded: sc26_hid::InputReport {
+                    left_stick: (left_stick_x, 0),
+                    ..Default::default()
+                },
+                touches,
+                send_accel: false,
+                send_gyro: false,
+            }],
+            ..Default::default()
+        };
+
+    // 1. DOWN follows controller state so initial pad state precedes the contact.
+    Sc26Manager::flush_drained(
+        make_input(
+            0,
+            [
+                None,
+                Some(sc26_hid::TrackpadEvent {
+                    touchpad: 1,
+                    event: sc26_hid::touch_event::DOWN,
+                    pointer_id: 1,
+                    x: 0.4,
+                    y: 0.5,
+                    pressure: 0.5,
+                }),
+            ],
+        ),
+        1,
+        true,
+        &mut q,
+    );
+    let down_pkts = drain(&mut q);
+    assert_eq!(down_pkts.len(), 2);
+    assert_eq!(pkt_magic(&down_pkts[0]), magic::MULTI_CONTROLLER);
+    assert_eq!(pkt_magic(&down_pkts[1]), magic::CONTROLLER_TOUCH);
+    assert_eq!(down_pkts[1][9], sc26_hid::touch_event::DOWN);
+
+    // 2. MOVE precedes controller state (prevents stale-coord pre-report velocity spike).
+    Sc26Manager::flush_drained(
+        make_input(
+            4000,
+            [
+                None,
+                Some(sc26_hid::TrackpadEvent {
+                    touchpad: 1,
+                    event: sc26_hid::touch_event::MOVE,
+                    pointer_id: 1,
+                    x: 0.6,
+                    y: 0.5,
+                    pressure: 0.5,
+                }),
+            ],
+        ),
+        1,
+        true,
+        &mut q,
+    );
+    let move_pkts = drain(&mut q);
+    assert_eq!(move_pkts.len(), 2);
+    assert_eq!(pkt_magic(&move_pkts[0]), magic::CONTROLLER_TOUCH);
+    assert_eq!(move_pkts[0][9], sc26_hid::touch_event::MOVE);
+    assert_eq!(pkt_magic(&move_pkts[1]), magic::MULTI_CONTROLLER);
+
+    // 3. UP precedes controller state while simultaneous DOWN on the other pad follows it.
+    Sc26Manager::flush_drained(
+        make_input(
+            6000,
+            [
+                Some(sc26_hid::TrackpadEvent {
+                    touchpad: 0,
+                    event: sc26_hid::touch_event::DOWN,
+                    pointer_id: 0,
+                    x: 0.3,
+                    y: 0.5,
+                    pressure: 0.4,
+                }),
+                Some(sc26_hid::TrackpadEvent {
+                    touchpad: 1,
+                    event: sc26_hid::touch_event::UP,
+                    pointer_id: 1,
+                    x: 0.6,
+                    y: 0.5,
+                    pressure: 0.0,
+                }),
+            ],
+        ),
+        1,
+        true,
+        &mut q,
+    );
+    let up_pkts = drain(&mut q);
+    assert_eq!(up_pkts.len(), 3);
+    assert_eq!(pkt_magic(&up_pkts[0]), magic::CONTROLLER_TOUCH);
+    assert_eq!(up_pkts[0][9], sc26_hid::touch_event::UP);
+    assert_eq!(up_pkts[0][11], 1);
+    assert_eq!(pkt_magic(&up_pkts[1]), magic::MULTI_CONTROLLER);
+    assert_eq!(pkt_magic(&up_pkts[2]), magic::CONTROLLER_TOUCH);
+    assert_eq!(up_pkts[2][9], sc26_hid::touch_event::DOWN);
+    assert_eq!(up_pkts[2][11], 0);
+}

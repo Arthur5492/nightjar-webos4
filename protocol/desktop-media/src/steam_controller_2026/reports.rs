@@ -226,6 +226,27 @@ impl Sc26Manager {
                         decoded.buttons & allowed_buttons,
                         has_identity,
                     );
+                    // Emit trackpad MOVE/UP before send_controller so simultaneous stick/button
+                    // updates never emit a stale-coordinate HID report ~50 us before the new
+                    // touch sample or release (nightjar#395). Keep DOWN after send_controller so
+                    // initial controller state always precedes the first contact.
+                    if !drop_touch_motion {
+                        for touch in touches
+                            .iter()
+                            .flatten()
+                            .filter(|t| t.event != sc26_hid::touch_event::DOWN)
+                        {
+                            let _ = queue.send_controller_touch(
+                                slot,
+                                touch.event,
+                                touch.touchpad,
+                                touch.pointer_id,
+                                touch.x,
+                                touch.y,
+                                touch.pressure,
+                            );
+                        }
+                    }
                     let _ = queue.send_controller(
                         u16::from(slot),
                         active_mask,
@@ -236,7 +257,11 @@ impl Sc26Manager {
                         decoded.right_stick,
                     );
                     if !drop_touch_motion {
-                        for touch in touches.into_iter().flatten() {
+                        for touch in touches
+                            .iter()
+                            .flatten()
+                            .filter(|t| t.event == sc26_hid::touch_event::DOWN)
+                        {
                             let _ = queue.send_controller_touch(
                                 slot,
                                 touch.event,
