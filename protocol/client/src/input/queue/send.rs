@@ -265,12 +265,14 @@ impl InputQueue {
             | (u8::from(left_stick != (0, 0)) << 2)
             | (u8::from(right_stick != (0, 0)) << 3);
         // Pure analog stick/trigger updates bypass ENet when buttons and active_mask are
-        // unchanged and no prior controller event is queued for this slot. Any individual
-        // stick or trigger returning to neutral (`(prev_axes & !axes_mask) != 0`) stays on
-        // reliable ENet so a released control never sticks if a UDP datagram is dropped.
+        // unchanged and no prior controller event or same-slot touch/setup barrier is
+        // queued for this slot. Any individual stick or trigger returning to neutral
+        // (`(prev_axes & !axes_mask) != 0`) stays on reliable ENet so a released control
+        // never sticks if a UDP datagram is dropped.
         if self.direct_input.is_some()
             && !self.holding
             && self.controller_batch[slot].is_none()
+            && !self.has_controller_touch_barrier_for(number as u8)
             && let Some((prev_mask, prev_buttons, prev_axes)) = self.controller_direct_state[slot]
             && prev_mask == active_mask
             && prev_buttons == buttons
@@ -460,6 +462,16 @@ impl InputQueue {
             && self.try_send_direct(&touch, 0)
         {
             return Ok(());
+        }
+        // Keep subsequent controller updates ordered behind this touch: do not let a
+        // later send_controller coalesce into an earlier queued Entry::Controller ahead
+        // of this touch, and for non-MOVE transitions (DOWN/UP/CANCEL) force the next
+        // controller update onto reliable ENet even if poll() drains this touch first
+        // on another thread (nightjar#395).
+        let slot = usize::from(number);
+        self.controller_batch[slot] = None;
+        if event != touch_event::MOVE {
+            self.controller_direct_state[slot] = None;
         }
         self.offer_event(touch)
     }

@@ -922,4 +922,57 @@ public class SteamController2026DriverTest {
                         "touch:0:" + MoonBridge.LI_TOUCH_EVENT_DOWN),
                 order);
     }
+
+    @Test
+    public void concurrentReleaseTouchesDuringReportInputSuppressesPendingDown() throws Exception {
+        UsbDevice usb = sc26Device("/dev/bus/usb/001/030", SteamController2026Driver.PRODUCT_ID_USB);
+        UsbDeviceConnection conn = Shadow.newInstanceOf(UsbDeviceConnection.class);
+        List<String> callbacks = java.util.Collections.synchronizedList(new ArrayList<>());
+        java.util.concurrent.CountDownLatch inReportInput = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch released = new java.util.concurrent.CountDownLatch(1);
+        UsbDriverListener spy = new UsbDriverListener() {
+            @Override public void reportControllerState(int id, int buttons, float lx, float ly, float rx, float ry, float lt, float rt) {
+                callbacks.add("state");
+                inReportInput.countDown();
+                try {
+                    assertTrue(released.await(2, java.util.concurrent.TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            @Override public void reportControllerTouch(int id, byte eventType, int pointerId, float x, float y, float p) {
+                callbacks.add("touch:0:" + eventType);
+            }
+            @Override public void reportControllerTouch(int id, byte eventType, byte touchpad, int pointerId, float x, float y, float p) {
+                callbacks.add("touch:" + touchpad + ":" + eventType);
+            }
+            @Override public void reportControllerMotion(int id, byte motionType, float x, float y, float z) {}
+            @Override public void reportControllerBattery(int id, byte state, byte pct) {}
+            @Override public void deviceRemoved(AbstractController controller) {}
+            @Override public void deviceAdded(AbstractController controller) {}
+        };
+        SteamController2026Driver driver = new SteamController2026Driver(usb, conn, 8, spy);
+        byte[] down = buildInputReport(
+                SteamController2026Driver.SC26_BTN_RIGHT_PAD_TOUCH, (short) 0, (short) 0,
+                (short) 0, (short) 0, (short) 0, (short) 0,
+                (short) 0, (short) 0, 0,
+                (short) 1000, (short) 1000, 12000,
+                (short) 0, (short) 0, (short) 0);
+
+        Thread teardown = new Thread(() -> {
+            try {
+                assertTrue(inReportInput.await(2, java.util.concurrent.TimeUnit.SECONDS));
+                driver.releaseTouches();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                released.countDown();
+            }
+        });
+        teardown.start();
+        driver.handleReport(down, down.length);
+        teardown.join(2000);
+        assertFalse(teardown.isAlive());
+        assertEquals(java.util.Collections.singletonList("state"), callbacks);
+    }
 }
