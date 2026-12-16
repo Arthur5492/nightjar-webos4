@@ -98,6 +98,53 @@ fn a_direct_decoder_submits_outside_the_receivers_lock_and_its_feedback_comes_fi
     assert_eq!(later[1], (true, data), "{log:?}");
 }
 
+#[test]
+fn a_reordered_idr_rejected_by_the_direct_decoder_stops_dependent_submissions() {
+    use crate::video::tests::{Host, config};
+
+    let shared = Arc::new(VideoShared::new(VideoReceiver::new(config(0x1000))));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut direct = Direct::new(
+        Box::new(DirectFake {
+            shared: shared.clone(),
+            log: log.clone(),
+            status: DecodeStatus::NeedIdr,
+        }),
+        KeyFrameRequests::new(60),
+    );
+    let mut host = Host::new();
+    let key = host.frame(&[1; 1500], 2);
+    let dependent = host.frame(&[2; 100], 1);
+    let packets = [&key[0], &dependent[0], &key[1]];
+    receive_batch_stamped(
+        &shared,
+        Some(&mut direct),
+        &mut Vec::new(),
+        packets.len(),
+        |i| packets[i],
+        |i| Some(1_000 + i as u64 * 40),
+        &mut None,
+        &mut StagedChunks::default(),
+        |signals| {
+            for signal in signals.drain(..) {
+                if matches!(signal, VideoSignal::RequestIdr) {
+                    lock(&log).push(Step::RequestIdr);
+                }
+            }
+        },
+    );
+    let log = lock(&log);
+    assert!(
+        matches!(
+            log.as_slice(),
+            [Step::Submit { unlocked: true, .. }, Step::RequestIdr]
+        ),
+        "{log:?}"
+    );
+    assert!(direct.ready.is_empty() && direct.done.is_empty());
+    assert_eq!(lock(&shared.receiver).reorder_deadline_us(), None);
+}
+
 /// A decoder replaced mid-stream by one that never asked for reference frame invalidation
 /// has the rest of the stream recover with key frames; one that did keeps RFI.
 #[test]
@@ -343,6 +390,42 @@ fn a_direct_decoder_failing_in_a_burst_asks_once_and_a_decoded_key_frame_clears_
     );
     assert_eq!(requests, [1, 0, 0, 0, 1, 0]);
     assert_eq!(shared.counters.need_idr.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn a_failed_replacement_idr_keeps_buffered_dependents_out_during_request_pacing() {
+    use crate::video::tests::{Host, config};
+    use DecodeStatus::{NeedIdr, Ok as Decoded};
+
+    let shared = VideoShared::new(VideoReceiver::new(config(0x1000)));
+    let mut direct = scripted_direct(&[NeedIdr, NeedIdr, Decoded], KeyFrameRequests::new(1));
+    let mut host = Host::new();
+    let first = host.frame(&[1; 100], 2);
+    let second = host.frame(&[2; 1500], 2);
+    let dependent = host.frame(&[3; 100], 1);
+    let repair = host.frame(&[4; 100], 2);
+    let packets = [&first[0], &second[0], &dependent[0], &repair[0], &second[1]];
+    let mut routed = Vec::new();
+    receive_batch_stamped(
+        &shared,
+        Some(&mut direct),
+        &mut Vec::new(),
+        packets.len(),
+        |i| packets[i],
+        |i| Some(1_000 + i as u64 * 40),
+        &mut None,
+        &mut StagedChunks::default(),
+        |signals| routed.append(signals),
+    );
+    assert_eq!(
+        routed
+            .iter()
+            .filter(|s| **s == VideoSignal::RequestIdr)
+            .count(),
+        1
+    );
+    assert_eq!(shared.counters.submitted.load(Ordering::Relaxed), 3);
+    assert!(lock(&shared.receiver).idr_decoded());
 }
 
 #[test]

@@ -184,6 +184,85 @@ fn a_truncated_parity_packet_cannot_silently_shorten_a_repair() {
 }
 
 #[test]
+fn a_short_tail_cannot_vouch_for_truncated_parity_when_the_first_shard_is_missing() {
+    let payload = [7; 1290];
+    let mut host = Host::with_packet_size(1280);
+    let packets = host.frame(&payload, 2);
+    let mut rx = VideoReceiver::new(VideoConfig {
+        packet_size: 1360,
+        ..config(0x1000)
+    });
+    let mut events = Vec::new();
+    // Two data shards. The final shard has 34 payload bytes after its headers.
+    rx.receive(&packets[1][..66], 1, &mut events);
+    rx.receive(&packets[2][..512], 2, &mut events);
+    assert_eq!(rx.stats().packets_recovered, 0);
+    assert!(frames(&events).is_empty());
+    assert!(fec_blocks(&events).is_empty());
+    // A genuine first shard can still complete the frame.
+    rx.receive(&packets[0], 3, &mut events);
+    assert_eq!(frames(&events)[0].data(), payload);
+}
+
+#[test]
+fn a_failed_width_check_reports_loss_if_the_missing_shard_never_arrives() {
+    let mut host = Host::with_packet_size(1280);
+    let mut rx = VideoReceiver::new(VideoConfig {
+        rfi: true,
+        packet_size: 1360,
+        ..config(0x1000)
+    });
+    for packet in host.frame(&[42; 12], 2) {
+        rx.receive(&packet, 0, &mut Vec::new());
+    }
+    rx.frame_decoded(FrameType::Idr);
+    let packets = host.frame(&[7; 1290], 1);
+    let mut events = Vec::new();
+    rx.receive(&packets[1][..66], 100, &mut events);
+    rx.receive(&packets[2][..512], 200, &mut events);
+    rx.expire_reorder(1_200, &mut events);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
+    )));
+    rx.expire_reorder(1_001_200, &mut events);
+    assert!(fec_blocks(&events)[0].unrecovered);
+    assert_eq!(rx.stats().packets_recovered, 0);
+    assert!(frames(&events).is_empty());
+}
+
+#[test]
+fn parity_alone_can_establish_a_tunnel_width_for_a_missing_first_shard() {
+    for (wire, announced) in [
+        (1280, 1360),
+        (1264, 1360),
+        (1312, 1392),
+        (1296, 1392),
+        (1024, 1024),
+    ] {
+        for size in [42, wire + 10] {
+            let payload: Vec<_> = (0..size).map(|i| (i * 13) as u8).collect();
+            let mut packets = Host::with_packet_size(wire).frame(&payload, 2);
+            let data = packets.len() - 1;
+            packets[data - 1].truncate(32 + (size + 8) % (wire - 16));
+            if data == 1 {
+                packets[1].truncate(32 + size + 8);
+            }
+            let mut rx = VideoReceiver::new(VideoConfig {
+                packet_size: announced,
+                ..config(0x1000)
+            });
+            let mut events = Vec::new();
+            for packet in packets[1..].iter().rev() {
+                rx.receive(packet, 1, &mut events);
+            }
+            assert_eq!(rx.stats().packets_recovered, 1);
+            assert_eq!(frames(&events)[0].data(), payload, "{wire} vs {announced}");
+        }
+    }
+}
+
+#[test]
 fn recovers_lost_data_from_parity() {
     let mut host = Host::new();
     let mut rx = VideoReceiver::new(config(0x1000));
@@ -564,6 +643,38 @@ fn even_a_reported_gap_can_still_be_repaired_before_the_frame_is_retired() {
     rx.receive_in_batch(&packets[1], 18_050, true, &mut events);
     assert_eq!(rx.stats().packets_recovered, 1);
     assert_eq!(&frames(&events)[0].data()[..payload.len()], payload);
+    assert_eq!(rx.reorder_deadline_us(), None);
+}
+
+#[test]
+fn an_unanswered_speculative_invalidation_retries_an_idr_while_idle() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    let packets = host.frame(&h264_p(5000), 1);
+    for i in [0, 4, 5] {
+        rx.receive(&packets[i], 17_000, &mut events);
+    }
+    rx.expire_reorder(18_000, &mut events);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
+    )));
+    assert_eq!(rx.stats().frame_drops, 0);
+    let due = rx.reorder_deadline_us().expect("idle retry after RFI");
+    assert!((18_001..=1_017_000).contains(&due));
+    events.clear();
+    rx.expire_reorder(due - 1, &mut events);
+    assert!(events.is_empty());
+    rx.expire_reorder(due, &mut events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, VideoEvent::Signal(VideoSignal::RequestIdr)))
+            .count(),
+        1
+    );
+    assert_eq!(rx.stats().frame_drops, 1);
+    // The session's normal confirmed-loss backstop now owns further retries.
     assert_eq!(rx.reorder_deadline_us(), None);
 }
 

@@ -353,6 +353,68 @@ fn a_three_packet_reorder_between_frames_delivers_both_in_order() {
 }
 
 #[test]
+fn chained_reordering_across_three_frames_drains_every_ready_shard() {
+    let payloads = [idr(1500), h264_p(1450), h264_p(1600)];
+    for gf16 in [false, true] {
+        let mut host = Host::new();
+        host.fec_percent = 0;
+        let mut seq = 65533;
+        let mut packets = Vec::new();
+        for (i, payload) in payloads.iter().enumerate() {
+            let kind = if i == 0 { 2 } else { 1 };
+            packets.extend(if gf16 {
+                gf16_test_frame(&mut seq, i as u32 + 1, payload, kind, 1000, 100, 0)
+            } else {
+                host.frame(payload, kind)
+            });
+        }
+        assert_eq!(packets.len(), 6);
+        for order in [[0, 2, 4, 3, 1, 5], [0, 4, 2, 3, 1, 5]] {
+            let mut rx = VideoReceiver::new(config(0x1));
+            if gf16 {
+                rx.enable_gf16();
+            }
+            let mut events = Vec::new();
+            for (i, index) in order.into_iter().enumerate() {
+                rx.receive(&packets[index], i as u64 * 40, &mut events);
+            }
+            let got = frames(&events);
+            assert_eq!(got.len(), 3, "GF16 {gf16}, order {order:?}");
+            for (i, frame) in got.iter().enumerate() {
+                assert_eq!(frame.number, i as u32 + 1);
+                assert_eq!(&frame.data()[..payloads[i].len()], payloads[i]);
+                assert_eq!(frame.enqueue_time_us, [160, 160, 200][i]);
+            }
+            assert_eq!(rx.stats().packets_received, 6);
+            assert_eq!(rx.stats().frame_drops, 0);
+            assert!(signals(&events).is_empty());
+            assert_eq!(rx.reorder_deadline_us(), None);
+        }
+    }
+}
+
+#[test]
+fn chained_reordering_across_three_blocks_delivers_the_whole_frame() {
+    let mut host = Blocks::new();
+    host.fec_percent = 0;
+    let key = idr(5500);
+    let packets: Vec<_> = host.frame(&key, 2, 3).into_iter().flatten().collect();
+    assert_eq!(packets.len(), 6);
+    let mut rx = VideoReceiver::new(config(0x1));
+    let mut events = Vec::new();
+    for (i, index) in [0, 4, 2, 3, 5, 1].into_iter().enumerate() {
+        rx.receive(&packets[index], i as u64 * 40, &mut events);
+    }
+    let got = frames(&events);
+    assert_eq!(got.len(), 1);
+    assert_eq!(&got[0].data()[..key.len()], key);
+    assert_eq!(got[0].enqueue_time_us, 200);
+    assert_eq!(rx.stats().frame_drops, 0);
+    assert!(signals(&events).is_empty());
+    assert_eq!(rx.reorder_deadline_us(), None);
+}
+
+#[test]
 fn a_held_key_frame_is_released_on_idle_or_at_the_packet_limit() {
     for gf16 in [false, true] {
         let key = idr(3700);

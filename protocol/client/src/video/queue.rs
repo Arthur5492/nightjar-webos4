@@ -9,6 +9,7 @@ use super::{
     Packet, VideoConfig, VideoSignal, VideoSink, is_before16, is_before32, le32, rtp_data_offset,
 };
 use crate::fec::ReedSolomon;
+use nightjar_policy::reanchor_gate::REANCHOR_FREEZE_MAX_MS;
 
 /// Control message type of [`FecStatus`] reports.
 pub const FEC_STATUS_TYPE: u16 = 0x5502;
@@ -111,7 +112,9 @@ pub(super) struct RtpQueue {
     block_timestamp: u32,
     block_presentation_us: u64,
     rtp_unwrap: RtpTimestampUnwrapper,
-    reported_lost_frame: bool,
+    /// A speculative invalidation has gone out for this frame. Until it completes
+    /// or is retired, no confirmed drop has armed the session's IDR backstop.
+    rfi_retry_us: Option<u64>,
     /// Arrival time of the first over-budget gap in this block.
     gap_since_us: Option<u64>,
 
@@ -167,7 +170,7 @@ impl RtpQueue {
             block_timestamp: 0,
             block_presentation_us: 0,
             rtp_unwrap: RtpTimestampUnwrapper::default(),
-            reported_lost_frame: false,
+            rfi_retry_us: None,
             gap_since_us: None,
             current_frame: 1,
             current_block: 0,
@@ -191,8 +194,11 @@ impl RtpQueue {
         self.current_frame
     }
 
-    pub(super) fn gap_since_us(&self) -> Option<u64> {
-        self.gap_since_us
+    pub(super) fn recovery_deadline_us(&self) -> Option<u64> {
+        self.rfi_retry_us.or_else(|| {
+            self.gap_since_us
+                .map(|since| since.saturating_add(super::REORDER_GRACE_US))
+        })
     }
 
     /// A later block can overtake the current block's tail, or even its
@@ -243,9 +249,23 @@ impl RtpQueue {
         frame: u32,
     ) {
         if !self.records {
-            let reported = self.reported_lost_frame && frame == self.current_frame;
+            let reported = self.rfi_retry_us.is_some() && frame == self.current_frame;
             depacketizer.notify_frame_lost(frame, reported, io);
         }
+    }
+
+    fn lose_frame<S: VideoSink>(
+        &mut self,
+        frame: u32,
+        depacketizer: &mut Depacketizer,
+        io: &mut Io<S>,
+    ) {
+        self.purge_pending(io);
+        self.purge_completed(depacketizer, io);
+        self.notify_frame_lost(depacketizer, io, frame);
+        self.current_frame = frame.wrapping_add(1);
+        self.current_block = 0;
+        self.rfi_retry_us = None;
     }
 
     fn report_fec_status<S: VideoSink>(&self, io: &mut Io<S>) {
@@ -351,6 +371,17 @@ impl RtpQueue {
         io: &mut Io<S>,
         grace_us: u64,
     ) {
+        if self.rfi_retry_us.is_some_and(|due| io.now_us >= due) {
+            // Neither late data nor a repair frame answered the invalidation.
+            // Confirm the loss once so the normal backstop owns further retries.
+            if !self.pending.is_empty() {
+                self.report_fec_status(io);
+                self.finish_fec_block(io, true);
+            }
+            self.lose_frame(self.current_frame, depacketizer, io);
+            io.sink.signal(VideoSignal::RequestIdr);
+            return;
+        }
         let Some(since) = self.gap_since_us else {
             return;
         };
@@ -363,8 +394,9 @@ impl RtpQueue {
             return;
         }
         self.gap_since_us = None;
-        self.reported_lost_frame =
-            !self.records && depacketizer.predict_frame_loss(self.current_frame, io);
+        if !self.records && depacketizer.predict_frame_loss(self.current_frame, io) {
+            self.rfi_retry_us = Some(io.now_us.saturating_add(REANCHOR_FREEZE_MAX_MS * 1000));
+        }
     }
 
     /// Parity covers whole RTP packets. A tunnel can cap them below the negotiated size.
@@ -374,19 +406,36 @@ impl RtpQueue {
         let last = self.buffer_first_parity_seq.wrapping_sub(1);
         let mut full = None;
         let mut tail = 0;
+        let mut has_full_data = false;
         for packet in &self.pending {
             if packet.data_offset() != offset || packet.len > offset + self.packet_size {
                 return None;
             }
-            if packet.seq == last {
+            if packet.seq == last && self.current_block == self.last_block {
                 tail = packet.len;
-            } else if packet.len <= offset + NV_VIDEO_PACKET_SIZE
+                continue;
+            }
+            if packet.len <= offset + NV_VIDEO_PACKET_SIZE
                 || *full.get_or_insert(packet.len) != packet.len
             {
                 return None;
             }
+            has_full_data |= !packet.is_parity;
         }
-        let width = full.unwrap_or(offset + self.packet_size);
+        let width = full?;
+        // When only parity and possibly a short final shard survived, nothing
+        // on the wire corroborates the stride of a missing interior shard.
+        // Accept the negotiated size or one of the host's four tunnel caps
+        // (IPv6/IPv4, with/without the 32-byte encryption envelope). A lone
+        // final shard has no interior stride and may itself be short.
+        let payload = width - offset;
+        if !has_full_data
+            && (self.buffer_data_packets > 1 || self.current_block != self.last_block)
+            && payload != self.packet_size
+            && !matches!(payload, 1264 | 1280 | 1296 | 1312)
+        {
+            return None;
+        }
         (tail <= width).then_some(width)
     }
 
@@ -397,7 +446,7 @@ impl RtpQueue {
             // Without parity a late packet is indistinguishable from a loss. With it,
             // remember when the first gap exceeded what this block could repair.
             if self.rfi
-                && !self.reported_lost_frame
+                && self.rfi_retry_us.is_none()
                 && !self.received_oos_data
                 && self.buffer_parity_packets > 0
                 && self.missing_packets > self.buffer_parity_packets
@@ -408,18 +457,18 @@ impl RtpQueue {
             }
             return -1;
         }
-        self.gap_since_us = None;
-
-        if self.reported_lost_frame && !self.received_oos_data {
-            // The prediction was wrong; stop predicting for a while.
-            self.received_oos_data = true;
-            self.last_oos_frame_pts = self.pending[0].presentation_time_us;
-        }
-
         if self.received_data_packets == self.buffer_data_packets {
             return 0;
         }
 
+        let Some(receive_size) = self.recovery_size() else {
+            // These parity bytes cannot repair the gap. A late original still
+            // gets the usual grace before asking the host for a replacement.
+            if self.rfi && self.rfi_retry_us.is_none() && !self.records {
+                self.gap_since_us.get_or_insert(io.now_us);
+            }
+            return -1;
+        };
         let (data, parity) = (
             self.buffer_data_packets as usize,
             self.buffer_parity_packets as usize,
@@ -436,9 +485,6 @@ impl RtpQueue {
         };
 
         let total = (self.buffer_data_packets + self.buffer_parity_packets) as usize;
-        let Some(receive_size) = self.recovery_size() else {
-            return -1;
-        };
         self.fec_missing.clear();
         self.fec_missing.resize(total, true);
         // Empty boxes hold no memory.
@@ -751,12 +797,7 @@ impl RtpQueue {
                 self.finish_fec_block(io, true);
                 // Losing one block loses the rest of its frame.
                 if self.last_block != 0 && self.current_frame == frame {
-                    self.purge_pending(io);
-                    self.purge_completed(depacketizer, io);
-                    self.notify_frame_lost(depacketizer, io, self.current_frame);
-                    self.current_frame = self.current_frame.wrapping_add(1);
-                    self.current_block = 0;
-                    self.reported_lost_frame = false;
+                    self.lose_frame(self.current_frame, depacketizer, io);
                     return Err(packet);
                 }
             }
@@ -768,12 +809,7 @@ impl RtpQueue {
                 0
             };
             if block != expected {
-                self.purge_pending(io);
-                self.purge_completed(depacketizer, io);
-                self.notify_frame_lost(depacketizer, io, frame);
-                self.current_frame = frame.wrapping_add(1);
-                self.current_block = 0;
-                self.reported_lost_frame = false;
+                self.lose_frame(frame, depacketizer, io);
                 return Err(packet);
             }
 
@@ -781,6 +817,7 @@ impl RtpQueue {
             if self.current_frame != frame {
                 self.purge_completed(depacketizer, io);
                 self.notify_frame_lost(depacketizer, io, frame.wrapping_sub(1));
+                self.rfi_retry_us = None;
             }
 
             self.current_frame = frame;
@@ -797,7 +834,6 @@ impl RtpQueue {
             self.use_fast_queue_path = true;
             self.seen[..self.seen_words].fill(0);
             self.seen_words = 0;
-            self.reported_lost_frame = false;
             self.buffer_data_packets = (fec_info & 0xFFC0_0000) >> 22;
             if self.early {
                 let data = self.buffer_data_packets as usize;
@@ -858,6 +894,12 @@ impl RtpQueue {
         }
 
         if self.reconstruct_frame(io) == 0 {
+            self.gap_since_us = None;
+            if self.rfi_retry_us.is_some() && !self.received_oos_data {
+                // The prediction was wrong; stop predicting for a while.
+                self.received_oos_data = true;
+                self.last_oos_frame_pts = self.pending[0].presentation_time_us;
+            }
             self.finish_fec_block(io, false);
             self.stage_complete_fec_block(depacketizer, io);
             if self.current_block < self.last_block {
@@ -867,7 +909,7 @@ impl RtpQueue {
                 self.submit_completed_frame(depacketizer, io);
                 self.current_frame = self.current_frame.wrapping_add(1);
                 self.current_block = 0;
-                self.reported_lost_frame = false;
+                self.rfi_retry_us = None;
             }
         }
         Ok(())

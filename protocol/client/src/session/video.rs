@@ -455,7 +455,7 @@ fn receive_thread(
                     socket = next;
                     continue;
                 }
-                if reorder_deadline.is_some() {
+                if reorder_deadline.is_some_and(|due| now_us() >= due) {
                     reorder_deadline = receive_batch_stamped(
                         &shared,
                         direct.as_mut(),
@@ -623,7 +623,9 @@ fn receive_batch_stamped<'b>(
     mut route_signals: impl FnMut(&mut Vec<VideoSignal>),
 ) -> Option<u64> {
     let mut next = 0;
-    let mut expire = count == 0;
+    // An idle timeout and a resumed drain both process only buffered packets.
+    // Keep their original clock even across a blocking direct submission.
+    let mut resume_at = (count == 0).then(now_us);
     loop {
         let deadline;
         {
@@ -641,7 +643,7 @@ fn receive_batch_stamped<'b>(
             let mut section_us = None;
             let mut section_ended = signals.iter().any(ends_section);
             let mut recovery_anchor = None;
-            while !section_ended && (next < count || expire) {
+            while !section_ended && (next < count || resume_at.is_some()) {
                 let before = signals.len();
                 let drops_before = receiver.stats().frame_drops;
                 let mut sink = Sink {
@@ -652,8 +654,8 @@ fn receive_batch_stamped<'b>(
                     recovery_anchor: None,
                     frame_completed: false,
                 };
-                if std::mem::take(&mut expire) {
-                    receiver.expire_reorder(now_us(), &mut sink);
+                let (packet, now) = if let Some(now) = resume_at.take() {
+                    (None, now)
                 } else {
                     let datagram = datagram_at(next);
                     let arrival = arrival_at(next);
@@ -662,7 +664,10 @@ fn receive_batch_stamped<'b>(
                     if let Some(trace) = trace.as_mut() {
                         trace.push(now, datagram);
                     }
-                    receiver.receive_in_batch(datagram, now, next == count, &mut sink);
+                    (Some(datagram), now)
+                };
+                if receiver.receive_step(packet, now, next == count, count == 0, &mut sink) {
+                    resume_at = Some(now);
                 }
                 recovery_anchor = sink.recovery_anchor;
                 let frame_completed = sink.frame_completed;
@@ -700,6 +705,7 @@ fn receive_batch_stamped<'b>(
             *lock(&shared.stats) = stats;
         }
         // Outside the lock.
+        let finished = next >= count && resume_at.is_none();
         if let Some(d) = direct.as_deref_mut().filter(|d| !d.ready.is_empty()) {
             // Flush urgent signals (TransportFeedback, RequestIdr, InvalidateFrames) before
             // decoder submission can block waiting for an input buffer, then flush any decoder-
@@ -711,19 +717,19 @@ fn receive_batch_stamped<'b>(
             if !signals.is_empty() {
                 route_signals(signals);
             }
-            if next >= count && !expire && !d.needs_settle() {
+            if finished && !d.needs_settle() {
                 return deadline;
             }
             continue;
         }
-        if next >= count {
+        if finished {
             // The chunks behind the batch's last frame, ahead of the signals so the decoder
             // starts on them first.
             let dropped = shared.queue.offer_staged(staged);
             shared.counters.count_chunks_dropped(dropped);
         }
         route_signals(signals);
-        if next >= count && !expire {
+        if finished {
             return deadline;
         }
     }

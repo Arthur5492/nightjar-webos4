@@ -6,7 +6,8 @@
 //! streak before disabling audio FEC, omitting stale FEC status on multi-block block-0 loss,
 //! using 32-bit frame order before 16-bit sequence checks, and emitting `AudioOutput::Lost` on
 //! audio decrypt failure for Opus PLC, recovering audio when data follows parity, validating
-//! GF8 repair widths, and allowing late video shards before committing a loss).
+//! GF8 repair widths, and draining reordered shards across multiple video blocks and frames
+//! before committing a loss).
 //! The fixture is keyed by a digest of each run's inputs.
 //!
 //! The test hosts follow the Rubylight host's packetizers (`rust/core/src/packet.rs`).

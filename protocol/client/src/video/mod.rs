@@ -636,12 +636,8 @@ impl VideoReceiver {
         last: bool,
         sink: &mut impl VideoSink,
     ) {
-        self.receive_packet(datagram, now_us, sink);
-        self.drain_lookahead(now_us, last, sink);
-        if last {
-            // Give datagrams stamped exactly at the deadline priority over the timer.
-            self.predict_loss(now_us, REORDER_GRACE_US + 1, sink);
-        }
+        let mut packet = Some(datagram);
+        while self.receive_step(packet.take(), now_us, last, false, sink) {}
     }
 
     /// The next deadline on the receive clock, if any. An idle desktop must still
@@ -649,17 +645,15 @@ impl VideoReceiver {
     pub fn reorder_deadline_us(&self) -> Option<u64> {
         self.lookahead
             .front()
-            .map(|p| p.receive_time_us)
+            .map(|p| p.receive_time_us.saturating_add(REORDER_GRACE_US))
             .into_iter()
-            .chain(self.queue.gap_since_us())
+            .chain(self.queue.recovery_deadline_us())
             .min()
-            .map(|since| since.saturating_add(REORDER_GRACE_US))
     }
 
     /// Process any outstanding reorder timeout when the socket goes idle.
     pub fn expire_reorder(&mut self, now_us: u64, sink: &mut impl VideoSink) {
-        self.drain_lookahead(now_us, true, sink);
-        self.predict_loss(now_us, REORDER_GRACE_US, sink);
+        while self.receive_step(None, now_us, true, true, sink) {}
     }
 
     fn would_retire(&self, pkt: &[u8]) -> bool {
@@ -671,17 +665,63 @@ impl VideoReceiver {
         self.queue.would_retire_block(pkt)
     }
 
-    fn drain_lookahead(&mut self, now_us: u64, last: bool, sink: &mut impl VideoSink) {
-        while let Some(p) = self.lookahead.front() {
+    /// Old packets sort first for recycling, even at frame-number wrap. The
+    /// GF16 assembler accepts all blocks of the same frame in arrival order.
+    fn lookahead_order(&self, packet: &Packet) -> (i32, u8) {
+        let pkt = &packet.buf[..packet.len];
+        let (frame, block) = if self.gf16.is_some() && Self::is_gf16_packet(pkt) {
+            (le32(pkt, 20), 0)
+        } else {
+            let offset = packet.data_offset();
+            (le32(pkt, offset + 4), (pkt[offset + 11] >> 4) & 3)
+        };
+        (
+            frame.wrapping_sub(self.current_frame_number()) as i32,
+            block,
+        )
+    }
+
+    /// Pause at a frame boundary so the session can apply decoder feedback before
+    /// processing another buffered frame. Resume with no datagram and the same clock.
+    pub(crate) fn receive_step(
+        &mut self,
+        datagram: Option<&[u8]>,
+        now_us: u64,
+        last: bool,
+        idle: bool,
+        sink: &mut impl VideoSink,
+    ) -> bool {
+        let completed = self.stats.frames_completed;
+        if let Some(datagram) = datagram {
+            self.receive_packet(datagram, now_us, sink);
+        }
+        while let Some(oldest) = self.lookahead.front() {
+            if self.stats.frames_completed != completed {
+                return true;
+            }
+            // Keep the oldest arrival at the front for expiry, but feed the
+            // earliest frame and block first. A later block may have overtaken
+            // the entire intervening block. Preserve arrival order within each.
+            let (index, packet) = self
+                .lookahead
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| self.lookahead_order(p))
+                .unwrap();
             if self.lookahead.len() < LOOKAHEAD_PACKETS
-                && (!last || now_us.saturating_sub(p.receive_time_us) < REORDER_GRACE_US)
-                && self.would_retire(&p.buf[..p.len])
+                && (!last || now_us.saturating_sub(oldest.receive_time_us) < REORDER_GRACE_US)
+                && self.would_retire(&packet.buf[..packet.len])
             {
                 break;
             }
-            let packet = self.lookahead.pop_front().unwrap();
+            let packet = self.lookahead.remove(index).unwrap();
             self.submit_packet(packet, now_us, sink);
         }
+        if last {
+            // Give datagrams stamped exactly at the deadline priority over the timer.
+            self.predict_loss(now_us, REORDER_GRACE_US + u64::from(!idle), sink);
+        }
+        false
     }
 
     fn predict_loss(&mut self, now_us: u64, grace_us: u64, sink: &mut impl VideoSink) {
