@@ -102,12 +102,13 @@ impl BitrateController {
             }
         } else {
             self.congested_samples = 0;
-            // Desktop has no network queue estimate. Require clean loss,
-            // decode and jitter, and respect queue delay when measured.
+            // Desktop omits the network queue estimate. Android supplies a
+            // value even when invalid, which must break the healthy streak.
             let healthy = s.thermal_level == 0
                 && s.loss_percent.is_some_and(|loss| loss < 0.1)
-                && s.queue_ms
-                    .is_none_or(|queue| queue < 4f32.max(frame_ms / 2.0))
+                && (stats.queue_ms.is_none()
+                    || s.queue_ms
+                        .is_some_and(|queue| queue < 4f32.max(frame_ms / 2.0)))
                 && s.decode_ms.is_some_and(|decode| decode < frame_ms * 0.75)
                 && s.jitter_ms
                     .is_some_and(|jitter| jitter < 5f32.max(frame_ms * 0.25));
@@ -517,7 +518,13 @@ mod tests {
         assert_eq!(cut, 34_000);
         controller.applied(cut, cut, 3_000);
 
-        for (queue_ms, expected) in [(None, Some(34_680)), (Some(12.0), None)] {
+        for (queue_ms, expected) in [
+            (None, Some(34_680)),
+            (Some(0.0), Some(34_680)),
+            (Some(12.0), None),
+            (Some(-1.0), None),
+            (Some(f32::NAN), None),
+        ] {
             let mut recovering = controller.clone();
             let change = (4..=123).find_map(|second| {
                 recovering.sample(&Stats {
