@@ -308,10 +308,6 @@ impl Streaming {
             pacer: Pacer::with_backlog(connecting.pacing, min_interval, backlog)
                 .with_frame_pacing(settings.frame_pacing, stream_fps)
                 .with_drop_late_frames(true)
-                .with_steady_turns(
-                    crate::ios_bridge::known_foldable()
-                        && settings.simple_smoothness == nightjar_policy::simple_profile::Smoothness::Auto,
-                )
                 .with_host_frame_times(false),
             texture: VideoTexture::new(connecting.settings.upscaling == config::Upscaling::Bilinear, hdr_stream),
             upscaler: None,

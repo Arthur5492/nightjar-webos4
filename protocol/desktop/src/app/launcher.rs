@@ -20,6 +20,7 @@ thread_local! {
     /// True once the launcher UI has rendered at least one visible frame.
     static LAUNCHER_DRAWN_ONCE: Cell<bool> = const { Cell::new(false) };
     /// When the launcher last drew, for [`App::hold_full_rate`].
+    #[cfg(target_os = "ios")]
     static LAUNCHER_DREW: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -166,7 +167,7 @@ pub(crate) fn refreshes_hdr_display(kind: SDL_EventType) -> bool {
 impl App {
     /// iPhone Duo: keeps the screen at its full refresh rate while a page is under a finger, coasts or
     /// animates (the launcher drew within the last moment), and in a stream without a display link of
-    /// its own. A real Duo kept 120 Hz in a stream without this hold.
+    /// its own.
     #[cfg(target_os = "ios")]
     pub(crate) fn hold_full_rate(&self) {
         let moving = LAUNCHER_DREW.with(Cell::get).is_some_and(|drew| drew.elapsed() < Duration::from_millis(500));
@@ -1064,6 +1065,7 @@ impl App {
             return;
         }
         LAUNCHER_DRAWN_ONCE.with(|drawn| drawn.set(true));
+        #[cfg(target_os = "ios")]
         LAUNCHER_DREW.with(|drew| drew.set(Some(Instant::now())));
 
         let launch_notice = match (&self.steamos_vrr_overlay_note, &self.dock_vrr_note) {

@@ -396,13 +396,12 @@ impl Streaming {
                 SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_MOTION | SDL_EVENT_FINGER_UP | SDL_EVENT_FINGER_CANCELED => {
                     if !self.captured || !self.focused || self.plan.mic_only { return; }
                     let f = event.tfinger;
+                    let mut fallback = None;
+                    let mut flipped_touch = None;
                     // Ignore indirect touch devices (e.g. macOS Force Touch trackpads); only direct
                     // touchscreens may drive on-screen controls or screen-touch input.
                     if SDL_GetTouchDeviceType(f.touchID) != SDL_TOUCH_DEVICE_DIRECT {
                         return;
-                    }
-                    if crate::ios_bridge::known_foldable() {
-                        self.text_field.finger(kind, f.fingerID.0, f.x, f.y);
                     }
                     if cfg!(target_os = "ios") {
                         let mut win_size = (0, 0);
@@ -505,47 +504,30 @@ impl Streaming {
                             }
                         }
 
+                        // A tap on the virtual controller never asks for the PC's keyboard.
+                        if crate::ios_bridge::known_foldable() {
+                            self.text_field.finger(kind, f.fingerID.0, f.x, f.y);
+                        }
+
                         // 2. Mobile 6-mode touch engine (Trackpad, Touchpad, Direct, LocalCursor, MultiTouch, Off).
                         let touch_cfg = super::mobile_runtime::MobileRuntime::touch_config(
                             &self.settings,
                             self.facts.touch,
                         );
-                        let fallback = if self.mobile.last_video_rect.is_some() {
-                            None
-                        } else {
+                        if self.mobile.last_video_rect.is_none() {
                             let mut area = (0, 0);
                             SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
-                            let picture = self.picture_size(area);
-                            let base_rect = viewport(
-                                picture,
-                                area,
-                                self.settings.video_scaling,
-                                self.settings.align_video_top,
+                            let rect = self.mobile.video_rect(
+                                self.picture_size(area), area, density_val.clamp(1.0, 4.0),
+                                self.mobile.safe_insets_for(window), &self.settings,
                             );
-                            let safe_pt = self.mobile.safe_insets_for(window);
-                            let adj = super::mobile_runtime::adjust_video_rect(
-                                base_rect,
-                                area,
-                                safe_pt,
-                                density_val.clamp(1.0, 4.0),
-                                super::mobile_runtime::effective_safe_area_fit(
-                                    self.settings.safe_area_fit && cfg!(target_os = "ios"),
-                                    self.settings.video_scaling,
-                                ),
-                                self.settings.picture_position_x,
-                                self.settings.picture_position_y,
-                                self.mobile.zoom_scale,
-                                self.mobile.pan_x,
-                                self.mobile.pan_y,
-                            );
-                            Some((adj, area))
-                        };
+                            fallback = Some((rect, area));
+                        }
                         let vp = self.mobile.video_viewport(fallback, (win_w, win_h));
-                        let (fx, fy) = if self.settings.flip_screen && cfg!(target_os = "ios") {
-                            (1.0 - f.x, 1.0 - f.y)
-                        } else {
-                            (f.x, f.y)
-                        };
+                        if self.settings.flip_screen {
+                            flipped_touch = Some(self.mobile.flipped_touch(vp, f.x, f.y));
+                        }
+                        let (fx, fy) = flipped_touch.unwrap_or((f.x, f.y));
                         let now_ms = self.started.elapsed().as_millis() as u64;
                         let mut actions = std::mem::take(&mut self.mobile.touch_actions_scratch);
                         actions.clear();
@@ -575,7 +557,7 @@ impl Streaming {
                     }
                     if !self.facts.touch { return; }
                     let density = SDL_GetWindowPixelDensity(window).max(0.01);
-                    let (rect, area) = self.mobile.last_video_rect.unwrap_or_else(|| {
+                    let (rect, area) = self.mobile.last_video_rect.or(fallback).unwrap_or_else(|| {
                         let mut area = (0, 0);
                         SDL_GetCurrentRenderOutputSize(renderer, &mut area.0, &mut area.1);
                         let picture = self.picture_size(area);
@@ -587,10 +569,10 @@ impl Streaming {
                         .then(|| crate::ios_bridge::finger_radius(f.fingerID.0))
                         .flatten();
                     self.touch.set_contact(contact.map(|radius| radius * 2.0));
-                    if self.settings.flip_screen && cfg!(target_os = "ios") {
+                    if let Some((x, y)) = flipped_touch {
                         let mut flipped = *event;
-                        flipped.tfinger.x = 1.0 - f.x;
-                        flipped.tfinger.y = 1.0 - f.y;
+                        flipped.tfinger.x = x;
+                        flipped.tfinger.y = y;
                         self.session.input(|q| self.touch.handle(&flipped, rect, area, density, q));
                     } else {
                         self.session.input(|q| self.touch.handle(event, rect, area, density, q));

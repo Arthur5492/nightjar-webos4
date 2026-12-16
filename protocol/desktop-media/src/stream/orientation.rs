@@ -2,10 +2,12 @@
 //!
 //! The app asks iOS for landscape once, when a stream starts, and iOS turns the window again as the
 //! hand does: closing the phone turned the stream upright, small between two black bars. While the
-//! orientation setting is Auto or a landscape, only landscape is allowed. With Auto, a phone left
+//! orientation setting is Auto or Landscape (both ways), only landscape is allowed. With Auto, a phone left
 //! standing half open may turn, for the picture above the fold with the controller below it.
 
 use std::time::{Duration, Instant};
+
+use nightjar_policy::touch_modes::StreamOrientation;
 
 /// How long the phone stays half open before the window may turn: closing and opening it pass
 /// through half open in less.
@@ -19,9 +21,19 @@ pub struct TurnLock {
 }
 
 impl TurnLock {
+    /// A fixed orientation was requested at launch. Never replace it with a bidirectional lock.
+    pub fn for_stream(&mut self, orientation: StreamOrientation, half_open: bool, now: Instant) -> Option<bool> {
+        match orientation {
+            StreamOrientation::Auto => self.step(half_open, now),
+            StreamOrientation::LandscapeFlip => self.step(false, now),
+            StreamOrientation::Landscape | StreamOrientation::ReverseLandscape
+            | StreamOrientation::Portrait | StreamOrientation::Rotate => None,
+        }
+    }
+
     /// Once a pass, with whether the phone is half open: the new answer when it changed, and the
     /// first one. A stream that starts on a phone standing half open may turn at once.
-    pub fn step(&mut self, half_open: bool, now: Instant) -> Option<bool> {
+    fn step(&mut self, half_open: bool, now: Instant) -> Option<bool> {
         if half_open {
             self.half_open_since.get_or_insert(now);
         } else {
@@ -41,6 +53,19 @@ impl TurnLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_automatic_and_both_landscapes_follow_the_fold() {
+        use StreamOrientation::*;
+        let now = Instant::now();
+        for mode in [Landscape, ReverseLandscape, Portrait, Rotate] {
+            let mut lock = TurnLock::default();
+            assert_eq!(lock.for_stream(mode, false, now), None);
+            assert_eq!(lock.for_stream(mode, true, now), None);
+        }
+        assert_eq!(TurnLock::default().for_stream(Auto, true, now), Some(true));
+        assert_eq!(TurnLock::default().for_stream(LandscapeFlip, true, now), Some(false));
+    }
 
     #[test]
     fn closing_the_phone_never_lets_the_window_turn() {

@@ -610,18 +610,15 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
                 }
             } else {
                 let layout = s.mobile.active_layout(portrait);
-                // Below the fold nothing lies under the controls: they stand on a deck of their own,
-                // as plain to see as they get. The player's opacity is for controls over a picture.
                 if let Some(pane) = pane {
                     ui::onscreen_pad::draw_deck(&ctx, pane);
                 }
-                let opacity = if pane.is_some() { 100 } else { s.settings.osc_opacity };
                 ui::onscreen_pad::draw_overlay(
                     &ctx,
                     bounds,
                     layout,
                     &s.mobile.pad_runtime,
-                    opacity,
+                    s.settings.osc_opacity,
                     global_scale,
                     s.settings.osc_only_l3_r3,
                     face_style,
@@ -702,7 +699,7 @@ fn overlay_digest(
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     live.hash(&mut hasher);
-    s.mobile.fold_active.hash(&mut hasher);
+    s.mobile.controls_pane.is_some().hash(&mut hasher);
     osc_visible.hash(&mut hasher);
     if osc_visible {
         let st = s.mobile.pad_runtime.state;

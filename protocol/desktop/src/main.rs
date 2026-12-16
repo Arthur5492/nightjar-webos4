@@ -282,23 +282,6 @@ mod ios_main {
         events: Mutex<Vec<SDL_Event>>,
     }
 
-    /// iPhone Duo: keeps the size of each finger on the glass, which only its UITouch knows and only
-    /// while UIKit delivers it: SDL pushes the event, and runs this, in that moment.
-    unsafe extern "C" fn note_finger(_: *mut c_void, event: *mut SDL_Event) -> bool {
-        // SAFETY: SDL's event; the type selects the union member.
-        let (kind, finger) = unsafe { (SDL_EventType((*event).r#type), (*event).tfinger) };
-        // Only a real touch's finger id is a UITouch: SDL makes fingers of mice and pens too.
-        if matches!(kind, SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_MOTION)
-            && finger.touchID != SDL_MOUSE_TOUCHID
-            && finger.touchID != SDL_PEN_TOUCHID
-            && ios_bridge::known_foldable()
-        {
-            // SAFETY: UIKit is delivering this touch.
-            unsafe { ios_bridge::note_finger(finger.fingerID.0) };
-        }
-        true
-    }
-
     pub(super) fn enter() {
         LAUNCH.get_or_init(std::time::Instant::now);
         nightjar_core::http::set_app_version(VERSION);
@@ -356,7 +339,7 @@ mod ios_main {
                 // SAFETY: `appstate` is owned by SDL until `app_quit` reclaims it.
                 unsafe {
                     *appstate = Box::into_raw(state).cast();
-                    SDL_AddEventWatch(Some(note_finger), std::ptr::null_mut());
+                    SDL_AddEventWatch(Some(ios_bridge::watch_finger), std::ptr::null_mut());
                 }
                 SDL_APP_CONTINUE
             }
@@ -509,6 +492,9 @@ mod ios_main {
             // SAFETY: `appstate` was created with `Box::into_raw` in `app_init` and is freed once here.
             let state = unsafe { Box::from_raw(appstate as *mut IosState) };
             let mut app = state.app.into_inner();
+            // SAFETY: unregister the same callback and userdata installed by app_init.
+            unsafe { SDL_RemoveEventWatch(Some(ios_bridge::watch_finger), std::ptr::null_mut()) };
+            ios_bridge::hold_full_rate(false);
             eprintln!("nightjar: leaving");
             app.shutdown();
         }
@@ -749,7 +735,7 @@ fn init_app_inner(
         nightjar_core::hosts::HostStore::open(store.dir()).with_read_only(store.is_read_only());
     let identity_store =
         nightjar_core::hosts::IdentityStore::open(store.dir()).with_read_only(store.is_read_only());
-    let new_install = store.is_new();
+    let new_install = cfg!(target_os = "ios") && store.is_new();
     let settings = store.settings();
     // Whole frames under VRR Automatic starts on Windows V-Sync for a monitor an earlier run found
     // not refreshing on present, and this run keeps the monitors it finds (`stream::scan_sync`).

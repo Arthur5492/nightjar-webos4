@@ -144,35 +144,12 @@ impl Streaming {
             } else {
                 SDL_GetWindowPixelDensity(window).clamp(1.0, 4.0)
             };
-            let base_dst = viewport(
-                self.texture.size(),
-                (w, h),
-                self.settings.video_scaling,
-                self.settings.align_video_top,
-            );
             let safe_insets = if cfg!(target_os = "ios") {
                 self.mobile.safe_insets_for(window)
             } else {
                 super::mobile_runtime::SafeInsets::default()
             };
-            // iPhone Duo half open: the picture fills the pane above the fold.
-            let above_fold = self.mobile.picture_above_fold(self.texture.size(), (w, h), density);
-            let dst = super::mobile_runtime::adjust_video_rect(
-                above_fold.unwrap_or(base_dst),
-                (w, h),
-                safe_insets,
-                density,
-                above_fold.is_none()
-                    && (super::mobile_runtime::effective_safe_area_fit(
-                        self.settings.safe_area_fit && cfg!(target_os = "ios"),
-                        self.settings.video_scaling,
-                    ) || self.mobile.fold_active),
-                self.settings.picture_position_x,
-                self.settings.picture_position_y,
-                self.mobile.zoom_scale,
-                self.mobile.pan_x,
-                self.mobile.pan_y,
-            );
+            let dst = self.mobile.video_rect(self.texture.size(), (w, h), density, safe_insets, &self.settings);
             self.mobile.last_video_rect = Some((dst, (w, h)));
             let output = (dst.w as i32, dst.h as i32);
             let input = self.texture.size();

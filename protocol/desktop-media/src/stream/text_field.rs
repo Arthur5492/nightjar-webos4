@@ -331,6 +331,9 @@ impl TextField {
         self.focused = None;
         self.unasked = None;
         self.lowered = None;
+        self.finger = None;
+        self.tapped = None;
+        self.opened = None;
         self.away = true;
     }
 
@@ -636,6 +639,9 @@ mod tests {
         assert!(field.asked(), "the PC may answer before the finger lifts");
         field.finger(SDL_EVENT_FINGER_UP, 7, 0.5, 0.5);
         assert!(field.asked(), "a tap");
+        field.put_away();
+        assert!(!field.asked(), "a tap before closing cannot reopen the keyboard");
+        tap(&mut field, 0.5);
         field.tapped = Instant::now().checked_sub(ASKED);
         assert!(!field.asked(), "a tap long ago, as the one that started the program");
 

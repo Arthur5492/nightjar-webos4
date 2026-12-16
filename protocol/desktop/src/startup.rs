@@ -154,10 +154,14 @@ pub(crate) fn follow_headroom(window: *mut SDL_Window) {
 
 /// Captures live safe-area insets, soft keyboard height, and phone/tablet form factor for egui.
 pub(crate) fn mobile_context(window: *mut SDL_Window, zoom: f32, rail_right: bool) -> ui::safe_area::MobileContext {
+    let mobile = mobile_context_with_info(window, zoom, None);
+    if mobile.duo.is_none() {
+        return mobile;
+    }
     let (mut w, mut h) = (0, 0);
     // SAFETY: live SDL window on the main thread.
     unsafe { SDL_GetWindowSize(window, &mut w, &mut h) };
-    mobile_context_with_info(window, zoom, None).with_rail_room(egui::vec2(w as f32, h as f32) / zoom.max(0.1), rail_right)
+    mobile.with_rail_room(egui::vec2(w as f32, h as f32) / zoom.max(0.1), rail_right)
 }
 
 /// Like [`mobile_context`], reusing a cached [`ios_bridge::DisplayInfo`] when already queried this frame.

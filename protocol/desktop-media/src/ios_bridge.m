@@ -205,7 +205,8 @@ bool nj_ios_fold_division(void *ui_window, float *out_rect) {
 // window, active or not. The region alone is not enough: closed, the outer screen's window has none,
 // so an app started closed would not know the phone. Nightjar changes its behaviour only where this
 // is true. Remembered once seen.
-static bool g_foldable = false;
+// The decoder worker reads this flag when it sets up VideoToolbox.
+static _Atomic bool g_foldable = false;
 
 static bool nj_ios_model_folds(void) {
     static bool folds = false;
@@ -262,7 +263,10 @@ void nj_ios_hold_full_rate(bool hold) {
     }
     if (hold) {
         // Read again at each start: the two screens of an iPhone Duo may differ.
-        float full = (float)UIScreen.mainScreen.maximumFramesPerSecond;
+        float full = (float)nj_ios_screen_for_window(NULL).maximumFramesPerSecond;
+        if (full <= 0.0f) {
+            return;
+        }
         holder.link.preferredFrameRateRange = CAFrameRateRangeMake(full, full, full);
     }
     holder.link.paused = !hold;

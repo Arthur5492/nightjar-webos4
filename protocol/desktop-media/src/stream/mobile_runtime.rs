@@ -189,20 +189,14 @@ pub struct MobileRuntime {
     /// Per-frame cached iOS safe-area insets in window points (avoids repeated ObjC queries).
     pub cached_safe_insets: SafeInsets,
     pub has_cached_safe_insets: bool,
-    /// iPhone Duo standing half open: `cached_safe_insets` keep the picture above the fold
-    /// (`nightjar_policy::panel_follow::pane_beside_fold`), whatever the Safe-Area fit setting.
-    pub fold_active: bool,
     /// Whether the window may turn upright during the stream, on an iPhone Duo.
     pub turn_lock: super::orientation::TurnLock,
-    /// The insets, in window points, of the pane below the fold while `fold_active`: the on-screen
-    /// controls' own (`nightjar_policy::panel_follow::pane_below_fold`).
+    /// Insets in window points for the pane below an active fold, where the on-screen
+    /// controls go (`nightjar_policy::panel_follow::pane_below_fold`).
     pub controls_pane: Option<SafeInsets>,
-    /// The player closed the gamepad that fills the pane below the fold, so it stays away for the
-    /// rest of this stream (`Streaming::toggle_onscreen_controls`).
-    pub fold_pad_off: bool,
     /// iPhone Duo: since when the stream is without the focus (`Streaming::keep_focus_on_duo`).
     pub unfocused_since: Option<std::time::Instant>,
-    /// When the app last came back to the front (`Streaming::lost_while_away`).
+    /// When the app last came back to the front (`Streaming::reconnect_plan`).
     pub resumed_at: Option<std::time::Instant>,
     /// Reusable scratch buffer for `TouchStateMachine` output actions (zero alloc per motion).
     pub touch_actions_scratch: Vec<TouchAction>,
@@ -245,10 +239,8 @@ impl MobileRuntime {
             ui_zoom_factor: 1.0,
             cached_safe_insets: SafeInsets::default(),
             has_cached_safe_insets: false,
-            fold_active: false,
             turn_lock: super::orientation::TurnLock::default(),
             controls_pane: None,
-            fold_pad_off: false,
             unfocused_since: None,
             resumed_at: None,
             touch_actions_scratch: Vec::new(),
@@ -316,8 +308,8 @@ impl MobileRuntime {
 
     /// iPhone Duo half open with the fold across the window: where the picture goes, in pixels
     /// (`panel_follow::picture_above_fold`). `None` in every other posture and on other devices.
-    pub fn picture_above_fold(&self, picture: (i32, i32), area: (i32, i32), density: f32) -> Option<SDL_FRect> {
-        let controls = self.controls_pane.filter(|_| self.fold_active && self.has_cached_safe_insets)?;
+    fn picture_above_fold(&self, picture: (i32, i32), area: (i32, i32), density: f32) -> Option<SDL_FRect> {
+        let controls = self.controls_pane.filter(|_| self.has_cached_safe_insets)?;
         let safe = self.cached_safe_insets;
         let pane = nightjar_policy::panel_follow::Insets {
             top: safe.top * density,
@@ -332,6 +324,37 @@ impl MobileRuntime {
             controls.top * density,
         )
         .map(|r| SDL_FRect { x: r.x, y: r.y, w: r.w, h: r.h })
+    }
+
+    /// Rendering and input must agree even before the first frame after a fold.
+    pub(super) fn video_rect(
+        &self,
+        picture: (i32, i32),
+        area: (i32, i32),
+        density: f32,
+        safe: SafeInsets,
+        settings: &Settings,
+    ) -> SDL_FRect {
+        let above = self.picture_above_fold(picture, area, density);
+        let base = above.unwrap_or_else(|| {
+            super::viewport(picture, area, settings.video_scaling, settings.align_video_top)
+        });
+        let fit = above.is_none() && (self.controls_pane.is_some()
+            || effective_safe_area_fit(cfg!(target_os = "ios") && settings.safe_area_fit, settings.video_scaling));
+        adjust_video_rect(
+            base, area, safe, density, fit, settings.picture_position_x, settings.picture_position_y,
+            self.zoom_scale, self.pan_x, self.pan_y,
+        )
+    }
+
+    /// SDL rotates the picture about its own centre. On a half-open phone the window
+    /// centre is on the fold, so mirroring about it would send touches into the gamepad.
+    pub(super) fn flipped_touch(&self, vp: VideoViewport, x: f32, y: f32) -> (f32, f32) {
+        if self.controls_pane.is_some() {
+            (2.0 * vp.x + vp.w - x, 2.0 * vp.y + vp.h - y)
+        } else {
+            (1.0 - x, 1.0 - y)
+        }
     }
 
     /// Builds a normalized [`VideoViewport`] from the cached adjusted video rectangle, falling back
@@ -721,6 +744,25 @@ impl MobileRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_open_touch_matches_the_picture_before_and_after_a_redraw() {
+        let mut mobile = MobileRuntime::new();
+        let area = (1200, 1800);
+        let safe = SafeInsets { bottom: 470.0, ..Default::default() };
+        mobile.set_cached_safe_insets(safe);
+        mobile.controls_pane = Some(SafeInsets { top: 470.0, ..Default::default() });
+        let rect = mobile.video_rect((1920, 1080), area, 2.0, safe, &Settings::default());
+        let before = mobile.video_viewport(Some((rect, area)), (600.0, 900.0));
+        mobile.last_video_rect = Some((rect, area));
+        assert_eq!(before, mobile.video_viewport(None, (600.0, 900.0)));
+        assert!(before.y + before.h < 0.5);
+        let (x, y) = mobile.flipped_touch(before, before.x, before.y);
+        assert!((x - before.x - before.w).abs() < 0.0001);
+        assert!((y - before.y - before.h).abs() < 0.0001);
+        mobile.controls_pane = None;
+        assert_eq!(mobile.flipped_touch(before, 0.25, 0.5), (0.75, 0.5));
+    }
 
     #[test]
     fn adjust_video_rect_applies_safe_area_offset_and_zoom() {

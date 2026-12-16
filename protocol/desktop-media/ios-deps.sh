@@ -37,7 +37,11 @@ strip_bin=$(xcrun --sdk "$sdk" --find strip)
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ffmpeg_patches=("$here"/ffmpeg-patches/macos/*.patch)
-sdl_patches=("$here"/../vendor/sdl3-src/patches/metal-command-queue.patch "$here"/../vendor/sdl3-src/patches/metal-highlight-shoulder.patch "$here"/../vendor/sdl3-src/patches/metal-sharp-downscale.patch)
+sdl_patches=(
+  "$here"/../vendor/sdl3-src/patches/metal-command-queue.patch
+  "$here"/../vendor/sdl3-src/patches/metal-highlight-shoulder.patch
+  "$here"/../vendor/sdl3-src/patches/metal-sharp-downscale.patch
+)
 stamp=$(cat "$0" "${ffmpeg_patches[@]}" "${sdl_patches[@]}" | shasum -a 256 | cut -c1-12)
 work="$cache/$sdk-$arch-$IPHONEOS_DEPLOYMENT_TARGET-$stamp"
 prefix="$work/prefix"
@@ -47,7 +51,7 @@ if [[ -f "$prefix/.complete" ]]; then
 fi
 
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
-for tool in cmake meson ninja pkg-config xcrun; do
+for tool in cmake meson ninja pkg-config xcrun xxd; do
   command -v "$tool" >/dev/null || { echo "$tool is required to build Nightjar for iOS" >&2; exit 1; }
 done
 mkdir -p "$cache/downloads" "$work" "$prefix"

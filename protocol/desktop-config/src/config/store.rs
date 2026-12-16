@@ -325,7 +325,7 @@ impl Store {
 
     /// Whether nothing has saved settings here yet.
     pub fn is_new(&self) -> bool {
-        !self.dir.join("settings.json").exists()
+        matches!(self.dir.join("settings.json").try_exists(), Ok(false))
     }
 
     pub fn settings(&self) -> Settings {

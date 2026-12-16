@@ -547,12 +547,7 @@ impl App {
         // Microphone only has no video; it is going once connected.
         let reconnect = if matches!(exit, Exit::Reconnect)
             || exit.retryable(streaming.video_started() || streaming.mic_only())
-            || streaming.lost_while_away(&exit)
         {
-            if streaming.lost_while_away(&exit) {
-                // The player is waiting in front of the last picture, and the network is there.
-                streaming.reconnect_at_once();
-            }
             // SAFETY: the window lives as long as the app.
             let away = unsafe {
                 SDL_GetWindowFlags(self.window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) != 0
@@ -784,13 +779,10 @@ impl App {
             let half_open = ios_bridge::known_foldable()
                 .then(|| ios_bridge::fold_division(ios_bridge::uikit_window(window)))
                 .flatten();
-            // A landscape the player picked holds half open too.
-            use nightjar_policy::touch_modes::StreamOrientation;
-            let orientation = streaming.settings.stream_orientation;
-            let may_stand = half_open.is_some() && orientation == StreamOrientation::Auto;
             if ios_bridge::known_foldable()
-                && !matches!(orientation, StreamOrientation::Portrait | StreamOrientation::Rotate)
-                && let Some(free) = streaming.mobile.turn_lock.step(may_stand, turn_start)
+                && let Some(free) = streaming.mobile.turn_lock.for_stream(
+                    streaming.settings.stream_orientation, half_open.is_some(), turn_start,
+                )
             {
                 eprintln!("nightjar: the stream {}", if free { "may turn upright" } else { "stays sideways" });
                 ios_bridge::allow_turning(ios_bridge::uikit_window(window), free);
@@ -803,24 +795,28 @@ impl App {
                     unsafe { SDL_GetWindowSize(window, &mut w, &mut h) };
                     let size = (w as f32, h as f32);
                     (
-                        nightjar_policy::panel_follow::pane_above_fold(size, safe, fold)
-                            .unwrap_or_else(|| nightjar_policy::panel_follow::pane_beside_fold(size, safe, fold)),
+                        nightjar_policy::panel_follow::pane_above_fold(size, safe, fold).unwrap_or(safe),
                         nightjar_policy::panel_follow::pane_below_fold(size, safe, fold),
                     )
                 }
                 None => (safe, None),
             };
-            streaming.mobile.controls_pane = controls.map(|pane| stream::mobile_runtime::SafeInsets {
+            let controls = controls.map(|pane| stream::mobile_runtime::SafeInsets {
                 top: pane.top,
                 bottom: pane.bottom,
                 left: pane.left,
                 right: pane.right,
             });
-            if fold.is_some() != streaming.mobile.fold_active {
-                eprintln!("nightjar: fold {}", if fold.is_some() { "half open" } else { "flat or closed" });
+            if controls != streaming.mobile.controls_pane {
+                // A posture change need not resize the window or deliver finger-up events.
+                // Release the old controls and redraw even on a static desktop.
+                if controls.is_some() != streaming.mobile.controls_pane.is_some() {
+                    streaming.forget_fingers(&self.pads);
+                }
+                streaming.mobile.controls_pane = controls;
                 streaming.mobile.last_video_rect = None;
+                streaming.needs_redraw = true;
             }
-            streaming.mobile.fold_active = fold.is_some();
             streaming
                 .mobile
                 .set_cached_safe_insets(stream::mobile_runtime::SafeInsets {

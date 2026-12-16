@@ -104,7 +104,10 @@ impl Streaming {
                 self.settings.auto_reconnect,
                 away,
                 self.connected_ms(),
-                self.retry_now,
+                // Only shorten the wait for an already retryable exit. A host refusal
+                // after resuming must still show its reason (Exit::retryable).
+                self.retry_now || (crate::ios_bridge::known_foldable()
+                    && self.mobile.resumed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(10))),
                 self.video_started(),
             )?
         } else {
@@ -495,22 +498,6 @@ impl Streaming {
         }
     }
 
-    /// iPhone Duo: whether the PC gave this stream up while iOS held the app still, as it does when
-    /// the phone is folded and put down. The PC names no reason a reconnect goes by, but the player
-    /// is back at the stream: it reconnects as after a lost network, where Settings allows that.
-    pub fn lost_while_away(&self, exit: &Exit) -> bool {
-        const JUST_BACK: Duration = Duration::from_secs(10);
-        crate::ios_bridge::known_foldable()
-            && self.video_started()
-            && matches!(exit, Exit::Terminated(code) if host_ended_stream(*code))
-            && self.mobile.resumed_at.is_some_and(|at| at.elapsed() < JUST_BACK)
-    }
-
-    /// The next automatic reconnect starts without the first delay.
-    pub fn reconnect_at_once(&mut self) {
-        self.retry_now = true;
-    }
-
     /// Whether the stream's own display link runs, which asks iOS for the full refresh rate.
     #[cfg(target_os = "ios")]
     pub fn asks_for_full_rate(&self) -> bool {
@@ -664,34 +651,19 @@ impl Streaming {
         }
     }
 
-    /// Whether the on-screen gamepad is on: the player's own switch, and on iPhone Duo half open also
-    /// without it, since the pane below the fold has nothing else to hold.
-    pub fn onscreen_controls_on(&self) -> bool {
-        self.settings.show_onscreen_controls
-            || (self.mobile.controls_pane.is_some() && !self.mobile.fold_pad_off)
-    }
-
-    /// Whether the on-screen gamepad shows now. One the fold alone brought always gives way to a
-    /// physical controller.
+    /// Drawing and hit testing use the same controller settings on both screens.
     pub fn onscreen_pad_shown(&self, pads: &Gamepads) -> bool {
-        let chosen = self.settings.show_onscreen_controls;
         nightjar_policy::onscreen_pad::should_show_onscreen_pad(
-            self.onscreen_controls_on(),
-            self.settings.osc_auto_hide || !chosen,
-            self.settings.osc_only_l3_r3 && chosen,
+            self.settings.show_onscreen_controls,
+            self.settings.osc_auto_hide,
+            self.settings.osc_only_l3_r3,
             pads.connected_count() > 0,
         ) && self.sends_controllers()
     }
 
-    /// The player's switch for the on-screen gamepad.
     pub fn toggle_onscreen_controls(&mut self, pads: &Gamepads) {
-        let on = !self.onscreen_controls_on();
-        if self.mobile.controls_pane.is_some() {
-            self.mobile.fold_pad_off = !on;
-            self.settings.show_onscreen_controls &= on;
-        } else {
-            self.settings.show_onscreen_controls = on;
-        }
+        let on = !self.settings.show_onscreen_controls;
+        self.settings.show_onscreen_controls = on;
         if !on {
             self.release_virtual_pad(pads);
             self.mobile.osc_was_active = false;

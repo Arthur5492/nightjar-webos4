@@ -216,12 +216,44 @@ pub fn known_foldable() -> bool {
 /// Radii in points of the last fingers on the glass, by SDL finger id, the oldest first.
 static FINGERS: std::sync::Mutex<Vec<(u64, f32)>> = std::sync::Mutex::new(Vec::new());
 
+/// Extract the live UIKit touch ID. The event and its tag must come from SDL.
+unsafe fn delivered_finger(event: *const sdl3_sys::everything::SDL_Event) -> Option<u64> {
+    use sdl3_sys::everything::*;
+    // SAFETY: the caller supplies a live event. Read only the tag until it selects a finger.
+    let kind = SDL_EventType(unsafe { (*event).r#type });
+    if !matches!(kind, SDL_EVENT_FINGER_DOWN | SDL_EVENT_FINGER_MOTION) {
+        return None;
+    }
+    // SAFETY: the event tag selects this member.
+    let finger = unsafe { (*event).tfinger };
+    // SDL 3.4.20's SDL_uikitview.m uses 1 for direct UIKit touches, 2 for indirect
+    // ones. Mouse and pen emulation supply numeric finger IDs instead of UITouch.
+    (finger.touchID == SDL_TouchID(1) && finger.fingerID.0 != 0).then_some(finger.fingerID.0)
+}
+
+/// Records contact sizes while UIKit still owns the touch. Always lets the event through.
+///
+/// # Safety
+/// Register only as an SDL event watch on iOS. The pinned UIKit backend pushes direct
+/// touches synchronously on the main thread with a live UITouch pointer as the finger ID.
+pub unsafe extern "C" fn watch_finger(_: *mut c_void, event: *mut sdl3_sys::everything::SDL_Event) -> bool {
+    // SAFETY: SDL supplies the live event and the watch runs on the thread pushing it.
+    if let Some(id) = unsafe { delivered_finger(event) }
+        && unsafe { sdl3_sys::everything::SDL_IsMainThread() }
+        && known_foldable()
+    {
+        // SAFETY: UIKit is still delivering this direct touch.
+        unsafe { note_finger(id) };
+    }
+    true
+}
+
 /// Keeps the radius of the contact behind SDL's finger `id`, which on iOS is its `UITouch`.
 ///
 /// # Safety
 /// Only while UIKit delivers that touch (from an SDL event watch, as SDL pushes the event): later
 /// the object may be gone.
-pub unsafe fn note_finger(id: u64) {
+unsafe fn note_finger(id: u64) {
     #[cfg(target_os = "ios")]
     if let Ok(mut fingers) = FINGERS.lock() {
         // SAFETY: the caller's: a live UITouch.
@@ -241,7 +273,7 @@ pub unsafe fn note_finger(id: u64) {
     let _ = id;
 }
 
-/// The last radius [`note_finger`] kept for a finger, in points.
+/// The last radius [`watch_finger`] kept for a finger, in points.
 pub fn finger_radius(id: u64) -> Option<f32> {
     let fingers = FINGERS.lock().ok()?;
     fingers.iter().find(|(known, _)| *known == id).map(|(_, radius)| *radius)
@@ -827,6 +859,34 @@ pub fn parse_bonjour_poll_lines(raw: &str) -> Vec<(String, Vec<std::net::IpAddr>
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn only_direct_uikit_finger_events_supply_a_live_touch() {
+        use sdl3_sys::everything::*;
+        let finger = |kind, touch_id, id| {
+            let event = SDL_Event {
+                tfinger: SDL_TouchFingerEvent {
+                    r#type: kind,
+                    touchID: touch_id,
+                    fingerID: SDL_FingerID(id),
+                    ..Default::default()
+                },
+            };
+            // SAFETY: this is a live finger event. Extracting the ID never dereferences it.
+            unsafe { delivered_finger(&event) }
+        };
+        for kind in [SDL_EVENT_FINGER_DOWN, SDL_EVENT_FINGER_MOTION] {
+            assert_eq!(finger(kind, SDL_TouchID(1), 123), Some(123));
+            assert_eq!(finger(kind, SDL_TouchID(1), 0), None);
+            for source in [SDL_TouchID(2), SDL_MOUSE_TOUCHID, SDL_PEN_TOUCHID] {
+                assert_eq!(finger(kind, source, 123), None);
+            }
+        }
+        assert_eq!(finger(SDL_EVENT_FINGER_UP, SDL_TouchID(1), 123), None);
+        let quit = SDL_Event { r#type: SDL_EVENT_QUIT.0 };
+        // SAFETY: only the tag is read for a non-touch event.
+        assert_eq!(unsafe { delivered_finger(&quit) }, None);
+    }
 
     #[test]
     fn bonjour_poll_lines_group_filter_loopback_and_prefer_ipv4() {

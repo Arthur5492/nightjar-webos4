@@ -1,9 +1,5 @@
-//! Whether a resize of the stream's own window put it on another screen. A phone that folds
-//! (iPhone Duo, like Android's foldables) moves the app between its outer and inner screens as it
-//! opens and closes, and the window takes the new screen's size; a native-resolution stream then
-//! asks the PC for that size (`Streaming::follow_display`), as Android does for a fold
-//! (`GameVideoReconfigure`). Turning the same screen only swaps width and height: that is a
-//! turn, never a new panel, unless the stream follows turns.
+//! Screen transitions, fold geometry and HDR headroom for foldable devices. The iPhone Duo
+//! keeps a native stream at the inner resolution and fits it to the active panel locally.
 
 /// The window's pixel size before and after a resize. True when the screen it stands on changed
 /// shape (a fold or an unfold), false for no change, an unknown size or the same screen turned
@@ -74,7 +70,9 @@ pub fn pane_beside_fold(window: (f32, f32), safe: Insets, fold: Rect) -> Insets 
 /// phone stands half open with the picture above. `None` when the fold does not lie across it.
 pub fn pane_below_fold(window: (f32, f32), safe: Insets, fold: Rect) -> Option<Insets> {
     let top = fold.y + fold.h;
-    (fold.w > fold.h && fold.y > safe.top && top < window.1 - safe.bottom).then_some(Insets { top, ..safe })
+    (fold.w > fold.h && fold.h >= 0.0 && fold.y > safe.top && top < window.1 - safe.bottom
+        && fold.x < window.0 - safe.right && fold.x + fold.w > safe.left)
+        .then_some(Insets { top, ..safe })
 }
 
 /// The insets of the pane above a fold that lies across the window, the picture's while
@@ -132,6 +130,9 @@ mod tests {
         assert_eq!(pane_below_fold((669.0, 951.0), safe, across), Some(Insets { top: 495.5, ..safe }));
         let upright = Rect { x: 455.5, y: 0.0, w: 40.0, h: 669.0 };
         assert_eq!(pane_below_fold((951.0, 669.0), safe, upright), None, "a landscape stream keeps the screen");
+        let outside = Rect { x: 700.0, ..across };
+        assert_eq!(pane_below_fold((669.0, 951.0), safe, outside), None);
+        assert_eq!(pane_above_fold((669.0, 951.0), safe, outside), None);
     }
 
     #[test]
