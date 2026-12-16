@@ -94,9 +94,17 @@ mod ffi {
         pub fn nj_ios_pasteboard_read_png(out_data: *mut *mut u8, out_len: *mut usize) -> bool;
         pub fn nj_ios_free_buffer(ptr: *mut u8);
         pub fn nj_ios_defaults_write(key: *const c_char, data: *const u8, len: usize) -> bool;
-        pub fn nj_ios_defaults_read(key: *const c_char, out_data: *mut *mut u8, out_len: *mut usize) -> bool;
+        pub fn nj_ios_defaults_read(
+            key: *const c_char,
+            out_data: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn nj_ios_keychain_write(key: *const c_char, data: *const u8, len: usize) -> bool;
-        pub fn nj_ios_keychain_read(key: *const c_char, out_data: *mut *mut u8, out_len: *mut usize) -> bool;
+        pub fn nj_ios_keychain_read(
+            key: *const c_char,
+            out_data: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn nj_ios_pasteboard_write_png(data: *const u8, len: usize) -> bool;
         pub fn nj_ios_pasteboard_write_text_and_png(
             text: *const c_char,
@@ -624,8 +632,12 @@ pub fn stored_write(place: Stored, key: &str, data: &[u8]) -> bool {
         // SAFETY: `key` is NUL-terminated and `data` is valid for `data.len()` bytes; both are copied.
         unsafe {
             match place {
-                Stored::Defaults => ffi::nj_ios_defaults_write(key.as_ptr(), data.as_ptr(), data.len()),
-                Stored::Keychain => ffi::nj_ios_keychain_write(key.as_ptr(), data.as_ptr(), data.len()),
+                Stored::Defaults => {
+                    ffi::nj_ios_defaults_write(key.as_ptr(), data.as_ptr(), data.len())
+                }
+                Stored::Keychain => {
+                    ffi::nj_ios_keychain_write(key.as_ptr(), data.as_ptr(), data.len())
+                }
             }
         }
     }
@@ -637,10 +649,10 @@ pub fn stored_write(place: Stored, key: &str, data: &[u8]) -> bool {
 }
 
 /// What [`stored_write`] kept under `key`, if anything.
-pub fn stored_read(place: Stored, key: &str) -> Option<Vec<u8>> {
+pub fn stored_read(place: Stored, key: &str) -> std::io::Result<Option<Vec<u8>>> {
     #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
-        let key = std::ffi::CString::new(key).ok()?;
+        let key = std::ffi::CString::new(key).map_err(std::io::Error::other)?;
         let mut ptr: *mut u8 = std::ptr::null_mut();
         let mut len: usize = 0;
         // SAFETY: On success `ptr` is a `malloc` buffer of `len` bytes freed by `nj_ios_free_buffer`.
@@ -650,17 +662,22 @@ pub fn stored_read(place: Stored, key: &str) -> Option<Vec<u8>> {
                 Stored::Keychain => ffi::nj_ios_keychain_read(key.as_ptr(), &mut ptr, &mut len),
             }
         };
-        if !ok || ptr.is_null() || len == 0 {
-            return None;
+        if !ok && place == Stored::Keychain {
+            return Err(std::io::Error::other(
+                "could not read the Nightjar Keychain backup",
+            ));
+        }
+        if ptr.is_null() || len == 0 {
+            return Ok(None);
         }
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
         unsafe { ffi::nj_ios_free_buffer(ptr) };
-        Some(bytes)
+        Ok(Some(bytes))
     }
     #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let _ = (place, key);
-        None
+        Ok(None)
     }
 }
 

@@ -261,17 +261,21 @@ jobs:
           xcodebuild -downloadPlatform tvOS
           xcrun --sdk appletvos --show-sdk-path
           rustup toolchain install "$NIGHTJAR_TVOS_TOOLCHAIN" --profile minimal --component rust-src --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$NIGHTJAR_TVOS_TOOLCHAIN" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: 'protocol -> target'
           key: tvos-${{ hashFiles('protocol/Cargo.toml') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: media-cache
         with:
-          path: protocol/target/ios-native/*/prefix
-          key: tvos-media-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/ios-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/*.patch') }}
-      - name: Build the device .ipa (aarch64-apple-tvos)
-        run: python3 desktop/package-ios.py --tvos --ipa
+          path: protocol/target/ios-native/appletvos-*/prefix
+          key: tvos-media-${{ runner.arch }}-${{ hashFiles('protocol/desktop-media/ios-deps.sh', 'protocol/desktop-media/ffmpeg-patches/macos/*.patch', 'protocol/vendor/sdl3-src/patches/metal-command-queue.patch') }}
+      - name: Build and verify the Apple TV .ipa (aarch64-apple-tvos)
+        run: |
+          python3 desktop/package-ios.py --tvos --ipa
+          python3 desktop/tests/verify_ios_bundle.py --platform tvos --arch arm64 --max-minos "$TVOS_DEPLOYMENT_TARGET" target/aarch64-apple-tvos/release/Nightjar-*-tvos-arm64.ipa
       - name: Native library build log
         if: failure()
         run: tail -n 80 target/ios-deps-appletvos-arm64.log || true
@@ -282,3 +286,9 @@ jobs:
           path: protocol/target/aarch64-apple-tvos/release/Nightjar-*-tvos-arm64.ipa
           if-no-files-found: error
           retention-days: 7
+      # Saved by main only, as rust-cache: a branch run must not use up the repository cache.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main' && steps.media-cache.outputs.cache-hit != 'true'
+        with:
+          path: protocol/target/ios-native/appletvos-*/prefix
+          key: ${{ steps.media-cache.outputs.cache-primary-key }}

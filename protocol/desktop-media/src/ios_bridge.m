@@ -1340,6 +1340,19 @@ uint32_t nj_ios_take_pencil_taps(void) {
 // Camera QR Code Scanner for rubylight://pair and rubylight://invite
 // ---------------------------------------------------------------------------
 
+#if TARGET_OS_TV
+// Apple TV has no Scan QR action or camera permission in its bundle.
+bool nj_ios_qr_scan_start(void *ui_window) {
+    (void)ui_window;
+    return false;
+}
+
+size_t nj_ios_qr_scan_take(char *buf, size_t cap) {
+    (void)buf;
+    (void)cap;
+    return 0;
+}
+#else
 static os_unfair_lock g_qr_lock = OS_UNFAIR_LOCK_INIT;
 static char *g_qr_result = NULL;
 
@@ -1551,6 +1564,8 @@ size_t nj_ios_qr_scan_take(char *buf, size_t cap) {
     free(res);
     return copy;
 }
+
+#endif // TARGET_OS_TV
 
 // ---------------------------------------------------------------------------
 // NWBrowser (_nvstream._tcp) Bonjour LAN Discovery (no multicast entitlement)
@@ -1919,7 +1934,7 @@ bool nj_ios_keychain_write(const char *key, const uint8_t *data, size_t len) {
         }
         NSDictionary *values = @{
             (__bridge id)kSecValueData: [NSData dataWithBytes:data length:len],
-            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlock,
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         };
         OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)values);
         if (status == errSecItemNotFound) {
@@ -1948,10 +1963,13 @@ bool nj_ios_keychain_read(const char *key, uint8_t **out_data, size_t *out_len) 
         query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
         CFTypeRef result = NULL;
         OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        // Success with a null buffer means no saved item. Other failures must not
+        // cause the app to create a new identity over an inaccessible one.
+        if (status == errSecItemNotFound) {
+            return true;
+        }
         if (status != errSecSuccess) {
-            if (status != errSecItemNotFound) {
-                NSLog(@"Nightjar keychain read of %s failed: %d", key, (int)status);
-            }
+            NSLog(@"Nightjar keychain read of %s failed: %d", key, (int)status);
             return false;
         }
         return nj_ios_copy_out((__bridge_transfer NSData *)result, out_data, out_len);

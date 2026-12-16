@@ -390,6 +390,10 @@ unsafe fn route(shared: &Shared, event: &mut SDL_Event) -> bool {
             SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
                 let k = event.key;
                 let sent = shared.direct(|rules, _| {
+                    // Leave remote buttons, including Play/Pause, for the Control Center.
+                    if super::input::remote_key(cfg!(target_os = "tvos"), k.which) {
+                        return None;
+                    }
                     let key = direct_key(Some(rules), held, k.scancode, k.r#mod, k.down)?;
                     set_sent(&mut lock(&shared.sent_down).keys, key.code, k.down);
                     shared.input.input(|q| { let _ = q.send_keyboard(0x8000 | key.code, k.down, key.modifiers, key.flags); });

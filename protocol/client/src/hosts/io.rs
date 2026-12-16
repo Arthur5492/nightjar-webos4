@@ -12,6 +12,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 static DIR_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 static FILE_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+type BackupOnSave = fn(&Path, &[u8]) -> io::Result<()>;
+static BACKUP_ON_SAVE: OnceLock<BackupOnSave> = OnceLock::new();
+
+/// Installs the app's backup hook for stores on purgeable volumes (tvOS). The hook sees the
+/// exact bytes committed under the store lock, and must not re-enter the store.
+pub fn set_backup_on_save(backup: BackupOnSave) {
+    let _ = BACKUP_ON_SAVE.set(backup);
+}
+
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -148,6 +157,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> 
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
+    } else if let Some(backup) = BACKUP_ON_SAVE.get() {
+        backup(path, bytes)?;
     }
     written
 }

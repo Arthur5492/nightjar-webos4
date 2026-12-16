@@ -29,7 +29,9 @@ pub fn of(
         match SDL_EventType(event.r#type) {
             // An Apple TV's Siri Remote presses come as keys of SDL's global keyboard (id 0); a
             // keyboard paired with it has an id of its own.
-            SDL_EVENT_KEY_DOWN if cfg!(target_os = "tvos") && event.key.which == SDL_KeyboardID(0) => {
+            SDL_EVENT_KEY_DOWN
+                if cfg!(target_os = "tvos") && event.key.which == SDL_KeyboardID(0) =>
+            {
                 Some(InputSource::Remote)
             }
             SDL_EVENT_KEY_DOWN => Some(InputSource::Keyboard),
@@ -76,9 +78,23 @@ mod tests {
 
     #[test]
     fn each_device_says_what_it_is() {
-        assert_eq!(of(&event(SDL_EVENT_KEY_DOWN), sony), Some(InputSource::Keyboard));
-        assert_eq!(of(&event(SDL_EVENT_MOUSE_BUTTON_DOWN), sony), Some(InputSource::None));
-        assert_eq!(of(&event(SDL_EVENT_MOUSE_WHEEL), sony), Some(InputSource::None));
+        let mut key = event(SDL_EVENT_KEY_DOWN);
+        let global = if cfg!(target_os = "tvos") {
+            InputSource::Remote
+        } else {
+            InputSource::Keyboard
+        };
+        assert_eq!(of(&key, sony), Some(global));
+        key.key.which = SDL_KeyboardID(1);
+        assert_eq!(of(&key, sony), Some(InputSource::Keyboard));
+        assert_eq!(
+            of(&event(SDL_EVENT_MOUSE_BUTTON_DOWN), sony),
+            Some(InputSource::None)
+        );
+        assert_eq!(
+            of(&event(SDL_EVENT_MOUSE_WHEEL), sony),
+            Some(InputSource::None)
+        );
         assert_eq!(
             of(&event(SDL_EVENT_GAMEPAD_BUTTON_DOWN), sony),
             Some(InputSource::Pad(Style::PlayStation))
@@ -130,7 +146,15 @@ mod tests {
         );
         assert_eq!(
             glyphs::spoken(&InputSource::Keyboard.go(false)),
-            if cfg!(any(target_os = "macos", target_os = "ios", target_os = "tvos")) { "Return" } else { "Enter" }
+            if cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos"
+            )) {
+                "Return"
+            } else {
+                "Enter"
+            }
         );
         assert_eq!(glyphs::spoken(&InputSource::Keyboard.more(false)), "F");
         assert!(InputSource::None.go(false).is_empty() && InputSource::None.more(false).is_empty());

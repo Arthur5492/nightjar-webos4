@@ -207,7 +207,7 @@ pub struct Backup {
     /// Keeps the bytes of the named file; false when they could not be kept.
     pub save: fn(&str, &[u8]) -> bool,
     /// The bytes last kept for the named file.
-    pub load: fn(&str) -> Option<Vec<u8>>,
+    pub load: fn(&str) -> std::io::Result<Option<Vec<u8>>>,
 }
 
 static BACKUP: std::sync::OnceLock<Backup> = std::sync::OnceLock::new();
@@ -224,48 +224,50 @@ pub const BACKED_UP_FILES: &[&str] = &[
     "hosts.json",
     "settings.json",
     "profiles.json",
+    "hdr-calibration.json",
     "controllers.json",
     "shortcuts.json",
     HOTKEYS_FILE,
 ];
 
-/// A copy larger than this is not kept: tvOS stops an app whose preferences pass 1 MB.
-const BACKUP_MAX_BYTES: usize = 64 * 1024;
-
-fn back_up_copy(path: &Path, bytes: &[u8]) {
-    let Some(backup) = BACKUP.get() else { return };
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
-    if !BACKED_UP_FILES.contains(&name) {
-        return;
+/// Called after a successful write, both here and by the shared host and identity stores.
+pub fn back_up_copy(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let Some(backup) = BACKUP.get() else {
+        return Ok(());
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    if BACKED_UP_FILES.contains(&name) && !(backup.save)(name, bytes) {
+        return Err(std::io::Error::other(format!(
+            "could not keep a backup of {name}"
+        )));
     }
-    if bytes.len() > BACKUP_MAX_BYTES {
-        eprintln!("nightjar: not keeping a copy of {name}: {} bytes", bytes.len());
-    } else if !(backup.save)(name, bytes) {
-        eprintln!("nightjar: could not keep a copy of {name}");
-    }
+    Ok(())
 }
 
-/// Puts back each backed-up file missing from `dir` from its kept copy, and keeps a first copy of
-/// one that has none yet (written before there was a backup, by an older build).
-fn restore_backups(dir: &Path) {
-    let Some(backup) = BACKUP.get() else { return };
+/// Restore missing files before the shared stores open. An inaccessible Keychain must never
+/// look like first launch, which would generate and save a replacement pairing key.
+fn restore_backups(dir: &Path) -> std::io::Result<()> {
+    let Some(backup) = BACKUP.get() else {
+        return Ok(());
+    };
     for name in BACKED_UP_FILES {
         let path = dir.join(name);
-        if path.exists() {
-            if (backup.load)(name).is_none()
+        if path.try_exists()? {
+            // An existing file is authoritative. A failed migration (for instance an
+            // oversized preferences file) must not prevent the app from opening it.
+            if matches!((backup.load)(name), Ok(None))
                 && let Ok(bytes) = std::fs::read(&path)
+                && let Err(error) = back_up_copy(&path, &bytes)
             {
-                back_up_copy(&path, &bytes);
+                eprintln!("nightjar: {error}");
             }
-            continue;
-        }
-        if let Some(bytes) = (backup.load)(name) {
-            match write_private(&path, &bytes) {
-                Ok(()) => eprintln!("nightjar: restored {name} from its kept copy"),
-                Err(e) => eprintln!("nightjar: could not restore {name}: {e}"),
-            }
+        } else if let Some(bytes) = (backup.load)(name)? {
+            write_private(&path, &bytes)?;
         }
     }
+    Ok(())
 }
 
 /// The platform config directory, or `NIGHTJAR_CONFIG_DIR`. Not created here.
@@ -277,10 +279,17 @@ pub fn config_dir() -> std::io::Result<PathBuf> {
             {
                 // iOS app sandbox stores persistent app data under $HOME/Library/Application Support.
                 // tvOS refuses to create it (EPERM): an Apple TV app may only write to Caches, which
-                // the system can empty when storage runs low (pairings then have to be redone).
-                let library = if cfg!(target_os = "tvos") { "Caches" } else { "Application Support" };
+                // the system can empty when storage runs low. Store::at restores missing files.
+                let library = if cfg!(target_os = "tvos") {
+                    "Caches"
+                } else {
+                    "Application Support"
+                };
                 if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-                    return Ok(PathBuf::from(home).join("Library").join(library).join("Nightjar"));
+                    return Ok(PathBuf::from(home)
+                        .join("Library")
+                        .join(library)
+                        .join("Nightjar"));
                 }
             }
             directories::ProjectDirs::from("", "", "Nightjar")
@@ -299,7 +308,7 @@ impl Store {
 
     pub fn at(dir: PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        restore_backups(&dir);
+        restore_backups(&dir)?;
         Ok(Self {
             dir,
             read_only: false,
@@ -328,8 +337,7 @@ impl Store {
         }
         let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
         write_private(path, text.as_bytes())?;
-        back_up_copy(path, text.as_bytes());
-        Ok(())
+        back_up_copy(path, text.as_bytes())
     }
 
     /// Records that `path` could not be read and must not be replaced.

@@ -36,6 +36,11 @@ pub(crate) fn swap_macos_modifier_key(scancode: SDL_Scancode, held: SDL_Keymod) 
     (swapped_scancode, SDL_Keymod(mods))
 }
 
+/// The event filter and the main loop must agree on keys reserved for Nightjar.
+pub(super) fn remote_key(apple_tv: bool, which: SDL_KeyboardID) -> bool {
+    apple_tv && which == SDL_KeyboardID(0)
+}
+
 /// What a key sends to the PC, or None for a key without a Windows code.
 pub(super) fn key_input(
     scancode: SDL_Scancode,
@@ -158,7 +163,11 @@ pub(super) fn send_wheel(w: &SDL_MouseWheelEvent, q: &mut nightjar_core::input::
 impl Streaming {
     /// Whether Apple Command↔Alt and Option↔Win modifier swapping is active for this stream.
     pub(super) fn swap_macos_modifiers(&self) -> bool {
-        cfg!(any(target_os = "macos", target_os = "ios", target_os = "tvos")) && self.settings.swap_macos_modifiers
+        cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )) && self.settings.swap_macos_modifiers
     }
 
     /// What the input filter may send while the loop waits in the present: what this loop would
@@ -787,6 +796,14 @@ impl Streaming {
 
     /// `sent`: the input filter sent it while the loop waited in the present.
     pub(super) fn key(&mut self, k: &SDL_KeyboardEvent, sent: bool, window: *mut SDL_Window, pads: &mut Gamepads) {
+        // SDL reports Siri Remote buttons as global keyboard events. Keep them local even
+        // while input is captured. A paired keyboard still sends Pause and arrows to the PC.
+        if remote_key(cfg!(target_os = "tvos"), k.which) {
+            if k.down && !k.repeat && k.scancode == SDL_SCANCODE_PAUSE {
+                self.toggle_menu(window, pads);
+            }
+            return;
+        }
         let swap_macos = self.swap_macos_modifiers();
         if k.repeat {
             // The PC repeats a held key itself; SDL's repeated text is that key's too.
@@ -811,15 +828,6 @@ impl Streaming {
         if self.plan.mic_only
             && !(k.down && mic_only_chord(crate::shortcuts_runtime::key_action(crate::shortcuts::Scope::Stream, k.scancode, k.r#mod)))
         {
-            return;
-        }
-        // An Apple TV's remote has no chord to press and no controller in hand to open the Control
-        // Center with: its Play/Pause does (SDL gives it as Pause, of SDL's global keyboard; a paired
-        // keyboard's Pause still goes to the PC). Without it a remote alone could not leave a stream.
-        if cfg!(target_os = "tvos") && k.scancode == SDL_SCANCODE_PAUSE && k.which == SDL_KeyboardID(0) {
-            if k.down {
-                self.toggle_menu(window, pads);
-            }
             return;
         }
         // Nightjar's own chords (shortcuts.rs, the list the help shows); every other key goes to the PC.
@@ -1003,6 +1011,13 @@ impl Streaming {
 /// `mute_on_focus_loss`), while focus loss only mutes when `mute_on_focus_loss` is enabled.
 fn audio_should_mute(session_locked: bool, mute_on_focus_loss: bool, focused: bool) -> bool {
     session_locked || (mute_on_focus_loss && !focused)
+}
+
+#[test]
+fn only_the_apple_tv_remote_keeps_global_keyboard_events_local() {
+    assert!(remote_key(true, SDL_KeyboardID(0)));
+    assert!(!remote_key(true, SDL_KeyboardID(1)));
+    assert!(!remote_key(false, SDL_KeyboardID(0)));
 }
 
 #[cfg(test)]

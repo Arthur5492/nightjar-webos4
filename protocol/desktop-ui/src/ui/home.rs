@@ -233,241 +233,347 @@ impl Launcher {
         let this = &mut *self;
         // The whole window scrolls, beneath the chrome; only the words and covers keep the margin.
         let scrolled = page_scroll(ui, "home", to_top, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let mut first = true;
-                    // The hero's art lies under everything on the page, from its top.
-                    let under = Under { slot: ui.painter().add(egui::Shape::Noop), page_top: ui.cursor().top() - chrome::page_top(ui.ctx()) };
-                    // A failed read stays on screen beside the last good data.
-                    for host in &view.hosts.list {
-                        if let Some(error) = &host.native.error {
-                            ui.label(RichText::new(format!("{}: {}", host.display_name(), tr(error))).color(ERROR));
-                            ui.add_space(space::XS);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut first = true;
+            // The hero's art lies under everything on the page, from its top.
+            let under = Under {
+                slot: ui.painter().add(egui::Shape::Noop),
+                page_top: ui.cursor().top() - chrome::page_top(ui.ctx()),
+            };
+            // A failed read stays on screen beside the last good data.
+            for host in &view.hosts.list {
+                if let Some(error) = &host.native.error {
+                    ui.label(
+                        RichText::new(format!("{}: {}", host.display_name(), tr(error)))
+                            .color(ERROR),
+                    );
+                    ui.add_space(space::XS);
+                }
+            }
+            this.pairing_banner(ui, view);
+            if this.setup_card(ui, view) {
+                commands.push(Command::SaveSettings);
+            }
+            // iPhone Duo held sideways: the game at hand left of the fold, the library right of it.
+            let columns_at = ui.cursor().top();
+            let page = ui.available_rect_before_wrap();
+            let gap = safe_area::duo_column_gap(ui.ctx(), ui.ctx().content_rect());
+            if let Some(gap) = gap {
+                ui.set_max_width(gap.min - page.left());
+            }
+            let width = ui.available_width();
+            let card_w = card_grid_on(ui, CARD_GAP).1;
+            match &hero {
+                Some(hero) => {
+                    let entry = entry_for(hero.host, hero.app);
+                    this.hero_stage(ui, view, sources, hero, entry, under, &mut first, commands);
+                }
+                // No games at all: the dark stage and its one line, once the library has been read.
+                None if entries.is_empty() && !loading => this.empty_stage(ui, view, commands),
+                None => {}
+            }
+            let mut actions_shown = false;
+            if !recent_shelf.is_empty() {
+                this.shelf_head(ui, tr("Recently played"), None, &mut actions_shown);
+                // A Duo's screens are narrow enough for the cards to fill the row.
+                let widest = if safe_area::duo(ui.ctx()).is_some() {
+                    f32::INFINITY
+                } else {
+                    recent::WIDEST
+                };
+                let width = recent::card_width(width, recent_shelf.len(), widest);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(CARD_GAP);
+                    for item in &recent_shelf {
+                        if let Some(source) = sources.iter().find(|s| s.id == item.host) {
+                            this.recent_card(
+                                ui,
+                                view,
+                                source,
+                                item,
+                                width,
+                                std::mem::take(&mut first),
+                                commands,
+                            );
                         }
                     }
-                    this.pairing_banner(ui, view);
-                    if this.setup_card(ui, view) {
-                        commands.push(Command::SaveSettings);
-                    }
-                    // iPhone Duo held sideways: the game at hand left of the fold, the library right of it.
-                    let columns_at = ui.cursor().top();
-                    let page = ui.available_rect_before_wrap();
-                    let gap = safe_area::duo_column_gap(ui.ctx(), ui.ctx().content_rect());
-                    if let Some(gap) = gap {
-                        ui.set_max_width(gap.min - page.left());
-                    }
-                    let width = ui.available_width();
-                    let card_w = card_grid_on(ui, CARD_GAP).1;
-                    match &hero {
-                        Some(hero) => {
-                            let entry = entry_for(hero.host, hero.app);
-                            this.hero_stage(ui, view, sources, hero, entry, under, &mut first, commands);
+                });
+            }
+            let mut beside = gap.map(|gap| {
+                let column = Rect::from_min_max(egui::pos2(gap.max, columns_at), page.max);
+                ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("duo-library")
+                        .max_rect(column)
+                        .layout(Layout::top_down(Align::Min)),
+                )
+            });
+            let left_column = ui;
+            let ui = beside.as_mut().unwrap_or(&mut *left_column);
+            let width = ui.available_width();
+            let (columns, cover_w) =
+                grid_up_to(width, POSTER_MAX_W * this.settings.home_card_size.scale());
+            if !starred.is_empty() {
+                this.shelf_head(ui, tr("Favourites"), None, &mut actions_shown);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(POSTER_GAP, GRID_ROW_GAP);
+                    for (index, item) in starred.iter().enumerate() {
+                        let covered = has_cover(item.host, item.app_id);
+                        let art = shown_cover_art(view, item.host, item.app_id, covered);
+                        let store_key = entry_for(item.host, item.app_id)
+                            .and_then(|e| e.best().store.as_deref());
+                        let response = poster_with_store(
+                            ui,
+                            Id::unique(("cover-in", item.host, item.app_id)),
+                            &item.title,
+                            art,
+                            Badge::None,
+                            store_key,
+                            cover_w,
+                        );
+                        if covered {
+                            request_cover(ui, view, item.host, item.app_id, &response, commands);
                         }
-                        // No games at all: the dark stage and its one line, once the library has been read.
-                        None if entries.is_empty() && !loading => this.empty_stage(ui, view, commands),
-                        None => {}
-                    }
-                    let mut actions_shown = false;
-                    if !recent_shelf.is_empty() {
-                        this.shelf_head(ui, tr("Recently played"), None, &mut actions_shown);
-                        // A Duo's screens are narrow enough for the cards to fill the row.
-                        let widest = if safe_area::duo(ui.ctx()).is_some() { f32::INFINITY } else { recent::WIDEST };
-                        let width = recent::card_width(width, recent_shelf.len(), widest);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::splat(CARD_GAP);
-                            for item in &recent_shelf {
-                                if let Some(source) = sources.iter().find(|s| s.id == item.host) {
-                                    this.recent_card(ui, view, source, item, width, std::mem::take(&mut first), commands);
-                                }
+                        let key = favourite_key(item);
+                        let game = entry_for(item.host, item.app_id)
+                            .map_or(key.as_str(), |e| e.key.as_str());
+                        this.focus_card(&response, &key, game, std::mem::take(&mut first));
+                        if response.clicked() {
+                            this.open(Screen::Game {
+                                host: item.host,
+                                app: item.app_id,
+                            });
+                        }
+                        if response.has_focus() && unstar_pressed(ui) {
+                            commands.push(Command::ToggleFavourite(item.favourite.clone()));
+                            // The focus moves to the next favourite (else the previous), not back to the top.
+                            match favourite_neighbour(starred, index) {
+                                Some(near) => this.restore_key = Some(near),
+                                None => this.focus_screen = true,
                             }
-                        });
+                        }
+                        let dots = cover_dots(ui, &response, shelf_image(&response), Badge::None);
+                        if let Some(anchor) = menu_request(ui, &response, dots.as_ref()) {
+                            this.open_menu(
+                                Dialog::GameMenu {
+                                    host: item.host,
+                                    game: GameTarget::Library {
+                                        app: item.app_id,
+                                        favourite: true,
+                                    },
+                                },
+                                anchor,
+                                key,
+                            );
+                        }
                     }
-                    let mut beside = gap.map(|gap| {
-                        let column = Rect::from_min_max(egui::pos2(gap.max, columns_at), page.max);
-                        ui.new_child(egui::UiBuilder::new().id_salt("duo-library").max_rect(column).layout(Layout::top_down(Align::Min)))
-                    });
-                    let left_column = ui;
-                    let ui = beside.as_mut().unwrap_or(&mut *left_column);
-                    let width = ui.available_width();
-                    let (columns, cover_w) = grid_up_to(width, POSTER_MAX_W * this.settings.home_card_size.scale());
-                    if !starred.is_empty() {
-                        this.shelf_head(ui, tr("Favourites"), None, &mut actions_shown);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(POSTER_GAP, GRID_ROW_GAP);
-                            for (index, item) in starred.iter().enumerate() {
-                                let covered = has_cover(item.host, item.app_id);
-                                let art = shown_cover_art(view, item.host, item.app_id, covered);
-                                let store_key = entry_for(item.host, item.app_id).and_then(|e| e.best().store.as_deref());
-                                let response = poster_with_store(
-                                    ui,
-                                    Id::unique(("cover-in", item.host, item.app_id)),
-                                    &item.title,
-                                    art,
-                                    Badge::None,
-                                    store_key,
-                                    cover_w,
+                });
+            }
+            if entries.is_empty() && (loading || hero.is_some()) {
+                this.shelf_head(ui, tr("Library"), None, &mut actions_shown);
+                if loading {
+                    ui.add_space(space::S);
+                    loading_covers(ui, tr("Loading the games…"), 1, true, this.cover_widest());
+                } else {
+                    ui.label(RichText::new(tr("No games to show yet. They appear here once a PC that shares its game library is online.")).color(ON_SURFACE_VARIANT));
+                    this.empty_library_way(ui, view, commands);
+                }
+            }
+            // One row per store (or one for the library), as many covers as fit and an All tile for
+            // the rest. The Grid view shows each row whole, as does a library of one kind by store.
+            let whole = this.settings.home_layout == HomeLayout::Grid
+                || (rows.len() == 1 && group == HomeGroup::Store);
+            for row in rows {
+                let name = match &row.kind {
+                    console::RowKind::Store { name, .. } => name.as_str(),
+                    console::RowKind::Games => tr("Games"),
+                    console::RowKind::Other => tr("Other apps"),
+                    console::RowKind::Library => tr("Library"),
+                    console::RowKind::Collection { name } => name.as_str(),
+                    console::RowKind::NoCollection => tr("No collection"),
+                    console::RowKind::Installed => tr("Installed"),
+                    console::RowKind::NotInstalled => tr("Not installed"),
+                };
+                this.shelf_head(ui, name, Some(row), &mut actions_shown);
+                // The List layout: every game of the row as a line, under each other.
+                if this.settings.home_layout == HomeLayout::List {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let row_key = row.key.as_str();
+                    let want_first = std::mem::take(&mut first);
+                    let mut pinned = Vec::with_capacity(3);
+                    if want_first
+                        && this.focus_screen
+                        && this.restore_key.is_none()
+                        && !row.game_indices.is_empty()
+                    {
+                        push_pinned_row(&mut pinned, Some(0));
+                    }
+                    for wanted in [&this.restore_key, &this.focused_key].into_iter().flatten() {
+                        if let Some(rest) = wanted.strip_prefix(row_key)
+                            && let Some(game_key) = rest.strip_prefix(":game:")
+                            && let Some(pos) = row
+                                .game_indices
+                                .iter()
+                                .position(|&idx| entries[idx].key == game_key)
+                        {
+                            push_pinned_row(&mut pinned, Some(pos));
+                        }
+                    }
+                    ui.push_id(row_key, |ui| {
+                        draw_culled_rows(
+                            ui,
+                            row.game_indices.len(),
+                            LIST_ROW_H + space::XS,
+                            &pinned,
+                            |ui, idx| {
+                                let entry = &entries[row.game_indices[idx]];
+                                let line = console::list_line(
+                                    entry,
+                                    console::last_played(entry, sources, &this.recents),
+                                    now,
                                 );
-                                if covered {
-                                    request_cover(ui, view, item.host, item.app_id, &response, commands);
-                                }
-                                let key = favourite_key(item);
-                                let game = entry_for(item.host, item.app_id).map_or(key.as_str(), |e| e.key.as_str());
-                                this.focus_card(&response, &key, game, std::mem::take(&mut first));
-                                if response.clicked() {
-                                    this.open(Screen::Game { host: item.host, app: item.app_id });
-                                }
-                                if response.has_focus() && unstar_pressed(ui) {
-                                    commands.push(Command::ToggleFavourite(item.favourite.clone()));
-                                    // The focus moves to the next favourite (else the previous), not back to the top.
-                                    match favourite_neighbour(starred, index) {
-                                        Some(near) => this.restore_key = Some(near),
-                                        None => this.focus_screen = true,
-                                    }
-                                }
-                                let dots = cover_dots(ui, &response, shelf_image(&response), Badge::None);
-                                if let Some(anchor) = menu_request(ui, &response, dots.as_ref()) {
-                                    this.open_menu(Dialog::GameMenu { host: item.host, game: GameTarget::Library { app: item.app_id, favourite: true } }, anchor, key);
-                                }
-                            }
-                        });
-                    }
-                    if entries.is_empty() && (loading || hero.is_some()) {
-                        this.shelf_head(ui, tr("Library"), None, &mut actions_shown);
-                        if loading {
-                            ui.add_space(space::S);
-                            loading_covers(ui, tr("Loading the games…"), 1, true, this.cover_widest());
-                        } else {
-                            ui.label(RichText::new(tr("No games to show yet. They appear here once a PC that shares its game library is online.")).color(ON_SURFACE_VARIANT));
-                            this.empty_library_way(ui, view, commands);
-                        }
-                    }
-                    // One row per store (or one for the library), as many covers as fit and an All tile for
-                    // the rest. The Grid view shows each row whole, as does a library of one kind by store.
-                    let whole = this.settings.home_layout == HomeLayout::Grid || (rows.len() == 1 && group == HomeGroup::Store);
-                    for row in rows {
-                        let name = match &row.kind {
-                            console::RowKind::Store { name, .. } => name.as_str(),
-                            console::RowKind::Games => tr("Games"),
-                            console::RowKind::Other => tr("Other apps"),
-                            console::RowKind::Library => tr("Library"),
-                            console::RowKind::Collection { name } => name.as_str(),
-                            console::RowKind::NoCollection => tr("No collection"),
-                            console::RowKind::Installed => tr("Installed"),
-                            console::RowKind::NotInstalled => tr("Not installed"),
-                        };
-                        this.shelf_head(ui, name, Some(row), &mut actions_shown);
-                        // The List layout: every game of the row as a line, under each other.
-                        if this.settings.home_layout == HomeLayout::List {
-                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                            let row_key = row.key.as_str();
-                            let want_first = std::mem::take(&mut first);
-                            let mut pinned = Vec::with_capacity(3);
-                            if want_first && this.focus_screen && this.restore_key.is_none() && !row.game_indices.is_empty() {
-                                push_pinned_row(&mut pinned, Some(0));
-                            }
-                            for wanted in [&this.restore_key, &this.focused_key].into_iter().flatten() {
-                                if let Some(rest) = wanted.strip_prefix(row_key)
-                                    && let Some(game_key) = rest.strip_prefix(":game:")
-                                    && let Some(pos) = row.game_indices.iter().position(|&idx| entries[idx].key == game_key)
-                                {
-                                    push_pinned_row(&mut pinned, Some(pos));
-                                }
-                            }
-                            ui.push_id(row_key, |ui| {
-                                draw_culled_rows(ui, row.game_indices.len(), LIST_ROW_H + space::XS, &pinned, |ui, idx| {
-                                    let entry = &entries[row.game_indices[idx]];
-                                    let line = console::list_line(entry, console::last_played(entry, sources, &this.recents), now);
-                                    this.library_line(ui, view, row_key, entry, &line, width.min(LIST_MAX_W), want_first && idx == 0, commands);
-                                    ui.add_space(space::XS);
-                                });
-                            });
-                            continue;
-                        }
-                        // The hero stands above its own shelf (unless Grid shows every game whole); the count and All still hold it.
-                        // A shelf that held only the hero keeps it, or it would stand empty under its count.
-                        let all: Vec<&console::Entry> = row.game_indices.iter().map(|&idx| &entries[idx]).collect();
-                        let games: Vec<&console::Entry> = if this.settings.home_layout == HomeLayout::Grid {
-                            all
-                        } else {
-                            let rest: Vec<&console::Entry> = all.iter().copied().filter(|e| !e.copies.iter().any(|c| is_hero(c.host, c.app_id))).collect();
-                            if rest.is_empty() { all } else { rest }
-                        };
-                        let (shown, more) = if whole { (games.len(), false) } else { console::fit_row(games.len(), columns) };
-                        // What a screen reader says for the tile: whose games it opens, and how many.
-                        let total_in_row = row.game_indices.len();
-                        let said = match &row.kind {
-                            console::RowKind::Store { name, .. } | console::RowKind::Collection { name } => trf("All {} games, {}", &[name, &total_in_row]),
-                            console::RowKind::Other => trf("All other apps, {}", &[&total_in_row]),
-                            console::RowKind::Games
-                            | console::RowKind::Library
-                            | console::RowKind::NoCollection
-                            | console::RowKind::Installed
-                            | console::RowKind::NotInstalled => trf("All games, {}", &[&total_in_row]),
-                        };
-                        let games = &games[..shown];
-                        // At one column no cover fits beside the tile: the tile is the row.
-                        let lines: Vec<&[&console::Entry]> = if games.is_empty() && more { vec![games] } else { games.chunks(columns).collect() };
-                        let row_key = row.key.as_str();
-                        let want_first = std::mem::take(&mut first);
-                        let mut pinned = Vec::with_capacity(3);
-                        if want_first && this.focus_screen && this.restore_key.is_none() && !lines.is_empty() {
-                            push_pinned_row(&mut pinned, Some(0));
-                        }
-                        for wanted in [&this.restore_key, &this.focused_key].into_iter().flatten() {
-                            if let Some(rest) = wanted.strip_prefix(row_key)
-                                && let Some(game_key) = rest.strip_prefix(":game:")
-                                && let Some(pos) = games.iter().position(|e| e.key == game_key)
-                            {
-                                push_pinned_row(&mut pinned, Some(pos / columns));
-                            } else if wanted.strip_prefix("all:").is_some_and(|k| k == row_key)
-                                && more
-                                && !lines.is_empty()
-                            {
-                                push_pinned_row(&mut pinned, Some(lines.len() - 1));
-                            }
-                        }
-                        ui.push_id(row_key, |ui| {
-                            draw_culled_rows(ui, lines.len(), cover_height(cover_w) + GRID_ROW_GAP, &pinned, |ui, line_idx| {
-                                let line = lines[line_idx];
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = POSTER_GAP;
-                                    for (col_idx, entry) in line.iter().enumerate() {
-                                        this.library_cover(ui, view, Some(row_key), entry, cover_w, want_first && line_idx == 0 && col_idx == 0, commands);
-                                    }
-                                    if more && line.len() < columns {
-                                        let tile = all_tile(ui, total_in_row, &said, cover_w);
-                                        this.focus_item(&tile, &format!("all:{row_key}"), want_first && line_idx == 0 && line.is_empty());
-                                        if tile.clicked() {
-                                            this.library_filter = row.filter.clone();
-                                            this.open(Screen::AllGames);
-                                        }
-                                    }
-                                });
-                                ui.add_space(GRID_ROW_GAP);
-                            });
-                        });
-                    }
-                    // In two columns the PCs go under the game at hand, where the left one has room: below
-                    // the library they would start under the screen's edge.
-                    this.shelf_head(left_column, tr("PCs"), None, &mut actions_shown);
-                    left_column.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::splat(CARD_GAP);
-                        for (host, source) in view.hosts.list.iter().zip(sources) {
-                            // A PC to pair has no games to speak of yet: its state alone fits the card.
-                            let line = if host.paired() { console::host_line(source).text() } else { String::new() };
-                            let response = host_card(ui, host, &line, card_w);
-                            let key = format!("host:{}", host.id);
-                            this.focus_item(&response, &key, std::mem::take(&mut first));
-                            if response.clicked() {
-                                host_clicked(host, this.settings.quick_resume, commands);
-                            }
-                            if let Some(anchor) = menu_request(ui, &response, None) {
-                                this.open_menu(Dialog::HostOptions { host: host.id }, anchor, key);
-                            }
-                        }
+                                this.library_line(
+                                    ui,
+                                    view,
+                                    row_key,
+                                    entry,
+                                    &line,
+                                    width.min(LIST_MAX_W),
+                                    want_first && idx == 0,
+                                    commands,
+                                );
+                                ui.add_space(space::XS);
+                            },
+                        );
                     });
-                    if let Some(beside) = beside {
-                        left_column.advance_cursor_after_rect(beside.min_rect());
+                    continue;
+                }
+                // The hero stands above its own shelf (unless Grid shows every game whole); the count and All still hold it.
+                // A shelf that held only the hero keeps it, or it would stand empty under its count.
+                let entries_in_row = || row.game_indices.iter().map(|&idx| &entries[idx]);
+                let mut games: Vec<&console::Entry> = entries_in_row().collect();
+                if this.settings.home_layout != HomeLayout::Grid && games.len() > 1 {
+                    games.retain(|e| !e.copies.iter().any(|c| is_hero(c.host, c.app_id)));
+                    if games.is_empty() {
+                        games.extend(entries_in_row());
                     }
+                }
+                let (shown, more) = if whole {
+                    (games.len(), false)
+                } else {
+                    console::fit_row(games.len(), columns)
+                };
+                // What a screen reader says for the tile: whose games it opens, and how many.
+                let total_in_row = row.game_indices.len();
+                let said = match &row.kind {
+                    console::RowKind::Store { name, .. }
+                    | console::RowKind::Collection { name } => {
+                        trf("All {} games, {}", &[name, &total_in_row])
+                    }
+                    console::RowKind::Other => trf("All other apps, {}", &[&total_in_row]),
+                    console::RowKind::Games
+                    | console::RowKind::Library
+                    | console::RowKind::NoCollection
+                    | console::RowKind::Installed
+                    | console::RowKind::NotInstalled => trf("All games, {}", &[&total_in_row]),
+                };
+                let games = &games[..shown];
+                // At one column no cover fits beside the tile: the tile is the row.
+                let lines: Vec<&[&console::Entry]> = if games.is_empty() && more {
+                    vec![games]
+                } else {
+                    games.chunks(columns).collect()
+                };
+                let row_key = row.key.as_str();
+                let want_first = std::mem::take(&mut first);
+                let mut pinned = Vec::with_capacity(3);
+                if want_first
+                    && this.focus_screen
+                    && this.restore_key.is_none()
+                    && !lines.is_empty()
+                {
+                    push_pinned_row(&mut pinned, Some(0));
+                }
+                for wanted in [&this.restore_key, &this.focused_key].into_iter().flatten() {
+                    if let Some(rest) = wanted.strip_prefix(row_key)
+                        && let Some(game_key) = rest.strip_prefix(":game:")
+                        && let Some(pos) = games.iter().position(|e| e.key == game_key)
+                    {
+                        push_pinned_row(&mut pinned, Some(pos / columns));
+                    } else if wanted.strip_prefix("all:").is_some_and(|k| k == row_key)
+                        && more
+                        && !lines.is_empty()
+                    {
+                        push_pinned_row(&mut pinned, Some(lines.len() - 1));
+                    }
+                }
+                ui.push_id(row_key, |ui| {
+                    draw_culled_rows(
+                        ui,
+                        lines.len(),
+                        cover_height(cover_w) + GRID_ROW_GAP,
+                        &pinned,
+                        |ui, line_idx| {
+                            let line = lines[line_idx];
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = POSTER_GAP;
+                                for (col_idx, entry) in line.iter().enumerate() {
+                                    this.library_cover(
+                                        ui,
+                                        view,
+                                        Some(row_key),
+                                        entry,
+                                        cover_w,
+                                        want_first && line_idx == 0 && col_idx == 0,
+                                        commands,
+                                    );
+                                }
+                                if more && line.len() < columns {
+                                    let tile = all_tile(ui, total_in_row, &said, cover_w);
+                                    this.focus_item(
+                                        &tile,
+                                        &format!("all:{row_key}"),
+                                        want_first && line_idx == 0 && line.is_empty(),
+                                    );
+                                    if tile.clicked() {
+                                        this.library_filter = row.filter.clone();
+                                        this.open(Screen::AllGames);
+                                    }
+                                }
+                            });
+                            ui.add_space(GRID_ROW_GAP);
+                        },
+                    );
+                });
+            }
+            // In two columns the PCs go under the game at hand, where the left one has room: below
+            // the library they would start under the screen's edge.
+            this.shelf_head(left_column, tr("PCs"), None, &mut actions_shown);
+            left_column.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(CARD_GAP);
+                for (host, source) in view.hosts.list.iter().zip(sources) {
+                    // A PC to pair has no games to speak of yet: its state alone fits the card.
+                    let line = if host.paired() {
+                        console::host_line(source).text()
+                    } else {
+                        String::new()
+                    };
+                    let response = host_card(ui, host, &line, card_w);
+                    let key = format!("host:{}", host.id);
+                    this.focus_item(&response, &key, std::mem::take(&mut first));
+                    if response.clicked() {
+                        host_clicked(host, this.settings.quick_resume, commands);
+                    }
+                    if let Some(anchor) = menu_request(ui, &response, None) {
+                        this.open_menu(Dialog::HostOptions { host: host.id }, anchor, key);
+                    }
+                }
+            });
+            if let Some(beside) = beside {
+                left_column.advance_cursor_after_rect(beside.min_rect());
+            }
         });
         self.page_scrolled = scrolled;
     }

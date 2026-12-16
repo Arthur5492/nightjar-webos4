@@ -516,7 +516,7 @@ def main():
         parser.error(f"--ipa is only for physical device ({spec['sdks'][0]}) builds, not --simulator")
     if platform == "tvos":
         # Every cargo and rustc call below (metadata, sysroot, build) uses the std-building toolchain.
-        os.environ.setdefault("RUSTUP_TOOLCHAIN", TVOS_TOOLCHAIN)
+        os.environ["RUSTUP_TOOLCHAIN"] = TVOS_TOOLCHAIN
 
     triple = RUST_TARGETS[(sdk, args.arch)]
     profile = "debug" if args.debug else "release"
