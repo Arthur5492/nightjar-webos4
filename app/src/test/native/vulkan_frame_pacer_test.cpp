@@ -705,6 +705,36 @@ void testRefreshIndexAcrossPauses() {
         }
     }
 
+    // Every callback is a new pause. No short interval runs the resumed
+    // clock fit, but the history and its pending gaps must stay bounded.
+    FramePacer sparse(PacingMode::Balanced, 60, 8'333'333, JitterBuffer::Balanced);
+    for (int i = 0; i <= 10'000; ++i) {
+        assert(!sparse.trackVsync(kStartNs + i * 100 * kMs));
+        assert(sparse.vsyncIndex() == 12 * i);
+        assert(sparse.pendingPausesForTest() <= pacer_detail::kVsyncWindow);
+    }
+
+    // Each gap projects to 79 ticks at 120 Hz, then the OS confirms 78 at
+    // 118.5 Hz. The corrections outlive the window before a short interval
+    // can reclaim even one slot. All 600 must still be applied on resume.
+    FramePacer corrections(PacingMode::Balanced, 60, 8'333'333, JitterBuffer::Balanced);
+    int64_t time = kStartNs;
+    assert(!corrections.trackVsync(time));
+    for (int i = 1; i <= 600; ++i) {
+        time += 78 * 8'438'819;
+        assert(!corrections.trackVsync(time));
+        assert(corrections.setVsyncPeriod(8'438'819, true));
+        assert(corrections.setVsyncPeriod(8'333'333, true));
+        assert(corrections.vsyncIndex() == 79 * i);
+        assert(corrections.pendingPausesForTest() <= pacer_detail::kVsyncWindow);
+    }
+    for (int i = 1; i <= 620; ++i) {
+        time += 8'333'333;
+        assert(!corrections.trackVsync(time));
+        assert(corrections.vsyncIndex() == 600 * 79 + std::max(0, i - 600));
+    }
+    assert(corrections.pendingPausesForTest() == 0);
+
     // A real miss advances the counter. A delayed run of the same duration
     // followed by a short catch-up interval must leave that count intact.
     for (int hz : {24, 120, 240, 480}) {

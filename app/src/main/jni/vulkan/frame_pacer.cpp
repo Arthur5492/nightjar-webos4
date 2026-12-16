@@ -1328,6 +1328,20 @@ bool FramePacer::trackVsync(int64_t vsyncNs) {
     if (vsyncs_.size() > kVsyncWindow) {
         vsyncs_.pop_front();
     }
+    // Age pauses with their evidence, even when every callback starts a gap.
+    if (!pauses_.empty()) {
+        const int64_t oldest = vsyncs_.size() == kVsyncWindow ? vsyncs_.front().timeNs : 0;
+        pauses_.erase(std::remove_if(pauses_.begin(), pauses_.end(), [oldest](const Pause& pause) {
+            return (!pause.durationNs || pause.resumeNs <= oldest) && !pause.adjustment;
+        }), pauses_.end());
+        // At most one pause starts per sample. If pending corrections alone
+        // overflow the window, the oldest two now shift every sample equally.
+        if (pauses_.size() > kVsyncWindow) {
+            pauses_[1].adjustment += pauses_.front().adjustment;
+            pauses_[1].durationNs = 0;
+            pauses_.erase(pauses_.begin());
+        }
+    }
     if (vsyncs_.size() < kMinVsyncsForPeriod) {
         return changed;
     }

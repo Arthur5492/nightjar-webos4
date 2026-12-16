@@ -185,6 +185,12 @@ final class GameMouseInput {
                 && buttonState == 0) {
             return false;
         }
+        // Finger input on a non-relative touchscreen+mouse source (e.g. 12290) is touch, never a physical mouse,
+        // even on external touchscreens, pre-Android-10 devices, or events without an InputDevice (#222).
+        if (!relativeMouseEvent && toolType == MotionEvent.TOOL_TYPE_FINGER
+                && (eventSource & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN) {
+            return false;
+        }
         if (!hasDevice) {
             return true;
         }

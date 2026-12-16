@@ -1048,12 +1048,22 @@ public class GameMouseInputTest {
                 false, true, "Wireless Controller"));
 
         // Touch/finger or virtual pointer emitting 12290 (SOURCE_TOUCHSCREEN | SOURCE_MOUSE) must not
-        // latch physical mouse mode and strip the host OS cursor on idd-push (#222).
+        // latch physical mouse mode and strip the host OS cursor on idd-push (#222), whether internal,
+        // external / pre-Android-10, or missing an InputDevice.
         assertFalse(GameMouseInput.isPhysicalMouseEventCandidate(
                 12290, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_FINGER,
                 true, false, false,
                 InputDevice.SOURCE_TOUCHSCREEN | InputDevice.SOURCE_MOUSE,
                 false, false, "Lenovo Touchscreen"));
+        assertFalse(GameMouseInput.isPhysicalMouseEventCandidate(
+                12290, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_FINGER,
+                true, false, true,
+                InputDevice.SOURCE_TOUCHSCREEN | InputDevice.SOURCE_MOUSE,
+                false, false, "External Touchscreen"));
+        assertFalse(GameMouseInput.isPhysicalMouseEventCandidate(
+                12290, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_FINGER,
+                false, false, false, 0,
+                false, false, null));
         assertFalse(GameMouseInput.isPhysicalMouseEventCandidate(
                 12290, MotionEvent.ACTION_HOVER_MOVE, 0, MotionEvent.TOOL_TYPE_MOUSE,
                 true, true, false,

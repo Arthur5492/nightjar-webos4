@@ -558,6 +558,8 @@ private:
     mutable std::vector<int64_t> costScratch_;
 
 public:
+    size_t pendingPausesForTest() const { return pauses_.size(); }
+
     // Capacity of the scratch vectors, for the test that they stop growing after warm-up
     size_t scratchCapacityForTest() const {
         return deltaScratch_.capacity() + spacingScratch_.capacity() + costScratch_.capacity();

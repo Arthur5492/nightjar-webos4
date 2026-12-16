@@ -1,5 +1,5 @@
 ## en
-- Added a **Display phase lock** setting next to V-Sync, and restricted **VRR** to displays that actually support adaptive or variable refresh.
+- Added a **Display phase lock** setting next to V-Sync, and disabled **VRR** on displays known not to support adaptive or variable refresh.
 - Fixed Phase Lock accuracy and Vulkan pacing across fractional refresh rates and display switches, and added PC frame-time summary stats to problem reports.
 
 ## desktop
