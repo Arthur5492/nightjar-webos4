@@ -1038,6 +1038,92 @@ public class GameMouseInputTest {
     }
 
     @Test
+    public void physicalMouseClassifierRejectsVirtualOrFinger12290AndGamepadRelativeAndTracksCompositeExternalMice()
+            throws Exception {
+        // Real gamepad sending SOURCE_MOUSE_RELATIVE must not latch physical mouse mode.
+        assertFalse(GameMouseInput.isPhysicalMouseEventCandidate(
+                InputDevice.SOURCE_MOUSE_RELATIVE, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_UNKNOWN,
+                true, false, true,
+                InputDevice.SOURCE_MOUSE_RELATIVE | InputDevice.SOURCE_GAMEPAD,
+                false, true, "Wireless Controller"));
+
+        // Touch/finger or virtual pointer emitting 12290 (SOURCE_TOUCHSCREEN | SOURCE_MOUSE) must not
+        // latch physical mouse mode and strip the host OS cursor on idd-push (#222).
+        assertFalse(GameMouseInput.isPhysicalMouseEventCandidate(
+                12290, MotionEvent.ACTION_MOVE, 0, MotionEvent.TOOL_TYPE_FINGER,
+                true, false, false,
+                InputDevice.SOURCE_TOUCHSCREEN | InputDevice.SOURCE_MOUSE,
+                false, false, "Lenovo Touchscreen"));
+        assertFalse(GameMouseInput.isPhysicalMouseEventCandidate(
+                12290, MotionEvent.ACTION_HOVER_MOVE, 0, MotionEvent.TOOL_TYPE_MOUSE,
+                true, true, false,
+                InputDevice.SOURCE_TOUCHSCREEN | InputDevice.SOURCE_MOUSE,
+                false, false, "Virtual Pointer Bridge"));
+
+        // External composite gaming mice (e.g. 2.4 GHz mouse exposing SOURCE_JOYSTICK without sticks)
+        // must count as attached external mice so unplugging them clears physicalMouseActive() and
+        // restores host OS cursor compositing instead of leaving 0x5540 stuck active (#222).
+        assertTrue(GameMouseInput.isExternalMouseOrRelativeCandidate(
+                false, true, InputDevice.SOURCE_MOUSE | InputDevice.SOURCE_JOYSTICK,
+                false, false, "EWEADN E11 PRO"));
+        assertTrue(GameMouseInput.isExternalMouseOrRelativeCandidate(
+                false, true, InputDevice.SOURCE_MOUSE_RELATIVE | InputDevice.SOURCE_GAMEPAD,
+                false, false, "EWEADN E11 PRO"));
+        assertFalse(GameMouseInput.isExternalMouseOrRelativeCandidate(
+                false, true, InputDevice.SOURCE_MOUSE | InputDevice.SOURCE_GAMEPAD,
+                false, true, "DualSense Wireless Controller"));
+        assertFalse(GameMouseInput.isExternalMouseOrRelativeCandidate(
+                false, true, InputDevice.SOURCE_TOUCHSCREEN | InputDevice.SOURCE_MOUSE,
+                false, false, "sec_touchpad"));
+
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        PreferenceConfiguration prefs = ReflectionHelpers.getField(game, "prefConfig");
+        prefs.localMouseCursor = true;
+        prefs.mouseMode = com.limelight.preferences.MouseModeChoice.CAPTURED;
+        prefs.width = 1920;
+        prefs.height = 1080;
+        com.limelight.ui.StreamView streamView = new com.limelight.ui.StreamView(game);
+        streamView.layout(0, 0, 1920, 1080);
+        ReflectionHelpers.setField(game, "streamView", streamView);
+        ReflectionHelpers.setField(game, "grabbedInput", true);
+        com.limelight.ui.LocalCursorView cursorView = new com.limelight.ui.LocalCursorView(game);
+        com.limelight.binding.input.touch.TrackpadPointer pointer =
+                new com.limelight.binding.input.touch.TrackpadPointer(connection, streamView, cursorView, false, null, null);
+        pointer.setReferenceSize(1920, 1080);
+        ReflectionHelpers.setField(game, "trackpadPointer", pointer);
+
+        InputManager im = (InputManager) RuntimeEnvironment.getApplication().getSystemService(Context.INPUT_SERVICE);
+        InputDevice compositeMouse = inputDevice(
+                77, "EWEADN E11 PRO", 0xa8a5, 0x2255, true,
+                InputDevice.SOURCE_MOUSE | InputDevice.SOURCE_JOYSTICK,
+                InputDevice.KEYBOARD_TYPE_NONE);
+        Shadows.shadowOf(im).addInputDevice(compositeMouse);
+        assertTrue("Composite non-gamepad mouse must register as external mouse",
+                game.touchInput.hasExternalMouse());
+        game.touchInput.notePhysicalMouseUsed();
+        assertTrue(game.touchInput.physicalMouseActive());
+        assertTrue(pointer.isMouseLocalCursor());
+
+        // Removing the composite gaming mouse must clear physicalMouseActive() and mouse local cursor.
+        android.util.SparseArray<InputDevice> devices =
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                        ? ReflectionHelpers.callInstanceMethod(Shadows.shadowOf(im), "getInputDevices")
+                        : ReflectionHelpers.callInstanceMethod(
+                                org.robolectric.shadow.api.Shadow.extract(
+                                        ReflectionHelpers.callStaticMethod(
+                                                Class.forName("android.hardware.input.InputManagerGlobal"),
+                                                "getInstance")),
+                                "getInputDevices");
+        devices.remove(compositeMouse.getId());
+        game.touchInput.onInputDevicesChanged();
+        assertFalse("Unplugging composite mouse must clear physicalMouseActive",
+                game.touchInput.physicalMouseActive());
+        assertFalse("Unplugging composite mouse must turn off mouseLocalCursor",
+                pointer.isMouseLocalCursor());
+    }
+
+    @Test
     public void metaKeyCaptureUnavailableLogsOncePerSessionIntoRedactedReport() {
         Game game = game(new RecordingConnection());
         String before = LimeLog.getRedactedLog();

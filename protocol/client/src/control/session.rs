@@ -252,10 +252,7 @@ impl ControlSession {
             want_state,
         } = &mut message
         {
-            let (enabled, want_position) = (*enabled, *want_position);
-            // A host before CursorShapeVersion 3 sends positions, not state: ask it for those.
-            *want_state &= enabled && want_position && self.caps.cursor_state;
-            let want_state = *want_state;
+            let (enabled, want_position, requested_state) = (*enabled, *want_position, *want_state);
             if enabled
                 && want_position
                 && !self
@@ -264,13 +261,22 @@ impl ControlSession {
             {
                 return Err(SendError::Unsupported);
             }
+            // Automatic mouse mode needs CursorState (0x5542 v2, CursorShapeVersion 3) to
+            // render its local cursor; fail closed instead of silently stripping `want_state`
+            // while still sending 0x5540, which would make `idd-push` omit the host cursor
+            // while the client stays stuck in Fallback (#222).
+            if enabled && requested_state && (!want_position || !self.caps.cursor_state) {
+                return Err(SendError::Unsupported);
+            }
+            let want_state_out = enabled && want_position && requested_state;
+            *want_state = want_state_out;
             // Shapes and positions are accepted from just before an enable goes out, so the
             // host's first answer is not dropped, and refused from just before a disable.
             // Keep `cursor_position_seq` monotonic across toggles so stale in-flight 0x5542
             // packets from before a disable/re-enable cannot overwrite newer host positions.
             self.cursor_shapes = enabled;
             self.cursor_positions = enabled && want_position;
-            self.cursor_states = want_state;
+            self.cursor_states = want_state_out;
         }
         if let ClientMessage::FrameWarpRequest(request) = message {
             // As for cursor shapes: accepted from just before an enable goes out.

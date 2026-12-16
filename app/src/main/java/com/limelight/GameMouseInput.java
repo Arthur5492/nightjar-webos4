@@ -48,8 +48,10 @@ final class GameMouseInput {
             InputDevice device = InputDevice.getDevice(id);
             if (device == null) continue;
             boolean external = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || device.isExternal();
-            if (isExternalMouseOrRelativeCandidate(device.isVirtual(), external, device.getSources(),
-                    game.isSteamControllerLizardEvent(device), device.getName())) {
+            int sources = device.getSources();
+            if (isExternalMouseOrRelativeCandidate(device.isVirtual(), external, sources,
+                    game.isSteamControllerLizardEvent(device),
+                    isGamepadMouseDevice(device, sources), device.getName())) {
                 return true;
             }
         }
@@ -80,6 +82,25 @@ final class GameMouseInput {
     static boolean isExternalMouseOrRelativeCandidate(boolean virtual, boolean external, int sources,
                                                       boolean steamControllerLizard, String name) {
         if (!external || isExcludedMouseDevice(virtual, sources, steamControllerLizard, name)) return false;
+        return (sources & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                || (sources & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
+    }
+
+    /**
+     * Gamepad-aware external mouse classifier matching {@link #isPhysicalMouseEventCandidate}:
+     * allows external composite gaming mice that expose extra {@code SOURCE_JOYSTICK}/
+     * {@code SOURCE_GAMEPAD} interfaces without real sticks or face buttons so hotplug removal
+     * cleanly clears {@code physicalMouseSeen} and restores host cursor compositing (#222).
+     */
+    static boolean isExternalMouseOrRelativeCandidate(boolean virtual, boolean external, int sources,
+                                                      boolean steamControllerLizard, boolean gamepadDevice,
+                                                      String name) {
+        if (!external || virtual || steamControllerLizard || gamepadDevice || isVirtualMouseName(name)) {
+            return false;
+        }
+        if ((sources & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN) return false;
+        if ((sources & InputDevice.SOURCE_STYLUS) == InputDevice.SOURCE_STYLUS) return false;
+        if ((sources & InputDevice.SOURCE_BLUETOOTH_STYLUS) == InputDevice.SOURCE_BLUETOOTH_STYLUS) return false;
         return (sources & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
                 || (sources & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
     }
@@ -171,10 +192,10 @@ final class GameMouseInput {
             return false;
         }
         if (relativeMouseEvent) {
-            return true;
+            return !gamepadDevice;
         }
         // Samsung DeX / One UI desktop mode delivers mouse input as 12290 (SOURCE_TOUCHSCREEN | SOURCE_MOUSE).
-        if (eventSource == 12290 && !gamepadDevice) {
+        if (eventSource == 12290 && !virtual && !gamepadDevice && toolType != MotionEvent.TOOL_TYPE_FINGER) {
             return true;
         }
         // External USB/BT mice may advertise extra HID sources (joystick/gamepad/touch/stylus) while
