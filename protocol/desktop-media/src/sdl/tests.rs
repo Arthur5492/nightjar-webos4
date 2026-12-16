@@ -406,13 +406,64 @@ fn exclusive_fullscreen_mode_selection_matches_physical_pixels_for_hidpi() {
 }
 
 #[test]
-fn macos_keeps_scaled_desktop_geometry_and_checks_the_completed_transition() {
-    let current = Some((2240, 1260, 2.0));
-    assert!(compatible_fullscreen_geometry(true, current, (2240, 1260, 2.0)));
-    assert!(!compatible_fullscreen_geometry(true, current, (1280, 720, 2.0)));
-    assert!(!compatible_fullscreen_geometry(true, current, (2560, 1440, 1.0)));
-    assert!(compatible_fullscreen_geometry(false, current, (2560, 1440, 1.0)));
+fn macos_skips_display_mode_switches_on_scaled_or_matching_modes_and_checks_bounds() {
+    let mode = |w, h, pixel_density, refresh_rate| FullscreenModeCandidate {
+        w,
+        h,
+        pixel_density,
+        refresh_rate,
+    };
+    let scaled_current = Some((2240, 1260, 2.0));
+    // Scaled macOS displays (Retina / BetterDisplay HiDPI) never run CGDisplaySetDisplayMode.
+    assert!(!compatible_fullscreen_geometry(true, scaled_current, (2240, 1260, 2.0)));
+    assert!(!compatible_fullscreen_geometry(true, scaled_current, (1280, 720, 2.0)));
+    assert!(!compatible_fullscreen_geometry(true, scaled_current, (2560, 1440, 1.0)));
+    assert!(!compatible_fullscreen_geometry(true, None, (2240, 1260, 2.0)));
+    // Non-macOS keeps all modes eligible; unscaled 1x macOS displays can switch among 1x modes.
+    assert!(compatible_fullscreen_geometry(false, scaled_current, (2560, 1440, 1.0)));
+    assert!(compatible_fullscreen_geometry(false, scaled_current, (2240, 1260, 2.0)));
     assert!(compatible_fullscreen_geometry(true, Some((1920, 1080, 1.0)), (2560, 1440, 1.0)));
+    assert!(!compatible_fullscreen_geometry(true, Some((1920, 1080, 1.0)), (1920, 1080, 2.0)));
+
+    // macOS skips redundant CGDisplaySetDisplayMode when the chosen mode already matches
+    // the active desktop mode (exact or within 0.5 Hz, e.g. 239.96 vs 240.0 / 59.94 vs 60.0),
+    // and skips scaled modes even when refresh differs (e.g. 120 fps on 240 Hz HiDPI).
+    let unscaled_240 = mode(2560, 1440, 1.0, 240.0);
+    assert!(!needs_display_mode_switch(true, Some(unscaled_240), unscaled_240));
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(mode(2560, 1440, 1.0, 239.96)),
+        unscaled_240
+    ));
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(mode(2560, 1440, 1.0, 0.0)),
+        mode(2560, 1440, 1.0, 0.0)
+    ));
+    assert!(!needs_display_mode_switch(
+        true,
+        Some(mode(2240, 1260, 2.0, 240.0)),
+        mode(2240, 1260, 2.0, 120.0)
+    ));
+    // Unscaled 1x macOS display still switches when resolution or refresh genuinely differs.
+    assert!(needs_display_mode_switch(
+        true,
+        Some(unscaled_240),
+        mode(2560, 1440, 1.0, 120.0)
+    ));
+    assert!(needs_display_mode_switch(
+        true,
+        Some(unscaled_240),
+        mode(1920, 1080, 1.0, 240.0)
+    ));
+    assert!(needs_display_mode_switch(true, None, unscaled_240));
+    // Non-macOS (e.g. Windows exclusive fullscreen) always applies the chosen mode.
+    assert!(needs_display_mode_switch(false, Some(unscaled_240), unscaled_240));
+    assert!(needs_display_mode_switch(
+        false,
+        Some(mode(2240, 1260, 2.0, 240.0)),
+        mode(2240, 1260, 2.0, 240.0)
+    ));
 
     // Exact match, secondary-monitor origin, and 1-point fractional-scale rounding pass.
     assert!(fullscreen_covers_display((0, 0), (2240, 1260), (0, 0, 2240, 1260)));
