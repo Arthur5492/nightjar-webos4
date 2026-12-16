@@ -93,6 +93,7 @@ impl<'a> App<'a> {
             }
             Command::QuitApp { host, .. } | Command::CloseGame(host) => {
                 if let Some(uuid) = self.uuid_of(host) {
+                    self.toast("Closing the game on the PC…".to_owned());
                     self.hosts.quit_app(&uuid);
                 }
             }

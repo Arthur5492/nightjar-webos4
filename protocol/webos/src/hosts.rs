@@ -370,16 +370,13 @@ impl Hosts {
         });
     }
 
+    /// Closing from the PC list must also finish before a reconnect starts.
     pub fn quit_app(&self, uuid: &str) {
         let events = self.events.clone();
         let uuid = uuid.to_owned();
         let client = self.client(&uuid);
-        std::thread::spawn(move || {
-            let result = client.and_then(|c| match c.cancel() {
-                Ok(true) => Ok(()),
-                Ok(false) => Err("The PC did not close the game.".to_owned()),
-                Err(e) => Err(e.to_string()),
-            });
+        crate::stream::spawn_host_teardown(move || {
+            let result = client.and_then(crate::quit::quit_app);
             send_event(&events, Event::Quit { uuid, result });
         });
     }

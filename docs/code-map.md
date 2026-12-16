@@ -104,7 +104,7 @@ A native app for LG TVs on webOS 5 and later, built for the TV's 32-bit ARM user
 | Window and drawing | `gfx.rs` (OpenGL ES 2 window, egui_glow; cleared transparent over a stream so the video plane shows), `keyboard.rs` (the TV's on-screen keyboard for text fields, through SDL-webOS's text input) |
 | TV libraries | `sdl.rs` (SDL2 opened at run time: the packaged SDL-webOS 2.30.12 in the package's lib/backports folder, else the TV's), `ndl.rs` (NDL DirectMedia v2), `opus.rs` (libopus) |
 | PCs | `hosts.rs` (`HostManager`, mDNS, pairing, app lists, covers, Wake-on-LAN, the native API's reads), `power.rs` (sleep, restart, shut down, host update over `nightjar_core::hosts::power`) |
-| Stream | `stream.rs` (launch and `Session::start`), `media.rs` (the `VideoDecoder` and `AudioRenderer` on NDL), `input.rs` (keys, pointer), `pads.rs` (controllers through `gamepad_types::Mapping` and the Controller settings), `extras.rs` (Quick Suspend, Instant Replay, the PC's sound switches), `guests.rs` (the Guests page) |
+| Stream | `stream.rs` (launch, `Session::start` and teardown), `quit.rs` (closing the game from the stream or PC list), `media.rs` (the `VideoDecoder` and `AudioRenderer` on NDL), `input.rs` (keys, pointer), `pads.rs` (controllers through `gamepad_types::Mapping` and the Controller settings), `extras.rs` (Quick Suspend, Instant Replay, the PC's sound switches), `guests.rs` (the Guests page) |
 | Settings, files | `settings.rs` (a stream's options from the shared desktop settings catalog), `paths.rs` (the data folder: `/media/developer/temp/nightjar` or the first writable fallback), `log.rs` (runtime log file) |
 
 ## Checklists
