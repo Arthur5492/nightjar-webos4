@@ -188,16 +188,24 @@ pub fn route(control: &ControlHandle, signals: &mut Vec<VideoSignal>) {
     if signals.is_empty() {
         return;
     }
-    let urgent = signals.iter().any(|s| {
-        matches!(
-            s,
-            VideoSignal::RequestIdr
-                | VideoSignal::InvalidateFrames { .. }
-                | VideoSignal::FrameReceived { ltr: true, .. }
-                | VideoSignal::TransportFeedback(_)
-        )
-    });
+    let urgent = signals.iter().any(wakes_control);
     control.push_video_signals(Instant::now(), signals, urgent);
+}
+
+fn wakes_control(signal: &VideoSignal) -> bool {
+    match signal {
+        VideoSignal::RequestIdr
+        | VideoSignal::InvalidateFrames { .. }
+        | VideoSignal::FrameReceived { ltr: true, .. }
+        | VideoSignal::TransportFeedback(_) => true,
+        VideoSignal::FecStatus(status) => {
+            status
+                .received_data_packets
+                .saturating_add(status.received_parity_packets)
+                < status.total_data_packets
+        }
+        _ => false,
+    }
 }
 
 /// What the video stream needs from the session to run.

@@ -82,7 +82,7 @@ pub(super) fn record_decode_window(shared: &Shared, enqueue_us: u64, input_us: u
     }
     timing.last_us = ready_us;
     timing.samples += 1;
-    timing.queue_us += input_us.saturating_sub(enqueue_us);
+    timing.decoder_queue_us += input_us.saturating_sub(enqueue_us);
     let budget_us = 2_000_000_000 / u64::from(fps_millihz);
     timing.late += u32::from(ready_us.saturating_sub(enqueue_us) >= budget_us);
 }

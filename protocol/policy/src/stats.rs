@@ -27,6 +27,8 @@ pub struct Stats {
     pub loss_percent: Option<f32>,
     pub decode_ms: Option<f32>,
     pub jitter_ms: Option<f32>,
+    /// Local wait from enqueue to decoder input. Independent of network congestion.
+    pub decoder_queue_ms: Option<f32>,
     /// Network queueing delay above its recent minimum.
     pub queue_ms: Option<f32>,
     pub host_p95_ms: Option<f32>,

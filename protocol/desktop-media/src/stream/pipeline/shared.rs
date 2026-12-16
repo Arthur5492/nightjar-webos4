@@ -237,7 +237,7 @@ pub struct DecodeWindow {
     pub late: u32,
     pub first_us: u64,
     pub last_us: u64,
-    pub queue_us: u64,
+    pub decoder_queue_us: u64,
 }
 
 impl Shared {

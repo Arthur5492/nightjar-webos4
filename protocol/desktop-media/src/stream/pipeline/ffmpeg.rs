@@ -615,7 +615,7 @@ impl Decoder {
             counters.record_decode_us(ready_us - start);
             let mut timing = lock(&self.shared.decode_window);
             timing.samples += 1;
-            timing.queue_us += start.saturating_sub(frame.enqueue_time_us);
+            timing.decoder_queue_us += start.saturating_sub(frame.enqueue_time_us);
             if output.loss_percent >= 0.0 {
                 timing.record_loss_milli += (output.loss_percent * 1000.0) as u64;
                 timing.record_samples += 1;
@@ -789,7 +789,7 @@ impl Decoder {
                 if timing.samples == 0 { timing.first_us = ready; }
                 timing.last_us = ready;
                 timing.samples += 1;
-                timing.queue_us += own.input_us.saturating_sub(own.enqueue_us);
+                timing.decoder_queue_us += own.input_us.saturating_sub(own.enqueue_us);
                 let budget_us = 2_000_000_000 / u64::from(fps_millihz);
                 timing.late += u32::from(ready.saturating_sub(own.enqueue_us) >= budget_us);
                 drop(timing);

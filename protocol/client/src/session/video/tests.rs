@@ -10,6 +10,21 @@ use super::*;
 use crate::video::tests::early_chunks::{records, Blocks};
 use std::sync::mpsc;
 
+#[test]
+fn an_unrecoverable_status_wakes_control_even_without_a_keyframe_request() {
+    let signal = |parity| {
+        VideoSignal::FecStatus(crate::video::FecStatus {
+            total_data_packets: 10,
+            total_parity_packets: 2,
+            received_data_packets: 8,
+            received_parity_packets: parity,
+            ..Default::default()
+        })
+    };
+    assert!(wakes_control(&signal(1)));
+    assert!(!wakes_control(&signal(2)));
+}
+
 /// How long a test waits for something it caused before calling it a hang. Only a hang
 /// runs into it: no test passes or fails on how fast a thread gets scheduled.
 const HANG_GUARD: Duration = Duration::from_secs(60);
