@@ -176,6 +176,7 @@ pub struct App<'a> {
     next_id: u64,
     pads_view: PadsView,
     multichannel: bool,
+    legacy_panel_limits: bool,
     pads: Pads,
     /// The TV's on-screen keyboard for text fields.
     keyboard: Keyboard,
@@ -232,12 +233,14 @@ impl<'a> App<'a> {
     pub fn new(sdl: &'a Sdl, multichannel: bool, egui: egui::Context) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let hosts = Hosts::open(tx.clone())?;
-        // The panel's size and rate arrive from a thread (`Event::Panel`); 4K60 until then.
+        // The panel's size and rate arrive from a thread (`Event::Panel`); 4K60 until then,
+        // or 1080p60 on a TV older than webOS 5.
+        let webos_major = crate::settings::webos_major();
         let probe = sdl.panel_probe();
         let panel_tx = tx.clone();
         let _ = std::thread::Builder::new().name("panel".into()).spawn(move || {
             let (panel, refresh_hz) = probe();
-            let display = crate::settings::tv_display(panel, refresh_hz);
+            let display = crate::settings::tv_display(panel, refresh_hz, webos_major);
             logf!(
                 "panel {panel:?} at {refresh_hz:?} Hz: native streams {}x{}, automatic frame rate {}",
                 display.width,
@@ -246,7 +249,7 @@ impl<'a> App<'a> {
             );
             send_event(&panel_tx, Event::Panel(display));
         });
-        let display = crate::settings::tv_display(None, None);
+        let display = crate::settings::tv_display(None, None, webos_major);
         let dir = crate::paths::data_dir();
         // The TV app's own settings before the shared catalog: cleared, not carried over.
         let _ = std::fs::remove_file(dir.join("webos_settings.json"));
@@ -282,6 +285,7 @@ impl<'a> App<'a> {
             next_id: 0,
             pads_view: PadsView::default(),
             multichannel,
+            legacy_panel_limits: crate::settings::legacy_panel_limits(webos_major),
             pads: Pads::default(),
             keyboard: Keyboard::default(),
             stream_keyboard: false,

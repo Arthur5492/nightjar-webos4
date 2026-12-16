@@ -498,6 +498,9 @@ impl<'a> App<'a> {
         stream::start(self.hosts.client(&uuid), request, self.tx.clone(), interrupt);
         // One toast shows at a time, so what the start has to say goes in one.
         let mut notices = Vec::new();
+        if self.legacy_panel_limits && (settings.width == 0 || settings.height == 0 || settings.fps == 0) {
+            notices.push("On older webOS TVs, Native uses up to 1080p and Automatic up to 60 fps. Choose a resolution or frame rate in Settings to change it.");
+        }
         if pyrowave {
             logf!("codec: PyroWave needs a GPU decoder this TV lacks; this stream uses Automatic");
             notices.push("PyroWave isn’t available on a TV: this stream uses Automatic.");

@@ -13,21 +13,63 @@ const FALLBACK_DISPLAY: Display = Display {
     refresh_reported: false,
 };
 
+/// The release file can be a single line like "Rockhopper release 4.4.3-22
+/// (goldilocks-gorongosa)" on the LG 65UK6500 or contain a VERSION assignment.
+pub fn webos_major() -> Option<u32> {
+    parse_webos_major(&std::fs::read_to_string("/etc/starfish-release").ok()?)
+}
+
+fn parse_webos_major(release: &str) -> Option<u32> {
+    let version = release
+        .lines()
+        .find_map(|line| line.strip_prefix("VERSION="))
+        .or_else(|| release.split_once(" release ").map(|(_, version)| version))?;
+    version
+        .trim()
+        .trim_matches('"')
+        .split(['.', '-'])
+        .next()?
+        .parse()
+        .ok()
+        .filter(|&major| major != 0)
+}
+
+pub fn legacy_panel_limits(webos_major: Option<u32>) -> bool {
+    matches!(webos_major, Some(1..=4))
+}
+
 /// The panel a "native" stream follows, from what the TV reports (SDL-webOS asks its panel
 /// controller and its SoC output rate), else 4K60. The stream follows the panel as it is, above
 /// 4K60 too: Settings and the launch say when that may be more than the decoder keeps up with
 /// (`nightjar_desktop_ui::ui::tv_stream`). A size or rate no TV has is not trusted.
-pub fn tv_display(panel: Option<(u32, u32)>, refresh_hz: Option<u32>) -> Display {
+///
+/// Older, unsupported releases use conservative defaults after reports of 4K stutter
+/// on webOS 4.4. Explicit sizes and rates still go through `stream_mode` unchanged.
+pub fn tv_display(
+    panel: Option<(u32, u32)>,
+    refresh_hz: Option<u32>,
+    webos_major: Option<u32>,
+) -> Display {
     let (width, height) = match panel {
         Some((w, h)) if (1280..=7680).contains(&w) && (720..=4320).contains(&h) => (w, h),
         _ => (FALLBACK_DISPLAY.width, FALLBACK_DISPLAY.height),
     };
     let rate = refresh_hz.filter(|hz| (24..=240).contains(hz));
-    Display {
+    let display = Display {
         width,
         height,
         refresh_hz: rate.map_or(FALLBACK_DISPLAY.refresh_hz, |hz| hz as f32),
         refresh_reported: rate.is_some(),
+    };
+    if legacy_panel_limits(webos_major) {
+        Display {
+            width: width.min(1920),
+            height: height.min(1080),
+            refresh_hz: display.refresh_hz.min(60.0),
+            ..display
+        }
+    } else {
+        display
     }
 }
 
@@ -126,31 +168,76 @@ mod tests {
 
     #[test]
     fn tv_display_follows_the_panel() {
-        let d = tv_display(Some((1920, 1080)), Some(60));
+        let d = tv_display(Some((1920, 1080)), Some(60), None);
         assert_eq!((d.width, d.height, d.refresh_hz, d.refresh_reported), (1920, 1080, 60.0, true));
-        let d = tv_display(Some((1920, 1080)), Some(50));
+        let d = tv_display(Some((1920, 1080)), Some(50), None);
         assert_eq!(d.refresh_hz, 50.0);
     }
 
     #[test]
     fn tv_display_falls_back_to_4k60() {
-        let d = tv_display(None, None);
+        let d = tv_display(None, None, None);
         assert_eq!((d.width, d.height, d.refresh_hz, d.refresh_reported), (3840, 2160, 60.0, false));
         // A size or rate no TV has is not trusted.
-        let d = tv_display(Some((640, 480)), Some(0));
+        let d = tv_display(Some((640, 480)), Some(0), None);
         assert_eq!((d.width, d.height, d.refresh_hz, d.refresh_reported), (3840, 2160, 60.0, false));
-        assert_eq!(tv_display(Some((15360, 8640)), Some(500)).width, 3840);
+        assert_eq!(tv_display(Some((15360, 8640)), Some(500), None).width, 3840);
     }
 
     #[test]
     fn automatic_follows_the_whole_panel() {
         let settings = Settings::default();
         // A 120 Hz 4K panel streams at 4K120, an 8K one at 8K: the TV warns, it does not hold back.
-        let options = StreamOptions::from_settings(&settings, tv_display(Some((3840, 2160)), Some(120)), false);
+        let options = StreamOptions::from_settings(&settings, tv_display(Some((3840, 2160)), Some(120), None), false);
         assert_eq!((options.width, options.height, options.fps), (3840, 2160, 120));
-        let options = StreamOptions::from_settings(&settings, tv_display(Some((7680, 4320)), Some(60)), false);
+        let options = StreamOptions::from_settings(&settings, tv_display(Some((7680, 4320)), Some(60), None), false);
         assert_eq!((options.width, options.height, options.fps), (7680, 4320, 60));
-        let options = StreamOptions::from_settings(&settings, tv_display(None, None), false);
+        let options = StreamOptions::from_settings(&settings, tv_display(None, None, None), false);
         assert_eq!(options.fps, 60);
+    }
+
+    #[test]
+    fn old_webos_caps_the_native_display_at_1080p60() {
+        // A 4K panel on webOS 4.4: native stops at 1080p60, reported rate and all.
+        let d = tv_display(Some((3840, 2160)), Some(120), Some(4));
+        assert_eq!((d.width, d.height, d.refresh_hz, d.refresh_reported), (1920, 1080, 60.0, true));
+        // The 4K60 fallback is capped the same way when the panel says nothing.
+        let d = tv_display(None, None, Some(4));
+        assert_eq!((d.width, d.height, d.refresh_hz), (1920, 1080, 60.0));
+        // A smaller panel under the cap is left alone.
+        let d = tv_display(Some((1280, 720)), Some(50), Some(4));
+        assert_eq!((d.width, d.height, d.refresh_hz), (1280, 720, 50.0));
+        // webOS 5 and newer, and an unreadable version, keep the whole panel.
+        assert_eq!(tv_display(Some((3840, 2160)), Some(120), Some(5)).width, 3840);
+        assert_eq!(tv_display(Some((3840, 2160)), Some(120), None).width, 3840);
+    }
+
+    #[test]
+    fn old_webos_respects_explicit_resolution_and_frame_rate_independently() {
+        let display = tv_display(Some((3840, 2160)), Some(120), Some(4));
+        for (width, height, fps, expected) in [
+            (0, 0, 0, (1920, 1080, 60)),
+            (3840, 2160, 0, (3840, 2160, 60)),
+            (0, 0, 120, (1920, 1080, 120)),
+            (3840, 2160, 120, (3840, 2160, 120)),
+        ] {
+            let settings = Settings { width, height, fps, ..Settings::default() };
+            let options = StreamOptions::from_settings(&settings, display, false);
+            assert_eq!((options.width, options.height, options.fps), expected);
+        }
+    }
+
+    #[test]
+    fn webos_major_parses_the_release_file() {
+        assert_eq!(
+            parse_webos_major("Rockhopper release 4.4.3-22 (goldilocks-gorongosa)\n"),
+            Some(4)
+        );
+        assert_eq!(parse_webos_major("VERSION=4.4.0\n"), Some(4));
+        assert_eq!(parse_webos_major("NAME=webOS\nVERSION=\"23.20.1\"\n"), Some(23));
+        assert_eq!(parse_webos_major("VERSION=0.0"), None);
+        assert_eq!(parse_webos_major("prerelease 4.0"), None);
+        assert_eq!(parse_webos_major(""), None);
+        assert_eq!(parse_webos_major("VERSION=\n"), None);
     }
 }
