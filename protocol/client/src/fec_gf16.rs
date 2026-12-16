@@ -480,6 +480,12 @@ impl Gf16FrameAssembler {
         self.frame
     }
 
+    /// Blocks can arrive in any order. Only a frame transition needs the
+    /// socket reader's reorder grace before `push_into` retires this frame.
+    pub(crate) fn would_retire_frame(&self, index: u32) -> bool {
+        !self.finished && self.frame.is_some_and(|current| is_before(current, index))
+    }
+
     /// Returns `(data_shards, parity_shards, data_received, parity_received)` summed over the
     /// blocks currently allocated for [`Self::current_frame`].
     pub(crate) fn shard_counts(&self) -> (u32, u32, u32, u32) {

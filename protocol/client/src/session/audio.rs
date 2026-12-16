@@ -426,6 +426,7 @@ impl AudioStream {
             )
         };
         let socket = socket.try_clone()?;
+        next_socket.prepare(&socket)?;
         let mut stream = Self {
             shared: shared.clone(),
             session: session.clone(),
@@ -538,11 +539,12 @@ fn receive_thread(
         if let Some(trace) = trace.as_mut() {
             trace.waiting();
         }
-        let count = match batch.receive(&socket) {
+        let count = match next_socket.receive(&mut batch, &socket, net::UDP_RECV_POLL_TIMEOUT) {
             Ok(0) => {
                 if let Some(next) = next_socket.take() {
                     session.log("Audio moved to the roam's new socket");
                     socket = next;
+                    continue;
                 }
                 receiver.receive_timeout();
                 continue;

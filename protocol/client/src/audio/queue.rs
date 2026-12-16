@@ -518,6 +518,10 @@ impl AudioQueue {
                 block.next_data_index += 1;
                 if finishes_block {
                     self.free_block_head();
+                } else if block.fec_received != 0 && self.complete_fec_block(index) {
+                    // A late data packet (including a repeat) can be the fourth shard.
+                    // Drain its repaired siblings in this same call.
+                    self.blocks[index].fully_reassembled = true;
                 }
                 return if self.has_packet_ready() {
                     AddResult::HandleNowAndDrain

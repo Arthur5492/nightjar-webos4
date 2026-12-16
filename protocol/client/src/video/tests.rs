@@ -145,6 +145,45 @@ fn h264_frames_in_order() {
 }
 
 #[test]
+fn repaired_interior_shards_use_the_tunnels_wire_size() {
+    let payload: Vec<u8> = (0..18_000u32).map(|i| (i * 7) as u8).collect();
+    for (wire, announced) in [(1280, 1360), (1264, 1360), (1312, 1392), (1392, 1392)] {
+        let mut host = Host::with_packet_size(wire);
+        let mut packets = host.frame(&payload, 2);
+        let data = (payload.len() + 8).div_ceil(wire - 16);
+        // A host can omit the final shard's zero padding. Parity is still full width.
+        packets[data - 1].truncate(32 + (payload.len() + 8) % (wire - 16));
+        packets.remove(3);
+        let mut rx = VideoReceiver::new(VideoConfig {
+            packet_size: announced,
+            ..config(0x1000)
+        });
+        let mut events = Vec::new();
+        for packet in packets {
+            rx.receive(&packet, 5, &mut events);
+        }
+        assert_eq!(rx.stats().packets_recovered, 1);
+        assert_eq!(frames(&events).len(), 1);
+        assert_eq!(frames(&events)[0].data(), payload, "{wire} vs {announced}");
+    }
+}
+
+#[test]
+fn a_truncated_parity_packet_cannot_silently_shorten_a_repair() {
+    let packets = Host::new().frame(&[7; 5000], 2);
+    let mut rx = VideoReceiver::new(config(0x1000));
+    let mut events = Vec::new();
+    for i in [0, 1, 3, 4] {
+        rx.receive(&packets[i], 1, &mut events);
+    }
+    rx.receive(&packets[5][..512], 2, &mut events);
+    assert_eq!(rx.stats().packets_recovered, 0);
+    assert!(frames(&events).is_empty());
+    rx.receive(&packets[2], 3, &mut events);
+    assert_eq!(frames(&events)[0].data(), &[7; 5000]);
+}
+
+#[test]
 fn recovers_lost_data_from_parity() {
     let mut host = Host::new();
     let mut rx = VideoReceiver::new(config(0x1000));
@@ -249,7 +288,7 @@ fn finished_blocks_are_counted_for_the_fec_report() {
     };
     assert_eq!(fec_blocks(&events), [recovered]);
 
-    // Three lost are past the parity: the block ends unrecovered when the next one begins.
+    // Three lost are past the parity. The block ends when the reorder grace expires.
     events.clear();
     for (i, packet) in host.frame(&payload, 1).iter().enumerate() {
         if ![1, 4, 6].contains(&i) {
@@ -260,6 +299,7 @@ fn finished_blocks_are_counted_for_the_fec_report() {
     for packet in host.frame(&payload, 1) {
         rx.receive(&packet, 7, &mut events);
     }
+    rx.expire_reorder(1007, &mut events);
     let lost = FecBlock {
         frame: 2,
         arrived_shards: 8,
@@ -273,7 +313,7 @@ fn finished_blocks_are_counted_for_the_fec_report() {
     events.clear();
     let packets = host.frame(&payload, 1);
     for packet in &packets[..9] {
-        rx.receive(packet, 8, &mut events);
+        rx.receive(packet, 1008, &mut events);
     }
     let early = FecBlock {
         frame: 4,
@@ -379,7 +419,7 @@ fn a_late_packet_in_a_block_without_parity_is_not_a_lost_frame() {
         .iter()
         .all(|b| b.missing_shards == 0 && !b.unrecovered));
 
-    // A packet that never comes is still reported, when the next frame begins.
+    // A packet that never comes is reported once the next frame exhausts the grace.
     events.clear();
     let gone = host.frame(&h264_p(5000), 1);
     for (i, packet) in gone.iter().enumerate() {
@@ -391,10 +431,11 @@ fn a_late_packet_in_a_block_without_parity_is_not_a_lost_frame() {
     for packet in host.frame(&h264_p(5000), 1) {
         rx.receive(&packet, 4, &mut events);
     }
+    rx.expire_reorder(1004, &mut events);
     assert!(lost(&events));
     assert!(fec_blocks(&events)[0].unrecovered);
 
-    // With parity, a block missing more than it can rebuild is still reported at once (on a
+    // With parity, a persistent gap is reported before the following frame (on a
     // fresh receiver: the late packet above stops guesses for a while).
     let mut host = Host::new();
     let mut rx = VideoReceiver::new(VideoConfig {
@@ -413,6 +454,7 @@ fn a_late_packet_in_a_block_without_parity_is_not_a_lost_frame() {
             rx.receive(packet, 5, &mut events);
         }
     }
+    rx.expire_reorder(1005, &mut events);
     assert!(lost(&events), "speculative loss with parity");
 }
 
@@ -485,6 +527,47 @@ fn a_speculative_invalidation_does_not_discard_a_complete_or_repaired_frame() {
 }
 
 #[test]
+fn a_wide_reorder_across_reads_does_not_invalidate_a_good_frame() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    let payload = h264_p(8800);
+    let packets = host.frame(&payload, 1);
+    for (n, index) in [0, 5, 1, 2, 3, 4, 6, 7, 8].into_iter().enumerate() {
+        rx.receive_in_batch(&packets[index], 17_000 + 40 * n as u64, true, &mut events);
+    }
+    assert_eq!(frames(&events).len(), 1);
+    assert_eq!(&frames(&events)[0].data()[..payload.len()], payload);
+    assert_eq!(frames(&events)[0].enqueue_time_us, 17_320);
+    assert_eq!(rx.stats().frame_drops, 0);
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { .. } | VideoSignal::RequestIdr)
+    )));
+}
+
+#[test]
+fn even_a_reported_gap_can_still_be_repaired_before_the_frame_is_retired() {
+    let (mut host, mut rx) = after_decoded_idr_with_rfi();
+    let mut events = Vec::new();
+    let payload = h264_p(5000);
+    let packets = host.frame(&payload, 1);
+    for i in [0, 3, 4, 5] {
+        rx.receive_in_batch(&packets[i], 17_000, true, &mut events);
+    }
+    assert_eq!(rx.reorder_deadline_us(), Some(18_000));
+    rx.expire_reorder(18_000, &mut events);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
+    )));
+    assert_eq!(rx.stats().frame_drops, 0);
+    rx.receive_in_batch(&packets[1], 18_050, true, &mut events);
+    assert_eq!(rx.stats().packets_recovered, 1);
+    assert_eq!(&frames(&events)[0].data()[..payload.len()], payload);
+    assert_eq!(rx.reorder_deadline_us(), None);
+}
+
+#[test]
 fn a_speculative_invalidation_still_reports_real_loss_early_and_only_once() {
     let (mut host, mut rx) = after_decoded_idr_with_rfi();
     let mut events = Vec::new();
@@ -512,17 +595,19 @@ fn a_speculative_invalidation_still_reports_real_loss_early_and_only_once() {
     rx.receive_in_batch(&packets[5], 18_100, true, &mut events);
     let repair = host.frame(&h264_p(2000), 5);
     rx.receive(&repair[0], 34_000, &mut events);
-    assert_eq!(rx.stats().frame_drops, 1, "confirmed at the block boundary");
+    assert_eq!(rx.stats().frame_drops, 0);
     for packet in &repair[1..] {
         rx.receive(packet, 34_100, &mut events);
     }
+    rx.expire_reorder(35_000, &mut events);
+    assert_eq!(rx.stats().frame_drops, 1, "confirmed after the grace");
     assert_eq!(requests(&events), 1);
     assert_eq!(frames(&events).len(), 1);
     assert!(frames(&events)[0].after_invalidation);
 }
 
 #[test]
-fn loss_of_the_whole_tail_is_reported_as_soon_as_the_next_block_starts() {
+fn loss_of_the_whole_tail_is_confirmed_when_the_next_block_exhausts_its_grace() {
     let (mut host, mut rx) = after_decoded_idr_with_rfi();
     let mut events = Vec::new();
     let packets = host.frame(&h264_p(5000), 1);
@@ -531,8 +616,13 @@ fn loss_of_the_whole_tail_is_reported_as_soon_as_the_next_block_starts() {
     assert_eq!(rx.stats().frame_drops, 0);
 
     let next = host.frame(&h264_p(5000), 1);
-    rx.receive_in_batch(&next[0], 17_200, false, &mut events);
+    rx.receive_in_batch(&next[0], 17_200, true, &mut events);
+    assert_eq!(rx.stats().frame_drops, 0);
+    rx.expire_reorder(18_199, &mut events);
+    assert_eq!(rx.stats().frame_drops, 0);
+    rx.expire_reorder(18_200, &mut events);
     assert_eq!(rx.stats().frame_drops, 1);
+    assert_eq!(rx.reorder_deadline_us(), None);
     assert!(events.iter().any(|e| matches!(
         e,
         VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
@@ -1251,6 +1341,7 @@ fn gf16_clean_gap_invalidates_immediately_and_emits_fec_status() {
         ..rubylight_protocol::fec_gf16::PAYLOAD_OFFSET + 6]
         .copy_from_slice(&(2048u16).to_le_bytes());
     rx.receive(&bad_f5, 1_048_000, &mut events);
+    rx.expire_reorder(1_049_000, &mut events);
     let f4_status_pos = events
         .iter()
         .position(|e| {

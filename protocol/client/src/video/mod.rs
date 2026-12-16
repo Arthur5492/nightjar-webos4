@@ -4,7 +4,7 @@
 //! Ported from moonlight-common-c (GPL-3.0, Cameron Gutman and contributors):
 //! `VideoStream.c` (receive and decryption), `RtpVideoQueue.c` and `VideoDepacketizer.c`, with
 //! Nightjar's patches and its `android_rtp_video.c` and `android_depacketizer.c` wrappers
-//! (PyroWave records). The behaviour matches that C exactly; `protocol/difftest` checks it.
+//! (PyroWave records). Golden tests track the intentional recovery differences.
 //!
 //! [`VideoReceiver`] has no sockets or threads. Feed it each datagram with its receive time;
 //! it hands completed frames and control-stream signals to a [`VideoSink`].
@@ -14,6 +14,7 @@ mod decrypt;
 mod depacketizer;
 mod queue;
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -514,6 +515,10 @@ struct Io<'a, S: VideoSink> {
 /// turning into false `NOT_RECEIVED` (`0xFFFF`) entries.
 const ENCRYPTED_FEEDBACK_TRAILING_FRAMES: u32 = 16;
 
+/// One ordinary socket batch at most, with a fixed deadline across short reads.
+const LOOKAHEAD_PACKETS: usize = 64;
+const REORDER_GRACE_US: u64 = 1_000;
+
 /// Per-stream GF(2^16) reassembly state when `x-rl-video.fecGf16:1` was negotiated.
 #[derive(Default)]
 struct Gf16Receive {
@@ -545,6 +550,9 @@ pub struct VideoReceiver {
     depacketizer: Depacketizer,
     decryptor: Option<decrypt::Decryptor>,
     gf16: Option<Gf16Receive>,
+    /// Authenticated packets that would retire an unfinished block or frame.
+    /// Count and tally each only on arrival, never again when draining it.
+    lookahead: VecDeque<Packet>,
     pools: Pools,
     stats: VideoStats,
     /// Arrival feedback (0x5547) while the host takes it.
@@ -558,6 +566,7 @@ impl VideoReceiver {
             depacketizer: Depacketizer::new(&config),
             decryptor: config.encryption_key.as_ref().map(decrypt::Decryptor::new),
             gf16: None,
+            lookahead: VecDeque::new(),
             pools: Pools {
                 packet_size: config.packet_size,
                 packets: Vec::new(),
@@ -612,11 +621,10 @@ impl VideoReceiver {
     }
 
     /// Processes one datagram from the video socket received at `now_us` (any monotonic
-    /// microsecond clock; it also stamps completed frames). A standalone datagram
-    /// gets the classic receiver's immediate loss prediction.
+    /// microsecond clock that also stamps completed frames). If the socket goes idle,
+    /// call [`Self::expire_reorder`] at [`Self::reorder_deadline_us`].
     pub fn receive(&mut self, datagram: &[u8], now_us: u64, sink: &mut impl VideoSink) {
-        self.receive_packet(datagram, now_us, sink);
-        self.predict_loss(now_us, 0, sink);
+        self.receive_in_batch(datagram, now_us, true, sink);
     }
 
     /// One packet from a socket read. Check for speculative loss only after all the
@@ -628,12 +636,51 @@ impl VideoReceiver {
         last: bool,
         sink: &mut impl VideoSink,
     ) {
-        // A short burst can span multiple reads. This bounds speculation by the
-        // packets' arrival times. We never sleep or hold back a completed picture.
-        const REORDER_GRACE_US: u64 = 1_000;
         self.receive_packet(datagram, now_us, sink);
+        self.drain_lookahead(now_us, last, sink);
         if last {
-            self.predict_loss(now_us, REORDER_GRACE_US, sink);
+            // Give datagrams stamped exactly at the deadline priority over the timer.
+            self.predict_loss(now_us, REORDER_GRACE_US + 1, sink);
+        }
+    }
+
+    /// The next deadline on the receive clock, if any. An idle desktop must still
+    /// release a held recovery frame and report a persistent gap promptly.
+    pub fn reorder_deadline_us(&self) -> Option<u64> {
+        self.lookahead
+            .front()
+            .map(|p| p.receive_time_us)
+            .into_iter()
+            .chain(self.queue.gap_since_us())
+            .min()
+            .map(|since| since.saturating_add(REORDER_GRACE_US))
+    }
+
+    /// Process any outstanding reorder timeout when the socket goes idle.
+    pub fn expire_reorder(&mut self, now_us: u64, sink: &mut impl VideoSink) {
+        self.drain_lookahead(now_us, true, sink);
+        self.predict_loss(now_us, REORDER_GRACE_US, sink);
+    }
+
+    fn would_retire(&self, pkt: &[u8]) -> bool {
+        if let Some(gf16) = &self.gf16
+            && Self::is_gf16_packet(pkt)
+        {
+            return gf16.assembler.would_retire_frame(le32(pkt, 20));
+        }
+        self.queue.would_retire_block(pkt)
+    }
+
+    fn drain_lookahead(&mut self, now_us: u64, last: bool, sink: &mut impl VideoSink) {
+        while let Some(p) = self.lookahead.front() {
+            if self.lookahead.len() < LOOKAHEAD_PACKETS
+                && (!last || now_us.saturating_sub(p.receive_time_us) < REORDER_GRACE_US)
+                && self.would_retire(&p.buf[..p.len])
+            {
+                break;
+            }
+            let packet = self.lookahead.pop_front().unwrap();
+            self.submit_packet(packet, now_us, sink);
         }
     }
 
@@ -668,8 +715,9 @@ impl VideoReceiver {
                     sink.signal(VideoSignal::TransportFeedback(report));
                 }
             }
-            if self.gf16.is_some() && Self::is_gf16_packet(datagram) {
-                self.receive_gf16(datagram, now_us, sink);
+            if self.gf16.is_some() && Self::is_gf16_packet(datagram) && !self.would_retire(datagram)
+            {
+                self.receive_gf16(datagram, now_us, now_us, sink);
                 return;
             }
             if self.gf16.is_none() && self.queue.rejects_datagram(datagram) {
@@ -736,21 +784,30 @@ impl VideoReceiver {
             buf[..datagram.len()].copy_from_slice(datagram);
             datagram.len()
         };
-        if self.gf16.is_some() && Self::is_gf16_packet(&buf[..len]) {
-            self.receive_gf16(&buf[..len], now_us, sink);
-            self.pools.recycle_packet(buf);
-            return;
-        }
         let packet = Packet {
             seq: u16::from_be_bytes([buf[2], buf[3]]),
             timestamp: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
             buf,
             len,
-            receive_time_us: 0,
+            receive_time_us: now_us,
             presentation_time_us: 0,
             rtp_timestamp: 0,
             is_parity: false,
         };
+        if self.would_retire(&packet.buf[..len]) {
+            self.lookahead.push_back(packet);
+        } else {
+            self.submit_packet(packet, now_us, sink);
+        }
+    }
+
+    fn submit_packet(&mut self, packet: Packet, now_us: u64, sink: &mut impl VideoSink) {
+        let pkt = &packet.buf[..packet.len];
+        if self.gf16.is_some() && Self::is_gf16_packet(pkt) {
+            self.receive_gf16(pkt, packet.receive_time_us, now_us, sink);
+            self.pools.recycle_packet(packet.buf);
+            return;
+        }
         let mut io = Io {
             sink,
             pools: &mut self.pools,
@@ -864,7 +921,13 @@ impl VideoReceiver {
         }
     }
 
-    fn receive_gf16(&mut self, pkt: &[u8], now_us: u64, sink: &mut impl VideoSink) {
+    fn receive_gf16(
+        &mut self,
+        pkt: &[u8],
+        arrival_us: u64,
+        now_us: u64,
+        sink: &mut impl VideoSink,
+    ) {
         let Some(gf16) = self.gf16.as_mut() else {
             return;
         };
@@ -943,7 +1006,7 @@ impl VideoReceiver {
                     .notify_frame_lost(frame_index.wrapping_sub(1), false, &mut io);
             }
             gf16.current_frame = Some(frame_index);
-            gf16.first_receive_us = now_us;
+            gf16.first_receive_us = arrival_us;
             gf16.rtp_timestamp = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
             gf16.extra_flags = 0;
             gf16.blocks_seen = 0;

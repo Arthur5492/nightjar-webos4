@@ -418,7 +418,7 @@ fn a_reordered_video_batch_is_drained_before_the_post_loss_freeze() {
         (&[0, 3, 4, 5][..], true),
         // A duplicate at the end of the read must not suppress a real loss.
         (&[0, 3, 4, 5, 5][..], true),
-        // A gap of two beyond the parity budget needs no grace, even before parity.
+        // A wider gap gets the same grace, even before parity.
         (&[0, 4][..], true),
     ] {
         let mut host = Host::new();
@@ -450,9 +450,39 @@ fn a_reordered_video_batch_is_drained_before_the_post_loss_freeze() {
                     .count();
             },
         );
-        assert_eq!(invalidations, usize::from(lost), "{order:?}");
-        assert_eq!(shared.reanchor_active.load(Ordering::Acquire), lost);
+        assert_eq!(invalidations, 0, "{order:?}");
+        assert!(!shared.reanchor_active.load(Ordering::Acquire));
         assert_eq!(shared.queue.len(), usize::from(!lost));
+        if lost {
+            // A new block starts the bounded lookahead. Another read after
+            // the deadline confirms loss and arms recovery exactly once.
+            let next = host.frame(&[0x5a; 5000], 1);
+            for now in [18_500, 19_500] {
+                receive_batch_stamped(
+                    &shared,
+                    None,
+                    &mut signals,
+                    1,
+                    |_| &next[0],
+                    |_| Some(now),
+                    &mut None,
+                    &mut StagedChunks::default(),
+                    |signals| {
+                        invalidations += signals
+                            .drain(..)
+                            .filter(|s| {
+                                matches!(s, VideoSignal::InvalidateFrames { first: 2, last: 2 })
+                            })
+                            .count();
+                    },
+                );
+                assert_eq!(invalidations, 1);
+                assert_eq!(
+                    shared.reanchor_active.load(Ordering::Acquire),
+                    now == 19_500
+                );
+            }
+        }
         assert_eq!(lock(&shared.stats).frame_drops, u64::from(lost));
     }
 }

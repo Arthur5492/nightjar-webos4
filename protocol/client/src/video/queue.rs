@@ -5,9 +5,8 @@
 
 use super::depacketizer::Depacketizer;
 use super::{
-    is_before16, is_before32, le32, rtp_data_offset, FecBlock, FecStatus, Io, Packet, VideoConfig,
-    VideoSignal, VideoSink, FLAG_CONTAINS_PIC_DATA, FLAG_EOF, FLAG_SOF, MAX_RTP_HEADER_SIZE,
-    NV_VIDEO_PACKET_SIZE,
+    FLAG_CONTAINS_PIC_DATA, FLAG_EOF, FLAG_SOF, FecBlock, FecStatus, Io, NV_VIDEO_PACKET_SIZE,
+    Packet, VideoConfig, VideoSignal, VideoSink, is_before16, is_before32, le32, rtp_data_offset,
 };
 use crate::fec::ReedSolomon;
 
@@ -192,6 +191,26 @@ impl RtpQueue {
         self.current_frame
     }
 
+    pub(super) fn gap_since_us(&self) -> Option<u64> {
+        self.gap_since_us
+    }
+
+    /// A later block can overtake the current block's tail, or even its
+    /// entire first shard. Trailing parity for an already submitted block
+    /// must never start a wait.
+    pub(super) fn would_retire_block(&self, pkt: &[u8]) -> bool {
+        let offset = rtp_data_offset(pkt[0]);
+        if pkt.len() < offset + NV_VIDEO_PACKET_SIZE {
+            return false;
+        }
+        let frame = le32(pkt, offset + 4);
+        if frame == self.current_frame {
+            return (pkt[offset + 11] >> 4) & 3 > self.current_block;
+        }
+        (!self.pending.is_empty() || self.current_block != 0)
+            && is_before32(self.current_frame, frame)
+    }
+
     /// The previous behaviour, every block of a frame processed at its last, for comparison.
     #[cfg(test)]
     pub(super) fn set_process_ahead(&mut self, on: bool) {
@@ -222,10 +241,10 @@ impl RtpQueue {
         depacketizer: &mut Depacketizer,
         io: &mut Io<S>,
         frame: u32,
-        speculative: bool,
     ) {
         if !self.records {
-            depacketizer.notify_frame_lost(frame, speculative, io);
+            let reported = self.reported_lost_frame && frame == self.current_frame;
+            depacketizer.notify_frame_lost(frame, reported, io);
         }
     }
 
@@ -324,8 +343,8 @@ impl RtpQueue {
         Ok(())
     }
 
-    /// Check once the read is drained. Packets already in hand can fill the gap, and
-    /// invalidating a reference commits the decoder to skipping it even if FEC succeeds.
+    /// Check once the read is drained. Any gap, even one overtaken by parity, can
+    /// be reordering across reads. The first over-budget gap starts a fixed grace.
     pub(super) fn predict_loss<S: VideoSink>(
         &mut self,
         depacketizer: &mut Depacketizer,
@@ -340,20 +359,35 @@ impl RtpQueue {
             self.gap_since_us = None;
             return;
         }
-        // Across reads defer only a borderline prediction: a single late packet
-        // would put the gap back within the parity budget. A wider gap, parity
-        // or the first arrival outside the burst ends the grace. With no further
-        // packets the next block still confirms the loss in add_ordinary.
-        if grace_us != 0
-            && self.received_parity_packets == 0
-            && self.missing_packets == self.buffer_parity_packets + 1
-            && io.now_us.saturating_sub(since) <= grace_us
-        {
+        if io.now_us.saturating_sub(since) < grace_us {
             return;
         }
         self.gap_since_us = None;
-        self.notify_frame_lost(depacketizer, io, self.current_frame, true);
-        self.reported_lost_frame = true;
+        self.reported_lost_frame =
+            !self.records && depacketizer.predict_frame_loss(self.current_frame, io);
+    }
+
+    /// Parity covers whole RTP packets. A tunnel can cap them below the negotiated size.
+    /// Only the final data shard may arrive short. Never infer the stride from that tail.
+    fn recovery_size(&self) -> Option<usize> {
+        let offset = self.pending.first()?.data_offset();
+        let last = self.buffer_first_parity_seq.wrapping_sub(1);
+        let mut full = None;
+        let mut tail = 0;
+        for packet in &self.pending {
+            if packet.data_offset() != offset || packet.len > offset + self.packet_size {
+                return None;
+            }
+            if packet.seq == last {
+                tail = packet.len;
+            } else if packet.len <= offset + NV_VIDEO_PACKET_SIZE
+                || *full.get_or_insert(packet.len) != packet.len
+            {
+                return None;
+            }
+        }
+        let width = full.unwrap_or(offset + self.packet_size);
+        (tail <= width).then_some(width)
     }
 
     /// Returns 0 once the block is complete, recovering missing data shards when enough
@@ -402,7 +436,9 @@ impl RtpQueue {
         };
 
         let total = (self.buffer_data_packets + self.buffer_parity_packets) as usize;
-        let receive_size = self.packet_size + MAX_RTP_HEADER_SIZE;
+        let Some(receive_size) = self.recovery_size() else {
+            return -1;
+        };
         self.fec_missing.clear();
         self.fec_missing.resize(total, true);
         // Empty boxes hold no memory.
@@ -473,7 +509,7 @@ impl RtpQueue {
                 io.pools.recycle_packet(recovered.buf);
                 continue;
             }
-            recovered.len = self.packet_size + offset;
+            recovered.len = receive_size;
             self.fec_staged.push(recovered);
         }
         if ret != 0 {
@@ -717,9 +753,7 @@ impl RtpQueue {
                 if self.last_block != 0 && self.current_frame == frame {
                     self.purge_pending(io);
                     self.purge_completed(depacketizer, io);
-                    if !self.reported_lost_frame {
-                        self.notify_frame_lost(depacketizer, io, self.current_frame, false);
-                    }
+                    self.notify_frame_lost(depacketizer, io, self.current_frame);
                     self.current_frame = self.current_frame.wrapping_add(1);
                     self.current_block = 0;
                     self.reported_lost_frame = false;
@@ -736,9 +770,7 @@ impl RtpQueue {
             if block != expected {
                 self.purge_pending(io);
                 self.purge_completed(depacketizer, io);
-                if self.current_frame != frame || !self.reported_lost_frame {
-                    self.notify_frame_lost(depacketizer, io, frame, false);
-                }
+                self.notify_frame_lost(depacketizer, io, frame);
                 self.current_frame = frame.wrapping_add(1);
                 self.current_block = 0;
                 self.reported_lost_frame = false;
@@ -748,17 +780,13 @@ impl RtpQueue {
             self.purge_pending(io);
             if self.current_frame != frame {
                 self.purge_completed(depacketizer, io);
-                // A whole frame went missing. The frame before this one may already have been
-                // reported by the speculative RFI logic.
-                if self.current_frame.wrapping_add(1) != frame || !self.reported_lost_frame {
-                    self.notify_frame_lost(depacketizer, io, frame.wrapping_sub(1), false);
-                }
+                self.notify_frame_lost(depacketizer, io, frame.wrapping_sub(1));
             }
 
             self.current_frame = frame;
             io.sink.signal(VideoSignal::FrameSeen { frame });
 
-            self.buffer_first_recv_time_us = io.now_us;
+            self.buffer_first_recv_time_us = packet.receive_time_us;
             self.buffer_lowest_seq = packet.seq.wrapping_sub(fec_index as u16);
             self.next_contiguous_seq = self.buffer_lowest_seq;
             self.received_data_packets = 0;
@@ -839,6 +867,7 @@ impl RtpQueue {
                 self.submit_completed_frame(depacketizer, io);
                 self.current_frame = self.current_frame.wrapping_add(1);
                 self.current_block = 0;
+                self.reported_lost_frame = false;
             }
         }
         Ok(())

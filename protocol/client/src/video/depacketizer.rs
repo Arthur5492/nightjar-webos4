@@ -575,17 +575,31 @@ impl Depacketizer {
         }
     }
 
+    /// Ask for recovery without rewinding queued blocks, skipping the frame, or
+    /// arming the post-loss freeze. Late shards can still complete this picture.
+    pub(super) fn predict_frame_loss<S: VideoSink>(&self, frame: u32, io: &mut Io<S>) -> bool {
+        if self.strict_idr_frame_wait || !self.idr_frame_processed || self.waiting_for_idr_frame {
+            return false;
+        }
+        self.detected_frame_loss(io, frame);
+        true
+    }
+
     /// The RTP queue found a frame unrecoverable (`notifyFrameLost`).
     pub(super) fn notify_frame_lost<S: VideoSink>(
         &mut self,
         frame_number: u32,
-        _speculative: bool,
+        already_reported: bool,
         io: &mut Io<S>,
     ) {
         self.rewind();
         self.drop_frame_state(io);
-        if !self.waiting_for_idr_frame {
-            self.next_frame_number = frame_number.wrapping_add(1);
+        // The queue already counted this loss. The first complete frame after it
+        // must not count the same gap again, even while waiting for an IDR.
+        self.next_frame_number = frame_number.wrapping_add(1);
+        if self.waiting_for_idr_frame {
+            self.waiting_for_next_successful_frame = true;
+        } else if !already_reported {
             self.detected_frame_loss(io, frame_number);
         }
     }

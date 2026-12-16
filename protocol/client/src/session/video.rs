@@ -268,6 +268,7 @@ impl VideoStream {
         };
         let socket = start.socket.try_clone()?;
         let next_socket = start.next_socket.clone();
+        next_socket.prepare(&socket)?;
         let receive_control = control.clone();
         let receive_shared = shared.clone();
         let receive_stop = stop.clone();
@@ -434,11 +435,15 @@ fn receive_thread(
     }
     let mut staged = StagedChunks::default();
     let mut trace = PacketTrace::from_env(Stream::Video { encrypted });
+    let mut reorder_deadline: Option<u64> = None;
     while !stop.load(Ordering::Acquire) {
         if let Some(trace) = trace.as_mut() {
             trace.waiting();
         }
-        let received = batch.receive(&socket);
+        let timeout = reorder_deadline.map_or(net::UDP_RECV_POLL_TIMEOUT, |due| {
+            Duration::from_micros(due.saturating_sub(now_us())).min(net::UDP_RECV_POLL_TIMEOUT)
+        });
+        let received = next_socket.receive(&mut batch, &socket, timeout);
         // Whatever that receive returned: a refusal followed by a timeout or a failure.
         if let Some(e) = batch.take_fallback() {
             session.log(&format!("Video receive takes one datagram per call from now on: {e}"));
@@ -448,6 +453,21 @@ fn receive_thread(
                 if let Some(next) = next_socket.take() {
                     session.log("Video moved to the roam's new socket");
                     socket = next;
+                    continue;
+                }
+                if reorder_deadline.is_some() {
+                    reorder_deadline = receive_batch_stamped(
+                        &shared,
+                        direct.as_mut(),
+                        &mut signals,
+                        0,
+                        |_| &[],
+                        |_| None,
+                        &mut trace,
+                        &mut staged,
+                        |signals| route(&control, signals),
+                    );
+                    continue;
                 }
                 // A lost recovery frame can be the last video a still desktop sends.
                 // Keep the network backstop running on the existing receive timeout.
@@ -514,7 +534,7 @@ fn receive_thread(
             session.terminate(error::NO_VIDEO_FRAME);
             break;
         }
-        receive_batch_stamped(
+        reorder_deadline = receive_batch_stamped(
             &shared,
             direct.as_mut(),
             &mut signals,
@@ -589,6 +609,7 @@ fn ends_section(signal: &VideoSignal) -> bool {
 }
 
 /// [`receive_batch`] with each datagram's own arrival where the receive has one.
+/// A zero count services a reorder deadline through the same sink and decoder path.
 #[allow(clippy::too_many_arguments)]
 fn receive_batch_stamped<'b>(
     shared: &VideoShared,
@@ -600,9 +621,11 @@ fn receive_batch_stamped<'b>(
     trace: &mut Option<PacketTrace>,
     staged: &mut StagedChunks,
     mut route_signals: impl FnMut(&mut Vec<VideoSignal>),
-) {
+) -> Option<u64> {
     let mut next = 0;
+    let mut expire = count == 0;
     loop {
+        let deadline;
         {
             let mut receiver = lock(&shared.receiver);
             if direct.is_none() {
@@ -618,14 +641,7 @@ fn receive_batch_stamped<'b>(
             let mut section_us = None;
             let mut section_ended = signals.iter().any(ends_section);
             let mut recovery_anchor = None;
-            while !section_ended && next < count {
-                let datagram = datagram_at(next);
-                let arrival = arrival_at(next);
-                next += 1;
-                let now = arrival.unwrap_or_else(|| *section_us.get_or_insert_with(now_us));
-                if let Some(trace) = trace.as_mut() {
-                    trace.push(now, datagram);
-                }
+            while !section_ended && (next < count || expire) {
                 let before = signals.len();
                 let drops_before = receiver.stats().frame_drops;
                 let mut sink = Sink {
@@ -636,7 +652,18 @@ fn receive_batch_stamped<'b>(
                     recovery_anchor: None,
                     frame_completed: false,
                 };
-                receiver.receive_in_batch(datagram, now, next == count, &mut sink);
+                if std::mem::take(&mut expire) {
+                    receiver.expire_reorder(now_us(), &mut sink);
+                } else {
+                    let datagram = datagram_at(next);
+                    let arrival = arrival_at(next);
+                    next += 1;
+                    let now = arrival.unwrap_or_else(|| *section_us.get_or_insert_with(now_us));
+                    if let Some(trace) = trace.as_mut() {
+                        trace.push(now, datagram);
+                    }
+                    receiver.receive_in_batch(datagram, now, next == count, &mut sink);
+                }
                 recovery_anchor = sink.recovery_anchor;
                 let frame_completed = sink.frame_completed;
                 let drops_after = receiver.stats().frame_drops;
@@ -657,6 +684,7 @@ fn receive_batch_stamped<'b>(
                 }
             }
             let stats = receiver.stats();
+            deadline = receiver.reorder_deadline_us();
             // Advance an expired deadline, but don't ask for another IDR when this
             // section handed off a repair. Decoder admission still controls the lift.
             if shared.reanchor_active.load(Ordering::Acquire)
@@ -683,8 +711,8 @@ fn receive_batch_stamped<'b>(
             if !signals.is_empty() {
                 route_signals(signals);
             }
-            if next >= count && !d.needs_settle() {
-                break;
+            if next >= count && !expire && !d.needs_settle() {
+                return deadline;
             }
             continue;
         }
@@ -695,8 +723,8 @@ fn receive_batch_stamped<'b>(
             shared.counters.count_chunks_dropped(dropped);
         }
         route_signals(signals);
-        if next >= count {
-            break;
+        if next >= count && !expire {
+            return deadline;
         }
     }
 }

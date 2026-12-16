@@ -5,7 +5,8 @@
 //! engine bugs: draining contiguous reordered audio packets, requiring an incompatible-packet
 //! streak before disabling audio FEC, omitting stale FEC status on multi-block block-0 loss,
 //! using 32-bit frame order before 16-bit sequence checks, and emitting `AudioOutput::Lost` on
-//! audio decrypt failure for Opus PLC).
+//! audio decrypt failure for Opus PLC, recovering audio when data follows parity, validating
+//! GF8 repair widths, and allowing late video shards before committing a loss).
 //! The fixture is keyed by a digest of each run's inputs.
 //!
 //! The test hosts follow the Rubylight host's packetizers (`rust/core/src/packet.rs`).
@@ -148,6 +149,10 @@ pub fn run_video_events(
             Step::Complete(ok) => r.complete_all(*ok),
             Step::Hdr(active) => r.set_hdr(*active),
             Step::Timeout => {}
+        }
+        // Simulate the idle socket after the last datagram, including any held frame.
+        if index + 1 == steps.len() {
+            r.expire_before(u64::MAX);
         }
         let log = r.take_log();
         digest.u64(index as u64);

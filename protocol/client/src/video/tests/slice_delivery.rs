@@ -225,6 +225,7 @@ fn a_streamed_frame_cut_off_after_an_early_block_is_dropped_and_the_next_is_not_
         for packet in &fixture.frames[2].packets {
             rx.receive(packet, at(2), &mut events);
         }
+        rx.expire_reorder(at(2) + 1_000, &mut events);
         let received = frames(&events);
         assert_eq!(
             received.len(),
