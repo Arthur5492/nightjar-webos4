@@ -2,7 +2,7 @@
 //! dropping mutexes before emitting snapshots or running post-commit STUN / internet refresh.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 
 use nightjar_policy::hosts::{
     HostReachState, has_non_wan_candidate, is_internet_play_read_due, probe_plan_with_extras,
@@ -14,7 +14,7 @@ use nightjar_policy::hosts::poll::{
 
 use crate::http::{Error, HostApiError};
 
-use super::manager::{HostManager, Inner, ManagedTuple};
+use super::manager::{HostManager, Inner, ManagedTuple, PollSignal};
 use super::manager_ops::PollCommitOutcome;
 use super::poll::{
     PollCancel, compute_internet_path, is_site_local_host, parallel_poll_direct_cancellable,
@@ -74,7 +74,7 @@ impl HostManager {
         &self,
         uuid: &str,
         force: bool,
-        bg_stop: Option<&Arc<(Mutex<bool>, Condvar)>>,
+        bg_stop: Option<&PollSignal>,
     ) -> bool {
         let Some(arc) = self
             .inner
@@ -122,8 +122,9 @@ impl HostManager {
         ) = {
             let mut t = arc.lock().unwrap_or_else(|e| e.into_inner());
             let bg_stopped = bg_stop.is_some_and(|sig| {
-                *sig.0.lock().unwrap_or_else(|e| e.into_inner())
+                sig.interrupted()
                     || !self.inner.polling_active.load(Ordering::Acquire)
+                    || self.inner.polling_paused.load(Ordering::Acquire)
             });
             if t.removal_tombstone
                 || bg_stopped
@@ -133,6 +134,7 @@ impl HostManager {
             {
                 return false;
             }
+            t.active_is_background = bg_stop.is_some();
             let displaced = t.active_cancel.replace(pass_cancel.clone());
             (
                 t.snapshot.state,

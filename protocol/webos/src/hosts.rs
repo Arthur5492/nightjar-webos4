@@ -72,6 +72,9 @@ impl Hosts {
         manager.set_listener(Some(Arc::new(move |_snapshot: &HostSnapshot| {
             send_event(&tx, Event::HostsChanged);
         })));
+        // Each poll is a fresh TLS handshake on a weak TV CPU: stretch the steady-state
+        // cadence, and pause polling entirely while streaming (see `App::sync_host_polling`).
+        manager.set_poll_cadence(5_000, 12_000);
         manager.start_polling();
         let covers = start_cover_worker(events.clone());
         let mut hosts = Self {
@@ -127,6 +130,12 @@ impl Hosts {
 
     pub fn address(&self, uuid: &str) -> Option<String> {
         self.reach(uuid).map(|r| r.address)
+    }
+
+    /// Parks or resumes the background serverinfo polls. Paused while a stream is
+    /// connecting or running; resuming forces one immediate pass per PC.
+    pub fn set_polling_paused(&self, paused: bool) {
+        self.manager.set_polling_paused(paused);
     }
 
     /// Reads a PC again on a worker: one that is off waits out its connection timeouts there,

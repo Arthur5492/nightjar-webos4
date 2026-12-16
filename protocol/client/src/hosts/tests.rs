@@ -548,6 +548,99 @@ fn spawn_stalled_http_server(
 }
 
 #[test]
+fn polling_cadence_only_slows_stable_hosts_and_never_speeds_up_the_default() {
+    use super::manager::HostManager;
+    use nightjar_policy::hosts::SERVERINFO_POLL_PERIOD_MS;
+    use std::sync::Arc;
+
+    let dir = temp_dir("cadence");
+    let mgr = HostManager::open(&dir, Some(Arc::new(fixture()))).unwrap();
+    let mut entry = HostEntry::default();
+    entry.shared.unique_id = "pc-cadence".into();
+    mgr.upsert_tuple(entry);
+    let tuple = mgr.get_tuple("pc-cadence").unwrap();
+    let interval = || mgr.next_poll_interval_ms("pc-cadence");
+    mgr.set_poll_cadence(5_000, 12_000);
+    assert_eq!(interval(), SERVERINFO_POLL_PERIOD_MS);
+    tuple.lock().unwrap().poll_state.record_poll_success(1);
+    assert_eq!(interval(), 5_000);
+    tuple.lock().unwrap().poll_state.record_poll_failure(false);
+    assert_eq!(interval(), SERVERINFO_POLL_PERIOD_MS);
+    for _ in 0..nightjar_policy::hosts::poll::OFFLINE_POLL_TRIES {
+        tuple.lock().unwrap().poll_state.record_poll_failure(false);
+    }
+    assert_eq!(interval(), 12_000);
+    mgr.set_poll_cadence(0, 1);
+    assert_eq!(interval(), SERVERINFO_POLL_PERIOD_MS);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pause_cancels_background_poll_and_resume_forces_a_pass_even_when_not_due() {
+    use super::manager::HostManager;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = temp_dir("pause-resume");
+    let mgr = HostManager::open(&dir, Some(Arc::new(fixture()))).unwrap();
+    mgr.set_poll_cadence(60_000, 60_000);
+    let (port, entered, server) = spawn_stalled_http_server(2);
+    let mut entry = HostEntry::default();
+    entry.shared.unique_id = "pc-pause".into();
+    entry.local_endpoint = EndpointSlot::new("127.0.0.1", port);
+    mgr.upsert_tuple(entry);
+    let tuple = mgr.get_tuple("pc-pause").unwrap();
+    mgr.start_polling();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let active = tuple.lock().unwrap().active_cancel.clone().unwrap();
+    mgr.set_polling_paused(true);
+    assert!(active.is_cancelled());
+    tuple
+        .lock()
+        .unwrap()
+        .poll_state
+        .record_poll_success(mgr.now_ms());
+    mgr.set_polling_paused(false);
+    entered
+        .recv_timeout(Duration::from_secs(2))
+        .expect("resume must bypass the 60s sleep");
+    mgr.set_polling_paused(true);
+    mgr.stop_polling();
+    mgr.wait_for_polling_stopped();
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pause_preserves_an_explicit_poll_and_parked_workers_can_stop() {
+    use super::manager::HostManager;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = temp_dir("manual-poll");
+    let mgr = HostManager::open(&dir, Some(Arc::new(fixture()))).unwrap();
+    let (port, entered, server) = spawn_stalled_http_server(1);
+    let mut entry = HostEntry::default();
+    entry.shared.unique_id = "pc-manual".into();
+    entry.local_endpoint = EndpointSlot::new("127.0.0.1", port);
+    mgr.upsert_tuple(entry);
+    let poller = mgr.clone();
+    let worker = std::thread::spawn(move || poller.poll_host("pc-manual", true));
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let tuple = mgr.get_tuple("pc-manual").unwrap();
+    let active = tuple.lock().unwrap().active_cancel.clone().unwrap();
+    mgr.set_polling_paused(true);
+    mgr.start_polling();
+    assert!(!active.is_cancelled());
+    assert!(tuple.lock().unwrap().poll_signal.interrupted());
+    mgr.stop_polling();
+    mgr.wait_for_polling_stopped();
+    worker.join().unwrap();
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn stop_polling_and_wait_cancel_stalled_single_and_parallel_polls_under_500ms() {
     use super::manager::HostManager;
     use nightjar_policy::hosts::HostReachState;

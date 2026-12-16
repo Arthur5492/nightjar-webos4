@@ -71,6 +71,17 @@ impl<'a> App<'a> {
         }
         self.sync_stream_input_mode();
         self.sync_screensaver();
+        self.sync_host_polling();
+    }
+
+    /// Reconcile here so disconnect, a failed connection and reconnect all
+    /// restore polling without separate bookkeeping at every exit.
+    fn sync_host_polling(&mut self) {
+        let paused = self.connecting.is_some() || self.running.is_some();
+        if paused != self.polling_paused {
+            self.polling_paused = paused;
+            self.hosts.set_polling_paused(paused);
+        }
     }
 
     fn sync_screensaver(&mut self) {

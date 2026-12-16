@@ -69,10 +69,96 @@ pub(super) struct ManagedTuple {
     pub(super) next_stun_retry_ms: u64,
     pub(super) stun_backoff_ms: u64,
     pub(super) network_lock: Arc<Mutex<()>>,
-    pub(super) stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    pub(super) poll_signal: Arc<PollSignal>,
     pub(super) poll_thread: Option<JoinHandle<()>>,
+    /// Only a background pass may be cancelled when the TV starts streaming.
+    pub(super) active_is_background: bool,
     pub(super) active_cancel: Option<PollCancel>,
     pub(super) removal_tombstone: bool,
+}
+
+/// Keep the reason for waking beside the condition variable. A resume arriving
+/// while a poll is finishing must still bypass both the next sleep and the due check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PollAction {
+    Scheduled,
+    Paused,
+    Refresh,
+    Stopped,
+}
+
+pub(super) struct PollSignal {
+    action: Mutex<PollAction>,
+    wake: Condvar,
+}
+
+impl PollSignal {
+    fn new(paused: bool) -> Self {
+        Self {
+            action: Mutex::new(if paused {
+                PollAction::Paused
+            } else {
+                PollAction::Scheduled
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn signal(&self, next: PollAction) {
+        let mut action = self.action.lock().unwrap_or_else(|e| e.into_inner());
+        if *action != PollAction::Stopped {
+            *action = next;
+            self.wake.notify_one();
+        }
+    }
+
+    pub(super) fn stop(&self) {
+        self.signal(PollAction::Stopped);
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        *self.action.lock().unwrap_or_else(|e| e.into_inner()) != PollAction::Scheduled
+    }
+
+    /// Wait without retaining a strong reference to the manager. Return whether to
+    /// force the pass, or None to exit on removal or shutdown.
+    fn wait_for_pass(&self, delay: Duration) -> Option<bool> {
+        let mut action = self.action.lock().unwrap_or_else(|e| e.into_inner());
+        if !delay.is_zero() {
+            action = self
+                .wake
+                .wait_timeout_while(action, delay, |a| *a == PollAction::Scheduled)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let mut action = self
+            .wake
+            .wait_while(action, |a| *a == PollAction::Paused)
+            .unwrap_or_else(|e| e.into_inner());
+        if *action == PollAction::Stopped {
+            return None;
+        }
+        let force = *action == PollAction::Refresh;
+        *action = PollAction::Scheduled;
+        Some(force)
+    }
+}
+
+/// By default all states keep the historical period. webOS opts into longer
+/// intervals for stable PCs because each poll costs a fresh TLS handshake.
+#[derive(Clone, Copy)]
+struct PollCadence {
+    online_ms: u64,
+    offline_ms: u64,
+}
+
+impl Default for PollCadence {
+    fn default() -> Self {
+        Self {
+            online_ms: SERVERINFO_POLL_PERIOD_MS,
+            offline_ms: SERVERINFO_POLL_PERIOD_MS,
+        }
+    }
 }
 
 pub(super) struct Inner {
@@ -83,6 +169,10 @@ pub(super) struct Inner {
     pub(super) tuples: Mutex<HashMap<String, Arc<Mutex<ManagedTuple>>>>,
     pub(super) removal_lock: Mutex<()>,
     pub(super) polling_active: AtomicBool,
+    /// Background polls parked while a stream runs (webOS): threads stay alive, no
+    /// serverinfo request is made, and resuming forces one immediate pass per host.
+    pub(super) polling_paused: AtomicBool,
+    poll_cadence: Mutex<PollCadence>,
     pub(super) vpn_active: AtomicBool,
     /// Monotonic counter bumped on every [`HostManager::reset_network_state`] so stale
     /// pre-roam STUN resolutions cannot commit after an OS network transition.
@@ -179,6 +269,8 @@ impl HostManager {
                 tuples: Mutex::new(HashMap::new()),
                 removal_lock: Mutex::new(()),
                 polling_active: AtomicBool::new(false),
+                polling_paused: AtomicBool::new(false),
+                poll_cadence: Mutex::new(PollCadence::default()),
                 vpn_active: AtomicBool::new(false),
                 network_epoch: AtomicU64::new(0),
                 resetting_network: std::sync::atomic::AtomicUsize::new(0),
@@ -466,8 +558,9 @@ impl HostManager {
                 next_stun_retry_ms: 0,
                 stun_backoff_ms: 0,
                 network_lock: Arc::new(Mutex::new(())),
-                stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
+                poll_signal: Arc::new(PollSignal::new(false)),
                 poll_thread: None,
+                active_is_background: false,
                 active_cancel: None,
                 removal_tombstone: false,
             }));
@@ -553,9 +646,7 @@ impl HostManager {
         let mut cancels = Vec::new();
         for arc in arcs {
             let mut t = arc.lock().unwrap_or_else(|e| e.into_inner());
-            let (lock, cvar) = &*t.stop_signal;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            cvar.notify_all();
+            t.poll_signal.stop();
             if let Some(h) = t.poll_thread.take() {
                 handles.push(h);
             }
@@ -578,48 +669,100 @@ impl HostManager {
         }
     }
 
+    /// Stretches the background cadence for stably online and offline hosts. Values below
+    /// the base period are clamped to it: the due gate in `poll_host_inner` would skip
+    /// faster passes anyway. Unknown or still-failing hosts keep the base period.
+    pub fn set_poll_cadence(&self, online_ms: u64, offline_ms: u64) {
+        let mut cadence = self
+            .inner
+            .poll_cadence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cadence.online_ms = online_ms.max(SERVERINFO_POLL_PERIOD_MS);
+        cadence.offline_ms = offline_ms.max(SERVERINFO_POLL_PERIOD_MS);
+    }
+
+    /// Park the background serverinfo workers and cancel only their in-flight
+    /// requests. Resume forces one refresh per PC. Manual polls remain available.
+    pub fn set_polling_paused(&self, paused: bool) {
+        let mut cancels = Vec::new();
+        {
+            let tuples = self.inner.tuples.lock().unwrap_or_else(|e| e.into_inner());
+            if self.inner.polling_paused.swap(paused, Ordering::AcqRel) == paused {
+                return;
+            }
+            for arc in tuples.values() {
+                let mut t = arc.lock().unwrap_or_else(|e| e.into_inner());
+                t.poll_signal.signal(if paused {
+                    PollAction::Paused
+                } else {
+                    PollAction::Refresh
+                });
+                if paused
+                    && t.active_is_background
+                    && let Some(c) = t.active_cancel.take()
+                {
+                    cancels.push(c);
+                }
+            }
+        }
+        for cancel in cancels {
+            cancel.cancel();
+        }
+    }
+
+    pub(super) fn next_poll_interval_ms(&self, uuid: &str) -> u64 {
+        let cadence = *self
+            .inner
+            .poll_cadence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cadence.online_ms == SERVERINFO_POLL_PERIOD_MS
+            && cadence.offline_ms == SERVERINFO_POLL_PERIOD_MS
+        {
+            return SERVERINFO_POLL_PERIOD_MS;
+        }
+        let Some(arc) = self.get_tuple(uuid) else {
+            return SERVERINFO_POLL_PERIOD_MS;
+        };
+        let t = arc.lock().unwrap_or_else(|e| e.into_inner());
+        match (t.poll_state.state, t.poll_state.offline_count) {
+            (HostReachState::Online, 0) => cadence.online_ms,
+            (HostReachState::Offline, _) => cadence.offline_ms,
+            _ => SERVERINFO_POLL_PERIOD_MS,
+        }
+    }
+
     fn maybe_start_tuple_thread(&self, tuple_arc: &Arc<Mutex<ManagedTuple>>) {
-        if !self.inner.polling_active.load(Ordering::Acquire)
+        let mut t = tuple_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if t.removal_tombstone
+            || t.poll_thread.is_some()
+            || !self.inner.polling_active.load(Ordering::Acquire)
             || self.inner.shutdown_cancel.is_cancelled()
         {
             return;
         }
-        let mut t = tuple_arc.lock().unwrap_or_else(|e| e.into_inner());
-        if t.removal_tombstone || t.poll_thread.is_some() {
-            return;
-        }
         let now_ms = self.now_ms();
         t.poll_state.enforce_ttl(now_ms);
-        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
-        t.stop_signal = Arc::clone(&stop_signal);
+        let signal = Arc::new(PollSignal::new(self.inner.polling_paused.load(Ordering::Acquire)));
+        t.poll_signal = Arc::clone(&signal);
 
         let uuid = t.snapshot.entry.shared.unique_id.clone();
         let weak = Arc::downgrade(&self.inner);
         let handle = std::thread::Builder::new()
             .name(format!("nj-host-poll-{uuid}"))
             .spawn(move || {
-                loop {
+                let mut delay = Duration::ZERO;
+                while let Some(force) = signal.wait_for_pass(delay) {
                     let Some(inner) = weak.upgrade() else {
                         break;
                     };
                     let mgr = HostManager { inner };
-                    let _ = mgr.poll_host_inner(&uuid, false, Some(&stop_signal));
-                    let active = mgr.inner.polling_active.load(Ordering::Acquire);
-                    drop(mgr);
-                    let (lock, cvar) = &*stop_signal;
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if *guard || !active {
+                    if !mgr.inner.polling_active.load(Ordering::Acquire) {
                         break;
                     }
-                    let (guard, _) = cvar
-                        .wait_timeout(guard, Duration::from_millis(SERVERINFO_POLL_PERIOD_MS))
-                        .unwrap_or_else(|e| e.into_inner());
-                    let still_active = weak
-                        .upgrade()
-                        .is_some_and(|inner| inner.polling_active.load(Ordering::Acquire));
-                    if *guard || !still_active {
-                        break;
-                    }
+                    let _ = mgr.poll_host_inner(&uuid, force, Some(&signal));
+                    delay = Duration::from_millis(mgr.next_poll_interval_ms(&uuid));
                 }
             })
             .ok();
