@@ -749,4 +749,6 @@
     <string name="vulkan_front_buffer_unavailable">このストリームではフロントバッファを利用できないため、通常の Vulkan 表示を使います。</string>
     <string name="title_phase_lock">ディスプレイ位相ロック</string>
     <string name="summary_phase_lock">対応PCにディスプレイのリフレッシュタイミングを通知し、走査直前にフレームを届けることで追加遅延なく遅延とカクつきを抑えます。ディスプレイのタイミングが不安定な場合以外はオンのままにしてください。</string>
+    <string name="title_wifi_keepawake">Wi-Fiをスリープさせない</string>
+    <string name="summary_wifi_keepawake">映像の静かな合間に極小パケットを送り、Wi-Fi の省電力機能によるフレームのまとめ送りとカクつきを防ぎます。Wi-Fi のバッテリー消費が少し増えます。PC 側の対応が必要です。</string>
 </resources>

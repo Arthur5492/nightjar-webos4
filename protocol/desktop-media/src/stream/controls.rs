@@ -15,15 +15,29 @@ impl Streaming {
         )));
     }
 
+    #[cfg(windows)]
+    fn refresh_wlan_streaming(&mut self) {
+        if !self.facts.wlan_streaming {
+            return;
+        }
+        if let Some(wlan) = self.wlan.as_ref() {
+            wlan.rearm();
+        } else {
+            self.wlan = wlan::StreamingMode::begin(self.session.remote_address());
+        }
+        self.doctor.wlan_status = self
+            .wlan
+            .as_ref()
+            .map_or(wlan::Status::Inactive, wlan::StreamingMode::status);
+    }
+
     /// Notes a network change that moved the stream's route, whether or not the network was lost
     /// first: [`carried_packet_size`] reads it.
     pub(super) fn network_changed(&mut self, change: NetworkChange) {
         if change != NetworkChange::CarriesOn {
             self.network_moved = true;
             #[cfg(windows)]
-            if self.facts.wlan_streaming {
-                self._wlan = wlan::StreamingMode::begin();
-            }
+            self.refresh_wlan_streaming();
         }
     }
 
@@ -34,9 +48,7 @@ impl Streaming {
             return;
         }
         #[cfg(windows)]
-        if self.facts.wlan_streaming {
-            self._wlan = wlan::StreamingMode::begin();
-        }
+        self.refresh_wlan_streaming();
         if self.toast.as_ref().is_some_and(|(text, _)| {
             *text == tr(NETWORK_LOST) || *text == tr(NETWORK_LOST_RECONNECTING)
         }) {
@@ -106,8 +118,12 @@ impl Streaming {
                 self.connected_ms(),
                 // Only shorten the wait for an already retryable exit. A host refusal
                 // after resuming must still show its reason (Exit::retryable).
-                self.retry_now || (crate::ios_bridge::known_foldable()
-                    && self.mobile.resumed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(10))),
+                self.retry_now
+                    || (crate::ios_bridge::known_foldable()
+                        && self
+                            .mobile
+                            .resumed_at
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(10))),
                 self.video_started(),
             )?
         } else {
@@ -263,8 +279,8 @@ impl Streaming {
                 && self.session.microphone_available();
             let target = (want_mic, self.settings.mic_allow_bluetooth);
             if self.mobile.ios_audio_mic_state != Some(target) {
-                let enabling = want_mic
-                    && !self.mobile.ios_audio_mic_state.is_some_and(|(was, _)| was);
+                let enabling =
+                    want_mic && !self.mobile.ios_audio_mic_state.is_some_and(|(was, _)| was);
                 if enabling {
                     crate::ios_bridge::request_mic_permission();
                 }
@@ -587,7 +603,8 @@ impl Streaming {
             system_keys::log_keyboard_grab_result(SDL_SetWindowKeyboardGrab(window, sdl_grab));
             // The Mac's shortcuts are the session's: only while this window is in front.
             #[cfg(target_os = "macos")]
-            self.direct_motion.set_mac_system_keys(window, grab && self.focused);
+            self.direct_motion
+                .set_mac_system_keys(window, grab && self.focused);
         }
         self.direct_motion.set_active(
             on && !self.absolute && self.focused,
@@ -629,14 +646,7 @@ impl Streaming {
         let mouse_down = &mut self.mouse_down;
         let touch = &mut self.touch;
         self.session.input(|q| {
-            release_held_inputs(
-                keys_down,
-                mouse_down,
-                direct_keys,
-                direct_buttons,
-                touch,
-                q,
-            );
+            release_held_inputs(keys_down, mouse_down, direct_keys, direct_buttons, touch, q);
             if !mobile_actions.is_empty() {
                 mobile.apply_touch_actions(&mobile_actions, ref_size, q);
             }
@@ -1236,8 +1246,8 @@ struct CursorRequest {
 mod direct_motion_raise_keys_tests {
     use super::*;
     use nightjar_core::control::HostCapabilities;
-    use nightjar_core::input::InputQueue;
     use nightjar_core::input::packets::magic;
+    use nightjar_core::input::InputQueue;
 
     #[test]
     fn raise_all_keys_releases_direct_motion_sent_key_and_mouse_before_sdl_poll() {
@@ -1320,7 +1330,10 @@ mod direct_motion_raise_keys_tests {
         queue.drain(Instant::now(), false, &mut packets);
         packets
             .iter()
-            .filter(|p| p.data.len() >= 11 && u32::from_le_bytes(p.data[4..8].try_into().unwrap()) == magic::KEY_UP)
+            .filter(|p| {
+                p.data.len() >= 11
+                    && u32::from_le_bytes(p.data[4..8].try_into().unwrap()) == magic::KEY_UP
+            })
             .map(|p| u16::from_le_bytes(p.data[9..11].try_into().unwrap()) & 0x00FF)
             .collect()
     }
@@ -1350,7 +1363,10 @@ mod direct_motion_raise_keys_tests {
             "VK_LWIN and VK_RWIN must be released before Ctrl/Shift/Alt: {vks:#x?}"
         );
         for other in [0xA0u16, 0xA1, 0xA2, 0xA3, 0xA4] {
-            assert!(vks[2..].contains(&other), "expected {other:#x} released after Win keys: {vks:#x?}");
+            assert!(
+                vks[2..].contains(&other),
+                "expected {other:#x} released after Win keys: {vks:#x?}"
+            );
         }
     }
 
@@ -1372,7 +1388,10 @@ mod direct_motion_raise_keys_tests {
 
         record_render_device_lost(&mut lost, &mut retry_now, &mut exit, "device lost".into());
 
-        assert!(lost, "render_device_lost must latch even if exit was already set");
+        assert!(
+            lost,
+            "render_device_lost must latch even if exit was already set"
+        );
         assert!(retry_now);
         assert!(
             matches!(exit, Some(Exit::Terminated(-1))),

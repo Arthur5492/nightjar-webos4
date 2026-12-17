@@ -14,7 +14,7 @@
     <string name="health_bitrate_unavailable">PC không báo tốc độ bit hiện tại của bộ mã hóa. Chưa áp dụng lần thử.</string>
     <string name="health_trial_replaced">Tốc độ bit của PC đã thay đổi kể từ lần thử. Đã hủy hoàn tác để giữ thay đổi đó.</string>
     <string name="health_bitrate_minimum">Bộ mã hóa đã ở tốc độ bit thử tối thiểu. Không có thay đổi nào.</string>
-    <string name="health_periodic">Giật lặp lại: %2$d lần mạng bị khựng trong 20 phút qua, bắt đầu khoảng mỗi %1$s một lần. Nhịp đều như vậy thường do quét Wi-Fi chạy nền trên thiết bị này hoặc trên PC. Để giảm:\n• Android: Cài đặt → Vị trí → Dịch vụ vị trí, tắt Quét tìm Wi-Fi và Quét tìm Bluetooth.\n• Android: để bật Tùy chọn cho nhà phát triển → Hạn chế quét tìm Wi-Fi.\n• Đóng các ứng dụng tìm mạng hoặc thiết bị lân cận trong khi stream.\n• PC: nối bằng cáp mạng hoặc dừng các công cụ quét mạng Wi-Fi.\nNightjar đã giữ khóa Wi-Fi độ trễ thấp của Android trong khi stream để yêu cầu hệ thống hoãn quét; một số thiết bị vẫn quét.</string>
+    <string name="health_periodic">Giật lặp lại: %2$d lần mạng bị khựng trong 35 phút qua, bắt đầu khoảng mỗi %1$s một lần. Nhịp đều như vậy thường do quét Wi-Fi chạy nền trên thiết bị này hoặc trên PC. Để giảm:\n• Android: Cài đặt → Vị trí → Dịch vụ vị trí, tắt Quét tìm Wi-Fi và Quét tìm Bluetooth.\n• Android: để bật Tùy chọn cho nhà phát triển → Hạn chế quét tìm Wi-Fi.\n• Đóng các ứng dụng tìm mạng hoặc thiết bị lân cận trong khi stream.\n• PC: nối bằng cáp mạng hoặc dừng các công cụ quét mạng Wi-Fi.\nNightjar đã giữ khóa Wi-Fi độ trễ thấp của Android trong khi stream để yêu cầu hệ thống hoãn quét; một số thiết bị vẫn quét.</string>
     <plurals name="health_bursts">
         <item quantity="other">Dồn khung hình: trong %1$d trên %2$d giây gần nhất, khung hình đến dồn lại, nhiều khung cùng lúc. Khi PC gửi báo cáo thời gian, báo cáo không cho thấy độ trễ nào phía PC giải thích được điều này. Dùng cáp mạng hoặc kênh Wi-Fi 5 hay 6 GHz ít đông đúc hơn có thể giúp ích.</item>
     </plurals>
@@ -70,4 +70,7 @@
     <string name="doctor_technical_show">Hiện số đo kỹ thuật</string>
     <string name="doctor_technical_hide">Ẩn số đo kỹ thuật</string>
     <string name="doctor_technical_host">PC: %1$d trên %2$d hình ảnh trễ\nThời gian mất (ms): chụp %3$s, chuyển đổi màu %4$s, mã hóa %5$s, đóng gói %6$s, gửi %7$s\nBộ mã hóa: %8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">Giữ Wi-Fi luôn thức (luồng này)</string>
+    <string name="doctor_undo_wifi_keepawake">Hoàn tác giữ Wi-Fi luôn thức</string>
+    <string name="doctor_advice_wifi_keepawake">Hãy bật “Giữ Wi-Fi luôn thức” trong Cài đặt nếu chế độ tiết kiệm điện Wi-Fi vẫn tiếp tục gom khung hình.</string>
 </resources>

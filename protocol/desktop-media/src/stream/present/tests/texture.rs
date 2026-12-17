@@ -266,6 +266,93 @@ fn bt2020_sdr_colorspaces_use_bt2020_10bit_transfer_never_pq() {
 }
 
 #[test]
+fn unspecified_ffmpeg_color_metadata_falls_back_to_negotiated_setup() {
+    use nightjar_core::sdp::{
+        COLOR_RANGE_FULL, COLOR_RANGE_LIMITED, COLORSPACE_REC_601, COLORSPACE_REC_709,
+        COLORSPACE_REC_2020, VIDEO_FORMAT_H264,
+    };
+    let make_setup = |color_space: i32, color_range: i32| nightjar_core::session::VideoSetup {
+        format: VIDEO_FORMAT_H264,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        chroma_packing: 0,
+        logical_width: 1920,
+        logical_height: 1080,
+        color_space,
+        color_range,
+    };
+    let make_frame = |color_space: i32, color_range: i32| FrameInfo {
+        width: 1920,
+        height: 1080,
+        kind: media::FRAME_NV12,
+        ten_bit: 0,
+        pts: 0,
+        data: [std::ptr::null_mut(); 3],
+        linesize: [0; 3],
+        color_space,
+        color_range,
+        color_trc: 0,
+        centred_chroma: false,
+    };
+
+    let setup_full_601 = make_setup(COLORSPACE_REC_601, COLOR_RANGE_FULL);
+    let mut unspecified = make_frame(2, 0); // AVCOL_SPC_UNSPECIFIED, AVCOL_RANGE_UNSPECIFIED
+    apply_setup_color_defaults(&mut unspecified, &setup_full_601);
+    assert_eq!(unspecified.color_range, 2);
+    assert_eq!(unspecified.color_space, 5);
+    assert_eq!(colorspace_for(&unspecified, false).0, SDL_COLORSPACE_BT601_FULL.0);
+
+    // Explicit bitstream values win over negotiated setup.
+    let setup_limited_2020 = make_setup(COLORSPACE_REC_2020, COLOR_RANGE_LIMITED);
+    let mut explicit = make_frame(1, 2); // BT.709, Full
+    apply_setup_color_defaults(&mut explicit, &setup_limited_2020);
+    assert_eq!(explicit.color_range, 2);
+    assert_eq!(explicit.color_space, 1);
+
+    // Explicit identity matrix (AVCOL_SPC_RGB = 0) must not be mistaken for unspecified (2).
+    let mut identity = make_frame(0, 0);
+    apply_setup_color_defaults(&mut identity, &setup_full_601);
+    assert_eq!(identity.color_space, 0);
+    assert_eq!(identity.color_range, 2);
+
+    // Limited default still applies when setup requested limited range.
+    let setup_limited_709 = make_setup(COLORSPACE_REC_709, COLOR_RANGE_LIMITED);
+    let mut unspec_limited = make_frame(2, 0);
+    apply_setup_color_defaults(&mut unspec_limited, &setup_limited_709);
+    assert_eq!(unspec_limited.color_range, 1);
+    assert_eq!(unspec_limited.color_space, 1);
+
+    // Mapped hardware HLG frames preserve resolved setup defaults when their own metadata is unspecified.
+    let resolved_hlg = FrameInfo {
+        color_space: 9,
+        color_range: 2,
+        color_trc: TRC_HLG,
+        ..make_frame(9, 2)
+    };
+    let mapped_unspec = make_frame(2, 0);
+    let merged = merge_mapped_color_info(mapped_unspec, &resolved_hlg);
+    assert_eq!(merged.color_space, 9);
+    assert_eq!(merged.color_range, 2);
+    assert_eq!(merged.color_trc, TRC_HLG);
+
+    // FFmpeg AVCOL_TRC_UNSPECIFIED (2) is also treated as unspecified on mapped hardware frames.
+    let mapped_avcol_unspec = FrameInfo {
+        color_trc: 2,
+        ..make_frame(2, 0)
+    };
+    let merged_avcol = merge_mapped_color_info(mapped_avcol_unspec, &resolved_hlg);
+    assert_eq!(merged_avcol.color_trc, TRC_HLG);
+
+    // Windows D3D11 10-bit SDR conversion uses linear RGBA64_FLOAT on linear scRGB renderers
+    // (avoiding SDL D3D11's un-decoded ABGR2101010 midtone washout) and ABGR2101010 on sRGB.
+    assert!(!convert_uses_linear_target(false, false));
+    assert!(convert_uses_linear_target(false, true));
+    assert!(convert_uses_linear_target(true, false));
+    assert!(convert_uses_linear_target(true, true));
+}
+
+#[test]
 fn the_texture_gets_the_display_white_and_the_peak_as_headroom() {
     let metadata = nightjar_core::control::HdrMetadata {
         max_display_luminance: 1000,

@@ -146,6 +146,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
     frame_warp_requested: jboolean,
     receive_coalescing: jboolean,
     decode_queue_bound: jint,
+    wifi_keep_awake_requested: jboolean,
 ) -> jint {
     let Some(bridge) = bridge::get() else {
         platform::error("RustBridge.startConnection before init");
@@ -193,6 +194,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_startConnecti
     stream.pyrowave_link_mbps = pyrowave_link_mbps.max(0);
     stream.pyrowave_pace_mbps = pyrowave_pace_mbps.max(0);
     stream.client_wireless = client_wireless == JNI_TRUE;
+    stream.wifi_keepawake = wifi_keep_awake_requested == JNI_TRUE;
     stream.audio_passthrough = extras::audio_passthrough(audio_passthrough);
     stream.hdr_format = hdr_format as u8 & rubylight_protocol::hdr::ALL;
     // Java adds the flag when its Dolby Vision decoder takes the stream full range.
@@ -343,6 +345,16 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_frameWarpOffe
     _: JClass,
 ) -> jboolean {
     jbool(frame_warp::offered() && !frame_warp::declined())
+}
+
+/// Whether this stream negotiated Wi-Fi radio keep-awake (`a=x-rl-video[0].wifiKeepAwake`) at
+/// launch, for Stream Doctor 2.0.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_wifiKeepAwakeActive(
+    _: JNIEnv,
+    _: JClass,
+) -> jboolean {
+    jbool(engine::with_session(false, |s| s.outcome().wifi_keepawake_ms > 0))
 }
 
 /// The address of the C table the native renderers call (`frame_warp_api.h`).

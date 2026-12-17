@@ -168,6 +168,10 @@ impl Streaming {
         if elapsed < Duration::from_secs(1) {
             return false;
         }
+        #[cfg(windows)]
+        if let Some(wlan) = self.wlan.as_ref() {
+            self.doctor.wlan_status = wlan.status();
+        }
         let secs = elapsed.as_secs_f64();
         let stats = self.session.stats();
         // Its own handle: the counters are read on after a toast below borrows the stream.
@@ -430,7 +434,14 @@ impl Streaming {
         self.decode_window_us = now_us;
         let mut tick = Stats {
             now_ms: self.started.elapsed().as_millis() as u64,
-            recent_video: decoded > 0 && self.last_arrival.is_some_and(|(_, at)| now_us.saturating_sub(at) < 500_000),
+            recent_video: (decoded > 0
+                && self
+                    .last_arrival
+                    .is_some_and(|(_, at)| now_us.saturating_sub(at) < 500_000))
+                || (drops > 0
+                    && self
+                        .last_arrival
+                        .is_some_and(|(_, at)| now_us.saturating_sub(at) < 2_500_000)),
             poor_connection: stats.connection_status == Some(nightjar_core::control::ConnectionStatus::Poor),
             fps: self.facts.fps.max(0) as u32,
             loss_percent: (completed + drops > 0).then_some(loss as f32),

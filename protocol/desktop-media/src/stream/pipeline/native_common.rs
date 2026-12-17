@@ -106,7 +106,7 @@ pub(super) fn visible_crop(
 
 /// Maps `VideoSetup::color_space` to the FFmpeg/CICP matrix code stored in native picture metadata.
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
-pub(super) fn meta_color_space(setup: &VideoSetup) -> i32 {
+fn meta_color_space(setup: &VideoSetup) -> i32 {
     match setup.color_space {
         COLORSPACE_REC_601 => 5,
         COLORSPACE_REC_2020 => 9,
@@ -116,12 +116,28 @@ pub(super) fn meta_color_space(setup: &VideoSetup) -> i32 {
 
 /// Maps `VideoSetup::color_range` to the FFmpeg range code stored in native picture metadata.
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
-pub(super) fn meta_color_range(setup: &VideoSetup) -> i32 {
+fn meta_color_range(setup: &VideoSetup) -> i32 {
     if setup.color_range == COLOR_RANGE_FULL {
         2
     } else {
         1
     }
+}
+
+/// Resolves the FFmpeg/CICP matrix code for a native decoded picture, preferring the bitstream's
+/// signalled VUI/sequence matrix coefficients when present and specified, and falling back to
+/// `setup.color_space` otherwise.
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+pub(super) fn meta_color_space_for(setup: &VideoSetup, parsed: &Parsed) -> i32 {
+    parsed_color_space(parsed).unwrap_or_else(|| meta_color_space(setup))
+}
+
+/// Resolves the FFmpeg range code (`1` limited, `2` full) for a native decoded picture, preferring
+/// the bitstream's signalled VUI/sequence range flag when present and falling back to
+/// `setup.color_range` otherwise.
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+pub(super) fn meta_color_range_for(setup: &VideoSetup, parsed: &Parsed) -> i32 {
+    parsed_color_range(parsed).unwrap_or_else(|| meta_color_range(setup))
 }
 
 /// The `color_trc` a native picture's metadata carries for its parsed VUI/sequence transfer:
@@ -300,6 +316,56 @@ impl H264HevcParsers {
     }
 }
 
+/// The parsed picture's signalled matrix coefficients (CICP), when its colour description is
+/// present and specifies a matrix (excluding unspecified `2`).
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+pub(super) fn parsed_color_space(parsed: &Parsed) -> Option<i32> {
+    let matrix = match parsed {
+        Parsed::H264(info) => info
+            .params
+            .h264
+            .as_ref()
+            .and_then(|h264| h264.vui.as_ref())
+            .filter(|vui| vui.colour_description_present_flag)
+            .map(|vui| i32::from(vui.matrix_coefficients)),
+        Parsed::Hevc(info) => info
+            .params
+            .vui
+            .as_ref()
+            .filter(|vui| vui.colour_description_present_flag)
+            .map(|vui| vui.matrix_coeffs as i32),
+        Parsed::Av1(info) => info
+            .params
+            .color_description_present_flag
+            .then_some(i32::from(info.params.matrix_coefficients)),
+    }?;
+    (matrix != 2).then_some(matrix)
+}
+
+/// The parsed picture's signalled colour range (`1` limited, `2` full), when present in the
+/// bitstream: H.264/HEVC from SPS VUI `video_signal_type_present_flag`, AV1 from sequence
+/// `color_config`.
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+pub(super) fn parsed_color_range(parsed: &Parsed) -> Option<i32> {
+    let full = match parsed {
+        Parsed::H264(info) => info
+            .params
+            .h264
+            .as_ref()
+            .and_then(|h264| h264.vui.as_ref())
+            .filter(|vui| vui.video_signal_type_present_flag)
+            .map(|vui| vui.video_full_range_flag)?,
+        Parsed::Hevc(info) => info
+            .params
+            .vui
+            .as_ref()
+            .filter(|vui| vui.video_signal_type_present_flag)
+            .map(|vui| vui.video_full_range_flag)?,
+        Parsed::Av1(info) => info.params.color_range,
+    };
+    Some(if full { 2 } else { 1 })
+}
+
 /// The parsed picture's signalled transfer characteristics, when its colour description is
 /// present: H.264/HEVC from the SPS VUI, AV1 from the sequence colour config.
 #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
@@ -451,4 +517,114 @@ pub(super) fn dmabuf_rung_eligible(
         && presenter_ready
         && device_found
         && auto_hardware
+}
+
+#[cfg(all(test, not(any(target_os = "macos", target_os = "ios", target_os = "tvos"))))]
+mod tests {
+    use super::*;
+    use nightjar_core::sdp::{COLOR_RANGE_LIMITED, COLORSPACE_REC_709};
+
+    #[test]
+    fn native_meta_prefers_bitstream_vui_range_and_matrix_and_falls_back_to_setup() {
+        let samples = crate::mp4::read(crate::latency_bench::AV1_CLIP)
+            .expect("bundled AV1 clip")
+            .samples;
+        let mut parser = Av1Parser::new();
+        let mut info = parser
+            .parse_access_unit(&samples[0])
+            .expect("first AV1 AU parses");
+
+        let make_setup = |color_space: i32, color_range: i32| VideoSetup {
+            format: nightjar_core::sdp::VIDEO_FORMAT_AV1_MAIN8,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            chroma_packing: 0,
+            logical_width: 1920,
+            logical_height: 1080,
+            color_space,
+            color_range,
+        };
+        let setup_full_601 = make_setup(COLORSPACE_REC_601, COLOR_RANGE_FULL);
+        // Explicit AV1 bitstream signalling (limited range, BT.709) overrides requested setup.
+        info.params.color_range = false;
+        info.params.color_description_present_flag = true;
+        info.params.matrix_coefficients = 1;
+        let parsed = Parsed::Av1(Box::new(info.clone()));
+        assert_eq!(meta_color_range_for(&setup_full_601, &parsed), 1);
+        assert_eq!(meta_color_space_for(&setup_full_601, &parsed), 1);
+
+        // Full-range BT.2020 in bitstream overrides limited BT.709 setup.
+        let setup_limited_709 = make_setup(COLORSPACE_REC_709, COLOR_RANGE_LIMITED);
+        info.params.color_range = true;
+        info.params.matrix_coefficients = 9;
+        let parsed_bt2020 = Parsed::Av1(Box::new(info.clone()));
+        assert_eq!(meta_color_range_for(&setup_limited_709, &parsed_bt2020), 2);
+        assert_eq!(meta_color_space_for(&setup_limited_709, &parsed_bt2020), 9);
+
+        // Explicit identity matrix (CICP 0) is preserved rather than treated as unspecified.
+        info.params.matrix_coefficients = 0;
+        let parsed_identity = Parsed::Av1(Box::new(info.clone()));
+        assert_eq!(meta_color_space_for(&setup_full_601, &parsed_identity), 0);
+
+        // Unspecified matrix (CICP 2) falls back to setup.color_space.
+        info.params.matrix_coefficients = 2;
+        let parsed_unspec = Parsed::Av1(Box::new(info));
+        assert_eq!(meta_color_space_for(&setup_full_601, &parsed_unspec), 5);
+
+        // H.264: absent VUI falls back to setup; range-only VUI uses VUI range + setup matrix.
+        let h264_samples = crate::mp4::read(crate::latency_bench::H264_CLIP)
+            .expect("bundled H.264 clip")
+            .samples;
+        let mut h264_parser = Parser::new();
+        let mut h264_info = h264_parser
+            .parse_access_unit(Codec::H264, &h264_samples[0])
+            .expect("first H.264 AU parses");
+        if let Some(h264) = h264_info.params.h264.as_mut() {
+            h264.vui = None;
+        }
+        let parsed_no_vui = Parsed::H264(Box::new(h264_info.clone()));
+        assert_eq!(meta_color_range_for(&setup_full_601, &parsed_no_vui), 2);
+        assert_eq!(meta_color_space_for(&setup_full_601, &parsed_no_vui), 5);
+
+        if let Some(h264) = h264_info.params.h264.as_mut() {
+            h264.vui = Some(crate::native_decode::H264VuiParams {
+                aspect_ratio_info_present_flag: false,
+                aspect_ratio_idc: 0,
+                sar_width: 0,
+                sar_height: 0,
+                overscan_info_present_flag: false,
+                overscan_appropriate_flag: false,
+                video_signal_type_present_flag: true,
+                video_format: 5,
+                video_full_range_flag: false,
+                colour_description_present_flag: false,
+                colour_primaries: 2,
+                transfer_characteristics: 2,
+                matrix_coefficients: 2,
+                chroma_loc_info_present_flag: false,
+                chroma_sample_loc_type_top_field: 0,
+                chroma_sample_loc_type_bottom_field: 0,
+                timing_info_present_flag: false,
+                num_units_in_tick: 0,
+                time_scale: 0,
+                fixed_frame_rate_flag: false,
+                nal_hrd_parameters_present_flag: false,
+                vcl_hrd_parameters_present_flag: false,
+                low_delay_hrd_flag: false,
+                pic_struct_present_flag: false,
+                bitstream_restriction_flag: false,
+                motion_vectors_over_pic_boundaries_flag: false,
+                max_bytes_per_pic_denom: 0,
+                max_bits_per_mb_denom: 0,
+                log2_max_mv_length_horizontal: 0,
+                log2_max_mv_length_vertical: 0,
+                max_num_reorder_frames: 0,
+                max_dec_frame_buffering: 0,
+            });
+        }
+        let parsed_range_only = Parsed::H264(Box::new(h264_info));
+        assert_eq!(meta_color_range_for(&setup_full_601, &parsed_range_only), 1);
+        assert_eq!(meta_color_space_for(&setup_full_601, &parsed_range_only), 5);
+    }
 }

@@ -305,6 +305,8 @@ public class NvConnection {
     }
 
     public ComputerDetails getHostDetails() { return hostDetails; }
+    /** Whether this stream's route toward the PC was detected as Wi-Fi (not Ethernet or cellular-only). */
+    public boolean isWifiRoute() { return context.linkHints != null && context.linkHints.wifi; }
     public int getStartBitrateKbps() { return context.startBitrateKbps; }
     public String getLaunchWarningCode() { return context.launchWarningCode; }
     public String getLaunchWarningMessage() { return context.launchWarningMessage; }

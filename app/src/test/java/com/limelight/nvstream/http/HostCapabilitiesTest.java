@@ -827,6 +827,27 @@ public class HostCapabilitiesTest {
     }
 
     @Test
+    public void wifiKeepAwakeVersionRoundTripsAndIsCapabilityGated() {
+        HostCapabilities offered = caps("<RustHostVersion>7.9.5</RustHostVersion><WifiKeepAwakeVersion>1</WifiKeepAwakeVersion>");
+        assertTrue(offered.has(WIFI_KEEP_AWAKE));
+        assertTrue(HostCapabilities.fromJson(offered.toJson()).has(WIFI_KEEP_AWAKE));
+        assertTrue(caps("<RustHostVersion>7.9.5</RustHostVersion><WifiKeepAwakeVersion>2</WifiKeepAwakeVersion>")
+                .has(WIFI_KEEP_AWAKE));
+
+        for (String version : new String[] {"", "<WifiKeepAwakeVersion>0</WifiKeepAwakeVersion>",
+                "<WifiKeepAwakeVersion>-1</WifiKeepAwakeVersion>",
+                "<WifiKeepAwakeVersion>bad</WifiKeepAwakeVersion>",
+                "<WifiKeepAwakeVersion>65536</WifiKeepAwakeVersion>"}) {
+            assertNever(caps("<RustHostVersion>7.9.4</RustHostVersion>" + version), WIFI_KEEP_AWAKE);
+        }
+        for (String fixture : new String[] {"sunshine-serverinfo.xml", "apollo-serverinfo.xml", "gamestream-serverinfo.xml"}) {
+            assertNever(TestHosts.fixture(fixture), WIFI_KEEP_AWAKE);
+        }
+        assertUnknown(caps("<appversion>7.1.431.0</appversion>"), WIFI_KEEP_AWAKE);
+        assertUnknown(HostCapabilities.UNKNOWN, WIFI_KEEP_AWAKE);
+    }
+
+    @Test
     public void reasonsFitSixtyCharactersInEveryLanguage() {
         for (Locale locale : new Locale[] {Locale.ENGLISH, Locale.GERMAN}) {
             Configuration configuration = new Configuration(RuntimeEnvironment.getApplication().getResources().getConfiguration());

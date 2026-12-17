@@ -485,6 +485,7 @@ impl Evidence {
             Feature::AckedLtr => self.serverinfo_version(self.ltr_ack_version),
             Feature::HdrCalibration => self.serverinfo_version(self.hdr_calibration_version),
             Feature::GamepadOverride => self.serverinfo_version(self.gamepad_override_version),
+            Feature::WifiKeepAwake => self.serverinfo_version(self.wifi_keepawake_version),
         }
     }
 

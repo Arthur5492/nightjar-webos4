@@ -98,6 +98,8 @@ class FrameLatencyStats {
 
     static class Frame {
         int number;
+        // MediaCodec admission order survives gaps in frame numbers and expired timing records.
+        int inputsBefore = -1;
         int outputIndex = -1;
         long ptsUs;
         long receiveNs;
@@ -133,6 +135,7 @@ class FrameLatencyStats {
 
         void reset() {
             number = 0;
+            inputsBefore = -1;
             outputIndex = -1;
             ptsUs = receiveNs = enqueueNs = inputNs = submitNs = outputNs = renderNs = 0;
             callbackReceivedNs = releaseNs = handoffNs = releaseTimestampNs = hostProcessingNs = 0;
@@ -175,14 +178,20 @@ class FrameLatencyStats {
         onDecoderInput(frameNumber, ptsUs, receiveNs, enqueueNs, inputNs, hostProcessingLatency, -1);
     }
 
+    void onDecoderInput(int frameNumber, long ptsUs, long receiveNs, long enqueueNs,
+                        long inputNs, char hostProcessingLatency, long hostRtpUs) {
+        onDecoderInput(frameNumber, ptsUs, receiveNs, enqueueNs, inputNs, hostProcessingLatency, hostRtpUs, -1);
+    }
+
     // hostRtpUs is the frame's RTP timestamp in host microseconds (moonlight's presentationTimeUs).
     synchronized void onDecoderInput(int frameNumber, long ptsUs, long receiveNs, long enqueueNs,
-                                     long inputNs, char hostProcessingLatency, long hostRtpUs) {
+                                     long inputNs, char hostProcessingLatency, long hostRtpUs, int inputsBefore) {
         if (pending.size == MAX_PENDING) {
             finish(pending.oldest, "tracking_overflow");
         }
         Frame frame = store.newFrame();
         frame.number = frameNumber;
+        frame.inputsBefore = inputsBefore;
         frame.ptsUs = ptsUs;
         frame.hostRtpUs = hostRtpUs;
         frame.receiveNs = receiveNs;
@@ -754,6 +763,19 @@ class FrameLatencyStats {
             if ("render_unavailable".equals(reason)) metrics.markRenderCallbacksUnavailable();
             finish(frame, reason);
         }
+    }
+
+    /** Retire older inputs with no output. Return the submission count before this picture, if known. */
+    synchronized int discardStalledInputsBefore(long ptsUs) {
+        Frame resumed = pending.get(ptsUs);
+        if (resumed == null || resumed.outputNs != 0 || resumed.inputsBefore < 0) return -1;
+        Frame frame = pending.oldest;
+        while (frame != resumed) {
+            Frame next = frame.newer;
+            if (frame.outputNs == 0) finish(frame, "decoder_stall");
+            frame = next;
+        }
+        return resumed.inputsBefore;
     }
 
     synchronized void discardPending(String reason) {

@@ -107,7 +107,8 @@ public final class HostCapabilities {
         AEAD_AUDIO(0),
         ACKED_LTR(0),
         HDR_CALIBRATION(0),
-        GAMEPAD_OVERRIDE(0);
+        GAMEPAD_OVERRIDE(0),
+        WIFI_KEEP_AWAKE(0);
 
         @StringRes public final int label;
 

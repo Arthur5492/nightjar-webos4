@@ -197,6 +197,7 @@ pub fn remedy(remedy: &Remedy) -> String {
             "Lower bitrate to {} Mbps (this stream)",
             &[&mbps(target_kbps)],
         ),
+        Remedy::WifiKeepAwake => tr("Keep Wi-Fi awake (this stream)").to_owned(),
         Remedy::ResolutionStepdown { width, height, .. } => trf(
             "Lower resolution to {}×{} (this stream)",
             &[&width, &height],
@@ -225,6 +226,10 @@ pub fn advice(advice: &Advice) -> String {
         Advice::WiredOrQuieterWifi => {
             tr("Use a cable, or a less busy 5 or 6 GHz Wi-Fi channel.").to_owned()
         }
+        Advice::WifiKeepAwake => tr(
+            "Turn on Keep Wi-Fi awake in Settings if Wi-Fi power saving keeps batching frames.",
+        )
+        .to_owned(),
         Advice::PeriodicScans { period_ms, stalls } => trf(
             "{} stalls came about every {}: background Wi-Fi scans on this device or the PC cause a rhythm like this.",
             &[&stalls, &period(period_ms)],

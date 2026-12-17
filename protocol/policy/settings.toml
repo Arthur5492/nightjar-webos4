@@ -1569,6 +1569,12 @@ type = "String"
 value = "jumbo_frames"
 
 [[android_const]]
+name = "WIFI_KEEPAWAKE_PREF_STRING"
+vis = "package"
+type = "String"
+value = "checkbox_wifi_keepawake"
+
+[[android_const]]
 name = "DEFAULT_DECODE_QUEUE_FRAMES"
 vis = "package"
 type = "int"
@@ -3651,6 +3657,16 @@ desktop_key = "jumbo_frames"
 advice = "Off by default, and shown only when a saved PC offers more than stock 1400-byte video packets. Sends video in fewer, larger packets when the PC and every link carry 9000-byte jumbo frames. Each stream starts a few seconds later while Nightjar tests the network, and uses normal packets if the test fails. Leave it off unless your wired network is set up for jumbo frames."
 
 [[android_setting]]
+key = "checkbox_wifi_keepawake"
+category = "category_streaming_connection"
+tier = "more"
+kind = "bool"
+xml_default = "false"
+scope = "global"
+desktop_key = "wifi_keepawake"
+advice = "Off by default. On Wi-Fi streams to a PC that supports it, asks the PC to fill idle gaps between video frames with tiny 4-byte packets so aggressive Wi-Fi power saving does not batch the stream into choppy bursts. Uses slightly more Wi-Fi battery and negligible bandwidth during quiet scenes; leave off unless Wi-Fi turns laggy during menus or slow scenes."
+
+[[android_setting]]
 key = "checkbox_internet_play"
 category = "category_streaming_connection"
 tier = "more"
@@ -4755,6 +4771,14 @@ default_expr = "false"
 scope = "layer"
 override_allowed = true
 android_key = "jumbo_frames"
+
+[[desktop_setting]]
+key = "wifi_keepawake"
+rust_type = "bool"
+default_expr = "false"
+scope = "layer"
+override_allowed = true
+android_key = "checkbox_wifi_keepawake"
 
 [[desktop_setting]]
 key = "packet_size"

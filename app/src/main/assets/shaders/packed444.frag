@@ -73,7 +73,7 @@ vec3 reconstructRgb(ivec2 pixel) {
     float r = y + 2.0 * (1.0 - krkb.x) * chroma.y;
     float b = y + 2.0 * (1.0 - krkb.y) * chroma.x;
     float g = (y - krkb.x * r - krkb.y * b) / (1.0 - krkb.x - krkb.y);
-    return max(vec3(r, g, b), 0.0);
+    return clamp(vec3(r, g, b), 0.0, 1.0);
 }
 
 vec3 toLinear(vec3 rgb) {

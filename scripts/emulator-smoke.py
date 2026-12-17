@@ -922,7 +922,7 @@ def stream_health_checks():
         set_rotation(rotation)
         time.sleep(1)
         find("Why did my stream stutter?")
-        node = find_text(r"Repeating stalls: 5 network stalls in the last 20 minutes started about every 2 min")
+        node = find_text(r"Repeating stalls: 5 network stalls in the last 35 minutes started about every 2 min")
         text = node.get("text", "")
         assert "Wi-Fi scan throttling" in text and "low-latency Wi-Fi lock" in text, node.attrib
         assert re.search(r"Connection\n(Wi-Fi band|Connection|Wi-Fi details): ", text), node.attrib

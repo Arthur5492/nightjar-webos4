@@ -159,6 +159,47 @@ pub(in crate::stream) const SDL_COLORSPACE_BT2020_SDR_LIMITED: SDL_Colorspace =
 pub(in crate::stream) const SDL_COLORSPACE_BT2020_SDR_FULL: SDL_Colorspace =
     SDL_Colorspace(0x2210_25C9);
 
+/// Fills unspecified FFmpeg frame colour metadata (`AVCOL_RANGE_UNSPECIFIED = 0`,
+/// `AVCOL_SPC_UNSPECIFIED = 2`) from the negotiated stream `setup`, while preserving any
+/// range or matrix explicitly signalled by the bitstream (including identity `AVCOL_SPC_RGB = 0`).
+pub(super) fn apply_setup_color_defaults(
+    info: &mut FrameInfo,
+    setup: &nightjar_core::session::VideoSetup,
+) {
+    if info.color_range == 0 {
+        info.color_range = if setup.color_range == nightjar_core::sdp::COLOR_RANGE_FULL {
+            2
+        } else {
+            1
+        };
+    }
+    if info.color_space == 2 {
+        info.color_space = match setup.color_space {
+            nightjar_core::sdp::COLORSPACE_REC_601 => 5,
+            nightjar_core::sdp::COLORSPACE_REC_2020 => 9,
+            _ => 1,
+        };
+    }
+}
+
+/// Preserves already-resolved colour metadata from `resolved` when a mapped hardware frame
+/// (`VAAPI` / `VideoToolbox`) reports unspecified range (`0`), matrix (`2`), or transfer
+/// (internal `0` or FFmpeg `AVCOL_TRC_UNSPECIFIED = 2`).
+// Linux (VAAPI) and macOS/iOS (VideoToolbox) HLG plane-shader mapping; tested everywhere.
+#[cfg(any(unix, test))]
+pub(super) fn merge_mapped_color_info(mut mapped: FrameInfo, resolved: &FrameInfo) -> FrameInfo {
+    if mapped.color_range == 0 {
+        mapped.color_range = resolved.color_range;
+    }
+    if mapped.color_space == 2 {
+        mapped.color_space = resolved.color_space;
+    }
+    if matches!(mapped.color_trc, 0 | 2) {
+        mapped.color_trc = resolved.color_trc;
+    }
+    mapped
+}
+
 /// FFmpeg's colour description as an SDL colorspace, using the presenter's `hdr` decision so
 /// 10-bit SDR BT.2020 frames never receive SDL's PQ-carrying `SDL_COLORSPACE_BT2020_*` spaces.
 pub(super) fn colorspace_for(info: &FrameInfo, hdr: bool) -> SDL_Colorspace {

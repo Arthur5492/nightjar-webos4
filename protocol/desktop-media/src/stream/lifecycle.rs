@@ -242,6 +242,17 @@ impl Streaming {
                 .with_sync_forced(sync_set);
         let mut doctor = doctor::Doctor::default();
         doctor.receive_buffer = session.video_receive_buffer();
+        #[cfg(windows)]
+        let wlan = facts
+            .wlan_streaming
+            .then(|| wlan::StreamingMode::begin(session.remote_address()))
+            .flatten();
+        #[cfg(windows)]
+        {
+            doctor.wlan_status = wlan
+                .as_ref()
+                .map_or(wlan::Status::Inactive, wlan::StreamingMode::status);
+        }
         let direct_motion = direct_motion::DirectMotion::new(session.input_handle(), facts.touch);
         let warp_presenter = facts.frame_warp.clone().map(|warp| {
             if facts.fps > 0 {
@@ -292,7 +303,7 @@ impl Streaming {
             usb_refused,
             direct_motion,
             #[cfg(windows)]
-            _wlan: facts.wlan_streaming.then(wlan::StreamingMode::begin).flatten(),
+            wlan,
             session,
             mobile: {
                 let mut m = super::mobile_runtime::MobileRuntime::new();
@@ -323,6 +334,8 @@ impl Streaming {
             _macos_activity: macos_activity::LatencyActivity::begin(),
             #[cfg(windows)]
             enhancer: None,
+            #[cfg(windows)]
+            ai_enhance_reason: None,
             #[cfg(windows)]
             waitable_swapchain: None,
             #[cfg(windows)]

@@ -293,7 +293,8 @@ impl Streaming {
                     let warp = std::mem::take(&mut self.texture.warp);
                     let mut refused = None;
                     let high_bit_depth = !texture.is_null() && upscale::is_high_bit_depth_format((*texture).format);
-                    if !self.upscaler.as_ref().is_some_and(|u| u.matches(input, output, self.settings.upscaling, high_bit_depth)) {
+                    let output_linear = upscale::renderer_is_linear(renderer);
+                    if !self.upscaler.as_ref().is_some_and(|u| u.matches(input, output, self.settings.upscaling, high_bit_depth, output_linear)) {
                         self.upscaler = upscale::Upscaler::new(renderer, input, output, self.settings.upscaling, high_bit_depth).map_err(|e| refused = Some(e)).ok();
                     }
                     let drawn = match self.upscaler.as_mut() {

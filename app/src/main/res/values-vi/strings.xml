@@ -749,4 +749,6 @@
     <string name="vulkan_front_buffer_unavailable">Luồng này không dùng được bộ đệm trước. Đang dùng cách hiển thị Vulkan thông thường.</string>
     <string name="title_phase_lock">Khóa pha màn hình</string>
     <string name="summary_phase_lock">Báo thời điểm làm mới màn hình cho PC tương thích để khung hình đến ngay trước khi quét, giảm độ trễ và giật hình mà không thêm độ trễ. Giữ bật trừ khi nhịp làm mới màn hình không ổn định.</string>
+    <string name="title_wifi_keepawake">Giữ Wi-Fi luôn thức</string>
+    <string name="summary_wifi_keepawake">Ngăn chế độ tiết kiệm điện Wi-Fi gom khung hình gây giật bằng cách chèn các gói rất nhỏ vào khoảng lặng. Tăng nhẹ mức tiêu thụ pin Wi-Fi; cần PC hỗ trợ.</string>
 </resources>

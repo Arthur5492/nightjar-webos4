@@ -74,6 +74,7 @@
     "aead_audio": "unsupported",
     "acked_ltr": "unsupported",
     "hdr_calibration": "unsupported",
-    "gamepad_override": "unsupported"
+    "gamepad_override": "unsupported",
+    "wifi_keep_awake": "unsupported"
   }
 }

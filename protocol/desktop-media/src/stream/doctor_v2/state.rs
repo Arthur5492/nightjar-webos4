@@ -42,16 +42,17 @@ impl Poll {
 pub enum Pick {
     Apply(Remedy),
     UndoBitrate,
+    UndoWifiKeepAwake,
     UndoResolution,
 }
 
 /// What a pick asks of the stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// `POST /stream/doctor/apply`: the host's bitrate step-down.
-    HostApply,
-    /// `POST /stream/doctor/apply`: the undo of the host's trial with this id.
-    HostUndo(String),
+    /// `POST /stream/doctor/apply`: apply a host remedy (`BitrateStepdown` or `WifiKeepAwake`).
+    HostApply(RemedyId),
+    /// `POST /stream/doctor/apply`: undo the host's trial with this id.
+    HostUndo(RemedyId, String),
     /// The classic trial's step.
     Trial(TrialOffer),
     /// The stream size's mode change, to this mode.
@@ -104,6 +105,15 @@ impl DoctorV2 {
         trials
             .iter()
             .find(|trial| trial.remedy == RemedyId::BitrateStepdown && trial.can_undo)
+            .map(|trial| trial.trial_id.as_str())
+    }
+
+    /// The host's Wi-Fi keep-awake trial Undo returns from, while it may be undone.
+    pub fn host_keepawake_trial(&self) -> Option<&str> {
+        let trials = &self.snapshot.as_ref()?.active_trials;
+        trials
+            .iter()
+            .find(|trial| trial.remedy == RemedyId::WifiKeepAwake && trial.can_undo)
             .map(|trial| trial.trial_id.as_str())
     }
 
@@ -163,6 +173,14 @@ impl DoctorV2 {
                 }
                 None => trial == TrialOffer::Try && self.host_trial().is_none(),
             };
+        let keepawake_host = snapshot.and_then(|s| {
+            s.eligible_remedies
+                .iter()
+                .find(|remedy| remedy.id == RemedyId::WifiKeepAwake)
+        });
+        let wifi_keepawake = !self.applying
+            && keepawake_host.is_some_and(|remedy| remedy.configurable)
+            && self.host_keepawake_trial().is_none();
         let live = snapshot
             .and_then(|s| s.encoder.as_ref())
             .map_or(0, |encoder| encoder.live_bitrate_kbps);
@@ -170,6 +188,7 @@ impl DoctorV2 {
             bitrate,
             live_kbps: if live > 0 { live } else { stream_kbps },
             resize: resize && !self.applying,
+            wifi_keepawake,
         }
     }
 
@@ -177,10 +196,13 @@ impl DoctorV2 {
     /// (`trial`); none when it no longer applies.
     pub fn step(&self, pick: Pick, mode: Reconfigure, trial: TrialOffer) -> Option<Step> {
         match pick {
-            Pick::Apply(Remedy::BitrateStepdown { on_host: true, .. }) => Some(Step::HostApply),
+            Pick::Apply(Remedy::BitrateStepdown { on_host: true, .. }) => {
+                Some(Step::HostApply(RemedyId::BitrateStepdown))
+            }
             Pick::Apply(Remedy::BitrateStepdown { .. }) => {
                 (trial == TrialOffer::Try).then_some(Step::Trial(TrialOffer::Try))
             }
+            Pick::Apply(Remedy::WifiKeepAwake) => Some(Step::HostApply(RemedyId::WifiKeepAwake)),
             Pick::Apply(Remedy::ResolutionStepdown { width, height, .. }) => {
                 Some(Step::Mode(Reconfigure {
                     width: u16::try_from(width).ok()?,
@@ -189,9 +211,12 @@ impl DoctorV2 {
                 }))
             }
             Pick::UndoBitrate => match self.host_trial() {
-                Some(id) => Some(Step::HostUndo(id.to_owned())),
+                Some(id) => Some(Step::HostUndo(RemedyId::BitrateStepdown, id.to_owned())),
                 None => (trial == TrialOffer::Undo).then_some(Step::Trial(TrialOffer::Undo)),
             },
+            Pick::UndoWifiKeepAwake => self
+                .host_keepawake_trial()
+                .map(|id| Step::HostUndo(RemedyId::WifiKeepAwake, id.to_owned())),
             Pick::UndoResolution => self.resize_undo(mode).map(Step::Mode),
         }
     }

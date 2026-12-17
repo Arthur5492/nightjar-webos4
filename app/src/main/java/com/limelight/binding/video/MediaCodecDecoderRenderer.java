@@ -562,7 +562,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                             // within one poll, and recovery checks run in the finally below.
                             int pollUs = idlePolls > 20 ? 250000 : 50000;
                             int outIndex = videoDecoder.dequeueOutputBuffer(info, pollUs);
-                            idlePolls = outIndex == MediaCodec.INFO_TRY_AGAIN_LATER ? idlePolls + 1 : 0;
+                            if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                                if (idlePolls++ == 0) recovery.onOutputPollTimeout();
+                            } else {
+                                idlePolls = 0;
+                            }
                             if (outIndex >= 0) {
                                 hintsActive = performanceHints.isActive();
                                 workStartNs = nowNs();

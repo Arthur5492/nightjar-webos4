@@ -133,6 +133,7 @@ fn feature_name(feature: Feature) -> &'static str {
         Feature::AckedLtr => "acked_ltr",
         Feature::HdrCalibration => "hdr_calibration",
         Feature::GamepadOverride => "gamepad_override",
+        Feature::WifiKeepAwake => "wifi_keep_awake",
     }
 }
 

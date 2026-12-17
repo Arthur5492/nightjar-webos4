@@ -251,7 +251,15 @@ public final class NativeApiClient {
      * floor, a bitrate changed since the trial) is a {@link NativeApiException} with the host's plain words.
      */
     public NativeStreamDoctor streamDoctorApply(boolean undo, String trialId) throws NativeApiException {
-        return streamDoctor("stream_doctor.apply", NativeStreamDoctor.applyJson(undo, trialId));
+        return streamDoctorApply(NativeStreamDoctor.BITRATE_STEPDOWN, undo, trialId);
+    }
+
+    /**
+     * Applies a host Stream Doctor remedy ({@link NativeStreamDoctor#BITRATE_STEPDOWN} or
+     * {@link NativeStreamDoctor#WIFI_KEEP_AWAKE}), or undoes the trial {@code trialId}.
+     */
+    public NativeStreamDoctor streamDoctorApply(String remedy, boolean undo, String trialId) throws NativeApiException {
+        return streamDoctor("stream_doctor.apply", NativeStreamDoctor.applyJson(remedy, undo, trialId));
     }
 
     private NativeStreamDoctor streamDoctor(String op, String argument) throws NativeApiException {

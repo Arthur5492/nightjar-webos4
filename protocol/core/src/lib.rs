@@ -56,3 +56,4 @@ pub mod transport_feedback;
 pub mod usb;
 pub mod usbip;
 pub mod video_packet;
+pub mod wifi_keepawake;

@@ -25,6 +25,8 @@ pub struct Doctor {
     late: LateFrames,
     /// The video socket's receive buffer, as asked and as the OS granted it.
     pub receive_buffer: Option<ReceiveBuffer>,
+    /// Status of Windows Wi-Fi media streaming mode (`wlan_intf_opcode_media_streaming_mode`).
+    pub wlan_status: super::wlan::Status,
     /// The first tick's time: ticks within [`WARMUP_MS`] of it are not evidence.
     first_ms: Option<u64>,
 }
@@ -99,6 +101,11 @@ sudo sysctl -w net.core.rmem_max={}", &[&granted, &asked, &buffer.asked])
             trf("Receive buffer: the system granted {} KiB of the {} KiB asked for, so a burst of video can be lost before it is read.", &[&granted, &asked])
         })
     }
+
+    /// The note under the report when the Windows Wi-Fi adapter refused media streaming mode.
+    pub fn wlan_streaming_hint(&self) -> Option<String> {
+        super::wlan::refused_hint(&self.wlan_status)
+    }
 }
 
 /// Why decoding falls behind on a packed full chroma stream whose pictures are copied through
@@ -153,7 +160,7 @@ pub fn report_text(report: &Report) -> String {
             Finding::Presentation => text.push_str(tr("Presentation: frames were released faster than they were shown, with long display waits. Compare frame-pacing modes and the screen refresh rate.")),
             Finding::Heat => text.push_str(tr("Temperature: this device reported high thermal pressure. Lower frame rate/resolution or disable expensive client processing; allow the device to cool.")),
             Finding::Bursts => text.push_str(&trf("Bursts: in {} of the last {} seconds, frames arrived bunched together, several at once. When the PC sends timing reports, they show no delay on its side that explains this. A cable or a less busy 5 or 6 GHz Wi-Fi channel may help.", &[&report.late_samples, &report.samples])),
-            Finding::Periodic => text.push_str(&trf("Repeating stalls: {} network stalls in the last 20 minutes started about every {}. A steady rhythm like this usually comes from background Wi-Fi scans on this device or on the PC. To reduce them:\n• Connect this device or the PC by cable.\n• Stop tools that scan for Wi-Fi networks or nearby devices while streaming.", &[&report.stalls, &period(report.stall_period_ms)])),
+            Finding::Periodic => text.push_str(&trf("Repeating stalls: {} network stalls in the last 35 minutes started about every {}. A steady rhythm like this usually comes from background Wi-Fi scans on this device or on the PC. To reduce them:\n• Connect this device or the PC by cable.\n• Stop tools that scan for Wi-Fi networks or nearby devices while streaming.", &[&report.stalls, &period(report.stall_period_ms)])),
         }
     }
     let evidence = [
@@ -431,6 +438,25 @@ mod tests {
         assert_eq!(hint.contains("sudo sysctl -w net.core.rmem_max=4194304"), cfg!(target_os = "linux"), "{hint}");
         set(Lang::De);
         assert_ne!(doctor.receive_buffer_hint().unwrap(), hint, "the note has a German text");
+    }
+
+    #[test]
+    fn refused_wlan_streaming_mode_gets_a_localized_note() {
+        set(Lang::En);
+        let mut doctor = Doctor::default();
+        assert_eq!(doctor.wlan_streaming_hint(), None, "inactive by default");
+        doctor.wlan_status = super::super::wlan::Status::Active;
+        assert_eq!(doctor.wlan_streaming_hint(), None, "active streaming mode needs no hint");
+        doctor.wlan_status = super::super::wlan::Status::Refused {
+            adapter: "MediaTek Wi-Fi 7 MT7925".into(),
+            error: 50,
+        };
+        let hint = doctor.wlan_streaming_hint().expect("refused hint");
+        assert!(hint.contains("MediaTek Wi-Fi 7 MT7925") && hint.contains("50"), "{hint}");
+        set(Lang::De);
+        let de = doctor.wlan_streaming_hint().expect("German refused hint");
+        assert_ne!(de, hint, "the note has a German text");
+        assert!(de.contains("MediaTek Wi-Fi 7 MT7925") && de.contains("50"), "{de}");
     }
 
     #[test]
