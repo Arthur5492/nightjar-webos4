@@ -619,18 +619,29 @@ public class MediaCodecAsyncAndFixesTest {
         AsyncShadowCodec.callbackHandler.post(() -> AsyncShadowCodec.callback.onOutputBufferAvailable(codec, 5, info));
         assertTrue("drainThread should enter releaseOutputBuffer", releaseEntered.await(5, TimeUnit.SECONDS));
 
-        // While drainThread is blocked inside releaseOutputBuffer, callbackHandler must still run
-        // MediaCodec.Callback notifications immediately without waiting for drainThread.
-        CountDownLatch callbackRan = new CountDownLatch(1);
-        AsyncShadowCodec.callbackHandler.post(() -> {
-            AsyncShadowCodec.callback.onInputBufferAvailable(codec, 9);
-            callbackRan.countDown();
-        });
-        assertTrue("callbackHandler must remain unblocked while output drain is busy",
-                callbackRan.await(2, TimeUnit.SECONDS));
-        assertEquals(9, renderer.asyncMode.pollInputIndexImmediate());
+        // The picture has left the callback queue, but the drain is still presenting it.
+        try {
+            renderer.numFramesIn = 1;
+            for (int i = 0; i < 32; i++) {
+                renderer.lastVideoFrameTimeMs = 1000 + i * 9;
+                assertFalse("a blocked release is not evidence of decoder silence",
+                        renderer.recovery.consumeStallIdrRequest());
+                renderer.numFramesIn++;
+            }
 
-        allowRelease.countDown();
+            // While drainThread is blocked inside releaseOutputBuffer, callbackHandler must still run
+            // MediaCodec.Callback notifications immediately without waiting for drainThread.
+            CountDownLatch callbackRan = new CountDownLatch(1);
+            AsyncShadowCodec.callbackHandler.post(() -> {
+                AsyncShadowCodec.callback.onInputBufferAvailable(codec, 9);
+                callbackRan.countDown();
+            });
+            assertTrue("callbackHandler must remain unblocked while output drain is busy",
+                    callbackRan.await(2, TimeUnit.SECONDS));
+            assertEquals(9, renderer.asyncMode.pollInputIndexImmediate());
+        } finally {
+            allowRelease.countDown();
+        }
         assertTrue(released.await(5, TimeUnit.SECONDS));
     }
 
@@ -842,6 +853,20 @@ public class MediaCodecAsyncAndFixesTest {
 
     @Test
     public void fastWatchdogDoesNotDropInputWhenTheCodecHasAlreadyDeliveredOutput() throws Exception {
+        checkPendingOutput(false, true);
+    }
+
+    @Test
+    public void fastWatchdogStillDetectsSilenceWithOnlyAFormatChange() throws Exception {
+        checkPendingOutput(true, false);
+    }
+
+    @Test
+    public void fastWatchdogRecognizesAPictureBehindAFormatChange() throws Exception {
+        checkPendingOutput(true, true);
+    }
+
+    private void checkPendingOutput(boolean formatChange, boolean picture) throws Exception {
         renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
         renderer.asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
         MediaCodec codec = MediaCodec.createDecoderByType("video/hevc");
@@ -857,14 +882,20 @@ public class MediaCodecAsyncAndFixesTest {
                 assertFalse(renderer.recovery.consumeStallIdrRequest());
                 renderer.numFramesIn++;
             }
-            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-            info.set(0, 16, 2000L, 0);
-            AsyncShadowCodec.callback.onOutputBufferAvailable(codec, 1, info);
+            if (formatChange) {
+                AsyncShadowCodec.callback.onOutputFormatChanged(codec,
+                        MediaFormat.createVideoFormat("video/hevc", 1920, 1080));
+            }
+            if (picture) {
+                MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                info.set(0, 16, 2000L, 0);
+                AsyncShadowCodec.callback.onOutputBufferAvailable(codec, 1, info);
+            }
             renderer.lastVideoFrameTimeMs += 17;
             assertEquals(1, renderer.numFramesOut);
-            assertFalse("a queued output proves the decoder is running",
+            assertEquals("only a decoded picture proves the decoder is running", !picture,
                     renderer.recovery.consumeStallIdrRequest());
-            assertFalse(renderer.recovery.awaitingStallKeyframe());
+            assertEquals(!picture, renderer.recovery.awaitingStallKeyframe());
         }
     }
 
@@ -885,6 +916,7 @@ public class MediaCodecAsyncAndFixesTest {
                 for (int i = 0; i < rate * 3 / 1000; i++) {
                     long elapsedMs = i * 1_000_000L / rate;
                     renderer.lastVideoFrameTimeMs = 1000 + elapsedMs + (elapsedMs >= 1000 ? 500 : 0);
+                    if (elapsedMs - lastBatchMs >= 50) renderer.recovery.onOutputPollTimeout();
                     assertFalse("unexpected recovery at " + rate + " mHz", renderer.recovery.consumeStallIdrRequest());
                     renderer.numFramesIn++;
                     if (elapsedMs < 1000 || elapsedMs - lastBatchMs >= 200) {
@@ -979,8 +1011,11 @@ public class MediaCodecAsyncAndFixesTest {
         assertEquals("T+4s stall must trigger flush",
                 MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH, renderer.codecRecoveryType.get());
 
-        // Simulate flush completion without output progress yet.
-        renderer.codecRecoveryType.set(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE);
+        // No worker threads in this fixture. Run the actual flush with both sides quiesced.
+        assertTrue(renderer.recovery.doCodecRecoveryIfRequired(MediaCodecDecoderRenderer.CR_FLAG_ALL));
+        assertEquals(1, AsyncShadowCodec.flushCalls.get());
+        assertEquals(renderer.numFramesIn - renderer.numFramesOut, renderer.decoderDepthBase);
+        assertEquals(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE, renderer.codecRecoveryType.get());
 
         renderer.numFramesIn += 5;
         renderer.recovery.onOutputProgressTick(); // T+5s

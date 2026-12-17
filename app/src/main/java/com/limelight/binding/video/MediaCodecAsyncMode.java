@@ -70,6 +70,7 @@ final class MediaCodecAsyncMode {
     private final ArrayDeque<PendingOutput> pendingOutputs = new ArrayDeque<>(16);
     private final ArrayDeque<PendingOutput> outputPool = new ArrayDeque<>(16);
     private boolean drainWaiting;
+    private boolean presentingPicture;
     private boolean quiesceRequested;
     private boolean startHintsRequested;
 
@@ -125,6 +126,7 @@ final class MediaCodecAsyncMode {
             synchronized (pendingOutputs) {
                 quiesceRequested = false;
                 startHintsRequested = false;
+                presentingPicture = false;
                 while (!pendingOutputs.isEmpty()) {
                     recycleOutputLocked(pendingOutputs.pollFirst());
                 }
@@ -282,10 +284,11 @@ final class MediaCodecAsyncMode {
         }
     }
 
-    /** Only checked on suspected stalls. A picture may be waiting behind a format change. */
+    /** On suspected stalls, include a picture in the presenter or waiting behind a format change. */
     boolean hasPendingDecodedOutput() {
         if (!active) return false;
         synchronized (pendingOutputs) {
+            if (presentingPicture) return true;
             for (PendingOutput item : pendingOutputs) {
                 if (item.format == null) return true;
             }
@@ -523,6 +526,7 @@ final class MediaCodecAsyncMode {
             synchronized (pendingOutputs) {
                 quiesceRequested = false;
                 startHintsRequested = false;
+                presentingPicture = false;
                 while (!pendingOutputs.isEmpty()) {
                     recycleOutputLocked(pendingOutputs.pollFirst());
                 }
@@ -608,6 +612,7 @@ final class MediaCodecAsyncMode {
                 MediaFormat formatChange = null;
                 boolean haveItem = false;
                 synchronized (pendingOutputs) {
+                    presentingPicture = false;
                     while (active && !r.stopping &&
                             r.codecRecoveryType.get() == MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE &&
                             !quiesceRequested &&
@@ -644,6 +649,7 @@ final class MediaCodecAsyncMode {
                             workStartNs = item.outputNs;
                             ptsUs = item.ptsUs;
                             formatChange = item.format;
+                            presentingPicture = formatChange == null;
                             recycleOutputLocked(item);
                             haveItem = true;
                         }

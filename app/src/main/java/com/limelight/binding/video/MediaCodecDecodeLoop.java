@@ -574,12 +574,13 @@ final class MediaCodecDecodeLoop {
         boolean queued = false;
         try {
             if ((codecFlags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                int inputsBefore = r.numFramesIn;
                 r.frameLatencyStats.onDecoderInput(frameNumber, timestampUs, receiveTimeNs, enqueueTimeNs,
-                        System.nanoTime(), hostProcessingLatency, hostRtpUs);
+                        System.nanoTime(), hostProcessingLatency, hostRtpUs, inputsBefore);
                 if ((codecFlags & MediaCodec.BUFFER_FLAG_SYNC_FRAME) != 0) {
                     r.recovery.submittingKeyframe(timestampUs, frameNumber);
                 }
-                r.numFramesIn++;
+                r.numFramesIn = inputsBefore + 1;
                 counted = true;
             }
             r.videoDecoder.queueInputBuffer(nextInputBufferIndex,

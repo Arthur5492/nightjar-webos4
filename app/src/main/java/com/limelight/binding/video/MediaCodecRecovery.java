@@ -64,6 +64,7 @@ final class MediaCodecRecovery {
     private static final int STALL_INPUT_GAP_MS = 100;
     private volatile int inputsAtReset;
     private int outputsAtReset;
+    private volatile int lastEmptyPollOut = -1;
     private int watchStartOut;
     private int watchStartIn;
     private long watchStartMs = -1;
@@ -579,6 +580,7 @@ final class MediaCodecRecovery {
     // Called at setup or with the codec threads quiesced. A flush keeps the 1 Hz reset deadline.
     private void resetOutputWatch() {
         // The previous queue is gone, including after a reconnect with the same renderer.
+        lastEmptyPollOut = -1;
         outputsAtReset = r.numFramesOut;
         inputsAtReset = r.numFramesIn;
         r.decoderDepthBase = inputsAtReset - outputsAtReset;
@@ -587,6 +589,12 @@ final class MediaCodecRecovery {
         stallKeyframes.clear();
         firstStallKeyframe = null;
         clearStallIdrRequest();
+    }
+
+    // A sync renderer stuck in releaseOutputBuffer cannot tell us whether the codec is empty.
+    // Only its first timed-out dequeue after an output needs to publish this observation.
+    void onOutputPollTimeout() {
+        lastEmptyPollOut = r.numFramesOut;
     }
 
     // Input thread, before submitting the next P-frame. Reuse its arrival timestamp.
@@ -606,7 +614,7 @@ final class MediaCodecRecovery {
                 r.numFramesIn - watchStartIn < STALL_MIN_INPUTS)) return false;
         // A slow display can hold up the drain thread after the codec has returned
         // a picture. Leave the existing slow watchdog in charge of a stuck renderer.
-        if (!slow && r.asyncMode.hasPendingDecodedOutput()) {
+        if (!slow && (r.asyncMode.isActive() ? r.asyncMode.hasPendingDecodedOutput() : lastEmptyPollOut != out)) {
             watchStartMs = -1;
             return false;
         }
@@ -655,7 +663,17 @@ final class MediaCodecRecovery {
         requestedAtMs = key.requestMs;
     }
 
-    private synchronized StallKeyframe takeRecoveryThrough(long ptsUs) {
+    private synchronized StallKeyframe takeRecoveryThrough(long ptsUs, boolean knownInput) {
+        if (!knownInput) {
+            // Diagnostics may have expired while idle. Only a submitted repair is still known.
+            for (StallKeyframe candidate : stallKeyframes) {
+                if (candidate.ptsUs == ptsUs) {
+                    knownInput = true;
+                    break;
+                }
+            }
+            if (!knownInput) return null;
+        }
         StallKeyframe key = null;
         while (!stallKeyframes.isEmpty() && stallKeyframes.getFirst().ptsUs <= ptsUs) {
             key = stallKeyframes.removeFirst();
@@ -670,13 +688,14 @@ final class MediaCodecRecovery {
     void noteOutput(long ptsUs) {
         StallKeyframe first = firstStallKeyframe;
         if (first == null || ptsUs < first.ptsUs) return;
-        int missing = r.frameLatencyStats.discardStalledInputsBefore(ptsUs);
-        if (missing < 0 && ptsUs != first.ptsUs) return;
-        StallKeyframe key = takeRecoveryThrough(ptsUs);
+        int inputsBefore = r.frameLatencyStats.discardStalledInputsBefore(ptsUs);
+        StallKeyframe key = takeRecoveryThrough(ptsUs, inputsBefore >= 0);
         if (key == null) return;
-        // The count taken at submission also covers inputs aged out of the latency history.
-        int skipped = Math.max(0, key.inputsBefore - r.numFramesOut - r.decoderDepthBase);
-        if (ptsUs != key.ptsUs) skipped = Math.max(skipped, missing);
+        // Count through the picture that actually resumed playback. During an idle gap the
+        // earlier timing records can expire, including the repair itself. Its exact timestamp
+        // is the only safe fallback when the resumed picture is no longer in the history.
+        if (inputsBefore < 0) inputsBefore = key.inputsBefore;
+        int skipped = Math.max(0, inputsBefore - r.numFramesOut - r.decoderDepthBase);
         r.decoderDepthBase += skipped;
         String recovery = ptsUs == key.ptsUs ? "returned the recovery IDR at frame " :
                 "resumed on a later picture after the recovery IDR at frame ";
