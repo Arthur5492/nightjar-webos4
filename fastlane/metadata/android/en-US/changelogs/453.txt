@@ -1,0 +1,3 @@
+• Added an opt-in Keep Wi-Fi awake setting (Streaming → Connection) and Stream Doctor toggle for smoother Wi-Fi pacing on aggressive power-saving radios.
+• Faster recovery on Android when a hardware decoder accepts input but stops outputting frames, without inflating queued-frame counts after recovery.
+• Fixed Packed 4:4:4 SDR superwhite clamping on Android so bright whites stay clean on 10-bit surfaces.
