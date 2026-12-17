@@ -522,11 +522,14 @@ fn controller_updates_stay_ordered_behind_same_slot_trackpad_release() {
         [Input::Controller { sticks: [7000, 0, 0, 0], .. }]
     ));
     dq.send_controller(0, 1, 0, 0, 0, (8000, 0), (0, 0)).unwrap();
-    assert!(
-        recv.recv(&mut udp_buf).is_ok(),
-        "subsequent continuous stick update should resume Direct UDP"
-    );
     assert!(take(&mut dq, t0).is_empty());
+    // A successful loopback send can return before the datagram is readable on macOS.
+    // Wait only for this expected packet. Keep the absence checks nonblocking.
+    recv.set_nonblocking(false).unwrap();
+    recv.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    recv.recv_from(&mut udp_buf)
+        .expect("subsequent continuous stick update should resume Direct UDP");
+    recv.set_nonblocking(true).unwrap();
 
     // 2c. Queued MOVE behind DOWN: once poll() drains DOWN -> Controller(4000) -> MOVE,
     //     Controller(6000) must still go on reliable ENet rather than bypassing the drained
