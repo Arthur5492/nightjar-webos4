@@ -51,6 +51,9 @@ final class MediaCodecDecodeLoop {
 
     long lastTimestampUs;
     private long lastDecoderDrops;
+    // A stall request can discard pictures until the next successful IDR submission.
+    // Keep this separate from the decoder output marker: even prefetch can ask for a retry.
+    private boolean stallGapExpected;
     private long baseTimestampUs;
     long rawInputPtr;
     private int pyroWaveFailures;
@@ -84,6 +87,7 @@ final class MediaCodecDecodeLoop {
     }
 
     void clearInputBuffersOnRecovery() {
+        stallGapExpected = false;
         nextInputBuffer = null;
         nextInputBufferIndex = -1;
         // The new codec's wait for a buffer counts from its own first miss.
@@ -91,8 +95,10 @@ final class MediaCodecDecodeLoop {
     }
 
     void resetForSetup() {
+        stallGapExpected = false;
         baseTimestampUs = 0;
         lastTimestampUs = 0;
+        r.recovery.resetForSetup();
         clearSpsCache();
     }
 
@@ -354,9 +360,10 @@ final class MediaCodecDecodeLoop {
         } else if (frameNumber != r.lastFrameNumber && frameNumber != r.lastFrameNumber + 1) {
             long decoderDrops = decoderDropsTotal();
             SubmitHandoff<HandedUnit> handoff = r.submitHandoff;
-            // The frames dropped while waiting for the keyframe the net asked for were no network loss.
-            if (safetyNet != null && frameType == MoonBridge.FRAME_TYPE_IDR &&
-                    safetyNet.takeAnsweredGap(frameNumber - r.lastFrameNumber - 1)) {
+            // After DR_NEED_IDR the depacketizer discards pictures until the requested keyframe.
+            if (frameType == MoonBridge.FRAME_TYPE_IDR &&
+                    ((safetyNet != null && safetyNet.takeAnsweredGap(frameNumber - r.lastFrameNumber - 1)) ||
+                            stallGapExpected)) {
                 lastDecoderDrops = decoderDrops;
                 if (handoff != null) handoff.takeKeyGap();
             } else if (handoff != null && frameType == MoonBridge.FRAME_TYPE_IDR && handoff.takeKeyGap()) {
@@ -403,8 +410,10 @@ final class MediaCodecDecodeLoop {
         }
         if (frameType == MoonBridge.FRAME_TYPE_IDR) {
             r.recovery.clearStallIdrRequest();
-        } else if (r.recovery.consumeStallIdrRequest()) {
-            return 2;
+        } else {
+            // If another P-picture got through, a later gap is no longer explained by this request.
+            stallGapExpected = r.recovery.consumeStallIdrRequest();
+            if (stallGapExpected) return 2;
         }
         return 0;
     }
@@ -542,6 +551,7 @@ final class MediaCodecDecodeLoop {
                 frameHostProcessingLatency, presentationTimeUs)) {
             return MoonBridge.DR_NEED_IDR;
         }
+        if (frameType == MoonBridge.FRAME_TYPE_IDR) stallGapExpected = false;
         KeyframeSafetyNet safetyNet = r.keyframeSafetyNet;
         if (safetyNet != null && frameType != MoonBridge.FRAME_TYPE_IDR) {
             safetyNet.onFrame(decodeUnitLength);
@@ -564,9 +574,13 @@ final class MediaCodecDecodeLoop {
         boolean queued = false;
         try {
             if ((codecFlags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                int inputsBefore = r.numFramesIn;
                 r.frameLatencyStats.onDecoderInput(frameNumber, timestampUs, receiveTimeNs, enqueueTimeNs,
-                        System.nanoTime(), hostProcessingLatency, hostRtpUs);
-                r.numFramesIn++;
+                        System.nanoTime(), hostProcessingLatency, hostRtpUs, inputsBefore);
+                if ((codecFlags & MediaCodec.BUFFER_FLAG_SYNC_FRAME) != 0) {
+                    r.recovery.submittingKeyframe(timestampUs, frameNumber);
+                }
+                r.numFramesIn = inputsBefore + 1;
                 counted = true;
             }
             r.videoDecoder.queueInputBuffer(nextInputBufferIndex,
@@ -595,7 +609,10 @@ final class MediaCodecDecodeLoop {
             return false;
         } finally {
             // Taken back before a recovery sets the depth base from the counts.
-            if (counted && !queued) r.numFramesIn--;
+            if (counted && !queued) {
+                r.numFramesIn--;
+                r.recovery.inputRejected(timestampUs);
+            }
             codecRecovered = r.recovery.doCodecRecoveryIfRequired(MediaCodecDecoderRenderer.CR_FLAG_INPUT_THREAD);
         }
 

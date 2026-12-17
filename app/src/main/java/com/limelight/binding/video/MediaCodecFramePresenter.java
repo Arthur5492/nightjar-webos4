@@ -217,6 +217,7 @@ final class MediaCodecFramePresenter {
 
     /** The output at index just left the decoder: its timing, and the climb watch of erratum 23. */
     void noteDecoderOutput(int index, long ptsUs, long outputNs) {
+        r.recovery.noteOutput(ptsUs);
         r.vulkanHelper.recordFrameWarpPts(index, ptsUs);
         r.frameLatencyStats.onDecoderOutput(index, ptsUs, outputNs);
         KeyframeSafetyNet safetyNet = r.keyframeSafetyNet;
