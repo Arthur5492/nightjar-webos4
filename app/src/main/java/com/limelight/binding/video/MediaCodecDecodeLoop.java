@@ -93,6 +93,7 @@ final class MediaCodecDecodeLoop {
     void resetForSetup() {
         baseTimestampUs = 0;
         lastTimestampUs = 0;
+        r.recovery.resetForSetup();
         clearSpsCache();
     }
 
@@ -354,9 +355,10 @@ final class MediaCodecDecodeLoop {
         } else if (frameNumber != r.lastFrameNumber && frameNumber != r.lastFrameNumber + 1) {
             long decoderDrops = decoderDropsTotal();
             SubmitHandoff<HandedUnit> handoff = r.submitHandoff;
-            // The frames dropped while waiting for the keyframe the net asked for were no network loss.
-            if (safetyNet != null && frameType == MoonBridge.FRAME_TYPE_IDR &&
-                    safetyNet.takeAnsweredGap(frameNumber - r.lastFrameNumber - 1)) {
+            // After DR_NEED_IDR the depacketizer discards pictures until the requested keyframe.
+            if (frameType == MoonBridge.FRAME_TYPE_IDR &&
+                    ((safetyNet != null && safetyNet.takeAnsweredGap(frameNumber - r.lastFrameNumber - 1)) ||
+                            r.recovery.awaitingStallKeyframe())) {
                 lastDecoderDrops = decoderDrops;
                 if (handoff != null) handoff.takeKeyGap();
             } else if (handoff != null && frameType == MoonBridge.FRAME_TYPE_IDR && handoff.takeKeyGap()) {
@@ -566,6 +568,9 @@ final class MediaCodecDecodeLoop {
             if ((codecFlags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                 r.frameLatencyStats.onDecoderInput(frameNumber, timestampUs, receiveTimeNs, enqueueTimeNs,
                         System.nanoTime(), hostProcessingLatency, hostRtpUs);
+                if ((codecFlags & MediaCodec.BUFFER_FLAG_SYNC_FRAME) != 0) {
+                    r.recovery.submittingKeyframe(timestampUs, frameNumber);
+                }
                 r.numFramesIn++;
                 counted = true;
             }
@@ -595,7 +600,10 @@ final class MediaCodecDecodeLoop {
             return false;
         } finally {
             // Taken back before a recovery sets the depth base from the counts.
-            if (counted && !queued) r.numFramesIn--;
+            if (counted && !queued) {
+                r.numFramesIn--;
+                r.recovery.inputRejected(timestampUs);
+            }
             codecRecovered = r.recovery.doCodecRecoveryIfRequired(MediaCodecDecoderRenderer.CR_FLAG_INPUT_THREAD);
         }
 

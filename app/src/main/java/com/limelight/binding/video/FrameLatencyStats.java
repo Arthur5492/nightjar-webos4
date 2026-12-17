@@ -756,6 +756,16 @@ class FrameLatencyStats {
         }
     }
 
+    /** The recovery IDR decoded. Keep older outputs still waiting for the display or a callback. */
+    synchronized void discardStalledInputsBefore(long ptsUs) {
+        Frame frame = pending.oldest;
+        while (frame != null && frame.ptsUs < ptsUs) {
+            Frame next = frame.newer;
+            if (frame.outputNs == 0) finish(frame, "decoder_stall");
+            frame = next;
+        }
+    }
+
     synchronized void discardPending(String reason) {
         while (pending.oldest != null) {
             finish(pending.oldest, reason);
