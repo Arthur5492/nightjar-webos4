@@ -99,6 +99,7 @@ float4 draw(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             rgb = saturate(float3(srgbFromLinear(rgb.r), srgbFromLinear(rgb.g), srgbFromLinear(rgb.b)));
         }
     } else {
+        rgb = saturate(rgb);
         if (flag(5)) rgb = float3(srgbToLinear(rgb.r), srgbToLinear(rgb.g), srgbToLinear(rgb.b));
         rgb *= colorScale;
     }

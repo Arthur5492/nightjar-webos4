@@ -324,6 +324,8 @@ impl Streaming {
             #[cfg(windows)]
             enhancer: None,
             #[cfg(windows)]
+            ai_enhance_reason: None,
+            #[cfg(windows)]
             waitable_swapchain: None,
             #[cfg(windows)]
             waitable_probed: false,

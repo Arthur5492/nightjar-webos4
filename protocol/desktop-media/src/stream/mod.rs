@@ -301,6 +301,10 @@ pub struct Streaming {
     /// AI enhancement (`config::Upscaling::Ai`) for the current picture shape and output size.
     #[cfg(windows)]
     enhancer: Option<enhance::Enhancer>,
+    /// Reversible per-frame reason why AI enhancement bypassed a hardware-decoded picture
+    /// (e.g. full-range PQ HDR), shown in `upscaling_line()`.
+    #[cfg(windows)]
+    ai_enhance_reason: Option<&'static str>,
     /// Optional DXGI waitable-latency swapchain handle (`win_directflip`, probed once per swapchain).
     #[cfg(windows)]
     waitable_swapchain: Option<win_directflip::native::WaitableSwapChain>,

@@ -214,7 +214,7 @@ fn hlg_pictures_are_drawn_for_the_display_never_as_pq() {
         let target = target.unwrap();
         let mut view = None;
         device.CreateRenderTargetView(&target, None, Some(&mut view)).unwrap();
-        pass.convert(view.as_ref().unwrap(), (64, 32), &picture, 200.0, 4.0, |submit| submit()).unwrap();
+        pass.convert(view.as_ref().unwrap(), (64, 32), &picture, true, 200.0, 4.0, |submit| submit()).unwrap();
         read_half(&device, &context, &target, desc)
     };
     assert!((converted[16 * 64 + 16][1] * 2.5 - pixels[16 * 64 + 16][1]).abs() < 0.02, "{:?} {:?}", converted[16 * 64 + 16], pixels[16 * 64 + 16]);

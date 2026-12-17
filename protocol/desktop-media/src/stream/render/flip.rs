@@ -114,8 +114,13 @@ impl Streaming {
     #[cfg(windows)]
     pub(super) fn ai_enhances(&mut self, renderer: *mut SDL_Renderer, output: (i32, i32)) -> bool {
         let source = self.texture.enhance_source();
-        let ai = ai_in_effect(self.settings.upscaling, self.upscale_failed, source.is_some())
-            && source.is_some_and(|s| enhance::should_enhance(renderer, s, output));
+        let eligible = ai_in_effect(self.settings.upscaling, self.upscale_failed, source.is_some());
+        let ai = eligible && source.is_some_and(|s| enhance::should_enhance(renderer, s, output));
+        self.ai_enhance_reason = if eligible && !ai {
+            source.and_then(|s| enhance::unsupported_range_reason(renderer, s))
+        } else {
+            None
+        };
         if !ai { self.enhancer = None; }
         ai
     }
@@ -137,6 +142,8 @@ impl Streaming {
         if self.settings.upscaling == config::Upscaling::Ai {
             #[cfg(windows)]
             if let Some(enhancer) = &self.enhancer { return enhancer.label.clone(); }
+            #[cfg(windows)]
+            if let Some(reason) = self.ai_enhance_reason { return format!("Bilinear ({reason})"); }
             return if self.upscale_failed { "Bilinear (AI enhancement unavailable)".into() }
                 else if cfg!(windows) { "Bilinear (not a hardware-decoded picture)".into() }
                 else { "Bilinear (AI enhancement needs Direct3D 11)".into() };

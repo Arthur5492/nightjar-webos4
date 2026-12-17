@@ -1790,7 +1790,8 @@ impl VideoTexture {
             // IOSurface so early failures in `upload_frame` never leave a dangling Metal texture.
             self.destroy();
         }
-        let info = source.frame().info();
+        let mut info = source.frame().info();
+        apply_setup_color_defaults(&mut info, &setup);
         // Only a D3D11VA picture (below) is drawn by `stream::direct`.
         #[cfg(windows)]
         {
@@ -2162,6 +2163,7 @@ impl VideoTexture {
                             && let Some(held) = source.take_or_ref()
                         {
                             self.held = Some(held);
+                            self.last_setup = Some(setup);
                             return true;
                         }
                     }
@@ -2304,7 +2306,9 @@ impl VideoTexture {
         } else {
             None
         };
-        let info = mapped.as_ref().map_or(*info, media::Frame::info);
+        let info = mapped
+            .as_ref()
+            .map_or(*info, |frame| merge_mapped_color_info(frame.info(), info));
         let Some(layout) = media::PlanarLayout::of_semi_planar(&info) else {
             self.fail(
                 format!(

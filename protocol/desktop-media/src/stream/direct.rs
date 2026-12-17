@@ -478,14 +478,15 @@ impl Direct {
     pub fn release_back_buffer(&mut self) {}
 
     /// Converts `picture` to RGB in `target` (its whole size), for what SDL draws or upscales
-    /// instead of a picture its own shaders would decode wrongly: 10-bit SDR as gamma-coded RGB,
-    /// HLG as linear light relative to SDR white (scRGB) for a display with `headroom` over SDR
-    /// white at `white_nits`.
+    /// instead of a picture its own shaders would decode wrongly: 10-bit SDR as gamma-coded RGB
+    /// (or linear scRGB when `linear` is true for a linear renderer), and HLG as linear light
+    /// relative to SDR white (scRGB) for a display with `headroom` over SDR white at `white_nits`.
     ///
     /// # Safety
     /// As `draw`.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn convert(&mut self, target: &ID3D11RenderTargetView, size: (u32, u32), picture: &Picture,
-        white_nits: f32, headroom: f32, lock: impl FnMut(&mut dyn FnMut())) -> Result<(), String> {
+        linear: bool, white_nits: f32, headroom: f32, lock: impl FnMut(&mut dyn FnMut())) -> Result<(), String> {
         let gen_now = super::pipeline::decoder_generation();
         if self.decoder_generation != gen_now {
             self.decoder_generation = gen_now;
@@ -493,7 +494,7 @@ impl Direct {
             self.facts.clear();
         }
         let hlg = picture.transfer == Transfer::Hlg;
-        let output = Output { linear: hlg, color_scale: 1.0, headroom: if hlg { headroom } else { 1.0 } };
+        let output = Output { linear: hlg || linear, color_scale: 1.0, headroom: if hlg { headroom } else { 1.0 } };
         let tone = Tone { white_nits, ..Tone::default() };
         // SAFETY: caller upholds `draw` contract.
         unsafe { self.draw(target, [0.0, 0.0, size.0 as f32, size.1 as f32], picture, output, tone, lock) }
@@ -767,6 +768,15 @@ mod tests {
         assert!(gamma < warp && !shader[gamma + "float hlgGamma;".len()..warp].contains(';'), "the warp row follows the HLG row");
         assert!(crate::stream::frame_warp_v2::rows_end_block(&shader[warp..]),"the lens row and Frame Warp 2's row follow it and end the block");
         assert!(shader.contains("Texture2D<float> hudMask : register(t2);"));
+    }
+
+    #[test]
+    fn sdr_path_clamps_rgb_before_scrgb_linearization() {
+        let shader = include_str!("../direct.hlsl");
+        let sdr = shader.find("} else {").expect("SDR else branch");
+        let sat = shader[sdr..].find("rgb = saturate(rgb);").expect("SDR saturate clamp");
+        let lin = shader[sdr..].find("srgbToLinear(rgb.r)").expect("scRGB srgbToLinear");
+        assert!(sat < lin, "SDR must clamp superwhites/undershoot before srgbToLinear on RGBA16F");
     }
 
     #[test]

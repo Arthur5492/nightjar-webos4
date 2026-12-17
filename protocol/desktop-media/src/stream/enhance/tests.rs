@@ -88,6 +88,22 @@ fn enhancement_skips_no_op_and_native_amf_passes_to_preserve_direct_draw() {
 }
 
 #[test]
+fn video_processor_rejects_full_range_pq_and_omits_forced_denoise_sharpen_filters() {
+    // DXGI defines no YCBCR_FULL_G2084 color space; D3D11 Video Processor engines must skip
+    // full-range PQ HDR instead of clipping highlights above studio white (Y=940).
+    assert!(!supports_range(Engine::IntelVpe, true, true));
+    assert!(!supports_range(Engine::NvidiaRtx, true, true));
+    // Limited PQ, full-range HLG/SDR, and AMD AMF stay supported.
+    assert!(supports_range(Engine::IntelVpe, true, false));
+    assert!(supports_range(Engine::NvidiaRtx, false, true));
+    assert!(supports_range(Engine::AmdAmf, true, true));
+
+    let src = include_str!("../enhance.rs");
+    assert!(!src.contains("D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION"));
+    assert!(!src.contains("D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT"));
+}
+
+#[test]
 fn async_probe_cache_returns_false_nonblocking_until_background_probe_finishes() {
     use std::sync::{Arc, mpsc};
     use std::sync::atomic::{AtomicUsize, Ordering};

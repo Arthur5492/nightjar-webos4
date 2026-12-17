@@ -172,6 +172,8 @@ public class UpscalingShaderTest {
             }
         }
         String packed = source("packed444.frag");
+        assertTrue("packed444 reconstructRgb must clamp superwhites to [0, 1] before toLinear/PQ",
+                packed.contains("return clamp(vec3(r, g, b), 0.0, 1.0);"));
         int sdrLut = packed.indexOf("if (lutEnabled != 0 && lutForHdr == 0) rgb = applyLut3D(rgb);");
         int sdrToPq = packed.indexOf("rgb = toPq(toLinear(rgb));", sdrLut);
         assertTrue("packed444 native SDR LUT must run before PQ conversion", sdrLut > 0 && sdrToPq > sdrLut);
