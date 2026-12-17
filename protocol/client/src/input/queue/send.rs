@@ -465,14 +465,12 @@ impl InputQueue {
         }
         // Keep subsequent controller updates ordered behind this touch: do not let a
         // later send_controller coalesce into an earlier queued Entry::Controller ahead
-        // of this touch, and for non-MOVE transitions (DOWN/UP/CANCEL) force the next
-        // controller update onto reliable ENet even if poll() drains this touch first
-        // on another thread (nightjar#395).
+        // of this touch, and force the next controller update onto reliable ENet even
+        // if poll() drains this queued touch (including a non-direct MOVE) first on
+        // another thread (nightjar#395).
         let slot = usize::from(number);
         self.controller_batch[slot] = None;
-        if event != touch_event::MOVE {
-            self.controller_direct_state[slot] = None;
-        }
+        self.controller_direct_state[slot] = None;
         self.offer_event(touch)
     }
 

@@ -527,4 +527,29 @@ fn controller_updates_stay_ordered_behind_same_slot_trackpad_release() {
         "subsequent continuous stick update should resume Direct UDP"
     );
     assert!(take(&mut dq, t0).is_empty());
+
+    // 2c. Queued MOVE behind DOWN: once poll() drains DOWN -> Controller(4000) -> MOVE,
+    //     Controller(6000) must still go on reliable ENet rather than bypassing the drained
+    //     MOVE over Direct UDP.
+    dq.send_controller_touch(0, touch_event::DOWN, 1, 1, 0.4, 0.5, 0.5)
+        .unwrap();
+    dq.send_controller(0, 1, 0, 0, 0, (4000, 0), (0, 0)).unwrap();
+    dq.send_controller_touch(0, touch_event::MOVE, 1, 1, 0.6, 0.5, 0.5)
+        .unwrap();
+    let drained_move = take(&mut dq, t0);
+    assert_eq!(drained_move.len(), 3, "{drained_move:?}");
+    assert!(matches!(
+        drained_move[2],
+        Input::ControllerTouch { id: 0, event: touch_event::MOVE, .. }
+    ));
+    dq.send_controller(0, 1, 0, 0, 0, (6000, 0), (0, 0)).unwrap();
+    assert!(
+        recv.recv(&mut udp_buf).is_err(),
+        "Controller(6000) after a drained queued MOVE must stay on reliable ENet"
+    );
+    let after_move = take(&mut dq, t0);
+    assert!(matches!(
+        after_move.as_slice(),
+        [Input::Controller { sticks: [6000, 0, 0, 0], .. }]
+    ));
 }
