@@ -112,7 +112,7 @@ pub(super) const SOURCES: [(&str, &str); 107] = [
 ];
 
 /// Read for its marked texts and its toasts only: the stream code keeps its own overlay lines.
-pub(super) const MARKED_ONLY: [(&str, &str); 40] = [
+pub(super) const MARKED_ONLY: [(&str, &str); 41] = [
     ("app/launch_probe.rs", include_str!("../../../../desktop/src/app/launch_probe.rs")),
     ("stream/steamos_vrr/overlay_warning.rs", include_str!("../../../../desktop-media/src/stream/steamos_vrr/overlay_warning.rs")),
     ("stream/steamos_vrr/gr10_recovery.rs", include_str!("../../../../desktop-media/src/stream/steamos_vrr/gr10_recovery.rs")),
@@ -152,5 +152,6 @@ pub(super) const MARKED_ONLY: [(&str, &str); 40] = [
     ("stream/pipeline/audio.rs", include_str!("../../../../desktop-media/src/stream/pipeline/audio.rs")),
     ("stream/pipeline/ffmpeg.rs", include_str!("../../../../desktop-media/src/stream/pipeline/ffmpeg.rs")),
     ("stream/pipeline/shared.rs", include_str!("../../../../desktop-media/src/stream/pipeline/shared.rs")),
+    ("stream/wlan.rs", include_str!("../../../../desktop-media/src/stream/wlan.rs")),
     ("steam_controller_2026.rs", include_str!("../../../../desktop-media/src/steam_controller_2026.rs")),
 ];
