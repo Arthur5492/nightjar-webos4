@@ -648,6 +648,9 @@ final class NvConnectionPreflight {
                             hintPrefs.audioPassthrough, hintPrefs.muteAudio,
                             context.streamConfig.getAudioConfiguration().channelCount));
                     MoonBridge.requestFrameWarp(hintPrefs.frameWarp, frameWarp.isSupported(), frameWarpHostTooOld);
+                    boolean wifiRoute = linkHints != null && linkHints.wifi;
+                    MoonBridge.requestWifiKeepAwake(hintPrefs.wifiKeepAwake && wifiRoute
+                            && context.streamConfig.getApp().getRole() != NvApp.Role.INPUT_ONLY);
                     // Before the handshake, whose DESCRIBE says whether the host keeps the curtain.
                     CurtainBridge.begin(NvHTTP.asksLaunchCurtain(context));
                     Network streamNetwork = RoamingNetworkWatch.defaultNetwork(appContext);

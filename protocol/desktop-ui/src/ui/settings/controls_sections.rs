@@ -453,6 +453,9 @@ pub(super) fn draw_controls_sections(
         toggle(ui, &mut s.jumbo_frames)
     });
     rows.always();
+    setting_row(ui, s, rows, &["wifi_keepawake"], "Keep Wi-Fi awake", "Prevents Wi-Fi power saving from batching video frames into stutters by filling quiet gaps with tiny packets. Slightly increases Wi-Fi battery use; requires PC support.", |ui, s| {
+        toggle(ui, &mut s.wifi_keepawake)
+    });
     setting_row(ui, s, rows, &["internet_play"], "Play over the internet", "Connect to your PC from outside your home network without port forwarding. Connect once on your home network first.", |ui, s| {
         toggle(ui, &mut s.internet_play)
     });

@@ -171,6 +171,9 @@ pub enum Remedy {
     /// The live bitrate a fifth lower: through the host's doctor when it offers it, else the
     /// classic trial (`health::BitrateTrial`).
     BitrateStepdown { target_kbps: u32, on_host: bool },
+    /// Ask the host to fill idle video-socket gaps with tiny keep-awake packets so aggressive
+    /// Wi-Fi power saving does not batch the stream into choppy bursts.
+    WifiKeepAwake,
     /// The stream's resolution one step down (`resolution_scale`), through the host's mode
     /// change; `upscaler` is what to turn on for the next stream to keep it sharp.
     ResolutionStepdown {
@@ -189,6 +192,8 @@ pub enum Advice {
     WiredOrQuieterWifi,
     /// Stalls on a beat of `period_ms`: background Wi-Fi scans.
     PeriodicScans { period_ms: u64, stalls: u32 },
+    /// Turn on Keep Wi-Fi awake in Settings if aggressive Wi-Fi power saving batches frames.
+    WifiKeepAwake,
     /// Raise the system's receive buffer limit; Linux gets the command.
     RaiseReceiveBuffer {
         asked_bytes: u32,
@@ -236,6 +241,10 @@ pub struct DeviceFacts {
     pub upscaler: ActiveUpscaler,
     /// The system granted and asked receive buffer, in bytes, when known.
     pub receive_buffer: Option<(u32, u32)>,
+    /// True when the stream runs over Wi-Fi or cellular.
+    pub wireless: bool,
+    /// True when Wi-Fi keep-awake is already active on this stream (from Settings or an active trial).
+    pub wifi_keepawake_active: bool,
 }
 
 /// What the stream can change now.
@@ -248,6 +257,8 @@ pub struct Abilities {
     pub live_kbps: u32,
     /// The host takes a mode change (0x5532) for this stream.
     pub resize: bool,
+    /// The host offers the live `wifi_keep_awake` remedy now.
+    pub wifi_keepawake: bool,
 }
 
 /// The doctor's verdict for one look.
@@ -540,12 +551,30 @@ pub fn diagnose(
             }
         }
         RootCause::NetworkJitter => {
-            remedies.extend(bitrate);
+            let keepawake = (stage == Stage::Network && device.wireless && can.wifi_keepawake)
+                .then_some(Remedy::WifiKeepAwake);
+            // When frames arrive bunched on Wi-Fi, offer Keep Wi-Fi awake first: lowering bitrate
+            // does not stop Wi-Fi radio sleep batching and can worsen low-bitrate bursts.
+            if has(Finding::Bursts) {
+                remedies.extend(keepawake);
+                remedies.extend(bitrate);
+            } else {
+                remedies.extend(bitrate);
+                remedies.extend(keepawake);
+            }
             if report.stall_period_ms > 0 {
                 advice.push(Advice::PeriodicScans {
                     period_ms: report.stall_period_ms,
                     stalls: report.stalls as u32,
                 });
+            }
+            if stage == Stage::Network
+                && device.wireless
+                && has(Finding::Bursts)
+                && !device.wifi_keepawake_active
+                && !can.wifi_keepawake
+            {
+                advice.push(Advice::WifiKeepAwake);
             }
             advice.push(if stage == Stage::HostSend {
                 Advice::EaseThePc

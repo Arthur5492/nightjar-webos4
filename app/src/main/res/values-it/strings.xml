@@ -749,4 +749,6 @@
     <string name="vulkan_front_buffer_unavailable">Buffer frontale non disponibile per questo flusso. Vulkan usa la presentazione standard.</string>
     <string name="title_phase_lock">Blocco fase display</string>
     <string name="summary_phase_lock">Invia la temporizzazione di aggiornamento del display a un PC compatibile così i fotogrammi arrivano appena prima della scansione, riducendo latenza e scatti senza ritardo aggiuntivo. Lascia attivo a meno che il refresh del display sia instabile.</string>
+    <string name="title_wifi_keepawake">Mantieni il Wi-Fi attivo</string>
+    <string name="summary_wifi_keepawake">Impedisce al risparmio energetico Wi-Fi di raggruppare i fotogrammi causando scatti, riempiendo le pause con pacchetti minuscoli. Aumenta leggermente il consumo della batteria Wi-Fi; richiede supporto del PC.</string>
 </resources>

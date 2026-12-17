@@ -749,4 +749,6 @@
     <string name="vulkan_front_buffer_unavailable">Frontbuffer für diesen Stream nicht verfügbar. Vulkan verwendet die normale Bildausgabe.</string>
     <string name="title_phase_lock">Display-Phasensynchronisation</string>
     <string name="summary_phase_lock">Meldet das Bildwiederholungs-Timing des Displays an einen kompatiblen PC, sodass Bilder kurz vor der Ausgabe eintreffen und Latenz sowie Ruckeln ohne zusätzliche Verzögerung sinken. Eingeschaltet lassen, sofern das Display-Timing stabil ist.</string>
+    <string name="title_wifi_keepawake">WLAN wach halten</string>
+    <string name="summary_wifi_keepawake">Verhindert, dass der WLAN-Energiesparmodus Videobilder zu Rucklern bündelt, indem ruhige Lücken mit winzigen Paketen gefüllt werden. Erhöht den WLAN-Akkuverbrauch leicht; erfordert PC-Unterstützung.</string>
 </resources>

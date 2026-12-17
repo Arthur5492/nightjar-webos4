@@ -47,7 +47,7 @@ use super::native_common::{H264HevcParsers, dmabuf_rung_eligible, native_codec_o
 #[cfg(target_os = "linux")]
 use super::native_common::{
     Parsed, arm_stall_since, check_stall, codec_label, finish_rebuild, frame_pts,
-    is_eight_bit_420_h264_hevc, meta_color_range, meta_color_space, meta_color_trc,
+    is_eight_bit_420_h264_hevc, meta_color_range_for, meta_color_space_for, meta_color_trc,
     note_decoded_progress, parsed_display_size, parsed_is_keyframe, parsed_sei,
     parsed_transfer_characteristics, pipeline_full_status, record_decode_window, visible_crop,
 };
@@ -457,8 +457,8 @@ impl VaapiDirect {
                 coded_height,
                 ten_bit: false,
                 pts,
-                color_space: meta_color_space(&setup),
-                color_range: meta_color_range(&setup),
+                color_space: meta_color_space_for(&setup, &parsed),
+                color_range: meta_color_range_for(&setup, &parsed),
                 // The AU's parsed VUI transfer (18 for HLG), so the presenter's
                 // HLG route can fire; undescribed reads as 0.
                 color_trc: meta_color_trc(transfer),

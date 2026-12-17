@@ -148,14 +148,83 @@ pub(crate) fn is_high_bit_depth_format(format: SDL_PixelFormat) -> bool {
 }
 
 /// Ordered candidate render-target formats for the upscaler's intermediate and output textures.
-pub(crate) fn target_formats(high_bit_depth: bool) -> &'static [SDL_PixelFormat] {
-    const HIGH_BIT: &[SDL_PixelFormat] = &[
+/// On linear (`SDL_COLORSPACE_SRGB_LINEAR` / scRGB) renderers, SDL's Direct3D 11 backend samples
+/// `ABGR2101010` via plain `R10G10B10A2_UNORM` with `INPUTTYPE_UNSPECIFIED` (no sRGB-to-linear
+/// decode), which washes out midtones; prefer linear FP16 (`RGBA64_FLOAT`, `INPUTTYPE_SCRGB`)
+/// there instead.
+pub(crate) fn target_formats(high_bit_depth: bool, output_linear: bool) -> &'static [SDL_PixelFormat] {
+    const HIGH_BIT_SRGB: &[SDL_PixelFormat] = &[
         SDL_PIXELFORMAT_ABGR2101010,
         SDL_PIXELFORMAT_RGBA64_FLOAT,
         SDL_PIXELFORMAT_RGBA32,
     ];
+    const HIGH_BIT_LINEAR: &[SDL_PixelFormat] = &[
+        SDL_PIXELFORMAT_RGBA64_FLOAT,
+        SDL_PIXELFORMAT_RGBA32,
+    ];
     const EIGHT_BIT: &[SDL_PixelFormat] = &[SDL_PIXELFORMAT_RGBA32];
-    if high_bit_depth { HIGH_BIT } else { EIGHT_BIT }
+    match (high_bit_depth, output_linear) {
+        (true, true) => HIGH_BIT_LINEAR,
+        (true, false) => HIGH_BIT_SRGB,
+        (false, _) => EIGHT_BIT,
+    }
+}
+
+/// Whether `renderer` composites in linear scRGB (`SDL_COLORSPACE_SRGB_LINEAR`).
+pub(crate) unsafe fn renderer_is_linear(renderer: *mut SDL_Renderer) -> bool {
+    // SAFETY: caller guarantees `renderer` is a live `SDL_Renderer` on this thread.
+    unsafe {
+        SDL_GetNumberProperty(
+            SDL_GetRendererProperties(renderer),
+            SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER,
+            i64::from(SDL_COLORSPACE_SRGB.0),
+        ) == i64::from(SDL_COLORSPACE_SRGB_LINEAR.0)
+    }
+}
+
+/// Explicit SDR colorspace for an upscaler render target. `SDL_CreateTexture` leaves
+/// `ABGR2101010` tagged as `SDL_COLORSPACE_HDR10` by default in SDL3, so every SDR upscaler
+/// target must declare its colorspace explicitly via `SDL_CreateTextureWithProperties`.
+pub(crate) fn target_colorspace_for(format: SDL_PixelFormat) -> SDL_Colorspace {
+    if format == SDL_PIXELFORMAT_RGBA64_FLOAT {
+        SDL_COLORSPACE_SRGB_LINEAR
+    } else {
+        SDL_COLORSPACE_SRGB
+    }
+}
+
+unsafe fn create_target_texture(
+    renderer: *mut SDL_Renderer,
+    format: SDL_PixelFormat,
+    size: (i32, i32),
+) -> *mut SDL_Texture {
+    // SAFETY: caller guarantees `renderer` is a live `SDL_Renderer` on this thread.
+    unsafe {
+        let props = SDL_CreateProperties();
+        if props == 0 {
+            return ptr::null_mut();
+        }
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, i64::from(format.0));
+        SDL_SetNumberProperty(
+            props,
+            SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER,
+            i64::from(SDL_TEXTUREACCESS_TARGET.0),
+        );
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, i64::from(size.0));
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, i64::from(size.1));
+        SDL_SetNumberProperty(
+            props,
+            SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+            i64::from(target_colorspace_for(format).0),
+        );
+        if format == SDL_PIXELFORMAT_RGBA64_FLOAT {
+            SDL_SetFloatProperty(props, SDL_PROP_TEXTURE_CREATE_SDR_WHITE_POINT_FLOAT, 1.0);
+        }
+        SDL_SetFloatProperty(props, SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT, 1.0);
+        let texture = SDL_CreateTextureWithProperties(renderer, props);
+        SDL_DestroyProperties(props);
+        texture
+    }
 }
 
 /// Whether `format` is an RGB texture the upscaler shader can sample directly without a YUV-to-RGB
@@ -224,14 +293,16 @@ pub struct Upscaler {
     output: (i32, i32),
     mode: Upscaling,
     high_bit_depth: bool,
+    output_linear: bool,
     target_colorspace: SDL_Colorspace,
 }
 
 impl Upscaler {
     /// The upscaler for `mode`, or why it cannot be made. When `high_bit_depth` is true (10-bit
     /// SDR / P010 / RGBA64F sources), prefers a 10-bit or 16-bit target format before falling back
-    /// to `RGBA32`.
+    /// to `RGBA32`, using linear `RGBA64_FLOAT` on linear (scRGB) renderers.
     pub fn new(renderer: *mut SDL_Renderer, input: (i32, i32), output: (i32, i32), mode: Upscaling, high_bit_depth: bool) -> Result<Self, String> {
+        let output_linear = unsafe { renderer_is_linear(renderer) };
         let mut result = Self {
             passes: Vec::new(),
             #[cfg(windows)]
@@ -241,16 +312,17 @@ impl Upscaler {
             output,
             mode,
             high_bit_depth,
+            output_linear,
             target_colorspace: SDL_COLORSPACE_SRGB,
         };
         unsafe {
             let count = if mode == Upscaling::Fsr1 { 3 } else { 2 };
             let mut last_error = String::new();
             let mut created = false;
-            for &format in target_formats(high_bit_depth) {
+            for &format in target_formats(high_bit_depth, output_linear) {
                 let mut ok = true;
                 for (i, size) in [input, output, output].into_iter().take(count).enumerate() {
-                    let texture = SDL_CreateTexture(renderer, format, SDL_TEXTUREACCESS_TARGET, size.0, size.1);
+                    let texture = create_target_texture(renderer, format, size);
                     if texture.is_null() {
                         last_error = crate::sdl::error();
                         ok = false;
@@ -282,8 +354,12 @@ impl Upscaler {
         Ok(result)
     }
 
-    pub fn matches(&self, input: (i32, i32), output: (i32, i32), mode: Upscaling, high_bit_depth: bool) -> bool {
-        self.input == input && self.output == output && self.mode == mode && self.high_bit_depth == high_bit_depth
+    pub fn matches(&self, input: (i32, i32), output: (i32, i32), mode: Upscaling, high_bit_depth: bool, output_linear: bool) -> bool {
+        self.input == input
+            && self.output == output
+            && self.mode == mode
+            && self.high_bit_depth == high_bit_depth
+            && self.output_linear == output_linear
     }
 
     /// Upscales the picture in the top left `input` of `source` (a video texture may be larger by
@@ -412,33 +488,104 @@ pub(super) fn check_scalers() {
         assert!(!renderer.is_null(), "{}", crate::sdl::error());
         let input = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, 32, 32);
         assert!(!input.is_null(), "{}", crate::sdl::error());
+        // 10-bit SDR source matching what `VideoTexture::convert` produces on non-linear
+        // (`ABGR2101010` sRGB) vs linear (`RGBA64_FLOAT` linear) renderers.
+        let output_linear = renderer_is_linear(renderer);
+        let input_10bit_props = SDL_CreateProperties();
+        let (ten_bit_fmt, ten_bit_space) = if output_linear {
+            (SDL_PIXELFORMAT_RGBA64_FLOAT, SDL_COLORSPACE_SRGB_LINEAR)
+        } else {
+            (SDL_PIXELFORMAT_ABGR2101010, SDL_COLORSPACE_SRGB)
+        };
+        SDL_SetNumberProperty(input_10bit_props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, i64::from(ten_bit_fmt.0));
+        SDL_SetNumberProperty(input_10bit_props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, i64::from(SDL_TEXTUREACCESS_STATIC.0));
+        SDL_SetNumberProperty(input_10bit_props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, 32);
+        SDL_SetNumberProperty(input_10bit_props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, 32);
+        SDL_SetNumberProperty(input_10bit_props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, i64::from(ten_bit_space.0));
+        if output_linear {
+            SDL_SetFloatProperty(input_10bit_props, SDL_PROP_TEXTURE_CREATE_SDR_WHITE_POINT_FLOAT, 1.0);
+        }
+        SDL_SetFloatProperty(input_10bit_props, SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT, 1.0);
+        let input_10bit = SDL_CreateTextureWithProperties(renderer, input_10bit_props);
+        SDL_DestroyProperties(input_10bit_props);
+        assert!(!input_10bit.is_null(), "{}", crate::sdl::error());
+        let srgb_to_linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        let f32_to_f16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let mant = bits & 0x7f_ffff;
+            if exp <= 0 {
+                sign
+            } else if exp >= 31 {
+                sign | 0x7c00
+            } else {
+                sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+            }
+        };
         for color in [Some(0u8), Some(64), Some(128), Some(255), None] {
             let quadrant = |x, y| match (x, y) { (false, false) => [255, 0, 0, 255],
                 (true, false) => [0, 255, 0, 255], (false, true) => [0, 0, 255, 255], (true, true) => [255; 4] };
             let pixels: Vec<_> = (0..32 * 32).flat_map(|i| color.map_or_else(|| quadrant(i % 32 >= 16, i / 32 >= 16), |c| [c, c, c, 255])).collect();
             assert!(SDL_UpdateTexture(input, ptr::null(), pixels.as_ptr().cast(), 32 * 4));
-            for mode in [Upscaling::Fsr1, Upscaling::Sgsr1] {
-                let mut upscaler = Upscaler::new(renderer, (32, 32), (128, 128), mode, false).unwrap_or_else(|e| panic!("{mode:?} GPU scaler: {e}"));
-                let output = upscaler.draw(renderer, input, 50).unwrap_or_else(|e| panic!("{mode:?} GPU draw: {e}"));
-                assert!(SDL_GetRenderTarget(renderer).is_null());
-                assert!(SDL_SetRenderTarget(renderer, output));
-                let surface = SDL_RenderReadPixels(renderer, ptr::null());
-                assert!(!surface.is_null(), "{}", crate::sdl::error());
-                let rgba = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGBA32);
-                SDL_DestroySurface(surface);
-                assert!(!rgba.is_null());
-                for y in 0..128 {
-                    let row = std::slice::from_raw_parts(((*rgba).pixels as *const u8).add(y * (*rgba).pitch as usize), 128 * 4);
-                    for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
-                        if color.is_none() && (x.abs_diff(64) < 8 || y.abs_diff(64) < 8) { continue; }
-                        let expected = color.map_or_else(|| quadrant(x >= 64, y >= 64), |c| [c, c, c, 255]);
-                        assert!(pixel[..3].iter().zip(&expected).all(|(c, e)| c.abs_diff(*e) <= 2), "{mode:?} at ({x},{y}): {expected:?} -> {pixel:?}");
+            if output_linear {
+                let linear_pixels: Vec<u16> = (0..32 * 32).flat_map(|i| {
+                    let [r, g, b, _] = color.map_or_else(|| quadrant(i % 32 >= 16, i / 32 >= 16), |c| [c, c, c, 255]);
+                    [
+                        f32_to_f16(srgb_to_linear(f32::from(r) / 255.0)),
+                        f32_to_f16(srgb_to_linear(f32::from(g) / 255.0)),
+                        f32_to_f16(srgb_to_linear(f32::from(b) / 255.0)),
+                        f32_to_f16(1.0),
+                    ]
+                }).collect();
+                assert!(SDL_UpdateTexture(input_10bit, ptr::null(), linear_pixels.as_ptr().cast(), 32 * 8));
+            } else {
+                let packed_pixels: Vec<u32> = (0..32 * 32).map(|i| {
+                    let [r, g, b, _] = color.map_or_else(|| quadrant(i % 32 >= 16, i / 32 >= 16), |c| [c, c, c, 255]);
+                    let to10 = |c: u8| ((u32::from(c) * 1023 + 127) / 255) & 1023;
+                    to10(r) | (to10(g) << 10) | (to10(b) << 20) | (3u32 << 30)
+                }).collect();
+                assert!(SDL_UpdateTexture(input_10bit, ptr::null(), packed_pixels.as_ptr().cast(), 32 * 4));
+            }
+            for (high_bit_depth, src) in [(false, input), (true, input_10bit)] {
+                for mode in [Upscaling::Fsr1, Upscaling::Sgsr1] {
+                    let mut upscaler = Upscaler::new(renderer, (32, 32), (128, 128), mode, high_bit_depth)
+                        .unwrap_or_else(|e| panic!("{mode:?} (high_bit_depth={high_bit_depth}) GPU scaler: {e}"));
+                    let output = upscaler.draw(renderer, src, 50)
+                        .unwrap_or_else(|e| panic!("{mode:?} (high_bit_depth={high_bit_depth}) GPU draw: {e}"));
+                    assert!(SDL_GetRenderTarget(renderer).is_null());
+                    // Present onto the renderer's final back buffer so SDL's colorspace conversion
+                    // (including sRGB->scRGB on linear D3D11 renderers) is exercised end-to-end.
+                    assert!(SDL_RenderClear(renderer));
+                    assert!(SDL_RenderTexture(renderer, output, ptr::null(), ptr::null()));
+                    let surface = SDL_RenderReadPixels(renderer, ptr::null());
+                    assert!(!surface.is_null(), "{}", crate::sdl::error());
+                    // Disable SDL's HDR-to-SDR tone mapping on HDR displays so SDR white-point
+                    // normalization reads back without highlight compression.
+                    SDL_SetStringProperty(
+                        SDL_GetSurfaceProperties(surface),
+                        SDL_PROP_SURFACE_TONEMAP_OPERATOR_STRING,
+                        c"none".as_ptr(),
+                    );
+                    let rgba = SDL_ConvertSurface(surface, SDL_PIXELFORMAT_RGBA32);
+                    SDL_DestroySurface(surface);
+                    assert!(!rgba.is_null());
+                    for y in 0..128 {
+                        let row = std::slice::from_raw_parts(((*rgba).pixels as *const u8).add(y * (*rgba).pitch as usize), 128 * 4);
+                        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                            if color.is_none() && (x.abs_diff(64) < 8 || y.abs_diff(64) < 8) { continue; }
+                            let expected = color.map_or_else(|| quadrant(x >= 64, y >= 64), |c| [c, c, c, 255]);
+                            assert!(
+                                pixel[..3].iter().zip(&expected).all(|(c, e)| c.abs_diff(*e) <= 2),
+                                "{mode:?} (high_bit_depth={high_bit_depth}) at ({x},{y}): {expected:?} -> {pixel:?}"
+                            );
+                        }
                     }
+                    SDL_DestroySurface(rgba);
                 }
-                SDL_DestroySurface(rgba);
-                SDL_SetRenderTarget(renderer, ptr::null_mut());
             }
         }
+        SDL_DestroyTexture(input_10bit);
         SDL_DestroyTexture(input);
         SDL_DestroyRenderer(renderer);
         SDL_DestroyWindow(window);
@@ -466,10 +613,29 @@ mod tests {
         assert!(!is_high_bit_depth_format(SDL_PIXELFORMAT_RGBA32));
 
         assert!(
-            target_formats(true)
+            target_formats(true, false)
                 == [SDL_PIXELFORMAT_ABGR2101010, SDL_PIXELFORMAT_RGBA64_FLOAT, SDL_PIXELFORMAT_RGBA32]
         );
-        assert!(target_formats(false) == [SDL_PIXELFORMAT_RGBA32]);
+        assert!(
+            target_formats(true, true)
+                == [SDL_PIXELFORMAT_RGBA64_FLOAT, SDL_PIXELFORMAT_RGBA32],
+            "linear (scRGB) renderers must skip ABGR2101010 to avoid SDL D3D11 INPUTTYPE_UNSPECIFIED midtone washout"
+        );
+        assert!(target_formats(false, false) == [SDL_PIXELFORMAT_RGBA32]);
+        assert!(target_formats(false, true) == [SDL_PIXELFORMAT_RGBA32]);
+        assert_eq!(
+            target_colorspace_for(SDL_PIXELFORMAT_ABGR2101010).0,
+            SDL_COLORSPACE_SRGB.0,
+            "10-bit SDR ABGR2101010 upscaler targets must explicitly tag SDL_COLORSPACE_SRGB"
+        );
+        assert_eq!(
+            target_colorspace_for(SDL_PIXELFORMAT_RGBA64_FLOAT).0,
+            SDL_COLORSPACE_SRGB_LINEAR.0
+        );
+        assert_eq!(
+            target_colorspace_for(SDL_PIXELFORMAT_RGBA32).0,
+            SDL_COLORSPACE_SRGB.0
+        );
 
         // Unpadded RGB texture with identity warp and matching colorspace skips textures[0] copy.
         assert!(can_skip_input_copy(

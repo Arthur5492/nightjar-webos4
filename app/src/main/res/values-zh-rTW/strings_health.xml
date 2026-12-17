@@ -14,7 +14,7 @@
     <string name="health_bitrate_unavailable">電腦未回報目前的編碼器位元速率。未套用試用。</string>
     <string name="health_trial_replaced">試用後電腦的位元速率已變更。已取消復原以保留該變更。</string>
     <string name="health_bitrate_minimum">編碼器已經是最低的試用位元速率。未進行任何變更。</string>
-    <string name="health_periodic">週期性卡頓：過去 20 分鐘內有 %2$d 次網路卡頓，大約每 %1$s 發生一次。這種穩定的節奏通常來自這部裝置或電腦上的背景 Wi-Fi 掃描。若要減少卡頓：\n• Android：設定 → 位置 → 定位服務，關閉 Wi-Fi 掃描和藍牙掃描。\n• Android：讓開發人員選項 → Wi-Fi 掃描節流保持開啟。\n• 串流時關閉會搜尋網路或附近裝置的應用程式。\n• 電腦：改用網路線連接，或停止會掃描 Wi-Fi 網路的工具。\nNightjar 在串流時已啟用 Android 的低延遲 Wi-Fi 鎖定，要求系統延後掃描；但有些裝置仍會掃描。</string>
+    <string name="health_periodic">週期性卡頓：過去 35 分鐘內有 %2$d 次網路卡頓，大約每 %1$s 發生一次。這種穩定的節奏通常來自這部裝置或電腦上的背景 Wi-Fi 掃描。若要減少卡頓：\n• Android：設定 → 位置 → 定位服務，關閉 Wi-Fi 掃描和藍牙掃描。\n• Android：讓開發人員選項 → Wi-Fi 掃描節流保持開啟。\n• 串流時關閉會搜尋網路或附近裝置的應用程式。\n• 電腦：改用網路線連接，或停止會掃描 Wi-Fi 網路的工具。\nNightjar 在串流時已啟用 Android 的低延遲 Wi-Fi 鎖定，要求系統延後掃描；但有些裝置仍會掃描。</string>
     <plurals name="health_bursts">
         <item quantity="other">突發到達：在最近 %2$d 秒中有 %1$d 秒，畫面成批到達，多格一起送達。電腦傳送時間報告時，報告中沒有顯示能解釋這一點的電腦端延遲。使用有線連線或較空閒的 5 或 6 GHz Wi-Fi 頻道可能會有幫助。</item>
     </plurals>
@@ -70,4 +70,7 @@
     <string name="doctor_technical_show">顯示技術測量數據</string>
     <string name="doctor_technical_hide">隱藏技術測量數據</string>
     <string name="doctor_technical_host">電腦：%2$d 張畫面中有 %1$d 張延遲\n損失時間（毫秒）：擷取 %3$s，色彩轉換 %4$s，編碼 %5$s，封包化 %6$s，傳送 %7$s\n編碼器：%8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">保持 Wi-Fi 喚醒（本次串流）</string>
+    <string name="doctor_undo_wifi_keepawake">復原保持 Wi-Fi 喚醒</string>
+    <string name="doctor_advice_wifi_keepawake">如果 Wi-Fi 省電機制仍持續將畫面批次傳送，請在設定中開啟「保持 Wi-Fi 喚醒」。</string>
 </resources>

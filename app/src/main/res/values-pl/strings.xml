@@ -749,4 +749,6 @@
     <string name="vulkan_front_buffer_unavailable">Przedni bufor jest niedostępny dla tego strumienia. Vulkan używa standardowej prezentacji.</string>
     <string name="title_phase_lock">Blokada fazy ekranu</string>
     <string name="summary_phase_lock">Przekazuje zgodnemu komputerowi taktowanie odświeżania ekranu, aby klatki trafiały tuż przed wyświetleniem, zmniejszając opóźnienie i zacięcia bez dodatkowego opóźnienia. Pozostaw włączone, chyba że taktowanie ekranu jest niestabilne.</string>
+    <string name="title_wifi_keepawake">Utrzymuj Wi-Fi aktywne</string>
+    <string name="summary_wifi_keepawake">Zapobiega grupowaniu klatek wideo przez oszczędzanie energii Wi-Fi i przycięciom, wypełniając ciche przerwy malutkimi pakietami. Nieznacznie zwiększa zużycie baterii przez Wi-Fi; wymaga wsparcia PC.</string>
 </resources>

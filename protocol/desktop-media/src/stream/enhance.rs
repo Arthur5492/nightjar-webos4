@@ -76,6 +76,14 @@ pub fn plan(capability: Capability, hdr_picture: bool, ten_bit: bool, hdr_displa
     Plan { super_resolution, sdr_to_hdr, hdr_output: hdr_picture || sdr_to_hdr }
 }
 
+/// Whether `engine` can accurately decode the stream's range and transfer.
+/// Windows `DXGI_COLOR_SPACE_TYPE` defines no full-range YCbCr PQ (`G2084`) space, so
+/// D3D11 Video Processor engines (Intel VPE / NVIDIA) must skip full-range PQ pictures
+/// instead of clipping highlights above studio white (`Y = 940`).
+pub fn supports_range(engine: Engine, pq: bool, full_range: bool) -> bool {
+    !(engine != Engine::AmdAmf && pq && full_range)
+}
+
 /// Whether AI enhancement performs useful work for `input` displayed at `output`. Skips no-op
 /// video processor passes (NVIDIA HDR, Intel SDR) and native/downscaled AMD AMF passes so direct
 /// presentation stays active.
@@ -398,6 +406,33 @@ mod windows_impl {
         probe_cache().get(device as usize)
     }
 
+    /// Whether `space` carries full-range YCbCr codes.
+    pub(crate) fn is_full_range_colorspace(space: SDL_Colorspace) -> bool {
+        matches!(
+            space,
+            SDL_COLORSPACE_BT2020_FULL
+                | crate::stream::present::SDL_COLORSPACE_BT2020_SDR_FULL
+                | SDL_COLORSPACE_BT709_FULL
+                | SDL_COLORSPACE_BT601_FULL
+        )
+    }
+
+    /// Returns the user-facing stats reason when the probed GPU engine cannot enhance `source`'s
+    /// colour range (e.g. full-range PQ HDR on D3D11 Video Processor engines), or `None` when
+    /// range is supported or the probe has not completed.
+    pub fn unsupported_range_reason(renderer: *mut SDL_Renderer, source: Source) -> Option<&'static str> {
+        if source.transfer != Transfer::Pq || !is_full_range_colorspace(source.colorspace) {
+            return None;
+        }
+        let device = crate::render_device::live_renderer_pointer(renderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
+        match cached_probe(device) {
+            Some(Ok(Some(cap))) if !super::supports_range(cap.engine, true, true) => {
+                Some("full-range PQ HDR unsupported by D3D11 video processor")
+            }
+            _ => None,
+        }
+    }
+
     /// Whether AI enhancement should run for `source` at `output`. Never blocks on Frame 1: kicks
     /// off the asynchronous probe on first miss and returns `false` (unenhanced passthrough) until
     /// the background probe completes; returns `true` on completed unsupported/error so `enhanced()`
@@ -410,6 +445,7 @@ mod windows_impl {
         if output.0 <= 0 || output.1 <= 0 || output.0 > 16384 || output.1 > 16384 { return false; }
         let device = crate::render_device::live_renderer_pointer(renderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
         let hdr_out = crate::sdl::hdr_available(renderer);
+        let full_range = is_full_range_colorspace(source.colorspace);
         if device.is_null() {
             let missing: super::ProbeOutcome = Err("AI enhancement needs the Direct3D 11 renderer".into());
             return super::decide_enhance_from_probe(
@@ -430,6 +466,11 @@ mod windows_impl {
                 key,
                 || spawn_probe(key, device),
                 |probed| {
+                    if let Some(Ok(Some(cap))) = probed
+                        && !super::supports_range(cap.engine, source.transfer == Transfer::Pq, full_range)
+                    {
+                        return false;
+                    }
                     super::decide_enhance_from_probe(
                         probed,
                         source.hdr(),
@@ -553,16 +594,6 @@ mod windows_impl {
                 context.VideoProcessorSetOutputBackgroundColor(p, false, &D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } });
                 context.VideoProcessorSetOutputColorSpace1(p, space.1);
                 if let Some((engine, plan)) = engine {
-                    // V+'s filters for both vendors with a video processor path, where the driver has them.
-                    let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
-                    if enumerator.GetVideoProcessorCaps(&mut caps).is_ok() {
-                        if caps.FilterCaps & D3D11_VIDEO_PROCESSOR_FILTER_CAPS_NOISE_REDUCTION.0 as u32 != 0 {
-                            context.VideoProcessorSetStreamFilter(p, 0, D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION, true, 30);
-                        }
-                        if caps.FilterCaps & D3D11_VIDEO_PROCESSOR_FILTER_CAPS_EDGE_ENHANCEMENT.0 as u32 != 0 {
-                            context.VideoProcessorSetStreamFilter(p, 0, D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT, true, 20);
-                        }
-                    }
                     match engine {
                         Engine::NvidiaRtx => {
                             nvidia_super_resolution(&context, p, plan.super_resolution)?;
@@ -706,6 +737,13 @@ mod windows_impl {
                         Ok(pass) => Ok(Self { key, texture, pass, label, sdr_to_hdr: plan.sdr_to_hdr }),
                         Err(e) => { SDL_DestroyTexture(texture); Err(e) }
                     };
+                }
+                if !super::supports_range(
+                    capability.engine,
+                    source.transfer == Transfer::Pq,
+                    is_full_range_colorspace(source.colorspace),
+                ) {
+                    return Err("the Direct3D 11 video processor does not support full-range PQ HDR".into());
                 }
                 let space = if plan.hdr_output { SDL_COLORSPACE_HDR10 } else { SDL_COLORSPACE_SRGB };
                 let (texture, output) = create_texture(renderer, SDL_PIXELFORMAT_ABGR2101010, SDL_TEXTUREACCESS_TARGET, key.output, space,

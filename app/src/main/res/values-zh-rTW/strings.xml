@@ -749,4 +749,6 @@
     <string name="vulkan_front_buffer_unavailable">此串流無法使用前置緩衝區，已改用標準 Vulkan 呈現方式。</string>
     <string name="title_phase_lock">顯示相位鎖定</string>
     <string name="summary_phase_lock">向相容的電腦回報螢幕更新時序，讓畫面在掃描輸出前及時送達，在不增加延遲的情況下降低延遲與卡頓。除非螢幕更新時序不穩定，否則請保持開啟。</string>
+    <string name="title_wifi_keepawake">保持 Wi-Fi 喚醒</string>
+    <string name="summary_wifi_keepawake">在視訊靜默間隙傳送微小封包，防止 Wi-Fi 省電機制將畫面批次傳送造成卡頓。會略微增加 Wi-Fi 耗電；需要 PC 支援。</string>
 </resources>

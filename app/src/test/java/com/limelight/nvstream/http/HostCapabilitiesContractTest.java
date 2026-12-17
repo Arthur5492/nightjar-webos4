@@ -114,6 +114,7 @@ public class HostCapabilitiesContractTest {
             case ACKED_LTR: return "acked_ltr";
             case HDR_CALIBRATION: return "hdr_calibration";
             case GAMEPAD_OVERRIDE: return "gamepad_override";
+            case WIFI_KEEP_AWAKE: return "wifi_keep_awake";
             default: return null;
         }
     }

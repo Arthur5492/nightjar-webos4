@@ -254,6 +254,8 @@ public class PreferenceConfiguration extends SettingsCatalogGen {
     public boolean clientRoaming, roamingMetered;
     /** Jumbo video packets (Rubylight's MaxVideoPacket and x-rl-max-packet-size). Off by default. */
     public boolean jumboFrames;
+    /** Keep Wi-Fi awake (Rubylight's WifiKeepAwakeVersion and x-rl-video[0].wifiKeepAwake). Off by default. */
+    public boolean wifiKeepAwake;
     /** Play over the internet: a punched path to a PC that offers it, after every direct path. */
     public boolean internetPlay;
     /** Whether Nightjar is allowed to send Wake-on-LAN magic packets. */

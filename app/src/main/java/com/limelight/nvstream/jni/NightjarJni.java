@@ -120,7 +120,8 @@ public final class NightjarJni {
             int audioPassthrough, int hdrFormat, int videoFecPercentage,
             boolean pyrowaveEarly, boolean codecDirect,
             boolean receiveDecodePriority, boolean frameWarpRequested,
-            boolean receiveCoalescing, int decodeQueueBound);
+            boolean receiveCoalescing, int decodeQueueBound,
+            boolean wifiKeepAwakeRequested);
 
     public static native void stopConnection();
 
@@ -262,6 +263,8 @@ public final class NightjarJni {
     public static native boolean hostSupportsControlMessage(int messageType);
 
     public static native boolean frameWarpOffered();
+
+    public static native boolean wifiKeepAwakeActive();
 
     public static native long frameWarpApi();
 

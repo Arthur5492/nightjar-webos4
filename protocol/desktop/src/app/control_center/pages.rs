@@ -726,6 +726,7 @@ fn doctor(ui: &mut egui::Ui, s: &mut Streaming, window: *mut SDL_Window) {
         upscaler: look.upscaler,
         busy: look.busy,
         undo_bitrate: look.undo_bitrate,
+        undo_wifi_keepawake: look.undo_wifi_keepawake,
         undo_resolution: look.undo_resolution,
         replaced: look.replaced,
         technical: &look.technical,
@@ -734,6 +735,7 @@ fn doctor(ui: &mut egui::Ui, s: &mut Streaming, window: *mut SDL_Window) {
     match doctor_card::show(ui, &view) {
         Some(Asked::Apply(remedy)) => s.doctor_pick(Pick::Apply(remedy)),
         Some(Asked::UndoBitrate) => s.doctor_pick(Pick::UndoBitrate),
+        Some(Asked::UndoWifiKeepAwake) => s.doctor_pick(Pick::UndoWifiKeepAwake),
         Some(Asked::UndoResolution) => s.doctor_pick(Pick::UndoResolution),
         Some(Asked::Copy) => s.copy_report(&doctor_card::report(&view)),
         None => {}

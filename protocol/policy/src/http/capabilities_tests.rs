@@ -831,3 +831,59 @@ fn gamepad_override_version_round_trips_and_is_capability_gated() {
         Availability::Unsupported(None)
     );
 }
+
+#[test]
+fn wifi_keepawake_version_round_trips_and_is_capability_gated() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let absent = HostCapabilities::from_server_info_xml(xml).unwrap();
+    assert_eq!(
+        absent.availability(Feature::WifiKeepAwake),
+        Availability::Unsupported(None)
+    );
+    for version in ["1", "2"] {
+        let with_field = xml.replace(
+            "</root>",
+            &format!("<WifiKeepAwakeVersion>{version}</WifiKeepAwakeVersion></root>"),
+        );
+        let offered = HostCapabilities::from_server_info_xml(&with_field).unwrap();
+        assert!(offered.has(Feature::WifiKeepAwake), "{version}");
+        let restored = HostCapabilities::from_versioned_json(&offered.to_versioned_json().unwrap());
+        assert_eq!(restored, offered);
+        assert!(restored.has(Feature::WifiKeepAwake), "{version}");
+    }
+    for bad in ["0", "-1", "bad", "", "65536"] {
+        let with_bad = xml.replace(
+            "</root>",
+            &format!("<WifiKeepAwakeVersion>{bad}</WifiKeepAwakeVersion></root>"),
+        );
+        let caps = HostCapabilities::from_server_info_xml(&with_bad).unwrap();
+        assert_eq!(
+            caps.availability(Feature::WifiKeepAwake),
+            Availability::Unsupported(None),
+            "{bad}"
+        );
+    }
+    let unknown_host =
+        HostCapabilities::from_server_info_xml("<root status_code=\"200\"><appversion>7.1.431.0</appversion></root>")
+            .unwrap();
+    assert_eq!(
+        unknown_host.availability(Feature::WifiKeepAwake),
+        Availability::Unknown
+    );
+    assert_eq!(
+        HostCapabilities::UNKNOWN.availability(Feature::WifiKeepAwake),
+        Availability::Unknown
+    );
+    let older_json = absent
+        .to_versioned_json()
+        .unwrap()
+        .replace(",\"wifiKeepAwakeVersion\":-1", "")
+        .replace("\"wifiKeepAwakeVersion\":-1,", "");
+    assert!(!older_json.contains("wifiKeepAwakeVersion"));
+    let older = HostCapabilities::from_versioned_json(&older_json);
+    assert_eq!(
+        older.availability(Feature::WifiKeepAwake),
+        Availability::Unsupported(None)
+    );
+}

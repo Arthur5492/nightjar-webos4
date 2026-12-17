@@ -749,4 +749,6 @@
     <string name="vulkan_front_buffer_unavailable">此串流无法使用前缓冲区，已改用标准 Vulkan 呈现方式。</string>
     <string name="title_phase_lock">显示相位锁定</string>
     <string name="summary_phase_lock">向兼容的电脑报告屏幕刷新时序，使画面在扫描输出前及时到达，在不增加延迟的情况下降低延迟与卡顿。除非屏幕刷新时序不稳定，否则请保持开启。</string>
+    <string name="title_wifi_keepawake">保持 Wi-Fi 唤醒</string>
+    <string name="summary_wifi_keepawake">在视频静默间隙发送微小数据包，防止 Wi-Fi 省电机制将画面攒批发送造成卡顿。会略微增加 Wi-Fi 耗电；需要 PC 支持。</string>
 </resources>

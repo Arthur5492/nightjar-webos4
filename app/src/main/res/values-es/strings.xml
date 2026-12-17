@@ -749,4 +749,6 @@
     <string name="vulkan_front_buffer_unavailable">Búfer frontal no disponible para esta transmisión. Se usará la presentación normal de Vulkan.</string>
     <string name="title_phase_lock">Bloqueo de fase de pantalla</string>
     <string name="summary_phase_lock">Envía la sincronización de refresco de la pantalla a un PC compatible para que los fotogramas lleguen justo antes del barrido, reduciendo la latencia y los tirones sin retraso adicional. Déjalo activado salvo que el refresco de la pantalla sea inestable.</string>
+    <string name="title_wifi_keepawake">Mantener Wi-Fi activo</string>
+    <string name="summary_wifi_keepawake">Evita que el ahorro de energía del Wi-Fi agrupe fotogramas en tirones rellenando los huecos silenciosos con paquetes diminutos. Aumenta ligeramente el consumo de batería del Wi-Fi; requiere compatibilidad del PC.</string>
 </resources>

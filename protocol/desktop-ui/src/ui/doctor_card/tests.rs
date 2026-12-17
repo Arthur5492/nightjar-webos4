@@ -25,6 +25,7 @@ const BITRATE: Remedy = Remedy::BitrateStepdown {
     target_kbps: 36_000,
     on_host: true,
 };
+const KEEP_AWAKE: Remedy = Remedy::WifiKeepAwake;
 const RESIZE: Remedy = Remedy::ResolutionStepdown {
     width: 2176,
     height: 1224,
@@ -80,6 +81,7 @@ fn keys() -> Vec<KeyNumber> {
 fn advices() -> Vec<Advice> {
     vec![
         Advice::WiredOrQuieterWifi,
+        Advice::WifiKeepAwake,
         Advice::PeriodicScans {
             period_ms: 10_000,
             stalls: 6,
@@ -160,7 +162,7 @@ fn every_text() -> Vec<String> {
             );
         }
     }
-    texts.extend([BITRATE, RESIZE].iter().map(copy::remedy));
+    texts.extend([BITRATE, KEEP_AWAKE, RESIZE].iter().map(copy::remedy));
     texts.push(copy::host_lines(&host()).expect("the host sent numbers"));
     texts
 }
@@ -240,6 +242,10 @@ fn numbers_are_written_as_the_language_writes_them() {
         assert_eq!(
             copy::remedy(&BITRATE),
             "Lower bitrate to 36 Mbps (this stream)"
+        );
+        assert_eq!(
+            copy::remedy(&KEEP_AWAKE),
+            "Keep Wi-Fi awake (this stream)"
         );
         assert_eq!(
             copy::remedy(&RESIZE),
@@ -379,6 +385,7 @@ fn view<'a>(diagnosis: &'a Diagnosis, host: Option<&'a DoctorSnapshot>) -> View<
         upscaler: ActiveUpscaler::Off,
         busy: false,
         undo_bitrate: false,
+        undo_wifi_keepawake: false,
         undo_resolution: false,
         replaced: false,
         technical: "Active samples: 30.",

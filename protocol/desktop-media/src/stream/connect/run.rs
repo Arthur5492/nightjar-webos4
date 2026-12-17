@@ -378,6 +378,7 @@ pub(crate) fn connect(
         pyrowave_link_mbps: sent_link_mbps as i32,
         pyrowave_pace_mbps: pace_mbps as i32,
         client_wireless,
+        wifi_keepawake: settings.wifi_keepawake && network.wifi && role != AppRole::InputOnly,
         pyrowave_records_supported: plan.info.capabilities.has(Feature::PyroWaveRecords),
         pyrowave_row_order: false,
         encryption_flags: ENCFLG_ALL,
@@ -537,6 +538,8 @@ pub(crate) fn connect(
     let mut facts = Facts {
         frame_warp,
         frame_warp_refused,
+        wireless: network.wifi,
+        wifi_keepawake_active: outcome.wifi_keepawake_ms > 0,
         wlan_streaming: wlan::should_enable(network.wireless(), network.error.is_some()),
         role,
         width: outcome.config.width,

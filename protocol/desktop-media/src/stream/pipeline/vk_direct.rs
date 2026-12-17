@@ -33,7 +33,7 @@ use sdl3_sys::everything::*;
 
 use super::native_common::{
     AllCodecParsers, Parsed, arm_stall_since, check_stall, codec_label, confirmed_delta,
-    finish_rebuild, frame_pts, meta_color_range, meta_color_space, meta_color_trc,
+    finish_rebuild, frame_pts, meta_color_range_for, meta_color_space_for, meta_color_trc,
     native_codec_of, parsed_coded_size, parsed_display_size, parsed_is_keyframe, parsed_sei,
     parsed_transfer_characteristics, record_decode_window, visible_crop,
 };
@@ -784,8 +784,8 @@ impl VkDirect {
                                 format: decoded.lease.format(),
                                 ten_bit,
                                 pts,
-                                color_space: meta_color_space(&setup),
-                                color_range: meta_color_range(&setup),
+                                color_space: meta_color_space_for(&setup, parsed),
+                                color_range: meta_color_range_for(&setup, parsed),
                                 color_trc: meta_color_trc(transfer),
                                 hdr10_plus_peak: sei.hdr10_plus_peak,
                                 dolby_vision: sei.dolby_vision,

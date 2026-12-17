@@ -239,6 +239,10 @@ impl Evidence {
             "gamepadOverrideVersion".into(),
             Value::from(self.gamepad_override_version),
         );
+        map.insert(
+            "wifiKeepAwakeVersion".into(),
+            Value::from(self.wifi_keepawake_version),
+        );
         if let Some(version) = &self.rust_host_version {
             map.insert("rustHostVersion".into(), Value::from(version.as_str()));
         }
@@ -400,6 +404,7 @@ impl Evidence {
             ltr_ack_version: opt_i32("ltrAckVersion", -1)?,
             hdr_calibration_version: opt_i32("hdrCalibrationVersion", -1)?,
             gamepad_override_version: opt_i32("gamepadOverrideVersion", -1)?,
+            wifi_keepawake_version: opt_i32("wifiKeepAwakeVersion", -1)?,
         })
     }
 }

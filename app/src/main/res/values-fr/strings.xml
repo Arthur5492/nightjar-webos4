@@ -749,4 +749,6 @@
     <string name="vulkan_front_buffer_unavailable">Tampon frontal indisponible pour ce flux. Vulkan utilise l’affichage standard.</string>
     <string name="title_phase_lock">Verrouillage de phase d\'affichage</string>
     <string name="summary_phase_lock">Communique le rythme de rafraîchissement de l\'écran à un PC compatible pour livrer les images juste avant le balayage, réduisant la latence et les saccades sans délai supplémentaire. Laissez activé sauf si le rafraîchissement de l\'écran est instable.</string>
+    <string name="title_wifi_keepawake">Maintenir le Wi-Fi actif</string>
+    <string name="summary_wifi_keepawake">Empêche l’économie d’énergie Wi-Fi de regrouper les images vidéo en saccades en comblant les silences par de minuscules paquets. Augmente légèrement la consommation Wi-Fi ; nécessite la prise en charge du PC.</string>
 </resources>

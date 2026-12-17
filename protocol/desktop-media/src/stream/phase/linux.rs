@@ -572,7 +572,7 @@ mod os {
 
     fn query_crtc_sequence(file: &File, crtc_id: u32) -> std::io::Result<CrtcGetSequence> {
         let mut req = CrtcGetSequence { crtc_id, ..Default::default() };
-        loop {
+        for _ in 0..8 {
             // SAFETY: `CRTC_GET_SEQUENCE` matches `CrtcGetSequence` (24 bytes, `DRM_IOWR(0x3b)`).
             if unsafe { libc::ioctl(file.as_raw_fd(), CRTC_GET_SEQUENCE as _, &mut req) } == 0 {
                 return Ok(req);
@@ -582,6 +582,7 @@ mod os {
                 return Err(err);
             }
         }
+        Err(std::io::Error::last_os_error())
     }
 
     fn drm_timing(renderer: *mut SDL_Renderer, refresh_hz: f32) -> Option<(i64, i64)> {

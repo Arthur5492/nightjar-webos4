@@ -228,6 +228,10 @@ pub struct Facts {
     /// Why a played stream with the setting on runs without Frame Warp: the PC does not offer
     /// it, or its streaming app needs updating (`Refusal::None` otherwise).
     pub frame_warp_refused: super::frame_warp_v2::Refusal,
+    /// The route to the host is Wi-Fi, for Stream Doctor Wi-Fi keep-awake offers and advice.
+    pub wireless: bool,
+    /// Host negotiated Wi-Fi radio keep-awake (`a=x-rl-video[0].wifiKeepAwake`) at launch.
+    pub wifi_keepawake_active: bool,
     #[cfg_attr(not(windows), allow(dead_code))] pub wlan_streaming: bool,
 }
 

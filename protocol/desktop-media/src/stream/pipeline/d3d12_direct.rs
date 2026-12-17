@@ -40,7 +40,7 @@ use nightjar_core::video::{Frame, FrameType};
 
 use super::native_common::{
     AllCodecParsers, Parsed, arm_stall_since, check_stall, codec_label, confirmed_delta,
-    finish_rebuild, frame_pts, meta_color_range, meta_color_space, meta_color_trc,
+    finish_rebuild, frame_pts, meta_color_range_for, meta_color_space_for, meta_color_trc,
     native_codec_of, parsed_coded_size, parsed_display_size, parsed_is_keyframe, parsed_sei,
     parsed_transfer_characteristics, record_decode_window, visible_crop,
 };
@@ -440,8 +440,8 @@ impl D3d12Direct {
                             ten_bit,
                             format_name: d3d12_meta_format_name(chroma444, ten_bit),
                             pts,
-                            color_space: meta_color_space(&setup),
-                            color_range: meta_color_range(&setup),
+                            color_space: meta_color_space_for(&setup, parsed),
+                            color_range: meta_color_range_for(&setup, parsed),
                             // The picture's parsed VUI transfer when the
                             // bitstream describes colour (18 for HLG, drawn as
                             // HLG by the presenter); unspecified reads through

@@ -84,7 +84,7 @@ pub(super) const SECTION_KEYS: [&[&[&str]]; SECTION_COUNT] = [
         &["audio_haptics"], &["audio_haptics_scene"], &["audio_haptics_target"], &["audio_haptics_intensity"],
         &["audio_output_device"], &["mute_audio"], &["mute_on_focus_loss"], &["audio_passthrough"]],
     &[&["overlay", "overlay_mode"], &["overlay_position"], &["overlay_opacity"], &["auto_reconnect"],
-        &["client_roaming", "roaming_metered"], &["network_grace_ms"], &["jumbo_frames"], &["internet_play"], &["wake_on_lan"], &["hide_connection_warnings"],
+        &["client_roaming", "roaming_metered"], &["network_grace_ms"], &["jumbo_frames"], &["wifi_keepawake"], &["internet_play"], &["wake_on_lan"], &["hide_connection_warnings"],
         &["compact_overlay_device_info"], &["floating_stream_button"], &["dual_screen"], &["second_screen_width", "second_screen_height"], &["input_only_any_host"], &["wake_relay"]],
     &[&["theme"], &["language"], &["open_on_start", "console_home"], &["quick_resume"], &["ui_sounds"], &["check_updates"], &["windowed_launcher"], &["minimize_to_tray"], &["home_card_size"], &["home_artwork"], &["duo_rail_right"],
         &["show_debug_settings"], &["ui_zoom"], &["high_contrast"], &["reduce_motion"]],
