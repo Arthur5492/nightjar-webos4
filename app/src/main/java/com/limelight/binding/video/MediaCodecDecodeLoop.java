@@ -51,6 +51,9 @@ final class MediaCodecDecodeLoop {
 
     long lastTimestampUs;
     private long lastDecoderDrops;
+    // A stall request can discard pictures until the next successful IDR submission.
+    // Keep this separate from the decoder output marker: even prefetch can ask for a retry.
+    private boolean stallGapExpected;
     private long baseTimestampUs;
     long rawInputPtr;
     private int pyroWaveFailures;
@@ -84,6 +87,7 @@ final class MediaCodecDecodeLoop {
     }
 
     void clearInputBuffersOnRecovery() {
+        stallGapExpected = false;
         nextInputBuffer = null;
         nextInputBufferIndex = -1;
         // The new codec's wait for a buffer counts from its own first miss.
@@ -91,6 +95,7 @@ final class MediaCodecDecodeLoop {
     }
 
     void resetForSetup() {
+        stallGapExpected = false;
         baseTimestampUs = 0;
         lastTimestampUs = 0;
         r.recovery.resetForSetup();
@@ -358,7 +363,7 @@ final class MediaCodecDecodeLoop {
             // After DR_NEED_IDR the depacketizer discards pictures until the requested keyframe.
             if (frameType == MoonBridge.FRAME_TYPE_IDR &&
                     ((safetyNet != null && safetyNet.takeAnsweredGap(frameNumber - r.lastFrameNumber - 1)) ||
-                            r.recovery.awaitingStallKeyframe())) {
+                            stallGapExpected)) {
                 lastDecoderDrops = decoderDrops;
                 if (handoff != null) handoff.takeKeyGap();
             } else if (handoff != null && frameType == MoonBridge.FRAME_TYPE_IDR && handoff.takeKeyGap()) {
@@ -405,8 +410,10 @@ final class MediaCodecDecodeLoop {
         }
         if (frameType == MoonBridge.FRAME_TYPE_IDR) {
             r.recovery.clearStallIdrRequest();
-        } else if (r.recovery.consumeStallIdrRequest()) {
-            return 2;
+        } else {
+            // If another P-picture got through, a later gap is no longer explained by this request.
+            stallGapExpected = r.recovery.consumeStallIdrRequest();
+            if (stallGapExpected) return 2;
         }
         return 0;
     }
@@ -544,6 +551,7 @@ final class MediaCodecDecodeLoop {
                 frameHostProcessingLatency, presentationTimeUs)) {
             return MoonBridge.DR_NEED_IDR;
         }
+        if (frameType == MoonBridge.FRAME_TYPE_IDR) stallGapExpected = false;
         KeyframeSafetyNet safetyNet = r.keyframeSafetyNet;
         if (safetyNet != null && frameType != MoonBridge.FRAME_TYPE_IDR) {
             safetyNet.onFrame(decodeUnitLength);

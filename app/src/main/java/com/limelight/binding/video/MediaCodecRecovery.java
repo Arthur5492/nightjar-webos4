@@ -1,8 +1,9 @@
 package com.limelight.binding.video;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import android.media.MediaCodec;
 import android.media.MediaCodec.CodecException;
@@ -39,13 +40,21 @@ final class MediaCodecRecovery {
     private boolean recoveryEscalated;
 
     // The 1 Hz watchdog still covers startup, sparse input and escalation to flush/reset.
-    final AtomicBoolean pendingStallIdr = new AtomicBoolean();
+    static final class StallWindow {
+        final int inputs, outputs;
+
+        StallWindow(int inputs, int outputs) {
+            this.inputs = inputs;
+            this.outputs = outputs;
+        }
+    }
+
+    final AtomicReference<StallWindow> pendingStallIdr = new AtomicReference<>();
     private int lastStallFramesIn;
     private int lastStallFramesOut;
     private int outputStallSeconds;
-    // Snapshot of the start of the stalled ticks, published by pendingStallIdr.
+    // Owned by the watchdog. The input thread consumes both counts in one snapshot.
     private int slowStartIn;
-    private int slowStartOut;
 
     // At 60 fps a stalled codec can swallow more than 120 pictures before two full
     // watchdog ticks pass (#291). Require both sustained input and elapsed time so a
@@ -53,6 +62,7 @@ final class MediaCodecRecovery {
     private static final int STALL_MIN_INPUTS = 12;
     private static final int STALL_MIN_MS = 250;
     private static final int STALL_INPUT_GAP_MS = 100;
+    private volatile int inputsAtReset;
     private int outputsAtReset;
     private int watchStartOut;
     private int watchStartIn;
@@ -74,7 +84,10 @@ final class MediaCodecRecovery {
         }
     }
 
-    private volatile StallKeyframe stallKeyframe;
+    // A late output can let a second stall start before the first repair decodes.
+    // The usual output path reads just the oldest pending boundary.
+    private final ArrayDeque<StallKeyframe> stallKeyframes = new ArrayDeque<>();
+    private volatile StallKeyframe firstStallKeyframe;
 
     private volatile MediaCodecDecoderRenderer.RendererException initialException;
     volatile long initialExceptionTimestamp;
@@ -567,17 +580,20 @@ final class MediaCodecRecovery {
     private void resetOutputWatch() {
         // The previous queue is gone, including after a reconnect with the same renderer.
         outputsAtReset = r.numFramesOut;
-        r.decoderDepthBase = r.numFramesIn - outputsAtReset;
+        inputsAtReset = r.numFramesIn;
+        r.decoderDepthBase = inputsAtReset - outputsAtReset;
         requestedAtOutput = -1;
         requestedAtMs = -1;
-        stallKeyframe = null;
+        stallKeyframes.clear();
+        firstStallKeyframe = null;
         clearStallIdrRequest();
     }
 
     // Input thread, before submitting the next P-frame. Reuse its arrival timestamp.
     boolean consumeStallIdrRequest() {
         int out = r.numFramesOut;
-        boolean slow = pendingStallIdr.get() && pendingStallIdr.getAndSet(false) && out == slowStartOut;
+        StallWindow window = pendingStallIdr.get() == null ? null : pendingStallIdr.getAndSet(null);
+        boolean slow = window != null && window.outputs == out && window.inputs >= inputsAtReset;
         long nowMs = r.lastVideoFrameTimeMs;
         if (watchStartMs < 0 || out != watchStartOut || nowMs - previousInputMs > STALL_INPUT_GAP_MS) {
             watchStartOut = out;
@@ -588,6 +604,12 @@ final class MediaCodecRecovery {
         long elapsedMs = nowMs - watchStartMs;
         if (!slow && (out == outputsAtReset || elapsedMs < STALL_MIN_MS ||
                 r.numFramesIn - watchStartIn < STALL_MIN_INPUTS)) return false;
+        // A slow display can hold up the drain thread after the codec has returned
+        // a picture. Leave the existing slow watchdog in charge of a stuck renderer.
+        if (!slow && r.asyncMode.hasPendingDecodedOutput()) {
+            watchStartMs = -1;
+            return false;
+        }
         // Request only once until output resumes, even when the 1 Hz check fires too.
         if (out == requestedAtOutput || r.stopping || r.videoDecoder == null || r.hangResetPending ||
                 (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0 ||
@@ -596,7 +618,7 @@ final class MediaCodecRecovery {
 
         requestedAtOutput = out;
         requestedAtMs = nowMs;
-        int accepted = r.numFramesIn - (slow ? slowStartIn : watchStartIn);
+        int accepted = r.numFramesIn - (slow ? window.inputs : watchStartIn);
         String interval = slow ? STALL_IDR_SECONDS + " watchdog ticks" : elapsedMs + " ms";
         LimeLog.warning(r.telemetry.decoderName() + " accepted " + accepted + " frames with 0 outputs over " +
                 interval + ", requesting IDR at frame " + r.lastFrameNumber);
@@ -605,8 +627,8 @@ final class MediaCodecRecovery {
 
     void clearStallIdrRequest() {
         watchStartMs = -1;
-        if (pendingStallIdr.get()) {
-            pendingStallIdr.set(false);
+        if (pendingStallIdr.get() != null) {
+            pendingStallIdr.set(null);
         }
     }
 
@@ -615,64 +637,88 @@ final class MediaCodecRecovery {
     }
 
     void submittingKeyframe(long ptsUs, int frameNumber) {
-        // The decoder may have returned a few older pictures while the keyframe was in flight.
-        if (awaitingStallKeyframe()) {
-            stallKeyframe = new StallKeyframe(ptsUs, requestedAtMs, frameNumber, r.numFramesIn);
+        if (!awaitingStallKeyframe()) return;
+        synchronized (this) {
+            // Keep at most the history covered by the latency tracker.
+            if (stallKeyframes.size() == FrameLatencyStats.MAX_PENDING) stallKeyframes.removeFirst();
+            stallKeyframes.addLast(new StallKeyframe(ptsUs, requestedAtMs, frameNumber, r.numFramesIn));
+            firstStallKeyframe = stallKeyframes.getFirst();
             requestedAtMs = -1;
         }
     }
 
-    void inputRejected(long ptsUs) {
-        StallKeyframe key = stallKeyframe;
-        if (key != null && key.ptsUs == ptsUs) {
-            stallKeyframe = null;
-            requestedAtMs = key.requestMs;
-        }
+    synchronized void inputRejected(long ptsUs) {
+        StallKeyframe key = stallKeyframes.peekLast();
+        if (key == null || key.ptsUs != ptsUs) return;
+        stallKeyframes.removeLast();
+        firstStallKeyframe = stallKeyframes.peekFirst();
+        requestedAtMs = key.requestMs;
     }
 
-    // Called immediately before counting this output. Only a matching decoded keyframe
-    // proves that older inputs are gone. Preserve any pictures submitted behind it.
+    private synchronized StallKeyframe takeRecoveryThrough(long ptsUs) {
+        StallKeyframe key = null;
+        while (!stallKeyframes.isEmpty() && stallKeyframes.getFirst().ptsUs <= ptsUs) {
+            key = stallKeyframes.removeFirst();
+        }
+        firstStallKeyframe = stallKeyframes.peekFirst();
+        return key;
+    }
+
+    // Before counting this output. A codec can silently swallow even the requested IDR.
+    // Accept a later timestamp only if it matches an actual queued picture. Ignore stale
+    // callbacks and timestamps the codec invented, and keep everything behind the output.
     void noteOutput(long ptsUs) {
-        StallKeyframe key = stallKeyframe;
-        if (key == null || key.ptsUs != ptsUs) return;
-        stallKeyframe = null;
+        StallKeyframe first = firstStallKeyframe;
+        if (first == null || ptsUs < first.ptsUs) return;
+        int missing = r.frameLatencyStats.discardStalledInputsBefore(ptsUs);
+        if (missing < 0 && ptsUs != first.ptsUs) return;
+        StallKeyframe key = takeRecoveryThrough(ptsUs);
+        if (key == null) return;
+        // The count taken at submission also covers inputs aged out of the latency history.
         int skipped = Math.max(0, key.inputsBefore - r.numFramesOut - r.decoderDepthBase);
+        if (ptsUs != key.ptsUs) skipped = Math.max(skipped, missing);
         r.decoderDepthBase += skipped;
-        if (skipped > 0) r.frameLatencyStats.discardStalledInputsBefore(ptsUs);
-        LimeLog.info("Decoder returned the recovery IDR at frame " + key.frameNumber + " after " +
+        String recovery = ptsUs == key.ptsUs ? "returned the recovery IDR at frame " :
+                "resumed on a later picture after the recovery IDR at frame ";
+        LimeLog.info("Decoder " + recovery + key.frameNumber + " after " +
                 (SystemClock.uptimeMillis() - key.requestMs) + " ms, " + skipped + " older inputs without output");
     }
 
     void onOutputProgressTick() {
         if (r.stopping || (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0 || r.videoDecoder == null) {
             outputStallSeconds = 0;
-            pendingStallIdr.set(false);
+            pendingStallIdr.set(null);
             lastStallFramesIn = r.numFramesIn;
             lastStallFramesOut = r.numFramesOut;
             return;
         }
+        int resetIn = inputsAtReset;
         int framesIn = r.numFramesIn;
         int framesOut = r.numFramesOut;
-        int deltaIn = framesIn - lastStallFramesIn;
+        int deltaIn = framesIn - Math.max(lastStallFramesIn, resetIn);
         int deltaOut = framesOut - lastStallFramesOut;
         lastStallFramesIn = framesIn;
         lastStallFramesOut = framesOut;
 
         if (deltaOut > 0 || deltaIn <= 0) {
             outputStallSeconds = 0;
-            pendingStallIdr.set(false);
+            pendingStallIdr.set(null);
             return;
         }
         if (r.codecRecoveryType.get() != MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE || r.hangResetPending) {
             return;
         }
+        // A clean flush starts a new observation. A watchdog flush at tick four
+        // must still reach the reset deadline if the new queue stays silent.
+        if (outputStallSeconds < STALL_FLUSH_SECONDS && slowStartIn < resetIn) {
+            outputStallSeconds = 0;
+        }
         if (outputStallSeconds == 0) {
             slowStartIn = framesIn - deltaIn;
-            slowStartOut = framesOut;
         }
         outputStallSeconds++;
         if (outputStallSeconds == STALL_IDR_SECONDS) {
-            pendingStallIdr.set(true);
+            pendingStallIdr.set(new StallWindow(slowStartIn, framesOut));
         } else if (outputStallSeconds == STALL_FLUSH_SECONDS) {
             LimeLog.warning(r.telemetry.decoderName() + " produced 0 outputs over " +
                     outputStallSeconds + " s; flushing decoder");
@@ -684,7 +730,7 @@ final class MediaCodecRecovery {
             }
         } else if (outputStallSeconds >= STALL_RESET_SECONDS) {
             outputStallSeconds = 0;
-            pendingStallIdr.set(false);
+            pendingStallIdr.set(null);
             int stallMs = STALL_RESET_SECONDS * 1000;
             if (!resetHungDecoder(stallMs, true)) {
                 r.telemetry.failDecoder(r.telemetry.decoderName() + " produced no output for " + stallMs + " ms" +

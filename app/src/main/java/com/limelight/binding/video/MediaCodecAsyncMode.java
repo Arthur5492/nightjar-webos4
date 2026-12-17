@@ -282,6 +282,17 @@ final class MediaCodecAsyncMode {
         }
     }
 
+    /** Only checked on suspected stalls. A picture may be waiting behind a format change. */
+    boolean hasPendingDecodedOutput() {
+        if (!active) return false;
+        synchronized (pendingOutputs) {
+            for (PendingOutput item : pendingOutputs) {
+                if (item.format == null) return true;
+            }
+            return false;
+        }
+    }
+
     /** Starts ADPF performance hints on the dedicated output drain thread when the stream begins. */
     void startPerformanceHints() {
         if (!active) {

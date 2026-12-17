@@ -756,14 +756,21 @@ class FrameLatencyStats {
         }
     }
 
-    /** The recovery IDR decoded. Keep older outputs still waiting for the display or a callback. */
-    synchronized void discardStalledInputsBefore(long ptsUs) {
+    /** Count older inputs with no output. A timestamp absent from the queue proves nothing. */
+    synchronized int discardStalledInputsBefore(long ptsUs) {
+        Frame resumed = pending.get(ptsUs);
+        if (resumed == null || resumed.outputNs != 0) return -1;
+        int missing = 0;
         Frame frame = pending.oldest;
-        while (frame != null && frame.ptsUs < ptsUs) {
+        while (frame != resumed) {
             Frame next = frame.newer;
-            if (frame.outputNs == 0) finish(frame, "decoder_stall");
+            if (frame.outputNs == 0) {
+                finish(frame, "decoder_stall");
+                missing++;
+            }
             frame = next;
         }
+        return missing;
     }
 
     synchronized void discardPending(String reason) {

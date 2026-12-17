@@ -37,6 +37,8 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -53,6 +55,8 @@ public class MediaCodecFailedSubmitTest {
         // Frames taken, without parameter-set buffers.
         static int queued;
         static boolean refuseNext;
+        static boolean refuseNextPrefetch;
+        static boolean failDequeue;
         static boolean outputInline;
         static MediaCodecDecoderRenderer renderer;
         // numFramesIn as each frame reached queueInputBuffer.
@@ -61,6 +65,10 @@ public class MediaCodecFailedSubmitTest {
         @Implementation public void configure(MediaFormat format, Surface surface, MediaCrypto crypto, int flags) {}
         @Implementation public void start() {}
         @Implementation public int dequeueInputBuffer(long timeoutUs) {
+            if (failDequeue) {
+                failDequeue = false;
+                throw busy();
+            }
             return 0;
         }
         @Implementation public ByteBuffer getInputBuffer(int index) {
@@ -74,6 +82,13 @@ public class MediaCodecFailedSubmitTest {
         @Implementation public MediaCodecInfo getCodecInfo() {
             return null;
         }
+        private static MediaCodec.CodecException busy() {
+            int transientAction = ReflectionHelpers.getStaticField(MediaCodec.CodecException.class, "ACTION_TRANSIENT");
+            return ReflectionHelpers.callConstructor(MediaCodec.CodecException.class,
+                    ClassParameter.from(int.class, 0), ClassParameter.from(int.class, transientAction),
+                    ClassParameter.from(String.class, "busy"));
+        }
+
         @Implementation public void queueInputBuffer(int index, int offset, int size, long timeUs, int flags) {
             // An IDR's parameter sets go first in their own buffer; only frames count here.
             if ((flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) return;
@@ -82,12 +97,13 @@ public class MediaCodecFailedSubmitTest {
                 refuseNext = false;
                 // ACTION_TRANSIENT: the renderer keeps the buffer and asks for an IDR, no recovery
                 // (a recovery would wait for a renderer thread this test has not started).
-                int transientAction = ReflectionHelpers.getStaticField(MediaCodec.CodecException.class, "ACTION_TRANSIENT");
-                throw ReflectionHelpers.callConstructor(MediaCodec.CodecException.class,
-                        ClassParameter.from(int.class, 0), ClassParameter.from(int.class, transientAction),
-                        ClassParameter.from(String.class, "busy"));
+                throw busy();
             }
             queued++;
+            if (refuseNextPrefetch) {
+                refuseNextPrefetch = false;
+                failDequeue = true;
+            }
             if (outputInline) output(timeUs);
         }
     }
@@ -103,6 +119,8 @@ public class MediaCodecFailedSubmitTest {
         ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
         RefusingCodec.queued = 0;
         RefusingCodec.refuseNext = false;
+        RefusingCodec.refuseNextPrefetch = false;
+        RefusingCodec.failDequeue = false;
         RefusingCodec.outputInline = false;
         RefusingCodec.renderer = null;
         RefusingCodec.countedAtQueue.clear();
@@ -214,6 +232,175 @@ public class MediaCodecFailedSubmitTest {
     }
 
     @Test
+    public void aLaterDecodedKeyframeAccountsForAnAcceptedButNeverReturnedRepair() throws Exception {
+        playUntilStalled();
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        // The first recovery IDR and two dependent P-pictures never leave the codec.
+        assertEquals(MoonBridge.DR_OK, nextPicture());
+        assertEquals(MoonBridge.DR_OK, nextPicture());
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        long laterRepair = renderer.decodeLoop.lastTimestampUs;
+        assertEquals(MoonBridge.DR_OK, nextPicture());
+        output(laterRepair);
+        assertEquals("only the picture after the decoded IDR is still queued", 1, depth());
+        assertEquals(18, renderer.decoderDepthBase);
+        StringWriter csv = new StringWriter();
+        renderer.frameLatencyStats.writeCsv(csv);
+        assertEquals(18, csv.toString().split(",decoder_stall,", -1).length - 1);
+    }
+
+    @Test
+    public void aLateFirstRepairStillCountsWhenAnotherKeyframeHasBeenQueued() {
+        playUntilStalled();
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        long first = renderer.decodeLoop.lastTimestampUs;
+        assertEquals(MoonBridge.DR_OK, nextPicture());
+        long dependent = renderer.decodeLoop.lastTimestampUs;
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        long second = renderer.decodeLoop.lastTimestampUs;
+        output(first);
+        assertEquals(2, depth());
+        assertEquals(15, renderer.decoderDepthBase);
+        output(dependent);
+        output(second);
+        assertEquals(0, depth());
+        assertEquals(15, renderer.decoderDepthBase);
+    }
+
+    @Test
+    public void aRefusedSecondKeyframeDoesNotEraseTheFirstOrRearmTheRequest() {
+        playUntilStalled();
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        long first = renderer.decodeLoop.lastTimestampUs;
+        RefusingCodec.refuseNext = true;
+        assertEquals(MoonBridge.DR_NEED_IDR, submit(MoonBridge.FRAME_TYPE_IDR));
+        assertFalse(renderer.recovery.awaitingStallKeyframe());
+        output(first);
+        assertEquals(0, depth());
+        assertEquals(15, renderer.decoderDepthBase);
+    }
+
+    @Test
+    public void firstKnownOutputAfterAMissingRepairClearsOnlyEarlierInputs() throws Exception {
+        playUntilStalled();
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        assertEquals(MoonBridge.DR_OK, nextPicture());
+        long resumed = renderer.decodeLoop.lastTimestampUs;
+        assertEquals(MoonBridge.DR_OK, nextPicture());
+        renderer.recovery.noteOutput(resumed + 1);
+        assertEquals("unrecognised timestamps cannot discard inputs", 0, renderer.decoderDepthBase);
+        output(resumed);
+        assertEquals(16, renderer.decoderDepthBase);
+        assertEquals(1, depth());
+        output(renderer.decodeLoop.lastTimestampUs);
+        assertEquals(0, depth());
+        StringWriter csv = new StringWriter();
+        renderer.frameLatencyStats.writeCsv(csv);
+        assertEquals(16, csv.toString().split(",decoder_stall,", -1).length - 1);
+    }
+
+    @Test
+    public void aLateRepairCannotCancelANewerStallRequest() {
+        playUntilStalled();
+        long olderPicture = renderer.decodeLoop.lastTimestampUs;
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        long first = renderer.decodeLoop.lastTimestampUs;
+        output(olderPicture);
+        for (int i = 0; i < 15; i++) assertEquals(MoonBridge.DR_OK, nextPicture());
+        assertEquals(MoonBridge.DR_NEED_IDR, nextPicture());
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        long second = renderer.decodeLoop.lastTimestampUs;
+        output(first);
+        assertEquals(14, renderer.decoderDepthBase);
+        assertEquals(16, depth());
+        output(second);
+        assertEquals(29, renderer.decoderDepthBase);
+        assertEquals(0, depth());
+    }
+
+    @Test
+    public void slowWatchdogRecoversAtStartupAfterHevcParameterSetsAndPicture() {
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        renderer.recovery.onOutputProgressTick();
+        assertEquals(MoonBridge.DR_OK, nextPicture());
+        renderer.recovery.onOutputProgressTick();
+        assertEquals(MoonBridge.DR_NEED_IDR, nextPicture());
+        frame += 3;
+        for (int type : new int[]{MoonBridge.BUFFER_TYPE_VPS, MoonBridge.BUFFER_TYPE_SPS, MoonBridge.BUFFER_TYPE_PPS}) {
+            assertEquals(MoonBridge.DR_OK, renderer.submitDecodeUnit(new byte[8], 8, type, frame + 1,
+                    MoonBridge.FRAME_TYPE_IDR, (char) 0, 1000, 1000, 1_000_000, 1000));
+            assertTrue(renderer.recovery.awaitingStallKeyframe());
+            assertEquals(2, depth());
+        }
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        output(renderer.decodeLoop.lastTimestampUs);
+        assertEquals(0, renderer.activeWindowVideoStats.framesLost);
+        assertEquals(2, renderer.decoderDepthBase);
+        assertEquals(0, depth());
+    }
+
+    @Test
+    public void failedPrefetchAfterAcceptedRepairDoesNotTurnItsRetryGapIntoNetworkLoss() {
+        playUntilStalled();
+        RefusingCodec.refuseNextPrefetch = true;
+        assertEquals(MoonBridge.DR_NEED_IDR, submit(MoonBridge.FRAME_TYPE_IDR));
+        assertEquals(16, depth());
+        frame += 2;
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        output(renderer.decodeLoop.lastTimestampUs);
+        assertEquals(0, depth());
+        assertEquals(0, renderer.activeWindowVideoStats.framesLost);
+        frame += 3;
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        assertEquals("a later gap still counts", 3, renderer.activeWindowVideoStats.framesLost);
+    }
+
+    @Test
+    public void continuedInputAfterTheRequestDoesNotHideAnUnrelatedGap() {
+        playUntilStalled();
+        assertEquals(MoonBridge.DR_OK, nextPicture());
+        frame += 3;
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        assertEquals(3, renderer.activeWindowVideoStats.framesLost);
+    }
+
+    @Test
+    public void aStallOnTheSubmitWorkerRequestsOneRepairAndLeavesNoLossGap() throws Exception {
+        assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+        output(renderer.decodeLoop.lastTimestampUs);
+        for (int i = 0; i < 15; i++) assertEquals(MoonBridge.DR_OK, nextPicture());
+        renderer.enableSubmitHandoff();
+        SubmitHandoff<MediaCodecDecodeLoop.HandedUnit> handoff = renderer.submitHandoff;
+        try {
+            ShadowSystemClock.advanceBy(Duration.ofMillis(17));
+            frame++;
+            assertEquals(MoonBridge.DR_OK, renderer.decodeLoop.enqueueForHandoff(handoff,
+                    new byte[64], 64, MoonBridge.BUFFER_TYPE_PICDATA, frame, MoonBridge.FRAME_TYPE_PFRAME,
+                    (char) 0, frame * 16_000L, frame * 16_000L, frame * 16_000_000L, frame * 16_000L, 1, false));
+            awaitWorker(handoff);
+            assertTrue(handoff.takeKeyGapPeek());
+            assertEquals(MoonBridge.DR_NEED_IDR, nextPicture());
+            assertEquals(MoonBridge.DR_OK, nextPicture());
+            frame += 2;
+            assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
+            awaitWorker(handoff);
+            output(renderer.decodeLoop.lastTimestampUs);
+            assertFalse(handoff.takeKeyGapPeek());
+            assertEquals(0, renderer.activeWindowVideoStats.framesLost);
+            assertEquals(15, renderer.decoderDepthBase);
+            assertEquals(0, depth());
+        } finally {
+            assertTrue(handoff.close(5000));
+        }
+    }
+
+    private static void awaitWorker(SubmitHandoff<?> handoff) throws InterruptedException {
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        while (handoff.busy() && System.nanoTime() < deadline) Thread.sleep(1);
+        assertFalse(handoff.busy());
+    }
+
+    @Test
     public void neitherABurstNorAFewSlowFramesAloneAreEnough() {
         assertEquals(MoonBridge.DR_OK, submit(MoonBridge.FRAME_TYPE_IDR));
         output(renderer.decodeLoop.lastTimestampUs);
@@ -234,7 +421,7 @@ public class MediaCodecFailedSubmitTest {
         renderer.recovery.onOutputProgressTick();
         assertEquals(MoonBridge.DR_OK, nextPicture());
         renderer.recovery.onOutputProgressTick();
-        assertTrue(renderer.recovery.pendingStallIdr.get());
+        assertNotNull(renderer.recovery.pendingStallIdr.get());
         output(renderer.decodeLoop.lastTimestampUs);
         assertEquals(MoonBridge.DR_OK, nextPicture());
     }
