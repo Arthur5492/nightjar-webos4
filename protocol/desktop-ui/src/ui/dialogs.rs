@@ -138,10 +138,10 @@ pub fn host_options(host: &Host) -> Vec<HostOption> {
     if host.pair_another_option().is_some() {
         options.push(HostOption::PairAnother);
     }
-    if files::offers_files(host) {
+    if crate::device::HAS_FILES && files::offers_files(host) {
         options.push(HostOption::Files);
     }
-    if offers_mic_only(host) {
+    if crate::device::HAS_MICROPHONE && offers_mic_only(host) {
         options.push(HostOption::MicOnly);
     }
     options.push(HostOption::Settings);
@@ -282,7 +282,9 @@ impl Launcher {
             keys_on_screen: self.wants_text_pad(),
         };
         let mut dialog = std::mem::replace(&mut self.dialog, Dialog::None);
-        if !matches!(dialog, Dialog::ConnectFailed { .. }) {
+        if matches!(dialog, Dialog::ColorLut) {
+            self.draw_color_lut_dialog(ctx, commands, &mut flow);
+        } else if !matches!(dialog, Dialog::ConnectFailed { .. }) {
             let _ = self.draw_host_dialog(ctx, view, commands, &mut dialog, &mut flow)
                 || self.draw_pair_dialog(ctx, view, commands, &mut dialog, &mut flow)
                 || self.draw_session_dialog(ctx, view, commands, &mut dialog, &mut flow);

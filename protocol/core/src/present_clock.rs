@@ -362,25 +362,55 @@ impl PresentClock {
         self.schedule_frame(rtp, ready_us, true).0
     }
 
-    /// [`schedule`](Self::schedule) given the frames waiting in the decode queue behind this one:
-    /// [`schedule_behind`](Self::schedule_behind) once the queue stayed non-empty for
-    /// [`BEHIND_AFTER_FRAMES`] frames in a row, so a network burst keeps normal scheduling.
-    pub fn schedule_queued(&mut self, rtp: u32, ready_us: u64, queued: usize) -> Schedule {
-        if self.decoder_behind(queued) {
+    /// Records one observation of the compressed decode queue's length (once per drained render
+    /// batch, rather than once per picture in a batch drained after a render stall) and returns
+    /// whether the decoder is currently classified as behind.
+    pub fn observe_decode_queue(&mut self, queued: usize) -> bool {
+        self.decoder_behind(queued)
+    }
+
+    /// Whether the decoder has remained behind for at least [`BEHIND_AFTER_FRAMES`] observations.
+    pub fn is_decoder_behind(&self) -> bool {
+        self.queued_streak >= BEHIND_AFTER_FRAMES
+    }
+
+    /// Schedules a frame using an already-observed `behind` verdict (from [`Self::observe_decode_queue`]).
+    pub fn schedule_with_behind(&mut self, rtp: u32, ready_us: u64, behind: bool) -> Schedule {
+        if behind {
             self.schedule_behind(rtp, ready_us)
         } else {
             self.schedule(rtp, ready_us)
         }
     }
 
-    /// [`schedule_on_grid`](Self::schedule_on_grid) given the decode queue, as
-    /// [`schedule_queued`](Self::schedule_queued).
-    pub fn schedule_on_grid_queued(&mut self, rtp: u32, ready_us: u64, grid: Grid, queued: usize) -> GridSchedule {
-        if self.decoder_behind(queued) {
+    /// Schedules a frame onto `grid` using an already-observed `behind` verdict.
+    pub fn schedule_on_grid_with_behind(
+        &mut self,
+        rtp: u32,
+        ready_us: u64,
+        grid: Grid,
+        behind: bool,
+    ) -> GridSchedule {
+        if behind {
             self.schedule_on_grid_behind(rtp, ready_us, grid)
         } else {
             self.schedule_on_grid(rtp, ready_us, grid)
         }
+    }
+
+    /// [`schedule`](Self::schedule) given the frames waiting in the decode queue behind this one:
+    /// [`schedule_behind`](Self::schedule_behind) once the queue stayed non-empty for
+    /// [`BEHIND_AFTER_FRAMES`] frames in a row, so a network burst keeps normal scheduling.
+    pub fn schedule_queued(&mut self, rtp: u32, ready_us: u64, queued: usize) -> Schedule {
+        let behind = self.decoder_behind(queued);
+        self.schedule_with_behind(rtp, ready_us, behind)
+    }
+
+    /// [`schedule_on_grid`](Self::schedule_on_grid) given the decode queue, as
+    /// [`schedule_queued`](Self::schedule_queued).
+    pub fn schedule_on_grid_queued(&mut self, rtp: u32, ready_us: u64, grid: Grid, queued: usize) -> GridSchedule {
+        let behind = self.decoder_behind(queued);
+        self.schedule_on_grid_with_behind(rtp, ready_us, grid, behind)
     }
 
     /// Notes the decode queue's length at a frame: the decoder is behind once it stayed non-empty

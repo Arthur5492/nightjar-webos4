@@ -116,6 +116,22 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_flushPhaseLoc
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_resetPhaseLock(
+    _: JNIEnv,
+    _: JClass,
+) {
+    engine::reset_phase_lock();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_releasePhaseLock(
+    _: JNIEnv,
+    _: JClass,
+) {
+    engine::release_phase_lock();
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_getPhaseLockLeadUs(
     _: JNIEnv,
     _: JClass,

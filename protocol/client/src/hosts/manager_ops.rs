@@ -38,7 +38,7 @@ pub(super) struct PollCommitOutcome {
 }
 
 impl HostManager {
-    fn get_tuple(&self, uuid: &str) -> Option<Arc<Mutex<ManagedTuple>>> {
+    pub(super) fn get_tuple(&self, uuid: &str) -> Option<Arc<Mutex<ManagedTuple>>> {
         self.inner
             .tuples
             .lock()
@@ -317,9 +317,7 @@ impl HostManager {
                 let mut t = arc.lock().unwrap_or_else(|e| e.into_inner());
                 t.removal_tombstone = true;
                 t.poll_state.removed = true;
-                let (lock, cvar) = &*t.stop_signal;
-                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                cvar.notify_all();
+                t.poll_signal.stop();
                 (t.poll_thread.take(), t.active_cancel.take())
             };
             if let Some(c) = cancel {

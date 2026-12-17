@@ -9,7 +9,7 @@
 use crate::{
     Millis,
     dht::{self, Id, Item, Lookup, Message, Newest, Tid},
-    stun,
+    stun, udp,
 };
 use std::{
     collections::HashMap,
@@ -44,6 +44,9 @@ const KEPT_NODES: usize = 64;
 const BOOTSTRAP_KEPT: Millis = 30 * 60_000;
 /// A resolution that found nothing (no DNS yet, or the name is gone) is tried again after this.
 const BOOTSTRAP_RETRY: Millis = 10_000;
+/// How long the receive thread waits in `poll`/`WSAPoll` before refreshing the handler and
+/// checking for stop: the same 250 ms wake the old socket read timeout provided.
+const NODE_POLL_TIMEOUT: Duration = Duration::from_millis(250);
 /// The receive buffer asked for the node's own internet play socket (STUN, DHT and the
 /// tunnel's datagrams share it). The OS may grant less; smaller sizes are tried down to
 /// [`RECEIVE_BUFFER_MIN`], as Nightjar's session sockets do.
@@ -217,9 +220,11 @@ impl NodeProbe {
 
 struct Shared {
     socket: UdpSocket,
-    /// True when `socket` is an unspecified IPv6 socket with `IPV6_V6ONLY=false`; Windows and
-    /// BSD/macOS require IPv4 destinations to be passed as IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
-    /// on dual-stack sockets.
+    /// The bound socket's family after any IPv4 fallback: an IPv6 socket takes an IPv4
+    /// destination only in its mapped form (`::ffff:a.b.c.d`, see [`outgoing`]).
+    ipv6: bool,
+    /// True when `socket` is an unspecified IPv6 socket with `IPV6_V6ONLY=false`: its name
+    /// resolution offers both families.
     dual_stack: bool,
     clock: Instant,
     stop: AtomicBool,
@@ -231,9 +236,14 @@ struct Shared {
     handler_version: AtomicU64,
     /// The bootstrap names' addresses and when they were resolved ([`Node::seeds`]).
     resolved: Mutex<Option<(Millis, Vec<SocketAddr>)>>,
+    /// Outgoing datagrams dropped because the nonblocking send hit a full queue.
+    congestion_drops: AtomicU64,
     /// How many times the bootstrap names were resolved.
     #[cfg(test)]
     resolutions: AtomicU64,
+    /// How many poll waits the receive thread went through, for idle-spin tests.
+    #[cfg(test)]
+    receive_polls: AtomicU64,
 }
 
 type DhtAnswer = (Tid, SocketAddr, Message);
@@ -268,15 +278,17 @@ impl Node {
                 }
             }
         };
-        socket.set_read_timeout(Some(Duration::from_millis(250)))?;
-        let dual_stack = socket
-            .local_addr()
-            .is_ok_and(|local| local.is_ipv6() && local.ip().is_unspecified())
+        socket.set_nonblocking(true)?;
+        let local = socket.local_addr()?;
+        let ipv6 = local.is_ipv6();
+        let dual_stack = ipv6
+            && local.ip().is_unspecified()
             && socket2::SockRef::from(&socket)
                 .only_v6()
                 .is_ok_and(|only| !only);
         let shared = Arc::new(Shared {
             socket,
+            ipv6,
             dual_stack,
             clock: Instant::now(),
             stop: AtomicBool::new(false),
@@ -285,8 +297,11 @@ impl Node {
             state: Mutex::new(State::default()),
             handler_version: AtomicU64::new(0),
             resolved: Mutex::new(None),
+            congestion_drops: AtomicU64::new(0),
             #[cfg(test)]
             resolutions: AtomicU64::new(0),
+            #[cfg(test)]
+            receive_polls: AtomicU64::new(0),
         });
         let receiver = shared.clone();
         thread::Builder::new()
@@ -309,20 +324,45 @@ impl Node {
         let _ = self.try_send(to, datagram);
     }
 
+    /// Outgoing datagrams dropped because the nonblocking socket reported congestion
+    /// (`WouldBlock`/`ENOBUFS`) instead of stalling the caller.
+    pub fn congestion_drops(&self) -> u64 {
+        self.shared.congestion_drops.load(Ordering::Relaxed)
+    }
+
+    /// Maps IPv4 destinations to IPv4-mapped IPv6 on an IPv6 socket ([`outgoing`]).
+    fn map_destination(&self, to: SocketAddr) -> SocketAddr {
+        outgoing(self.shared.ipv6, to)
+    }
+
+    fn note_send_error(&self, error: &io::Error) {
+        if udp::is_congestion_send_error(error) {
+            self.shared.congestion_drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn try_send(&self, to: SocketAddr, datagram: &[u8]) -> io::Result<usize> {
-        let to = if self.shared.dual_stack
-            && let SocketAddr::V4(v4) = to
-        {
-            SocketAddr::V6(SocketAddrV6::new(
-                v4.ip().to_ipv6_mapped(),
-                v4.port(),
-                0,
-                0,
-            ))
-        } else {
-            to
-        };
-        self.shared.socket.send_to(datagram, to)
+        let to = self.map_destination(to);
+        let result = self.shared.socket.send_to(datagram, to);
+        if let Err(error) = &result {
+            self.note_send_error(error);
+        }
+        result
+    }
+
+    /// Sends already-sealed datagrams nonblocking, batching with `sendmmsg` where available.
+    /// Congestion drops never wait for room or retry already-sent datagrams.
+    pub(crate) fn send_batch(&self, to: SocketAddr, datagrams: &[&[u8]]) {
+        if datagrams.is_empty() {
+            return;
+        }
+        let to = self.map_destination(to);
+        let stats = udp::send_batch(&self.shared.socket, to, datagrams);
+        if stats.congestion_dropped > 0 {
+            self.shared
+                .congestion_drops
+                .fetch_add(stats.congestion_dropped as u64, Ordering::Relaxed);
+        }
     }
 
     pub fn set_handler(&self, handler: Handler) {
@@ -364,20 +404,36 @@ impl Node {
     fn resolve(&self, entry: &str) -> Vec<SocketAddr> {
         // A dual-stack socket is bound at the unspecified IPv6 address with `IPV6_V6ONLY=0`:
         // it resolves both families (two per family, so one dead address never hides the other).
-        // Any other socket resolves only its own family, as before.
+        // Any other socket resolves only its own family, as before; an IPv4-mapped IPv6 bind
+        // resolves as IPv4.
         let dual = self.shared.dual_stack;
-        let v4 = self.local_addr().map_or(true, |local| local.is_ipv4());
+        let v4 = self
+            .local_addr()
+            .map_or(true, |local| unmap_ipv4(local).is_ipv4());
         entry
             .to_socket_addrs()
             .map(|addresses| {
+                // Canonicalize IPv4-mapped IPv6 addresses before filtering and caching so mapped
+                // literals resolve on mapped binds and replies unmapped on receipt always match
+                // cached DHT peer addresses.
+                let mut normalized = Vec::new();
+                for address in addresses.map(unmap_ipv4) {
+                    if !normalized.contains(&address) {
+                        normalized.push(address);
+                    }
+                }
                 if dual {
-                    let all: Vec<SocketAddr> = addresses.collect();
-                    let mut out: Vec<SocketAddr> =
-                        all.iter().filter(|a| a.is_ipv4()).take(2).copied().collect();
-                    out.extend(all.iter().filter(|a| a.is_ipv6()).take(2).copied());
+                    let mut out: Vec<SocketAddr> = normalized
+                        .iter()
+                        .filter(|a| a.is_ipv4())
+                        .take(2)
+                        .copied()
+                        .collect();
+                    out.extend(normalized.iter().filter(|a| a.is_ipv6()).take(2).copied());
                     out
                 } else {
-                    addresses
+                    normalized
+                        .into_iter()
                         .filter(|address| address.is_ipv4() == v4)
                         .take(2)
                         .collect()
@@ -777,7 +833,7 @@ fn is_unreachable_send_error(error: &io::Error) -> bool {
         101, // ENETUNREACH
         113, // EHOSTUNREACH
     ];
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     const UNREACHABLE_OS_ERRORS: &[i32] = &[
         22, // EINVAL
         47, // EAFNOSUPPORT
@@ -791,7 +847,8 @@ fn is_unreachable_send_error(error: &io::Error) -> bool {
         target_os = "linux",
         target_os = "android",
         target_os = "macos",
-        target_os = "ios"
+        target_os = "ios",
+        target_os = "tvos"
     )))]
     const UNREACHABLE_OS_ERRORS: &[i32] = &[];
 
@@ -839,7 +896,7 @@ pub(crate) fn is_transient_recv_error(error: &io::Error) -> bool {
         112, // EHOSTDOWN
         113, // EHOSTUNREACH
     ];
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     const TRANSIENT_OS_ERRORS: &[i32] = &[
         40, // EMSGSIZE
         51, // ENETUNREACH
@@ -853,7 +910,8 @@ pub(crate) fn is_transient_recv_error(error: &io::Error) -> bool {
         target_os = "linux",
         target_os = "android",
         target_os = "macos",
-        target_os = "ios"
+        target_os = "ios",
+        target_os = "tvos"
     )))]
     const TRANSIENT_OS_ERRORS: &[i32] = &[];
 
@@ -896,7 +954,22 @@ pub(crate) fn recv_error_backoff(
     Some(PERSISTENT_ERROR_BACKOFF)
 }
 
-fn unmap_ipv4(address: SocketAddr) -> SocketAddr {
+/// Where `send_to` sends a datagram for `to`. An IPv6 socket takes an IPv4 destination only
+/// in its mapped form (`::ffff:a.b.c.d`): macOS refuses a plain one with EINVAL and Windows
+/// with WSAEFAULT, so an IPv6 node would send IPv4 nothing at all.
+fn outgoing(socket_ipv6: bool, to: SocketAddr) -> SocketAddr {
+    match to {
+        SocketAddr::V4(v4) if socket_ipv6 => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
+        _ => to,
+    }
+}
+
+/// A sender as the DHT, STUN and the punched paths compare it: an IPv4 peer reached through an
+/// IPv6 socket arrives as `::ffff:a.b.c.d` and is named by its IPv4 address. Native IPv6
+/// addresses keep their scope ids.
+pub(crate) fn unmap_ipv4(address: SocketAddr) -> SocketAddr {
     match address {
         SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
             Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
@@ -909,12 +982,12 @@ fn unmap_ipv4(address: SocketAddr) -> SocketAddr {
 fn receive(shared: Arc<Shared>) {
     #[cfg(windows)]
     raise_thread_priority();
-    let mut buffer = vec![0u8; UDP_BUFFER_SIZE];
+    let mut batch = udp::RecvBatch::new(udp::RECV_BATCH, UDP_BUFFER_SIZE);
     let mut handler: Option<Arc<Handler>> = None;
     let mut version = 0;
     let mut consecutive_errors: u32 = 0;
-    // Checked after every receive, timeouts included: a replaced handler (and the path it
-    // holds) goes within a read timeout, and one set during a wait takes what ended it.
+    // Checked after every poll wake, timeouts included: a replaced handler (and the path it
+    // holds) goes within the 250 ms wake, and one set during a wait takes what ended it.
     let mut refresh = |handler: &mut Option<Arc<Handler>>| {
         let current = shared.handler_version.load(Ordering::Acquire);
         if current != version {
@@ -923,50 +996,77 @@ fn receive(shared: Arc<Shared>) {
         }
     };
     while !shared.stop.load(Ordering::Acquire) {
-        let received = shared.socket.recv_from(&mut buffer);
-        refresh(&mut handler);
-        let (length, from) = match received {
-            Ok((length, from)) => {
+        #[cfg(test)]
+        shared.receive_polls.fetch_add(1, Ordering::Relaxed);
+        match udp::wait_readable(&shared.socket, NODE_POLL_TIMEOUT) {
+            Ok(false) => {
                 consecutive_errors = 0;
-                (length, unmap_ipv4(from))
+                refresh(&mut handler);
+                continue;
             }
-            Err(e) => {
-                if let Some(delay) = recv_error_backoff(&e, &mut consecutive_errors) {
+            Ok(true) => {}
+            Err(error) => {
+                refresh(&mut handler);
+                if let Some(delay) = recv_error_backoff(&error, &mut consecutive_errors) {
+                    thread::sleep(delay);
+                }
+                continue;
+            }
+        }
+        refresh(&mut handler);
+        let count = match batch.recv(&shared.socket) {
+            Ok(count) => {
+                if count > 0 {
+                    consecutive_errors = 0;
+                }
+                count
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // A datagram raced another reader or was consumed between poll readiness and
+                // the nonblocking drain: never spin or back off, just wait again.
+                consecutive_errors = 0;
+                continue;
+            }
+            Err(error) => {
+                if let Some(delay) = recv_error_backoff(&error, &mut consecutive_errors) {
                     thread::sleep(delay);
                 }
                 continue;
             }
         };
-        let datagram = &mut buffer[..length];
-        if crate::wire::is_wire(datagram) {
-            if let Some(handler) = &handler {
-                handler(datagram, from);
-            }
-        } else if stun::is_stun(datagram) {
-            let Some(transaction) = stun::transaction(datagram) else {
-                continue;
-            };
-            let Some(address) = stun::mapped_address(datagram, &transaction) else {
-                continue;
-            };
-            if let Some(sender) = shared.state.lock().unwrap().stun.remove(&transaction) {
-                let _ = sender.send((transaction, address));
-            }
-        } else if dht::is_krpc(datagram) {
-            let message = match dht::parse(datagram) {
-                Some(message @ (Message::Reply { .. } | Message::Error { .. })) => message,
-                _ => continue,
-            };
-            let tid = match &message {
-                Message::Reply { tid, .. } | Message::Error { tid, .. } => tid.clone(),
-                Message::Query => continue,
-            };
-            let Ok(tid) = <Tid>::try_from(tid.as_slice()) else {
-                continue;
-            };
-            let sender = shared.state.lock().unwrap().dht.get(&tid).cloned();
-            if let Some(sender) = sender {
-                let _ = sender.send((tid, from, message));
+        for index in 0..count {
+            let from = unmap_ipv4(batch.from(index));
+            let datagram = batch.datagram_mut(index);
+            if crate::wire::is_wire(datagram) {
+                if let Some(handler) = &handler {
+                    handler(datagram, from);
+                }
+            } else if stun::is_stun(datagram) {
+                let Some(transaction) = stun::transaction(datagram) else {
+                    continue;
+                };
+                let Some(address) = stun::mapped_address(datagram, &transaction) else {
+                    continue;
+                };
+                if let Some(sender) = shared.state.lock().unwrap().stun.remove(&transaction) {
+                    let _ = sender.send((transaction, address));
+                }
+            } else if dht::is_krpc(datagram) {
+                let message = match dht::parse(datagram) {
+                    Some(message @ (Message::Reply { .. } | Message::Error { .. })) => message,
+                    _ => continue,
+                };
+                let tid = match &message {
+                    Message::Reply { tid, .. } | Message::Error { tid, .. } => tid.clone(),
+                    Message::Query => continue,
+                };
+                let Ok(tid) = <Tid>::try_from(tid.as_slice()) else {
+                    continue;
+                };
+                let sender = shared.state.lock().unwrap().dht.get(&tid).cloned();
+                if let Some(sender) = sender {
+                    let _ = sender.send((tid, from, message));
+                }
             }
         }
     }
@@ -999,12 +1099,10 @@ mod tests {
     fn sockets_get_a_larger_receive_buffer_than_the_default() {
         let plain = UdpSocket::bind("127.0.0.1:0").unwrap();
         let sized = bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
-        let recv_size = |socket: &UdpSocket| {
-            socket2::SockRef::from(socket).recv_buffer_size().unwrap()
-        };
-        let send_size = |socket: &UdpSocket| {
-            socket2::SockRef::from(socket).send_buffer_size().unwrap()
-        };
+        let recv_size =
+            |socket: &UdpSocket| socket2::SockRef::from(socket).recv_buffer_size().unwrap();
+        let send_size =
+            |socket: &UdpSocket| socket2::SockRef::from(socket).send_buffer_size().unwrap();
         assert!(
             recv_size(&sized) > recv_size(&plain),
             "{} <= {}",
@@ -1066,10 +1164,7 @@ mod tests {
                 RECEIVE_BUFFER_MIN,
                 RECEIVE_BUFFER_STEP,
             );
-            assert!(
-                calls <= 18,
-                "cap {cap}: expected <= 18 calls, got {calls}"
-            );
+            assert!(calls <= 18, "cap {cap}: expected <= 18 calls, got {calls}");
             assert!(
                 granted <= cap && cap - granted <= RECEIVE_BUFFER_STEP,
                 "cap {cap}: granted {granted} outside 16 KiB tolerance"
@@ -1096,7 +1191,10 @@ mod tests {
             "SIO_UDP_CONNRESET should suppress WSAECONNRESET: {err:?}"
         );
         assert!(
-            matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock),
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
             "expected read timeout, got {err:?}"
         );
     }
@@ -1184,7 +1282,9 @@ mod tests {
                 node.resolve("127.0.0.1:9")
             );
             assert!(
-                node.resolve("[::1]:9").iter().any(|address| address.is_ipv6()),
+                node.resolve("[::1]:9")
+                    .iter()
+                    .any(|address| address.is_ipv6()),
                 "dual-stack socket resolves IPv6 names: {:?}",
                 node.resolve("[::1]:9")
             );
@@ -1216,14 +1316,7 @@ mod tests {
                 reply.extend_from_slice(&(from6.port() ^ 0x2112).to_be_bytes());
                 let mut mask = stun::COOKIE.to_be_bytes().to_vec();
                 mask.extend_from_slice(&transaction);
-                reply.extend(
-                    from6
-                        .ip()
-                        .octets()
-                        .iter()
-                        .zip(&mask)
-                        .map(|(a, b)| a ^ b),
-                );
+                reply.extend(from6.ip().octets().iter().zip(&mask).map(|(a, b)| a ^ b));
                 server.send_to(&reply, from).unwrap();
             }
         });
@@ -1338,14 +1431,15 @@ mod tests {
         let transient_codes = [10040, 10051, 10052, 10055, 10065];
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let transient_codes = [90, 101, 102, 105, 113];
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let transient_codes = [40, 51, 52, 55, 65];
         #[cfg(not(any(
             windows,
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            target_os = "tvos"
         )))]
         let transient_codes: [i32; 0] = [];
 
@@ -1362,9 +1456,10 @@ mod tests {
         assert!(is_transient_recv_error(&io::Error::from(
             io::ErrorKind::WouldBlock
         )));
-        assert!(
-            !is_transient_recv_error(&io::Error::new(io::ErrorKind::PermissionDenied, "fatal"))
-        );
+        assert!(!is_transient_recv_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "fatal"
+        )));
     }
 
     #[test]
@@ -1373,14 +1468,15 @@ mod tests {
         let (netdown_code, enobufs_code) = (10050, 10055);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let (netdown_code, enobufs_code) = (100, 105);
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let (netdown_code, enobufs_code) = (50, 55);
         #[cfg(not(any(
             windows,
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            target_os = "tvos"
         )))]
         let (netdown_code, enobufs_code) = (0, 0);
 
@@ -1480,7 +1576,7 @@ mod tests {
                 code
             )));
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         for code in [22, 47, 49, 50, 51, 65] {
             assert!(is_unreachable_send_error(&io::Error::from_raw_os_error(
                 code
@@ -1879,5 +1975,297 @@ mod tests {
         assert_eq!((c1, c2), (1, 1));
         put_node.stop();
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn idle_node_waits_in_poll_without_spinning_on_would_block() {
+        let node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let before = node.shared.receive_polls.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(700));
+        let polls = node.shared.receive_polls.load(Ordering::Relaxed) - before;
+        assert!(polls >= 1, "receive thread did not tick its 250 ms wake");
+        assert!(
+            polls <= 5,
+            "idle node polled {polls} times in 700 ms (WouldBlock spin)"
+        );
+
+        // WouldBlock resets a streak of errors and never asks for a backoff sleep.
+        let mut consecutive = MAX_IMMEDIATE_RECV_ERRORS;
+        assert_eq!(
+            recv_error_backoff(
+                &io::Error::from(io::ErrorKind::WouldBlock),
+                &mut consecutive
+            ),
+            None
+        );
+        assert_eq!(consecutive, 0);
+
+        // A handler installed while idle is refreshed on the next wake and sees traffic.
+        let (tx, rx) = mpsc::channel();
+        node.set_handler(Box::new(move |datagram, _from| {
+            let _ = tx.send(datagram.to_vec());
+        }));
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut packet = vec![0u8; crate::wire::OVERHEAD];
+        packet[..3].copy_from_slice(&crate::wire::MAGIC);
+        packet[3] = crate::wire::VERSION;
+        sender.send_to(&packet, node.local_addr().unwrap()).unwrap();
+        let got = rx
+            .recv_timeout(Duration::from_millis(750))
+            .expect("handler refreshed and received the datagram");
+        assert_eq!(got, packet);
+        node.stop();
+    }
+
+    #[test]
+    fn nonblocking_send_to_unread_peer_is_bounded_and_counts_congestion_drops() {
+        let node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+        let _ = socket2::SockRef::from(&node.shared.socket).set_send_buffer_size(4096);
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let payload = vec![0x5a; 8192];
+        let started = Instant::now();
+        for _ in 0..2000 {
+            let _ = node.try_send(peer_addr, &payload);
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "nonblocking sends to an unread peer stalled for {elapsed:?}"
+        );
+
+        // Congestion errors increment the dedicated counter; route errors stay separate.
+        let before = node.congestion_drops();
+        node.note_send_error(&io::Error::from(io::ErrorKind::WouldBlock));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let enobufs = 105;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        let enobufs = 55;
+        #[cfg(windows)]
+        let enobufs = 10055;
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )))]
+        let enobufs = 0;
+        if enobufs != 0 {
+            node.note_send_error(&io::Error::from_raw_os_error(enobufs));
+        }
+        let after = node.congestion_drops();
+        assert!(
+            after >= before + if enobufs != 0 { 2 } else { 1 },
+            "congestion drops did not increment: {before} -> {after}"
+        );
+        node.note_send_error(&io::Error::from(io::ErrorKind::NetworkUnreachable));
+        assert_eq!(node.congestion_drops(), after);
+        drop(peer);
+        node.stop();
+    }
+
+    fn wire_datagram(fill: u8) -> Vec<u8> {
+        let mut datagram = vec![fill; crate::wire::OVERHEAD];
+        datagram[..3].copy_from_slice(&crate::wire::MAGIC);
+        datagram[3] = crate::wire::VERSION;
+        datagram
+    }
+
+    /// A node bound to IPv4 loopback in its IPv6 form (`[::ffff:127.0.0.1]`): an IPv6 socket
+    /// that carries IPv4, as [`any_dual_stack`] binds one, without a wildcard listen. None
+    /// where the platform will not bind it.
+    fn mapped_loopback_node(bootstrap: Vec<String>) -> Option<Node> {
+        let node = Node::bind("[::ffff:127.0.0.1]:0".parse().unwrap(), bootstrap).ok()?;
+        node.local_addr()
+            .is_ok_and(|local| local.is_ipv6())
+            .then_some(node)
+    }
+
+    #[test]
+    fn ipv4_destinations_are_mapped_only_on_an_ipv6_socket_and_unmapped_on_receipt() {
+        let v4: SocketAddr = "203.0.113.5:40000".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:203.0.113.5]:40000".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::5]:40000".parse().unwrap();
+        let link_local: SocketAddr = "[fe80::5%3]:40000".parse().unwrap();
+        assert_eq!(outgoing(true, v4), mapped);
+        assert_eq!(outgoing(false, v4), v4);
+        assert_eq!(outgoing(true, v6), v6);
+        assert_eq!(outgoing(false, v6), v6);
+        assert_eq!(outgoing(true, link_local), link_local);
+        assert_eq!(unmap_ipv4(mapped), v4);
+        assert_eq!(unmap_ipv4(v4), v4);
+        assert_eq!(unmap_ipv4(v6), v6);
+        assert_eq!(unmap_ipv4(link_local), link_local, "a scope id is kept");
+    }
+
+    /// macOS (EINVAL) and Windows (WSAEFAULT) refuse a plain IPv4 destination on an IPv6
+    /// socket: the node sends IPv4 peers their mapped address (scalar and batched), and names
+    /// a peer that answers from `::ffff:a.b.c.d` by its IPv4 address.
+    #[test]
+    fn dual_stack_node_reaches_ipv4_peers_and_names_them_by_ipv4() {
+        let Some(node) = mapped_loopback_node(Vec::new()) else {
+            return;
+        };
+        assert!(node.shared.ipv6, "a mapped bind is an IPv6 socket");
+        assert!(
+            !node.shared.dual_stack,
+            "a mapped loopback bind is not a wildcard dual-stack socket"
+        );
+        let (tx, rx) = mpsc::channel();
+        node.set_handler(Box::new(move |_datagram, from| {
+            let _ = tx.send(from);
+        }));
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer_address = peer.local_addr().unwrap();
+        assert!(peer_address.is_ipv4());
+
+        let first = wire_datagram(1);
+        node.send(peer_address, &first);
+        let mut buffer = [0u8; 64];
+        let (length, _) = peer
+            .recv_from(&mut buffer)
+            .expect("an IPv4 peer receives what a dual-stack node sends it");
+        assert_eq!(&buffer[..length], &first[..]);
+
+        let second = wire_datagram(2);
+        let third = wire_datagram(3);
+        node.send_batch(peer_address, &[&second, &third]);
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (length, _) = peer
+                .recv_from(&mut buffer)
+                .expect("an IPv4 peer receives every datagram of a batch");
+            received.push(buffer[..length].to_vec());
+        }
+        let mut expected = vec![second.clone(), third.clone()];
+        received.sort();
+        expected.sort();
+        assert_eq!(received, expected);
+
+        let node_port = node.local_addr().unwrap().port();
+        let reply = wire_datagram(4);
+        peer.send_to(&reply, ("127.0.0.1", node_port)).unwrap();
+        let from = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the node receives the IPv4 peer");
+        assert_eq!(
+            from, peer_address,
+            "an IPv4 peer is named by its IPv4 address"
+        );
+        node.stop();
+    }
+
+    /// A put through a dual-stack node to an IPv4 DHT node is confirmed using the bootstrap
+    /// name alone: its literal IPv4 address is resolved for the mapped bind, and the answers
+    /// count although they arrive from `::ffff:127.0.0.1`.
+    #[test]
+    fn dual_stack_node_stores_an_item_on_an_ipv4_dht_node() {
+        let dht = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dht.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let dht_address = dht.local_addr().unwrap();
+        let Some(node) = mapped_loopback_node(vec![dht_address.to_string()]) else {
+            return;
+        };
+        assert_eq!(
+            node.resolve(&dht_address.to_string()),
+            vec![dht_address],
+            "an IPv4-mapped IPv6 bind resolves IPv4 bootstrap addresses"
+        );
+        let server = thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            for _ in 0..8 {
+                let Ok((length, from)) = dht.recv_from(&mut buffer) else {
+                    return false;
+                };
+                let Some(message) = crate::bencode::decode(&buffer[..length]) else {
+                    continue;
+                };
+                let Some(tid) = message.get(b"t").and_then(crate::bencode::Value::as_bytes) else {
+                    continue;
+                };
+                let query = message.get(b"q").and_then(crate::bencode::Value::as_bytes);
+                let mut answer = vec![("id", crate::bencode::Value::bytes([7u8; 20]))];
+                if query == Some(&b"get"[..]) {
+                    answer.push(("token", crate::bencode::Value::bytes(*b"tok")));
+                }
+                let reply = crate::bencode::Value::dict([
+                    ("t", crate::bencode::Value::bytes(tid)),
+                    ("y", crate::bencode::Value::bytes(*b"r")),
+                    ("r", crate::bencode::Value::dict(answer)),
+                ])
+                .encode();
+                let _ = dht.send_to(&reply, from);
+                if query == Some(&b"put"[..]) {
+                    return true;
+                }
+            }
+            false
+        });
+        let item = Item::sign(&[3; 32], b"salt".to_vec(), 1, b"value".to_vec());
+        let confirmed = node.put(&item);
+        assert!(server.join().unwrap(), "the IPv4 DHT node received the put");
+        assert_eq!(confirmed, 1, "the IPv4 DHT node's confirmation counts");
+        node.stop();
+    }
+
+    /// A native IPv6 bind is not dual-stack: it sends and receives IPv6 peers without mapping
+    /// and resolves only its own family.
+    #[test]
+    fn native_ipv6_socket_sends_and_receives_ipv6_without_mapping() {
+        let Ok(peer) = UdpSocket::bind("[::1]:0") else {
+            return;
+        };
+        let Ok(node) = Node::bind("[::1]:0".parse().unwrap(), Vec::new()) else {
+            return;
+        };
+        let local = node.local_addr().unwrap();
+        assert!(local.is_ipv6());
+        assert!(node.shared.ipv6);
+        assert!(!node.shared.dual_stack);
+        assert!(
+            node.resolve("127.0.0.1:9").is_empty(),
+            "a non-dual-stack IPv6 socket resolves only IPv6 names"
+        );
+        let peer_address = peer.local_addr().unwrap();
+        assert_eq!(node.resolve(&peer_address.to_string()), vec![peer_address]);
+
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        node.set_handler(Box::new(move |_datagram, from| {
+            let _ = tx.send(from);
+        }));
+        let datagram = wire_datagram(5);
+        node.send(peer_address, &datagram);
+        let mut buffer = [0u8; 64];
+        let (length, from) = peer
+            .recv_from(&mut buffer)
+            .expect("an IPv6 peer receives the datagram");
+        assert_eq!(&buffer[..length], &datagram[..]);
+        assert_eq!(from, local, "an IPv6 destination is not mapped");
+        peer.send_to(&datagram, local).unwrap();
+        let seen_from = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the node receives the IPv6 peer");
+        assert_eq!(seen_from, peer_address);
+        node.stop();
+    }
+
+    /// Mapped IPv6 bootstrap literals normalize to IPv4 before filtering and caching on both
+    /// mapped IPv6 binds and dual-stack sockets, so DHT replies (which unmap on receipt) match.
+    #[test]
+    fn resolve_normalizes_mapped_ipv6_literals_on_mapped_and_dual_stack_sockets() {
+        let expected: SocketAddr = "203.0.113.5:40000".parse().unwrap();
+        if let Some(node) = mapped_loopback_node(Vec::new()) {
+            assert_eq!(node.resolve("[::ffff:203.0.113.5]:40000"), vec![expected]);
+            node.stop();
+        }
+        if let Ok(dual) = Node::bind(any_dual_stack(), Vec::new()) {
+            assert_eq!(dual.resolve("[::ffff:203.0.113.5]:40000"), vec![expected]);
+            dual.stop();
+        }
     }
 }

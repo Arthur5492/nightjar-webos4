@@ -56,9 +56,18 @@ impl App {
         let renderer = sdl::renderer_name(self.renderer);
         let device = sdl::renderer_pointer(self.renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER);
         let present = if renderer == "gpu" && !device.is_null() {
-            // SAFETY: The renderer's live GPU device and its window, on the main thread.
-            let supports = |mode| unsafe { SDL_WindowSupportsGPUPresentMode(device.cast(), self.window, mode) };
-            format!("present {}", linux_diagnosis::gpu_present_mode(vsync, supports(SDL_GPU_PRESENTMODE_MAILBOX), supports(SDL_GPU_PRESENTMODE_IMMEDIATE)))
+            let actual = match sdl::present_mode(self.renderer) {
+                Some(0) => Some("FIFO"),
+                Some(1) => Some("IMMEDIATE"),
+                Some(2) => Some("MAILBOX"),
+                _ => None,
+            };
+            let mode = actual.unwrap_or_else(|| {
+                // SAFETY: The renderer's live GPU device and its window, on the main thread.
+                let supports = |mode| unsafe { SDL_WindowSupportsGPUPresentMode(device.cast(), self.window, mode) };
+                linux_diagnosis::gpu_present_mode(vsync, supports(SDL_GPU_PRESENTMODE_MAILBOX), supports(SDL_GPU_PRESENTMODE_IMMEDIATE))
+            });
+            format!("present {mode}")
         } else {
             format!("{renderer} renderer, V-Sync {}", if vsync { "on" } else { "off" })
         };

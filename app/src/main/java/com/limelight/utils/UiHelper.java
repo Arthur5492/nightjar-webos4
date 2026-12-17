@@ -28,6 +28,10 @@ import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.Locale;
 
+/**
+ * Shared Android UI utilities for lifecycle-safe dialogs, Game Mode state notifications, app
+ * locale application, edge-to-edge root setup, and crash/quit prompts.
+ */
 public class UiHelper {
 
     public static void showDialog(Context context, android.app.Dialog dialog) {

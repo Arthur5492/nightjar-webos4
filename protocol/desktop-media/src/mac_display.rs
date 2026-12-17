@@ -179,11 +179,12 @@ impl DisplayTiming {
 }
 
 /// One `CADisplayLink` vblank latch sample in `CACurrentMediaTime()` seconds, bridged to
-/// `stream::phase::Phase` so macOS feeds vblank phase lock reports (#116).
+/// `stream::phase::Phase` for macOS and iOS phase lock reports (#116).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DisplayLatch {
     pub timestamp_secs: f64,
     pub target_timestamp_secs: f64,
+    /// Interval at the display's maximum rate. ProMotion may currently run slower.
     pub duration_secs: f64,
 }
 
@@ -214,7 +215,24 @@ impl DisplayLatch {
             return None;
         }
         let latch_us = now_session_us as i64 - (age_secs * 1_000_000.0).round() as i64;
-        let period_ns = (self.duration_secs * 1_000_000_000.0).round() as i64;
+        // CADisplayLink's target and last display time give the current interval.
+        // SlackWindow starts over on a one-nanosecond change, so keep the precise
+        // nominal multiple when only timestamp rounding separates the two.
+        let actual = if self.target_timestamp_secs == self.timestamp_secs {
+            self.duration_secs
+        } else {
+            self.target_timestamp_secs - self.timestamp_secs
+        };
+        if actual <= 0.001 || actual > 0.1 {
+            return None;
+        }
+        let multiple = (actual / self.duration_secs).round() * self.duration_secs;
+        let period_ns = if (actual - multiple).abs() <= 1e-6 {
+            (multiple * 1e9).round() as i64
+        } else {
+            // Fractional rates (e.g. 80 Hz on a 120 Hz panel).
+            (actual * 1e6).round() as i64 * 1000
+        };
         Some((latch_us, period_ns))
     }
 }

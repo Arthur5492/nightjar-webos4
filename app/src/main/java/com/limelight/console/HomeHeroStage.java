@@ -15,6 +15,7 @@ import androidx.recyclerview.widget.RecyclerView;
 import com.limelight.R;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
+import com.limelight.ui.AppTheme;
 import com.limelight.ui.BackdropView;
 import com.limelight.ui.GlassForm;
 import com.limelight.ui.HeroStageView;
@@ -48,6 +49,7 @@ final class HomeHeroStage {
     private final RecyclerView list;
     private final GlassForm form;
     private final HeroStageView stage;
+    private final boolean artworkEnabled;
     private final Function<String, ComputerDetails> hosts;
     private final Supplier<CoverLoaders> covers;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -71,6 +73,8 @@ final class HomeHeroStage {
         this.hosts = hosts;
         this.covers = covers;
         stage = new HeroStageView(activity);
+        artworkEnabled = AppTheme.isHomeArtworkEnabled(activity);
+        stage.setArtSuppressed(!artworkEnabled);
         stage.setCanvasColor(canvas);
         float share = form == GlassForm.PHONE ? 0.46f
                 : form == GlassForm.HANDHELD ? 0.96f
@@ -80,6 +84,10 @@ final class HomeHeroStage {
         if (form == GlassForm.TELEVISION) {
             // The TV's hero is written in the label colours whatever the theme.
             stage.setInk(ContextCompat.getColor(activity, R.color.nj_color_label));
+            if (!artworkEnabled) {
+                stage.setVisibility(View.INVISIBLE);
+                return;
+            }
             backdrop.setCoverListener((key, cover, animate) -> {
                 HomeModel.GameCard card = wanted;
                 if (card != null && key.equals(HomeAmbience.gameKey(card.hostUuid, card.appId, card.title))) {
@@ -131,6 +139,10 @@ final class HomeHeroStage {
      * {@code laidOut} is false for a scrolled frame, which only moves it.
      */
     private void follow(boolean laidOut) {
+        if (!artworkEnabled) {
+            stage.setVisibility(View.INVISIBLE);
+            return;
+        }
         RecyclerView.LayoutManager rows = list.getLayoutManager();
         View item = rows == null || !list.isShown() ? null : rows.findViewByPosition(0);
         Object tag = item == null ? null : item.getTag(GAME);
@@ -214,6 +226,7 @@ final class HomeHeroStage {
     private void applyWanted() {
         settling = false;
         handler.removeCallbacks(apply);
+        if (!artworkEnabled) return;
         HomeModel.GameCard card = wanted;
         if (card == null) return;
         CoverLoaders loaders = covers.get();

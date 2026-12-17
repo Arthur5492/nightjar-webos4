@@ -11,6 +11,7 @@ pub mod ambient;
 pub mod conn_test;
 pub mod console;
 pub mod coop_page;
+pub mod device;
 pub mod folders_page;
 pub mod glyphs;
 pub mod gui;

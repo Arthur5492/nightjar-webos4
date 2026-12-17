@@ -6,7 +6,28 @@ use super::pump::{exclusive_fullscreen, refresh_period_us};
 #[cfg(target_os = "linux")]
 const MSG_GAMESCOPE_LEFT_FIFO: &str = en("Gamescope was holding frames back, so V-Sync now shows the newest frame at each refresh.");
 
+/// KMS can commit a different rate at the same resolution. Keep SDL's original display
+/// (including its distinction between an unknown rate and an actual 60 Hz) for fallback.
+fn scanout_display(desktop: Display, kms_hz: Option<f32>) -> Display {
+    match kms_hz.filter(|hz| hz.is_finite() && *hz >= 1.0) {
+        Some(refresh_hz) => Display { refresh_hz, refresh_reported: true, ..desktop },
+        None => desktop,
+    }
+}
+
 impl Streaming {
+    pub(in crate::stream) fn active_display(&self) -> Display {
+        #[cfg(target_os = "linux")]
+        let kms_hz = self.kms.as_ref().and_then(kms_scanout::Scanout::mode_refresh_hz);
+        #[cfg(not(target_os = "linux"))]
+        let kms_hz = None;
+        scanout_display(self.plan.display, kms_hz)
+    }
+
+    pub(super) fn active_refresh_hz(&self) -> f32 {
+        self.active_display().refresh_hz
+    }
+
     /// Refreshes each V-Sync picture is held for (fractional V-Sync,
     /// `nightjar_policy::vsync::refreshes_per_frame`): the multiple the display's refresh is of the
     /// stream's rate, with the setting on, V-Sync pacing and VRR not actively driving the display
@@ -14,7 +35,9 @@ impl Streaming {
     /// engages). The stream holds each picture itself (`hold_for_turn`), whatever the swap chain's
     /// sync interval.
     pub(super) fn vsync_refreshes(&mut self) -> u32 {
-        let Some(refresh_hz) = self.plan.display.reported_refresh_hz() else { return 1 };
+        let Some(refresh_hz) = self.active_display().reported_refresh_hz() else {
+            return 1;
+        };
         let fps = f64::from(self.shared.fps_millihz.load(Ordering::Relaxed)) / 1000.0;
         let vrr = present::fractional_vsync_stands_aside(
             self.plan.vrr && !self.vrr.fell_back,
@@ -139,10 +162,10 @@ impl Streaming {
     /// Warp the hold comes before the draw, so the draw's recent time is added
     /// (`present::held_margin_us`).
     fn held_margin_us(&self, renderer: *mut SDL_Renderer) -> u64 {
+        let refresh_hz = self.active_refresh_hz();
         #[cfg(target_os = "linux")]
-        if self.kms_engaged() { return present::held_base_margin_us(self.held_margin_us, true, self.plan.display.refresh_hz); }
+        if self.kms_engaged() { return present::held_base_margin_us(self.held_margin_us, true, refresh_hz); }
         let uncomposed = present::uncomposed_fullscreen(exclusive_fullscreen(renderer), cfg!(windows));
-        let refresh_hz = self.plan.display.refresh_hz;
         let base_us = present::held_base_margin_us(self.held_margin_us, uncomposed, refresh_hz);
         let draw_us = if self.frame_warp.is_some() { self.held_draw.p90_us() } else { None };
         present::held_margin_us(base_us, draw_us, (1e6 / f64::from(refresh_hz.max(1.0))) as u64)
@@ -156,7 +179,7 @@ impl Streaming {
         let held = self.vrr.held(self.pacer.mode);
         if held <= 1 { return; }
         let margin_us = self.held_margin_us(renderer);
-        let refresh_hz = self.plan.display.refresh_hz;
+        let refresh_hz = self.active_refresh_hz();
         let wait_us = if cfg!(windows) {
             // Without the statistics nothing is held: the next pictures show at the next refresh
             // and the phase report aims at it (`held_times`).
@@ -363,7 +386,7 @@ impl Streaming {
     /// a refresh, for the pictures accepted next (`Pacer::set_grid`). Exclusive fullscreen, which
     /// nothing composes, has no deadline before the refresh.
     pub(super) fn sync_host_grid(&mut self, renderer: *mut SDL_Renderer) {
-        let refresh_hz = self.plan.display.refresh_hz;
+        let refresh_hz = self.active_refresh_hz();
         let deadline_us = if exclusive_fullscreen(renderer) { 0 } else {
             self.present_deadline_us.unwrap_or_else(|| present::deadline_before_refresh(refresh_hz))
         };
@@ -434,13 +457,13 @@ impl Streaming {
     pub(super) fn warp_repeat(&mut self, now: u64) -> bool {
         if self.frame_warp.is_none() { return false; }
         let next_picture_us = self.next_picture_us();
+        let refresh_hz = self.active_refresh_hz();
         let timing = frame_warp::Timing {
-            refresh_us: refresh_period_us(self.plan.display.refresh_hz),
+            refresh_us: refresh_period_us(refresh_hz),
             vsync: self.pacer.mode == PacingMode::Vsync,
             next_picture_us,
         };
         let frame_us = self.pacer.frame_us();
-        let refresh_hz = self.plan.display.refresh_hz;
         self.frame_warp.as_mut().is_some_and(|warp| {
             warp.set_refresh_hz(refresh_hz);
             warp.repeat_now(now, timing, frame_us)
@@ -459,6 +482,29 @@ fn can_wait_out_scan(verdict: &scanline::Verdict) -> bool {
 mod tests {
     use super::*;
     use crate::stream::scanline::{Beam, RaceCapability, Reason, Verdict};
+
+    #[test]
+    fn kms_mode_drives_the_frame_floor_holds_and_phase_until_sdl_takes_over() {
+        let desktop = Display { width: 1920, height: 1080, refresh_hz: 144.0, refresh_reported: true };
+        let direct = scanout_display(desktop, Some(119.88));
+        assert_eq!(direct.refresh_interval_us(), Some(8_341));
+        let rate = direct.reported_refresh_hz().unwrap();
+        let held = nightjar_policy::vsync::refreshes_per_frame(f64::from(rate), 59.94, false, true);
+        assert_eq!(held, 2);
+        #[cfg(target_os = "linux")]
+        {
+            let (_, period) = phase::glass_phase_timing(Some(100_000), None, 102_000, rate).unwrap();
+            assert!(period.abs_diff(8_341_675) <= 1);
+        }
+        for invalid in [None, Some(0.0), Some(f32::NAN), Some(f32::INFINITY)] {
+            let restored = scanout_display(desktop, invalid);
+            assert_eq!(restored.reported_refresh_hz(), Some(144.0));
+            assert_eq!(restored.refresh_interval_us(), Some(6_944));
+        }
+        let unknown = Display { refresh_reported: false, refresh_hz: 60.0, ..desktop };
+        assert_eq!(scanout_display(unknown, Some(120.0)).reported_refresh_hz(), Some(120.0));
+        assert_eq!(scanout_display(unknown, None).reported_refresh_hz(), None);
+    }
 
     #[test]
     fn wait_out_scan_skips_when_verdict_is_off_including_windowed() {

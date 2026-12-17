@@ -9,7 +9,7 @@ mod art;
 use egui::layers::ShapeIdx;
 use egui::{Rangef, Shape};
 
-use super::chrome::{capsule_width, danger_capsule, icon_capsule, info_chip, play_button, play_width};
+use super::chrome::{capsule_width, danger_capsule, icon_capsule, info_chip, measure, play_button, play_width};
 use super::design_tokens as t;
 use super::glass;
 use super::home::Hero;
@@ -68,9 +68,13 @@ pub(in crate::ui) fn stage_height(window_h: f32) -> f32 {
 
 /// Places the cinematic hero stage on `page` within `window`.
 pub(in crate::ui) fn place(page: Rect, window: Rect) -> Placed {
+    place_as_tall(page, stage_height(window.height()))
+}
+
+/// [`place`] with a stage `height` tall.
+fn place_as_tall(page: Rect, height: f32) -> Placed {
     let stage_w = page.width().min(t::LAYOUT_STAGE_MAX_WIDTH);
     let left = page.center().x - stage_w / 2.0;
-    let height = stage_height(window.height());
     let stage = Rect::from_min_size(pos2(left, page.top()), vec2(stage_w, height));
     let words_w = (stage_w * 0.56).clamp(380.0_f32.min(stage_w), EDITORIAL_MAX_W).min(stage_w);
     let header_h = PILL_H + PILLS_TO_TITLE + HERO_TITLE_LINE + TITLE_TO_FACTS + t::TYPE_BODY_LINE;
@@ -221,8 +225,14 @@ fn hero_store_pill(ui: &Ui, left: f32, center_y: f32, kind: StoreKind, label: &s
 
 /// The title on one line in Figtree Bold with a subtle drop shadow for razor-sharp contrast over key art.
 fn hero_title(ui: &Ui, left: f32, top: f32, width: f32, title: &str) -> Rect {
+    // iPhone Duo's columns are narrow: a long title gets smaller there before it is cut.
+    let mut font_size = HERO_TITLE_SIZE;
+    if safe_area::duo(ui.ctx()).is_some() {
+        let wide = measure(ui, title, bold(HERO_TITLE_SIZE)) * 1.02;
+        font_size *= (width / wide.max(1.0)).clamp(0.62, 1.0);
+    }
     let format = egui::TextFormat {
-        font_id: bold(HERO_TITLE_SIZE),
+        font_id: bold(font_size),
         color: *ON_SURFACE,
         extra_letter_spacing: t::TYPE_HERO_TRACK,
         ..Default::default()
@@ -234,7 +244,7 @@ fn hero_title(ui: &Ui, left: f32, top: f32, width: f32, title: &str) -> Rect {
     let pos = pos2(left, top + (HERO_TITLE_LINE - size.y) / 2.0);
     if look() != Look::Day && !high_contrast() {
         let shadow_fmt = egui::TextFormat {
-            font_id: bold(HERO_TITLE_SIZE),
+            font_id: bold(font_size),
             color: Color32::from_black_alpha(132),
             extra_letter_spacing: t::TYPE_HERO_TRACK,
             ..Default::default()
@@ -282,8 +292,17 @@ impl Launcher {
     ) {
         let window = ui.ctx().content_rect();
         let page = ui.available_rect_before_wrap();
-        let at = place(page, window);
-        let _ = ui.allocate_exact_size(vec2(page.width(), at.stage.height() + FOOT), Sense::hover());
+        let mut at = place(page, window);
+        let mut foot = FOOT;
+        // iPhone Duo half open like a laptop: the stage fills the upper half, the shelves start below.
+        if let Some(fold) = safe_area::duo_fold_across(ui.ctx()) {
+            let height = fold.top() - space::S - (page.top() - under.page_top);
+            if height > at.stage.height() {
+                at = place_as_tall(page, height);
+                foot = fold.height() + space::S;
+            }
+        }
+        let _ = ui.allocate_exact_size(vec2(page.width(), at.stage.height() + foot), Sense::hover());
         let source = sources.iter().find(|s| s.id == hero.host);
         let game = source
             .and_then(|s| s.library)
@@ -291,14 +310,16 @@ impl Launcher {
         let has_cover = game.is_some_and(|g| g.artwork.cover.is_some());
         // Request wide hero art whenever host advertises hero artwork OR SteamGridDB art is enabled
         // (works offline too so cached hero textures land immediately).
-        request_hero_art(view, hero.host, hero.app, commands);
+        if self.settings.home_artwork {
+            request_hero_art(view, hero.host, hero.app, commands);
+        }
         // Full-bleed hero banner extends behind floating chrome from y = page_top down past the
         // hero foot so the obsidian dissolve melts seamlessly into the cover shelves below.
         let art_stage = Rect::from_x_y_ranges(
             at.stage.x_range(),
             under.page_top..=at.stage.bottom() + FOOT + 48.0,
         );
-        let art = self.hero_art(ui.ctx(), view, hero, has_cover, art_stage, window);
+        let art = self.hero_art(ui.ctx(), view, hero, has_cover, art_stage, at);
         ui.painter().set(under.slot, Shape::Vec(art));
 
         let played = played_line(entry, sources, &self.recents, game, source, view.hosts);
@@ -354,7 +375,7 @@ impl Launcher {
                 "hero-cover".into(),
             );
         }
-        if has_cover {
+        if self.settings.home_artwork && has_cover {
             request_cover(ui, view, hero.host, hero.app, &detail, commands);
         }
         #[cfg(test)]
@@ -365,9 +386,8 @@ impl Launcher {
         });
     }
 
-    /// Crisp full-bleed widescreen key art behind the hero: priority is SteamGridDB / host hero
-    /// art, then a crisp upper-third focal crop of the cover art, then the tile gradient when no
-    /// artwork exists.
+    /// Prefer a wide banner. Keep portrait artwork whole beside the title when it fits,
+    /// and use the tile gradient when there is no artwork.
     fn hero_art(
         &self,
         ctx: &egui::Context,
@@ -375,8 +395,14 @@ impl Launcher {
         hero: &Hero,
         has_cover: bool,
         stage: Rect,
-        window: Rect,
+        at: Placed,
     ) -> Vec<Shape> {
+        if !self.settings.home_artwork {
+            #[cfg(test)]
+            ctx.data_mut(|d| d.insert_temp(art_id(), Option::<bool>::None));
+            return Vec::new();
+        }
+        let window = ctx.content_rect();
         let look = look();
         let host = view.hosts.list.iter().find(|h| h.id == hero.host);
         let app_i32 = hero.app as i32;
@@ -425,11 +451,9 @@ impl Launcher {
                 );
                 art::hero_banner_shapes(banner, texture, size, look, shown, false)
             }
-            // Portrait art: its baked blurred wash masked in the art rect, never a full-bleed
-            // slice of the cover; with no wash registered the page's ambient carries it.
-            Some(art::Source::Hero(texture, _size)) => {
+            Some(art::Source::Hero(texture, size)) => {
                 let ambient_id = host.and_then(|h| h.ambient.get(&app_i32)).map(|t| t.id());
-                match crate::ambient::hero_wash_texture(
+                let mut shapes = match crate::ambient::hero_wash_texture(
                     ctx,
                     &format!("hero-wash-{texture:?}"),
                     texture,
@@ -444,7 +468,19 @@ impl Launcher {
                         shown,
                     ),
                     None => Vec::new(),
+                };
+                // The colour wash alone can look blank. Fit the original poster in the
+                // space left by the title without changing the controls or scroll height.
+                let room = at.stage.right() - at.words.max - 32.0;
+                if room >= 96.0 && size.x > 0.0 && size.y > 0.0 && look != Look::HighContrast {
+                    let scale = (room / size.x).min((at.stage.height() - 12.0) / size.y);
+                    let center = pos2(at.stage.right() - room * 0.5, at.stage.center().y);
+                    let rect = Rect::from_center_size(center, size * scale);
+                    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+                    glass::image(&mut shapes, ctx, rect, t::RADIUS_COVER, texture, uv,
+                        Color32::WHITE.gamma_multiply(shown));
                 }
+                shapes
             }
             Some(source) => art::shapes(&art::place(stage, window), &source, look, shown),
             None => Vec::new(),
@@ -561,15 +597,28 @@ impl Launcher {
         }
         let star = console::favourite_of(source, game);
         let next = pos2(play_rect.right() + BUTTON_GAP, buttons_y);
+        let mut row_end = play_rect.right();
         match second_action(away, problem.is_some(), state.detail.end != EndAction::None, star.is_some()) {
             Second::Retry => {
-                let rect = Rect::from_min_size(next, vec2(capsule_width(ui, tr("Try again")), HERO_PLAY_H));
-                self.list_retry(ui, rect, "hero-retry", std::mem::take(first), host.id, commands);
+                let rect = Rect::from_min_size(
+                    next,
+                    vec2(capsule_width(ui, tr("Try again")), HERO_PLAY_H),
+                );
+                row_end = rect.right();
+                self.list_retry(
+                    ui,
+                    rect,
+                    "hero-retry",
+                    std::mem::take(first),
+                    host.id,
+                    commands,
+                );
             }
             Second::End => {
                 let closing = host.native.acting;
                 let label = tr("Quit game");
                 let rect = Rect::from_min_size(next, vec2(capsule_width(ui, label), HERO_PLAY_H));
+                row_end = rect.right();
                 let end = danger_capsule(ui, rect, Id::unique("hero-end"), Icon::Power, label, label, !closing);
                 let end_first = !closing && std::mem::take(first);
                 self.focus_item(&end, "hero-end", end_first);
@@ -596,6 +645,7 @@ impl Launcher {
                 };
                 let glyph = if starred { Icon::StarOn } else { Icon::Star };
                 let rect = Rect::from_min_size(next, Vec2::splat(HERO_PLAY_H));
+                row_end = rect.right();
                 let r = icon_capsule(ui, rect, Id::unique("hero-star"), glyph, said, true);
                 let star_first = std::mem::take(first);
                 self.focus_item(&r, "hero-star", star_first);
@@ -616,6 +666,19 @@ impl Launcher {
                 }
             }
             Second::None => {}
+        }
+        // Where the button hints go on a TV while focus is on these buttons: beside them
+        // (`buttons_row`); with focus further down the page they stay with what has it.
+        let on_hero = ui.ctx().memory(|m| m.focused()).is_some_and(|id| {
+            ["hero-play", "hero-star", "hero-end", "hero-retry"]
+                .into_iter()
+                .any(|name| id == Id::unique(name))
+        });
+        if on_hero {
+            let pass = ui.ctx().cumulative_pass_nr();
+            let row = Rect::from_min_max(play_rect.min, pos2(row_end, play_rect.bottom()));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(buttons_row_id(), (pass, row)));
         }
 
         Rect::from_min_max(
@@ -676,6 +739,19 @@ pub(in crate::ui) fn request_hero_art(view: &View<'_>, host: u64, app: u32, comm
             version: version.to_owned(),
         });
     }
+}
+
+fn buttons_row_id() -> Id {
+    Id::unique("hero-buttons-row")
+}
+
+/// The hero's row of buttons, where this pass drew one: the design's TV Home names its buttons
+/// beside them ("Select Play · Hold Select Favourite") and not in a corner over the shelves.
+pub(in crate::ui) fn buttons_row(ctx: &egui::Context) -> Option<Rect> {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(u64, Rect)>(buttons_row_id()))
+        .filter(|row| row.0 == pass)
+        .map(|row| row.1)
 }
 
 #[cfg(test)]

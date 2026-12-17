@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+mod steam_overlay;
+
 /// Now on the session clock (`nightjar_core::session::now_us`), in nanoseconds, the clock
 /// `stream::phase::timing` reports vblanks on.
 pub(crate) fn session_now_ns() -> i64 {
@@ -10,9 +13,9 @@ pub(crate) fn session_now_ns() -> i64 {
 }
 
 pub(crate) fn display_of(window: *mut SDL_Window) -> Display {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     let ios_info = ios_bridge::display_info(ios_bridge::uikit_window(window));
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     let ios_info = None;
     display_of_with_info(window, ios_info)
 }
@@ -23,7 +26,7 @@ pub(crate) fn display_of_with_info(
     window: *mut SDL_Window,
     ios_info: Option<ios_bridge::DisplayInfo>,
 ) -> Display {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         if let Some(info) = ios_info {
             let (mut w, mut h) = (0, 0);
@@ -51,7 +54,7 @@ pub(crate) fn display_of_with_info(
             };
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     let _ = ios_info;
     // SAFETY: a live window; the mode pointer is owned by SDL.
     unsafe {
@@ -66,9 +69,99 @@ pub(crate) fn display_of_with_info(
     }
 }
 
+/// The screen a stream starts at: the window's own, and on an iPhone Duo always its inner one.
+pub(crate) fn stream_display_of(window: *mut SDL_Window) -> Display {
+    duo_inner(display_of(window))
+}
+
+/// The pixels of iPhone Duo's inner screen, lying down, as iOS gives them (`nativeBounds`).
+const DUO_INNER: (u32, u32) = (2670, 1878);
+
+/// On an iPhone Duo, `display` at the size of the inner screen lying down, whichever screen is lit
+/// and however the phone is held. One size for the whole stream lets the picture follow a fold at
+/// once, scaled, where another size would take a new start. The outer screen and the pane above the
+/// fold have nearly the same shape, so the bars beside the picture are thin. Other devices keep
+/// `display`.
+pub(crate) fn duo_inner(display: Display) -> Display {
+    if ios_bridge::known_foldable() {
+        Display { width: DUO_INNER.0, height: DUO_INNER.1, ..display }
+    } else {
+        display
+    }
+}
+
+/// On an iPhone Duo, the pixel size of the screen the window stands on now (the window's own, as
+/// [`display_of`] gives it); `None` on every other iPhone and iPad, which keep their behaviour,
+/// and when UIKit has no answer.
+#[cfg(target_os = "ios")]
+pub(crate) fn ios_phone_panel(window: *mut SDL_Window) -> Option<(u32, u32)> {
+    let ui_window = ios_bridge::uikit_window(window);
+    if !ios_bridge::is_foldable(ui_window) {
+        return None;
+    }
+    ios_bridge::window_turned(ui_window);
+    if ios_bridge::match_screen_scale(ui_window) {
+        eprintln!("nightjar: drawing at the scale of the screen now lit");
+    }
+    let info = ios_bridge::display_info(ui_window)?;
+    if info.is_pad {
+        return None;
+    }
+    let display = display_of_with_info(window, Some(info));
+    Some((display.width, display.height))
+}
+
+/// Marks the HDR event [`follow_headroom`] sends (`data2`): only the renderer needs it, the display
+/// is still the same one.
+#[cfg(target_os = "ios")]
+pub(crate) const HEADROOM_ONLY: i32 = 0x4844;
+
+/// iPhone Duo: tells the renderer how much brighter than white the screen can go now. SDL reads it
+/// once, when the app starts and no HDR is on the screen yet (1.2 of a possible 8), and maps every
+/// HDR picture into that: white at little more than half its brightness, and flat highlights.
+#[cfg(target_os = "ios")]
+pub(crate) fn follow_headroom(window: *mut SDL_Window) {
+    thread_local!(static LOOKED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+    if !ios_bridge::known_foldable()
+        || LOOKED.get().is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(100))
+    {
+        return;
+    }
+    LOOKED.set(Some(std::time::Instant::now()));
+    let Some(info) = ios_bridge::display_info(ios_bridge::uikit_window(window)) else { return };
+    // SAFETY: live SDL window on the main thread; the event is plain data.
+    unsafe {
+        let props = SDL_GetWindowProperties(window);
+        let drawn = SDL_GetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0);
+        let Some(headroom) = nightjar_policy::panel_follow::headroom_to_draw(drawn, info.edr_current) else { return };
+        SDL_SetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, headroom);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, true);
+        // SDL's renderer reads the property again on this event.
+        let mut event: SDL_Event = std::mem::zeroed();
+        event.window.r#type = SDL_EVENT_WINDOW_HDR_STATE_CHANGED;
+        event.window.windowID = SDL_GetWindowID(window);
+        event.window.data1 = 1;
+        event.window.data2 = HEADROOM_ONLY;
+        SDL_PushEvent(&mut event);
+        // One line for each clear change: a brightness ramp passes through many small steps.
+        thread_local!(static LOGGED: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) });
+        if !(0.75..1.33).contains(&(headroom / LOGGED.get())) {
+            LOGGED.set(headroom);
+            eprintln!("nightjar: HDR headroom {headroom:.2} of {:.2} (drawn for {drawn:.2} before)", info.edr_potential);
+        }
+    }
+}
+
 /// Captures live safe-area insets, soft keyboard height, and phone/tablet form factor for egui.
-pub(crate) fn mobile_context(window: *mut SDL_Window, zoom: f32) -> ui::safe_area::MobileContext {
-    mobile_context_with_info(window, zoom, None)
+pub(crate) fn mobile_context(window: *mut SDL_Window, zoom: f32, rail_right: bool) -> ui::safe_area::MobileContext {
+    let mobile = mobile_context_with_info(window, zoom, None);
+    if mobile.duo.is_none() {
+        return mobile;
+    }
+    let (mut w, mut h) = (0, 0);
+    // SAFETY: live SDL window on the main thread.
+    unsafe { SDL_GetWindowSize(window, &mut w, &mut h) };
+    mobile.with_rail_room(egui::vec2(w as f32, h as f32) / zoom.max(0.1), rail_right)
 }
 
 /// Like [`mobile_context`], reusing a cached [`ios_bridge::DisplayInfo`] when already queried this frame.
@@ -77,7 +170,7 @@ pub(crate) fn mobile_context_with_info(
     zoom: f32,
     ios_info: Option<ios_bridge::DisplayInfo>,
 ) -> ui::safe_area::MobileContext {
-    if !cfg!(target_os = "ios") {
+    if !cfg!(any(target_os = "ios", target_os = "tvos")) {
         let _ = (window, zoom, ios_info);
         return ui::safe_area::MobileContext::default();
     }
@@ -108,9 +201,28 @@ pub(crate) fn mobile_context_with_info(
             right: safe_pt.right / zoom,
         },
         keyboard_bottom: kb_pt / zoom,
-        form: ui::safe_area::classify_form_factor(true, is_pad, width_pt, height_pt),
-        touch_device: true,
+        // tvOS: a TV at couch distance, driven by the Siri Remote or a controller.
+        form: if cfg!(target_os = "tvos") {
+            nightjar_policy::viewport_scale::FormFactor::Tv
+        } else {
+            ui::safe_area::classify_form_factor(true, is_pad, width_pt, height_pt)
+        },
+        touch_device: !cfg!(target_os = "tvos"),
+        duo: duo_layout(window, zoom),
     }
+}
+
+/// What iPhone Duo's own layouts need, in egui points; `None` on every other device, which keeps its
+/// layout.
+fn duo_layout(window: *mut SDL_Window, zoom: f32) -> Option<ui::safe_area::Duo> {
+    let ui_window = ios_bridge::uikit_window(window);
+    ios_bridge::is_foldable(ui_window).then(|| ui::safe_area::Duo {
+        fold: ios_bridge::fold_division(ui_window)
+            .map(|f| egui::Rect::from_min_size(egui::pos2(f.x, f.y) / zoom, egui::vec2(f.w, f.h) / zoom)),
+        // Both are the launcher's: the rail's side is set with its room (`with_rail_room`).
+        rail_right: false,
+        finger: false,
+    })
 }
 
 /// macOS with Own Space (`sdl::fullscreen_spaces_on`): the rows of the window's panel, `height`
@@ -423,8 +535,43 @@ pub(crate) fn local_day(secs: u64) -> i64 {
     (secs / 86_400) as i64
 }
 
+/// tvOS can empty Library/Caches. The pairing key and the hosts' Internet Play rendezvous
+/// secrets belong in the Keychain. Only bounded preferences go into NSUserDefaults.
+#[cfg(target_os = "tvos")]
+mod tvos_backup {
+    use super::ios_bridge::{self, Stored};
+
+    fn place(name: &str) -> Stored {
+        match name {
+            "identity.json" | "hosts.json" => Stored::Keychain,
+            _ => Stored::Defaults,
+        }
+    }
+
+    pub(super) fn save(name: &str, bytes: &[u8]) -> bool {
+        let place = place(name);
+        // Keep the combined preferences below tvOS's 512 KiB warning threshold.
+        if place == Stored::Defaults && bytes.len() > 64 * 1024 {
+            return false;
+        }
+        ios_bridge::stored_write(place, name, bytes)
+    }
+
+    pub(super) fn load(name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        ios_bridge::stored_read(place(name), name)
+    }
+}
+
 /// Registers crate-level callback hooks before SDL and the UI initialize.
 pub(crate) fn register_hooks() {
+    #[cfg(target_os = "tvos")]
+    {
+        config::set_backup(config::Backup {
+            save: tvos_backup::save,
+            load: tvos_backup::load,
+        });
+        nightjar_core::hosts::io::set_backup_on_save(config::back_up_copy);
+    }
     nightjar_desktop_config::register_internet_hook(nightjar_core::internet::set_enabled);
     shortcuts_runtime::register_hooks();
     platform_hooks::register(platform_hooks::PlatformHooks {
@@ -449,6 +596,7 @@ pub(crate) fn register_hooks() {
         audio_recording_devices: stream::audio_recording_devices,
         self_update_checks: || self_update::current().checks(),
         kms_active: kms::active,
+        fills_screen: handheld::fills_screen,
         fullscreen_spaces: sdl::fullscreen_spaces_on,
         gpu_pair: || {
             #[cfg(windows)]
@@ -506,6 +654,8 @@ pub(crate) fn decode_saved_flatpak_preload(saved: Option<&str>) -> Option<Option
 /// POSIX). Returns diagnostic lines to print once the log pipe is open.
 pub(crate) fn prepare_process_env() -> Vec<String> {
     let mut notes = Vec::new();
+    #[cfg(target_os = "linux")]
+    steam_overlay::prepare(&mut notes);
     // Restore the original LD_PRELOAD if the Flatpak SteamOS Gamescope launcher preloaded the
     // host C++ runtime solely for this process, so child processes never inherit it.
     #[cfg(target_os = "linux")]
@@ -626,16 +776,17 @@ pub(crate) fn init_sdl() -> Result<(), String> {
     // context on X11 as well (Wayland's always is), as moonlight-qt forces it.
     #[cfg(target_os = "linux")]
     sdl::set_hint(SDL_HINT_VIDEO_FORCE_EGL, c"1");
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         sdl::set_hint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, c"2");
-        sdl::set_hint(
-            SDL_HINT_ORIENTATIONS,
-            c"LandscapeLeft LandscapeRight Portrait PortraitUpsideDown",
-        );
+        sdl::set_hint(SDL_HINT_ORIENTATIONS, ios_bridge::ANY_ORIENTATION);
         sdl::set_hint(SDL_HINT_RETURN_KEY_HIDES_IME, c"1");
         ios_bridge::start_network_monitor();
     }
+    // The Siri Remote drives the launcher with its keys (arrows, Return, Escape for Menu). As a
+    // joystick it would also reach the PC as a second controller, a DualSense nobody holds.
+    #[cfg(target_os = "tvos")]
+    sdl::set_hint(SDL_HINT_TV_REMOTE_AS_JOYSTICK, c"0");
     // Keep Alt+Tab and the Windows key for the host while the keyboard is grabbed.
     sdl::set_hint(SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED, c"0");
     sdl::set_hint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, c"0");
@@ -644,6 +795,9 @@ pub(crate) fn init_sdl() -> Result<(), String> {
     // Advertise controller sensor/rumble capabilities without switching Bluetooth pads into
     // high-rate enhanced HID reports until motion or effects actually need them (Nightjar #179).
     sdl::set_hint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, c"auto");
+    if gamepad::should_disable_sdl_steam_hidapi() {
+        sdl::set_hint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, c"0");
+    }
     sdl::set_hint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, c"0"); // Adaptive polling via PadPoll.
     sdl::set_hint(SDL_HINT_MOUSE_RELATIVE_MODE_CENTER, c"1");
     // The second screen's window opens beside the first stream without taking its keyboard and mouse.
@@ -675,7 +829,7 @@ pub(crate) fn init_sdl() -> Result<(), String> {
     let subsystems = SDL_INIT_VIDEO | gamepads | SDL_INIT_EVENTS;
     // On macOS and iOS the first stream opens Core Audio / AVAudioSession lazily.
     // Enumerating a cold audio driver on startup can block launch before the first frame draws.
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     let subsystems = subsystems | SDL_INIT_AUDIO;
     sdl::screen_sleeps_outside_streams();
     // macOS, for the whole app: SDL reads it only in SDL_Init, so a change of the main Window
@@ -715,11 +869,11 @@ pub(crate) fn choose_renderer_gpu(
     hosts: &[config::HostRecord],
     profiles: &config::Profiles,
 ) -> (bool, bool) {
-    #[cfg(any(target_os = "macos", target_os = "ios", windows))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", windows))]
     let _ = (settings, hosts, profiles);
-    #[cfg(any(target_os = "macos", target_os = "ios", windows))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", windows))]
     let gpu = false; // Start the launcher in SDR (8-bit BGRA on Windows, Metal SDR on Apple); streams switch as needed.
-    #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos", windows)))]
     let gpu = settings.needs_gpu() || hosts.iter()
         .any(|host| host.settings.as_ref().is_some_and(config::Overrides::needs_gpu) || host.app_settings.values().any(config::Overrides::needs_gpu))
         || profiles.entries.iter().any(|profile| profile.settings.needs_gpu());
@@ -729,9 +883,14 @@ pub(crate) fn choose_renderer_gpu(
     let vulkan_video = vulkan_video_possible(any_hardware_decoding(settings, hosts.iter()
         .flat_map(|host| host.settings.iter().chain(host.app_settings.values()))
         .chain(profiles.entries.iter().map(|profile| &profile.settings))), vulkan_choice, vaapi_map_switched_on());
-    // The Renderer setting decides, and at Auto what needs the GPU renderer.
+    // The Renderer setting decides, and at Auto what needs the GPU renderer (or capability-gated
+    // Vulkan Video on Linux desktop compositors, excluding direct KMS video planes).
     #[cfg(target_os = "linux")]
-    let gpu = handheld::starts_on_gpu(settings.renderer, settings.renderer == config::Renderer::Auto && (gpu || gpu_for_vulkan_video(vulkan_video, vulkan_choice)));
+    let gpu = handheld::starts_on_gpu(
+        settings.renderer,
+        settings.renderer == config::Renderer::Auto
+            && (gpu || gpu_for_vulkan_video(vulkan_video, vulkan_choice, !kms::active())),
+    );
     // Straight to the display, OpenGL keeps DRM master where the video planes can share it.
     #[cfg(target_os = "linux")]
     let gpu = match kms::active().then(|| kms::renderer_for(settings.renderer, true)).flatten() {
@@ -777,7 +936,7 @@ pub(crate) fn open_window_and_renderer(
     let (width, height) = handheld::start_size(kms::active(), screen, zoom);
     // SAFETY: window and renderer creation on the main thread.
     let (window, renderer, wake_event) = unsafe {
-        let flags = if cfg!(target_os = "ios") {
+        let flags = if cfg!(any(target_os = "ios", target_os = "tvos")) {
             SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
         } else {
             create_window_flags(start, defer_fullscreen)
@@ -791,7 +950,7 @@ pub(crate) fn open_window_and_renderer(
         if window.is_null() {
             return Err(format!("No window: {}", sdl::error()));
         }
-        if !cfg!(target_os = "ios") {
+        if !cfg!(any(target_os = "ios", target_os = "tvos")) {
             window_place::set_minimum_size(window);
             if let Some(point) = second_screen::point() {
                 if !window_place::move_to_display_at(window, point) {
@@ -841,6 +1000,20 @@ pub(crate) fn prime_gui_touch(gui: &mut Gui) {
     }
 }
 
+/// Re-probes Linux DRM connector VRR capability for `window`'s current display so moving
+/// between fixed-refresh and VRR monitors updates VRR availability live.
+#[cfg(target_os = "linux")]
+pub(crate) fn refresh_linux_vrr_support(window: *mut SDL_Window, launcher: &mut Launcher) {
+    // SAFETY: SDL's live window on the main thread.
+    let display_id = unsafe { SDL_GetDisplayForWindow(window).0 };
+    let capable = if display_id != 0 {
+        stream::drm_vrr::display_vrr_capable(display_id, handheld::gamescope())
+    } else {
+        None
+    };
+    launcher.tearing_supported = capable != Some(false);
+}
+
 /// Probes display tearing / VRR support for the launcher and logs the active renderer and display.
 pub(crate) fn configure_display_tearing(
     window: *mut SDL_Window,
@@ -848,9 +1021,9 @@ pub(crate) fn configure_display_tearing(
     launcher: &mut Launcher,
     display: Display,
 ) {
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(windows)]
     let _ = window;
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         if let Some(info) = ios_bridge::display_info(ios_bridge::uikit_window(window)) {
             eprintln!(
@@ -873,7 +1046,7 @@ pub(crate) fn configure_display_tearing(
     }
     #[cfg(target_os = "linux")]
     {
-        launcher.tearing_supported = true;
+        refresh_linux_vrr_support(window, launcher);
     }
     #[cfg(target_os = "macos")]
     {

@@ -68,6 +68,14 @@ assert result["ok"], result
 assert result["argv"][2:4] == ["--nosocket=wayland", "--socket=x11"], result["argv"]
 assert seen["argv"] == result["argv"], seen
 
+spec = launcher.prepare_steam_launch(
+    host_ref="My PC",
+    app_ref="Hollow Knight",
+    flatpak_bin="/usr/bin/flatpak",
+)
+assert spec["ok"], spec
+assert "stream 'My PC' 'Hollow Knight'" in spec["launch_options"], spec
+
 print("compat-ok")
 """
 

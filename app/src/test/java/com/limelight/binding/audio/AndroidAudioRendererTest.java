@@ -193,6 +193,22 @@ public class AndroidAudioRendererTest {
             return skipLateNativeAudio(frames, pendingFrames) ? -1 : outputQueuedFrames();
         }
 
+        @Override long submitArrayNativeAudio(long handle, short[] samples, int length, int pendingMs,
+                                             int reserveFrames, int lateBoundMs, int trimAfterMs,
+                                             boolean needsFallback) {
+            int frames = channels > 0 ? length / channels : 0;
+            int pendingFrames = (int)((long)Math.max(0, pendingMs) * sampleRate / 1000);
+            lateChecks.add(frames);
+            latePending.add(pendingFrames);
+            if (late) {
+                return AndroidAudioDirectTest.pack(NATIVE_DIRECT_LATE_SKIPPED, outputQueuedFrames(), 0);
+            }
+            if (needsFallback) {
+                return AndroidAudioDirectTest.pack(NATIVE_DIRECT_FALLBACK, outputQueuedFrames(), 0);
+            }
+            return AndroidAudioDirectTest.pack(writeNativeAudio(samples, length), outputQueuedFrames(), 0);
+        }
+
         void play() { playDecodedAudio(new short[6], 6); }
     }
 

@@ -32,11 +32,25 @@ pub enum Answer {
     },
 }
 
+/// Whether VRR is actually active for Stream Doctor overlay warnings: requires the launch plan's
+/// effective VRR flag, no runtime VRR fallback, and fullscreen/Gamescope/KMS presentation.
+pub(crate) fn doctor_vrr_active(
+    plan_vrr: bool,
+    fell_back: bool,
+    window_mode: config::WindowMode,
+    gamescope: bool,
+    kms: bool,
+) -> bool {
+    plan_vrr
+        && !fell_back
+        && (window_mode != config::WindowMode::Windowed || gamescope || kms)
+}
+
 /// The platform this build runs on.
 pub fn platform() -> Platform {
     if cfg!(target_os = "macos") {
         Platform::MacOs
-    } else if cfg!(target_os = "ios") {
+    } else if cfg!(any(target_os = "ios", target_os = "tvos")) {
         Platform::Ios
     } else if cfg!(target_os = "linux") {
         Platform::Linux
@@ -129,32 +143,40 @@ impl Streaming {
             screen_height: screen.1,
         };
         // MetalFX is offered where its probe passed and nothing but the stream's size held it back.
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let metalfx = metalfx_supported()
             && !self.upscale_failed
             && self
                 .metalfx_blocked
                 .is_none_or(|why| why == "no upscale needed");
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         let metalfx = false;
         let bytes = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let device = DeviceFacts {
             platform: platform(),
-            constrained: crate::handheld::gamescope() || cfg!(target_os = "ios"),
+            constrained: crate::handheld::gamescope()
+                || cfg!(any(target_os = "ios", target_os = "tvos")),
             metalfx,
             upscaler: active_upscaler(
                 self.settings.upscaling,
-                cfg!(any(target_os = "macos", target_os = "ios")),
+                cfg!(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos"
+                )),
             ),
             receive_buffer: self
                 .doctor
                 .receive_buffer
                 .map(|b| (bytes(b.granted), bytes(b.asked))),
         };
-        let vrr_active = self.settings.vrr
-            && (self.settings.window_mode != config::WindowMode::Windowed
-                || crate::handheld::gamescope()
-                || crate::kms::active());
+        let vrr_active = doctor_vrr_active(
+            self.plan.vrr,
+            self.vrr.fell_back,
+            self.settings.window_mode,
+            crate::handheld::gamescope(),
+            crate::kms::active(),
+        );
         let steamos_vrr_hint = self.doctor_v2.cached_vrr_overlay_warning(
             vrr_active,
             Instant::now(),

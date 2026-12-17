@@ -56,14 +56,26 @@ pub(in crate::ui) fn preset_current(s: &Settings, vrr_offered: bool) -> presets:
             FramePacing::Smoothness => Some(presets::Pacing::Smoothness),
         },
         ultra_low_latency: !s.vsync,
-        latency_switches_on: true,
+        // `Preset::Native` enables tear-free VRR (`On`); selecting `Fastest` (`vrr_tear_free = false`)
+        // makes presets read as Custom where tear-free VRR applies instead of falsely matching Native.
+        latency_switches_on: !(vrr_offered && s.vrr && vrr_tear_free_applies() && !s.vrr_tear_free),
         power: None,
     }
 }
 
 /// The keys [`apply_preset`] sets.
-pub(super) const PRESET_KEYS: [&str; 9] =
-    ["width", "height", "native_scale", "fps", "bitrate_kbps", "vrr", "vsync", "upscaling", "frame_pacing"];
+pub(super) const PRESET_KEYS: [&str; 10] = [
+    "width",
+    "height",
+    "native_scale",
+    "fps",
+    "bitrate_kbps",
+    "vrr",
+    "vrr_tear_free",
+    "vsync",
+    "upscaling",
+    "frame_pacing",
+];
 
 /// Whether `section` holds a row a preset changes: only those show the presets.
 pub(in crate::ui) fn preset_section(section: &str) -> bool {
@@ -78,6 +90,9 @@ pub(in crate::ui) fn apply_preset(s: &mut Settings, preset: Preset) {
     s.fps = preset.fps(None).unwrap_or(0);
     s.bitrate_kbps = 0;
     s.vrr = preset.vrr();
+    if preset.vrr() {
+        s.vrr_tear_free = true;
+    }
     s.vsync = !preset.ultra_low_latency();
     s.fractional_vsync = !preset.ultra_low_latency();
     s.upscaling = defaults.upscaling;
@@ -392,6 +407,62 @@ pub(in crate::ui) fn sharp_color(s: &Settings) -> bool {
 
 pub(super) fn sharp_color_name(on: bool) -> &'static str {
     if on { tr("On") } else { tr("Off") }
+}
+
+/// "Variable refresh rate" as one choice over its two keys, which settings.json keeps as they are:
+/// `vrr` and `vrr_tear_free` (whole frames vs immediate/tearing on Windows and Linux).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::ui) enum VrrChoice {
+    Off,
+    /// Whole frames under VRR (`vrr_tear_free = true`).
+    On,
+    /// Show each frame immediately; may tear (`vrr_tear_free = false`).
+    Fastest,
+}
+
+impl VrrChoice {
+    /// The choices the list offers on platforms where `vrr_tear_free` applies.
+    pub(super) const OFFERED: [VrrChoice; 3] = [VrrChoice::Off, VrrChoice::On, VrrChoice::Fastest];
+}
+
+/// Whether `vrr_tear_free` has an effect on this platform: Windows waits out a scan under way and
+/// Linux selects Mailbox/sync flip vs Immediate/async flip; macOS and iOS have no tearing toggle.
+pub(in crate::ui) const fn vrr_tear_free_applies() -> bool {
+    cfg!(any(windows, target_os = "linux"))
+}
+
+/// The choice the saved keys make on this platform.
+pub(in crate::ui) fn vrr_choice(s: &Settings) -> VrrChoice {
+    vrr_choice_where(s, vrr_tear_free_applies())
+}
+
+/// The choice the saved keys make where `vrr_tear_free` applies, or where it does not.
+pub(in crate::ui) fn vrr_choice_where(s: &Settings, tear_free_applies: bool) -> VrrChoice {
+    if !s.vrr {
+        VrrChoice::Off
+    } else if !tear_free_applies || s.vrr_tear_free {
+        VrrChoice::On
+    } else {
+        VrrChoice::Fastest
+    }
+}
+
+/// Saves a choice into `vrr` and `vrr_tear_free`. Off leaves `vrr_tear_free` intact so toggling
+/// VRR off and back on from another surface preserves the user's preference when not overwritten.
+pub(in crate::ui) fn set_vrr_choice(s: &mut Settings, choice: VrrChoice) {
+    match choice {
+        VrrChoice::Off => s.vrr = false,
+        VrrChoice::On => (s.vrr, s.vrr_tear_free) = (true, true),
+        VrrChoice::Fastest => (s.vrr, s.vrr_tear_free) = (true, false),
+    }
+}
+
+pub(super) fn vrr_choice_name(choice: VrrChoice) -> &'static str {
+    match choice {
+        VrrChoice::Off => tr("Off"),
+        VrrChoice::On => tr("On"),
+        VrrChoice::Fastest => tr("Fastest"),
+    }
 }
 
 /// Whether fractional V-Sync can hold pictures under SDL's video driver `video_driver`: Windows'

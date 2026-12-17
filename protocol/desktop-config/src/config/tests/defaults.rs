@@ -153,11 +153,12 @@ fn a_settings_file_from_before_accessibility_loads_with_the_defaults() {
     let old: Settings = serde_json::from_str("{\"fps\": 90}").unwrap();
     assert_eq!(old.ui_zoom, 0, "Auto is the default");
     assert!(!old.high_contrast);
+    assert!(old.home_artwork, "Home artwork defaults on");
     assert_eq!(old.reduce_motion, ReduceMotion::System);
     assert_eq!(old.language, Language::System);
     let set: Settings =
-        serde_json::from_str("{\"ui_zoom\":150,\"high_contrast\":true,\"reduce_motion\":\"Reduce\",\"language\":\"German\"}").unwrap();
-    assert_eq!((set.ui_zoom, set.high_contrast, set.reduce_motion, set.language), (150, true, ReduceMotion::Reduce, Language::German));
+        serde_json::from_str("{\"ui_zoom\":150,\"high_contrast\":true,\"home_artwork\":false,\"reduce_motion\":\"Reduce\",\"language\":\"German\"}").unwrap();
+    assert_eq!((set.ui_zoom, set.high_contrast, set.home_artwork, set.reduce_motion, set.language), (150, true, false, ReduceMotion::Reduce, Language::German));
 }
 
 #[test]

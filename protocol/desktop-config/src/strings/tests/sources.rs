@@ -17,7 +17,6 @@ pub(super) const SOURCES: [(&str, &str); 107] = [
     ("ui/home.rs", include_str!("../../../../desktop-ui/src/ui/home.rs")),
     ("ui/home/actions.rs", include_str!("../../../../desktop-ui/src/ui/home/actions.rs")),
     ("ui/hero_stage.rs", include_str!("../../../../desktop-ui/src/ui/hero_stage.rs")),
-    ("ui/hero_stage/rail.rs", include_str!("../../../../desktop-ui/src/ui/hero_stage/rail.rs")),
     ("ui/demo.rs", include_str!("../../../../desktop-ui/src/ui/demo.rs")),
     ("ui/library.rs", include_str!("../../../../desktop-ui/src/ui/library.rs")),
     ("ui/library/helpers.rs", include_str!("../../../../desktop-ui/src/ui/library/helpers.rs")),
@@ -98,6 +97,7 @@ pub(super) const SOURCES: [(&str, &str); 107] = [
     ("ui/about.rs", include_str!("../../../../desktop-ui/src/ui/about.rs")),
     ("ui/latency_bench.rs", include_str!("../../../../desktop-ui/src/ui/latency_bench.rs")),
     ("ui/hdr_calibration.rs", include_str!("../../../../desktop-ui/src/ui/hdr_calibration.rs")),
+    ("ui/color_lut.rs", include_str!("../../../../desktop-ui/src/ui/color_lut.rs")),
     ("ui/control_center.rs", include_str!("../../../../desktop-ui/src/ui/control_center.rs")),
     ("ui/stream_hud.rs", include_str!("../../../../desktop-ui/src/ui/stream_hud.rs")),
     ("ui/doctor_card.rs", include_str!("../../../../desktop-ui/src/ui/doctor_card.rs")),
@@ -112,7 +112,7 @@ pub(super) const SOURCES: [(&str, &str); 107] = [
 ];
 
 /// Read for its marked texts and its toasts only: the stream code keeps its own overlay lines.
-pub(super) const MARKED_ONLY: [(&str, &str); 39] = [
+pub(super) const MARKED_ONLY: [(&str, &str); 40] = [
     ("app/launch_probe.rs", include_str!("../../../../desktop/src/app/launch_probe.rs")),
     ("stream/steamos_vrr/overlay_warning.rs", include_str!("../../../../desktop-media/src/stream/steamos_vrr/overlay_warning.rs")),
     ("stream/steamos_vrr/gr10_recovery.rs", include_str!("../../../../desktop-media/src/stream/steamos_vrr/gr10_recovery.rs")),
@@ -146,6 +146,7 @@ pub(super) const MARKED_ONLY: [(&str, &str); 39] = [
     ("stream/clipboard_sync.rs", include_str!("../../../../desktop-media/src/stream/clipboard_sync.rs")),
     ("stream/frame_warp.rs", include_str!("../../../../desktop-media/src/stream/frame_warp.rs")),
     ("stream/frame_warp/mesh.rs", include_str!("../../../../desktop-media/src/stream/frame_warp/mesh.rs")),
+    ("stream/lut.rs", include_str!("../../../../desktop-media/src/stream/lut.rs")),
     ("stream/touchpad.rs", include_str!("../../../../desktop-media/src/stream/touchpad.rs")),
     ("stream/pipeline.rs", include_str!("../../../../desktop-media/src/stream/pipeline.rs")),
     ("stream/pipeline/audio.rs", include_str!("../../../../desktop-media/src/stream/pipeline/audio.rs")),

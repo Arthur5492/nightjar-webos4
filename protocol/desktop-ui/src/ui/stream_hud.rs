@@ -305,6 +305,12 @@ impl FloatingOrbState {
         self.last_rect.is_some_and(|r| r.expand(4.0).contains(point))
     }
 
+    /// Whether the orb is on screen with no place to hit: it was hidden, and painted again since
+    /// without being laid out. Until it is, every tap on it goes to the PC.
+    pub fn lost_its_place(&self, shown: bool) -> bool {
+        shown && self.last_rect.is_none()
+    }
+
     /// Pure pointer-routing decision for stream mouse events while the floating orb is visible.
     ///
     /// - Only primary `ButtonDown` inside the orb starts an orb press (`pointer_down`).
@@ -416,11 +422,61 @@ pub fn floating_button_visible_for(
         && !mic_only
 }
 
+/// How far below the fold the stats stand there: under the orb, clear of the shoulder buttons.
+pub const LOWER_PANE_STATS: f32 = 92.0;
+
+/// The orb's place in the pane below iPhone Duo's fold, as parts of that pane: in the middle at the
+/// top, between the on-screen controller's triggers instead of over them.
+const LOWER_PANE_ORB: (f32, f32) = (0.5, 0.06);
+
+/// The orb's place on iPhone Duo held sideways: below a game's corner map, in the gap the on-screen
+/// controller leaves between its right bumper and face buttons.
+const SIDEWAYS_ORB: (f32, f32) = (1.0, 0.41);
+
+/// Where the orb rests on iPhone Duo until the player drags it.
+fn duo_orb_place(screen: Rect, below_fold: bool) -> (f32, f32) {
+    let usual = FloatingOrbState::default();
+    if below_fold {
+        LOWER_PANE_ORB
+    } else if screen.width() > screen.height() {
+        SIDEWAYS_ORB
+    } else {
+        (usual.norm_x, usual.norm_y)
+    }
+}
+
+/// The orb's `rect`, moved up or down out of the `camera`'s corner.
+fn clear_of_camera(rect: Rect, camera: Option<Rect>) -> Rect {
+    let Some(camera) = camera.filter(|camera| camera.intersects(rect)) else { return rect };
+    let y = if camera.top() > 0.0 { camera.top() - rect.height() } else { camera.bottom() };
+    Rect::from_min_size(egui::pos2(rect.left(), y), rect.size())
+}
+
 /// Draws the subtle translucent ruby Control Center orb over the stream (zero blur, zero shadow)
 /// and handles drag-to-edge snapping and click-to-open.
 pub fn floating_orb(ctx: &Context, state: &mut FloatingOrbState) -> FloatingButtonAction {
-    let viewport = super::safe_area::safe_area(ctx).inset_rect(ctx.content_rect());
-    let rect = state.rect_in(viewport);
+    let screen = ctx.content_rect();
+    let mut viewport = super::safe_area::safe_area(ctx).inset_rect(screen);
+    if let Some(duo) = super::safe_area::duo(ctx) {
+        // Standing half open: with the controls, off the picture above the fold.
+        let pane = duo.lower_pane(screen);
+        if let Some(pane) = pane {
+            viewport = viewport.intersect(pane);
+        }
+        // Where the player dragged it, it stays; otherwise it follows the phone's posture.
+        let usual = FloatingOrbState::default();
+        let at = (state.norm_x, state.norm_y);
+        if !state.dragging && [(usual.norm_x, usual.norm_y), LOWER_PANE_ORB, SIDEWAYS_ORB].contains(&at) {
+            (state.norm_x, state.norm_y) = duo_orb_place(screen, pane.is_some());
+        }
+    }
+    // iPhone Duo's outer screen: iOS keeps the whole side with the camera free, which held the orb
+    // off that edge. It may stand there, above or below the camera.
+    let camera = super::safe_area::outer_camera(ctx, screen);
+    if camera.is_some() {
+        (viewport.min.x, viewport.max.x) = (screen.left(), screen.right());
+    }
+    let rect = clear_of_camera(state.rect_in(viewport), camera);
     let mut action = FloatingButtonAction::None;
 
     egui::Area::new(Id::unique("floating-stream-button"))
@@ -453,7 +509,7 @@ pub fn floating_orb(ctx: &Context, state: &mut FloatingOrbState) -> FloatingButt
                 state.pointer_down = false;
                 if was_drag {
                     state.snap_to_nearest_edge();
-                    let snapped = state.rect_in(viewport);
+                    let snapped = clear_of_camera(state.rect_in(viewport), camera);
                     state.last_rect = Some(snapped);
                     let still_over = ctx
                         .input(|i| i.pointer.latest_pos())
@@ -721,6 +777,30 @@ mod tests {
         assert!(!floating_button_visible(true, false, true, false, false, true), "mic only");
     }
 
+    /// Held sideways, open or folded, the orb clears the on-screen controller's right bumper above
+    /// it and B below it.
+    #[test]
+    fn the_orb_on_a_sideways_duo_stands_clear_of_the_onscreen_controller() {
+        use nightjar_policy::onscreen_pad::{ControlId, PadBounds, PadLayout};
+        let layout = PadLayout::default_landscape();
+        for size in [egui::vec2(951.0, 669.0), egui::vec2(678.0, 466.0)] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let (norm_x, norm_y) = duo_orb_place(screen, false);
+            let orb = FloatingOrbState { norm_x, norm_y, ..Default::default() }.rect_in(screen);
+            let bounds = PadBounds { x: 0.0, y: 0.0, w: size.x, h: size.y };
+            let rect = |id| {
+                let (x, y, w, h) = bounds.control_rect(id, layout.controls[&id], 1.0);
+                Rect::from_center_size(egui::pos2(x, y), egui::vec2(w, h))
+            };
+            assert!(!orb.intersects(rect(ControlId::Rb)), "{size:?}: {orb:?}");
+            // B is the right third of the face buttons' middle row.
+            let face = rect(ControlId::FaceCluster);
+            let b = Rect::from_min_max(face.min + face.size() * egui::vec2(0.66, 0.33), face.max - face.size() * egui::vec2(0.0, 0.33));
+            assert!(!orb.intersects(b), "{size:?}: {orb:?} {b:?}");
+        }
+        assert_eq!(duo_orb_place(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(669.0, 951.0)), true), LOWER_PANE_ORB);
+    }
+
     #[test]
     fn floating_orb_drags_and_snaps_to_nearest_edge() {
         let vp = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
@@ -900,5 +980,90 @@ mod tests {
         assert!(!orb.hovered);
         assert!(orb.clear_hover_after_snap, "snapping away from cursor must schedule PointerGone");
         assert!(!orb.over_orb(mid), "last_rect must reflect snapped position immediately");
+    }
+
+    /// Hidden (the focus went for a moment, as folding does) and shown again, the orb takes no tap
+    /// until it is laid out once more: the overlay has to run for it.
+    #[test]
+    fn an_orb_shown_again_has_to_be_laid_out_to_take_taps() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(951.0, 669.0));
+        let ctx = Context::default();
+        let mut orb = FloatingOrbState::default();
+        let lay_out = |orb: &mut FloatingOrbState| {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                floating_orb(ui.ctx(), orb);
+            });
+            out.textures_delta.clear();
+        };
+        // egui places a new area right from its second frame.
+        lay_out(&mut orb);
+        lay_out(&mut orb);
+        let at = orb.last_rect.expect("drawn").center();
+        assert!(!orb.lost_its_place(true) && orb.over_orb(at));
+        orb.last_rect = None;
+        assert!(!orb.lost_its_place(false), "hidden, it needs no place");
+        assert!(orb.lost_its_place(true) && !orb.over_orb(at));
+        lay_out(&mut orb);
+        assert!(!orb.lost_its_place(true) && orb.over_orb(at));
+    }
+
+    /// iPhone Duo's outer screen: the orb reaches both sides whichever way around the phone is held,
+    /// and never stands on the camera.
+    #[test]
+    fn on_the_outer_screen_the_orb_reaches_the_cameras_side() {
+        use crate::ui::safe_area::{set_mobile_context, Duo, MobileContext, SafeAreaInsets};
+        let sideways = egui::vec2(678.0, 466.0);
+        for (size, left, right, camera) in [
+            (sideways, 84.0, 0.0, egui::pos2(42.0, 42.0)),
+            (sideways, 0.0, 84.0, egui::pos2(636.0, 424.0)),
+            (egui::vec2(466.0, 678.0), 0.0, 84.0, egui::pos2(424.0, 42.0)),
+        ] {
+            let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), size);
+            let safe = SafeAreaInsets { left, right, bottom: 34.0, ..SafeAreaInsets::ZERO };
+            for (x, y) in [(0.0, 0.0), (0.0, 0.5), (0.0, 1.0), (1.0, 0.0), (1.0, 0.5), (1.0, 1.0)] {
+                let ctx = Context::default();
+                set_mobile_context(&ctx, MobileContext { safe, duo: Some(Duo::default()), ..MobileContext::default() });
+                let mut orb = FloatingOrbState { norm_x: x, norm_y: y, ..FloatingOrbState::default() };
+                for _ in 0..2 {
+                    let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        floating_orb(ui.ctx(), &mut orb);
+                    });
+                    out.textures_delta.clear();
+                }
+                let at = orb.last_rect.expect("drawn");
+                let gap = if x == 0.0 { at.left() } else { size.x - at.right() };
+                assert!((gap - FLOATING_ORB_MARGIN).abs() < 1.0, "{size:?} {x} {y}: {at:?}");
+                assert!(!Rect::from_center_size(camera, Vec2::splat(80.0)).intersects(at), "{size:?} {x} {y}: {at:?}");
+                assert!(screen.contains_rect(at), "{at:?}");
+            }
+        }
+    }
+
+    /// iPhone Duo: half open the orb stands below the fold, between the triggers; flat, it returns.
+    #[test]
+    fn on_a_half_open_duo_the_orb_stands_below_the_fold() {
+        use crate::ui::safe_area::{set_mobile_context, Duo, MobileContext};
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(669.0, 951.0));
+        let fold = Rect::from_min_size(egui::pos2(0.0, 455.5), egui::vec2(669.0, 40.0));
+        let ctx = Context::default();
+        let mut orb = FloatingOrbState::default();
+        let mut place = |fold: Option<Rect>| {
+            set_mobile_context(&ctx, MobileContext { duo: Some(Duo { fold, ..Duo::default() }), ..MobileContext::default() });
+            // egui learns a new area's size in its first frame and places it right from the second.
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    floating_orb(ui.ctx(), &mut orb);
+                });
+                out.textures_delta.clear();
+            }
+            orb.last_rect.expect("drawn")
+        };
+        let half = place(Some(fold));
+        assert!(half.top() > fold.bottom() && (half.center().x - 334.5).abs() < 2.0, "{half:?}");
+        let flat = place(None);
+        assert!(flat.top() < fold.top() && flat.right() > 600.0, "{flat:?}");
     }
 }

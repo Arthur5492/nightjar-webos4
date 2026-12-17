@@ -211,6 +211,9 @@ final class GameStreamLoops {
                     // Also fires when a foldable moves the stream to its other screen.
                     game.videoOutput.reportDisplayCaps();
                     game.videoOutput.onDisplayModesChanged();
+                    if (game.decoderRenderer != null) {
+                        game.decoderRenderer.onOutputDisplayChanged(display);
+                    }
                 }
             }
         };

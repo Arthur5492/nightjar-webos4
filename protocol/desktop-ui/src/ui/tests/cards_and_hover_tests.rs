@@ -668,3 +668,95 @@ fn identical_game_titles_on_two_pcs_do_not_share_cover_animation() {
     assert_eq!(f.ctx.animate_bool_with_time(id_b, false, 0.09), 0.0);
     let _ = tex_b;
 }
+
+/// iPhone Duo's outer screen is narrower than a dialog asks for: one that is up while the phone is
+/// folded and opened again keeps its words and its buttons on the screen, and OK closes it.
+#[test]
+fn a_dialog_stays_on_either_screen_of_a_duo_and_ok_closes_it() {
+    use super::super::safe_area::{set_mobile_context, Duo, MobileContext};
+    let (outer, inner) = (vec2(466.0, 678.0), vec2(951.0, 669.0));
+    for sizes in [[inner, outer], [outer, inner]] {
+        let mut f = Frames::new(record("PC", true, true), Reach::Online);
+        set_mobile_context(&f.ctx, MobileContext { touch_device: true, duo: Some(Duo::default()), ..MobileContext::default() });
+        f.size = sizes[0];
+        f.l.message("The stream ended", "The stream ended unexpectedly (error 0x80004005). The PC reported: the client's control stream timed out");
+        f.settle();
+        f.size = sizes[1];
+        f.settle();
+        f.settle();
+        let screen = f.ctx.content_rect();
+        for part in ["The stream ended", "OK"] {
+            let rect = f.placed.iter().find(|(t, ..)| t == part).map(|&(_, r, _)| r).unwrap_or_else(|| panic!("{part} is drawn"));
+            assert!(screen.shrink2(vec2(28.0, 0.0)).contains_rect(rect), "{part} at {rect:?} on {screen:?}");
+        }
+        let ok = f.placed.iter().find(|(t, ..)| t == "OK").map(|&(_, r, _)| r.center()).expect("OK");
+        f.click_at(ok, egui::PointerButton::Primary);
+        f.settle();
+        assert!(matches!(f.l.dialog, Dialog::None), "OK closes it");
+    }
+}
+
+/// On a closed iPhone Duo the section chips are one line that scrolls: More settings moves it, so
+/// the chips it adds past the end come into view.
+#[test]
+fn more_settings_shows_the_chips_it_adds_on_a_closed_duo() {
+    use super::super::safe_area::{set_mobile_context, Duo, MobileContext};
+    let mut f = Frames::new(record("PC", true, true), Reach::Online);
+    set_mobile_context(&f.ctx, MobileContext { touch_device: true, duo: Some(Duo::default()), ..MobileContext::default() });
+    f.size = vec2(466.0, 678.0);
+    f.l.go(Screen::Settings);
+    f.settle();
+    let chip = |f: &Frames, name: &str| f.placed.iter().find(|(t, ..)| t == name).map(|&(_, r, clip)| (r, clip)).unwrap_or_else(|| panic!("{name} is drawn"));
+    // To the line's end, as a finger drags it there.
+    let (rect, clip) = chip(&f, "Controller");
+    f.frame(vec![
+        egui::Event::PointerMoved(Pos2::new(clip.center().x, rect.center().y)),
+        egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(-2000.0, 0.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Wheel },
+    ]);
+    f.settle();
+    f.settle();
+    let (before, clip) = chip(&f, "More settings");
+    assert!(before.right() <= clip.right(), "{before:?} in {clip:?}");
+    f.click_at(before.center(), egui::PointerButton::Primary);
+    f.settle();
+    f.settle();
+    let (after, clip) = chip(&f, "More settings");
+    assert!(after.left() < clip.left() + 40.0, "{after:?} in {clip:?}");
+    assert!(f.placed.iter().any(|(t, r, clip)| t == "Profiles" && clip.contains_rect(*r)), "Profiles is in view");
+}
+
+/// On an open iPhone Duo held sideways the section list stands left of the fold and the rows right
+/// of it, nothing across it.
+#[test]
+fn settings_stand_on_both_sides_of_an_open_duos_fold() {
+    use super::super::safe_area::{set_mobile_context, Duo, MobileContext};
+    let mut f = Frames::new(record("PC", true, true), Reach::Online);
+    set_mobile_context(&f.ctx, MobileContext { touch_device: true, duo: Some(Duo::default()), ..MobileContext::default() });
+    f.size = vec2(951.0, 669.0);
+    f.l.go(Screen::Settings);
+    f.l.settings_view.section = "Audio";
+    f.settle();
+    let at = |name: &str| f.placed.iter().filter(|(t, ..)| t == name).map(|&(_, r, _)| r).collect::<Vec<_>>();
+    for name in ["Recommended", "Controller", "More settings"] {
+        let rects = at(name);
+        assert!(!rects.is_empty() && rects.iter().all(|r| r.right() < 455.5), "{name}: {rects:?}");
+    }
+    let rows = at("Audio channels");
+    assert!(!rows.is_empty() && rows.iter().all(|r| r.left() > 495.5), "{rows:?}");
+}
+
+/// Closing the phone on a section whose chip stands past the line's end brings that chip into view.
+#[test]
+fn a_closed_duo_shows_the_open_sections_chip() {
+    use super::super::safe_area::{set_mobile_context, Duo, MobileContext};
+    let mut f = Frames::new(record("PC", true, true), Reach::Online);
+    set_mobile_context(&f.ctx, MobileContext { touch_device: true, duo: Some(Duo::default()), ..MobileContext::default() });
+    f.size = vec2(466.0, 678.0);
+    f.l.go(Screen::Settings);
+    f.l.settings_view.section = "App";
+    f.settle();
+    f.settle();
+    // Clear of the fade at the line's right end, too. The page's title is the larger "App".
+    let chips: Vec<_> = f.placed.iter().filter(|(t, r, _)| t == "App" && r.height() < 24.0).collect();
+    assert!(chips.iter().any(|(_, r, clip)| r.left() > clip.left() && r.right() < clip.right() - 40.0), "{chips:?}");
+}

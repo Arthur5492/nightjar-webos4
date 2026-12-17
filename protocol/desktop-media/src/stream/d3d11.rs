@@ -12,11 +12,13 @@ use super::gpu_planes::{Lease, Planes};
 use super::pyrowave_sdk::FenceWatchdog;
 
 mod filter;
+mod lut;
 mod packed;
 mod resources;
 mod surface_cache;
 
 pub use filter::Filter;
+pub use lut::LutPass;
 pub use packed::Packed;
 pub use resources::BackBuffer;
 pub(crate) use resources::{hand_back, surface_parameters, surface_view};
@@ -42,7 +44,7 @@ unsafe fn create_dynamic_cb(device: &ID3D11Device, byte_width: u32) -> windows::
     Ok(buffer.unwrap())
 }
 
-unsafe fn write_cb<T>(context: &ID3D11DeviceContext, buffer: &ID3D11Buffer, value: &T) -> windows::core::Result<()> {
+pub(super) unsafe fn write_cb<T>(context: &ID3D11DeviceContext, buffer: &ID3D11Buffer, value: &T) -> windows::core::Result<()> {
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     // SAFETY: Caller guarantees `buffer` is a dynamic CB of at least `size_of::<T>()` bytes on `context`'s device.
     unsafe {

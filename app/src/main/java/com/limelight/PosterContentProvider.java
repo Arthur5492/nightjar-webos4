@@ -27,6 +27,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.List;
 
+/**
+ * Read-only {@link ContentProvider} serving cached box art and generated title posters for
+ * Android TV channels and launchers.
+ */
 public class PosterContentProvider extends ContentProvider {
 
 

@@ -6,6 +6,10 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
+/**
+ * Base class for userspace USB controller drivers managing per-device USB worker serialization
+ * and controller input/output capabilities.
+ */
 public abstract class AbstractController {
     // USB transfers can block for seconds when a pad fails. Each USB device's start and release
     // run in order on that device's own worker, never on the caller's (often the main) thread,

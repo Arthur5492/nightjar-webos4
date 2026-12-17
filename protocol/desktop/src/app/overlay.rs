@@ -319,13 +319,7 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
     }
     let curtain = s.curtain_view();
     let osc_visible = cfg!(target_os = "ios")
-        && nightjar_policy::onscreen_pad::should_show_onscreen_pad(
-            s.settings.show_onscreen_controls,
-            s.settings.osc_auto_hide,
-            s.settings.osc_only_l3_r3,
-            pads.connected_count() > 0,
-        )
-        && s.sends_controllers()
+        && s.onscreen_pad_shown(pads)
         && !s.menu_visible
         && curtain.is_none()
         && !mic_only
@@ -366,6 +360,16 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         s.kms_overlay_hidden();
         return false;
     }
+    if s.menu_visible {
+        // The Control Center's rows name their keys only with a keyboard in hand, as the launcher's.
+        nightjar_desktop_ui::menu_style::set_keys_named(&gui.ctx, overlay.input.names_keys());
+        // The tiles' buttons as the controllers in hand label them, none without one.
+        nightjar_desktop_ui::stream_menu::set_pad_style(
+            &gui.ctx,
+            (pads.connected_count() > 0)
+                .then(|| glyphs::Style::of_brands(pads.pads.iter().map(gamepad::Pad::brand))),
+        );
+    }
     // A stream started from the command line never drew the launcher, which loads these too.
     overlay.ensure_fonts(&gui.ctx, strings::current(), &s.facts.app_name, &s.facts.host_name);
     let zoom_key = (s.menu_visible, overlay.ui_zoom, overlay.control_center_scale);
@@ -382,18 +386,26 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
     } else if let Some(zoom) = overlay.cached_zoom_factor {
         s.mobile.ui_zoom_factor = zoom.max(0.1);
     }
-    let mobile_ctx = if cfg!(target_os = "ios") {
+    let mobile_ctx = if cfg!(any(target_os = "ios", target_os = "tvos")) {
         let zoom = overlay.cached_zoom_factor.unwrap_or_else(|| gui.ctx.zoom_factor());
         startup::mobile_context_with_info(window, zoom, overlay.cached_ios_info)
     } else {
         ui::safe_area::MobileContext::default()
     };
+    // iPhone Duo: folding changes the screen's insets a moment after its size, and takes the focus
+    // for a moment, which hides the orb and forgets its place. Neither shows in the digest: without
+    // a pass of its own the orb was painted again from before, and its taps went to the PC.
+    let duo_moved = mobile_ctx.duo.is_some()
+        && (overlay.mobile_context_set != Some(mobile_ctx)
+            || overlay.floating_orb.lost_its_place(floating_orb_shown));
     if overlay.mobile_context_set != Some(mobile_ctx) {
         ui::safe_area::set_mobile_context(&gui.ctx, mobile_ctx);
         overlay.mobile_context_set = Some(mobile_ctx);
     }
     let mode = s.overlay_mode;
-    let (anchor, offset) = overlay_anchor(s.overlay_corner);
+    // iPhone Duo's outer screen has its camera in a corner; other devices keep the overlay's place.
+    let clear_of = if ios_bridge::known_foldable() { mobile_ctx.safe } else { ui::safe_area::SafeAreaInsets::ZERO };
+    let (anchor, offset) = overlay_anchor(s.overlay_corner, clear_of);
     let visible = s.overlay_visible;
     let _ = overlay.formatted_title(&s.facts.app_name, &s.facts.host_name);
     // Screen readers get the menu and the Remote Input screen, not every frame of the overlay.
@@ -424,7 +436,7 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         (overlay.floating_orb.norm_x, overlay.floating_orb.norm_y),
         osc_visible,
     );
-    if !gui::overlay_must_run(gui.overlay_shown(), digest, live, gui.input_pending(), gui.animating()) {
+    if !gui::overlay_must_run(gui.overlay_shown(), digest, live || duo_moved, gui.input_pending(), gui.animating()) {
         if std::mem::take(&mut overlay.menu_was_visible) {
             gui.platform(window, &egui::PlatformOutput::default());
         }
@@ -546,6 +558,11 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
                 ui::stream_hud::Stats::Lines { title: &title, lines: s.overlay.lines(mode) }
             };
             let (panel, text) = (nightjar_policy::overlay::panel_alpha(s.overlay_opacity), nightjar_policy::overlay::text_alpha(s.overlay_opacity));
+            // iPhone Duo standing half open: off the picture too, in the middle under the menu button.
+            let pane = ui::safe_area::duo(&ctx).and_then(|duo| duo.lower_pane(ctx.content_rect()));
+            let (anchor, offset) = pane.map_or((anchor, offset), |pane| {
+                (egui::Align2::CENTER_TOP, egui::vec2(0.0, pane.top() + ui::stream_hud::LOWER_PANE_STATS))
+            });
             ui::stream_hud::stats_at(&ctx, anchor, offset, stats, panel, text);
         }
         if let Some(text) = &toast {
@@ -554,14 +571,18 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         if osc_visible || overlay.osc_editor.active {
             let screen = ctx.content_rect();
             let safe = ui::safe_area::safe_area(&ctx);
+            // iPhone Duo standing half open: below the fold, off the picture, where touches look
+            // for them too (`MobileRuntime::controls_pane`).
+            let pane = ui::safe_area::duo(&ctx).and_then(|duo| duo.lower_pane(screen));
             let usable = safe.inset_rect(screen);
+            let usable = pane.map_or(usable, |pane| usable.intersect(pane));
             let bounds = nightjar_policy::onscreen_pad::PadBounds {
                 x: usable.left(),
                 y: usable.top(),
                 w: usable.width().max(1.0),
                 h: usable.height().max(1.0),
             };
-            let portrait = screen.height() > screen.width();
+            let portrait = screen.height() > screen.width() && pane.is_none();
             let global_scale = (s.settings.osc_scale.clamp(60, 160) as f32) / 100.0;
             let face_style = match s.settings.emulated_controller.as_str() {
                 "ps4" | "ps5" | "playstation" => ui::onscreen_pad::FaceGlyphStyle::PlayStation,
@@ -599,6 +620,9 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
                 }
             } else {
                 let layout = s.mobile.active_layout(portrait);
+                if let Some(pane) = pane {
+                    ui::onscreen_pad::draw_deck(&ctx, pane);
+                }
                 ui::onscreen_pad::draw_overlay(
                     &ctx,
                     bounds,
@@ -685,6 +709,7 @@ fn overlay_digest(
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     live.hash(&mut hasher);
+    s.mobile.controls_pane.is_some().hash(&mut hasher);
     osc_visible.hash(&mut hasher);
     if osc_visible {
         let st = s.mobile.pad_runtime.state;
@@ -726,14 +751,17 @@ fn overlay_digest(
     hasher.finish()
 }
 
-/// Where the overlay sits: its corner, 16 points in from both edges.
-pub(crate) fn overlay_anchor(corner: config::OverlayCorner) -> (egui::Align2, egui::Vec2) {
+/// Where the overlay sits: its corner, 16 points in from both edges and clear of a notch or a
+/// corner camera (`safe`).
+pub(crate) fn overlay_anchor(corner: config::OverlayCorner, safe: ui::safe_area::SafeAreaInsets) -> (egui::Align2, egui::Vec2) {
     use config::OverlayCorner;
+    let (left, right) = (16.0 + safe.left, -16.0 - safe.right);
+    let (top, bottom) = (16.0 + safe.top, -16.0 - safe.bottom);
     match corner {
-        OverlayCorner::TopLeft => (egui::Align2::LEFT_TOP, egui::vec2(16.0, 16.0)),
-        OverlayCorner::TopRight => (egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0)),
-        OverlayCorner::BottomLeft => (egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -16.0)),
-        OverlayCorner::BottomRight => (egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0)),
+        OverlayCorner::TopLeft => (egui::Align2::LEFT_TOP, egui::vec2(left, top)),
+        OverlayCorner::TopRight => (egui::Align2::RIGHT_TOP, egui::vec2(right, top)),
+        OverlayCorner::BottomLeft => (egui::Align2::LEFT_BOTTOM, egui::vec2(left, bottom)),
+        OverlayCorner::BottomRight => (egui::Align2::RIGHT_BOTTOM, egui::vec2(right, bottom)),
     }
 }
 

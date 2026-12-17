@@ -5,13 +5,14 @@
 //! shorts the same way; AC3 and E-AC3 frames go to `bridgeArPlayEncoded` as bytes.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use jni::objects::{GlobalRef, JShortArray};
 
 use nightjar_core::sdp::VIDEO_FORMAT_MASK_PYROWAVE;
 use nightjar_core::session::{
-    self, AudioRenderer, AudioSetup, DecodeStatus, VideoDecoder, VideoSetup,
+    self, AudioGauges, AudioRenderer, AudioSetup, ChunkBatch, DecodeStatus, VideoChunk,
+    VideoDecoder, VideoSetup,
 };
 use nightjar_core::video::{BufferType, Frame, FrameBuffer};
 use rubylight_protocol::pyrowave::PACKET_FRAME_END;
@@ -95,7 +96,7 @@ pub struct Video {
     pyrowave: bool,
     /// The "Video data straight to the decoder" setting, for [`direct_hand_off`].
     codec_direct: bool,
-    chunks: ChunkBatch,
+    chunks: ChunkScratch,
     /// A frame went to the decoder: the launch curtain has heard of the first picture.
     pictured: bool,
 }
@@ -110,74 +111,204 @@ impl Video {
             direct: false,
             pyrowave: false,
             codec_direct,
-            chunks: ChunkBatch::default(),
+            chunks: ChunkScratch::default(),
             pictured: false,
         }
     }
 
-    /// Hands the collected chunks to `bridgeDrSubmitChunks`, in the frame buffer: Java's renderer
-    /// copies them out before it returns, and the frame comes after them on this thread.
+    /// Hands the collected chunks to `bridgeDrSubmitChunks`: Java's renderer copies them out
+    /// before it returns, and the frame comes after them on this thread.
     fn flush_chunks(&mut self) {
         if self.chunks.bytes.is_empty() {
             return;
         }
-        if self.direct {
-            self.flush_chunks_in_place();
-            return;
-        }
-        let b = Arc::clone(&self.bridge);
-        let needed = self.chunks.bytes.len();
-        let (chunks, buffer, capacity) = (&self.chunks, &mut self.buffer, &mut self.capacity);
-        b.with_env(|env| {
-            if needed > *capacity || buffer.is_none() {
-                let size = grown_capacity(needed, *capacity);
-                let array = env.new_byte_array(size as i32)?;
-                *buffer = Some(env.new_global_ref(array)?);
-                *capacity = size;
-            }
-            let buffer = buffer.as_ref().expect("allocated above");
-            env.set_byte_array_region(byte_array(buffer), 0, bridge::jbytes(&chunks.bytes))?;
-            let args = [
-                bridge::object(buffer.as_obj()),
-                bridge::int(needed as i32),
-                jni::objects::JValue::Bool(chunks.first.into()).as_jni(),
-            ];
-            b.void(env, b.m.dr_chunks, &args);
-            Ok(())
-        });
-        self.chunks.clear();
+        let Self {
+            bridge,
+            buffer,
+            capacity,
+            direct,
+            pyrowave,
+            chunks,
+            ..
+        } = self;
+        let first = chunks.first;
+        flush_bytes(
+            bridge,
+            buffer,
+            capacity,
+            *direct,
+            *pyrowave,
+            &chunks.bytes,
+            first,
+        );
+        chunks.clear();
     }
+}
 
-    /// The same batch as [`flush_chunks`](Self::flush_chunks), as a direct buffer over the batch's
-    /// own memory (`debug.nightjar.pyro_direct`, as for frames): Java's renderer reads it during
-    /// the call, and `self.chunks` is not touched until the call returns, so the bytes stay put.
-    fn flush_chunks_in_place(&mut self) {
-        let b = Arc::clone(&self.bridge);
-        let (bytes, first, pyrowave) = (&self.chunks.bytes, self.chunks.first, self.pyrowave);
-        let length = bytes.len();
-        b.with_env(|env| {
-            // SAFETY: Native PyroWave reads `bytes` synchronously during this call only;
-            // `self.chunks` is neither moved nor cleared until after the call returns.
-            if pyrowave {
-                let args = [
-                    bridge::long(bytes.as_ptr() as usize as i64),
-                    bridge::int(length as i32),
-                    jni::objects::JValue::Bool(first.into()).as_jni(),
-                ];
-                b.void(env, b.m.dr_chunks_raw, &args);
-                return Ok(());
-            }
-            let direct = unsafe { env.new_direct_byte_buffer(bytes.as_ptr().cast_mut(), length)? };
+/// Sends one batch of records-envelope bytes to Java. With `direct`, the bytes are handed over
+/// in place as a direct buffer (or raw native pointer for PyroWave) and only read during the
+/// call; otherwise they are copied into the reusable Java `byte[]`. The caller keeps `bytes`
+/// alive across the whole synchronous JNI call.
+fn flush_bytes(
+    bridge: &Arc<Bridge>,
+    buffer: &mut Option<GlobalRef>,
+    capacity: &mut usize,
+    direct: bool,
+    pyrowave: bool,
+    bytes: &[u8],
+    first: bool,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    if direct {
+        flush_bytes_in_place(bridge, pyrowave, bytes, first);
+        return;
+    }
+    let b = Arc::clone(bridge);
+    let needed = bytes.len();
+    b.with_env(|env| {
+        if needed > *capacity || buffer.is_none() {
+            let size = grown_capacity(needed, *capacity);
+            let array = env.new_byte_array(size as i32)?;
+            *buffer = Some(env.new_global_ref(array)?);
+            *capacity = size;
+        }
+        let buffer = buffer.as_ref().expect("allocated above");
+        env.set_byte_array_region(byte_array(buffer), 0, bridge::jbytes(bytes))?;
+        let args = [
+            bridge::object(buffer.as_obj()),
+            bridge::int(needed as i32),
+            jni::objects::JValue::Bool(first.into()).as_jni(),
+        ];
+        b.void(env, b.m.dr_chunks, &args);
+        Ok(())
+    });
+}
+
+/// The direct path of [`flush_bytes`]: Java's renderer reads the bytes during the synchronous
+/// call only, so no pointer outlives this function.
+fn flush_bytes_in_place(bridge: &Arc<Bridge>, pyrowave: bool, bytes: &[u8], first: bool) {
+    let b = Arc::clone(bridge);
+    let length = bytes.len();
+    b.with_env(|env| {
+        // SAFETY: Java or native PyroWave reads `bytes` synchronously during this call only;
+        // the caller does not move or clear the backing memory until after the call returns.
+        if pyrowave {
             let args = [
-                bridge::object(&direct),
+                bridge::long(bytes.as_ptr() as usize as i64),
                 bridge::int(length as i32),
                 jni::objects::JValue::Bool(first.into()).as_jni(),
             ];
-            b.void(env, b.m.dr_chunks_direct, &args);
-            Ok(())
-        });
-        self.chunks.clear();
+            b.void(env, b.m.dr_chunks_raw, &args);
+            return Ok(());
+        }
+        let direct = unsafe { env.new_direct_byte_buffer(bytes.as_ptr().cast_mut(), length)? };
+        let args = [
+            bridge::object(&direct),
+            bridge::int(length as i32),
+            jni::objects::JValue::Bool(first.into()).as_jni(),
+        ];
+        b.void(env, b.m.dr_chunks_direct, &args);
+        Ok(())
+    });
+}
+
+/// Dispatches one staged [`ChunkBatch`] in arrival order, preferring zero-copy runs straight
+/// from the batch's single backing buffer through its checked [`ChunkBatch::framed_range`]
+/// slice where `flush` can read them synchronously. Only chunks that must carry over to a later
+/// call (or combine with carried-over bytes) are copied into `scratch`, in the same batches
+/// [`Video::chunk`] would have made.
+fn dispatch_batch(
+    batch: &ChunkBatch,
+    scratch: &mut ChunkScratch,
+    mut flush: impl FnMut(&[u8], bool),
+) -> i32 {
+    let len = batch.len();
+    let mut index = 0;
+    while index < len {
+        let chunk = batch.get(index).expect("chunk index within batch");
+        // A packet that starts a frame drops what is left of the last one, as `ChunkBatch`
+        // does for one-at-a-time `chunk()` calls.
+        if chunk.first && !scratch.bytes.is_empty() {
+            scratch.clear();
+        }
+        if !scratch.bytes.is_empty() {
+            let dispatch = scratch.push_framed(&chunk);
+            index += 1;
+            if dispatch {
+                flush(&scratch.bytes, scratch.first);
+                scratch.clear();
+            }
+            continue;
+        }
+        // The scratch buffer is empty: find the longest contiguous run of this batch that
+        // reaches a batch boundary (the frame's end, or the batch size) and hand it over in
+        // place. The batch's chunks share one backing buffer, so the checked range slice is
+        // directly the records-envelope bytes `flush` reads.
+        let run_start = index;
+        let mut run_bytes = 0usize;
+        let mut j = index;
+        let mut boundary = None;
+        while j < len {
+            let next = batch.get(j).expect("chunk index within batch");
+            if j > run_start && next.first {
+                // A frame starts before this unfinished run flushed: the run is dropped.
+                break;
+            }
+            run_bytes = run_bytes.saturating_add(next.framed.len());
+            if next.flags & PACKET_FRAME_END != 0 || run_bytes >= CHUNK_BATCH_BYTES {
+                boundary = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        if let Some(end) = boundary {
+            let first = batch
+                .get(run_start)
+                .is_some_and(|chunk| chunk.first);
+            let run = batch
+                .framed_range(run_start..end + 1)
+                .expect("a boundary within the batch has a framed range");
+            flush(run, first);
+            index = end + 1;
+            continue;
+        }
+        // No boundary: buffer the run for the next call (or until the frame ends). A `first`
+        // boundary drops the unfinished prefix instead of copying it.
+        let stopped_at_first = j < len && batch.get(j).is_some_and(|chunk| chunk.first);
+        if !stopped_at_first {
+            for k in run_start..j {
+                let Some(next) = batch.get(k) else {
+                    break;
+                };
+                let dispatch = scratch.push_framed(&next);
+                if dispatch {
+                    flush(&scratch.bytes, scratch.first);
+                    scratch.clear();
+                }
+            }
+        }
+        index = j;
     }
+    len as i32
+}
+
+/// Dispatches a `VideoDecoder::chunks` slice of descriptors through the same batching as
+/// [`dispatch_batch`], copying each chunk's framed bytes into `scratch` because the descriptors
+/// need not share one backing buffer.
+fn dispatch_chunks(
+    chunks: &[VideoChunk<'_>],
+    scratch: &mut ChunkScratch,
+    mut flush: impl FnMut(&[u8], bool),
+) -> i32 {
+    for chunk in chunks {
+        if scratch.push_framed(chunk) {
+            flush(&scratch.bytes, scratch.first);
+            scratch.clear();
+        }
+    }
+    chunks.len() as i32
 }
 
 /// The size of a new frame array for `needed` bytes when the `capacity` one is too small: half as
@@ -199,13 +330,13 @@ const CHUNK_BATCH_BYTES: usize = 32 * 1024;
 /// envelope's own layout: per packet its byte length, its flags and its payload. The buffer is
 /// reused, so once it has grown a frame's chunks allocate nothing.
 #[derive(Default)]
-struct ChunkBatch {
+struct ChunkScratch {
     bytes: Vec<u8>,
     /// The batch starts with the first packet of a frame.
     first: bool,
 }
 
-impl ChunkBatch {
+impl ChunkScratch {
     /// Adds a packet; true when the batch should go now, because the packet ends the frame or
     /// the batch is full. A packet that starts a frame drops what is left of the last one, whose
     /// frame never came (the decoder thread takes chunks and frames in arrival order).
@@ -219,6 +350,16 @@ impl ChunkBatch {
         self.bytes.extend_from_slice(&flags.to_le_bytes());
         self.bytes.extend_from_slice(payload);
         flags & PACKET_FRAME_END != 0 || self.bytes.len() >= CHUNK_BATCH_BYTES
+    }
+
+    /// Adds a [`VideoChunk`] by copying its already-framed bytes into the scratch buffer.
+    fn push_framed(&mut self, chunk: &VideoChunk<'_>) -> bool {
+        if chunk.first {
+            self.bytes.clear();
+            self.first = true;
+        }
+        self.bytes.extend_from_slice(chunk.framed);
+        chunk.flags & PACKET_FRAME_END != 0 || self.bytes.len() >= CHUNK_BATCH_BYTES
     }
 
     fn clear(&mut self) {
@@ -471,6 +612,36 @@ impl VideoDecoder for Video {
         }
     }
 
+    fn chunks(&mut self, chunks: &[VideoChunk<'_>]) -> i32 {
+        let direct = self.direct;
+        let pyrowave = self.pyrowave;
+        let Self {
+            bridge,
+            buffer,
+            capacity,
+            chunks: scratch,
+            ..
+        } = self;
+        dispatch_chunks(chunks, scratch, |bytes, first| {
+            flush_bytes(bridge, buffer, capacity, direct, pyrowave, bytes, first);
+        })
+    }
+
+    fn chunk_batch(&mut self, batch: &ChunkBatch) -> i32 {
+        let direct = self.direct;
+        let pyrowave = self.pyrowave;
+        let Self {
+            bridge,
+            buffer,
+            capacity,
+            chunks: scratch,
+            ..
+        } = self;
+        dispatch_batch(batch, scratch, |bytes, first| {
+            flush_bytes(bridge, buffer, capacity, direct, pyrowave, bytes, first);
+        })
+    }
+
     fn stop(&mut self) {
         self.bridge.post(self.bridge.m.dr_stop, &[]);
     }
@@ -559,10 +730,13 @@ pub struct Audio {
     try_direct_audio: bool,
     /// An AC3 or E-AC3 frame over [`MAX_ENCODED_FRAME`] was dropped and logged.
     oversized_logged: bool,
+    /// The session's lock-free pending-audio gauge, bound by the engine as soon as the session
+    /// starts; reads take only atomics and never `ENGINE.audio_gauges`.
+    gauges: Arc<OnceLock<AudioGauges>>,
 }
 
 impl Audio {
-    pub fn new(bridge: Arc<Bridge>, passthrough: u8) -> Self {
+    pub fn new(bridge: Arc<Bridge>, passthrough: u8, gauges: Arc<OnceLock<AudioGauges>>) -> Self {
         Self {
             bridge,
             mode: AudioMode::Opus,
@@ -574,8 +748,15 @@ impl Audio {
             array: None,
             try_direct_audio: false,
             oversized_logged: false,
+            gauges,
         }
     }
+}
+
+/// The audio backlog in milliseconds from a session-owned gauge slot: lock-free (an atomic load
+/// on the `OnceLock` plus the session's gauge atomics), 0 before the engine binds the session.
+pub(crate) fn pending_audio_ms(gauges: &OnceLock<AudioGauges>) -> u32 {
+    gauges.get().map_or(0, |g| g.pending_audio_ms())
 }
 
 /// The AC3 or E-AC3 frame to play: `None` for a lost frame, or one over [`MAX_ENCODED_FRAME`],
@@ -788,7 +969,7 @@ impl AudioRenderer for Audio {
         }
         let pcm = &self.pcm[..samples];
         crate::audio_haptics::tap_pcm(pcm, self.channels, self.sample_rate);
-        let pending_ms = crate::engine::pending_audio_ms() as i32;
+        let pending_ms = pending_audio_ms(&self.gauges) as i32;
         let try_direct = &mut self.try_direct_audio;
         b.with_env(|env| {
             if *try_direct {

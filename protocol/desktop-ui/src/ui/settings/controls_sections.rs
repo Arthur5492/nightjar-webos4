@@ -140,30 +140,110 @@ pub(super) fn draw_controls_sections(
         rows.note(super::tv::system_keys_note().to_owned(), *ON_SURFACE_VARIANT);
     }
     let tv = rows.tv;
-    setting_row(ui, s, rows, &["capture_system_keys", "system_keys_fullscreen_only"], "Send system keys", if cfg!(any(target_os = "macos", target_os = "ios")) { en("Send system shortcuts like Command+Tab and the Command key to the PC instead of this device. In full screen only captures them when full screen. macOS keeps some system shortcuts (such as Command+Tab) on this device; those cannot be captured.") } else if video_driver() == "wayland" { en("Send system shortcuts like Alt+Tab and Windows key to the PC instead of this device. In full screen only captures them when full screen. On Wayland the compositor keeps Alt+Tab and the Super key on this desktop; those cannot be captured.") } else { en("Send system shortcuts like Alt+Tab and Windows key to the PC instead of this device. In full screen only captures them when full screen.") }, |ui, s| {
-        let saved = SystemKeys::from_saved(s.capture_system_keys, s.system_keys_fullscreen_only);
-        // A TV app is always full screen: treat a synced FullScreen choice as Always.
-        let current = if tv && saved == SystemKeys::FullScreen { SystemKeys::Always } else { saved };
-        let mut choice = current;
-        let response = Combo::from_id_salt("system-keys").selected_text(tr(system_keys_name(current))).show_ui(ui, |ui| {
-            for each in SystemKeys::ALL {
-                if tv && each == SystemKeys::FullScreen {
-                    continue;
-                }
-                ui.selectable_value(&mut choice, each, tr(system_keys_name(each)));
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["capture_system_keys", "system_keys_fullscreen_only"],
+        en("Send system keys"),
+        if cfg!(target_os = "macos") {
+            en(
+                "Command+Q, Command+W and the Command key—and, where macOS allows, Command+Tab, Command+Space and Mission Control—go to the PC while it has your input. They work on this Mac again once you release input or open the Control Center; In full screen sends them only in full screen.",
+            )
+        } else if cfg!(any(target_os = "ios", target_os = "tvos")) {
+            en(
+                "Send system shortcuts like Command+Tab and the Command key to the PC instead of this device. In full screen only captures them when full screen. macOS keeps some system shortcuts (such as Command+Tab) on this device; those cannot be captured.",
+            )
+        } else if video_driver() == "wayland" {
+            en(
+                "Send system shortcuts like Alt+Tab and Windows key to the PC instead of this device. In full screen only captures them when full screen. On Wayland the compositor keeps Alt+Tab and the Super key on this desktop; those cannot be captured.",
+            )
+        } else {
+            en(
+                "Send system shortcuts like Alt+Tab and Windows key to the PC instead of this device. In full screen only captures them when full screen.",
+            )
+        },
+        |ui, s| {
+            let saved =
+                SystemKeys::from_saved(s.capture_system_keys, s.system_keys_fullscreen_only);
+            // A TV app is always full screen: treat a synced FullScreen choice as Always.
+            let current = if tv && saved == SystemKeys::FullScreen {
+                SystemKeys::Always
+            } else {
+                saved
+            };
+            let mut choice = current;
+            let response = Combo::from_id_salt("system-keys")
+                .selected_text(tr(system_keys_name(current)))
+                .show_ui(ui, |ui| {
+                    for each in SystemKeys::ALL {
+                        if tv && each == SystemKeys::FullScreen {
+                            continue;
+                        }
+                        ui.selectable_value(&mut choice, each, tr(system_keys_name(each)));
+                    }
+                })
+                .response;
+            if choice != current {
+                (s.capture_system_keys, s.system_keys_fullscreen_only) = choice.to_saved();
             }
-        }).response;
-        if choice != current {
-            (s.capture_system_keys, s.system_keys_fullscreen_only) = choice.to_saved();
-        }
-        response
-    });
-    if cfg!(any(target_os = "macos", target_os = "ios")) {
-        rows.unused(!s.swap_macos_modifiers, || trf("Not used with {}", &[&tr("Swap Command and Option keys")]));
+            response
+        },
+    );
+    if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
+        rows.unused(!s.swap_macos_modifiers, || {
+            trf("Not used with {}", &[&tr("Swap Command and Option keys")])
+        });
     }
-    setting_row(ui, s, rows, &["right_alt_as_meta"], if cfg!(any(target_os = "macos", target_os = "ios")) { en("Right Option as Windows key") } else { en("Right Alt as Windows key") }, if cfg!(any(target_os = "macos", target_os = "ios")) { en("Map Right Option to the Windows key. Leave off if you need Right Option for typing special characters.") } else { en("Map Right Alt to the Windows/Command key. Leave off if you need AltGr for typing special characters.") }, |ui, s| toggle(ui, &mut s.right_alt_as_meta));
-    if cfg!(any(target_os = "macos", target_os = "ios")) {
-        setting_row(ui, s, rows, &["swap_macos_modifiers"], "Swap Command and Option keys", "Send Command as Alt and Option as the Windows key so Mac keys match a Windows keyboard. Option as Windows key requires Send system keys.", |ui, s| toggle(ui, &mut s.swap_macos_modifiers));
+    setting_row(
+        ui,
+        s,
+        rows,
+        &["right_alt_as_meta"],
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )) {
+            en("Right Option as Windows key")
+        } else {
+            en("Right Alt as Windows key")
+        },
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )) {
+            en(
+                "Map Right Option to the Windows key. Leave off if you need Right Option for typing special characters.",
+            )
+        } else {
+            en(
+                "Map Right Alt to the Windows/Command key. Leave off if you need AltGr for typing special characters.",
+            )
+        },
+        |ui, s| toggle(ui, &mut s.right_alt_as_meta),
+    );
+    if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
+        setting_row(
+            ui,
+            s,
+            rows,
+            &["swap_macos_modifiers"],
+            en("Swap Command and Option keys"),
+            en(
+                "Send Command as Alt and Option as the Windows key so Mac keys match a Windows keyboard. Option as Windows key requires Send system keys.",
+            ),
+            |ui, s| toggle(ui, &mut s.swap_macos_modifiers),
+        );
     }
 
     rows.section(ui, en("Audio"));
@@ -523,6 +603,35 @@ pub(super) fn draw_controls_sections(
             }
             response
         });
+        setting_row(ui, s, rows, &["home_artwork"], "Home artwork", "Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.", |ui, s| {
+            toggle(ui, &mut s.home_artwork)
+        });
+        // iPhone Duo only: folded, the bar fills the strip beside the camera and has no choice of side.
+        if crate::ui::safe_area::duo(ui.ctx()).is_some() {
+            setting_row(ui, s, rows, &["duo_rail_right"], "Side bar position", "Which side of the open screen the side bar stands on. Folded, it stays beside the camera.", |ui, s| {
+                // Both choices in the open, sized as the page's other buttons: no list to
+                // open over the row above.
+                let gap = space::S;
+                let words = |name: &str| ui.painter().layout_no_wrap(name.to_owned(), semibold(Size::CONTROL.font), *ON_SURFACE).size().x;
+                let width = (words(tr("Left")).max(words(tr("Right"))) + 2.0 * Size::CONTROL.pad).ceil();
+                let row = ui.allocate_ui_with_layout(vec2(2.0 * width + gap, Size::CONTROL.height), Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let mut side = |ui: &mut Ui, name: &str, right: bool| {
+                        let chosen = s.duo_rail_right == right;
+                        let tone = if chosen { Tone::Selected } else { Tone::Chip };
+                        let mut response = button_at_least(ui, None, None, name, None, tone, Size::CONTROL, width);
+                        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, name));
+                        if response.clicked() && !chosen {
+                            s.duo_rail_right = right;
+                            response.mark_changed();
+                        }
+                        response
+                    };
+                    side(ui, tr("Left"), false).union(side(ui, tr("Right"), true))
+                });
+                row.response.union(row.inner)
+            });
+        }
         setting_row(ui, s, rows, &["show_debug_settings"], "Show debug settings", "Reveal the Debug section for troubleshooting and benchmarking. Any changed Debug setting stays visible even when off.", |ui, s| {
             toggle(ui, &mut s.show_debug_settings)
         });

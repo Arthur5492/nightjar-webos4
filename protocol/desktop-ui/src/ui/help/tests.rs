@@ -369,3 +369,39 @@ fn help_is_glass_on_the_stage() {
     assert!(code.contains("glass::group("), "a card is a group");
     assert!(code.contains("glass::control("), "an icon sits on a tinted disc");
 }
+
+#[test]
+fn the_jump_chips_keep_their_height_on_a_duo() {
+    use crate::ui::safe_area::{classify_form_factor, set_mobile_context, Duo, MobileContext, SafeAreaInsets};
+    // The outer screen held upright and sideways, and the inner screen held upright and sideways.
+    for (size, right) in [(vec2(466.0, 678.0), 84.0), (vec2(678.0, 466.0), 0.0), (vec2(669.0, 951.0), 0.0), (vec2(951.0, 669.0), 0.0)] {
+        let mut page = Page::new(vec![record("PC")]);
+        page.size = size;
+        page.ppp = 3.0;
+        let context = MobileContext {
+            safe: SafeAreaInsets { bottom: 34.0, right, ..SafeAreaInsets::ZERO },
+            touch_device: true,
+            form: classify_form_factor(true, false, size.x, size.y),
+            duo: Some(Duo::default()),
+            ..MobileContext::default()
+        };
+        set_mobile_context(&page.ctx, context.with_rail_room(size, false));
+        page.l.switch(Screen::Help);
+        let height = |page: &Page| page.ctx.data(|d| d.get_temp::<f32>(Id::unique("help-chips-height"))).unwrap_or(Size::CHIP.height);
+        page.settle();
+        let settled = height(&page);
+        assert!(settled < size.y / 2.0, "the chips take {settled} of {size:?}");
+        for _ in 0..30 {
+            page.frame(vec![]);
+        }
+        assert_eq!(height(&page), settled, "the chips grew on {size:?}");
+
+        // The whole page in one window: no card reaches past the margin, under the rail.
+        page.size = vec2(size.x, 6000.0);
+        page.settle();
+        let wide: Vec<Rect> = page.shapes.iter().map(|clipped| clipped.shape.visual_bounding_rect()).filter(|rect| rect.is_finite() && rect.width() > size.x / 2.0 && rect.width() < size.x - 1.0).collect();
+        let card = wide.iter().find(|rect| rect.height() > 60.0).expect("a card");
+        let over: Vec<_> = wide.iter().filter(|rect| rect.right() > card.right() + 1.5).collect();
+        assert!(over.is_empty(), "wider than the first card {card:?} on {size:?}: {over:?}");
+    }
+}

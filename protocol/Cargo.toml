@@ -33,6 +33,13 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+# Only the TV package trades extra link time for size. Android release builds
+# need their native symbols for Google Play crash reports.
+[profile.webos]
+inherits = "release"
+lto = "fat"
+strip = "symbols"
+
 # Fast local debug APK profile (-PrustProfile=android-dev): optimized enough for smooth streaming
 # without thin-LTO / single-CGU link times. Release APKs stay on [profile.release].
 [profile.android-dev]

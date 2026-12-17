@@ -147,6 +147,8 @@ pub struct Glass {
     last_glass_us: Option<u64>,
     /// The compositor's reported display refresh period (ns) from the last presented event.
     last_refresh_ns: Option<u32>,
+    /// Ignore feedback requested on a previous display, even if it arrives after the move.
+    display_since_us: u64,
     /// When the first picture's feedback was asked for (session clock, µs).
     first_request_us: Option<u64>,
     /// What the compositor says about direct scanout, opened with the feedback; None while
@@ -159,6 +161,14 @@ pub struct Glass {
 
 #[cfg(target_os = "linux")]
 impl Glass {
+    pub fn reset_timing(&mut self, now_us: u64) {
+        self.display_since_us = now_us;
+        self.first_request_us = None;
+        self.last_timed_us = None;
+        self.last_glass_us = None;
+        self.last_refresh_ns = None;
+    }
+
     /// The coming present shows frame `frame`, decoded at `ready_us`.
     pub fn next_picture(&mut self, frame: u32, ready_us: u64) {
         self.next = Some((frame, ready_us));
@@ -221,13 +231,13 @@ impl Glass {
         }
         self.check_feedback_setup();
         let Some(Ok(feedback)) = &mut self.feedback else { return &[] };
-        let shown = feedback.take_out();
+        let shown = feedback.take_out(self.display_since_us);
         for answer in shown {
             self.stats.add(answer.outcome);
             if let Some(glass_us) = answer.glass_us() {
                 self.last_timed_us = Some(now_us);
                 self.last_glass_us = Some(glass_us);
-                if answer.refresh_ns > 0 { self.last_refresh_ns = Some(answer.refresh_ns); }
+                self.last_refresh_ns = (answer.refresh_ns > 0).then_some(answer.refresh_ns);
             }
         }
         shown
@@ -236,6 +246,11 @@ impl Glass {
     /// Latest Wayland presentation timestamp and refresh period for 1:1 phase lock (`held == 1`).
     pub fn phase_timing(&self, now_us: u64, refresh_hz: f32) -> Option<(i64, i64)> {
         super::phase::glass_phase_timing(self.last_glass_us, self.last_refresh_ns, now_us, refresh_hz)
+    }
+
+    /// Validated display refresh period in nanoseconds from Wayland presentation feedback, or nominal.
+    pub fn refresh_ns(&self, refresh_hz: f32) -> Option<i64> {
+        super::phase::choose_period_ns(self.last_refresh_ns.map(i64::from), refresh_hz)
     }
 
     /// Whether the glass times stand in for the present call's return (a timed answer within
@@ -858,12 +873,13 @@ pub(crate) mod wayland {
         /// call, valid until the next one.
         pub fn poll(&mut self, now_us: u64) -> &[Shown] {
             self.pump(now_us);
-            self.take_out()
+            self.take_out(0)
         }
 
-        pub(super) fn take_out(&mut self) -> &[Shown] {
+        pub(super) fn take_out(&mut self, since_us: u64) -> &[Shown] {
             self.out.clear();
             std::mem::swap(&mut self.done, &mut self.out);
+            self.out.retain(|answer| answer.requested_us >= since_us);
             &self.out
         }
 
@@ -1193,6 +1209,25 @@ mod tests {
         assert_eq!(glass.last_refresh_ns, Some(16_666_667));
         assert!(glass.stats.line().contains("over 1 presents"), "{}", glass.stats.line());
         assert!(glass.poll(10_100).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_display_move_discards_previous_wayland_timing_and_in_flight_answers() {
+        let mut glass = Glass {
+            feedback: Some(Ok(Feedback::test_ready_with_presented(
+                7, 900, 1_000, 2_000_000, Some(8_500_000), 16_666_667, VSYNC,
+            ))),
+            last_glass_us: Some(950),
+            last_timed_us: Some(970),
+            last_refresh_ns: Some(16_666_667),
+            ..Default::default()
+        };
+        glass.reset_timing(2_000);
+        assert!(glass.poll(10_000).is_empty());
+        assert!(!glass.timing(10_000));
+        assert_eq!(glass.last_refresh_ns, None);
+        assert_eq!(glass.phase_timing(10_000, 120.0), None);
     }
 
     #[cfg(target_os = "linux")]

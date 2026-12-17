@@ -756,3 +756,202 @@ fn system_keys_can_wait_for_full_screen() {
     assert!(sent(true, true, true) && !sent(true, true, false), "only in full screen");
     assert!(!sent(false, true, true) && !sent(false, false, true), "Send system keys off");
 }
+
+#[test]
+fn macs_global_shortcuts_go_to_the_pc_while_the_stream_holds_the_keyboard() {
+    assert_eq!(mac_global_shortcuts(false, true, true), Some(true), "grabbed: Command+Tab goes to the PC");
+    assert_eq!(mac_global_shortcuts(true, false, true), Some(false), "released or out of focus: the Mac's again");
+    assert_eq!(mac_global_shortcuts(true, true, true), None, "already off");
+    assert_eq!(mac_global_shortcuts(false, false, true), None, "already on");
+}
+
+#[test]
+fn a_frozen_stream_gives_the_macs_global_shortcuts_back_until_it_beats_again() {
+    assert_eq!(mac_global_shortcuts(true, true, false), Some(false), "frozen: Command+Tab leaves it");
+    assert_eq!(mac_global_shortcuts(false, true, false), None, "still frozen");
+    assert_eq!(mac_global_shortcuts(false, true, true), Some(true), "beating again");
+    assert!(mac_global_shortcuts_watched(false, true), "a frozen loop is watched until it beats");
+    assert!(mac_global_shortcuts_watched(true, false), "off with nothing holding them: until they are on");
+    assert!(!mac_global_shortcuts_watched(false, false), "on and released: the watcher ends");
+}
+
+#[test]
+fn the_beat_boundaries_treat_alive_ms_without_a_beat_as_frozen() {
+    assert!(beating(0, 0), "now == beat == 0");
+    assert!(beating(999, 0), "one millisecond short of ALIVE_MS");
+    assert!(!beating(1000, 0), "ALIVE_MS without a beat is frozen");
+    assert_eq!(ALIVE_MS, 1000);
+}
+
+#[test]
+fn macos_restores_the_prior_mode_and_never_owns_a_prior_disable() {
+    assert_eq!(MacGlobalState::disable_prior(Some(2)), Some(2), "DisableExceptUniversalAccess is saved");
+    assert_eq!(MacGlobalState::disable_prior(Some(MAC_HOTKEYS_ENABLE)), Some(MAC_HOTKEYS_ENABLE));
+    assert_eq!(MacGlobalState::disable_prior(None), None, "unknown prior mode skips global capture");
+
+    let mut state = MacGlobalState::new();
+    assert_eq!(state.next_action(true, true), Some(MacGlobalAction::Disable));
+    state.note_disabled(2);
+    assert!(state.owned_disable());
+    assert_eq!(state.saved_mode(), 2);
+    assert_eq!(state.next_action(true, true), None, "already owned and off");
+    assert_eq!(state.next_action(false, true), Some(MacGlobalAction::Restore { mode: 2 }), "restores saved mode 2");
+    state.note_restored();
+    assert!(!state.owned_disable());
+    assert_eq!(state.next_action(false, true), None);
+
+    // WindowServer was already disabled before this stream: do not claim it or change its mode.
+    assert_eq!(MacGlobalState::disable_prior(Some(MAC_HOTKEYS_DISABLE)), None);
+    let already_off = MacGlobalState::new();
+    assert!(MacGlobalState::disable_prior(Some(MAC_HOTKEYS_DISABLE)).is_none());
+    assert!(!already_off.owned_disable());
+    assert_eq!(already_off.next_action(false, true), None, "release does not restore or overwrite it");
+    assert_eq!(already_off.saved_mode(), MAC_HOTKEYS_ENABLE);
+}
+
+#[test]
+fn macos_disable_failure_stops_disables_but_restore_failure_keeps_retrying() {
+    // Disable refused: stop attempting to disable and leave the shortcuts with the Mac.
+    let mut state = MacGlobalState::new();
+    assert!(state.needs_watcher(true));
+    assert_eq!(state.next_action(true, true), Some(MacGlobalAction::Disable));
+    state.note_disable_failed();
+    assert!(state.disable_unavailable());
+    assert!(!state.owned_disable());
+    assert_eq!(state.next_action(true, true), None, "no future disables");
+    assert!(!state.needs_watcher(true), "watcher stops");
+    assert!(!state.needs_watcher(false));
+
+    // Restore refused: keep ownership, keep watching and retry, warning only once.
+    let mut state = MacGlobalState::new();
+    state.note_disabled(2);
+    assert_eq!(state.next_action(false, true), Some(MacGlobalAction::Restore { mode: 2 }));
+    assert!(state.note_restore_failed(), "first refusal logs a warning");
+    assert!(state.owned_disable(), "still owns the disable after a failed restore");
+    assert!(state.restore_refused());
+    assert!(state.needs_watcher(false), "watcher keeps retrying restoration");
+    assert_eq!(state.next_action(false, true), Some(MacGlobalAction::Restore { mode: 2 }));
+    assert!(!state.note_restore_failed(), "warning is deduplicated while retrying");
+    assert!(state.owned_disable(), "still owns after repeated refusal");
+    // disable_unavailable never suppresses restoration while owned.
+    state.note_disable_failed();
+    assert_eq!(state.next_action(false, true), Some(MacGlobalAction::Restore { mode: 2 }));
+    assert!(state.needs_watcher(false), "restore still watched despite disable_unavailable");
+    state.note_restored();
+    assert!(!state.owned_disable());
+    assert!(!state.restore_refused());
+    assert_eq!(state.next_action(false, true), None);
+    assert!(!state.needs_watcher(false));
+}
+
+/// A pure model of `system_keys/macos.rs`: its wanted/beat flags, `MacGlobalState` and
+/// WindowServer's mode, recording every setter call.
+struct MacSim {
+    wanted: bool,
+    beating: bool,
+    state: MacGlobalState,
+    mode: i32,
+    sets: Vec<i32>,
+}
+
+impl MacSim {
+    fn new(mode: i32) -> Self {
+        Self {
+            wanted: false,
+            beating: true,
+            state: MacGlobalState::new(),
+            mode,
+            sets: Vec::new(),
+        }
+    }
+
+    fn follow(&mut self) {
+        let Some(action) = self.state.next_action(self.wanted, self.beating) else {
+            return;
+        };
+        match action {
+            MacGlobalAction::Disable => {
+                let Some(prior) = MacGlobalState::disable_prior(Some(self.mode)) else {
+                    return;
+                };
+                self.sets.push(MAC_HOTKEYS_DISABLE);
+                self.mode = MAC_HOTKEYS_DISABLE;
+                self.state.note_disabled(prior);
+            }
+            MacGlobalAction::Restore { mode } => {
+                self.sets.push(mode);
+                self.mode = mode;
+                self.state.note_restored();
+            }
+        }
+    }
+}
+
+#[test]
+fn macos_teardown_release_clears_wanted_so_a_later_heartbeat_does_not_disable_again() {
+    let mut sim = MacSim::new(MAC_HOTKEYS_ENABLE);
+    sim.wanted = true;
+    sim.follow();
+    assert_eq!(sim.mode, MAC_HOTKEYS_DISABLE);
+    assert!(sim.state.owned_disable());
+
+    // Guard drop / release: WANTED is cleared and the shortcuts are restored immediately.
+    sim.wanted = false;
+    sim.follow();
+    assert_eq!(sim.mode, MAC_HOTKEYS_ENABLE);
+    assert!(!sim.state.owned_disable());
+
+    // A heartbeat after teardown does not bring the shortcuts back to the PC.
+    sim.beating = true;
+    sim.follow();
+    assert_eq!(sim.mode, MAC_HOTKEYS_ENABLE);
+    assert_eq!(sim.sets, vec![MAC_HOTKEYS_DISABLE, MAC_HOTKEYS_ENABLE]);
+}
+
+#[test]
+fn macos_focus_loss_during_watchdog_recovery_keeps_shortcuts_restored_when_beating_resumes() {
+    let mut sim = MacSim::new(2);
+    sim.wanted = true;
+    sim.follow();
+    assert_eq!(sim.mode, MAC_HOTKEYS_DISABLE);
+
+    // The main loop stops beating; the watcher wants to restore the saved mode.
+    sim.beating = false;
+    assert_eq!(sim.state.next_action(sim.wanted, sim.beating), Some(MacGlobalAction::Restore { mode: 2 }));
+    // Focus is lost during recovery (WANTED cleared) before the restore runs.
+    sim.wanted = false;
+    sim.follow();
+    assert_eq!(sim.mode, 2, "prior mode restored");
+    // The loop beats again after focus loss: shortcuts must stay restored.
+    sim.beating = true;
+    sim.follow();
+    assert_eq!(sim.mode, 2);
+    assert_eq!(sim.sets, vec![MAC_HOTKEYS_DISABLE, 2]);
+
+    // A restore that is still failing when focus is lost continues retrying and never re-disables
+    // when the loop beats again.
+    let mut state = MacGlobalState::new();
+    state.note_disabled(2);
+    assert_eq!(state.next_action(true, false), Some(MacGlobalAction::Restore { mode: 2 }));
+    assert!(state.note_restore_failed());
+    assert!(state.needs_watcher(false), "watcher retries restore after focus loss");
+    assert_eq!(state.next_action(false, true), Some(MacGlobalAction::Restore { mode: 2 }), "beating again never re-disables");
+    state.note_restored();
+    assert_eq!(state.next_action(false, true), None);
+    assert!(!state.needs_watcher(false));
+}
+
+#[test]
+fn macos_skips_global_capture_when_prior_mode_cannot_be_read() {
+    let mut state = MacGlobalState::new();
+    assert_eq!(state.next_action(true, true), Some(MacGlobalAction::Disable));
+    // Getter failed -> skip global capture and mark disable_unavailable so we never overwrite an
+    // unknown prior mode on release.
+    assert_eq!(MacGlobalState::disable_prior(None), None);
+    state.note_disable_failed();
+    assert!(state.disable_unavailable());
+    assert!(!state.owned_disable());
+    assert_eq!(state.next_action(true, true), None);
+    assert_eq!(state.next_action(false, true), None);
+    assert!(!state.needs_watcher(true));
+}

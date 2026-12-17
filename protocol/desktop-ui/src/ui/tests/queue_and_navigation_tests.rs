@@ -566,6 +566,29 @@ fn resolution_and_frame_rate_offer_presets_and_custom_with_its_row() {
 }
 
 #[test]
+fn only_an_iphone_duo_offers_its_own_size() {
+    use crate::ui::safe_area::{Duo, MobileContext, set_mobile_context};
+    const LABEL: &str = "iPhone Duo (2670x1808)";
+    for duo in [false, true] {
+        let mut f = Frames::new(record("PC", true, false), Reach::Online);
+        f.size = vec2(1280.0, 12000.0);
+        set_mobile_context(&f.ctx, MobileContext { duo: duo.then(Duo::default), ..MobileContext::default() });
+        video_settings(&mut f);
+        click_text(&mut f, "Native (1920x1080)");
+        assert_eq!(shows(&f, LABEL), duo, "{:?}", f.drawn);
+        if duo {
+            click_text(&mut f, LABEL);
+            assert_eq!((f.l.settings.width, f.l.settings.height, f.l.settings.native_scale), (2670, 1808, 100));
+            assert!(shows(&f, LABEL) && !shows(&f, "Custom resolution"), "{:?}", f.drawn);
+        } else {
+            (f.l.settings.width, f.l.settings.height) = (2670, 1808);
+            f.settle();
+            assert!(shows(&f, "Custom (2670x1808)") && shows(&f, "Custom resolution"), "{:?}", f.drawn);
+        }
+    }
+}
+
+#[test]
 fn native_from_a_custom_size_is_native_again() {
     let mut f = Frames::new(record("PC", true, false), Reach::Online);
     f.size = vec2(1280.0, 12000.0);

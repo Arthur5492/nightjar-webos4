@@ -111,7 +111,7 @@ impl App {
     /// Synchronizes the optional system tray icon with `minimize_to_tray` and live wake relay state.
     pub(crate) fn sync_tray(&mut self) {
         let want_active = self.launcher.settings.minimize_to_tray
-            && !cfg!(target_os = "ios")
+            && !cfg!(any(target_os = "ios", target_os = "tvos"))
             && !handheld::fills_screen()
             && !second_screen::this_process()
             && !cfg!(feature = "demo-library")
@@ -239,6 +239,7 @@ impl App {
         for probe in std::mem::take(&mut self.ending_probes) {
             checks_stopped &= probe.finish_until(deadline);
         }
+        checks_stopped &= stream::pyrowave_mode::settings_probe_finish_until(deadline);
         let (renderer, window) = (self.renderer, self.window);
         // A session that stops from here on (a teardown, a launch ending into a reconnect) parks no
         // decoder for the reconnect: the renderer's device is going.
@@ -264,12 +265,18 @@ impl App {
             if checks_stopped && teardowns_joined && stream::decoder_cache::clear(deadline) {
                 // SAFETY: tearing down what run() created, with nothing else using it any more.
                 unsafe {
-                    crate::sdl::destroy_renderer(renderer);
-                    SDL_DestroyWindow(window);
+                    let destroyed = crate::sdl::destroy_renderer(renderer);
+                    if destroyed {
+                        SDL_DestroyWindow(window);
+                    }
                     // A controller's Bluetooth audio, dropped with the pads above, may still be
                     // inside a write on its own HID handle.
                     nightjar_desktop_media::dualsense_bt_audio::settle(deadline.saturating_duration_since(Instant::now()));
-                    SDL_Quit();
+                    if destroyed {
+                        SDL_Quit();
+                    } else {
+                        eprintln!("nightjar: deferred Vulkan decode cleanup on the renderer's GPU device did not settle; the window and SDL stay until the process exits");
+                    }
                 }
             }
         });
@@ -707,7 +714,11 @@ pub(crate) fn stream_sleep(duration: Duration, pad_wait: Option<Duration>) -> St
         };
         StreamSleep::EventTimeoutMs(ms)
     } else {
-        StreamSleep::DelayNs((duration.as_nanos() as u64).max(1_000))
+        let tail = match pad_wait {
+            Some(pad) => duration.min(pad),
+            None => duration,
+        };
+        StreamSleep::DelayNs((tail.as_nanos() as u64).max(1_000))
     }
 }
 
@@ -808,7 +819,7 @@ impl App {
     /// `timeout` elapses, avoiding redundant launcher redraws while a controller sits idle (#179).
     pub(super) fn wait_launcher_events(&mut self, timeout: i32, seen: bool) {
         let ui_pad_active = self.launcher_pad_poll_active();
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let _ = timeout;
             let now = Instant::now();
@@ -833,7 +844,7 @@ impl App {
             }
             return;
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         {
             let deadline = if timeout > 0 {
                 Some(Instant::now() + Duration::from_millis(timeout as u64))
@@ -906,7 +917,7 @@ impl App {
     ) {
         let now = Instant::now();
         self.pad_poll.sync_direct(direct_pad_us, now);
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let _ = (wait, menu_frame, menu_visible);
             let pads_open = !self.pads.pads.is_empty();
@@ -926,7 +937,7 @@ impl App {
             }
             return;
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         // SAFETY: event calls on the main thread.
         unsafe {
             let mut event: SDL_Event = std::mem::zeroed();
@@ -987,7 +998,9 @@ impl App {
                             }
                             StreamSleep::DelayNs(ns) => {
                                 SDL_DelayNS(ns);
-                                break;
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
                             }
                         }
                     }

@@ -102,6 +102,7 @@
 // but nothing depends on them (only traces use the queries, and a fence can be waited on
 // instead), so a device missing one still renders.
 #define VK_OPTIONAL_DEVICE_FUNCTIONS(X) \
+    X(vkGetSwapchainStatusKHR) \
     X(vkSetHdrMetadataEXT) \
     X(vkGetPastPresentationTimingGOOGLE) \
     X(vkImportSemaphoreFdKHR) \

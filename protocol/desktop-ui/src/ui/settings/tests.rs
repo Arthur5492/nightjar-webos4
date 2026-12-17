@@ -60,8 +60,14 @@ fn every_listed_row_names_a_setting_and_says_its_value() {
     assert_eq!(value(Settings::default(), "network_grace_ms"), "Off", "the desktop's 3 s default is within the connection's own timeout");
     assert_eq!(value(Settings { network_grace_ms: 30_000, ..Settings::default() }, "network_grace_ms"), "30 s");
     assert_eq!(value(Settings::default(), "align_video_top"), "Center");
-    assert_eq!(value(Settings::default(), "vrr"), "On");
-    assert_eq!(value(Settings { vrr: false, ..Settings::default() }, "vrr"), "Off");
+    for key in ["vrr", "vrr_tear_free"] {
+        assert_eq!(value(Settings::default(), key), "On");
+        assert_eq!(
+            value(Settings { vrr_tear_free: false, ..Settings::default() }, key),
+            if vrr_tear_free_applies() { "Fastest" } else { "On" }
+        );
+        assert_eq!(value(Settings { vrr: false, ..Settings::default() }, key), "Off");
+    }
     assert_eq!(value(Settings::default(), "mouse_mode"), "Automatic");
     assert_eq!(
         value_text_for("mouse_mode", &Settings::default(), &display, crate::glyphs::Style::Xbox, true),
@@ -80,6 +86,43 @@ fn every_listed_row_names_a_setting_and_says_its_value() {
         tv::effective_tv_mouse_mode(false, MouseMode::Automatic),
         MouseMode::Automatic
     );
+}
+
+/// The Variable refresh rate choice maps every `(vrr, vrr_tear_free)` combination on platforms
+/// where `vrr_tear_free` applies (Windows, Linux) and where it does not (macOS, iOS).
+#[test]
+fn variable_refresh_rate_choice_maps_vrr_and_tear_free() {
+    use VrrChoice::{Fastest, Off, On};
+    let table = [
+        ((false, false), Off, Off),
+        ((false, true), Off, Off),
+        ((true, false), Fastest, On),
+        ((true, true), On, On),
+    ];
+    for ((vrr, vrr_tear_free), applies, ignored) in table {
+        let s = Settings { vrr, vrr_tear_free, ..Settings::default() };
+        assert_eq!(vrr_choice_where(&s, true), applies, "({vrr}, {vrr_tear_free}) applies");
+        assert_eq!(vrr_choice_where(&s, false), ignored, "({vrr}, {vrr_tear_free}) ignored");
+    }
+    let mut s = Settings::default();
+    set_vrr_choice(&mut s, Fastest);
+    assert_eq!((s.vrr, s.vrr_tear_free), (true, false));
+    set_vrr_choice(&mut s, Off);
+    assert_eq!((s.vrr, s.vrr_tear_free), (false, false));
+    set_vrr_choice(&mut s, On);
+    assert_eq!((s.vrr, s.vrr_tear_free), (true, true));
+    // Fastest makes Preset::Native and Recommended Stream smoothness read Custom where tear-free
+    // VRR applies, and reapplying Native or Simple restores tear-free On.
+    set_vrr_choice(&mut s, Fastest);
+    let display = Display { width: 2560, height: 1440, refresh_hz: 120.0, refresh_reported: true };
+    let caps = simple_caps(&display, false, true);
+    if vrr_tear_free_applies() {
+        assert_eq!(presets::chosen(&preset_current(&s, true)), None, "Fastest is Custom for presets");
+        assert!(simple_state(&s, &display, &caps, true).1, "Fastest is Custom for Recommended");
+    }
+    apply_preset(&mut s, Preset::Native);
+    assert!(s.vrr && s.vrr_tear_free, "Preset::Native restores tear-free VRR On");
+    assert_eq!(presets::chosen(&preset_current(&s, true)), Some(Preset::Native));
 }
 
 /// "Startup screen" saves both of its keys, and each choice reads back as itself.

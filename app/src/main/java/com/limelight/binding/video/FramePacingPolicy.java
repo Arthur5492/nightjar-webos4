@@ -3,6 +3,10 @@ package com.limelight.binding.video;
 import com.limelight.nvstream.jni.HandleReaper;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 
+/**
+ * Frame-pacing, V-Sync hold-stamp, output-drain, and display refresh-limit rules delegating core
+ * calculations to {@link NightjarPolicyJni}.
+ */
 public final class FramePacingPolicy {
     /** Native fractional V-Sync hold stamp holder with deterministic close() and GC reclamation. */
     static final class HoldStamp implements AutoCloseable {

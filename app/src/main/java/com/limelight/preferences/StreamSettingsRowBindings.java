@@ -530,6 +530,13 @@ final class StreamSettingsRowBindings {
                 return true;
             });
         }
+        Preference colorLut = fragment.findPreference(StreamSettings.COLOR_LUT_KEY);
+        if (colorLut != null) {
+            colorLut.setOnPreferenceClickListener(preference -> {
+                fragment.startActivity(new Intent(fragment.getActivity(), ColorLutSettings.class));
+                return true;
+            });
+        }
         // Set before the search descriptions are read: the tests' names find the row.
         Preference networkTests = fragment.findPreference(StreamSettings.NETWORK_TESTS_KEY);
         networkTests.setSummary(networkTestsSummary(activity));

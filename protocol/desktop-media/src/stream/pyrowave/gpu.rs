@@ -126,7 +126,7 @@ impl GpuStream {
         GpuDecoder::on_own_vulkan(super::super::pyrowave_sdk::Api::shared()?, config).map(Self::with_decoder)
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub fn new(_width: usize, _height: usize, _chroma444: bool, _ten_bit: bool, _slots: usize) -> Result<Self, String> {
         Err("PyroWave GPU SDK is not available on iOS.".into())
     }

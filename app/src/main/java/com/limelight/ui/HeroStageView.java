@@ -78,6 +78,7 @@ public class HeroStageView extends View {
     private final Matrix matrix = new Matrix();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final boolean highContrast;
+    private boolean artSuppressed;
     private final long fadeMs;
     private Executor executor = WORKER;
     /** Dark ink on light canvas -> Day scrim; light ink on obsidian canvas -> Night scrim. */
@@ -219,6 +220,24 @@ public class HeroStageView extends View {
         layOut();
     }
 
+    /** Suppresses hero artwork on this stage without switching to High Contrast styling. */
+    public void setArtSuppressed(boolean suppressed) {
+        if (artSuppressed == suppressed) return;
+        artSuppressed = suppressed;
+        if (suppressed) {
+            asked++;
+            change(null, false);
+        } else if (source != null) {
+            prepare(false);
+        } else {
+            invalidate();
+        }
+    }
+
+    private boolean suppressArt() {
+        return highContrast || artSuppressed;
+    }
+
     /** For tests: prepares hero bitmaps synchronously on the caller's thread. */
     public void setWorker(Executor worker) {
         executor = worker;
@@ -244,8 +263,8 @@ public class HeroStageView extends View {
     private void prepare(boolean animate) {
         int asking = ++asked;
         Bitmap cover = source;
-        if (cover == null || highContrast) {
-            change(null, animate && !highContrast);
+        if (cover == null || suppressArt()) {
+            change(null, animate && !suppressArt());
             return;
         }
         int page = canvasColor;
@@ -396,7 +415,7 @@ public class HeroStageView extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
-        if (highContrast || artRect.isEmpty()) return;
+        if (suppressArt() || artRect.isEmpty()) return;
         boolean drewOld = old != null && outgoing.getShader() != null && fade < 1f;
         boolean drewNew = art != null && incoming.getShader() != null;
         if (!drewOld && !drewNew) return;

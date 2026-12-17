@@ -622,6 +622,12 @@ fn item(ui: &mut Ui, name: &str, line: &str, color: egui::Color32, control: impl
         .inner_margin(Margin::symmetric(18, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if super::safe_area::duo_narrow(ui.ctx()) {
+                ui.label(RichText::new(name).font(semibold(text::BODY)).color(ON_SURFACE));
+                ui.label(RichText::new(line).font(regular(text::CAPTION)).color(color));
+                ui.horizontal(|ui| out = control(ui));
+                return;
+            }
             ui.horizontal(|ui| {
                 let control_width = 180.0;
                 ui.vertical(|ui| {

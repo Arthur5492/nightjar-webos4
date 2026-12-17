@@ -146,6 +146,15 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetAdaptiveRefresh(J
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetStreamFrameRateMilliHz(JNIEnv*, jclass, jlong handle,
+                                                                                      jint fpsMilliHz) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (renderer) {
+        renderer->setStreamFrameRateMilliHz(fpsMilliHz);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetVsyncOffset(JNIEnv*, jclass, jlong handle,
                                                                           jlong offsetNs) {
     VulkanRenderer* renderer = fromHandle(handle);
@@ -214,6 +223,90 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_limelight_binding_video_VulkanRendererBridge_nativeDrawsFrameWarp(JNIEnv*, jclass, jlong handle) {
     VulkanRenderer* renderer = fromHandle(handle);
     return renderer && renderer->drawsFrameWarp() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetColorLut(
+        JNIEnv* env, jclass, jlong handle, jint size, jfloatArray domainMin, jfloatArray domainMax,
+        jbyteArray rgba16f, jboolean forHdr, jboolean enabled, jlong revision) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (!renderer) {
+        return;
+    }
+    if (!domainMin || !domainMax || !rgba16f ||
+            env->GetArrayLength(domainMin) < 3 || env->GetArrayLength(domainMax) < 3) {
+        renderer->setColorLut(0, nullptr, nullptr, nullptr, 0, forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+        return;
+    }
+    float dMin[3] {};
+    float dMax[3] {};
+    env->GetFloatArrayRegion(domainMin, 0, 3, dMin);
+    env->GetFloatArrayRegion(domainMax, 0, 3, dMax);
+    const jsize byteLen = env->GetArrayLength(rgba16f);
+    jbyte* bytes = env->GetByteArrayElements(rgba16f, nullptr);
+    if (bytes) {
+        renderer->setColorLut(static_cast<uint32_t>(size), dMin, dMax,
+                              reinterpret_cast<const uint8_t*>(bytes), static_cast<size_t>(byteLen),
+                              forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+        env->ReleaseByteArrayElements(rgba16f, bytes, JNI_ABORT);
+    }
+    else {
+        renderer->setColorLut(0, nullptr, nullptr, nullptr, 0, forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetColorLutEnabled(
+        JNIEnv*, jclass, jlong handle, jboolean enabled) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (renderer) {
+        renderer->setColorLutEnabled(enabled == JNI_TRUE);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeClearColorLut(
+        JNIEnv*, jclass, jlong handle, jlong revision) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (renderer) {
+        renderer->clearColorLut(revision);
+    }
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeColorLutStatusPacked(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer ? static_cast<jlong>(renderer->colorLutStatusPacked()) : 0;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeColorLutStatusRevision(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer ? renderer->colorLutStatusRevision() : 0;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeColorLutStatusState(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer ? renderer->colorLutStatusState() : VulkanRenderer::kLutStatusNone;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeIsColorLutActive(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer && renderer->colorLutActive() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeIsOutputHdr(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer && renderer->outputHdr() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeOutputDomainEpoch(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer ? static_cast<jlong>(renderer->outputDomainEpoch()) : 0;
 }
 
 extern "C" JNIEXPORT void JNICALL

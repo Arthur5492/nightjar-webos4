@@ -260,6 +260,8 @@ final class StreamSettingsSearchAndSummaries {
                 value = calibrated == null
                         ? fragment.getString(R.string.hdr_calibration_not_calibrated)
                         : calibrated.summary();
+            } else if (StreamSettings.COLOR_LUT_KEY.equals(pref.getKey())) {
+                value = com.limelight.utils.ColorLutStore.summaryForCurrentDisplay(activity);
             } else {
                 continue;
             }

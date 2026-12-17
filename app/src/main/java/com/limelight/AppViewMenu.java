@@ -101,6 +101,9 @@ final class AppViewMenu {
         if (selectedApp.app.getControl() == NvApp.Control.NONE) {
             addGameSettingsAction(sheet, selectedApp);
             addNeuralAction(sheet, selectedApp);
+        } else if (selectedApp.app.getControl() == NvApp.Control.MONITOR ||
+                (selectedApp.app.getControl() == NvApp.Control.RESUME && selectedApp.app.getRole() == NvApp.Role.REMOTE_MONITOR)) {
+            addGameSettingsAction(sheet, selectedApp);
         }
         addControllerEditorAction(sheet);
         if (selectedApp.app.getRole() != NvApp.Role.REMOTE_MONITOR) {
@@ -231,15 +234,16 @@ final class AppViewMenu {
 
     /** Opens this game's own stream values; the note says whether it has any. */
     private void addGameSettingsAction(ActionSheet sheet, AppView.AppObject app) {
-        String appUuid = app.app.getAppUuid();
-        int appId = app.app.getAppId();
+        boolean monitor = app.app.getRole() == NvApp.Role.REMOTE_MONITOR;
+        String appUuid = AppStreamSettings.profileUuid(app.app);
+        int appId = AppStreamSettings.profileId(app.app);
         int own = AppStreamSettings.load(view, view.uuidString, appUuid, appId).count();
-        sheet.addAction(R.drawable.ic_tune, view.getString(R.string.game_settings_action), own == 0 ?
+        sheet.addAction(R.drawable.ic_tune, view.getString(monitor ? R.string.console_detail_profile : R.string.game_settings_action), own == 0 ?
                 view.getString(R.string.game_settings_note_none) :
                 view.getResources().getQuantityString(R.plurals.game_settings_note_own, own, own)).setOnClickListener(v -> {
             sheet.dismiss();
             HostStreamSettings.showGame(view, view.uuidString, view.getIntent().getStringExtra(AppView.NAME_EXTRA), appUuid, appId,
-                    app.app.getAppName());
+                    monitor ? view.getString(R.string.stream_monitor_title) : app.app.getAppName());
         });
     }
 

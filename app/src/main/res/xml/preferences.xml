@@ -130,6 +130,11 @@
             android:title="@string/hdr_calibration_title"
             android:summary="@string/hdr_calibration_summary"
             android:persistent="false" />
+        <Preference
+            android:key="color_lut"
+            android:title="@string/color_lut_title"
+            android:summary="@string/color_lut_summary"
+            android:persistent="false" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_hdr_max_brightness"
             android:title="@string/title_hdr_max_brightness"
@@ -230,6 +235,12 @@
             android:key="checkbox_fractional_vsync"
             android:title="@string/title_fractional_vsync"
             android:dialogMessage="@string/summary_fractional_vsync"
+            android:defaultValue="true" />
+        <!-- Display phase lock (0x5530): reports display latch timing to compatible hosts. -->
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_phase_lock"
+            android:title="@string/title_phase_lock"
+            android:dialogMessage="@string/summary_phase_lock"
             android:defaultValue="true" />
         <!-- Off, On or On, matched to the game: writes checkbox_reduce_refresh_rate and
              checkbox_content_rate_frame_rate (LowerRefreshChoice). The game's rate needs a host that sends frame
@@ -1146,6 +1157,11 @@
             android:key="checkbox_small_icon_mode"
             android:title="@string/title_checkbox_small_icon_mode"
             android:dialogMessage="@string/summary_checkbox_small_icon_mode" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_home_artwork"
+            android:title="@string/title_home_artwork"
+            android:dialogMessage="@string/summary_home_artwork"
+            android:defaultValue="true" />
         <!-- Lists the Debug section (StreamSettings.debugListed); a changed Debug setting lists it anyway. -->
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_show_debug_settings"
@@ -1219,6 +1235,11 @@
             android:key="checkbox_vulkan_render"
             android:title="@string/title_vulkan_render"
             android:dialogMessage="@string/summary_vulkan_render"
+            android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_vulkan_front_buffer"
+            android:title="@string/title_vulkan_front_buffer"
+            android:dialogMessage="@string/summary_vulkan_front_buffer"
             android:defaultValue="false" />
     </PreferenceCategory>
 

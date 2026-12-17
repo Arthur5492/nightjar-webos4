@@ -319,7 +319,7 @@ pub(crate) fn has_os_files_with_probe(allow_bg_probe: bool) -> bool {
         let _ = allow_bg_probe;
         has_macos_files()
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let _ = allow_bg_probe;
         false
@@ -341,7 +341,7 @@ pub fn read_os_files() -> Result<Vec<PathBuf>, String> {
     {
         read_macos_files()
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         Ok(Vec::new())
     }
@@ -364,7 +364,7 @@ pub fn write_os_files(paths: &[PathBuf]) -> Result<(), String> {
     {
         write_macos_files(paths)
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let _ = paths;
         Err("File clipboard is not supported on iOS".into())

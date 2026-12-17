@@ -202,20 +202,17 @@ fn cached_all_games_shown(
         (entries, library.shown_meta())
     };
     let played = console::Played { sources, recents };
-    let sorted = console::filtered(pool, filter, console::Sort::shown(settings, entries), played);
     let has_facts_filter = genre.is_some() || length.is_some();
-    let mut indices = Vec::with_capacity(sorted.len());
-    for entry in sorted {
-        let idx = entry_index_in(pool, entry);
+    let indices = console::filtered_indices(pool, filter, console::Sort::shown(settings, entries), played, |idx| {
         let meta = &pool_meta[idx];
         if !words.is_empty() && !meta.title_lower.contains(words) {
-            continue;
+            return None;
         }
         if has_facts_filter && !nightjar_policy::game_info::library::shows(hosts.facts(&meta.facts_key), genre, length) {
-            continue;
+            return None;
         }
-        indices.push(idx);
-    }
+        Some(&meta.title_lower)
+    });
     let fresh = std::sync::Arc::new(AllGamesShown {
         library_gen: lib_gen,
         filter: filter.clone(),
@@ -869,7 +866,7 @@ impl Launcher {
         // unless selected so Genre and Length sit cleanly on the same line without orphan wrapping).
         // On All games (not searching), the header dropdown triggers replace the redundant chip strip.
         if self.search_open {
-            ui.horizontal_wrapped(|ui| {
+            let quick_filters = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
 
                 for chip in chips {
@@ -955,7 +952,20 @@ impl Launcher {
                     }
                     length_anchor = Some(r.rect);
                 }
-            });
+            };
+            if safe_area::duo(ui.ctx()).is_some() {
+                // iPhone Duo: one line that scrolls sideways, as the settings' sections do. A library
+                // with many collections wrapped them onto four lines, and with the keyboard up no
+                // result was left in sight.
+                let line = egui::ScrollArea::horizontal()
+                    .id_salt("duo-search-filters")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| ui.horizontal(quick_filters));
+                let screen = ui.ctx().content_rect();
+                scroll_right_fade_into(ui, &line, |rect| super::search::dissolve_right(screen, rect));
+            } else {
+                ui.horizontal_wrapped(quick_filters);
+            }
             ui.add_space(space::M);
         }
 

@@ -438,8 +438,9 @@ fn native_vulkan_sampling_needs_the_two_plane_image_of_the_planes_depth_and_chro
 #[test]
 fn native_vulkan_barriers_respect_sharing_mode_and_queue_families() {
     use super::sample_state::{
-        import_map_transition, native_sampled_acquire_barrier, native_sampled_release_barrier,
-        native_vk_barrier_families, native_vk_family_sampleable,
+        acquire, fresh_import_layout, native_sampled_acquire_barrier,
+        native_sampled_release_barrier, native_vk_barrier_families, native_vk_family_sampleable,
+        release,
     };
     use ash::vk::Handle as _;
 
@@ -609,29 +610,20 @@ fn native_vulkan_barriers_respect_sharing_mode_and_queue_families() {
         vk::AccessFlags2::NONE.as_raw()
     );
 
-    // External DMA-BUF import map transition: `VK_QUEUE_FAMILY_EXTERNAL` pairs with
-    // `presenter_family`, never `VK_QUEUE_FAMILY_IGNORED` (`VUID 04087`).
-    for presenter_qf in [0u32, 3, 7] {
-        let ext = import_map_transition(image, presenter_qf);
-        assert_eq!(ext.src_queue_family_index, vk::QUEUE_FAMILY_EXTERNAL);
-        assert_eq!(ext.dst_queue_family_index, presenter_qf);
-        assert_ne!(ext.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
-        assert_eq!(
-            ext.src_stage_mask.as_raw(),
-            vk::PipelineStageFlags2::NONE.as_raw()
-        );
-        assert_eq!(
-            ext.src_access_mask.as_raw(),
-            vk::AccessFlags2::NONE.as_raw()
-        );
-        assert_eq!(
-            ext.dst_stage_mask.as_raw(),
-            vk::PipelineStageFlags2::ALL_COMMANDS.as_raw()
-        );
-        assert_eq!(
-            ext.dst_access_mask.as_raw(),
-            vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()
-        );
+    // External DMA-BUF import acquire/release: pairs `EXTERNAL`/`FOREIGN_EXT` with
+    // `presenter_family` directly from `GENERAL` (never `UNDEFINED` or `IGNORED`).
+    for external_qf in [vk::QUEUE_FAMILY_EXTERNAL, vk::QUEUE_FAMILY_FOREIGN_EXT] {
+        for presenter_qf in [0u32, 3, 7] {
+            let (old_layout, from, to) = acquire(external_qf, fresh_import_layout(), presenter_qf);
+            assert_eq!(old_layout.as_raw(), vk::ImageLayout::GENERAL.as_raw());
+            assert_eq!(from, external_qf);
+            assert_eq!(to, presenter_qf);
+            assert_ne!(to, vk::QUEUE_FAMILY_IGNORED);
+            let rel = release(image, presenter_qf, external_qf);
+            assert_eq!(rel.src_queue_family_index, presenter_qf);
+            assert_eq!(rel.dst_queue_family_index, external_qf);
+            assert_eq!(rel.new_layout.as_raw(), vk::ImageLayout::GENERAL.as_raw());
+        }
     }
 }
 
@@ -753,4 +745,98 @@ fn native_swap_barriers_combine_acquire_and_release() {
     );
     assert_eq!(barriers[1].src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
     assert_eq!(barriers[1].dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+}
+
+#[test]
+fn multiplane_wrapped_textures_select_per_plane_vulkan_aspects() {
+    use super::sample_state::{import_plane_view_aspects, plane_view_aspects};
+
+    assert!(
+        import_plane_view_aspects(2) == [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1],
+        "two-plane combined VA-API imports must wrap PLANE_0 and PLANE_1, never COLOR"
+    );
+    assert!(
+        import_plane_view_aspects(1) == [vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR],
+        "single-plane imports wrap COLOR"
+    );
+    assert!(
+        plane_view_aspects(false) == [vk::ImageAspectFlags::PLANE_0, vk::ImageAspectFlags::PLANE_1],
+        "multi-planar Vulkan video images must wrap PLANE_0 and PLANE_1"
+    );
+    assert!(
+        plane_view_aspects(true) == [vk::ImageAspectFlags::COLOR, vk::ImageAspectFlags::COLOR],
+        "separate single-plane images wrap COLOR"
+    );
+}
+
+#[test]
+fn sdl_vulkan_interop_patch_honors_wrapped_image_plane_aspect() {
+    let patch = include_str!("../../../vendor/sdl3-src/patches/vulkan-interop.patch");
+    let prop = crate::stream::pyrowave_sdk::zero_copy::TEXTURE_IMAGE_ASPECT_PROPERTY
+        .to_str()
+        .unwrap();
+    assert!(
+        patch.contains("SDL_PROP_GPU_TEXTURE_CREATE_VULKAN_IMAGE_ASPECT_NUMBER"),
+        "vulkan-interop.patch must define the wrapped Vulkan image aspect property"
+    );
+    assert!(
+        patch.contains(prop),
+        "vulkan-interop.patch must match TEXTURE_IMAGE_ASPECT_PROPERTY ({prop})"
+    );
+    assert!(
+        patch.contains("VK_IMAGE_ASPECT_PLANE_0_BIT")
+            && patch.contains("VK_IMAGE_ASPECT_PLANE_1_BIT")
+            && patch.contains("VK_IMAGE_ASPECT_PLANE_2_BIT")
+            && patch.contains("texture->aspectFlags = (VkImageAspectFlags)aspectProp;"),
+        "vulkan-interop.patch must accept PLANE_0..2 and apply them to texture->aspectFlags"
+    );
+}
+
+#[test]
+fn failed_release_quarantines_picture_and_poisons_future_show_and_finish() {
+    let dropped = Rc::new(RefCell::new(Vec::new()));
+    let mut gpu = Mock::default();
+    let mut sampled = Sampled::new(3);
+    sampled.show(&mut gpu, Tracked(10, dropped.clone())).unwrap();
+    gpu.refuse_release = true;
+    let (pic, _err) = sampled.show(&mut gpu, Tracked(11, dropped.clone())).unwrap_err();
+    drop(pic);
+    assert_eq!(*dropped.borrow(), vec![11], "unshown picture dropped; unreleased 10 quarantined");
+    assert!(sampled.has_quarantined());
+    assert_eq!(sampled.held(), 1);
+    // Subsequent show() and finish() must keep failing persistently while picture 10 is quarantined.
+    gpu.refuse_release = false;
+    let (pic2, _err) = sampled.show(&mut gpu, Tracked(12, dropped.clone())).unwrap_err();
+    drop(pic2);
+    assert!(
+        sampled.finish(&mut gpu).is_err(),
+        "finish() must report an error while quarantined pictures remain unreleased"
+    );
+    assert_eq!(*dropped.borrow(), vec![11, 12], "quarantined picture must not be collected early");
+    assert_eq!(sampled.held(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mutable_drm_modifier_view_format_lists_are_nonempty_for_multiplane_formats() {
+    use super::imports::compatible_view_formats;
+
+    let nv12 = compatible_view_formats(vk::Format::G8_B8R8_2PLANE_420_UNORM).expect("NV12 list");
+    assert!(
+        nv12 == [
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            vk::Format::R8_UNORM,
+            vk::Format::R8G8_UNORM,
+        ]
+    );
+    let p010 = compatible_view_formats(vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16)
+        .expect("P010 list");
+    assert!(
+        p010 == [
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+            vk::Format::R16_UNORM,
+            vk::Format::R16G16_UNORM,
+        ]
+    );
+    assert!(compatible_view_formats(vk::Format::R8G8B8A8_UNORM).is_none());
 }

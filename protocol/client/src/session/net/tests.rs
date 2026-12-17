@@ -170,6 +170,80 @@ fn ping_now_sends_immediately_without_waiting_out_the_interval() {
 }
 
 #[test]
+fn a_roam_wakes_an_idle_media_read_and_drains_the_new_burst() {
+    for batched in [true, false] {
+        let next = Arc::new(NextSocket::default());
+        let old = media_socket();
+        let new = media_socket();
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        old.connect(host.local_addr().unwrap()).unwrap();
+        new.connect(host.local_addr().unwrap()).unwrap();
+        new.set_nonblocking(true).unwrap();
+        next.prepare(&old).unwrap();
+        let target = new.local_addr().unwrap();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let reader = next.clone();
+        let thread = std::thread::spawn(move || {
+            let mut batch = if batched {
+                BatchReceiver::new(&old, 1400, true)
+            } else {
+                BatchReceiver::unbatched(&old, 1400)
+            };
+            ready.send(()).unwrap();
+            let timeout = Duration::from_secs(2);
+            assert_eq!(reader.receive(&mut batch, &old, timeout).unwrap(), 0);
+            let moved = reader.take().unwrap();
+            let woke = Instant::now();
+            let mut received = 0u16;
+            while received < 160 {
+                let count = reader.receive(&mut batch, &moved, timeout).unwrap();
+                assert_ne!(count, 0, "missing burst after {received}");
+                for i in 0..count {
+                    assert_eq!(batch.datagram(i)[..2], received.to_be_bytes());
+                    received += 1;
+                }
+            }
+            woke
+        });
+        waiting.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let installed = Instant::now();
+        next.set(new);
+        let mut bytes = [0; 1280];
+        for i in 0..160u16 {
+            bytes[..2].copy_from_slice(&i.to_be_bytes());
+            host.send_to(&bytes, target).unwrap();
+        }
+        let delay = thread.join().unwrap().duration_since(installed);
+        assert!(delay < UDP_RECV_POLL_TIMEOUT, "handoff took {delay:?}");
+    }
+}
+
+#[test]
+fn a_pending_move_takes_priority_over_a_busy_old_media_socket() {
+    let next = NextSocket::default();
+    let old = media_socket();
+    next.prepare(&old).unwrap();
+    let mut batch = BatchReceiver::unbatched(&old, 1400);
+    send_numbered(&old, 2, 128, 128);
+    assert_eq!(
+        next.receive(&mut batch, &old, UDP_RECV_POLL_TIMEOUT)
+            .unwrap(),
+        1
+    );
+    next.set(media_socket());
+    let latest = media_socket();
+    let target = latest.local_addr().unwrap();
+    next.set(latest);
+    assert_eq!(
+        next.receive(&mut batch, &old, UDP_RECV_POLL_TIMEOUT)
+            .unwrap(),
+        0
+    );
+    assert_eq!(next.take().unwrap().local_addr().unwrap(), target);
+}
+
+#[test]
 fn a_failed_receive_waits_a_while_for_the_next_socket_then_gives_up() {
     let stop = AtomicBool::new(false);
     let next = Arc::new(NextSocket::default());

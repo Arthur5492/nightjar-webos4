@@ -70,7 +70,7 @@ final class GameVideoRefresh {
         Display display = output.getVideoDisplay();
         boolean television = output.isTelevision();
         float displayRefreshRate;
-        boolean arrSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && display.hasArrSupport();
+        boolean arrSupported = DisplayFrameRatePolicy.arrDisplay(display);
         game.useArr = DisplayFrameRatePolicy.useAdaptiveRefreshRate(
                 Build.VERSION.SDK_INT, game.prefConfig.vrr, arrSupported);
         game.vrrRefreshRate = DisplayFrameRatePolicy.vrrRefreshRate(game.prefConfig.vrr, game.useArr,
@@ -133,8 +133,7 @@ final class GameVideoRefresh {
     }
 
     void logDisplayRefreshPolicy(Display display) {
-        logDisplayRefreshPolicy(display,
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && display.hasArrSupport());
+        logDisplayRefreshPolicy(display, DisplayFrameRatePolicy.arrDisplay(display));
     }
 
     void logDisplayRefreshPolicy(Display display, boolean arrSupported) {

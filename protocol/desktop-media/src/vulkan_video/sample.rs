@@ -27,10 +27,11 @@ use crate::native_decode::vk_decode::{OutputLease, PictureSlot};
 use super::device::plane_format;
 use super::imports::{ImportRef, import_of};
 use super::sample_state::{
-    SamplingMode, WRAPPED_LIMIT, acquire_stage, native_cache_has_room, native_eviction_keys,
-    native_sampled_acquire_barrier, native_sampled_release_barrier, native_vk_barrier_families,
-    native_vk_family_sampleable, native_vk_sampleable, other_sampling_held, plane_view_aspects,
-    should_evict_native_generation, vk_video_family_sampleable, vk_video_sources,
+    SamplingMode, WRAPPED_LIMIT, acquire_stage, import_plane_view_aspects, is_external_queue_family,
+    native_cache_has_room, native_eviction_keys, native_sampled_acquire_barrier,
+    native_sampled_release_barrier, native_vk_barrier_families, native_vk_family_sampleable,
+    native_vk_sampleable, other_sampling_held, plane_view_aspects, should_evict_native_generation,
+    vk_video_family_sampleable, vk_video_sources,
 };
 use super::*;
 
@@ -213,8 +214,13 @@ fn sampled_acquire(
         .subresource_range(color_range())
 }
 
-/// The barrier that gives a sampled `image` back to VA-API, behind the draws that read it.
-fn sampled_release(image: vk::Image, family: u32) -> vk::ImageMemoryBarrier2<'static> {
+/// The barrier that gives a sampled `image` back to VA-API (`external_family`), behind the draws
+/// that read it.
+fn sampled_release(
+    image: vk::Image,
+    family: u32,
+    external_family: u32,
+) -> vk::ImageMemoryBarrier2<'static> {
     vk::ImageMemoryBarrier2::default()
         .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
         .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
@@ -223,7 +229,7 @@ fn sampled_release(image: vk::Image, family: u32) -> vk::ImageMemoryBarrier2<'st
         .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         .new_layout(vk::ImageLayout::GENERAL)
         .src_queue_family_index(family)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+        .dst_queue_family_index(external_family)
         .image(image)
         .subresource_range(color_range())
 }
@@ -426,10 +432,12 @@ impl SampleGpu for Queue<'_> {
             }
             let waits: Vec<_> = (0..sources)
                 .map(|index| {
+                    // `sampled_acquire` uses `src_stage_mask = ALL_COMMANDS` for the external QFOT
+                    // barrier, so the wait scope must cover `ALL_COMMANDS` (matching the release signal).
                     vk::SemaphoreSubmitInfo::default()
                         .semaphore(source.sem[index])
                         .value(source.sem_value[index])
-                        .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 })
                 .collect();
             let result = self.submit(
@@ -457,7 +465,19 @@ impl SampleGpu for Queue<'_> {
             (self.lock_frame)(self.frames, frame);
             let mut source = frame_fields(frame);
             let sources = vk_video_sources(source.img[1] != vk::Image::null());
-            let barriers: Vec<_> = (0..sources).map(|index| sampled_release(source.img[index], self.family)).collect();
+            let ext_families: Vec<_> = (0..sources)
+                .map(|index| {
+                    let qf = source.queue_family[index];
+                    if is_external_queue_family(qf) {
+                        qf
+                    } else {
+                        vk::QUEUE_FAMILY_EXTERNAL
+                    }
+                })
+                .collect();
+            let barriers: Vec<_> = (0..sources)
+                .map(|index| sampled_release(source.img[index], self.family, ext_families[index]))
+                .collect();
             let signals: Vec<_> = (0..sources)
                 .map(|index| {
                     // `sampled_release` uses `dst_stage_mask = NONE` for the QFOT/layout release;
@@ -476,10 +496,10 @@ impl SampleGpu for Queue<'_> {
                 self.slots[slot].fence,
             );
             if result.is_ok() {
-                for index in 0..sources {
+                for (index, &ext_qf) in ext_families.iter().enumerate() {
                     source.sem_value[index] += 1;
                     source.layout[index] = vk::ImageLayout::GENERAL;
-                    source.queue_family[index] = vk::QUEUE_FAMILY_EXTERNAL;
+                    source.queue_family[index] = ext_qf;
                     source.access.set(index, vk::AccessFlags::empty());
                 }
             }
@@ -514,16 +534,31 @@ impl SampleGpu for Queue<'_> {
             // on the same image.
             let incoming_sources = vk_video_sources(incoming.img[1] != vk::Image::null());
             let old_sources = vk_video_sources(old.img[1] != vk::Image::null());
+            let old_ext_families: Vec<_> = (0..old_sources)
+                .map(|index| {
+                    let qf = old.queue_family[index];
+                    if is_external_queue_family(qf) {
+                        qf
+                    } else {
+                        vk::QUEUE_FAMILY_EXTERNAL
+                    }
+                })
+                .collect();
             let barriers: Vec<_> = (0..incoming_sources)
                 .map(|index| sampled_acquire(&incoming, index, self.family))
-                .chain((0..old_sources).map(|index| sampled_release(old.img[index], self.family)))
+                .chain(
+                    (0..old_sources)
+                        .map(|index| sampled_release(old.img[index], self.family, old_ext_families[index])),
+                )
                 .collect();
             let waits: Vec<_> = (0..incoming_sources)
                 .map(|index| {
+                    // `sampled_acquire` uses `src_stage_mask = ALL_COMMANDS` for the external QFOT
+                    // barrier, so the wait scope must cover `ALL_COMMANDS`.
                     vk::SemaphoreSubmitInfo::default()
                         .semaphore(incoming.sem[index])
                         .value(incoming.sem_value[index])
-                        .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 })
                 .collect();
             let signals: Vec<_> = (0..old_sources)
@@ -544,10 +579,10 @@ impl SampleGpu for Queue<'_> {
                 self.slots[release_slot].fence,
             );
             if result.is_ok() {
-                for index in 0..old_sources {
+                for (index, &ext_qf) in old_ext_families.iter().enumerate() {
                     old.sem_value[index] += 1;
                     old.layout[index] = vk::ImageLayout::GENERAL;
-                    old.queue_family[index] = vk::QUEUE_FAMILY_EXTERNAL;
+                    old.queue_family[index] = ext_qf;
                     old.access.set(index, vk::AccessFlags::empty());
                 }
                 self.slots[acquire_slot].frame = self.incoming;
@@ -668,10 +703,12 @@ impl SampleGpu for VkQueue<'_> {
                 .collect();
             let waits: Vec<_> = (0..sources)
                 .map(|index| {
+                    // `sampled_acquire` uses `src_stage_mask = ALL_COMMANDS` for the external QFOT
+                    // barrier, so the wait scope must cover `ALL_COMMANDS` (matching the release signal).
                     vk::SemaphoreSubmitInfo::default()
                         .semaphore(source.sem[index])
                         .value(source.sem_value[index])
-                        .stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 })
                 .collect();
             // No signal: the release signals one higher, as the copy does, and the decoder's
@@ -1062,7 +1099,7 @@ impl Planes {
                 // the copy that releases them to VA-API.
                 if !mapped
                     && let Some(textures) =
-                        self.sample_vulkan_video(renderer, frame, frames, source)
+                        self.sample_vulkan_video(renderer, frame, frames, source)?
                 {
                     return Ok(Some(textures));
                 }
@@ -1117,7 +1154,10 @@ impl Planes {
                 )
             }) && !self.end_sampling()
             {
-                return Ok(None);
+                return Err(
+                    "earlier sampled pictures could not be released before switching to VA-API"
+                        .into(),
+                );
             }
             let Planes {
                 device,
@@ -1159,12 +1199,21 @@ impl Planes {
                     Ok(Some(textures))
                 }
                 Err((_, error)) => {
-                    // The picture is not shown: it is copied instead. A device that fails here is not
-                    // sampled on again.
+                    // A device that fails here is not sampled on again. If the failure quarantined
+                    // an unreleased picture (e.g. a failed swap/release), abort this frame with
+                    // `Err` rather than falling through to `Planes::copy`, which could alias an
+                    // image still owned for sampling.
+                    let quarantined = sampling.state.has_quarantined();
+                    sampling.off = true;
+                    if quarantined {
+                        note(&format!(
+                            "VA-API sampling release failed ({error}); aborting frame rather than copying an unreleased surface"
+                        ));
+                        return Err(format!("VA-API sampling release failed: {error}"));
+                    }
                     note(&format!(
                         "VA-API pictures are copied from now on: sampling failed ({error})"
                     ));
-                    sampling.off = true;
                     Ok(None)
                 }
             }
@@ -1188,20 +1237,22 @@ impl Planes {
         frame: *const AVFrame,
         frames: *mut AVHWFramesContext,
         source: *mut VkFrame,
-    ) -> Option<[*mut SDL_GPUTexture; 2]> {
+    ) -> Result<Option<[*mut SDL_GPUTexture; 2]>, String> {
         // SAFETY: Caller guarantees `frame`, `frames` and `source` agree, are live, and `renderer` is live on its thread.
         unsafe {
-            let sampling = self.sampling.as_mut()?;
+            let Some(sampling) = self.sampling.as_mut() else {
+                return Ok(None);
+            };
             if !sampling.switched_on || sampling.vk_off {
-                return None;
+                return Ok(None);
             }
             if sw_format(frame) != picture_sw_format(self.ten_bit, self.chroma444) {
-                return None;
+                return Ok(None);
             }
             if u32::try_from((*frame).width).ok() != Some(self.width)
                 || u32::try_from((*frame).height).ok() != Some(self.height)
             {
-                return None;
+                return Ok(None);
             }
             let now = frame_now(source);
             let separate = now.img[1] != vk::Image::null();
@@ -1211,22 +1262,24 @@ impl Planes {
                 || (0..sources)
                     .any(|index| !vk_video_family_sampleable(now.queue_family[index], self.family))
             {
-                return None;
+                return Ok(None);
             }
             let vulkan_frames = &*(*frames).hwctx.cast::<FramesContext>();
             let (Some(lock_frame), Some(unlock_frame)) =
                 (vulkan_frames.lock_frame, vulkan_frames.unlock_frame)
             else {
-                return None;
+                return Ok(None);
             };
             let images = [now.img[0], now.img[1]];
             if !self.probe_vk_video(images, separate) {
-                return None;
+                return Ok(None);
             }
-            let textures = self.wrap_vk_video(frame, images, separate)?;
+            let Some(textures) = self.wrap_vk_video(frame, images, separate) else {
+                return Ok(None);
+            };
             let held = av_frame_clone(frame);
             if held.is_null() {
-                return None;
+                return Ok(None);
             }
             let held = HeldFrame(held);
             // Any sampled VA-API or native-Vulkan picture shown so far goes back first.
@@ -1239,7 +1292,10 @@ impl Planes {
                 )
             }) && !self.end_sampling()
             {
-                return None;
+                return Err(
+                    "earlier sampled pictures could not be released before switching to Vulkan video"
+                        .into(),
+                );
             }
             let Planes {
                 device,
@@ -1256,7 +1312,7 @@ impl Planes {
             {
                 note(&format!("Vulkan-video pictures are copied: {error}"));
                 sampling.vk_off = true;
-                return None;
+                return Ok(None);
             }
             sampling.renderer = renderer;
             sampling.vk_locks = Some((frames, lock_frame, unlock_frame));
@@ -1278,16 +1334,21 @@ impl Planes {
                         sampling.said_vk_sample = true;
                         note("Vulkan-video pictures are sampled in place on the renderer's device");
                     }
-                    Some(textures)
+                    Ok(Some(textures))
                 }
                 Err((_, error)) => {
-                    // The picture is not shown: it is copied instead. A device that fails here is
-                    // not sampled on again.
+                    let quarantined = sampling.vk_state.has_quarantined();
+                    sampling.vk_off = true;
+                    if quarantined {
+                        note(&format!(
+                            "Vulkan-video sampling release failed ({error}); aborting frame rather than copying an unreleased picture"
+                        ));
+                        return Err(format!("Vulkan-video sampling release failed: {error}"));
+                    }
                     note(&format!(
                         "Vulkan-video pictures are copied from now on: sampling failed ({error})"
                     ));
-                    sampling.vk_off = true;
-                    None
+                    Ok(None)
                 }
             }
         }
@@ -1471,8 +1532,52 @@ impl Planes {
         }
     }
 
+    /// Wraps `image` as an SDL sampler texture whose Vulkan image view targets `aspect`
+    /// (`COLOR` for single-plane images, `PLANE_0`/`PLANE_1` for multi-planar images — omitting
+    /// the aspect on a multi-planar image makes SDL create a `COLOR` view that aliases plane 0's
+    /// luma as chroma on drivers such as Mesa RADV).
+    unsafe fn wrap_plane_texture(
+        &self,
+        image: vk::Image,
+        aspect: vk::ImageAspectFlags,
+        plane: usize,
+        width: u32,
+        height: u32,
+    ) -> *mut SDL_GPUTexture {
+        // SAFETY: Caller guarantees `self.gpu` is live and `image` belongs to `self.gpu`'s Vulkan device.
+        unsafe {
+            let props = SDL_CreateProperties();
+            SDL_SetNumberProperty(
+                props,
+                TEXTURE_IMAGE_PROPERTY.as_ptr(),
+                image.as_raw() as i64,
+            );
+            SDL_SetNumberProperty(
+                props,
+                TEXTURE_IMAGE_ASPECT_PROPERTY.as_ptr(),
+                aspect.as_raw() as i64,
+            );
+            let texture = SDL_CreateGPUTexture(
+                self.gpu,
+                &SDL_GPUTextureCreateInfo {
+                    r#type: SDL_GPU_TEXTURETYPE_2D,
+                    format: self.sdl_format(plane),
+                    usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                    width,
+                    height,
+                    layer_count_or_depth: 1,
+                    num_levels: 1,
+                    sample_count: SDL_GPU_SAMPLECOUNT_1,
+                    props,
+                },
+            );
+            SDL_DestroyProperties(props);
+            texture
+        }
+    }
+
     /// The textures wrapping a native session's one multi-planar output image (viewed by
-    /// SDL with each plane's format), made on first use and kept by image handle together
+    /// SDL with each plane's format and aspect), made on first use and kept by image handle together
     /// with the lease's slot handle, which keeps that image allocation alive for as long
     /// as the textures wrapping it are cached (see `NativeWrapped`) without holding the
     /// slot out of the session's pool; none (with the reason noted once) when the
@@ -1512,32 +1617,13 @@ impl Planes {
             }
             return None;
         };
+        let aspects = plane_view_aspects(false);
         // SAFETY: Caller guarantees `self.gpu` is live and `image` belongs to `self.gpu`'s Vulkan device.
         unsafe {
             let mut textures = [ptr::null_mut(); 2];
             for (plane, texture) in textures.iter_mut().enumerate() {
                 let (width, height) = self.plane_size(plane);
-                let props = SDL_CreateProperties();
-                SDL_SetNumberProperty(
-                    props,
-                    TEXTURE_IMAGE_PROPERTY.as_ptr(),
-                    image.as_raw() as i64,
-                );
-                *texture = SDL_CreateGPUTexture(
-                    self.gpu,
-                    &SDL_GPUTextureCreateInfo {
-                        r#type: SDL_GPU_TEXTURETYPE_2D,
-                        format: self.sdl_format(plane),
-                        usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                        width,
-                        height,
-                        layer_count_or_depth: 1,
-                        num_levels: 1,
-                        sample_count: SDL_GPU_SAMPLECOUNT_1,
-                        props,
-                    },
-                );
-                SDL_DestroyProperties(props);
+                *texture = self.wrap_plane_texture(image, aspects[plane], plane, width, height);
             }
             if textures.iter().any(|texture| texture.is_null()) {
                 let error = crate::sdl::error();
@@ -1669,31 +1755,12 @@ impl Planes {
                 return None;
             }
             let held = HeldFrame(held);
+            let aspects = plane_view_aspects(separate);
             let mut textures = [ptr::null_mut(); 2];
-            for plane in 0..2 {
+            for (plane, texture) in textures.iter_mut().enumerate() {
                 let (width, height) = self.plane_size(plane);
                 let image = if separate { images[plane] } else { images[0] };
-                let props = SDL_CreateProperties();
-                SDL_SetNumberProperty(
-                    props,
-                    TEXTURE_IMAGE_PROPERTY.as_ptr(),
-                    image.as_raw() as i64,
-                );
-                textures[plane] = SDL_CreateGPUTexture(
-                    self.gpu,
-                    &SDL_GPUTextureCreateInfo {
-                        r#type: SDL_GPU_TEXTURETYPE_2D,
-                        format: self.sdl_format(plane),
-                        usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                        width,
-                        height,
-                        layer_count_or_depth: 1,
-                        num_levels: 1,
-                        sample_count: SDL_GPU_SAMPLECOUNT_1,
-                        props,
-                    },
-                );
-                SDL_DestroyProperties(props);
+                *texture = self.wrap_plane_texture(image, aspects[plane], plane, width, height);
             }
             if textures.iter().any(|texture| texture.is_null()) {
                 let error = crate::sdl::error();
@@ -1828,39 +1895,21 @@ impl Planes {
                 return None;
             }
         }
+        let aspects = import_plane_view_aspects(import.plane_count());
         let mut textures = [ptr::null_mut(); 2];
         // SAFETY: Caller guarantees `self.gpu` is live and `import`'s image belongs to `self.gpu`'s Vulkan device.
         unsafe {
             for (plane, texture) in textures.iter_mut().enumerate() {
                 let (width, height) = layer_extent(plane, import.size().0, import.size().1);
-                let props = SDL_CreateProperties();
-                SDL_SetNumberProperty(
-                    props,
-                    TEXTURE_IMAGE_PROPERTY.as_ptr(),
-                    image.as_raw() as i64,
-                );
-                *texture = SDL_CreateGPUTexture(
-                    self.gpu,
-                    &SDL_GPUTextureCreateInfo {
-                        r#type: SDL_GPU_TEXTURETYPE_2D,
-                        format: self.sdl_format(plane),
-                        usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                        width,
-                        height,
-                        layer_count_or_depth: 1,
-                        num_levels: 1,
-                        sample_count: SDL_GPU_SAMPLECOUNT_1,
-                        props,
-                    },
-                );
-                SDL_DestroyProperties(props);
+                *texture = self.wrap_plane_texture(image, aspects[plane], plane, width, height);
                 // Presenter trace (test builds): which image each plane texture is
                 // bound to, at what size — the sampled draw reads through these SDL
                 // textures, not through the import handle directly.
                 #[cfg(test)]
                 eprintln!(
-                    "nightjar-diag: presenter sampled wrap plane {plane}: image {:#x} -> texture {:p} size {width}x{height}",
+                    "nightjar-diag: presenter sampled wrap plane {plane}: image {:#x} aspect {:#x} -> texture {:p} size {width}x{height}",
                     image.as_raw(),
+                    aspects[plane].as_raw(),
                     *texture,
                 );
             }
@@ -2190,19 +2239,26 @@ impl Planes {
             native_state,
             ..
         } = sampling;
-        drop(state);
-        drop(vk_state);
-        // The sampled state's lease clones go here, but every cached native entry
-        // holds its own clone, so no output image is freed yet.
-        drop(native_state);
         if !idle {
-            // The views may still be in use: keep the imports (and their images) rather than free them.
-            // Forgetting the native map likewise keeps its leases (and images) allocated.
+            // The GPU is not confirmed idle (and a failed release may never have advanced its
+            // timeline value): keep held/quarantined backing frames, wrapped imports, and fences
+            // alive rather than letting the decoder recycle or Vulkan destroy in-use memory.
+            std::mem::forget(state);
+            std::mem::forget(vk_state);
+            std::mem::forget(native_state);
+            std::mem::forget(slots);
+            std::mem::forget(vk_slots);
+            std::mem::forget(native_slots);
             std::mem::forget(wrapped);
             std::mem::forget(vk_wrapped);
             std::mem::forget(native_wrapped);
             return;
         }
+        drop(state);
+        drop(vk_state);
+        // The sampled state's lease clones go here, but every cached native entry
+        // holds its own clone, so no output image is freed yet.
+        drop(native_state);
         let waits: Vec<vk::Fence> = slots
             .iter()
             .chain(vk_slots.iter())

@@ -139,7 +139,7 @@ pub fn module_of(tile: &str) -> Option<Module> {
         "keyboard" | "pc_keyboard" | "controller_mouse" | "overlay" | "shortcuts" | "touch_mode" | "zoom" | "clipboard_send"
         | "clipboard_receive" | "mouse_cursor" | "keyboard_keys" | "zoom_reset" | "picture_in_picture" | "image_clipboard_send"
         | "image_clipboard_receive" | "help" => Module::Quick,
-        "bitrate" | "rate_change" | "video_output" | "overlay_page" | "picture" | "video_scaling" | "automatic_quality"
+        "bitrate" | "rate_change" | "video_output" | "overlay_page" | "picture" | "color_lut" | "video_scaling" | "automatic_quality"
         | "automatic_bitrate" | "stream_size" | "stream_health" | "export_statistics" | "picture_position"
         | "flip_screen" => Module::Picture,
         // The PC's night mode and headphone surround are sound, beside the microphone.

@@ -396,8 +396,10 @@ public class TvSettingsFocusTest {
         AlertDialog chooser = (AlertDialog) ShadowDialog.getLatestDialog();
         assertNotNull("Select on Presets opens the preset list", chooser);
         assertTrue(chooser.isShowing());
-        assertEquals(screen.getResources().getStringArray(R.array.stream_preset_names).length,
-                chooser.getListView().getCount());
+        int allPresets = screen.getResources().getStringArray(R.array.stream_preset_names).length;
+        int expectedPresets = com.limelight.binding.video.DisplayFrameRatePolicy.vrrOffered(screen)
+                ? allPresets : allPresets - 1;
+        assertEquals(expectedPresets, chooser.getListView().getCount());
         chooser.dismiss();
     }
 

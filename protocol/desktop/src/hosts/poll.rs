@@ -237,19 +237,19 @@ pub enum Event {
 
 /// The mDNS browse currently running, for the unicast probe below: each
 /// `start_discovery` supersedes the last probe.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 static MDNS_PROBE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Whether the current browse found anything: while true the unicast probe
 /// stays silent, so a normal network sees no extra traffic at all.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 static MDNS_FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How long the browse may stay empty before the unicast probe runs.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 const MDNS_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 static IOS_BONJOUR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 static IOS_BONJOUR_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -328,7 +328,7 @@ impl Hosts {
     /// Starts looking for PCs on the network again, when it could not start (a network not up yet,
     /// or its port held). True when it runs now.
     pub fn search_again(&mut self) -> bool {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             if !self.discovering {
                 self._mdns = self.start_discovery();
@@ -337,7 +337,7 @@ impl Hosts {
             }
             return self.discovering;
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         {
             if self._mdns.is_none() {
                 self._mdns = self.start_discovery();
@@ -357,7 +357,7 @@ impl Hosts {
     }
 
     pub(super) fn maybe_start_unicast_probe(&mut self) {
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         if let Some(generation) = should_launch_unicast_probe(
             self.discovering,
             self._mdns.is_some(),
@@ -371,7 +371,7 @@ impl Hosts {
         }
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     fn spawn_unicast_probe(&self, generation: u64) {
         let Some(identity) = self.identity.clone() else {
             return;
@@ -422,7 +422,7 @@ impl Hosts {
     }
 
     pub(super) fn start_discovery(&mut self) -> Option<mdns_sd::ServiceDaemon> {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let _ = MDNS_SERVICE;
             if !crate::ios_bridge::start_bonjour_browser() {
@@ -467,7 +467,7 @@ impl Hosts {
             }
             None
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
         {
             let daemon = mdns_sd::ServiceDaemon::new().ok()?;
             let receiver = daemon.browse(MDNS_SERVICE).ok()?;
@@ -557,7 +557,7 @@ impl Hosts {
         self.poll_tracked(shown, waking);
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     pub(super) fn update_discovery_state(&mut self) {
         self.discovering = IOS_BONJOUR_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
     }
@@ -908,7 +908,7 @@ pub(super) fn public_ipv4(text: &str) -> Option<String> {
 /// This device's own IPv4 subnets worth a unicast probe: up, non-loopback
 /// interfaces (tunnel addresses are /32s and sweep nothing anyway), one entry
 /// per subnet.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn probe_subnets() -> Vec<(Ipv4Addr, u8)> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
@@ -940,7 +940,7 @@ fn probe_subnets() -> Vec<(Ipv4Addr, u8)> {
 
 /// Whether `set_identity` should launch the unicast fallback probe for the current discovery
 /// generation.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 pub(super) fn should_launch_unicast_probe(
     discovering: bool,
     has_daemon: bool,
@@ -959,7 +959,7 @@ pub(super) fn should_launch_unicast_probe(
 /// One probe batch: the first address (in batch order) whose serverinfo
 /// answers, with the name it gave. A bare TCP answer is not enough: only a
 /// `/serverinfo` success becomes a candidate, exactly like a poll.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn probe_batch(
     identity: &Arc<nightjar_core::http::ClientIdentity>,
     batch: &[Ipv4Addr],
@@ -969,7 +969,7 @@ fn probe_batch(
 
 /// Runs `probe` across every address in `batch` on scoped worker threads and joins all workers
 /// before returning the first success in batch order (no detached worker threads on early match).
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 pub(super) fn probe_batch_with<F>(batch: &[Ipv4Addr], probe: F) -> Option<(Ipv4Addr, String)>
 where
     F: Fn(Ipv4Addr) -> Option<String> + Sync,
@@ -995,7 +995,7 @@ where
     })
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 fn probe_one(
     identity: &Arc<nightjar_core::http::ClientIdentity>,
     ip: Ipv4Addr,

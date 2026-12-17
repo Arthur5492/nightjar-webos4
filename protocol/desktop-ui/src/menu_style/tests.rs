@@ -404,13 +404,17 @@ fn the_sheet_lists_select_for_the_controls_when_back_opens_them() {
     }
 }
 
+/// Extract a top-level function from an LF or CRLF checkout. Only its final
+/// brace starts in column zero.
+fn function_source(source: &str, signature: &str) -> String {
+    let start = source.find(signature).unwrap_or_else(|| panic!("missing {signature}"));
+    source[start..].lines().take_while(|line| *line != "}").collect::<Vec<_>>().join("\n")
+}
+
 /// What `app/overlay.rs` draws over the stream: `draw_overlay` with the sheet and the Session
 /// page, and the Control Center its host (`app/control_center.rs`) draws with its pages.
-fn stream_overlay_source() -> (&'static str, String) {
-    let source = include_str!("../../../desktop/src/app/overlay.rs");
-    let start = source.find("pub(crate) fn draw_overlay(").expect("draw_overlay");
-    let overlay = &source[start..start + source[start..].find("
-fn ").unwrap_or(source.len() - start)];
+fn stream_overlay_source() -> (String, String) {
+    let overlay = function_source(include_str!("../../../desktop/src/app/overlay.rs"), "pub(crate) fn draw_overlay(");
     let center = [include_str!("../../../desktop/src/app/control_center.rs"), include_str!("../../../desktop/src/app/control_center/pages.rs")].concat();
     (overlay, center)
 }
@@ -478,7 +482,7 @@ fn a_closed_menu_adds_nothing_to_the_stream() {
     let hud = include_str!("../ui/stream_hud.rs");
     assert!(!hud.contains("glass::") && hud.contains("ob::SURFACE_HUD_FILL"), "the HUD stands on its own surface, not on glass");
     assert!(!overlay.contains("glass::"), "the overlay paints through the HUD and the Control Center");
-    for source in [overlay, center.as_str(), hud] {
+    for source in [overlay.as_str(), center.as_str(), hud] {
         assert!(!source.contains("LIVE_BACKDROP"), "nothing reads the stream");
     }
     assert!(center.contains("blur_available: false"), "no blur pass samples the video");
@@ -486,9 +490,7 @@ fn a_closed_menu_adds_nothing_to_the_stream() {
     assert_eq!(drawn.len(), 3, "the Session page, the sheet and the Control Center");
     for at in drawn {
         let opened = overlay[..at].rfind("if s.menu_visible").expect("under the open menu's check");
-        assert!(!overlay[opened..at].contains("
-        }
-"), "the panel stands inside that check");
+        assert!(!overlay[opened..at].contains("\n        }\n"), "the panel stands inside that check");
     }
     assert!(center.contains("let focus_first = ctx.memory(|m| m.focused().is_none());"), "the first card takes the focus");
 }
@@ -502,18 +504,13 @@ fn leaving_sits_right_under_the_grid() {
     assert!(at("host.page(") < at("stream_menu::dock_footer("), "the page, then the footer");
     assert_eq!(center.matches("Exit::Reconnect").count(), 1, "Reconnect is drawn once");
     let menu = include_str!("../stream_menu.rs");
-    let footer = &menu[menu.find("pub fn dock_footer(").expect("the footer")..];
-    let footer = &footer[..footer.find("
-}
-").unwrap()];
+    let footer = function_source(menu, "pub fn dock_footer(");
     let at = |needle: &str| footer.find(needle).unwrap_or_else(|| panic!("{needle} in the footer"));
     assert!(at("tr(\"Return to stream\")") < at("tr(\"Disconnect\")"), "Return to stream, then Disconnect");
     assert_eq!(footer.matches("tr(\"Disconnect\")").count(), 1, "Disconnect is drawn once");
-    for source in [overlay, center.as_str()] {
+    for source in [overlay.as_str(), center.as_str()] {
         assert!(!source.contains("tr(\"Disconnect\")"), "Disconnect is the footer's");
     }
-    let cards = &menu[menu.find("fn cards_for_modules(").expect("the cards")..];
-    assert!(cards[..cards.find("
-}
-").unwrap()].contains("focus_first && index == 0"), "the first card takes the focus");
+    let cards = function_source(menu, "fn cards_for_modules(");
+    assert!(cards.contains("focus_first && index == 0"), "the first card takes the focus");
 }

@@ -1,4 +1,4 @@
-use super::super::capabilities::{Availability, Reason};
+use super::super::capabilities::{Availability, Family, Reason};
 use super::super::serverinfo::{ServerInfo, tests::RUBYLIGHT};
 use super::*;
 

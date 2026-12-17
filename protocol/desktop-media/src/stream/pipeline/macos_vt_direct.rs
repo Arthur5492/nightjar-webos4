@@ -12,39 +12,15 @@ use nightjar_core::video::{Frame, FrameType};
 
 use super::super::macos_vt::native::{RetainedPixelBuffer, VtSession};
 use super::super::macos_vt::{
-    VtCodec, VtDolbyVision, VtFrameMeta, VtPixelFormat, extract_dynamic_metadata,
-    is_vt_session_invalidated, parameter_set_key, select_pixel_format, vt_actual_format_matches,
+    VtCodec, VtDolbyVision, VtFrameMeta, VtPixelFormat, is_vt_session_invalidated,
+    parameter_set_key, select_pixel_format, vt_actual_format_matches,
 };
 use super::ffmpeg::IN_FLIGHT_LIMIT;
-use super::{Decoded, Shared, lock};
+use super::native_common::{
+    arm_stall_since, check_stall, frame_pts, note_decoded_progress, record_decode_window,
+};
+use super::{Decoded, Shared};
 use crate::media::Picture;
-
-/// Maximum time without any decoded output while frames are being submitted before declaring
-/// direct VideoToolbox stalled and falling back to FFmpeg.
-const SILENT_STALL_US: u64 = 1_500_000;
-
-/// Clears `stall_since_us` only when a frame actually reached the decoded sink; VideoToolbox
-/// dropped frames (`dropped_frames`) must never reset the stall deadline.
-fn note_decoded_progress(
-    last_decoded_count: &mut u64,
-    stall_since_us: &mut Option<u64>,
-    decoded_now: u64,
-) {
-    if decoded_now != *last_decoded_count {
-        *last_decoded_count = decoded_now;
-        *stall_since_us = None;
-    }
-}
-
-/// Arms the stall clock at `started_us` when it is not already running: a submit
-/// that produces no picture starts/continues the clock (never restarts it), and a
-/// decoded picture clears it in the sink submit path. Pure (mirroring
-/// `vk_direct::arm_stall_since`) so the arming rule tests without a VT session.
-fn arm_stall_since(stall_since_us: &mut Option<u64>, started_us: u64) {
-    if stall_since_us.is_none() {
-        *stall_since_us = Some(started_us);
-    }
-}
 
 #[derive(Clone, Copy)]
 struct VtInFlight {
@@ -221,11 +197,7 @@ impl VtDirect {
             self.stall_since_us = Some(now_us);
         }
 
-        if let Some(since) = self.stall_since_us
-            && now_us.saturating_sub(since) >= SILENT_STALL_US
-        {
-            return Err("direct VideoToolbox produced no decoded frames within 1.5 s".into());
-        }
+        check_stall(self.stall_since_us, now_us, "direct VideoToolbox")?;
 
         let Some(session) = self.session.as_mut() else {
             return Ok(DecodeStatus::NeedIdr);
@@ -233,10 +205,9 @@ impl VtDirect {
         self.next_seq = self.next_seq.saturating_add(1).max(1);
         let seq = self.next_seq;
         let started = session::now_us();
-        // Dynamic HDR metadata rides the same AU this thread is about to submit (bounded
-        // NAL scan in extract_dynamic_metadata); the sink matches it back by sequence.
-        let dynamic = extract_dynamic_metadata(self.codec, frame.data());
-        {
+        // Register only samples that reach the bridge, and release the lock
+        // before any synchronous or asynchronous output callback can run.
+        let result = session.decode_with_metadata(frame.data(), seq, |dynamic| {
             let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if flight.len() >= IN_FLIGHT_LIMIT {
                 flight.pop_front();
@@ -255,23 +226,12 @@ impl VtDirect {
                     dolby_vision: dynamic.dolby_vision,
                 },
             ));
-        }
-        match session.decode(frame.data(), seq) {
-            Ok(true) => {
+        });
+        match result {
+            Ok(_) => {
+                // Parameter-set-only and delimiter-only units still arm the
+                // stall clock so a pictureless stream cannot freeze forever.
                 arm_stall_since(&mut self.stall_since_us, started);
-                Ok(DecodeStatus::Ok)
-            }
-            Ok(false) => {
-                // Parameter-set-only AU (or temporal delimiter only): remove the placeholder
-                // in-flight entry and continue cleanly without requesting an IDR. Arm the
-                // stall clock like the Ok(true) path, though: a stream that becomes
-                // parameter-set-only pictures must still trip the 1.5 s bound and fall
-                // back instead of freezing forever.
-                arm_stall_since(&mut self.stall_since_us, started);
-                let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                if flight.back().is_some_and(|&(s, _)| s == seq) {
-                    flight.pop_back();
-                }
                 Ok(DecodeStatus::Ok)
             }
             Err(err) => {
@@ -352,24 +312,12 @@ impl VtDirect {
             }
             let counters = &shared.counters;
             counters.decoded.fetch_add(1, Ordering::Relaxed);
-            counters
-                .decode_us_total
-                .fetch_add(ready.saturating_sub(own.input_us), Ordering::Relaxed);
-            let fps_millihz = shared.fps_millihz.load(Ordering::Relaxed).max(1);
-            let mut timing = lock(&shared.decode_window);
-            if timing.samples == 0 {
-                timing.first_us = ready;
-            }
-            timing.last_us = ready;
-            timing.samples += 1;
-            timing.queue_us += own.input_us.saturating_sub(own.enqueue_us);
-            let budget_us = 2_000_000_000 / u64::from(fps_millihz);
-            timing.late += u32::from(ready.saturating_sub(own.enqueue_us) >= budget_us);
-            drop(timing);
+            counters.record_decode_us(ready.saturating_sub(own.input_us));
+            record_decode_window(&shared, own.enqueue_us, own.input_us, ready);
             let (raw_w, raw_h) = buffer.size();
             let width = if raw_w > 0 { raw_w } else { setup.width };
             let height = if raw_h > 0 { raw_h } else { setup.height };
-            let pts = (i64::from(own.number) << 32) | i64::from(own.rtp);
+            let pts = frame_pts(own.number, own.rtp);
             let mut meta = VtFrameMeta::from_buffer_or_setup(width, height, color, &setup, pts);
             // Stamp the buffer's actual format (verified equal to the requested one above).
             meta.pixel_format = color.pixel_format;
@@ -410,6 +358,7 @@ impl Drop for VtDirect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::native_common::SILENT_STALL_US;
 
     #[test]
     fn stall_clock_is_cleared_only_on_decoded_frame_progress() {

@@ -211,7 +211,7 @@ final class ControllerDeviceClassifier {
         short playStation = 0;
 
         // Count all input devices that are gamepads (combining paired Joy-Con L+R into one slot).
-        java.util.HashSet<Long> countedJoystickVidPids = new java.util.HashSet<>();
+        java.util.HashMap<Long, Integer> countedJoystickVidPidCounts = new java.util.HashMap<>();
         java.util.Map<Integer, JoyConPairing.Side> joyCons = new java.util.HashMap<>();
         java.util.List<InputDevice> joystickDevices = new java.util.ArrayList<>();
         InputManager im = (InputManager) context.getSystemService(Context.INPUT_SERVICE);
@@ -239,7 +239,8 @@ final class ControllerDeviceClassifier {
                 continue;
             }
             LimeLog.info("Counting InputDevice: " + dev.getName());
-            countedJoystickVidPids.add((((long) dev.getVendorId()) << 16) | (dev.getProductId() & 0xFFFFL));
+            long vidPidKey = (((long) dev.getVendorId()) << 16) | (dev.getProductId() & 0xFFFFL);
+            countedJoystickVidPidCounts.merge(vidPidKey, 1, Integer::sum);
             if (isPlayStation(dev.getVendorId(), dev.getProductId())) {
                 playStation |= 1 << count;
             }
@@ -257,14 +258,28 @@ final class ControllerDeviceClassifier {
                         dev.getVendorId(), dev.getProductId())) {
                     continue;
                 }
-                // Skip devices already counted as joystick InputDevices, while letting SC26 count
-                // even when its kernel boot mouse/keyboard InputDevice is present.
-                boolean isSc26 = com.limelight.binding.input.driver.SteamController2026Driver.canClaimDevice(dev);
+                if (!UsbDriverService.shouldClaimDevice(context, dev, config)) {
+                    continue;
+                }
+                // Skip devices already counted as joystick InputDevices, while letting SC26 and
+                // GameSir G7 Pro 8K yellow HID mode count even when a secondary kernel
+                // keyboard/mouse InputDevice is present, consuming one joystick match per dongle.
+                boolean directHid = com.limelight.binding.input.driver.SteamController2026Driver.canClaimDevice(dev)
+                        || com.limelight.binding.input.driver.GameSirHidController.canClaimDevice(dev);
                 long vidPidKey = (((long) dev.getVendorId()) << 16) | (dev.getProductId() & 0xFFFFL);
-                boolean alreadyCounted = isSc26
-                        ? countedJoystickVidPids.contains(vidPidKey)
-                        : UsbDriverService.isRecognizedInputDevice(dev);
-                if (UsbDriverService.shouldClaimDevice(dev, config) && !alreadyCounted) {
+                boolean alreadyCounted;
+                if (directHid) {
+                    Integer remaining = countedJoystickVidPidCounts.get(vidPidKey);
+                    if (remaining != null && remaining > 0) {
+                        countedJoystickVidPidCounts.put(vidPidKey, remaining - 1);
+                        alreadyCounted = true;
+                    } else {
+                        alreadyCounted = false;
+                    }
+                } else {
+                    alreadyCounted = UsbDriverService.isRecognizedInputDevice(dev);
+                }
+                if (!alreadyCounted) {
                     LimeLog.info("Counting UsbDevice: " + dev.getDeviceName());
                     if (isPlayStation(dev.getVendorId(), dev.getProductId())) {
                         playStation |= 1 << count;

@@ -489,6 +489,26 @@ impl Frame {
         // SAFETY: A plain field of the live AVFrame.
         centred_chroma(unsafe { raw.as_ref() }.chroma_location)
     }
+
+    /// True when the decoded frame carries Dolby Vision RPU side data
+    /// (`AV_FRAME_DATA_DOVI_METADATA`), available across all platforms so client-side 3D LUT
+    /// gating never misclassifies Dolby Vision pictures as plain HDR10.
+    pub fn has_dolby_vision(&self) -> bool {
+        #[cfg(windows)]
+        if let Some(meta) = &self.exported {
+            return meta.dolby_vision.is_some();
+        }
+        let Some(raw) = self.raw else {
+            return false;
+        };
+        // SAFETY: Read-only inspection of the live AVFrame's side data array.
+        unsafe {
+            if raw.as_ref().nb_side_data == 0 {
+                return false;
+            }
+            !av_frame_get_side_data(raw.as_ptr(), AV_FRAME_DATA_DOVI_METADATA).is_null()
+        }
+    }
 }
 
 /// A D3D11VA picture: the decoder's texture array and the picture's slice in it.
@@ -794,7 +814,7 @@ pub struct V4l2Meta {
 /// timeline/fence value that says when they are final (0 when already final).
 pub enum Picture {
     Frame(Frame),
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     VtPixelBuffer {
         buffer: crate::stream::macos_vt::native::RetainedPixelBuffer,
         meta: crate::stream::macos_vt::VtFrameMeta,
@@ -862,7 +882,7 @@ impl Picture {
                 let info = frame.info();
                 Some((info.width, info.height))
             }
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             Self::VtPixelBuffer { meta, .. } => Some((meta.width, meta.height)),
             Self::VkVideo { meta, .. } => Some((meta.coded_width, meta.coded_height)),
             #[cfg(windows)]
@@ -880,7 +900,7 @@ impl Picture {
     pub fn is_plain_video(&self) -> bool {
         match self {
             Self::Frame(_) => true,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             Self::VtPixelBuffer { .. } => true,
             Self::VkVideo { .. } => true,
             #[cfg(windows)]
@@ -902,7 +922,7 @@ impl Picture {
     }
 
     /// Moves a direct VideoToolbox `CVPixelBufferRef` and its metadata out of `self`.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     pub fn take_vt(
         &mut self,
     ) -> Option<(
@@ -1015,7 +1035,7 @@ impl Picture {
     pub fn format_name(&self) -> String {
         match self {
             Self::Frame(frame) => frame.format_name(),
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             Self::VtPixelBuffer { .. } => "videotoolbox (direct)".into(),
             Self::VkVideo { .. } => "native vulkan video (direct)".into(),
             #[cfg(windows)]

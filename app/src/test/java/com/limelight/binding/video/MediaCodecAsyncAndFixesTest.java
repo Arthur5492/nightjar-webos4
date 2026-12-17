@@ -510,6 +510,38 @@ public class MediaCodecAsyncAndFixesTest {
     }
 
     @Test
+    public void vulkanDrainsOnlyReadyCallbacksBeforeTheNextFormatChange() throws Exception {
+        renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
+        renderer.prefs.vrr = false;
+        renderer.vulkanRenderer = new VulkanRendererBridge(0);
+        renderer.testClockNs = System.nanoTime();
+        renderer.streamFrameRateMilliHz = 60_000;
+        renderer.asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);
+        MediaCodec codec = MediaCodec.createDecoderByType("video/hevc");
+        renderer.videoDecoder = codec;
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265;
+        renderer.asyncMode.registerCallback(codec);
+        MediaFormat format = MediaFormat.createVideoFormat("video/hevc", 1280, 720);
+        AsyncShadowCodec.releaseLatch = new CountDownLatch(4);
+        // Publish the whole burst before the drain thread wakes.
+        synchronized (ReflectionHelpers.<Object>getField(renderer.asyncMode, "pendingOutputs")) {
+            for (int i = 1; i <= 4; i++) {
+                if (i == 4) AsyncShadowCodec.callback.onOutputFormatChanged(codec, format);
+                MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                info.set(0, 16, i * 1000L, 0);
+                AsyncShadowCodec.callback.onOutputBufferAvailable(codec, i, info);
+            }
+        }
+        assertTrue(AsyncShadowCodec.releaseLatch.await(5, TimeUnit.SECONDS));
+        assertSame(format, renderer.outputFormat);
+        assertEquals(Arrays.asList(1, 2, 3, 4), AsyncShadowCodec.releasedIndices);
+        assertEquals(Arrays.asList(false, false, true, true), AsyncShadowCodec.releasedRenders);
+        assertEquals(4, renderer.numFramesOut);
+        assertEquals(2, renderer.vulkanOutputs);
+        assertEquals(0, AsyncShadowCodec.syncDequeueOutputCalls.get());
+    }
+
+    @Test
     public void asyncOutputFormatChangeInterleavesAfterQueuedOutputs() throws Exception {
         renderer = createRenderer(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY);
         renderer.asyncMode.prepareForSetup(MoonBridge.VIDEO_FORMAT_H265);

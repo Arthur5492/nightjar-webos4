@@ -432,6 +432,27 @@ impl Scanout {
         Ok(Snapshot { planes, connector, crtc, mode, modes })
     }
 
+    /// Whether the stream's display plane is currently engaged with VRR active (`Some(true)` /
+    /// `Some(false)`), or `None` while direct KMS scanout is not engaged.
+    pub fn vrr_engaged(&self) -> Option<bool> {
+        self.engaged.as_ref().map(|e| e.vrr_on)
+    }
+
+    /// Refresh rate (Hz) of the display mode committed on the engaged KMS plane (which
+    /// `plan::pick_mode` may switch away from SDL's desktop rate when KMS VRR is off), or `None`
+    /// while direct KMS scanout is not engaged.
+    pub fn mode_refresh_hz(&self) -> Option<f32> {
+        self.engaged
+            .as_ref()
+            .map(|e| e.snapshot.mode.refresh_hz() as f32)
+    }
+
+    /// Updates whether direct KMS commits may request async tearing flips after `VrrPacing`
+    /// falls back to V-Sync when KMS VRR is unavailable.
+    pub fn set_tearing(&mut self, tearing: bool) {
+        self.wishes.tearing = tearing;
+    }
+
     /// The software renderer for the overlay plane, without clearing its canvas (`clear_overlay_canvas`
     /// runs only on frames that actually repaint the overlay); None while planes are not engaged.
     pub fn overlay_target(&self) -> Option<*mut SDL_Renderer> {

@@ -1,3 +1,5 @@
+//! Touch and stylus/pen event tracking and Moonlight input packet translation.
+
 use std::collections::HashMap;
 
 use nightjar_core::input::{packets::touch_event, InputQueue};
@@ -10,6 +12,8 @@ pub struct Touch {
     /// Finger UP/CANCEL packets refused by a full input queue, keeping their slot reserved until sent.
     pending_ends: Vec<(u8, u32, f32, f32, f32)>,
     pen: Option<Pen>,
+    /// The next finger event's contact across, in window points, where the device says (iPhone Duo).
+    contact: Option<f32>,
 }
 
 struct Pen {
@@ -66,6 +70,11 @@ impl Pen {
 }
 
 impl Touch {
+    /// What the next finger events' contact measures, in window points; `None` while not known.
+    pub fn set_contact(&mut self, across: Option<f32>) {
+        self.contact = across.filter(|a| a.is_finite() && *a > 0.0);
+    }
+
     fn flush_pending_ends(&mut self, queue: &mut InputQueue) {
         let mut i = 0;
         while i < self.pending_ends.len() {
@@ -129,7 +138,13 @@ impl Touch {
                     _ => touch_event::MOVE,
                 };
                 let pressure = finger.pressure.clamp(0.0, 1.0);
-                if queue.send_touch(action, id, x, y, pressure, 0.0, 0.0, u16::MAX).is_ok() {
+                // A round contact: its size on the wire is a part of the picture's width and height,
+                // and turned by 0 degrees the host takes one for each.
+                let (major, minor, rotation) = self.contact.map_or((0.0, 0.0, u16::MAX), |across| {
+                    let across = across * density;
+                    ((across / rect.w).min(1.0), (across / rect.h).min(1.0), 0)
+                });
+                if queue.send_touch(action, id, x, y, pressure, major, minor, rotation).is_ok() {
                     if down { self.contacts.insert(key, id); }
                     else if matches!(action, touch_event::UP | touch_event::CANCEL) { self.contacts.remove(&key); }
                 } else if matches!(action, touch_event::UP | touch_event::CANCEL) {
@@ -244,6 +259,29 @@ mod tests {
         assert_eq!(packets.last().unwrap().data[8], touch_event::CANCEL_ALL);
         assert_eq!(position(1280.0, 800.0, letterbox((1920, 1080), (2560, 1600)), false), Some((0.5, 0.5)));
         assert_eq!(position(f32::NAN, 0.0, letterbox((1920, 1080), (2560, 1600)), true), None);
+    }
+
+    /// A finger's size goes as a part of the picture, per axis, so a round contact stays round on
+    /// the PC; without one the packet says unknown, as before.
+    #[test]
+    fn a_known_finger_size_goes_with_the_touch() {
+        let packet = |contact: Option<f32>| {
+            let mut touch = Touch::default();
+            touch.set_contact(contact);
+            let mut q = InputQueue::new(&HostCapabilities { feature_flags: 1, ..Default::default() });
+            let event = SDL_TouchFingerEvent { r#type: SDL_EVENT_FINGER_DOWN, touchID: SDL_TouchID(1), fingerID: SDL_FingerID(3), x: 0.5, y: 0.5, ..Default::default() };
+            touch.handle(&SDL_Event { tfinger: event }, letterbox((2000, 1000), (2000, 1000)), (2000, 1000), 2.0, &mut q);
+            let mut packets = Vec::new();
+            q.drain(std::time::Instant::now(), false, &mut packets);
+            packets.pop().unwrap().data
+        };
+        let has = |data: &[u8], value: f32| data.windows(4).any(|bytes| bytes == value.to_le_bytes());
+        // 40 points at density 2 are 80 pixels: 0.04 of 2000 and 0.08 of 1000.
+        let known = packet(Some(40.0));
+        assert!(has(&known, 0.04) && has(&known, 0.08), "{known:?}");
+        let unknown = packet(None);
+        assert!(!has(&unknown, 0.04) && unknown.windows(2).any(|bytes| bytes == u16::MAX.to_le_bytes()));
+        assert_eq!(packet(Some(f32::NAN)), unknown);
     }
 
     #[test]

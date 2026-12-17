@@ -50,6 +50,10 @@ import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.egl.EGLDisplay;
 import javax.microedition.khronos.opengles.GL10;
 
+/**
+ * Paired-PC browser activity managing host discovery polling, pairing, Wake-on-LAN, EGL
+ * capability probing, and host shortcuts.
+ */
 public class PcView extends NightjarActivity implements AdapterFragmentCallbacks {
     private final PcViewChrome viewChrome = new PcViewChrome(this);
     private final PcViewActions viewActions = new PcViewActions(this);

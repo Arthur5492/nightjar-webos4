@@ -7,7 +7,7 @@ use sdl3_sys::everything::*;
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{
-    clear_frame_egl_sync, egl_swap_check, egl_swap_presented, egl_sync_sample,
+    choose_period_ns, clear_frame_egl_sync, egl_swap_check, egl_swap_presented, egl_sync_sample,
     egl_sync_sample_for_present, glass_phase_timing, note_external_present, timing_with_source,
     TimingSource,
 };
@@ -24,49 +24,115 @@ const STEADY_AFTER: u32 = 6;
 /// Keeps a passing change of place from the host, on a stream with no refreshes to spare.
 ///
 /// A source faster than the stream takes frames a picture off their place now and then, for a second
-/// or two, and they come back by themselves. The host answers a report from there by taking a later
-/// picture, and it learns a false drift that moves them later again: they land past the desktop's
-/// deadline, where a picture a refresh has none to spare and each miss repeats one and loses one. So a
-/// report from a new place repeats the last place until `windows` in a row said the same. Frames that
-/// came early only wait a little longer, and a refresh that missed goes through at once.
+/// or two, and they come back by themselves. Rather than repeating the previous cached lead/spread
+/// (which causes the host to re-integrate stale error and measure false drift against its own
+/// corrections), transient off-place or wide windows are suppressed (`None`) up to `windows - 1`
+/// reports (capped below the host's 3 s timeout) so the host holds its learned trim steady. A
+/// sustained new place that agrees across `windows` consecutive reports, a refresh-period change,
+/// or a missed refresh goes through at once.
 #[derive(Debug, Default)]
 pub struct SteadyReports {
+    kept_period: u32,
     kept: Option<(i32, u32)>,
+    candidate_lead: Option<i32>,
     seen: u32,
     away: u32,
+    suppressed: u32,
+    last_sent_us: Option<u64>,
     missed: bool,
 }
 
 impl SteadyReports {
+    /// Maximum consecutive 500 ms reports suppressed (1.5 s, staying well under the host's 3 s
+    /// report timeout).
+    const MAX_SUPPRESS: u32 = 3;
+    /// Maximum projected silence between forwarded reports (µs): 2.0 s, leaving 1.0 s of
+    /// transport/jitter headroom under the host's 3 s `PhaseSync::TIMEOUT` even for sparse
+    /// low-FPS streams whose report windows exceed 500 ms.
+    const MAX_SILENCE_US: u64 = 2_000_000;
+
     /// A refresh repeated a picture that was late for it.
     pub fn missed(&mut self) { self.missed = true; }
 
-    /// What to send for this window's `report`.
-    pub fn report(&mut self, report: Report, windows: u32) -> Report {
+    /// True once enough wall time has passed since the last forwarded report that the current
+    /// window should flush even with fewer than `MIN_REPORT_FRAMES` samples, so a sparse cadence
+    /// slowdown after suppression never exceeds the host's 3 s timeout.
+    pub fn silence_due(&self, now_us: u64) -> bool {
+        self.last_sent_us.is_some_and(|sent| now_us.saturating_sub(sent) >= Self::MAX_SILENCE_US)
+    }
+
+    /// What to send for this window's `report`, assuming a nominal 500 ms report cadence.
+    pub fn report(&mut self, report: Report, windows: u32) -> Option<Report> {
+        let now_us = self.last_sent_us.unwrap_or(0) + u64::from(self.suppressed + 1) * 500_000;
+        self.report_at(report, windows, now_us, 500_000)
+    }
+
+    /// What to send for this window's `report` at `now_us` after a `window_us`-long sample window,
+    /// or `None` while suppressing a transient excursion without risking the host's 3 s timeout.
+    pub fn report_at(&mut self, report: Report, windows: u32, now_us: u64, window_us: u64) -> Option<Report> {
         let missed = std::mem::take(&mut self.missed);
+        if self.kept_period != 0 && self.kept_period != report.period_ns {
+            *self = Self::default();
+        }
+        self.kept_period = report.period_ns;
         self.seen = self.seen.saturating_add(1);
         let period = i64::from(report.period_ns);
-        let moved = |kept: i32| (i64::from(report.lead_ns) - i64::from(kept)).rem_euclid(period);
-        let held = self.kept.filter(|&(lead, _)| {
-            let moved = moved(lead);
-            let away = moved.min(period - moved) > period / 5 || i64::from(report.spread_ns) > period / 4;
-            away && !missed && self.seen > STEADY_AFTER && self.away + 1 < windows
+        let dist = |a: i32, b: i32| {
+            let d = (i64::from(a) - i64::from(b)).rem_euclid(period);
+            d.min(period - d)
+        };
+        let wide = i64::from(report.spread_ns) > period / 4;
+        let max_suppress = windows.saturating_sub(1).min(Self::MAX_SUPPRESS);
+        let within_silence_budget = self.last_sent_us.is_some_and(|sent| {
+            now_us.saturating_sub(sent).saturating_add(window_us) <= Self::MAX_SILENCE_US
         });
-        if let Some((lead_ns, spread_ns)) = held {
-            self.away += 1;
-            return Report { lead_ns, spread_ns, ..report };
+        let is_away = self.kept.is_some_and(|(lead, _)| {
+            (dist(report.lead_ns, lead) > period / 5 || wide)
+                && !missed
+                && self.seen > STEADY_AFTER
+                && max_suppress > 0
+                && within_silence_budget
+        });
+        if is_away {
+            if wide {
+                self.candidate_lead = None;
+                self.away = 0;
+            } else if self.candidate_lead.is_some_and(|cand| dist(report.lead_ns, cand) <= period / 5) {
+                self.away = self.away.saturating_add(1);
+            } else {
+                self.candidate_lead = Some(report.lead_ns);
+                self.away = 1;
+            }
+            if self.away < windows && self.suppressed < max_suppress {
+                self.suppressed = self.suppressed.saturating_add(1);
+                return None;
+            }
         }
         self.away = 0;
+        self.suppressed = 0;
+        self.candidate_lead = None;
+        self.last_sent_us = Some(now_us);
         self.kept = Some((report.lead_ns, report.spread_ns));
-        report
+        Some(report)
     }
 }
+
+/// Smallest period difference (ns) treated as an actual refresh-rate change rather than
+/// sub-microsecond measurement/rounding jitter (e.g. Wayland 1 ns alternation or ±100 ns DWM QPC
+/// ticks). Well below the smallest broadcast-rate step (~2,085 ns for 479.52 vs 480 Hz).
+const PERIOD_JITTER_TOLERANCE_NS: i64 = 500;
+/// Maximum accumulation span (µs) for sparse low-FPS streams (e.g. 15–19 fps) to collect
+/// `MIN_REPORT_FRAMES` samples before abandoning a sparse window.
+const MAX_REPORT_WINDOW_US: u64 = 1_500_000;
+const MIN_REPORT_FRAMES: usize = 10;
 
 #[derive(Default)]
 pub struct Phase {
     window: SlackWindow,
+    stable_period_ns: i64,
     last_report: u64,
     last_frame: u64,
+    last_sent_us: Option<u64>,
     pub lead_us: Option<i32>,
     steady: SteadyReports,
 }
@@ -85,15 +151,49 @@ impl Phase {
         // A place kept before the stream stopped skipping is stale once it skips again.
         if steady_windows == 0 { self.steady = SteadyReports::default(); }
         if self.last_frame == 0 || now_us.saturating_sub(self.last_frame) > 250_000 { self.reset(); self.last_report = now_us; }
+        let period_ns = if self.stable_period_ns > 0
+            && (period_ns - self.stable_period_ns).abs() <= PERIOD_JITTER_TOLERANCE_NS
+        {
+            self.stable_period_ns
+        } else {
+            if self.stable_period_ns != 0 {
+                self.last_report = now_us;
+                self.steady = SteadyReports::default();
+            }
+            self.stable_period_ns = period_ns;
+            period_ns
+        };
         self.last_frame = now_us;
         self.window.push((latch_us - ready_us as i64) * 1000, period_ns);
         let elapsed_us = now_us.saturating_sub(self.last_report);
-        if elapsed_us < 500_000 { return None; }
+        // Apply the silence deadline across all active V-Sync reporting (including after a
+        // skipping -> waiting transition where `steady_windows` drops to 0) so sparse cadence
+        // slowdowns never exceed the host's 3 s report timeout.
+        let silence_due = self.last_sent_us.is_some_and(|sent| {
+            now_us.saturating_sub(sent) >= SteadyReports::MAX_SILENCE_US
+        });
+        if elapsed_us < 500_000 && !silence_due { return None; }
+        let min_frames = if silence_due { 1 } else { MIN_REPORT_FRAMES };
+        if self.window.len() < min_frames {
+            if elapsed_us >= MAX_REPORT_WINDOW_US {
+                self.window.report(MIN_REPORT_FRAMES);
+                self.last_report = now_us;
+            }
+            return None;
+        }
         self.last_report = now_us;
         // The window's length tells the report whether a frame came every refresh.
-        let report = self.window.report_over(10, elapsed_us.min(u32::MAX as u64) as i64 * 1000)?;
+        let report = self.window.report_over(min_frames, elapsed_us.min(u32::MAX as u64) as i64 * 1000)?;
         self.lead_us = Some(report.lead_ns / 1000);
-        Some(if steady_windows > 0 { self.steady.report(report, steady_windows) } else { report })
+        let out = if steady_windows > 0 {
+            self.steady.report_at(report, steady_windows, now_us, elapsed_us)
+        } else {
+            Some(report)
+        };
+        if out.is_some() {
+            self.last_sent_us = Some(now_us);
+        }
+        out
     }
 
     pub fn reset(&mut self) { *self = Self::default(); }
@@ -451,14 +551,41 @@ impl HeldClock {
         wait
     }
 
+    /// Whether this clock has a fresh hold anchor at `now_us`, independent of whether `held` fits
+    /// in a single wire phase report (`report_held`).
+    pub fn has_anchor(&self, now_us: u64, held: u32, period_ns: i64) -> bool {
+        if held <= 1 || period_ns <= 0 { return false; }
+        let Some(last) = self.last_us() else { return false; };
+        let grid_us = ((u128::from(held) * period_ns as u128 + 500) / 1000) as u64;
+        now_us.abs_diff(last) <= 100_000 + grid_us
+    }
+
+    /// The phase report's latch and period for a held stream using exact nanosecond refresh period
+    /// (avoiding microsecond truncation such as 4166 µs at 240 Hz -> -160 ppm over `held = 4`),
+    /// validating anchor freshness before projecting onto `now_us`.
+    pub fn timing_ns(&self, now_us: u64, held: u32, period_ns: i64) -> Option<(i64, i64)> {
+        let last = self.last_us().filter(|_| held > 1 && period_ns > 0)?;
+        let grid_ns = i64::from(held).checked_mul(period_ns)?;
+        let grid_us = ((grid_ns as u64) + 500) / 1000;
+        if grid_us == 0 || now_us.abs_diff(last) > 100_000 + grid_us { return None; }
+        let now_ns = i128::from(now_us) * 1000;
+        let last_ns = i128::from(last) * 1000;
+        let g = i128::from(grid_ns);
+        let latch_ns = if now_ns >= last_ns {
+            last_ns + (now_ns - last_ns) / g * g
+        } else {
+            let steps = (last_ns - now_ns + g - 1) / g;
+            last_ns - steps * g
+        };
+        if latch_ns < 0 { return None; }
+        Some((((latch_ns + 500) / 1000) as i64, grid_ns))
+    }
+
     /// The phase report's latch and period for a held stream (`timing`'s): the latest refresh of the
     /// grid the turns count on, at or before `now_us`, and `held` refreshes. None without a hold or a
     /// last picture, or with one long gone.
     pub fn timing(&self, now_us: u64, held: u32, period_us: u64) -> Option<(i64, i64)> {
-        let last = self.last_us().filter(|_| held > 1 && period_us > 0)?;
-        let grid = u64::from(held) * period_us;
-        let latch = if now_us >= last { last + (now_us - last) / grid * grid } else { last.checked_sub((last - now_us).div_ceil(grid) * grid)? };
-        (now_us - latch <= 100_000 + grid).then_some((latch as i64, (grid * 1000) as i64))
+        self.timing_ns(now_us, held, i64::try_from(period_us).ok()?.checked_mul(1000)?)
     }
 }
 
@@ -629,7 +756,7 @@ pub fn timing(renderer: *mut SDL_Renderer, refresh_hz: f32, held: u32, anchor: &
     use windows::Win32::Graphics::Dxgi::{IDXGISwapChain, DXGI_FRAME_STATISTICS};
     use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
     unsafe {
-        let period_ns = (1_000_000_000.0 / f64::from(refresh_hz)) as i64;
+        let period_ns = (1_000_000_000.0 / f64::from(refresh_hz)).round() as i64;
         let chain = crate::render_device::live_renderer_pointer(renderer, SDL_PROP_RENDERER_D3D11_SWAPCHAIN_POINTER);
         let stats = IDXGISwapChain::from_raw_borrowed(&chain).and_then(|chain| {
             let mut stats = DXGI_FRAME_STATISTICS::default();

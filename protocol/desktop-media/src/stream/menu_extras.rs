@@ -29,6 +29,7 @@ impl Streaming {
         self.session.input(|q| active = pads.toggle_mouse(q));
         let Some(active) = active else { return };
         self.controller_mouse_active = active;
+        self.controller_mouse_next_tick = active.then(std::time::Instant::now);
         self.show_toast(mouse_toast(pads, active, self.settings.controller_mouse));
     }
 }

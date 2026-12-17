@@ -502,7 +502,7 @@ fn linux_reads_drm_a_second_after_the_window_settles_again_when_it_moves_and_on_
     let windowed = Surroundings { fullscreen: false, ..around() };
     let mut probe = drm_probe(reads_off);
     probe.fold_unavailable(windowed, 1, at(0), dp1);
-    assert_eq!(probe.line(), "off (no scanline)", "a windowed stream shows what it did before");
+    assert_eq!(probe.line(), "off (not fullscreen)", "a windowed stream yields Reason::Windowed so VRR falls back to V-Sync + phase lock");
     probe.fold_unavailable(around(), 1, at(100), dp1);
     assert_eq!(*probe.verdict(), Verdict::Checking, "fullscreen and focused: reading soon");
     probe.fold_unavailable(around(), 1, at(1000), dp1);
@@ -562,6 +562,51 @@ fn linux_takes_the_drm_reading_for_its_display_and_a_recheck_reads_again() {
     *probe.drm_slot.lock().unwrap() = Some((1, Reading::Unknown("two outputs".into())));
     probe.decide_unavailable(around());
     assert_eq!(probe.line(), "off (no scanline)", "as before there was a reading");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_windowed_vrr_falls_back_to_vsync_and_restores_on_fullscreen() {
+    use super::super::present::{PacingMode, VrrPacing, VrrSync, pacing_for, without_vrr};
+    use crate::config::{Settings, WindowMode};
+
+    let settings = Settings {
+        window_mode: WindowMode::Windowed,
+        vrr: true,
+        vsync: true,
+        phase_lock: true,
+        ..Settings::default()
+    };
+    let (mut mode, vrr) = pacing_for(&settings, true, false);
+    assert!(vrr);
+    assert_eq!(mode, PacingMode::HostTimes);
+    let fallback = without_vrr(&settings);
+    let mut pacing = VrrPacing::new(true, fallback, VrrSync::Off, mode);
+    let mut probe = drm_probe(reads_on);
+    let start = Instant::now();
+    let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+    let windowed = Surroundings { fullscreen: false, ..around() };
+
+    // Starts windowed on a VRR-capable Linux display: Reason::Windowed falls back to V-Sync.
+    probe.fold_unavailable(windowed, 1, at(0), dp1);
+    assert_eq!(probe.line(), "off (not fullscreen)");
+    pacing.step(&mut mode, Some(probe.verdict()), 0);
+    assert_eq!((mode, pacing.fell_back), (PacingMode::Vsync, true));
+
+    // Toggling to fullscreen settles DRM VRR_ENABLED=1 and restores HostTimes.
+    probe.fold_unavailable(around(), 1, at(100), dp1);
+    probe.fold_unavailable(around(), 1, at(1100), dp1);
+    read_done(&probe);
+    probe.fold_unavailable(around(), 1, at(1110), dp1);
+    assert!(probe.verdict().refreshes_on_present(), "{}", probe.line());
+    pacing.step(&mut mode, Some(probe.verdict()), 1_110_000);
+    assert_eq!((mode, pacing.fell_back), (PacingMode::HostTimes, false));
+
+    // Toggling back to windowed clears active DRM VRR and falls back to V-Sync again.
+    probe.fold_unavailable(windowed, 1, at(1200), dp1);
+    assert_eq!(probe.line(), "off (not fullscreen)");
+    pacing.step(&mut mode, Some(probe.verdict()), 1_200_000);
+    assert_eq!((mode, pacing.fell_back), (PacingMode::Vsync, true));
 }
 
 #[test]

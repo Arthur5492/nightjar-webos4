@@ -109,6 +109,7 @@ pub(super) fn start(
         stage,
         code,
         message,
+        video_abandoned: false,
     };
     let check_interrupt = |stage: Stage| {
         if interrupt.is_interrupted() {

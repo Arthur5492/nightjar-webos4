@@ -142,6 +142,7 @@ impl Streaming {
             warp.set_fps(fps_millihz as f32 / 1000.0);
         }
         self.skipped.restart();
+        self.phase.reset();
     }
 
     /// Applies a mode the PC has shown it took: a confirmation, or the size a timed-out request
@@ -209,14 +210,15 @@ impl Streaming {
     }
 
     pub fn follow_display(&mut self, display: Display) {
-        self.pacer
-            .set_min_interval_us(display.refresh_interval_us().unwrap_or(0));
         if display.refresh_hz != self.plan.display.refresh_hz {
             self.skipped.restart();
         }
         self.plan.display = display;
+        let active = self.active_display();
+        self.pacer
+            .set_min_interval_us(active.refresh_interval_us().unwrap_or(0));
         if let Some(warp) = self.frame_warp.as_mut() {
-            warp.set_refresh_hz(display.refresh_hz);
+            warp.set_refresh_hz(active.refresh_hz);
         }
         if !self.facts.reconfigure
             || !self

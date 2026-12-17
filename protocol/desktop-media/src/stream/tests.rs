@@ -240,14 +240,11 @@ fn ctrl_alt_backspace_goes_to_the_pc_and_only_ctrl_alt_shift_stays_local() {
 }
 
 #[test]
-fn the_wireless_hint_goes_only_to_a_rubylight_host_on_a_wireless_route_when_the_setting_is_on() {
-    use nightjar_core::http::Family;
-    assert!(tells_host_wireless(true, Family::Rubylight, true));
-    assert!(!tells_host_wireless(false, Family::Rubylight, true));
-    assert!(!tells_host_wireless(true, Family::Rubylight, false));
-    for other in [Family::GameStream, Family::Sunshine, Family::Apollo, Family::Vibepollo, Family::Unknown] {
-        assert!(!tells_host_wireless(true, other, true), "{other:?}");
-    }
+fn the_wireless_hint_goes_only_to_a_capable_host_on_a_wireless_route_when_the_setting_is_on() {
+    assert!(tells_host_wireless(true, true, true));
+    assert!(!tells_host_wireless(false, true, true));
+    assert!(!tells_host_wireless(true, true, false));
+    assert!(!tells_host_wireless(true, false, true));
 }
 
 #[test]

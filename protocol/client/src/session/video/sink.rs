@@ -38,7 +38,14 @@ impl Direct {
     /// for an input buffer. Emits `FrameReceived { frame, ltr: true }` only after
     /// [`VideoShared::reanchor_admit`] admits the frame and `decoder.submit` returns `Ok`.
     pub(super) fn submit(&mut self, shared: &VideoShared, signals: &mut Vec<VideoSignal>) {
-        for frame in self.ready.drain(..) {
+        let mut ready = self.ready.drain(..);
+        while let Some(frame) = ready.next() {
+            // A second failed IDR can be inside the request pacing window. Its
+            // dependents are still unusable while the next request is held.
+            if frame.frame_type != FrameType::Idr && self.refresh.held_until_us().is_some() {
+                self.done.push(frame);
+                continue;
+            }
             if !self.decoder.intra_only() && !shared.reanchor_admit(&frame) {
                 shared.counters.reanchor_held.fetch_add(1, Ordering::Relaxed);
                 self.done.push(frame);
@@ -66,6 +73,12 @@ impl Direct {
             };
             self.need_refresh |= self.refresh.request(need_idr, now_us);
             self.done.push(frame);
+            if need_idr {
+                // A single packet can close more than one records envelope. Flush
+                // any remaining submissions before settling the decoder's request.
+                self.done.extend(ready);
+                break;
+            }
         }
     }
 

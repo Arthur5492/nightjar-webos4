@@ -281,6 +281,7 @@ mod platform {
             if ok != 0 {
                 Ok(transferred)
             } else {
+                // SAFETY: reads the calling thread's Win32 last-error code after `get_overlapped_result` failed.
                 let err = unsafe { GetLastError().0 };
                 Err(win32_error_to_errno(err))
             }
@@ -342,6 +343,7 @@ mod platform {
             if ok != 0 {
                 return Ok(transferred);
             }
+            // SAFETY: reads the calling thread's Win32 last-error code after `get_overlapped_result` failed.
             let err = unsafe { GetLastError().0 };
             let final_reason = if cancel_reason.is_none()
                 && (cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::Acquire))
@@ -373,6 +375,7 @@ mod platform {
             // SAFETY: `entry.winusb` is an open WinUSB handle for `interface`.
             let ok = unsafe { (self.api.set_alt)(entry.winusb, setting) };
             if ok == 0 {
+                // SAFETY: reads the calling thread's Win32 last-error code after `set_alt` failed.
                 let err = unsafe { GetLastError().0 };
                 self.invalidate_iso_pools(Some(interface));
                 return Reply::failed(win32_error_to_errno(err));
@@ -424,6 +427,7 @@ mod platform {
                 .unwrap_or_else(PoisonError::into_inner)
                 .reset();
             if ok == 0 {
+                // SAFETY: reads the calling thread's Win32 last-error code after `reset_pipe` failed.
                 let err = unsafe { GetLastError().0 };
                 Reply::failed(win32_error_to_errno(err))
             } else {
@@ -438,6 +442,7 @@ mod platform {
                     let Some(entry) = self.0.interface_handle(Some(interface)) else {
                         return Err(wire::ENODEV);
                     };
+                    // SAFETY: `entry.winusb` is an open WinUSB interface handle owned by `WinUsbDevice`.
                     unsafe {
                         let _ = (self.0.api.abort_pipe)(entry.winusb, endpoint);
                         if endpoint & 0x80 != 0 {
@@ -455,7 +460,9 @@ mod platform {
                     let Some(entry) = self.0.interface_handle(Some(interface)) else {
                         return Err(wire::ENODEV);
                     };
+                    // SAFETY: `entry.winusb` is an open WinUSB interface handle for `interface`.
                     if unsafe { (self.0.api.set_alt)(entry.winusb, setting) } == 0 {
+                        // SAFETY: reads the calling thread's Win32 last-error code after `set_alt` failed.
                         let err = unsafe { GetLastError().0 };
                         return Err(win32_error_to_errno(err));
                     }
@@ -465,6 +472,7 @@ mod platform {
                 fn current_alt(&self, interface: u8) -> Option<u8> {
                     let entry = self.0.interface_handle(Some(interface))?;
                     let mut alt = 0u8;
+                    // SAFETY: `entry.winusb` is an open WinUSB interface handle and `&mut alt` is valid.
                     if unsafe { (self.0.api.get_alt)(entry.winusb, &mut alt) } != 0 {
                         Some(alt)
                     } else {
@@ -560,6 +568,7 @@ mod platform {
             let moved = if ok != 0 {
                 self.complete_overlapped(entry, &mut overlapped)
             } else {
+                // SAFETY: reads the calling thread's Win32 last-error code after `control_transfer` failed.
                 let err = unsafe { GetLastError().0 };
                 if err == ERROR_IO_PENDING.0 {
                     self.wait_overlapped(
@@ -604,6 +613,7 @@ mod platform {
                 if ok != 0 {
                     self.complete_overlapped(entry, &mut overlapped)
                 } else {
+                    // SAFETY: reads the calling thread's Win32 last-error code after `read_pipe`/`write_pipe` failed.
                     let err = unsafe { GetLastError().0 };
                     if err == ERROR_IO_PENDING.0 {
                         self.wait_overlapped(entry, &mut overlapped, None, cancelled, cancel_handle)
@@ -689,17 +699,23 @@ mod platform {
                         &ep_stream,
                         cancelled,
                         cancel_handle,
-                        |try_cont, ov| unsafe {
-                        (self.api.read_isoch_pipe_asap)(
-                            slot.handle,
-                            0,
-                            total as u32,
-                            WinBool::from(try_cont),
-                            descs.len() as u32,
-                            descs.as_mut_ptr(),
-                            ov,
-                        )
-                    });
+                        |try_cont, ov| {
+                            // SAFETY: `slot.handle` is a registered WinUSB isoch buffer covering
+                            // `total` bytes, `descs` is a valid writable array for this transfer,
+                            // and `submit_iso` drains `ov` before either buffer can drop.
+                            unsafe {
+                                (self.api.read_isoch_pipe_asap)(
+                                    slot.handle,
+                                    0,
+                                    total as u32,
+                                    WinBool::from(try_cont),
+                                    descs.len() as u32,
+                                    descs.as_mut_ptr(),
+                                    ov,
+                                )
+                            }
+                        },
+                    );
                     match result {
                         Ok(_) => pack_winusb_iso_in(transfer.length, &transfer.iso, &descs, &slot.buffer[..total]),
                         Err(status) => Reply::failed(status),
@@ -711,15 +727,20 @@ mod platform {
                         &ep_stream,
                         cancelled,
                         cancel_handle,
-                        |try_cont, ov| unsafe {
-                        (self.api.write_isoch_pipe_asap)(
-                            slot.handle,
-                            0,
-                            total as u32,
-                            WinBool::from(try_cont),
-                            ov,
-                        )
-                    });
+                        |try_cont, ov| {
+                            // SAFETY: `slot.handle` is a registered WinUSB isoch buffer covering
+                            // `total` bytes and `submit_iso` drains `ov` before `slot` is released.
+                            unsafe {
+                                (self.api.write_isoch_pipe_asap)(
+                                    slot.handle,
+                                    0,
+                                    total as u32,
+                                    WinBool::from(try_cont),
+                                    ov,
+                                )
+                            }
+                        },
+                    );
                     match result {
                         Ok(transferred) => pack_winusb_iso_out(transfer.length, &transfer.iso, transferred),
                         Err(status) => Reply::failed(status),
@@ -745,6 +766,7 @@ mod platform {
                 if issue(try_continue, &mut overlapped) != 0 {
                     Ok(true)
                 } else {
+                    // SAFETY: reads the calling thread's Win32 last-error code after the isoch submit failed.
                     let err = unsafe { GetLastError().0 };
                     if err == ERROR_IO_PENDING.0 {
                         Ok(false)
@@ -776,6 +798,7 @@ mod platform {
         fn drop(&mut self) {
             self.closed.store(true, Ordering::Release);
             for ev in self.cancels.close_all() {
+                // SAFETY: `ev.handle()` is an open manual-reset Win32 event kept alive by `Arc<PooledEvent>`.
                 unsafe {
                     let _ = SetEvent(ev.handle());
                 }
@@ -829,6 +852,7 @@ mod platform {
         fn close(&self) {
             self.closed.store(true, Ordering::Release);
             for ev in self.cancels.close_all() {
+                // SAFETY: `ev.handle()` is an open manual-reset Win32 event kept alive by `Arc<PooledEvent>`.
                 unsafe {
                     let _ = SetEvent(ev.handle());
                 }
@@ -874,6 +898,7 @@ mod platform {
         let mut active_alts = HashMap::new();
         for (&num, &entry) in &handles.interfaces {
             let mut current_alt = 0u8;
+            // SAFETY: `entry.winusb` is a live WinUSB handle opened above and `&mut current_alt` is valid.
             if unsafe { (api.get_alt)(entry.winusb, &mut current_alt) } == 0 {
                 current_alt = 0;
             }
@@ -894,6 +919,7 @@ mod platform {
                 if let Some(entry) = entry {
                     for pipe_idx in 0..setting.num_endpoints() {
                         let mut pipe_info = WinUsbPipeInformationEx::default();
+                        // SAFETY: `entry.winusb` is a live WinUSB handle opened above and `&mut pipe_info` is valid.
                         if unsafe { (api.query_pipe_ex)(entry.winusb, alt, pipe_idx, &mut pipe_info) } != 0 {
                             pipe_ex_map.insert(pipe_info.pipe_id, pipe_info);
                         }

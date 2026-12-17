@@ -30,54 +30,56 @@ fn settled() -> SteadyReports {
 }
 
 /// Reports of real runs: frames a picture early for two windows, then back.
+/// Transient excursions are suppressed (`None`) rather than repeating the old cached report
+/// (which would make the host re-integrate stale error and measure false drift).
 #[test]
 fn a_passing_change_of_place_never_reaches_the_host() {
     let mut steady = settled();
     for lead in [-2_640_000, -1_840_000] {
-        assert_eq!(steady.report(at(lead), STEADY_WINDOWS).lead_ns, 2_000_000);
+        assert_eq!(steady.report(at(lead), STEADY_WINDOWS), None);
     }
-    assert_eq!(steady.report(at(2_490_000), STEADY_WINDOWS).lead_ns, 2_490_000, "near the last place: as it is");
+    assert_eq!(steady.report(at(2_490_000), STEADY_WINDOWS).unwrap().lead_ns, 2_490_000, "near the last place: as it is");
 }
 
 #[test]
-fn a_window_across_a_change_of_place_keeps_the_last_spread_too() {
+fn a_window_across_a_change_of_place_is_suppressed_instead_of_replaying_cached_slack() {
     let mut steady = settled();
     let across = steady.report(Report { spread_ns: 4_900_000, ..at(2_100_000) }, STEADY_WINDOWS);
-    assert_eq!((across.lead_ns, across.spread_ns), (2_000_000, 1_300_000));
+    assert_eq!(across, None);
 }
 
 #[test]
 fn a_new_place_that_lasts_reaches_the_host() {
     let mut steady = settled();
     for _ in 1..STEADY_WINDOWS {
-        assert_eq!(steady.report(at(-2_500_000), STEADY_WINDOWS).lead_ns, 2_000_000);
+        assert_eq!(steady.report(at(-2_500_000), STEADY_WINDOWS), None);
     }
-    assert_eq!(steady.report(at(-2_500_000), STEADY_WINDOWS).lead_ns, -2_500_000);
-    assert_eq!(steady.report(at(-2_400_000), STEADY_WINDOWS).lead_ns, -2_400_000, "the new place is the place now");
+    assert_eq!(steady.report(at(-2_500_000), STEADY_WINDOWS).unwrap().lead_ns, -2_500_000);
+    assert_eq!(steady.report(at(-2_400_000), STEADY_WINDOWS).unwrap().lead_ns, -2_400_000, "the new place is the place now");
 }
 
 #[test]
 fn a_missed_refresh_goes_through_at_once() {
     let mut steady = settled();
     steady.missed();
-    assert_eq!(steady.report(at(-1_000_000), STEADY_WINDOWS).lead_ns, -1_000_000);
-    assert_eq!(steady.report(at(2_000_000), STEADY_WINDOWS).lead_ns, -1_000_000, "the miss counts once");
+    assert_eq!(steady.report(at(-1_000_000), STEADY_WINDOWS).unwrap().lead_ns, -1_000_000);
+    assert_eq!(steady.report(at(2_000_000), STEADY_WINDOWS), None, "the miss counts once");
 }
 
 #[test]
 fn a_new_lock_finds_its_place_unheld() {
     let mut steady = SteadyReports::default();
     for lead in [-1_530_000, 3_020_000, -210_000, -3_850_000, 2_130_000, -2_000_000] {
-        assert_eq!(steady.report(at(lead), STEADY_WINDOWS).lead_ns, lead);
+        assert_eq!(steady.report(at(lead), STEADY_WINDOWS).unwrap().lead_ns, lead);
     }
 }
 
 #[test]
 fn across_the_wrap_of_a_refresh_is_no_change_of_place() {
     let mut steady = settled();
-    assert_eq!(steady.report(at(3_600_000), STEADY_WINDOWS).lead_ns, 3_600_000);
-    assert_eq!(steady.report(at(4_100_000), STEADY_WINDOWS).lead_ns, 4_100_000);
-    assert_eq!(steady.report(at(-4_166_000), STEADY_WINDOWS).lead_ns, -4_166_000);
+    assert_eq!(steady.report(at(3_600_000), STEADY_WINDOWS).unwrap().lead_ns, 3_600_000);
+    assert_eq!(steady.report(at(4_100_000), STEADY_WINDOWS).unwrap().lead_ns, 4_100_000);
+    assert_eq!(steady.report(at(-4_166_000), STEADY_WINDOWS).unwrap().lead_ns, -4_166_000);
 }
 
 #[test]
@@ -1209,4 +1211,305 @@ fn slightly_late_margin_shifted_frame_and_unaimed_entry_do_not_wipe_compose_offs
     anchor.presented(6);
     assert_eq!(anchor.last_refresh(6, 110, 110, false), Some(110));
     assert_eq!((anchor.compose_offset, anchor.prev_late, anchor.late), (0, false, 0));
+}
+
+#[test]
+fn steady_reports_resets_on_period_change_caps_suppression_and_avoids_host_amplification() {
+    use rubylight_protocol::phase_lock::PhaseLock;
+
+    // 1) A refresh-period change resets SteadyReports immediately instead of pairing old
+    // cached slack with a new period.
+    let mut steady = settled();
+    let new_period = Report { frames: 60, period_ns: 16_666_667, lead_ns: -2_500_000, spread_ns: 400_000 };
+    assert_eq!(steady.report(new_period, STEADY_WINDOWS), Some(new_period));
+
+    // 2) Non-agreeing oscillating jumps are suppressed up to MAX_SUPPRESS (3 windows = 1.5 s,
+    // safely below the host's 3 s timeout) and then pass through on the 4th window.
+    let mut steady = settled();
+    assert_eq!(steady.report(at(-2_500_000), STEADY_WINDOWS), None);
+    assert_eq!(steady.report(at(0), STEADY_WINDOWS), None);
+    assert_eq!(steady.report(at(-3_000_000), STEADY_WINDOWS), None);
+    assert_eq!(steady.report(at(0), STEADY_WINDOWS).unwrap().lead_ns, 0);
+
+    // 3) Combined SteadyReports + PhaseLock: suppressing a 2-window excursion keeps the host's
+    // learned interval steady instead of re-integrating stale error and injecting bogus drift.
+    let mut steady = settled();
+    let mut lock = PhaseLock::default();
+    let base = Report { frames: 60, period_ns: 8_333_333, lead_ns: 2_000_000, spread_ns: 400_000 };
+    lock.on_report(&base);
+    for _ in 0..60 {
+        let _ = lock.next_interval_ns(8_333_333);
+    }
+    let interval_before = lock.next_interval_ns(8_333_333);
+    for lead in [-2_600_000, -1_900_000] {
+        for _ in 0..60 {
+            let _ = lock.next_interval_ns(8_333_333);
+        }
+        if let Some(sent) = steady.report(at(lead), STEADY_WINDOWS) {
+            lock.on_report(&sent);
+        }
+    }
+    assert_eq!(
+        lock.next_interval_ns(8_333_333),
+        interval_before,
+        "suppressed excursions must not drive host trim"
+    );
+}
+
+#[test]
+fn phase_sample_absorbs_submicrosecond_period_jitter_and_handles_sparse_15fps_windows() {
+    // 1) Alternating ±100 ns period jitter (DWM QPC / Wayland rounding) must not reset SlackWindow.
+    let mut phase = Phase::default();
+    let mut emitted = None;
+    for n in 1..=60u64 {
+        let now = n * 10_000;
+        let period_ns = if n % 2 == 0 { 10_000_000 } else { 10_000_100 };
+        emitted = phase.sample(now - 2_000, now, Some((now as i64, period_ns)), 0).or(emitted);
+    }
+    assert!(emitted.is_some(), "±100 ns jitter must not wipe SlackWindow before 500 ms");
+
+    // 2) A 15 fps stream (~66.7 ms/frame) has <10 frames in 500 ms; it must accumulate up to
+    // 10 frames (~667 ms <= 1.5 s) and emit a valid report instead of discarding forever.
+    let mut sparse = Phase::default();
+    let mut sparse_report = None;
+    for n in 1..=15u64 {
+        let now = n * 66_667;
+        sparse_report = sparse
+            .sample(now - 2_000, now, Some((now as i64, 16_666_667)), 0)
+            .or(sparse_report);
+    }
+    let rep = sparse_report.expect("15 fps stream must emit a report once 10 frames accumulate");
+    assert_eq!(rep.frames, 10);
+}
+
+#[test]
+fn held_clock_rejects_stale_anchors_before_projection_and_keeps_nanosecond_period_precision() {
+    let mut clock = HeldClock::default();
+    // 240 Hz panel (4_166_667 ns) held 4 refreshes (60 fps): exact period is 16_666_668 ns, not
+    // truncated 4 * 4_166 * 1000 = 16_664_000 ns (-160 ppm).
+    clock.presented(1);
+    clock.shown(1, 1_000_000);
+    let fresh = clock
+        .timing_ns(1_050_000, 4, 4_166_667)
+        .expect("fresh anchor within 100 ms + grid");
+    assert_eq!(fresh.1, 16_666_668);
+    assert!(clock.has_anchor(1_050_000, 4, 4_166_667));
+
+    // Stale anchor (> 100 ms + 16.7 ms = 116.7 ms old) must be rejected BEFORE projecting onto now.
+    assert!(!clock.has_anchor(1_500_000, 4, 4_166_667));
+    assert_eq!(clock.timing_ns(1_500_000, 4, 4_166_667), None);
+}
+
+#[test]
+fn steady_reports_bounds_suppression_by_elapsed_time_for_sparse_streams_and_avoids_240hz_drift_alias() {
+    use rubylight_protocol::phase_lock::PhaseLock;
+
+    // 1) Sparse 10 fps stream (1.0 s/window) with STEADY_WINDOWS = 4: consecutive forwarded
+    // reports must never exceed 2.0 s (staying safely under the host's 3.0 s timeout).
+    let mut phase = Phase::default();
+    let mut sent_times = Vec::new();
+    for n in 1..=140u64 {
+        let now = n * 100_000; // 10 fps -> 10 frames take 1.0 s
+        let lead_us = if n > 80 { 5_000 } else { 2_000 }; // sustained excursion after warm-up
+        if phase.sample(now - lead_us, now, Some((now as i64, 10_000_000)), STEADY_WINDOWS).is_some() {
+            sent_times.push(now);
+        }
+    }
+    assert!(sent_times.len() >= 6);
+    for pair in sent_times.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(
+            gap <= 2_100_000,
+            "sparse stream forwarded gap {gap} us approached/exceeded host 3 s timeout"
+        );
+    }
+
+    // 2) Combined SteadyReports + PhaseLock at 240 Hz with +5,000 ns/frame drift across 3
+    // suppressed windows: resuming after suppression must not alias drift negative.
+    let period = 4_166_667i64;
+    let mut steady = SteadyReports::default();
+    let mut lock = PhaseLock::default();
+    let mut now = 0u64;
+    for _ in 0..=STEADY_AFTER {
+        now += 500_000;
+        let rep = Report { frames: 120, period_ns: period as u32, lead_ns: 1_400_000, spread_ns: 100_000 };
+        if let Some(out) = steady.report_at(rep, STEADY_WINDOWS, now, 500_000) {
+            lock.on_report(&out);
+        }
+    }
+    let mut lead = 1_400_000i64;
+    let mut suppressed = 0u32;
+    for w in 0..4 {
+        for _ in 0..120 {
+            let interval = lock.next_interval_ns(period);
+            lead += 5_000 - (interval - period);
+            lead = lead.rem_euclid(period);
+            if lead > period / 2 { lead -= period; }
+        }
+        now += 500_000;
+        let rep = Report {
+            frames: 120,
+            period_ns: period as u32,
+            lead_ns: if w < 3 { -1_500_000 } else { lead as i32 },
+            spread_ns: 100_000,
+        };
+        if let Some(out) = steady.report_at(rep, STEADY_WINDOWS, now, 500_000) {
+            lock.on_report(&out);
+        } else {
+            suppressed += 1;
+        }
+    }
+    assert_eq!(suppressed, 3, "three transient windows should be suppressed");
+    // Exact 120-frame accounting (no extra unmodelled interval call): verify that post-suppression
+    // recovery never aliases drift/trim negative and converges to positive drift on follow-up.
+    let mut last_interval = period;
+    for i in 0..4 {
+        for _ in 0..120 {
+            last_interval = lock.next_interval_ns(period);
+            lead += 5_000 - (last_interval - period);
+            lead = lead.rem_euclid(period);
+            if lead > period / 2 { lead -= period; }
+        }
+        if i == 0 {
+            // End of first post-resume window (proportional pull drained): pure rate must stay >= 0.
+            assert!(
+                last_interval >= period,
+                "resuming after 240 Hz suppression must not alias drift/trim negative ({} ns/frame)",
+                last_interval - period
+            );
+        }
+        let followup = Report { frames: 120, period_ns: period as u32, lead_ns: lead as i32, spread_ns: 100_000 };
+        lock.on_report(&followup);
+    }
+    let mut final_interval = period;
+    for _ in 0..120 {
+        final_interval = lock.next_interval_ns(period);
+    }
+    assert!(
+        final_interval > period,
+        "subsequent clean windows should learn positive drift, got {} ns/frame",
+        final_interval - period
+    );
+
+    // 3) Variable frame cadence after 3 suppressed 500 ms windows — both while staying in
+    // skipping (`steady_windows = STEADY_WINDOWS`) and after switching skipping -> waiting
+    // (`steady_windows = 0`): partial flush before MAX_SILENCE_US keeps every forwarded gap and
+    // trailing silence well under the host's 3.0 s timeout at 160 ms and 240 ms/frame.
+    for after_steady in [STEADY_WINDOWS, 0] {
+        for slow_gap_us in [160_000u64, 240_000] {
+            let mut phase = Phase::default();
+            let mut sent_times = Vec::new();
+            let mut t = 0u64;
+            // Warm up with 7 exact 500 ms windows at 100 Hz (frame 1 anchors last_report at 10 ms,
+            // so 7 * 50 + 1 frames complete windows at 0.51 .. 3.51 s).
+            for _ in 0..(7 * 50 + 1) {
+                t += 10_000;
+                if phase.sample(t - 2_000, t, Some((t as i64, 10_000_000)), STEADY_WINDOWS).is_some() {
+                    sent_times.push(t);
+                }
+            }
+            let sent_before_excursion = sent_times.len();
+            assert_eq!(sent_before_excursion, 7, "warmup must forward all 7 windows");
+            // Trigger 3 suppressed exact 500 ms excursion windows (1.50 s silence).
+            let mut excursion_windows = 0u32;
+            for _ in 0..(3 * 50) {
+                t += 10_000;
+                let before_report = phase.last_report;
+                let emitted = phase.sample(t - 5_500, t, Some((t as i64, 10_000_000)), STEADY_WINDOWS);
+                if phase.last_report != before_report {
+                    excursion_windows += 1;
+                }
+                if emitted.is_some() {
+                    sent_times.push(t);
+                }
+            }
+            assert_eq!(excursion_windows, 3, "must complete 3 exact 500 ms excursion windows");
+            assert_eq!(
+                sent_times.len(),
+                sent_before_excursion,
+                "all 3 excursion windows must be suppressed before cadence slowdown"
+            );
+            // Suddenly slow frame cadence to 160 ms or 240 ms (and optionally switch skipping -> waiting).
+            for _ in 0..25 {
+                t += slow_gap_us;
+                if phase.sample(t - 5_500, t, Some((t as i64, 10_000_000)), after_steady).is_some() {
+                    sent_times.push(t);
+                }
+            }
+            assert!(
+                sent_times.len() > sent_before_excursion,
+                "slow cadence (after_steady={after_steady}, gap={slow_gap_us}) must keep forwarding"
+            );
+            for pair in sent_times.windows(2) {
+                let gap = pair[1] - pair[0];
+                assert!(
+                    gap <= 2_350_000,
+                    "variable cadence (after_steady={after_steady}, {slow_gap_us} us) forwarded gap {gap} us approached host 3 s timeout"
+                );
+            }
+            let trailing = t - *sent_times.last().unwrap();
+            assert!(
+                trailing <= 2_350_000,
+                "variable cadence (after_steady={after_steady}, {slow_gap_us} us) trailing silence {trailing} us approached host 3 s timeout"
+            );
+        }
+    }
+
+    // 4) Combined SlackWindow + SteadyReports + PhaseLock at 480 Hz (2,083,333 ns, 240 frames/window)
+    // with +2,500 ns/frame drift: 1 suppressed report followed by a miss-forced forward must
+    // rebaseline instead of aliasing learned drift/trim negative.
+    let period_480 = 2_083_333i64;
+    let mut win_480 = rubylight_protocol::phase_lock::SlackWindow::default();
+    let mut steady_480 = SteadyReports::default();
+    let mut lock_480 = PhaseLock::default();
+    let mut now_480 = 0u64;
+    let mut lead_480 = 694_444i64;
+    // 7 stable windows to warm up SteadyReports and lock PhaseLock at target.
+    for _ in 0..7 {
+        for _ in 0..240 {
+            let interval = lock_480.next_interval_ns(period_480);
+            lead_480 = (lead_480 - (interval - period_480)).rem_euclid(period_480);
+            win_480.push(lead_480, period_480);
+        }
+        now_480 += 500_000;
+        let rep = win_480.report(10).unwrap();
+        if let Some(out) = steady_480.report_at(rep, STEADY_WINDOWS, now_480, 500_000) {
+            lock_480.on_report(&out);
+        }
+    }
+    // Window 1 of +2,500 ns/frame drift (forwarded), Window 2 (suppressed), Window 3 (miss forces forward).
+    let mut suppressed_480 = 0u32;
+    let mut interval_after_w1 = period_480;
+    for w in 0..3 {
+        for f in 0..240 {
+            let interval = lock_480.next_interval_ns(period_480);
+            if w == 1 && f == 239 {
+                interval_after_w1 = interval;
+            }
+            lead_480 = (lead_480 + 2_500 - (interval - period_480)).rem_euclid(period_480);
+            win_480.push(lead_480, period_480);
+        }
+        now_480 += 500_000;
+        if w == 2 {
+            steady_480.missed();
+        }
+        let rep = win_480.report(10).unwrap();
+        if let Some(out) = steady_480.report_at(rep, STEADY_WINDOWS, now_480, 500_000) {
+            lock_480.on_report(&out);
+        } else {
+            suppressed_480 += 1;
+        }
+    }
+    assert_eq!(suppressed_480, 1, "second drifting 480 Hz window should be suppressed");
+    assert!(interval_after_w1 >= period_480, "first drifting window should steer positive");
+    // Drain proportional correction of Window 3 cleanly (240 frames) and inspect pure learned rate.
+    let mut steady_interval = period_480;
+    for _ in 0..240 {
+        steady_interval = lock_480.next_interval_ns(period_480);
+    }
+    assert!(
+        steady_interval >= period_480,
+        "480 Hz miss-forced report after suppression must not alias drift/trim negative ({} ns/frame)",
+        steady_interval - period_480
+    );
 }

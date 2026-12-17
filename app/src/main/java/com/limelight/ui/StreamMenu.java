@@ -35,7 +35,7 @@ public final class StreamMenu {
         KEYBOARD, PC_KEYBOARD, OVERLAY, MICROPHONE, NIGHT_MODE, HEADPHONE_SURROUND, PARTY_MIX,
         AUDIO_HAPTICS, MIC_INPUT_DEVICE, WAVEFORM_HAPTICS,
         TOUCH_MODE, MOUSE_CURSOR, CONTROLLER_MOUSE, ONSCREEN_CONTROLS, CONTROLS_LAYOUT, MIC_BUTTON, MENU_BUTTON, GAME_CONTROLS, KEYBOARD_KEYS,
-        VIDEO_SCALING, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
+        VIDEO_SCALING, COLOR_LUT, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
         BITRATE, RATE_CHANGE, AUTOMATIC_QUALITY, AUTOMATIC_BITRATE,
         HOST_MENU, SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, IMAGE_CLIPBOARD_SEND, IMAGE_CLIPBOARD_RECEIVE,
         USB_DEVICES, CONTROLLER_SETTINGS, GUESTS, FILES, HOST_WEB_UI, HOST_STATUS, UPDATE_HOST,
@@ -131,6 +131,8 @@ public final class StreamMenu {
         public Runnable padPresetSwitch;
         /** Stretching can change live: local MediaCodec video without an upscaler. */
         public boolean scalingAvailable;
+        /** Session-only 3D color LUT A/B toggle when a LUT-capable presenter has a LUT loaded. */
+        public boolean colorLutAvailable, colorLutEnabled;
         /** The picture can be moved by hand, and a landscape window flipped over: video on this phone's own screen. */
         public boolean picturePositionAvailable, flipAvailable;
         public boolean zoomEnabled;
@@ -210,7 +212,8 @@ public final class StreamMenu {
 
         /** Quick toggles change in place; everything else closes the menu or opens a page. */
         public boolean keepsMenuOpen() {
-            return item == Item.OVERLAY || item == Item.MICROPHONE || item == Item.NIGHT_MODE || item == Item.HEADPHONE_SURROUND;
+            return item == Item.OVERLAY || item == Item.MICROPHONE || item == Item.NIGHT_MODE
+                    || item == Item.HEADPHONE_SURROUND || item == Item.COLOR_LUT;
         }
 
         public boolean opensPage() {

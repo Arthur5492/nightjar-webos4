@@ -700,6 +700,65 @@ fn one_byte_server_commands_match_rubylight_hosts() {
 }
 
 #[test]
+fn protocol_extension_capability_predicates_match_host_evidence() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let rl = HostCapabilities::from_server_info_xml(xml).unwrap();
+    assert!(rl.supports_client_wireless_hint());
+    assert!(!rl.may_probe_foundation_abr());
+    assert!(rl.uses_legacy_vrr_query());
+    assert!(rl.receives_display_caps_in_stream());
+    assert!(rl.supports_confirm_replace_query());
+    assert!(rl.supports_clipboard_sync_query());
+
+    let sunshine = HostCapabilities::from_server_info_xml(
+        "<root status_code=\"200\"><appversion>7.1.431.-1</appversion></root>",
+    )
+    .unwrap();
+    let apollo = HostCapabilities::from_server_info_xml(
+        "<root status_code=\"200\"><appversion>7.1.431.-1</appversion><Permission>255</Permission><ServerCommand>Sleep</ServerCommand></root>",
+    )
+    .unwrap();
+    let vibepollo = HostCapabilities::from_server_info_xml(include_str!(
+        "../../../../app/src/test/resources/protocol/vibepollo-serverinfo.xml"
+    ))
+    .unwrap();
+    let gamestream = HostCapabilities::from_server_info_xml(
+        "<root status_code=\"200\"><appversion>7.1.431.0</appversion><state>MJOLNIR_STATE_SERVER_FREE</state></root>",
+    )
+    .unwrap();
+    // Mixed evidence: GameStream (`MJOLNIR`) wins over a stray `RustHostVersion` tag,
+    // matching `Evidence::family()`'s precedence.
+    let mixed_gamestream = HostCapabilities::from_server_info_xml(
+        "<root status_code=\"200\"><appversion>7.1.431.0</appversion><state>MJOLNIR_STATE_SERVER_FREE</state><RustHostVersion>7.0.0</RustHostVersion></root>",
+    )
+    .unwrap();
+    assert_eq!(sunshine.family(), Family::Sunshine);
+    assert_eq!(apollo.family(), Family::Apollo);
+    assert_eq!(vibepollo.family(), Family::Vibepollo);
+    assert!(vibepollo.has(Feature::RuntimeBitrate));
+    assert_eq!(gamestream.family(), Family::GameStream);
+    assert_eq!(mixed_gamestream.family(), Family::GameStream);
+
+    for (label, caps, expect_abr) in [
+        ("sunshine", &sunshine, true),
+        ("apollo", &apollo, true),
+        ("vibepollo", &vibepollo, false),
+        ("gamestream", &gamestream, true),
+        ("mixed_gamestream", &mixed_gamestream, true),
+    ] {
+        assert!(!caps.one_byte_server_commands(), "{label}");
+        assert!(!caps.supports_client_wireless_hint(), "{label}");
+        assert_eq!(caps.may_probe_foundation_abr(), expect_abr, "{label}");
+        assert!(!caps.uses_legacy_vrr_query(), "{label}");
+        assert!(!caps.receives_display_caps_in_stream(), "{label}");
+        assert!(!caps.supports_confirm_replace_query(), "{label}");
+        assert!(!caps.supports_clipboard_sync_query(), "{label}");
+    }
+    assert!(HostCapabilities::UNKNOWN.may_probe_foundation_abr());
+}
+
+#[test]
 fn automatic_mouse_needs_cursor_shape_version_3() {
     let xml =
         include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");

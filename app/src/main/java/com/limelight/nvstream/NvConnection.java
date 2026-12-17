@@ -829,6 +829,11 @@ public class NvConnection {
         return canSendInput() ? MoonBridge.sendTouchEvent(type, id, x, y, p, major, minor, rot) : MoonBridge.LI_ERR_UNSUPPORTED;
     }
 
+    public int sendTouchEvents(byte[] events, int[] ids, float[] xs, float[] ys, float[] pressures,
+                               float[] majors, float[] minors, short[] rotations, int count) {
+        return canSendInput() ? MoonBridge.sendTouchEvents(events, ids, xs, ys, pressures, majors, minors, rotations, count) : MoonBridge.LI_ERR_UNSUPPORTED;
+    }
+
     public int touchpadTransport() { return canSendInput() ? MoonBridge.touchpadTransport() : MoonBridge.TOUCHPAD_NONE; }
 
     public int sendTouchpadFrame(int dev, int[] ids, float[] xs, float[] ys, float[] ps, int count, boolean btn, short wMm, short hMm) {

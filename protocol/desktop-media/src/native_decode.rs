@@ -40,6 +40,7 @@ pub mod poc;
 pub mod types;
 pub mod v4l2_decode;
 pub mod vaapi_decode;
+mod vk_common;
 pub mod vk_decode;
 pub mod vk_decode_av1;
 pub mod vk_decode_hevc;
@@ -70,6 +71,8 @@ pub use vaapi_decode::{
     DecodedPicture as VaapiDecodedPicture, OutputLease as VaapiOutputLease,
     Session as VaapiSession, VaapiDecodeError, vaapi_probe_found,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use vk_common::reclaim_deferred_vulkan_device;
 #[cfg(target_os = "linux")]
 pub use vk_decode::{OutputLease, Session as VkVideoSession, VkDecodeError};
 pub use vk_decode_av1::{Av1SlotMirror, Session as VkAv1VideoSession, VkAv1DecodeError};

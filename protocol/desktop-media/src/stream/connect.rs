@@ -195,8 +195,7 @@ fn check_resume(
     core_launch::check_resume(join, paired, running, offered, read).map_err(map_connect_error)
 }
 
-const APP_GONE: &str =
-    "The original app is no longer running on the PC. Choose an app to start a new stream.";
+use nightjar_policy::continue_here::APP_GONE;
 
 fn resume_refused(join: bool, code: i32, message: &str) -> Option<String> {
     use nightjar_policy::continue_here::{ResumeRefusal, resume_refusal};
@@ -301,14 +300,10 @@ fn wait_for_route(
 
 pub(super) fn tells_host_wireless(
     setting: bool,
-    family: nightjar_core::http::Family,
+    host_supports_wireless_hint: bool,
     wireless: bool,
 ) -> bool {
-    core_preflight::tells_host_wireless(
-        setting,
-        family == nightjar_core::http::Family::Rubylight,
-        wireless,
-    )
+    core_preflight::tells_host_wireless(setting, host_supports_wireless_hint, wireless)
 }
 
 pub(super) fn hint_env(name: &str) -> Option<u32> {

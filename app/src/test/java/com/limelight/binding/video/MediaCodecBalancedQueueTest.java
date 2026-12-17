@@ -173,8 +173,7 @@ public class MediaCodecBalancedQueueTest {
             ReflectionHelpers.setField(fixture.renderer, "hostPhaseLock", true);
             ReflectionHelpers.setField(fixture.renderer, "refreshSlotsEnabled", true);
             ReflectionHelpers.setField(fixture.renderer, "vsyncPresentationDeadlineNs", 11_330_000L);
-            // An ARR screen with VRR off still plans refresh slots; it sends no phase reports,
-            // which would need the native bridge here.
+            // An ARR screen with VRR off pins a fixed refresh and plans refresh slots (nightjar#382).
             ReflectionHelpers.setField(fixture.renderer, "outputHasArrSupport", true);
             fixture.state.outputs = new int[] {20, 21};
             fixture.state.anchorVsyncOnFirstOutput = true;
@@ -205,8 +204,7 @@ public class MediaCodecBalancedQueueTest {
             ReflectionHelpers.setField(fixture.renderer, "hostPhaseLock", true);
             ReflectionHelpers.setField(fixture.renderer, "refreshSlotsEnabled", true);
             ReflectionHelpers.setField(fixture.renderer, "vsyncPresentationDeadlineNs", 11_330_000L);
-            // An ARR screen with VRR off still plans refresh slots; it sends no phase reports,
-            // which would need the native bridge here.
+            // An ARR screen with VRR off pins a fixed refresh and plans refresh slots (nightjar#382).
             ReflectionHelpers.setField(fixture.renderer, "outputHasArrSupport", true);
             fixture.state.outputs = new int[] {20, 21, 22};
             fixture.state.anchorVsyncOnFirstOutput = true;
@@ -256,8 +254,7 @@ public class MediaCodecBalancedQueueTest {
             ReflectionHelpers.setField(fixture.renderer, "hostPhaseLock", true);
             ReflectionHelpers.setField(fixture.renderer, "refreshSlotsEnabled", true);
             ReflectionHelpers.setField(fixture.renderer, "vsyncPresentationDeadlineNs", 11_330_000L);
-            // An ARR screen with VRR off still plans refresh slots; it sends no phase reports,
-            // which would need the native bridge here.
+            // An ARR screen with VRR off pins a fixed refresh and plans refresh slots (nightjar#382).
             ReflectionHelpers.setField(fixture.renderer, "outputHasArrSupport", true);
             fixture.state.outputs = new int[] {20, 21};
             fixture.state.anchorVsyncOnFirstOutput = true;

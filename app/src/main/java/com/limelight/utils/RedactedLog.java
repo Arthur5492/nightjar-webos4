@@ -17,6 +17,10 @@ import java.util.Set;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
+/**
+ * Privacy-filtered diagnostic ring buffer scrubbing host names, IP addresses, user paths, and
+ * sensitive tokens from app logs and native crash tombstones.
+ */
 public final class RedactedLog {
     static final int MAX_ENTRIES = 400;
     static final int MAX_TRACE_BYTES = 64 * 1024;

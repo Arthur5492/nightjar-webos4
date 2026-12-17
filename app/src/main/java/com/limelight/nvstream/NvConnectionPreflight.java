@@ -615,7 +615,7 @@ final class NvConnectionPreflight {
                     context.connListener.displayTransientMessage(appContext.getString(R.string.frame_warp_update_host));
                 }
                 boolean clientWireless = WiredLink.tellsHostWireless(
-                        true, conn.hostDetails.caps.family(), wirelessRoute);
+                        true, conn.hostDetails.caps.supportsClientWirelessHint(), wirelessRoute);
                 int sentLinkMbps = pyroWaveLinkMbps;
                 int pyroWavePaceMbps = pyroWave
                         ? PyroWavePaceStore.paceMbpsFor(appContext, conn.hostDetails.uuid, pyroWaveLinkMbps) : 0;

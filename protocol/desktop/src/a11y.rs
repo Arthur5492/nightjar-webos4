@@ -145,7 +145,7 @@ impl Accessibility {
             let adapter = accesskit_unix::Adapter::new(activation, actions, deactivation);
             Ok(Self { shared, switch: Switch::default(), adapter })
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let _ = (window, activation, actions);
             Ok(Self { shared, switch: Switch::default() })
@@ -196,7 +196,7 @@ impl Accessibility {
             self.adapter.set_root_window_bounds(outer, inner);
             self.adapter.update_if_active(|| update.clone());
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let _ = (window, update);
         }
@@ -210,7 +210,7 @@ impl Accessibility {
         if let Some(events) = self.adapter.update_view_focus_state(focused) {
             events.raise();
         }
-        #[cfg(any(windows, target_os = "ios"))]
+        #[cfg(any(windows, target_os = "ios", target_os = "tvos"))]
         let _ = focused;
     }
 }

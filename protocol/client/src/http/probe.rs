@@ -1,3 +1,5 @@
+//! Host HTTPS serverinfo, link bandwidth, and PyroWave UDP pace probing endpoints.
+
 use super::{
     Error, Feature, HostClient, MAX_XML_RESPONSE_BYTES, SHORT_CONNECT_TIMEOUT, ServerInfo, pace,
     transport, xml,

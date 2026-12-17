@@ -10,11 +10,12 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
-// The stream's 0x553C rate changes: the ones asked for in the stream menu, and the client-hint
-// automatic bitrate's. Each request gets a serial the host echoes, so its result reaches whoever
-// asked. Automatic bitrate waits while a request from the menu is outstanding, and a bitrate set
-// by hand becomes its new start. A request the host leaves unanswered is given up on after
-// ANSWER_MS, as on desktop (nightjar-desktop's stream::rate_change).
+/**
+ * Tracks 0x553C stream rate changes requested from the stream menu and client-hint automatic
+ * bitrate. Each request gets a serial the host echoes so its result reaches whoever asked,
+ * automatic bitrate waits while a manual request is outstanding, and unanswered requests time out
+ * after {@link #ANSWER_MS} (matching desktop's {@code stream::rate_change}).
+ */
 final class StreamRateChanges {
     // A request the host has not answered in this long is given up on, loudly.
     static final long ANSWER_MS = 5000;

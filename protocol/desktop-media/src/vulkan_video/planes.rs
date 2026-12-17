@@ -14,7 +14,8 @@ use super::device::{interleaved_sw_format, picture_sw_format, plane_format, sw_f
 #[cfg(target_os = "linux")]
 use super::sample;
 use super::sample_state::{
-    acquire, acquire_stage, after_copy, release, Held, HeldFrame, COPY_WAIT, SLOTS,
+    acquire, acquire_stage, after_copy, is_external_queue_family, release, Held, HeldFrame,
+    COPY_WAIT, SLOTS,
 };
 use super::vaapi_cuda::mapped_frames;
 
@@ -52,6 +53,15 @@ pub struct Planes {
     /// VA-API pictures sampled in place instead of copied (`Planes::sample`).
     #[cfg(target_os = "linux")]
     pub(super) sampling: Option<sample::Sampling>,
+}
+
+/// Whether a picture's stored Vulkan queue family may be copied on the renderer's `renderer_family`:
+/// shared (`IGNORED`), already the renderer's family, or externally/foreign owned (`EXTERNAL` or
+/// `FOREIGN_EXT`, which the copy acquires and releases around the transfer).
+fn copy_family_allowed(owner: u32, renderer_family: u32) -> bool {
+    owner == vk::QUEUE_FAMILY_IGNORED
+        || owner == renderer_family
+        || is_external_queue_family(owner)
 }
 
 /// The source aspect a plane copy reads: `PLANE_0`/`PLANE_1` of the one multi-planar image
@@ -104,7 +114,25 @@ impl Planes {
         chroma444: bool,
     ) -> Result<Self, String> {
         // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device outliving the planes.
-        unsafe { Self::make(gpu, width, height, ten_bit, chroma444, false) }
+        unsafe { Self::make(gpu, width, height, ten_bit, chroma444, false, true) }
+    }
+
+    /// Lightweight `Planes` for native Vulkan decode sampling (`sample_vk_image`), which samples
+    /// the decoder's leased images directly in place and never copies into intermediate planes:
+    /// skips allocating the unused 4K copy-plane images, GPU textures, and copy slots.
+    ///
+    /// # Safety
+    /// As `new`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub unsafe fn sampled_only(
+        gpu: *mut SDL_GPUDevice,
+        width: u32,
+        height: u32,
+        ten_bit: bool,
+        chroma444: bool,
+    ) -> Result<Self, String> {
+        // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device outliving the planes.
+        unsafe { Self::make(gpu, width, height, ten_bit, chroma444, false, false) }
     }
 
     /// The one image for mapped 4:4:4 VAAPI pictures (`interleaved_444`) of `width` x `height`,
@@ -119,7 +147,7 @@ impl Planes {
         ten_bit: bool,
     ) -> Result<Self, String> {
         // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device outliving the planes.
-        unsafe { Self::make(gpu, width, height, ten_bit, true, true) }
+        unsafe { Self::make(gpu, width, height, ten_bit, true, true, true) }
     }
 
     unsafe fn make(
@@ -129,6 +157,7 @@ impl Planes {
         ten_bit: bool,
         chroma444: bool,
         interleaved: bool,
+        allocate_copy: bool,
     ) -> Result<Self, String> {
         // SAFETY: Caller guarantees `gpu` is the renderer's live SDL GPU device outliving the planes.
         unsafe {
@@ -177,6 +206,9 @@ impl Planes {
                     None,
                 )
                 .map_err(|e| format!("a command pool cannot be created ({e})"))?;
+            if !allocate_copy {
+                return Ok(planes);
+            }
             let buffers = planes
                 .device
                 .allocate_command_buffers(
@@ -364,6 +396,12 @@ impl Planes {
         copied
     }
 
+    /// Whether this presenter allocated GPU copy-plane images and command slots (`false` for
+    /// [`Self::sampled_only`] native Vulkan presenters).
+    pub fn has_copy_planes(&self) -> bool {
+        !self.images.is_empty() && !self.slots.is_empty()
+    }
+
     /// `copy`, untimed.
     unsafe fn copy_picture(
         &mut self,
@@ -372,6 +410,9 @@ impl Planes {
     ) -> Result<(), String> {
         // SAFETY: Caller guarantees `frame` and `renderer` satisfy `copy`'s safety contract.
         unsafe {
+            if self.images.is_empty() || self.slots.is_empty() {
+                return Err("copy planes were not allocated for this sampled-only Vulkan presenter".into());
+            }
             let frames_ref = (*frame).hw_frames_ctx;
             let source = (*frame).data[0].cast::<VkFrame>();
             if frames_ref.is_null() || source.is_null() {
@@ -401,7 +442,7 @@ impl Planes {
             };
             if let Some(&family) = now.queue_family[..sources]
                 .iter()
-                .find(|&&family| ![vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_EXTERNAL, self.family].contains(&family))
+                .find(|&&family| !copy_family_allowed(family, self.family))
             {
                 return Err(format!("the picture is owned by queue family {family}, not shared with the renderer's ({})", self.family));
             }
@@ -491,10 +532,13 @@ impl Planes {
                 )
                 .map_err(|e| format!("the copy cannot be recorded ({e})"))?;
             let family = self.family;
-            // Imported images (VA-API's surfaces) go back to VA-API after the copy.
-            let mut external = [false; 2];
-            for (index, flag) in external.iter_mut().enumerate().take(sources) {
-                *flag = source.queue_family[index] == vk::QUEUE_FAMILY_EXTERNAL;
+            // Imported images (VA-API's surfaces) go back to their external/foreign owner after the copy.
+            let mut external = [None; 2];
+            for (index, slot) in external.iter_mut().enumerate().take(sources) {
+                let qf = source.queue_family[index];
+                if is_external_queue_family(qf) {
+                    *slot = Some(qf);
+                }
             }
             self.before.clear();
             self.before.extend((0..sources)
@@ -601,11 +645,9 @@ impl Planes {
                         .image(image)
                         .subresource_range(range(vk::ImageAspectFlags::COLOR))
                 }));
-            self.after.extend(
-                (0..sources)
-                    .filter(|&index| external[index])
-                    .map(|index| release(source.img[index], family)),
-            );
+            self.after.extend((0..sources).filter_map(|index| {
+                external[index].map(|ext_qf| release(source.img[index], family, ext_qf))
+            }));
             device.cmd_pipeline_barrier2(
                 commands,
                 &vk::DependencyInfo::default().image_memory_barriers(&self.after),
@@ -616,16 +658,23 @@ impl Planes {
 
             self.waits.clear();
             self.waits.extend((0..sources).map(|index| {
+                // External imports emit an acquire QFOT barrier at `ALL_COMMANDS`; match that stage
+                // on the wait semaphore as well as on the release signal below.
+                let stage = if external[index].is_some() {
+                    vk::PipelineStageFlags2::ALL_COMMANDS
+                } else {
+                    vk::PipelineStageFlags2::COPY
+                };
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(source.sem[index])
                     .value(source.sem_value[index])
-                    .stage_mask(vk::PipelineStageFlags2::COPY)
+                    .stage_mask(stage)
             }));
             self.signals.clear();
             self.signals.extend((0..sources).map(|index| {
                 // External imports emit `release()` with `dst_stage_mask = NONE`; signal at
                 // `ALL_COMMANDS` so the QFOT/layout release finishes before VA-API unblocks.
-                let stage = if external[index] {
+                let stage = if external[index].is_some() {
                     vk::PipelineStageFlags2::ALL_COMMANDS
                 } else {
                     vk::PipelineStageFlags2::COPY
@@ -992,5 +1041,14 @@ mod tests {
         assert_eq!(diagnostic_texel_bytes(vk::Format::R8G8B8A8_UNORM), 4);
         assert_eq!(diagnostic_texel_bytes(vk::Format::A2B10G10R10_UNORM_PACK32), 4);
         assert_eq!(diagnostic_texel_bytes(vk::Format::R32_UINT), 0, "no plane image takes this format");
+    }
+
+    #[test]
+    fn copy_accepts_ignored_renderer_external_and_foreign_queue_families() {
+        assert!(copy_family_allowed(vk::QUEUE_FAMILY_IGNORED, 3));
+        assert!(copy_family_allowed(3, 3));
+        assert!(copy_family_allowed(vk::QUEUE_FAMILY_EXTERNAL, 3));
+        assert!(copy_family_allowed(vk::QUEUE_FAMILY_FOREIGN_EXT, 3));
+        assert!(!copy_family_allowed(7, 3));
     }
 }

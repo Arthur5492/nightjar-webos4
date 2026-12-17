@@ -90,7 +90,7 @@ public class MediaCodecArrTimingTest {
         }
     }
 
-    @Test public void activeModeChangesSuppressFixedLatchReportsAndRequireANewPhaseOnReturn() {
+    @Test public void activeModeChangesSuppressFixedLatchReportsOnlyWhenVrrUsesArrAndRequireANewPhaseOnReturn() {
         for (boolean vrr : new boolean[] {false, true}) {
             try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
                 Activity activity = controller.get();
@@ -111,30 +111,46 @@ public class MediaCodecArrTimingTest {
                 assertEquals(2, SlackBridge.reports); // Unrelated output does not reset our timing.
 
                 listener.onDisplayChanged(display.getDisplayId());
+                report(renderer);
+                assertEquals(2, SlackBridge.reports); // Any mode change clears the old phase first.
                 samplePhase(renderer);
                 report(renderer);
-                assertEquals(2, SlackBridge.reports); // An ARR mode has no fixed latch deadline.
+                if (vrr) {
+                    assertEquals(2, SlackBridge.reports); // Active ARR (VRR on) has no fixed latch deadline.
+                } else {
+                    assertEquals(3, SlackBridge.reports); // VRR off pins a fixed mode even on an ARR panel (nightjar#382).
+                }
 
                 capability.supported = false;
                 listener.onDisplayChanged(display.getDisplayId());
+                int beforeReturn = SlackBridge.reports;
                 report(renderer);
-                assertEquals(2, SlackBridge.reports); // Discard the old mode's phase.
+                assertEquals(beforeReturn, SlackBridge.reports); // Discard the old mode's phase.
                 samplePhase(renderer);
                 report(renderer);
-                assertEquals(3, SlackBridge.reports);
+                assertEquals(beforeReturn + 1, SlackBridge.reports);
             }
         }
     }
 
-    @Test public void arrAtConstructionSuppressesReportsEvenWithVrrPreferenceOff() {
+    @Test public void arrAtConstructionReportsPhaseSlackWithVrrOffAndSuppressesWithVrrOn() {
         try (ActivityController<Activity> controller = Robolectric.buildActivity(Activity.class).create()) {
             Display display = controller.get().getWindowManager().getDefaultDisplay();
             ((ArrDisplay) Shadow.extract(display)).supported = true;
-            MediaCodecDecoderRenderer renderer = renderer(controller.get(), display, false);
+
+            MediaCodecDecoderRenderer vrrOff = renderer(controller.get(), display, false);
             SlackBridge.reports = 0;
-            samplePhase(renderer);
-            report(renderer);
-            assertEquals(0, SlackBridge.reports);
+            samplePhase(vrrOff);
+            report(vrrOff);
+            assertEquals("VRR off pins a fixed refresh on ARR screens (nightjar#382)", 1, SlackBridge.reports);
+            assertNull(vrrOff.telemetry.phaseLockOff);
+
+            MediaCodecDecoderRenderer vrrOn = renderer(controller.get(), display, true);
+            SlackBridge.reports = 0;
+            samplePhase(vrrOn);
+            report(vrrOn);
+            assertEquals("VRR on runs ARR adaptive timing without fixed-latch phase reports", 0, SlackBridge.reports);
+            assertEquals("adaptive screen", vrrOn.telemetry.phaseLockOff);
         }
     }
 

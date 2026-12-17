@@ -170,6 +170,8 @@ public class SettingsCatalogGen {
     static final String DECODER_CPU_WARMUP_PREF_STRING = "list_decoder_cpu_warmup";
     static final String FRACTIONAL_VSYNC_PREF_STRING = "checkbox_fractional_vsync";
     static final boolean DEFAULT_FRACTIONAL_VSYNC = true;
+    static final String PHASE_LOCK_PREF_STRING = "checkbox_phase_lock";
+    static final boolean DEFAULT_PHASE_LOCK = true;
     static final String RETIRED_PYROWAVE_PREACQUIRE_PREF_STRING = "checkbox_pyrowave_preacquire";
     static final String CLIENT_ROAMING_PREF_STRING = "checkbox_client_roaming";
     static final String ROAMING_METERED_PREF_STRING = "checkbox_roaming_metered";
@@ -187,6 +189,7 @@ public class SettingsCatalogGen {
     static final String UPSCALING_SHARPNESS_PREF_STRING = "upscaling_sharpness";
     static final String RETIRED_GL_RENDER_PREF_STRING = "checkbox_gl_render";
     static final String VULKAN_RENDER_PREF_STRING = "checkbox_vulkan_render";
+    static final String VULKAN_FRONT_BUFFER_PREF_STRING = "checkbox_vulkan_front_buffer";
     static final String DEBUG_HDR_HLG_ONLY_PREF_STRING = "debug_hdr_hlg_only";
     static final String DEFAULT_RESOLUTION = "1280x720";
     static final String DEFAULT_FPS = "60";

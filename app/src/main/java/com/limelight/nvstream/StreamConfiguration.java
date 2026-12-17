@@ -7,6 +7,10 @@ import com.limelight.preferences.HostDisplayChoice;
 import com.limelight.utils.HdrBrightness;
 import com.limelight.utils.HdrCalibrationStore;
 
+/**
+ * Stream launch configuration and {@link Builder} describing the target app, video mode,
+ * bitrate, codecs, HDR, audio, and display options.
+ */
 public class StreamConfiguration {
     public static final int INVALID_APP_ID = 0;
 

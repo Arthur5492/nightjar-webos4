@@ -257,7 +257,7 @@ impl Host<'_> {
     /// Draws the wide Obsidian Ruby live Bitrate slider card; returns true if `change_rates` should run.
     fn bitrate_card(&mut self, ui: &mut egui::Ui) -> bool {
         use glyphs::Icon;
-        use nightjar_desktop_ui::stream_overlay_widgets::bitrate_slider_bar_for;
+        use nightjar_desktop_ui::stream_overlay_widgets::{bitrate_slider_bar_for, slider_ceiling};
         let s = &mut *self.s;
         let controls = s.menu_controls();
         let http = s.facts.runtime_bitrate && controls.http_bitrate;
@@ -271,12 +271,14 @@ impl Host<'_> {
         self.slider_drawn = true;
         let mut apply = false;
         cards::wide(ui, Icon::Gauge, tr("Bitrate"), None, |ui| {
-            if http && bitrate_slider_bar_for(ui, &mut s.bitrate_kbps, max_kbps, !s.adaptive_bitrate && !s.bitrate_busy) {
+            let ceiling = slider_ceiling(ui.ctx(), max_kbps, s.bitrate_kbps);
+            if http && bitrate_slider_bar_for(ui, &mut s.bitrate_kbps, ceiling, !s.adaptive_bitrate && !s.bitrate_busy) {
                 s.set_bitrate();
             }
             if let Some(rates) = s.rate_change.as_mut().filter(|_| rate_change) {
                 let (busy, locked) = (rates.menu_busy(), rates.bitrate_locked());
-                apply |= bitrate_slider_bar_for(ui, &mut rates.menu_kbps, max_kbps, !busy && !locked);
+                let ceiling = slider_ceiling(ui.ctx(), max_kbps, rates.menu_kbps);
+                apply |= bitrate_slider_bar_for(ui, &mut rates.menu_kbps, ceiling, !busy && !locked);
             }
         });
         apply
@@ -323,12 +325,7 @@ impl Host<'_> {
                     s.needs_redraw = true;
                 }
                 "onscreen_controls" => {
-                    s.settings.show_onscreen_controls = !s.settings.show_onscreen_controls;
-                    if !s.settings.show_onscreen_controls {
-                        s.release_virtual_pad(pads);
-                        s.mobile.osc_was_active = false;
-                    }
-                    s.needs_redraw = true;
+                    s.toggle_onscreen_controls(pads);
                 }
                 "controls_layout" => {
                     s.release_virtual_pad(pads);
@@ -468,8 +465,29 @@ impl Host<'_> {
 
     /// A row the 6.x menu kept under More, by its ID in the model's order
     /// (`nightjar_policy::stream_menu::TILES`): one row or group for each.
-    fn row(&mut self, ui: &mut egui::Ui, id: &str) {
+    fn row(&mut self, ui: &mut egui::Ui, id: &'static str) {
         use glyphs::Icon;
+        // iPhone Duo: the touch rows, which do what their tiles do.
+        let touched = match id {
+            _ if !ios_bridge::known_foldable() => None,
+            "flip_screen" => {
+                let mut on = self.s.settings.flip_screen;
+                Some(menu_style::switch(ui, Icon::Screen, tr("Flip screen"), &mut on).changed())
+            }
+            "audio_haptics" => {
+                let mut on = self.s.settings.audio_haptics;
+                Some(menu_style::switch(ui, Icon::Pulse, tr("Audio-to-haptics"), &mut on).changed())
+            }
+            "zoom_reset" => Some(menu_style::action(ui, Icon::Screen, tr("Reset zoom"), None).clicked()),
+            "controls_layout" => Some(menu_style::action(ui, Icon::Controller, tr("Controls layout"), None).clicked()),
+            _ => None,
+        };
+        if let Some(chosen) = touched {
+            if chosen {
+                self.chosen(Some(stream_menu::Chosen::Tile(id)));
+            }
+            return;
+        }
         let (ctx, s, pads, controller_audio, audio_fold_drawn) = (
             self.ctx,
             &mut *self.s,
@@ -515,6 +533,18 @@ impl Host<'_> {
                     });
                 });
                 if scaling != current.0 { s.set_video_scaling(scaling, top); }
+            }
+            "color_lut" => {
+                if let Some((label, enabled)) = s.color_lut_toggle_available() {
+                    let mut on = enabled;
+                    let label = label.to_owned();
+                    if menu_style::switch(ui, Icon::Screen, tr("3D LUT color calibration"), &mut on).changed() {
+                        s.set_color_lut_session_enabled(on);
+                    }
+                    if !label.is_empty() {
+                        menu_style::note(ui, &label);
+                    }
+                }
             }
             // The PC's night mode and headphone surround, as it answered when the Control Center opened.
             "night_mode" => {
@@ -605,38 +635,61 @@ impl Host<'_> {
             }
             // The page is theirs alone: who waits to join and the guests show without a fold to open.
             "guests" => show_guests_section(ui, s),
+            // Copies need a clipboard and exports a place the player can open the file from: an
+            // Apple TV has neither (the file would sit in the app's own container), so it keeps
+            // only the diagnostics to read on screen.
             "export_statistics" => {
-                if menu_style::action(ui, Icon::ClipboardDown, tr("Copy stats"), None).clicked() {
+                use nightjar_desktop_ui::device::{HAS_CLIPBOARD, HAS_FILES};
+                if HAS_CLIPBOARD
+                    && menu_style::action(ui, Icon::ClipboardDown, tr("Copy stats"), None).clicked()
+                {
                     let report = s.overlay_copy_text();
                     if !report.is_empty() {
                         s.copy_report(&report);
                     }
                 }
                 let renderer_name = self.renderer_name;
-                menu_style::fold(ui, "stream-diagnostics", Icon::Pulse, tr("Stream & device diagnostics"), |ui| {
-                    let diag = s.diagnostics_text(VERSION, renderer_name);
-                    let mut view = diag.as_str();
-                    egui::ScrollArea::vertical()
-                        .id_salt("stream-diagnostics-scroll")
-                        .max_height(210.0)
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut view)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(true)
-                                    .lock_focus(false),
-                            );
-                        });
-                    ui.add_space(theme::space::XS);
-                    if menu_style::button(ui, tr("Copy diagnostics")).clicked() {
-                        s.copy_report(&s.diagnostics_text(VERSION, renderer_name));
-                    }
-                });
-                if menu_style::action(ui, Icon::Download, tr("Export statistics (last hour)"), None).clicked() {
+                menu_style::fold(
+                    ui,
+                    "stream-diagnostics",
+                    Icon::Pulse,
+                    tr("Stream & device diagnostics"),
+                    |ui| {
+                        let diag = s.diagnostics_text(VERSION, renderer_name);
+                        let mut view = diag.as_str();
+                        egui::ScrollArea::vertical()
+                            .id_salt("stream-diagnostics-scroll")
+                            .max_height(210.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut view)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .interactive(true)
+                                        .lock_focus(false),
+                                );
+                            });
+                        ui.add_space(theme::space::XS);
+                        if HAS_CLIPBOARD && menu_style::button(ui, tr("Copy diagnostics")).clicked()
+                        {
+                            s.copy_report(&s.diagnostics_text(VERSION, renderer_name));
+                        }
+                    },
+                );
+                if HAS_FILES
+                    && menu_style::action(
+                        ui,
+                        Icon::Download,
+                        tr("Export statistics (last hour)"),
+                        None,
+                    )
+                    .clicked()
+                {
                     s.export_statistics = true;
                 }
-                if menu_style::action(ui, Icon::File, tr("Report a problem"), None).clicked() {
+                if HAS_FILES
+                    && menu_style::action(ui, Icon::File, tr("Report a problem"), None).clicked()
+                {
                     s.export_problem_report = true;
                 }
             }

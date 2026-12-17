@@ -212,7 +212,12 @@ impl App {
             self.launcher.settings.windowed_launcher,
         );
         self.launcher_window_mode = wanted;
-        if cfg!(target_os = "ios") || handheld::fills_screen() || second_screen::this_process() { return; }
+        if cfg!(any(target_os = "ios", target_os = "tvos"))
+            || handheld::fills_screen()
+            || second_screen::this_process()
+        {
+            return;
+        }
         let windowed = wanted == WindowMode::Windowed;
         // SAFETY: window calls on the main thread.
         unsafe {
@@ -242,7 +247,7 @@ impl App {
 
     /// Cocoa / UIKit delivers a URL opened by Launch Services or Universal Links as an SDL drop event.
     /// Queue it for the same confirmation and certificate checks as a command-line link.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     pub(crate) fn take_pairing_url(&self, event: &SDL_Event) -> bool {
         unsafe {
             if SDL_EventType(event.r#type) != SDL_EVENT_DROP_FILE || event.drop.data.is_null() {

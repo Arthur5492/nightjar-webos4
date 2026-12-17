@@ -20,6 +20,10 @@ import javax.jmdns.impl.NetworkTopologyDiscoveryImpl;
 
 import com.limelight.LimeLog;
 
+/**
+ * {@link MdnsDiscoveryAgent} implementation using JmDNS with a Wi-Fi multicast lock to discover
+ * and resolve {@code _nvstream._tcp.local.} hosts on the LAN.
+ */
 public class JmDNSDiscoveryAgent extends MdnsDiscoveryAgent {
     private static final String SERVICE_TYPE = "_nvstream._tcp.local.";
     static final int MAX_PENDING_RETRIES = 4;

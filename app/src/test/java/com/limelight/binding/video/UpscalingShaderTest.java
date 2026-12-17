@@ -153,6 +153,42 @@ public class UpscalingShaderTest {
         assertTrue(notice.contains("a21ffb8f6c13233ba336352bdff293894c706575"));
     }
 
+    @Test
+    public void glesOutputShadersApplyColorLutAtDisplayOutput() throws Exception {
+        for (String name : new String[] {"bilinear.frag", "rcas.frag", "sgsr.frag", "warp.frag", "packed444.frag"}) {
+            String text = source(name);
+            assertTrue(name + " guards LUT variant with #ifdef LUT3D", text.contains("#ifdef LUT3D"));
+            assertTrue(name + " declares colorLut", text.contains("uniform highp sampler3D colorLut;"));
+            assertTrue(name + " declares lutEnabled", text.contains("uniform int lutEnabled;"));
+            assertTrue(name + " defines applyLut3D", text.contains("vec3 applyLut3D(vec3 c)"));
+            assertTrue(name + " calls applyLut3D", text.contains("applyLut3D("));
+            String defined = GlesUpscaler.withShaderDefine(text, "LUT3D");
+            int verIdx = defined.indexOf("#version 300 es\n");
+            int defIdx = defined.indexOf("#define LUT3D 1\n");
+            assertTrue(name + " #define LUT3D follows #version", verIdx == 0 && defIdx > verIdx);
+            int extIdx = defined.indexOf("#extension ");
+            if (extIdx >= 0) {
+                assertTrue(name + " #define LUT3D follows #extension", defIdx > extIdx);
+            }
+        }
+        String packed = source("packed444.frag");
+        int sdrLut = packed.indexOf("if (lutEnabled != 0 && lutForHdr == 0) rgb = applyLut3D(rgb);");
+        int sdrToPq = packed.indexOf("rgb = toPq(toLinear(rgb));", sdrLut);
+        assertTrue("packed444 native SDR LUT must run before PQ conversion", sdrLut > 0 && sdrToPq > sdrLut);
+        int pqConv = packed.indexOf("rgb = toPq(rgb);");
+        int pqLut = packed.indexOf("if (lutEnabled != 0 && lutForHdr != 0) rgb = applyLut3D(rgb);", pqConv);
+        assertTrue("packed444 PQ branch must run LUT after reconstruction", pqConv > sdrToPq && pqLut > pqConv);
+        // Scaled 10-bit SDR must interpolate in linear light in BOTH LUT-enabled and LUT-disabled paths
+        // so an identity SDR LUT produces identical brightness (40 nits at 50% black/white, not 17.1 nits).
+        int scaledSdr = packed.indexOf("} else if (colorimetry.x != 0) {");
+        int linearMix = packed.indexOf("mix(toLinear(c00), toLinear(c10), weight.x)", scaledSdr);
+        int scaledLut = packed.indexOf("linearToSrgb(sdrLin)", linearMix);
+        assertTrue("packed444 scaled 10-bit SDR must interpolate in linear light before SDR LUT",
+                scaledSdr > 0 && linearMix > scaledSdr && scaledLut > linearMix);
+        String warp = source("warp.frag");
+        assertTrue("warp LUT must run after edge fade", warp.contains("applyLut3D(rgb * fade)"));
+    }
+
     private int occurrences(String text, String token) {
         return (int) Pattern.compile(Pattern.quote(token)).matcher(text).results().count();
     }

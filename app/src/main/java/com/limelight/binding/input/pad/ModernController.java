@@ -316,12 +316,17 @@ public final class ModernController {
         // The acceleration curve and the Trackpad speed reach the pointer touchpad's motion model, here and in
         // applyAppearance; the speed sets how far Camera mode turns, PointerMove applies it to the pointer.
         String curve = prefs.trackpadAcceleration ? prefs.trackpadAccelerationCurve : PointerAcceleration.LINEAR;
+        overlay.setDefaultStickAimConfig(curve, prefs.trackpadSpeed);
         for (PadLayout.Control control : PadLayout.Control.values()) {
             if (forcedHidden(control)) continue;
             PadControlView view = new PadControlView(context, control, painter, gamepad, this::changed, keys);
             view.configureStick(prefs.oscFloatingSticks, prefs.oscStickDeadzone / 100f);
             view.setHaptics(prefs.vibrateOsc);
             view.setHapticStyle(layout.spec(control).haptic);
+            view.setDragAim(layout.spec(control).dragAim);
+            view.setAimForwarder(overlay.aimForwarder(),
+                    PadCustomOverlay.CONTROL_TOKEN_BASE + control.ordinal(),
+                    () -> overlay.prepareButtonAim(true));
             view.setStickTouch(prefs.oscSteamControls);
             view.setTouchSink(this::touch);
             view.setPointerSink(pointerSink);
@@ -568,9 +573,12 @@ public final class ModernController {
         painter.setGlyph(layout.glyph());
         painter.setFacesSwapped(layout.facesSwapped());
         String curve = prefs.trackpadAcceleration ? prefs.trackpadAccelerationCurve : PointerAcceleration.LINEAR;
+        overlay.setDefaultStickAimConfig(curve, prefs.trackpadSpeed);
         for (Map.Entry<PadLayout.Control, PadControlView> entry : views.entrySet()) {
             PadControlView view = entry.getValue();
-            view.setHapticStyle(layout.spec(entry.getKey()).haptic);
+            PadLayout.Spec spec = layout.spec(entry.getKey());
+            view.setHapticStyle(spec.haptic);
+            view.setDragAim(spec.dragAim);
             if (entry.getKey() == PadLayout.Control.POINTER_PAD) {
                 view.configurePointer(layout.pointerMode() == PadLayout.PointerMode.CAMERA, curve, prefs.trackpadSpeed);
             }

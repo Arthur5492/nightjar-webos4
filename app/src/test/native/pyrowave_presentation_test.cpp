@@ -213,7 +213,18 @@ static void dataspaceSymbolLookup() {
     assert(pyroFindSymbol(name, noNativewindow, lookup) == &setter);
 }
 
+static void warpRedraws() {
+    assert(pyroCanRedraw(false, PYRO_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH));
+    assert(pyroCanRedraw(false, PYRO_PRESENT_MODE_MAILBOX));
+    assert(pyroCanRedraw(true, PYRO_PRESENT_MODE_FIFO));
+    assert(!pyroCanRedraw(false, PYRO_PRESENT_MODE_FIFO));
+}
+
 static void swapchainImageCounts() {
+    // Shared presentation updates the one image already on display.
+    assert(pyroSwapchainImageCount(3, 0, PYRO_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH) == 1);
+    assert(pyroSwapchainImageCount(2, 8, PYRO_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH) == 1);
+
     // Android FIFO WSI exposes minImageCount == 3 without MAILBOX: must not add +1 (no 4th queue slot).
     assert(pyroSwapchainImageCount(3, 0, PYRO_PRESENT_MODE_FIFO) == 3);
     assert(pyroSwapchainImageCount(3, 8, PYRO_PRESENT_MODE_FIFO) == 3);
@@ -243,6 +254,7 @@ static void swapchainImageCounts() {
 
 int main() {
     swapchainFormatSelection();
+    warpRedraws();
     swapchainImageCounts();
     dataspaceSymbolLookup();
     rotationMapping();

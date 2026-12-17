@@ -11,7 +11,6 @@
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::core::{implement, Interface, GUID, PCWSTR};
@@ -278,6 +277,7 @@ impl DrainTracker {
 #[implement(IMMNotificationClient)]
 struct DefaultDeviceWatch {
     changed: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -292,7 +292,7 @@ impl IMMNotificationClient_Impl for DefaultDeviceWatch_Impl {
         Ok(())
     }
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
-        if (flow == eRender || flow == eCapture) && role == eConsole {
+        if !self.stopped.load(Ordering::Acquire) && (flow == eRender || flow == eCapture) && role == eConsole {
             self.changed.store(true, Ordering::Release);
             if let Some(wake) = &self.wake {
                 wake();
@@ -311,8 +311,12 @@ struct NotificationRegistration {
 }
 
 impl NotificationRegistration {
-    fn install(changed: Arc<AtomicBool>, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Option<Self> {
-        let client: IMMNotificationClient = DefaultDeviceWatch { changed, wake }.into();
+    fn install(
+        changed: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Self> {
+        let client: IMMNotificationClient = DefaultDeviceWatch { changed, stopped, wake }.into();
         // SAFETY: COM is initialized on the calling thread; paired with unregister on drop.
         unsafe {
             let enumerator: IMMDeviceEnumerator =
@@ -365,46 +369,49 @@ impl Drop for StopEvent {
 
 /// Standalone default-device watcher thread for `MicEcho::Auto` when plain SDL capture is active
 /// (e.g. headphones were plugged in at open, then unplugged mid-stream).
+///
+/// `Drop` disarms the callback and signals the watcher thread to exit without calling
+/// `thread.join()` on the UI thread, because `UnregisterEndpointNotificationCallback` can block
+/// while MMDevApi is dispatching endpoint transitions (nightjar#376).
 pub struct DefaultAudioWatch {
+    stopped: Arc<AtomicBool>,
     stop: Arc<StopEvent>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl DefaultAudioWatch {
     pub fn start(changed: Arc<AtomicBool>, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
+        let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(StopEvent::new()?);
+        let thread_stopped = stopped.clone();
         let thread_stop = stop.clone();
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("nightjar-mic-watch".into())
             .spawn(move || {
                 let _com = Com::init();
-                let Some(_reg) = NotificationRegistration::install(changed, Some(wake)) else {
+                let Some(_reg) = NotificationRegistration::install(changed, thread_stopped, Some(wake)) else {
                     return;
                 };
                 let _ = thread_stop.wait(INFINITE);
             })
             .ok()?;
-        Some(Self {
-            stop,
-            thread: Some(thread),
-        })
+        Some(Self { stopped, stop })
     }
 }
 
 impl Drop for DefaultAudioWatch {
     fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
         self.stop.signal();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
-/// The capture thread: started once the DSP is set up, stopped and joined on drop.
+/// The capture thread: started once the DSP is set up, stopped non-blockingly on drop while
+/// background opens serialize COM teardown via [`super::microphone::CompletionSignal`]
+/// (nightjar#376).
 pub struct VoiceCapture {
     stop: Arc<AtomicBool>,
     stop_event: Option<Arc<StopEvent>>,
-    thread: Option<JoinHandle<()>>,
+    completion: super::microphone::CompletionSignal,
 }
 
 impl VoiceCapture {
@@ -419,15 +426,26 @@ impl VoiceCapture {
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_event = StopEvent::new().map(Arc::new);
+        let completion = super::microphone::CompletionSignal::new();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let thread_stop = stop.clone();
         let thread_stop_event = stop_event.clone();
-        let thread = std::thread::Builder::new()
+        let thread_completion = completion.clone();
+        std::thread::Builder::new()
             .name("nightjar-voice-capture".into())
             .spawn(move || {
+                // Declared first so `_done` drops last — after `dsp`, `_watch`, and `_com`.
+                let _done = super::microphone::CompletionGuard::new(thread_completion);
                 let _com = Com::init();
                 let default_changed = Arc::new(AtomicBool::new(false));
-                let _watch = NotificationRegistration::install(default_changed.clone(), None);
+                let wake_on_change = thread_stop_event.clone().map(|event| {
+                    Arc::new(move || event.signal()) as Arc<dyn Fn() + Send + Sync>
+                });
+                let _watch = NotificationRegistration::install(
+                    default_changed.clone(),
+                    thread_stop.clone(),
+                    wake_on_change,
+                );
                 // SAFETY: the DSP lives and is used on this thread only.
                 let dsp = match unsafe { open_dsp(choice) } {
                     Ok(dsp) => {
@@ -456,7 +474,13 @@ impl VoiceCapture {
                     match &thread_stop_event {
                         Some(event) => {
                             if event.wait(10) {
-                                break None;
+                                if thread_stop.load(Ordering::Acquire) {
+                                    break None;
+                                }
+                                if default_changed.load(Ordering::Acquire) {
+                                    rebind = true;
+                                    break None;
+                                }
                             }
                         }
                         None => std::thread::sleep(Duration::from_millis(10)),
@@ -513,19 +537,27 @@ impl VoiceCapture {
                     }
                     samples.drain(..start);
                 };
-                // SAFETY: as above.
-                let _ = unsafe { dsp.FreeStreamingResources() };
+                // Notify before COM teardown so a hang in `FreeStreamingResources`, `dsp.Release`,
+                // or `UnregisterEndpointNotificationCallback` during Bluetooth/USB removal still
+                // triggers recovery; the background `nightjar-mic-open` thread waits bounded on
+                // `_done` (fired after COM teardown finishes) without blocking the UI thread.
                 if rebind && !thread_stop.load(Ordering::Acquire) {
                     device_changed();
-                } else if let Some(error) = error {
+                } else if let Some(error) = error
+                    && !thread_stop.load(Ordering::Acquire)
+                {
                     failed(error);
                 }
+                // SAFETY: as above.
+                let _ = unsafe { dsp.FreeStreamingResources() };
             })
             .map_err(|error| format!("Could not start the microphone: {error}"))?;
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(())) => Ok(Self { stop, stop_event, thread: Some(thread) }),
+            Ok(Ok(())) => Ok(Self { stop, stop_event, completion }),
             Ok(Err(error)) => {
-                let _ = thread.join();
+                if !completion.wait_timeout(Duration::from_secs(2)) {
+                    super::microphone::note_voice_retiring(completion);
+                }
                 Err(error)
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -534,10 +566,13 @@ impl VoiceCapture {
                 if let Some(ev) = &stop_event {
                     ev.signal();
                 }
+                super::microphone::note_voice_retiring(completion);
                 Err("the voice capture thread (nightjar-voice-capture) did not start within 10 s".into())
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = thread.join();
+                if !completion.wait_timeout(Duration::from_secs(2)) {
+                    super::microphone::note_voice_retiring(completion);
+                }
                 Err("the voice capture thread ended before it started".into())
             }
         }
@@ -550,8 +585,8 @@ impl Drop for VoiceCapture {
         if let Some(ev) = &self.stop_event {
             ev.signal();
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if !self.completion.is_finished() {
+            super::microphone::note_voice_retiring(self.completion.clone());
         }
     }
 }

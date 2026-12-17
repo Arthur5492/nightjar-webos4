@@ -43,6 +43,9 @@ vec3 linearToPq(vec3 y) {
     return pow((c1 + c2 * ym) / (1.0 + c3 * ym), vec3(m2));
 }
 #endif
+#ifdef LUT3D
+#include "lut3d.glsl"
+#endif
 
 void main() {
     vec2 uv = pyroSourceUv(v_uv, color.rotationQuarterTurns);
@@ -65,5 +68,9 @@ void main() {
         }
     }
 #endif
-    frag = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+    rgb = clamp(rgb, 0.0, 1.0);
+#ifdef LUT3D
+    rgb = applyLut3D(rgb);
+#endif
+    frag = vec4(rgb, 1.0);
 }

@@ -53,15 +53,17 @@ final class PadLayoutCodec {
                     .append(String.format(Locale.ROOT, "%.3f", spec.scale())).append(',')
                     .append(spec.opacity).append(',')
                     .append(spec.hidden ? '1' : '0');
-            // The touch area is the ninth field, and per-control haptics the tenth; emit preceding fields when needed.
+            // The touch area is the ninth field, per-control haptics the tenth, and drag-aim the eleventh.
             boolean reach = spec.reach != PadLayout.MIN_REACH;
             boolean hasHaptic = spec.haptic != null && !spec.haptic.isDefault();
-            if (spec.widthScale != spec.heightScale || reach || hasHaptic) {
+            boolean hasDragAim = control.supportsDragAim() && spec.dragAim;
+            if (spec.widthScale != spec.heightScale || reach || hasHaptic || hasDragAim) {
                 out.append(',').append(String.format(Locale.ROOT, "%.3f", spec.widthScale))
                         .append(',').append(String.format(Locale.ROOT, "%.3f", spec.heightScale));
             }
-            if (reach || hasHaptic) out.append(',').append(String.format(Locale.ROOT, "%.2f", spec.reach));
-            if (hasHaptic) out.append(',').append(spec.haptic.format());
+            if (reach || hasHaptic || hasDragAim) out.append(',').append(String.format(Locale.ROOT, "%.2f", spec.reach));
+            if (hasHaptic || hasDragAim) out.append(',').append(spec.haptic == null ? "" : spec.haptic.format());
+            if (hasDragAim) out.append(",1");
         }
         PadCustomButtonCodec.appendTokens(layout, out);
         return out.toString();
@@ -136,6 +138,8 @@ final class PadLayoutCodec {
                 if (fields.length >= 9) spec.reach = parseReach(fields[8]);
                 // Per-control haptic style (#294), tenth field; older builds ignore it and inherit global haptics.
                 if (fields.length >= 10) spec.haptic = PadHapticStyle.parse(fields[9]);
+                // Per-control aim-while-holding (#294), eleventh field; older builds ignore it.
+                if (fields.length >= 11) spec.dragAim = control.supportsDragAim() && "1".equals(fields[10]);
                 layout.spec(control).copyFrom(spec);
             } catch (NumberFormatException ignored) {
                 // Skip this entry and keep the rest.
@@ -212,8 +216,13 @@ final class PadLayoutCodec {
             if (aHaptic != bHaptic || (aHaptic && !as.haptic.equals(bs.haptic))) {
                 return WireMatch.DIFFERENT;
             }
-            boolean aSplit = as.widthScale != as.heightScale || aReach || aHaptic;
-            boolean bSplit = bs.widthScale != bs.heightScale || bReach || bHaptic;
+            boolean aDragAim = control.supportsDragAim() && as.dragAim;
+            boolean bDragAim = control.supportsDragAim() && bs.dragAim;
+            if (aDragAim != bDragAim) {
+                return WireMatch.DIFFERENT;
+            }
+            boolean aSplit = as.widthScale != as.heightScale || aReach || aHaptic || aDragAim;
+            boolean bSplit = bs.widthScale != bs.heightScale || bReach || bHaptic || bDragAim;
             if (aSplit != bSplit) {
                 return WireMatch.DIFFERENT;
             }

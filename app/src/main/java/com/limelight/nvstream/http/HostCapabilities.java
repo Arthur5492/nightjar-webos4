@@ -204,6 +204,9 @@ public final class HostCapabilities {
     private final int maxVideoPacket;
     private final int nvidiaEnhancements;
     private final int nativeFeatures;
+    private final boolean oneByteServerCommands;
+    private final boolean supportsClientWirelessHint;
+    private final boolean mayProbeFoundationAbr;
     private final Map<Feature, Availability> availabilities;
 
     private HostCapabilities() {
@@ -215,6 +218,9 @@ public final class HostCapabilities {
         this.maxVideoPacket = 0;
         this.nvidiaEnhancements = 0;
         this.nativeFeatures = 0;
+        this.oneByteServerCommands = false;
+        this.supportsClientWirelessHint = false;
+        this.mayProbeFoundationAbr = true;
         EnumMap<Feature, Availability> map = new EnumMap<>(Feature.class);
         for (Feature f : Feature.values()) {
             map.put(f, Availability.UNKNOWN);
@@ -231,6 +237,9 @@ public final class HostCapabilities {
         this.maxVideoPacket = snap.getInt("max_video_packet");
         this.nvidiaEnhancements = snap.getInt("nvidia_enhancements");
         this.nativeFeatures = snap.getInt("native_features");
+        this.oneByteServerCommands = snap.optBoolean("one_byte_server_commands", false);
+        this.supportsClientWirelessHint = snap.optBoolean("supports_client_wireless_hint", false);
+        this.mayProbeFoundationAbr = snap.optBoolean("may_probe_foundation_abr", true);
         Json.Obj features = snap.getObject("features");
         EnumMap<Feature, Availability> map = new EnumMap<>(Feature.class);
         for (Feature feature : Feature.values()) {
@@ -313,6 +322,9 @@ public final class HostCapabilities {
     }
     public int hdrFormats() { return hdrFormats; }
     public int nativeFeatures() { return nativeFeatures; }
+    public boolean oneByteServerCommands() { return oneByteServerCommands; }
+    public boolean supportsClientWirelessHint() { return supportsClientWirelessHint; }
+    public boolean mayProbeFoundationAbr() { return mayProbeFoundationAbr; }
     public int trustedCodecModeSupport(int serverCodecModeSupport) {
         return has(Feature.PYROWAVE) ? serverCodecModeSupport : serverCodecModeSupport & ~PYROWAVE_CODEC_BITS;
     }

@@ -6,6 +6,10 @@ import java.util.List;
 import java.util.Objects;
 
 
+/**
+ * Persistent and transient state for a paired or discovered streaming host, including addresses,
+ * pinned certificate, capabilities, permissions, and running session metadata.
+ */
 public class ComputerDetails {
     public static final int PERMISSION_CONTROLLER = 1 << 8;
     public static final int PERMISSION_INPUT = 0x00001F00;
@@ -193,8 +197,8 @@ public class ComputerDetails {
         if (!canRunServerCommand(index)) {
             throw new IllegalArgumentException("Server command unavailable or permission denied");
         }
-        // Rubylight accepts one byte; Apollo/Artemis uses three reserved trailing bytes.
-        return caps.family() == HostCapabilities.Family.RUBYLIGHT ? new byte[] {(byte) index} :
+        // Hosts with one-byte server commands accept a single index byte; Apollo/Artemis uses three trailing zero bytes.
+        return caps.oneByteServerCommands() ? new byte[] {(byte) index} :
                 new byte[] {(byte) index, 0, 0, 0};
     }
 

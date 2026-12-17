@@ -46,7 +46,7 @@ pub(in crate::ui) fn recommended_strip(
     } else {
         tr(simple_smoothness_name(choices.smoothness)).to_owned()
     };
-    let vrr_active = s.vrr && vrr_offered && s.window_mode != crate::config::WindowMode::Windowed;
+    let vrr_active = s.vrr && vrr_offered && !crate::platform_hooks::hooks().windowed_stream(s.window_mode);
     let pacing_pic = if vrr_active {
         Picture::PacingVrr
     } else {
@@ -90,7 +90,8 @@ pub(in crate::ui) fn recommended_strip(
     let avail = ui.available_width().clamp(180.0, crate::ui::SETTINGS_W);
     let cols = if avail >= 600.0 {
         3
-    } else if avail >= 390.0 {
+    } else if avail >= 390.0 && crate::ui::safe_area::duo(ui.ctx()).is_none() {
+        // iPhone Duo's column beside the fold is too narrow for two: "Auto (recommended)" was cut.
         2
     } else {
         1
@@ -186,7 +187,12 @@ fn paint_chip(ui: &mut Ui, rect: Rect, chip: &StripChip<'_>) {
         regular(text::CAPTION),
         *ON_SURFACE_VARIANT,
     );
-    val_job.wrap = egui::text::TextWrapping::truncate_at_width((text_w - 11.0).max(24.0));
+    // Two lines before an ellipsis: a narrow card ("Auto (recommended)" beside an Apple TV's
+    // section list) keeps the whole value.
+    val_job.wrap = egui::text::TextWrapping {
+        max_rows: 2,
+        ..egui::text::TextWrapping::wrap_at_width((text_w - 11.0).max(24.0))
+    };
     let val_g = painter.layout_job(val_job);
 
     let block_h = title_g.size().y + 3.0 + val_g.size().y;
@@ -195,6 +201,14 @@ fn paint_chip(ui: &mut Ui, rect: Rect, chip: &StripChip<'_>) {
 
     let val_y = top + block_h - val_g.size().y;
     let dot_color = if high_contrast() { *ACCENT_TEXT } else { *MOON };
-    painter.circle_filled(pos2(text_left + 3.0, val_y + val_g.size().y / 2.0), 3.0, dot_color);
+    let first_line = val_g
+        .rows
+        .first()
+        .map_or(val_g.size().y, |row| row.height());
+    painter.circle_filled(
+        pos2(text_left + 3.0, val_y + first_line / 2.0),
+        3.0,
+        dot_color,
+    );
     painter.galley(pos2(text_left + 10.0, val_y), val_g, *ON_SURFACE_VARIANT);
 }

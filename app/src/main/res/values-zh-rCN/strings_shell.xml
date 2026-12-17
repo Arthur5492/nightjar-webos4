@@ -86,4 +86,6 @@
     <string name="host_hibernate_accepted">%1$s 正在休眠</string>
     <string name="host_hibernate_refused_title">无法让 %1$s 休眠</string>
     <string name="host_hibernate_unconfirmed_title">%1$s 仍可能会休眠</string>
+    <string name="title_home_artwork">主页背景图</string>
+    <string name="summary_home_artwork">在主页背景中显示精选游戏的艺术图。关闭后改为纯色背景，磁贴封面和游戏详情页保持不变。</string>
 </resources>

@@ -234,10 +234,31 @@ pub(super) fn slice_middle(side: egui::Rangef, baked: f32) -> (f32, f32) {
     }
 }
 
+/// The ring's width and gap: the TV's (`focus.ringWidthTv`, `focus.gapTv`) on an Apple TV, read
+/// from across a room.
+fn ring_width() -> f32 {
+    if cfg!(target_os = "tvos") {
+        crate::ui::design_tokens::FOCUS_RING_WIDTH_TV
+    } else {
+        ob::FOCUS_RING_WIDTH
+    }
+}
+
+fn ring_gap() -> f32 {
+    if cfg!(target_os = "tvos") {
+        crate::ui::design_tokens::FOCUS_GAP_TV
+    } else {
+        ob::FOCUS_GAP
+    }
+}
+
 /// The focus language of every page: a crisp dark/light gap, a luminous focus ring (`#F5F7FA`
 /// dark / `#111318` day / 4 px `#FFFFFF` high contrast), and a subtle outer halo (none in HC).
 /// Under [`with_halo_reach`] the halo fades out within that reach.
 pub fn focus(out: &mut Vec<Shape>, ctx: &Context, rect: Rect, r: f32, on_moon: bool) {
+    if !crate::ui::safe_area::shows_focus(ctx) {
+        return;
+    }
     let high = high_contrast();
     let (ring, width, gap) = if high {
         (
@@ -248,15 +269,11 @@ pub fn focus(out: &mut Vec<Shape>, ctx: &Context, rect: Rect, r: f32, on_moon: b
     } else if on_moon {
         (
             shade::FOCUS_RING_COLOR_ON_MOON.get(),
-            ob::FOCUS_RING_WIDTH,
-            ob::FOCUS_GAP,
+            ring_width(),
+            ring_gap(),
         )
     } else {
-        (
-            shade::FOCUS_RING_COLOR.get(),
-            ob::FOCUS_RING_WIDTH,
-            ob::FOCUS_GAP,
-        )
+        (shade::FOCUS_RING_COLOR.get(), ring_width(), ring_gap())
     };
     if !high {
         let spread = gap + width;
@@ -266,7 +283,11 @@ pub fn focus(out: &mut Vec<Shape>, ctx: &Context, rect: Rect, r: f32, on_moon: b
             rect.expand(spread),
             r + spread,
             ctx.data(|d| d.get_temp(halo_reach_id()))
-                .unwrap_or(ob::FOCUS_HALO_BLUR),
+                .unwrap_or(if cfg!(target_os = "tvos") {
+                    crate::ui::design_tokens::FOCUS_HALO_BLUR_TV
+                } else {
+                    ob::FOCUS_HALO_BLUR
+                }),
             shade::FOCUS_HALO_COLOR.get(),
         );
     }
@@ -626,7 +647,7 @@ pub struct Feel {
 /// under the pointer, the press scale while held. With reduced motion nothing scales.
 pub fn feel(ctx: &Context, response: &egui::Response, focus_scale: f32, hover_scale: f32) -> Feel {
     let (hovered, focused, pressed) = (
-        response.hovered(),
+        crate::ui::safe_area::shows_hover(ctx, response.hovered()),
         response.has_focus(),
         response.is_pointer_button_down_on(),
     );

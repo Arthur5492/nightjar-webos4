@@ -271,6 +271,80 @@ fn a_chunked_stream_gives_up_a_block_from_when_the_next_started_arriving() {
 }
 
 #[test]
+fn the_fourth_shard_drains_the_repaired_tail_in_either_order() {
+    use rubylight_wire::aead_media::{AudioAeadSealer, MediaSuite};
+
+    let key = [0x42; 16];
+    let key_id = 42u32;
+    let plain: Vec<_> = (0..8u8).map(|seq| vec![seq; 40]).collect();
+    let mut sealer = AudioAeadSealer::new(MediaSuite::Aes128Gcm, &key, key_id);
+    let gcm = plain
+        .iter()
+        .enumerate()
+        .map(|(seq, bytes)| {
+            let mut packet = Vec::new();
+            sealer
+                .seal_rtp(97, seq as u32 * 5, bytes, &mut packet)
+                .unwrap();
+            packet[12..].to_vec()
+        })
+        .collect();
+    let iv = |seq: u32| {
+        let mut iv = [0; 16];
+        iv[..4].copy_from_slice(&(key_id + seq).to_be_bytes());
+        iv
+    };
+    let cbc = plain
+        .iter()
+        .enumerate()
+        .map(|(seq, bytes)| {
+            crate::crypto::cbc_encrypt(
+                &key,
+                &iv(seq as u32),
+                bytes,
+                crate::crypto::CbcPadding::Pkcs7,
+            )
+            .unwrap()
+        })
+        .collect();
+    for (mode, wire) in [("plain", plain.clone()), ("cbc", cbc), ("gcm", gcm)] {
+        let packets = stream_of(wire);
+        for order in [
+            &[0, 1, 4, 2][..],
+            &[0, 1, 2, 4],
+            // Redundancy repeats the preceding data after the next send.
+            // Lose data 2 and 3, leaving parity 0 followed by the repeat of 2.
+            &[0, 1, 0, 1, 4, 2],
+        ] {
+            let mut rx = AudioReceiver::new(AudioConfig {
+                encryption: (mode == "cbc").then(|| AudioEncryption { key, iv: iv(0) }),
+                ..config()
+            });
+            if mode == "gcm" {
+                rx.enable_aead(MediaSuite::Aes128Gcm, key, key_id);
+            }
+            rx.packets_to_drop = 0;
+            assert!(run(&mut rx, &packets[..6]).is_empty());
+            let mut played = Vec::new();
+            for &i in order {
+                played.extend(run(&mut rx, &packets[6 + i..=6 + i]));
+                if played.len() == 1 {
+                    assert_eq!(played[0].as_ref(), Some(&plain[4]));
+                }
+            }
+            assert_eq!(
+                played,
+                plain[4..].iter().cloned().map(Some).collect::<Vec<_>>(),
+                "{mode} {order:?}"
+            );
+            assert_eq!(rx.stats().packet_count_fec_recovered, 1);
+            assert_eq!(rx.stats().decrypt_failures, 0);
+            assert!(run(&mut rx, &packets[8..]).is_empty(), "late repeats");
+        }
+    }
+}
+
+#[test]
 fn recovers_two_lost_packets_per_block() {
     let packets = stream(200, 60);
     let mut rx = AudioReceiver::new(config());

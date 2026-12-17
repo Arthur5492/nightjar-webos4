@@ -185,47 +185,93 @@ impl Tunnel {
     pub(super) fn forward_media(&self, channel: u8, end: Arc<MediaEnd>) {
         #[cfg(windows)]
         node::raise_thread_priority();
-        // Reserve leading header space and trailing AEAD tag space so each media datagram
-        // is received, sealed, and sent directly from one buffer without an extra copy.
-        let mut buffer = vec![0u8; node::UDP_BUFFER_SIZE + wire::OVERHEAD];
+        // Reserve leading header space and trailing AEAD tag space in each slot so each media
+        // datagram is received, sealed in place and sent directly from one buffer without an
+        // extra copy. Slots are bounded so a media burst never stalls STUN/DHT or the path.
+        let slot_size = node::UDP_BUFFER_SIZE + wire::OVERHEAD;
+        let payload_start = wire::HEADER_BYTES;
+        let payload_end = payload_start + node::UDP_BUFFER_SIZE;
+        let mut slots: Vec<Vec<u8>> = (0..crate::udp::MEDIA_SEND_BATCH)
+            .map(|_| vec![0u8; slot_size])
+            .collect();
+        let mut lengths = [0usize; crate::udp::MEDIA_SEND_BATCH];
         let mut last_client: Option<SocketAddr> = None;
         let mut consecutive_errors: u32 = 0;
         while !self.is_closed() {
-            let (length, from) = match end.socket.recv_from(
-                &mut buffer[wire::HEADER_BYTES..wire::HEADER_BYTES + node::UDP_BUFFER_SIZE],
-            ) {
-                Ok(received) => {
+            match crate::udp::wait_readable(&end.socket, Duration::from_millis(250)) {
+                Ok(false) => {
                     consecutive_errors = 0;
-                    received
+                    continue;
                 }
+                Ok(true) => {}
                 Err(error) => {
+                    if self.is_closed() {
+                        break;
+                    }
                     if let Some(delay) = node::recv_error_backoff(&error, &mut consecutive_errors) {
                         thread::sleep(delay);
                     }
                     continue;
                 }
-            };
+            }
             if self.is_closed() {
                 break;
             }
-            if let Bridge::Device { .. } = self.shared.bridge {
-                // Replies go back to wherever the client last sent from.
-                if last_client != Some(from) {
-                    last_client = Some(from);
-                    end.client.store(Some(from));
-                }
-                let now = self.shared.node.now();
-                if self.shared.last_used.load(Ordering::Relaxed) < now {
-                    self.shared.last_used.fetch_max(now, Ordering::Relaxed);
+            let mut count = 0usize;
+            while count < crate::udp::MEDIA_SEND_BATCH {
+                let slot = &mut slots[count];
+                match end.socket.recv_from(&mut slot[payload_start..payload_end]) {
+                    Ok((length, from)) => {
+                        consecutive_errors = 0;
+                        lengths[count] = length;
+                        count += 1;
+                        if matches!(&self.shared.bridge, Bridge::Device { .. }) {
+                            // Replies go back to wherever the client last sent from.
+                            if last_client != Some(from) {
+                                last_client = Some(from);
+                                end.client.store(Some(from));
+                            }
+                            let now = self.shared.node.now();
+                            if self.shared.last_used.load(Ordering::Relaxed) < now {
+                                self.shared.last_used.fetch_max(now, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        // Queue drained: no spin and no error backoff for WouldBlock.
+                        consecutive_errors = 0;
+                        break;
+                    }
+                    Err(error) => {
+                        if let Some(delay) =
+                            node::recv_error_backoff(&error, &mut consecutive_errors)
+                        {
+                            thread::sleep(delay);
+                        }
+                        break;
+                    }
                 }
             }
-            if let Some(peer) = self.shared.connected.load() {
-                let total = self
-                    .shared
-                    .sealer
-                    .seal_media_in_place(channel, &mut buffer, length);
-                self.shared.node.send(peer, &buffer[..total]);
+            if count == 0 || self.is_closed() {
+                continue;
             }
+            let Some(peer) = self.shared.connected.load() else {
+                continue;
+            };
+            for slot_index in 0..count {
+                let total = self.shared.sealer.seal_media_in_place(
+                    channel,
+                    &mut slots[slot_index],
+                    lengths[slot_index],
+                );
+                lengths[slot_index] = total;
+            }
+            let mut datagrams: [&[u8]; crate::udp::MEDIA_SEND_BATCH] =
+                [&[]; crate::udp::MEDIA_SEND_BATCH];
+            for slot_index in 0..count {
+                datagrams[slot_index] = &slots[slot_index][..lengths[slot_index]];
+            }
+            self.shared.node.send_batch(peer, &datagrams[..count]);
         }
     }
 
@@ -234,8 +280,13 @@ impl Tunnel {
         let Some(slot) = self.shared.media.get(channel as usize) else {
             return;
         };
-        let guard = slot.read().unwrap();
-        let Some(end) = guard.as_ref() else {
+        // Clone the socket handle out and release the lock before the send syscall: a stalled
+        // local send must never block close() or another media path.
+        let end = {
+            let guard = slot.read().unwrap();
+            guard.as_ref().map(Arc::clone)
+        };
+        let Some(end) = end else {
             return;
         };
         let to = match &self.shared.bridge {
@@ -244,8 +295,13 @@ impl Tunnel {
                 media_port(ports, channel).map(|port| SocketAddr::new(*service, port))
             }
         };
-        if let Some(to) = to {
-            let _ = end.socket.send_to(payload, to);
+        if let Some(to) = to
+            && let Err(error) = end.socket.send_to(payload, to)
+            && crate::udp::is_congestion_send_error(&error)
+        {
+            self.shared
+                .local_congestion_drops
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 

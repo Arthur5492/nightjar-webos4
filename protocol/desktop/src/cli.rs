@@ -32,15 +32,15 @@ use crate::config::{AudioChannels, CodecPreference, DecoderPreference, FramePaci
 mod launch;
 pub use launch::{find_host, CliLaunch, HostEntry, Seen, Step};
 mod wake_relay;
-#[cfg(not(target_os = "ios"))]
-pub use wake_relay::run as run_wake_relay;
-pub use wake_relay::WakeRelay;
 #[cfg(test)]
 use launch::{find_app, AppsSeen, HostSeen, LAUNCH_LIMIT, START_LIMIT};
 #[cfg(test)]
 use nightjar_core::http::AppControl;
 #[cfg(test)]
 use std::time::{Duration, Instant};
+pub use wake_relay::WakeRelay;
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+pub use wake_relay::run as run_wake_relay;
 
 pub const USAGE: &str = "usage: nightjar [--kms | --no-kms] [--disable-ui-gamepad] [--version | --host <name|uuid> [--app <name|uuid>] [--quit-on-exit] [stream options] | [stream options] stream <host> <app> | list <host> [--verbose] | wake-relay [--name <name>] [--enroll] | wake-relay --leave | <pairing link>]
 stream options, as moonlight-qt's: --resolution <W>x<H>, --720, --1080, --1440, --4K, --fps <n>, --bitrate <Kbps>,

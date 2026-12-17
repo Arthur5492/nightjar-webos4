@@ -8,6 +8,8 @@ use crate::ui::store_badges::{self, StoreKind};
 const HEIGHT: f32 = 144.0;
 const ACTION: f32 = 48.0;
 const INSET: f32 = 12.0;
+/// The widest a card gets on a wide window.
+pub(super) const WIDEST: f32 = 500.0;
 
 pub(super) struct RecentCard<'a> {
     pub key: String,
@@ -19,11 +21,11 @@ pub(super) struct RecentCard<'a> {
 }
 
 /// Fit three at 960 px. Balance two rows when a fourth column would leave one game alone.
-pub(super) fn card_width(width: f32, count: usize) -> f32 {
+pub(super) fn card_width(width: f32, count: usize, widest: f32) -> f32 {
     let fit = ((width + CARD_GAP) / (280.0 + CARD_GAP)).floor().max(1.0) as usize;
     let rows = count.div_ceil(fit);
     let columns = count.div_ceil(rows) as f32;
-    ((width + CARD_GAP) / columns - CARD_GAP).floor().min(500.0)
+    ((width + CARD_GAP) / columns - CARD_GAP).floor().min(widest)
 }
 
 impl Launcher {

@@ -117,6 +117,7 @@ pub(in crate::ui) fn value_text_for(key: &str, s: &Settings, display: &Display, 
         "capture_system_keys" | "system_keys_fullscreen_only" => tr(system_keys_name(SystemKeys::from_saved(s.capture_system_keys, s.system_keys_fullscreen_only))).to_owned(),
         "client_roaming" | "roaming_metered" => tr(roaming_name(Roaming::from_saved(s.client_roaming, s.roaming_metered))).to_owned(),
         "prefer_yuv444" => sharp_color_name(sharp_color(s)).to_owned(),
+        "vrr" | "vrr_tear_free" => vrr_choice_name(vrr_choice(s)).to_owned(),
         "align_video_top" => video_position_name(s.align_video_top).to_owned(),
         "width" | "height" | "native_scale" if s.width == 0 || s.height == 0 => {
             let scale = crate::stream_types::normalize_native_scale(s.native_scale);
@@ -195,6 +196,7 @@ pub(in crate::ui) fn value_text_for(key: &str, s: &Settings, display: &Display, 
         "reduce_motion" => reduce_motion_name(s.reduce_motion).to_owned(),
         "theme" => tr(s.theme.label()).to_owned(),
         "home_card_size" => tr(s.home_card_size.label()).to_owned(),
+        "duo_rail_right" => if s.duo_rail_right { tr("Right") } else { tr("Left") }.to_owned(),
         "mobile_bitrate_kbps" => mobile_bitrate_name(s.mobile_bitrate_kbps),
         "stream_orientation" => tr(super::ios::orientation_name(s.stream_orientation)).to_owned(),
         "touch_mode" => tr(super::ios::touch_mode_name(s.touch_mode)).to_owned(),
@@ -240,14 +242,14 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     // Video
     ("width", "list_resolution"), ("fps", "list_fps"), ("bitrate_kbps", "seekbar_bitrate_kbps"),
     ("lower_bitrate", "lower_bitrate"), ("mobile_bitrate", "list_mobile_bitrate_kbps"), ("codec", "video_format"),
-    ("hdr", "checkbox_enable_hdr"), ("hdr_format", "list_hdr_format"), ("hdr_calibration", "hdr_calibration"), ("prefer_yuv444", "sharp_color"), ("sdr_10bit", "checkbox_enable_sdr_10bit"),
+    ("hdr", "checkbox_enable_hdr"), ("hdr_format", "list_hdr_format"), ("hdr_calibration", "hdr_calibration"), ("color_lut", "color_lut"), ("prefer_yuv444", "sharp_color"), ("sdr_10bit", "checkbox_enable_sdr_10bit"),
     ("frame_warp", "checkbox_frame_warp"),
     ("rtx_hdr", "list_rtx_hdr"), ("rtx_video", "list_rtx_video"),
     ("adaptive_quality", "adaptive_quality_mode"), ("quality_min_short_edge", "adaptive_quality_min_resolution"),
     ("quality_min_fps", "adaptive_quality_min_fps"),
     // Display & image
     ("video_scaling", "video_scaling"), ("vrr", "checkbox_vrr"),
-    ("frame_pacing", "frame_pacing"), ("fractional_vsync", "checkbox_fractional_vsync"), ("upscaling", "upscaling_mode"),
+    ("frame_pacing", "frame_pacing"), ("fractional_vsync", "checkbox_fractional_vsync"), ("phase_lock", "checkbox_phase_lock"), ("upscaling", "upscaling_mode"),
     ("upscale_sharpness", "upscaling_sharpness"),
     ("align_video_top", "video_alignment"),
     ("virtual_display_scale", "seekbar_virtual_display_scale"), ("virtual_display_dpi", "list_virtual_display_dpi"),
@@ -287,7 +289,7 @@ pub(in crate::ui) const ANDROID_KEYS: &[(&str, &str)] = &[
     // App
     ("theme", "theme"), ("language", "list_languages"), ("open_on_start", "list_open_on_start"),
     ("quick_resume", "checkbox_quick_resume"), ("ui_sounds", "checkbox_ui_sounds"), ("pin_lock", "pin_lock"), ("help", "help"), ("report_problem", "report_problem"), ("check_updates_now", "check_updates_now"),
-    ("check_updates", "checkbox_check_updates"), ("home_card_size", "checkbox_small_icon_mode"),
+    ("check_updates", "checkbox_check_updates"), ("home_card_size", "checkbox_small_icon_mode"), ("home_artwork", "checkbox_home_artwork"),
     ("show_debug_settings", "checkbox_show_debug_settings"), ("about_app", "about_app"),
     ("reset_all", "reset_all"),
     ("ui_zoom", "list_ui_scale"), ("high_contrast", "checkbox_high_contrast"), ("reduce_motion", "list_reduce_motion"),
@@ -306,7 +308,7 @@ pub(in crate::ui) const DESKTOP_MAIN: [&str; 4] = ["window_mode", "restart_night
 
 /// The action rows: they open a page or run a test and store nothing, so no setting key names them.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(in crate::ui) const ACTION_ROWS: [&str; 25] = ["mobile_bitrate", "hdr_calibration", "restart_nightjar", "controller_buttons", "controller_test", "keyboard_shortcuts", "stream_hotkeys",
+pub(in crate::ui) const ACTION_ROWS: [&str; 26] = ["mobile_bitrate", "hdr_calibration", "color_lut", "restart_nightjar", "controller_buttons", "controller_test", "keyboard_shortcuts", "stream_hotkeys",
     "connection_test", "pin_lock", "help", "report_problem", "check_updates_now", "sign_in", "about_app", "logs", "reset_all", "pyrowave_pace",
     "latency_benchmark", "export_latency_csv", "steamgriddb_key", "igdb_client_id", "igdb_client_secret",
     "simple_console", "simple_screen", "simple_back"];
@@ -503,7 +505,9 @@ impl Rows<'_> {
             return false;
         }
         let at = section_index(self.section);
-        let folded = !main_row(id);
+        // An Apple TV lists every row: a fold is one more stop for the remote (as its section list
+        // has none).
+        let folded = !main_row(id) && !cfg!(target_os = "tvos");
         // A section without main rows here (Advanced on most computers) lists its rows straight away.
         let behind = folded && self.mains > 0;
         if folded { self.folded += 1 } else { self.mains += 1 }

@@ -20,6 +20,12 @@ const HOVER_RISE: f32 = 2.0;
 const TITLE_GAP: f32 = 18.0;
 /// Art on a PC's screen sits a little below its middle, where a cover's picture is.
 const FACE_ART_Y: f32 = 0.58;
+/// iPhone Duo: the middle of the picture in the PC's own covers (Desktop, Steam), from their top,
+/// and how much smaller they are than art that fills the screen's width.
+const APP_ART_Y: f32 = 0.41;
+const APP_ART_SCALE: f32 = 0.82;
+/// What is left out at each side of such a cover: at its very edge the far side is mixed in.
+const APP_ART_SIDE: f32 = 0.015;
 /// An asleep PC's dark screen, what the stage shows through it.
 const FACE_OFF: Color32 = Color32::from_rgba_premultiplied(26, 27, 31, 56);
 const MORE_DOTS_R: f32 = 1.9;
@@ -149,6 +155,37 @@ pub(super) fn face_uv(art: Vec2, face: Vec2) -> Rect {
     uv.translate(vec2(0.0, spare * FACE_ART_Y - uv.top()))
 }
 
+/// iPhone Duo: a cover the PC made itself ([`is_plain_cover`]), smaller and with its picture in the
+/// middle, so [`face_uv`] does not cut its top off. These covers are a plain ground around an icon
+/// and a name: the ground at the cover's sides goes on to the screen's. The parts of the screen
+/// `face`, each with the part of the art it shows, the cover itself last.
+fn app_face(art: Vec2, face: Rect) -> [(Rect, Rect); 3] {
+    let whole = cover_uv(art, vec2(APP_ART_SCALE * face.width(), face.height()));
+    let mut uv = Rect::from_center_size(whole.center(), whole.size() * (1.0 - 2.0 * APP_ART_SIDE));
+    let top = (APP_ART_Y - uv.height() / 2.0).clamp(0.0, 1.0 - uv.height());
+    uv = uv.translate(vec2(0.0, top - uv.top()));
+    let middle = Rect::from_center_size(face.center(), vec2(APP_ART_SCALE * face.width(), face.height()));
+    let x = face.center().x;
+    let edge = |u: f32| Rect::from_min_max(pos2(u, uv.top()), pos2(u, uv.bottom()));
+    [
+        (Rect::from_min_max(face.min, pos2(x, face.bottom())), edge(uv.left())),
+        (Rect::from_min_max(pos2(x, face.top()), face.max), edge(uv.right())),
+        (middle, uv),
+    ]
+}
+
+/// Whether the upright cover of size `art` is one the PC made itself, an icon over a name: that of
+/// an app no store sells, such as Desktop, or the one a Steam game without art gets. That one is
+/// 3:4, Steam's own are 2:3.
+fn is_plain_cover(host: &Host, app: i32, art: Vec2) -> bool {
+    let game = host.library().and_then(|l| l.games.iter().find(|g| g.app_id as i32 == app));
+    art.y > art.x
+        && game.is_some_and(|g| match &g.store {
+            None => true,
+            Some(store) => store.source.eq_ignore_ascii_case("steam") && (art.x / art.y - 0.75).abs() < 0.01,
+        })
+}
+
 /// Keeps a point inside a rounded rect: the nearest point of it, for a point outside.
 fn into_rounded(rect: Rect, r: f32, p: Pos2) -> Pos2 {
     let inner = rect.shrink(r);
@@ -261,15 +298,15 @@ fn monitor(
         };
         let reveal = ctx.animate_bool_with_time(reveal_id, true, seconds);
         let tint = Color32::WHITE.gamma_multiply(reveal);
-        glass::image(
-            out,
-            ctx,
-            face,
-            r,
-            texture.id(),
-            face_uv(texture.size_vec2(), face.size()),
-            tint,
-        );
+        let size = texture.size_vec2();
+        if safe_area::duo(ctx).is_some() && game.is_some_and(|app| is_plain_cover(host, app, size)) {
+            let [left, right, middle] = app_face(size, face);
+            for ((part, uv), r) in [(left, r), (right, r), (middle, 0.0)] {
+                glass::image(out, ctx, part, r, texture.id(), uv, tint);
+            }
+        } else {
+            glass::image(out, ctx, face, r, texture.id(), face_uv(size, face.size()), tint);
+        }
     } else {
         ctx.animate_bool_with_time(reveal_id, false, 0.0);
     }
@@ -568,15 +605,22 @@ impl Launcher {
             );
         });
         ui.add_space(TITLE_GAP - ui.spacing().item_spacing.y);
-        let (columns, width) = card_grid(ui.available_width(), CARD_GAP);
+        let (columns, width) = card_grid_on(ui, CARD_GAP);
         for (row, chunk) in view.hosts.list.chunks(columns).enumerate() {
             let (band, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), PC_CARD_H), Sense::hover());
+            // iPhone Duo held sideways: a card at each side of the fold, none across it.
+            let halves = (columns == 2)
+                .then(|| super::safe_area::duo_columns(ui.ctx(), band.left(), band.right()))
+                .flatten();
             for (i, host) in chunk.iter().enumerate() {
-                let slot = Rect::from_min_size(
-                    band.min + vec2(i as f32 * (width + CARD_GAP), 0.0),
-                    vec2(width, PC_CARD_H),
-                );
+                let slot = match halves {
+                    Some(halves) => Rect::from_x_y_ranges(halves[i], band.y_range()),
+                    None => Rect::from_min_size(
+                        band.min + vec2(i as f32 * (width + CARD_GAP), 0.0),
+                        vec2(width, PC_CARD_H),
+                    ),
+                };
                 self.pc_card(ui, view, host, slot, row == 0 && i == 0, commands);
             }
             ui.add_space(CARD_GAP - ui.spacing().item_spacing.y);
@@ -834,6 +878,26 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// iPhone Duo: Desktop's and Steam's covers, as the PC makes them (600 x 800), show whole icons
+    /// and names with room above and below, and the cover covers the side parts' round inner corners.
+    #[test]
+    fn an_apps_cover_shows_its_whole_picture_in_the_middle_of_the_screen() {
+        let face = Rect::from_min_size(pos2(10.0, 20.0), vec2(132.0, 82.0));
+        let [left, right, (middle, uv)] = app_face(vec2(600.0, 800.0), face);
+        for (top, bottom) in [(0.209, 0.623), (0.182, 0.623)] {
+            let at = |v: f32| (v - uv.top()) / uv.height();
+            assert!(at(top) > 0.08 && at(bottom) < 0.92, "{uv:?}");
+            assert!((at(top) + at(bottom) - 1.0).abs() < 0.06, "in the middle: {uv:?}");
+        }
+        assert!((uv.width() * 600.0 / (uv.height() * 800.0) - middle.width() / middle.height()).abs() < 1e-3, "not stretched");
+        assert_eq!((left.0.left(), right.0.right()), (face.left(), face.right()));
+        assert!(left.0.right() == right.0.left() && middle.contains(left.0.right_top()));
+        assert!(middle.left() - face.left() > (0.075 * face.width()).max(5.0), "clear of the round corners");
+        for (_, uv) in [left, right] {
+            assert!(uv.left() > 0.0 && uv.right() < 1.0 && uv.top() >= 0.0 && uv.bottom() <= 1.0);
+        }
+    }
 
     #[test]
     fn a_screen_shows_art_a_little_below_its_middle_and_never_outside_it() {

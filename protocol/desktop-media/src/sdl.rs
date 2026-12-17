@@ -77,6 +77,11 @@ pub fn system_light() -> bool {
 
 /// Opens `url` in the default browser.
 pub fn open_url(url: &str) -> Result<(), String> {
+    // tvOS takes the call and does nothing: there is no browser to give a web page to. Failing here
+    // makes every link show its address instead, to open on another device.
+    if cfg!(target_os = "tvos") {
+        return Err(crate::strings::tr("This Apple TV has no web browser.").to_owned());
+    }
     let url = std::ffi::CString::new(url).map_err(|e| e.to_string())?;
     // SAFETY: a NUL-terminated string that outlives the call.
     if unsafe { SDL_OpenURL(url.as_ptr()) } {
@@ -90,7 +95,9 @@ pub fn open_url(url: &str) -> Result<(), String> {
 /// Drivers without a desktop session (`kmsdrm`, `offscreen`, `dummy`) keep text only in SDL's
 /// in-process fallback clipboard, where `SDL_SetClipboardText` still returns `true`.
 fn driver_has_system_clipboard(driver: Option<&str>) -> bool {
-    !matches!(driver, None | Some("" | "kmsdrm" | "offscreen" | "dummy"))
+    // tvOS has no pasteboard: its UIKit driver keeps text in SDL's own fallback too.
+    !cfg!(target_os = "tvos")
+        && !matches!(driver, None | Some("" | "kmsdrm" | "offscreen" | "dummy"))
 }
 
 /// Puts `text` on the system clipboard, and says whether it got there: a tty session (KMSDRM)
@@ -167,6 +174,30 @@ pub fn choose_csv_file(window: *mut SDL_Window) -> FileChoice {
     // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
     unsafe {
         SDL_ShowSaveFileDialog(Some(chosen), request.cast(), window, &(*request).filter, 1, c"nightjar-latency.csv".as_ptr());
+    }
+    receiver
+}
+
+/// Opens a system file picker filtered to Adobe `.cube` 3D LUT files (`pattern = "cube"`,
+/// matching SDL's extension-only filter syntax without wildcards).
+pub fn choose_cube_file(window: *mut SDL_Window) -> FileChoice {
+    struct Request {
+        sender: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>, String>>,
+        filter: SDL_DialogFileFilter,
+    }
+    unsafe extern "C" fn chosen(userdata: *mut std::ffi::c_void, files: *const *const c_char, _: i32) {
+        // SDL calls once; the request keeps the filter alive until this callback.
+        let request = unsafe { Box::from_raw(userdata.cast::<Request>()) };
+        let _ = request.sender.send(unsafe { chosen_path(files) });
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let request = Box::into_raw(Box::new(Request {
+        sender,
+        filter: SDL_DialogFileFilter { name: c"3D LUT files".as_ptr(), pattern: c"cube".as_ptr() },
+    }));
+    // SAFETY: invoked on the UI thread; SDL owns the callback's lifetime.
+    unsafe {
+        SDL_ShowOpenFileDialog(Some(chosen), request.cast(), window, &(*request).filter, 1, std::ptr::null(), false);
     }
     receiver
 }
@@ -283,6 +314,88 @@ impl FullscreenModeCandidate {
     }
 }
 
+/// Returns whether `candidate` `(w, h, pixel_density)` is eligible for an exclusive
+/// `SDL_SetWindowFullscreenMode` switch on `current`.
+///
+/// On macOS, `SDL_cocoamodes.m` merges duplicate HiDPI `CGDisplayModeRef`s from
+/// `kCGDisplayShowDuplicateLowResolutionModes` without preserving `IOFlags`, display mode IDs,
+/// HDR, or third-party virtual-scaling metadata, and applies the first duplicate via
+/// `CGDisplaySetDisplayMode`. Switching modes on a scaled/HiDPI macOS display (or switching
+/// between unscaled and HiDPI) can misposition the Cocoa window, drop HDR/scaling state, or
+/// trigger a DisplayPort/DCP link retrain that destabilizes WindowServer (nightjar#355).
+/// Keep borderless fullscreen on scaled macOS displays (`pixel_density > 1.0`) and allow
+/// exclusive mode switches only between unscaled `1.0x` modes.
+fn compatible_fullscreen_geometry(
+    macos: bool,
+    current: Option<(i32, i32, f32)>,
+    candidate: (i32, i32, f32),
+) -> bool {
+    if !macos {
+        return true;
+    }
+    if candidate.2.is_finite() && candidate.2 > 1.0 {
+        return false;
+    }
+    let Some((_, _, scale)) = current else { return true };
+    !scale.is_finite() || scale <= 1.0
+}
+
+/// Returns whether applying `chosen` via `SDL_SetWindowFullscreenMode` actually changes the
+/// active display mode, rather than being a redundant switch that should stay borderless.
+///
+/// Non-macOS platforms always apply `chosen` (on Windows, exclusive fullscreen also changes DWM
+/// composition bypass and presentation timing even when the mode matches the desktop).
+/// On macOS, SDL3's `SDL_SetDisplayModeForDisplay` skips `Cocoa_SetDisplayMode` only on pointer
+/// equality (`mode == display->current_mode`), which is always false between
+/// `SDL_GetFullscreenDisplayModes` entries and `&display->desktop_mode`. Passing an already-active
+/// mode still runs `CGDisplayFade` and `CGDisplaySetDisplayMode` on stream start and exit.
+fn needs_display_mode_switch(
+    macos: bool,
+    current: Option<FullscreenModeCandidate>,
+    chosen: FullscreenModeCandidate,
+) -> bool {
+    if !macos {
+        return true;
+    }
+    if chosen.pixel_density.is_finite() && chosen.pixel_density > 1.0 {
+        return false;
+    }
+    let Some(cur) = current else {
+        return true;
+    };
+    if cur.pixel_density.is_finite() && cur.pixel_density > 1.0 {
+        return false;
+    }
+    let same_size = cur.w == chosen.w && cur.h == chosen.h;
+    let same_density = if cur.pixel_density.is_finite() && chosen.pixel_density.is_finite() {
+        (cur.pixel_density - chosen.pixel_density).abs() <= 1e-3
+    } else {
+        true
+    };
+    let same_refresh = (cur.refresh_rate.is_finite()
+        && chosen.refresh_rate.is_finite()
+        && (cur.refresh_rate - chosen.refresh_rate).abs() <= 0.5)
+        || (cur.refresh_rate <= 0.0 && chosen.refresh_rate <= 0.0);
+    !(same_size && same_density && same_refresh)
+}
+
+/// Returns whether a fullscreen window's logical position and size cover `display_bounds`
+/// `(x, y, w, h)` within 1 logical point for fractional-scale rounding.
+fn fullscreen_covers_display(
+    win_pos: (i32, i32),
+    win_size: (i32, i32),
+    display_bounds: (i32, i32, i32, i32),
+) -> bool {
+    let (dx, dy, dw, dh) = display_bounds;
+    if dw <= 0 || dh <= 0 || win_size.0 <= 0 || win_size.1 <= 0 {
+        return false;
+    }
+    (win_pos.0 - dx).abs() <= 1
+        && (win_pos.1 - dy).abs() <= 1
+        && (win_size.0 - dw).abs() <= 1
+        && (win_size.1 - dh).abs() <= 1
+}
+
 /// Selects the best exclusive fullscreen mode index for a stream of physical pixel size
 /// `(target_w_px, target_h_px)` at `target_refresh_hz`.
 ///
@@ -347,6 +460,28 @@ pub fn pick_exclusive_fullscreen_mode(
         .map(|(_, idx)| idx)
 }
 
+unsafe fn window_covers_display(window: *mut SDL_Window) -> Option<bool> {
+    // SAFETY: caller guarantees `window` is live on the main thread.
+    unsafe {
+        let id = SDL_GetDisplayForWindow(window);
+        if id.0 == 0 {
+            return None;
+        }
+        let mut bounds: SDL_Rect = std::mem::zeroed();
+        if !SDL_GetDisplayBounds(id, &mut bounds) {
+            return None;
+        }
+        let (mut wx, mut wy, mut ww, mut wh) = (0, 0, 0, 0);
+        if !SDL_GetWindowPosition(window, &mut wx, &mut wy)
+            || !SDL_GetWindowSize(window, &mut ww, &mut wh)
+        {
+            return None;
+        }
+        let display = (bounds.x, bounds.y, bounds.w, bounds.h);
+        Some(fullscreen_covers_display((wx, wy), (ww, wh), display))
+    }
+}
+
 fn sdl_error_text() -> String {
     // SAFETY: SDL_GetError returns a valid static/thread-local C string.
     unsafe {
@@ -360,7 +495,8 @@ fn sdl_error_text() -> String {
 }
 
 /// Applies exclusive fullscreen with density-aware mode selection, falling back to borderless
-/// fullscreen if no suitable mode exists or if `SDL_SetWindowFullscreenMode` fails.
+/// fullscreen when no compatible mode exists, the active macOS mode is scaled or already matches,
+/// or the transition fails to cover the display.
 ///
 /// # Safety
 /// Must be called on the main thread with a live `window`.
@@ -373,58 +509,75 @@ pub unsafe fn enter_exclusive_fullscreen(
     // SAFETY: caller guarantees `window` is live on the main thread.
     unsafe {
         let id = SDL_GetDisplayForWindow(window);
-        let preferred_density = SDL_GetCurrentDisplayMode(id)
-            .as_ref()
-            .map(|m| m.pixel_density);
-        let mut count = 0;
-        let list = SDL_GetFullscreenDisplayModes(id, &mut count);
+        let current = SDL_GetCurrentDisplayMode(id).as_ref().map(|m| FullscreenModeCandidate {
+            w: m.w,
+            h: m.h,
+            pixel_density: m.pixel_density,
+            refresh_rate: m.refresh_rate,
+        });
+        let current_geom = current.map(|m| (m.w, m.h, m.pixel_density));
+        let preferred_density = current.map(|m| m.pixel_density);
+        let skip_macos_scaled = cfg!(target_os = "macos")
+            && current.is_some_and(|m| m.pixel_density.is_finite() && m.pixel_density > 1.0);
         let mut applied_exclusive = false;
-        if !list.is_null() && count > 0 {
-            let mut mode_ptrs: Vec<*const SDL_DisplayMode> = Vec::with_capacity(count as usize);
-            let mut candidates: Vec<FullscreenModeCandidate> = Vec::with_capacity(count as usize);
-            for i in 0..count as usize {
-                let ptr = *list.add(i);
-                if let Some(m) = ptr.as_ref() {
-                    mode_ptrs.push(ptr);
-                    candidates.push(FullscreenModeCandidate {
-                        w: m.w,
-                        h: m.h,
-                        pixel_density: m.pixel_density,
-                        refresh_rate: m.refresh_rate,
-                    });
+        if !skip_macos_scaled {
+            let mut count = 0;
+            let list = SDL_GetFullscreenDisplayModes(id, &mut count);
+            if !list.is_null() && count > 0 {
+                let mut mode_ptrs: Vec<*const SDL_DisplayMode> = Vec::with_capacity(count as usize);
+                let mut candidates: Vec<FullscreenModeCandidate> = Vec::with_capacity(count as usize);
+                for i in 0..count as usize {
+                    let ptr = *list.add(i);
+                    if let Some(m) = ptr.as_ref() {
+                        if !compatible_fullscreen_geometry(
+                            cfg!(target_os = "macos"),
+                            current_geom,
+                            (m.w, m.h, m.pixel_density),
+                        ) {
+                            continue;
+                        }
+                        mode_ptrs.push(ptr);
+                        candidates.push(FullscreenModeCandidate {
+                            w: m.w,
+                            h: m.h,
+                            pixel_density: m.pixel_density,
+                            refresh_rate: m.refresh_rate,
+                        });
+                    }
                 }
-            }
-            if let Some(idx) = pick_exclusive_fullscreen_mode(
-                &candidates,
-                target_w_px,
-                target_h_px,
-                target_refresh_hz,
-                preferred_density,
-            ) {
-                let chosen_ptr = mode_ptrs[idx];
-                let chosen = &candidates[idx];
-                if SDL_SetWindowFullscreenMode(window, chosen_ptr) {
-                    applied_exclusive = true;
-                } else {
-                    eprintln!(
-                        "nightjar: SDL_SetWindowFullscreenMode({}x{}@{:.2}x {:.2}Hz) failed: {}; falling back to borderless",
-                        chosen.w,
-                        chosen.h,
-                        chosen.pixel_density,
-                        chosen.refresh_rate,
-                        sdl_error_text()
-                    );
+                if let Some(idx) = pick_exclusive_fullscreen_mode(
+                    &candidates,
+                    target_w_px,
+                    target_h_px,
+                    target_refresh_hz,
+                    preferred_density,
+                ) {
+                    let chosen_ptr = mode_ptrs[idx];
+                    let chosen = candidates[idx];
+                    if needs_display_mode_switch(cfg!(target_os = "macos"), current, chosen) {
+                        if SDL_SetWindowFullscreenMode(window, chosen_ptr) {
+                            applied_exclusive = true;
+                        } else {
+                            eprintln!(
+                                "nightjar: SDL_SetWindowFullscreenMode({}x{}@{:.2}x {:.2}Hz) failed: {}; falling back to borderless",
+                                chosen.w,
+                                chosen.h,
+                                chosen.pixel_density,
+                                chosen.refresh_rate,
+                                sdl_error_text()
+                            );
+                        }
+                    }
                 }
+                SDL_free(list.cast());
+            } else if !list.is_null() {
+                SDL_free(list.cast());
             }
-            SDL_free(list.cast());
-        } else if !list.is_null() {
-            SDL_free(list.cast());
         }
-        if !applied_exclusive && !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
-            eprintln!(
-                "nightjar: SDL_SetWindowFullscreenMode(borderless) failed: {}",
-                sdl_error_text()
-            );
+        if !applied_exclusive {
+            set_window_fullscreen(window, true);
+            sync_window(window);
+            return;
         }
         let entered = SDL_SetWindowFullscreen(window, true);
         if !entered {
@@ -441,8 +594,10 @@ pub unsafe fn enter_exclusive_fullscreen(
             );
         }
         let is_fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
-        if applied_exclusive && (!entered || !synced || !is_fullscreen) {
-            eprintln!("nightjar: exclusive fullscreen did not stick; retrying borderless fullscreen");
+        // A Wayland compositor need not expose the window's screen position.
+        let misplaced = cfg!(target_os = "macos") && window_covers_display(window) == Some(false);
+        if !entered || !synced || !is_fullscreen || misplaced {
+            eprintln!("nightjar: exclusive fullscreen did not cover the display; retrying borderless fullscreen");
             if !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
                 eprintln!(
                     "nightjar: SDL_SetWindowFullscreenMode(borderless) failed: {}",
@@ -465,14 +620,25 @@ pub unsafe fn enter_exclusive_fullscreen(
 }
 
 /// Applies borderless fullscreen (or exits fullscreen when `fullscreen` is false) and logs any
-/// SDL transition failure instead of ignoring return values.
+/// SDL transition failure instead of ignoring return values. Skips redundant SDL fullscreen
+/// transitions when the window already matches the requested borderless/windowed state and covers
+/// the current display.
 ///
 /// # Safety
 /// Must be called on the main thread with a live `window`.
 pub unsafe fn set_window_fullscreen(window: *mut SDL_Window, fullscreen: bool) {
     // SAFETY: caller guarantees `window` is live on the main thread.
     unsafe {
-        if !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
+        let is_fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+        let has_exclusive_mode = !SDL_GetWindowFullscreenMode(window).is_null();
+        if fullscreen && is_fullscreen && !has_exclusive_mode {
+            if window_covers_display(window) != Some(false) {
+                return;
+            }
+        } else if !fullscreen && !is_fullscreen && !has_exclusive_mode {
+            return;
+        }
+        if has_exclusive_mode && !SDL_SetWindowFullscreenMode(window, std::ptr::null()) {
             eprintln!(
                 "nightjar: SDL_SetWindowFullscreenMode(null) failed: {}",
                 sdl_error_text()

@@ -312,43 +312,46 @@ fn the_even_cadence_says_why_where_it_holds_nothing() {
     f.l.tearing_supported = true;
     open_folds(&mut f);
     in_section(&mut f, "Display & image");
-    assert!(shows(&f, "V-Sync") && shows(&f, "Fractional V-Sync"), "{:?}", f.drawn);
+    assert!(shows(&f, "V-Sync") && shows(&f, "Fractional V-Sync") && shows(&f, "Display phase lock"), "{:?}", f.drawn);
     let keys = setting_keys(&f);
     let vsync_pos = keys.iter().position(|k| *k == "vsync").expect("vsync row");
     assert_eq!(keys.get(vsync_pos + 1), Some(&"fractional_vsync"), "Fractional V-Sync sits right next to V-Sync: {keys:?}");
+    assert_eq!(keys.get(vsync_pos + 2), Some(&"phase_lock"), "Display phase lock sits right next to V-Sync and Fractional V-Sync: {keys:?}");
     let desktop_note = !fractional_vsync_applies(&video_driver());
     assert_eq!(shows(&f, "Not used: this desktop doesn’t report when pictures are shown"), desktop_note, "{:?}", f.drawn);
     f.l.settings.vrr = true;
     f.settle();
-    assert!(shows(&f, "V-Sync") && shows(&f, "Fractional V-Sync") && shows(&f, "Not used with Variable refresh rate"), "{:?}", f.drawn);
+    assert!(shows(&f, "V-Sync") && shows(&f, "Fractional V-Sync") && shows(&f, "Display phase lock") && shows(&f, "Not used with Variable refresh rate"), "{:?}", f.drawn);
     f.l.settings.vrr = false;
     f.l.settings.vsync = false;
     f.settle();
-    assert!(shows(&f, "V-Sync") && shows(&f, "Fractional V-Sync") && shows(&f, "Not used without V-Sync"), "V-Sync off marks Fractional V-Sync unused: {:?}", f.drawn);
+    assert!(shows(&f, "V-Sync") && shows(&f, "Fractional V-Sync") && shows(&f, "Display phase lock") && shows(&f, "Not used without V-Sync"), "V-Sync off marks Fractional V-Sync and Display phase lock unused: {:?}", f.drawn);
     assert!(!shows(&f, "Not used: this desktop doesn’t report when pictures are shown"), "V-Sync off: no desktop cadence note: {:?}", f.drawn);
 }
 
-/// V-Sync and Fractional V-Sync are independent user-overridable switches next to each other.
+/// V-Sync, Fractional V-Sync, and Display phase lock are independent user-overridable switches next to each other.
 /// Picking a refresh-paced Frame pacing turns V-Sync on as a default, and flipping V-Sync off
-/// afterwards overrides it cleanly without reverting or disabling either toggle.
+/// afterwards overrides it cleanly without reverting or disabling any toggle.
 #[test]
 fn vsync_and_fractional_vsync_are_independent_overridable_switches() {
-    let mut f = settings_read_with(Settings { vrr: false, vsync: false, fractional_vsync: false, frame_pacing: crate::config::FramePacing::Latency, ..Settings::default() });
+    let mut f = settings_read_with(Settings { vrr: false, vsync: false, fractional_vsync: false, phase_lock: false, frame_pacing: crate::config::FramePacing::Latency, ..Settings::default() });
     f.l.tearing_supported = true;
     open_folds(&mut f);
     in_section(&mut f, "Display & image");
     assert_eq!(value_text("vsync", &f.l.settings, &f.l.display, crate::glyphs::Style::Xbox), "Off");
     assert_eq!(value_text("fractional_vsync", &f.l.settings, &f.l.display, crate::glyphs::Style::Xbox), "Off");
+    assert_eq!(value_text("phase_lock", &f.l.settings, &f.l.display, crate::glyphs::Style::Xbox), "Off");
 
-    // Picking Balanced turns V-Sync on automatically while keeping the user's Fractional V-Sync.
+    // Picking Balanced turns V-Sync on automatically while keeping the user's Fractional V-Sync and Display phase lock.
     click_value(&mut f, "Frame pacing", "Lowest latency");
     click_last(&mut f, "Balanced");
     f.settle();
     assert_eq!(f.l.settings.frame_pacing, crate::config::FramePacing::Balanced);
     assert!(f.l.settings.vsync, "selecting Balanced turns V-Sync on as default");
     assert!(!f.l.settings.fractional_vsync, "Fractional V-Sync stays as user set it");
+    assert!(!f.l.settings.phase_lock, "Display phase lock stays as user set it");
 
-    // User can still toggle V-Sync off to override Balanced (and toggle Fractional V-Sync independently).
+    // User can still toggle V-Sync off to override Balanced (and toggle Fractional V-Sync / Display phase lock independently).
     let click_switch = |f: &mut Frames, label: &str| {
         let bounds = f.access.as_ref().expect("AccessKit is on").nodes.iter()
             .find(|(_, n)| n.label() == Some(label) && n.toggled().is_some())
@@ -360,9 +363,11 @@ fn vsync_and_fractional_vsync_are_independent_overridable_switches() {
     };
     click_switch(&mut f, "V-Sync");
     assert!(!f.l.settings.vsync, "user can override V-Sync off even with Balanced selected");
-    assert!(shows(&f, "Not used without V-Sync"), "note explains Frame pacing / Fractional V-Sync are unused: {:?}", f.drawn);
+    assert!(shows(&f, "Not used without V-Sync"), "note explains Frame pacing / Fractional V-Sync / Display phase lock are unused: {:?}", f.drawn);
     click_switch(&mut f, "Fractional V-Sync");
     assert!(f.l.settings.fractional_vsync, "user can toggle Fractional V-Sync independently");
+    click_switch(&mut f, "Display phase lock");
+    assert!(f.l.settings.phase_lock, "user can toggle Display phase lock independently");
 }
 
 /// The display's refresh has to be 2 to 4 times the frame rate, and Windows' Fullscreen without VRR

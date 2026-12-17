@@ -37,6 +37,10 @@ import java.io.OutputStream;
 import java.io.StringReader;
 import java.util.List;
 
+/**
+ * Creates and maintains Android TV home-screen preview channels, game programs, and resolved
+ * poster art URIs for paired hosts.
+ */
 public class TvChannelHelper {
 
     private static final int ASPECT_RATIO_MOVIE_POSTER = 5;

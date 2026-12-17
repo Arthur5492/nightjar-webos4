@@ -614,7 +614,8 @@ mod win {
 /// display runs VRR from DRM instead (`drm_vrr`): once the window has been fullscreen and focused
 /// for a second, again when it becomes so after it was not, on a `recheck` and when it moves to
 /// another display. Until a reading comes for a fullscreen, focused window the verdict is
-/// "checking"; a windowed one keeps "no scanline", and so does a reading that cannot tell.
+/// "checking". A windowed stream falls back to its V-Sync setting. An inconclusive
+/// fullscreen reading leaves the verdict to the scan line check.
 #[cfg(not(windows))]
 impl RaceProbe {
     fn start_unavailable(around: Surroundings, topic: &'static str) -> Self {
@@ -827,9 +828,8 @@ impl RaceProbe {
     }
 
     /// Takes a reading for this display into the verdict. Returns false to leave the verdict to
-    /// the scan line check, which has no scan line here: without DRM (gamescope), for a reading
-    /// that cannot tell, and before the first reading while the window is not fullscreen and
-    /// focused. That says "no scanline", or keeps a "no VRR" read before.
+    /// the scan line check if DRM is unavailable or inconclusive, or the window is not
+    /// fullscreen. Window state can then override a previous affirmative DRM reading.
     fn decide_drm(&mut self, around: Surroundings) -> bool {
         if self.drm_reader.is_none() { return false; }
         if let Some(reading) = take_current(&self.drm_slot, self.generation) {
@@ -839,8 +839,14 @@ impl RaceProbe {
             }
             self.drm = Some(reading);
         }
+        if !around.fullscreen {
+            if self.drm.as_ref().is_some_and(super::drm_vrr::Reading::runs) {
+                self.drm = None;
+            }
+            return false;
+        }
         match self.drm {
-            None if !(around.fullscreen && around.focused) => return false,
+            None if !around.focused => return false,
             Some(super::drm_vrr::Reading::Unknown(_)) => return false,
             _ => {}
         }
@@ -871,7 +877,7 @@ fn surroundings(renderer: *mut SDL_Renderer, mode_tears: bool, content_hz: f64) 
     let chain_tears = true;
     let surroundings = Surroundings {
         tearing: mode_tears && chain_tears,
-        fullscreen: has(SDL_WINDOW_FULLSCREEN),
+        fullscreen: has(SDL_WINDOW_FULLSCREEN) || crate::kms::active() || crate::handheld::gamescope(),
         focused: has(SDL_WINDOW_INPUT_FOCUS),
         content_hz,
     };

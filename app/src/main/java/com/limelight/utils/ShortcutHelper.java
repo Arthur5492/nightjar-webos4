@@ -20,6 +20,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+/**
+ * Publishes, updates, pins, and disables Android dynamic launcher shortcuts and delegates
+ * Android TV home-screen channel updates to {@link TvChannelHelper}.
+ */
 public class ShortcutHelper {
     private static final String CONTINUE_SUFFIX = ":continue";
 

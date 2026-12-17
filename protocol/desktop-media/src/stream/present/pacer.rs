@@ -434,6 +434,9 @@ pub struct Pending {
     /// (so retrying a refused `skipped_picture` presents directly without re-uploading a
     /// consumed `GpuPlanes` `Lease` or `Picture::Taken`).
     pub uploaded: bool,
+    /// True once this picture's readiness was already fed to `stream::phase::Phase` so a
+    /// refused `skipped_picture` retry never double-samples the same frame.
+    pub phase_sampled: bool,
 }
 
 pub struct Pacer {
@@ -473,6 +476,7 @@ pub struct Pacer {
     held_refreshes: u32,
     /// Frames waiting in the decode queue as the next picture is accepted.
     decode_queue: usize,
+    decode_queue_observed: bool,
 }
 
 impl Pacer {
@@ -505,6 +509,7 @@ impl Pacer {
             next_balanced_ns: 0,
             held_refreshes: 1,
             decode_queue: 0,
+            decode_queue_observed: false,
         }
     }
 
@@ -514,6 +519,16 @@ impl Pacer {
     /// (`PresentClock::schedule_queued`).
     pub fn set_decode_queue(&mut self, queued: usize) {
         self.decode_queue = queued;
+        self.decode_queue_observed = false;
+    }
+
+    /// Records one observation of the compressed decode queue for an entire drained render batch
+    /// so draining multiple pictures after a render-thread stall does not count one queue sample
+    /// multiple times toward `BEHIND_AFTER_FRAMES`.
+    pub fn observe_decode_queue(&mut self, queued: usize) {
+        self.decode_queue = queued;
+        self.decode_queue_observed = true;
+        self.clock.observe_decode_queue(queued);
     }
 
     /// The frame pacing setting and the stream's frame rate, for V-Sync.
@@ -697,12 +712,19 @@ impl Pacer {
             // round: the clock forgets the frames it saw (its clock sync stays).
             self.clock.reset();
             self.clock_on_grid = self.host_grid();
+            if self.decode_queue_observed {
+                self.clock.observe_decode_queue(self.decode_queue);
+            }
         }
         let (present_us, hold_us, late) = match self.mode {
             PacingMode::HostTimes => {
-                let s =
+                let s = if self.decode_queue_observed {
+                    let behind = self.clock.is_decoder_behind();
+                    self.clock.schedule_with_behind(decoded.rtp, decoded.ready_us, behind)
+                } else {
                     self.clock
-                        .schedule_queued(decoded.rtp, decoded.ready_us, self.decode_queue);
+                        .schedule_queued(decoded.rtp, decoded.ready_us, self.decode_queue)
+                };
                 (s.present_us, s.hold_us, s.late)
             }
             _ if self.host_grid() => self.schedule_on_grid(&decoded),
@@ -718,6 +740,7 @@ impl Pacer {
             hold_us,
             late,
             uploaded: false,
+            phase_sampled: false,
         });
     }
 
@@ -731,15 +754,24 @@ impl Pacer {
         let ready = decoded.ready_us + deadline;
         let (release_us, hold_us, late) = match self.grid {
             Some(grid) => {
-                let s =
+                let s = if self.decode_queue_observed {
+                    let behind = self.clock.is_decoder_behind();
                     self.clock
-                        .schedule_on_grid_queued(decoded.rtp, ready, grid, self.decode_queue);
+                        .schedule_on_grid_with_behind(decoded.rtp, ready, grid, behind)
+                } else {
+                    self.clock
+                        .schedule_on_grid_queued(decoded.rtp, ready, grid, self.decode_queue)
+                };
                 (s.release_us, s.hold_us, s.late)
             }
             None => {
-                let s = self
-                    .clock
-                    .schedule_queued(decoded.rtp, ready, self.decode_queue);
+                let s = if self.decode_queue_observed {
+                    let behind = self.clock.is_decoder_behind();
+                    self.clock.schedule_with_behind(decoded.rtp, ready, behind)
+                } else {
+                    self.clock
+                        .schedule_queued(decoded.rtp, ready, self.decode_queue)
+                };
                 (s.present_us, s.hold_us, s.late)
             }
         };

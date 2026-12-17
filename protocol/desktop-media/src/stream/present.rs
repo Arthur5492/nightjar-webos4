@@ -37,7 +37,7 @@ pub use color::hdr_negotiated;
 pub(in crate::stream) use color::{
     SDL_COLORSPACE_BT2020_SDR_FULL, SDL_COLORSPACE_BT2020_SDR_LIMITED,
 };
-pub(super) use color::{interleaved_flags, planar_hlg, planar_parameters, vulkan_flags};
+pub(super) use color::{hdr_white_level, interleaved_flags, planar_hlg, planar_parameters, vulkan_flags};
 // Both Linux and macOS route HLG hardware surfaces through the plane shader (tested everywhere).
 #[cfg(any(unix, test))]
 pub(super) use color::hlg_through_planes;
@@ -94,7 +94,13 @@ pub(super) enum PlanesMode {
     PyroWave,
     Planar,
     SemiPlanar,
+    #[cfg(any(target_os = "linux", test))]
     Vulkan,
+    /// Native Vulkan Video zero-copy sampled-only presenter (no copy-plane images allocated).
+    /// Distinct from [`Self::Vulkan`] so same-format fallback to FFmpeg tears down the shader
+    /// pass before dropping the sampled-only backing and recreating copy-capable Vulkan planes.
+    #[cfg(any(target_os = "linux", test))]
+    VulkanSampled,
 }
 
 /// The renderer's texture holding the current picture.
@@ -116,6 +122,7 @@ pub struct VideoTexture {
     /// PyroWave decoded on the GPU: converts the decoder's planes into the texture.
     #[cfg(windows)]
     planes: Option<super::d3d11::PlanesPass>,
+    // Linux (Vulkan) and macOS/iOS (Metal) share SDL_GPU planar presentation.
     #[cfg(unix)]
     planes: Option<super::planes_gpu::PlanesPass>,
     /// Active plane-pass mode (`PlanesMode`), cleared whenever `planes` is dropped.
@@ -128,18 +135,21 @@ pub struct VideoTexture {
     #[cfg(unix)]
     planes_invalidated: bool,
     /// Vulkan video pictures' planes, copied on the GPU, which `planes` draws (dropped after it).
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     vulkan: Option<crate::vulkan_video::Planes>,
     /// The current picture's planes, copied for `planes` and not yet drawn, with the parameters to
     /// draw them with: `draw_direct` draws them into the back buffer, `sdl_texture` into the
     /// texture when something reads it (an upscaler, or SDL after a failed direct draw).
+    // Linux and macOS/iOS (unix): pending SDL_GPU planar draw parameters.
     #[cfg(unix)]
     planes_pending: Option<[u32; 8]>,
     /// A PyroWave picture's stage times wait for its deferred conversion (`passes_drawn`).
+    // Linux and macOS/iOS (unix): deferred SDL_GPU PyroWave stage timing flag.
     #[cfg(unix)]
     pyrowave_stages_open: bool,
     /// Drawing the planes into the back buffer failed: they go through the texture for the rest
     /// of the stream.
+    // Linux and macOS/iOS (unix): sticky fallback from direct SDL_GPU planar draw to texture.
     #[cfg(unix)]
     direct_planes_failed: bool,
     /// This frame is video only (`VideoOnly`): the plane pass writes PQ into the window's target.
@@ -161,6 +171,8 @@ pub struct VideoTexture {
     hdr_frame: bool,
     /// The last picture carried the HLG transfer (ARIB STD-B67).
     hlg_frame: bool,
+    /// The last picture carried Dolby Vision metadata (independent of whether a usable peak was present).
+    dolby_vision_frame: bool,
     /// The last picture's chroma sat midway between luma columns (`media::centred_chroma`).
     centred_chroma: bool,
     /// Measurement: CPU time per PyroWave picture in `pyrowave_gpu`, kept across `destroy`.
@@ -178,17 +190,19 @@ pub struct VideoTexture {
     destroy_epoch: u64,
     /// The texture's planes are imported DMA-BUFs (`crate::dmabuf`): its NV12 shader reads the
     /// chroma plane as red-green, where uploaded chroma is luminance-alpha.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     imported: bool,
+    // Linux (EGL DMA-BUF importer) and macOS/iOS (VideoToolbox texture cache slot).
     #[cfg(unix)]
     importer: Option<crate::dmabuf::Importer>,
     /// The picture whose surface the imported texture samples, kept from the decoder until the
     /// next picture replaces it.
+    // Linux (DMA-BUF VAAPI frame) and macOS/iOS (FFmpeg VideoToolbox frame).
     #[cfg(unix)]
     held: Option<media::Frame>,
     /// Retained `CVPixelBufferRef` and metadata from the direct Apple VideoToolbox decoder, kept
     /// alive while the Metal `SDL_Texture` samples its IOSurface.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     held_vt: Option<(
         super::macos_vt::native::RetainedPixelBuffer,
         super::macos_vt::VtFrameMeta,
@@ -202,7 +216,7 @@ pub struct VideoTexture {
     #[cfg(target_os = "linux")]
     held_vaapi: Option<crate::native_decode::VaapiOutputLease>,
     /// A picture could not be imported: the stream's pictures are mapped to memory from then on.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     dmabuf_declined: bool,
     /// The pass that draws D3D11VA pictures into the back buffer, for the device it was made on.
     #[cfg(windows)]
@@ -233,6 +247,7 @@ pub struct VideoTexture {
     direct_planes_said: bool,
     /// The display does not place the stream's pictures one texel to one pixel, so they go through
     /// the video texture, which was logged.
+    // Windows (D3D11) and Unix (Linux/macOS/iOS SDL_GPU) direct plane draw scaling notice.
     #[cfg(any(windows, unix))]
     direct_planes_scaled_said: bool,
     /// The current picture came from D3D11VA, and its HDR10+ peak in nits.
@@ -243,6 +258,14 @@ pub struct VideoTexture {
     /// The current picture's Dolby Vision peak in nits (`media::Frame::dolby_vision`).
     #[cfg(windows)]
     dolby_vision: Option<f32>,
+    /// Cached Dolby Vision read from `incoming_hdr_and_transfer` (`(raw_ptr, pts, result)`) so
+    /// uploading the same FFmpeg `Frame` never repeats the side-data lookup.
+    #[cfg(windows)]
+    pending_dovi: Option<(usize, i64, Option<media::DolbyVision>)>,
+    /// Cached Dolby Vision presence from `incoming_hdr_and_transfer` (`(raw_ptr, pts, present)`)
+    /// on non-Windows targets so uploading the same FFmpeg `Frame` never repeats side-data lookup.
+    #[cfg(not(windows))]
+    pending_has_dovi: Option<(usize, i64, bool)>,
     /// A profile 5 (IPT) RPU was logged: its pictures are drawn as HDR10, once said.
     #[cfg(windows)]
     dolby_vision_ipt_said: bool,
@@ -281,6 +304,7 @@ impl Default for VideoTexture {
             packed: None,
             pyrowave: None,
             pyrowave_format: None,
+            // Windows (D3D11) and Unix (Linux/macOS/iOS SDL_GPU) planar presentation pass.
             #[cfg(any(windows, unix))]
             planes: None,
             // Linux and macOS (unix): plane-pass mode tracking.
@@ -289,12 +313,15 @@ impl Default for VideoTexture {
             // Linux and macOS (unix): plane-pass invalidation guard.
             #[cfg(unix)]
             planes_invalidated: false,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             vulkan: None,
+            // Linux and macOS/iOS (unix): pending SDL_GPU planar draw parameters.
             #[cfg(unix)]
             planes_pending: None,
+            // Linux and macOS/iOS (unix): deferred SDL_GPU PyroWave stage timing flag.
             #[cfg(unix)]
             pyrowave_stages_open: false,
+            // Linux and macOS/iOS (unix): sticky fallback from direct SDL_GPU planar draw.
             #[cfg(unix)]
             direct_planes_failed: false,
             #[cfg(target_os = "linux")]
@@ -309,6 +336,7 @@ impl Default for VideoTexture {
             logged_failure: None,
             hdr_frame: false,
             hlg_frame: false,
+            dolby_vision_frame: false,
             centred_chroma: false,
             pyrowave_stages: super::stage_times::Stages::new(
                 super::pyrowave_gpu::UPLOAD_AND_PASSES,
@@ -320,19 +348,21 @@ impl Default for VideoTexture {
             hdr_metadata: None,
             hdr_stream: false,
             destroy_epoch: 0,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             imported: false,
+            // Linux (EGL DMA-BUF importer) and macOS/iOS (VideoToolbox texture cache slot).
             #[cfg(unix)]
             importer: None,
+            // Linux (DMA-BUF VAAPI frame) and macOS/iOS (FFmpeg VideoToolbox frame).
             #[cfg(unix)]
             held: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             held_vt: None,
             #[cfg(target_os = "linux")]
             held_v4l2: None,
             #[cfg(target_os = "linux")]
             held_vaapi: None,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             dmabuf_declined: false,
             #[cfg(windows)]
             direct: None,
@@ -350,6 +380,7 @@ impl Default for VideoTexture {
             direct_planes_failed: false,
             #[cfg(windows)]
             direct_planes_said: false,
+            // Windows (D3D11) and Unix (Linux/macOS/iOS SDL_GPU) direct plane draw scaling notice.
             #[cfg(any(windows, unix))]
             direct_planes_scaled_said: false,
             #[cfg(windows)]
@@ -358,6 +389,10 @@ impl Default for VideoTexture {
             hdr10_plus: None,
             #[cfg(windows)]
             dolby_vision: None,
+            #[cfg(windows)]
+            pending_dovi: None,
+            #[cfg(not(windows))]
+            pending_has_dovi: None,
             #[cfg(windows)]
             dolby_vision_ipt_said: false,
             #[cfg(windows)]
@@ -435,6 +470,13 @@ impl VideoTexture {
         self.destroy_epoch
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::stream) fn vulkan_has_copy_planes(&self) -> Option<bool> {
+        self.vulkan
+            .as_ref()
+            .map(crate::vulkan_video::Planes::has_copy_planes)
+    }
+
     pub fn set_hdr_mode(
         &mut self,
         enabled: bool,
@@ -466,6 +508,123 @@ impl VideoTexture {
                     .is_some_and(|parameters| parameters[7] != 0),
         )
     }
+
+    /// Effective stream transfer function for 3D LUT slot resolution (`color_lut.rs`).
+    pub fn stream_transfer(&self) -> nightjar_policy::color_lut::StreamTransfer {
+        use nightjar_policy::color_lut::StreamTransfer;
+        if !self.is_hdr() {
+            return StreamTransfer::Sdr;
+        }
+        if self.dolby_vision_frame {
+            return StreamTransfer::DolbyVision;
+        }
+        if self.hlg_frame {
+            StreamTransfer::Hlg
+        } else {
+            StreamTransfer::Pq
+        }
+    }
+
+    pub(super) fn frame_has_dolby_vision(frame: &media::Frame) -> bool {
+        frame.has_dolby_vision()
+    }
+
+    /// Authoritative HDR & transfer classification for an incoming decoded picture before upload,
+    /// honoring explicit host `hdr_mode` overrides and Dolby Vision metadata presence (including
+    /// Profile 5 / peakless RPUs). Caches any FFmpeg Dolby Vision side-data read for the immediate
+    /// subsequent upload of the same frame so FFmpeg side data is never scanned twice.
+    pub fn incoming_hdr_and_transfer(
+        &mut self,
+        decoded: &super::pipeline::Decoded,
+    ) -> (bool, nightjar_policy::color_lut::StreamTransfer) {
+        use nightjar_policy::color_lut::StreamTransfer;
+        #[cfg(windows)]
+        {
+            self.pending_dovi = None;
+        }
+        #[cfg(not(windows))]
+        {
+            self.pending_has_dovi = None;
+        }
+        let trc = match &decoded.picture {
+            media::Picture::Frame(frame) => frame.info().color_trc,
+            #[cfg(windows)]
+            media::Picture::D3d12Video { meta, .. } => meta.color_trc,
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+            media::Picture::VtPixelBuffer { meta, .. } => meta.color_trc,
+            media::Picture::VkVideo { meta, .. } => meta.color_trc,
+            #[cfg(target_os = "linux")]
+            media::Picture::V4l2Video { meta, .. } | media::Picture::VaapiVideo { meta, .. } => {
+                meta.color_trc
+            }
+            media::Picture::GpuPlanes { .. } | media::Picture::Taken => 0,
+        };
+        let is_hdr = shows_hdr(self.hdr_mode, self.hdr_stream, trc);
+        if !is_hdr {
+            return (false, StreamTransfer::Sdr);
+        }
+        let has_dv = match &decoded.picture {
+            media::Picture::Frame(frame) => {
+                #[cfg(windows)]
+                {
+                    let dovi = frame.dolby_vision();
+                    if let Some(raw) = frame.raw_ptr() {
+                        self.pending_dovi = Some((raw as usize, frame.info().pts, dovi));
+                    }
+                    dovi.is_some()
+                }
+                #[cfg(not(windows))]
+                {
+                    let has = frame.has_dolby_vision();
+                    if let Some(raw) = frame.raw_ptr() {
+                        self.pending_has_dovi = Some((raw as usize, frame.info().pts, has));
+                    }
+                    has
+                }
+            }
+            #[cfg(windows)]
+            media::Picture::D3d12Video { meta, .. } => meta.dolby_vision.is_some(),
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+            media::Picture::VtPixelBuffer { meta, .. } => meta.dolby_vision.is_some(),
+            media::Picture::VkVideo { meta, .. } => meta.dolby_vision.is_some(),
+            #[cfg(target_os = "linux")]
+            media::Picture::V4l2Video { meta, .. } | media::Picture::VaapiVideo { meta, .. } => {
+                meta.dolby_vision.is_some()
+            }
+            media::Picture::GpuPlanes { .. } | media::Picture::Taken => false,
+        };
+        let transfer = if has_dv {
+            StreamTransfer::DolbyVision
+        } else if trc == TRC_HLG {
+            StreamTransfer::Hlg
+        } else {
+            StreamTransfer::Pq
+        };
+        (true, transfer)
+    }
+
+    /// True when the current decoded video signal carries > 8 bits per channel (10-bit SDR or HDR).
+    pub fn is_ten_bit_source(&self) -> bool {
+        super::upscale::is_high_bit_depth_format(self.format)
+            || self.hdr_frame
+            || self.hlg_frame
+            || self.hdr_stream
+    }
+
+    /// Enables or disables direct-to-backbuffer packed 4:4:4 presentation on Windows (disabled
+    /// while a 3D LUT is active so packed 4:4:4 materializes into the RGB texture first).
+    #[cfg(windows)]
+    pub fn set_direct_packed(&mut self, direct_packed: bool) {
+        if self.direct_packed != direct_packed {
+            self.direct_packed = direct_packed;
+            if self.packed.is_some() {
+                self.destroy();
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn set_direct_packed(&mut self, _direct_packed: bool) {}
 
     /// The picture can only be shown on an HDR output. An HLG picture can be shown on an SDR one
     /// too: the draw pass and the plane shader draw it for HLG's reference display, tone mapped.
@@ -580,6 +739,7 @@ impl VideoTexture {
         self.converted
     }
 
+    // Linux and macOS/iOS (unix): materialize pending SDL_GPU planar draws into the texture.
     #[cfg(unix)]
     pub fn sdl_texture(&mut self, renderer: *mut SDL_Renderer) -> *mut SDL_Texture {
         if let Err(error) = self.draw_pending_planes(renderer) {
@@ -591,6 +751,7 @@ impl VideoTexture {
         self.texture
     }
 
+    // Platforms other than Windows and Unix have no deferred plane pass to materialize.
     #[cfg(not(any(windows, unix)))]
     pub fn sdl_texture(&mut self, _renderer: *mut SDL_Renderer) -> *mut SDL_Texture {
         self.texture
@@ -784,6 +945,7 @@ impl VideoTexture {
         // While the pass that reads it is still there: the set goes back behind its last draw.
         #[cfg(windows)]
         self.finish_direct();
+        // Windows (D3D11) and Unix (Linux/macOS/iOS SDL_GPU) planar presentation pass.
         #[cfg(any(windows, unix))]
         {
             self.planes = None;
@@ -823,13 +985,19 @@ impl VideoTexture {
             // Facts about the stream, not the texture: `ensure` calls `destroy` before it reads them.
             hdr_frame: self.hdr_frame,
             hlg_frame: self.hlg_frame,
+            dolby_vision_frame: self.dolby_vision_frame,
+            #[cfg(windows)]
+            pending_dovi: self.pending_dovi.take(),
+            #[cfg(not(windows))]
+            pending_has_dovi: self.pending_has_dovi.take(),
             centred_chroma: self.centred_chroma,
             #[cfg(windows)]
             dolby_vision_ipt_said: self.dolby_vision_ipt_said,
             logged_failure: self.logged_failure.take(),
             pyrowave_stages: stages,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             dmabuf_declined: self.dmabuf_declined,
+            // Linux and macOS/iOS (unix): keep sticky direct-plane fallback across texture resets.
             #[cfg(unix)]
             direct_planes_failed: self.direct_planes_failed,
             #[cfg(target_os = "linux")]
@@ -846,6 +1014,7 @@ impl VideoTexture {
             direct_planes_failed: self.direct_planes_failed,
             #[cfg(windows)]
             direct_planes_said: self.direct_planes_said,
+            // Windows (D3D11) and Unix (Linux/macOS/iOS SDL_GPU) direct plane draw scaling notice.
             #[cfg(any(windows, unix))]
             direct_planes_scaled_said: self.direct_planes_scaled_said,
             ..Self::default()
@@ -858,6 +1027,7 @@ impl VideoTexture {
 /// (`pass_format`, its parameters: a change of shape makes a new pass, whose images never held
 /// them), so the last good picture stays on screen and SDL never draws the texture the planes
 /// were never drawn into.
+// Used on Unix (Linux and macOS/iOS) and in cross-platform tests; Windows uses DirectPlanes.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn planes_after_upload(
     uploaded: bool,
@@ -910,7 +1080,7 @@ pub(super) mod macos_video_check;
 #[cfg(test)]
 pub(crate) mod tests;
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 impl VideoTexture {
     pub(super) fn metalfx_source(&self) -> Option<(*mut c_void, media::FrameInfo)> {
         if self.is_hdr() {

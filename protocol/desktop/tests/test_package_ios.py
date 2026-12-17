@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 DESKTOP = Path(__file__).resolve().parent.parent
@@ -33,6 +34,37 @@ class IosPackagingTests(unittest.TestCase):
             self.assertEqual(text, (DESKTOP / "assets/NOTICE-DECODERS.txt").read_text(encoding="utf-8"))
             for author in ("The ChromiumOS Authors", "Internet Security Research Group", "Cisco Systems", "Ralf Biedert"):
                 self.assertIn(author, text)
+
+    def test_apple_tv_device_metadata_and_signer_platform(self):
+        spec = package_ios.PLATFORMS["tvos"]
+        self.assertEqual(spec["default_deploy"], "17.0")
+        self.assertEqual(spec["cargo_args"], ["-Zbuild-std=std,panic_abort"])
+        self.assertEqual(package_ios.PLATFORMS["ios"]["cargo_args"], [])
+        sdk = spec["sdks"][0]
+        triple = package_ios.RUST_TARGETS[sdk, "arm64"]
+        self.assertEqual(triple, "aarch64-apple-tvos")
+        env = package_ios.ios_build_env({}, triple, "17.0", spec["deploy_env"])
+        self.assertEqual(env, {"TVOS_DEPLOYMENT_TARGET": "17.0"})
+        info = package_ios.build_info_plist("7.9.4", "17.0", simulator=False, platform="tvos")
+        with mock.patch.object(package_ios, "output", side_effect=["27.0", "test-build"]):
+            info.update(package_ios.sdk_build_keys(sdk))
+        verify_ios_bundle.check_info_plist(info, platform="tvos")
+        self.assertNotIn("NSMicrophoneUsageDescription", info)
+        self.assertNotIn("NSCameraUsageDescription", info)
+        for key, wrong in (("DTPlatformName", "iphoneos"), ("UIDeviceFamily", [1, 2]),
+                           ("CFBundleSupportedPlatforms", ["iPhoneOS"]), ("GCSupportedGameControllers", [])):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify_ios_bundle.check_info_plist({**info, key: wrong}, platform="tvos")
+
+    def test_apple_tv_bundle_rejects_an_ios_binary_or_newer_minimum(self):
+        for platform, minimum in (("TVOS", "17.0"), ("IOS", "17.0"), ("TVOS", "18.0")):
+            build = f"platform {platform}\nminos {minimum}\n"
+            with mock.patch.object(verify_ios_bundle.subprocess, "check_output", return_value=build):
+                if platform == "TVOS" and minimum == "17.0":
+                    verify_ios_bundle.check_vtool(Path("nightjar"), platform="tvos", max_minos="17.0")
+                else:
+                    with self.assertRaises(ValueError):
+                        verify_ios_bundle.check_vtool(Path("nightjar"), platform="tvos", max_minos="17.0")
 
     def test_only_intel_simulator_needs_portable_openh264(self):
         base = {"PATH": "/usr/bin"}

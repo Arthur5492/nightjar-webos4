@@ -22,6 +22,17 @@ const SECTIONS: [(&str, &str); 6] = [
     (en("More help"), en("More help")),
 ];
 
+/// Whether this device has the section titled `section`: keyboard shortcuts where a keyboard is
+/// what `source` says is in hand (`InputSource::names_keys`), no sharing without files or a
+/// pasteboard (`crate::device`).
+fn shown(section: &str, source: crate::input_source::InputSource) -> bool {
+    match section {
+        s if s == SECTIONS[1].1 => source.names_keys(),
+        s if s == SECTIONS[3].1 => crate::device::HAS_FILES || crate::device::HAS_CLIPBOARD,
+        _ => true,
+    }
+}
+
 /// The common problems on Windows and Linux and their one-line fixes (`docs/TROUBLESHOOTING.md`).
 /// Only Windows asks about private networks.
 const PROBLEMS: [(&str, &str); 5] = [
@@ -72,6 +83,7 @@ impl Launcher {
     }
 
     pub(super) fn help_page(&mut self, ui: &mut Ui, view: &View<'_>, commands: &mut Vec<Command>) {
+        let source = self.input_source;
         let ctx = ui.ctx().clone();
         let jump_id = Id::unique("help-jump");
         let mut jump: Option<&'static str> = ctx.data(|d| d.get_temp(jump_id));
@@ -82,7 +94,10 @@ impl Launcher {
         let chips_h = ctx.data(|d| d.get_temp::<f32>(chips_id)).unwrap_or(Size::CHIP.height);
         let (slot, _) = ui.allocate_exact_size(vec2(width, chips_h), Sense::hover());
         ui.add_space(space::S);
-        let below = chrome::PAGE_TOP + chips_h + space::S;
+        // iPhone Duo: the chips scroll away with the page. Its narrow screens wrap them onto two rows,
+        // too much to keep over the page, and the chrome's shade would dim the upper one.
+        let duo = safe_area::duo(&ctx).is_some();
+        let below = chrome::page_top(&ctx) + if duo { 0.0 } else { chips_h + space::S };
         let mut heads: Vec<(&'static str, f32)> = Vec::new();
         let mut head = |ui: &mut Ui, title: &'static str, jump: &mut Option<&'static str>| {
             heads.push((title, ui.cursor().top() + space::L));
@@ -92,14 +107,18 @@ impl Launcher {
         head(ui, en("Getting started"), &mut jump);
         self.help_start(ui, width, view, commands);
 
-        head(ui, en("Keyboard shortcuts"), &mut jump);
-        self.help_keyboard(ui, width);
+        if shown(en("Keyboard shortcuts"), self.input_source) {
+            head(ui, en("Keyboard shortcuts"), &mut jump);
+            self.help_keyboard(ui, width);
+        }
 
         head(ui, en("Controllers"), &mut jump);
         self.help_controller(ui, width, view);
 
-        head(ui, en("Sharing"), &mut jump);
-        self.help_sharing(ui, width);
+        if shown(en("Sharing"), self.input_source) {
+            head(ui, en("Sharing"), &mut jump);
+            self.help_sharing(ui, width);
+        }
 
         head(ui, en("Troubleshooting"), &mut jump);
         self.help_problems(ui, width, commands);
@@ -110,17 +129,36 @@ impl Launcher {
 
         // The section in view: the last whose heading has reached the chips' foot.
         let view_top = ui.clip_rect().top();
-        let current = heads.iter().rev().find(|(_, y)| *y <= view_top + below + space::L).map_or(SECTIONS[0].1, |(title, _)| *title);
-        let top = slot.top().max(view_top + chrome::PAGE_TOP);
+        let current = heads
+            .iter()
+            .rev()
+            .find(|(_, y)| *y <= view_top + below + space::L)
+            .map_or(SECTIONS[0].1, |(title, _)| *title);
+        let top = if duo {
+            slot.top()
+        } else {
+            slot.top().max(view_top + chrome::page_top(&ctx))
+        };
         let bar = Rect::from_min_size(Pos2::new(slot.left(), top), vec2(width, chips_h));
         if top > slot.top() {
             // Held: the page goes by under a backing of its own, not through the chips.
             ui.painter().rect_filled(bar.expand2(vec2(space::S, space::XS)), CornerRadius::same(radius::CONTROL), rows_fill());
         }
-        let mut chips = ui.new_child(UiBuilder::new().id_salt("help-chips").max_rect(bar).layout(Layout::left_to_right(Align::Center).with_main_wrap(true)));
+        // iPhone Duo: wrapped rows start at the bar's top. Centred in a bar as tall as the rows of the
+        // frame before, they add to its height every frame and push the page out of reach.
+        let across = if duo { Align::Min } else { Align::Center };
+        let mut chips = ui.new_child(UiBuilder::new().id_salt("help-chips").max_rect(bar).layout(Layout::left_to_right(across).with_main_wrap(true)));
         chips.spacing_mut().item_spacing = vec2(space::S, space::S);
-        for (n, (name, section)) in SECTIONS.iter().enumerate() {
-            let tone = if *section == current { Tone::Selected } else { Tone::Chip };
+        for (n, (name, section)) in SECTIONS
+            .iter()
+            .filter(|(_, section)| shown(section, source))
+            .enumerate()
+        {
+            let tone = if *section == current {
+                Tone::Selected
+            } else {
+                Tone::Chip
+            };
             let chip = button(&mut chips, None, tr(name), tone, Size::CHIP);
             self.focus_item(&chip, &format!("help-jump-{n}"), n == 0);
             if chip.clicked() {
@@ -143,6 +181,7 @@ impl Launcher {
     }
 
     fn help_start(&mut self, ui: &mut Ui, width: f32, view: &View<'_>, commands: &mut Vec<Command>) {
+        let source = self.input_source;
         let style = Style::of(view.pads);
         let quit = self.settings.gamepad_quit_combo;
         let steps: [(&str, &str); 3] = [
@@ -150,7 +189,8 @@ impl Launcher {
             (en("Pair"), en("Select the PC and enter the PIN Nightjar shows in the PC’s web UI.")),
             (en("Play"), en("Open the PC’s library and choose a game.")),
         ];
-        let columns = if width >= 960.0 { 3 } else { 1 };
+        let halves = safe_area::duo_column_gap(ui.ctx(), ui.ctx().content_rect()).is_some();
+        let columns = if width >= 960.0 { 3 } else if halves { 2 } else { 1 };
         grid(ui, "help-steps", columns, steps.len(), |ui, n| {
             let (title, body) = steps[n];
             ui.horizontal(|ui| {
@@ -172,24 +212,38 @@ impl Launcher {
                             }
                             self.add_host_dialog();
                         }
-                        if let Some(chord) = shortcuts::chord_for(Scope::Launcher, Action::AddPc) {
+                        if let Some(chord) = shortcuts::chord_for(Scope::Launcher, Action::AddPc)
+                            .filter(|_| source.names_keys())
+                        {
                             glyphs::show(ui, &glyphs::chord(chord, false));
                         }
                     });
                 }
-                1 => {
+                1 if crate::device::HAS_BROWSER => {
                     let guide = link_button(ui, "Pairing guide");
                     self.focus_item(&guide, "help-pairing", false);
                     if guide.clicked() {
                         commands.push(Command::OpenGuide("pairing.md"));
                     }
                 }
+                // The pairing guide is a web page: nothing under step 2 where there is no browser.
+                1 => {}
                 _ => {
                     ui.label(RichText::new(tr(Action::StreamControls.label())).font(semibold(text::CAPTION)).color(ON_SURFACE_VARIANT));
                     ui.add_space(space::XS);
-                    let mut pieces = shortcuts::chord_for(Scope::Stream, Action::StreamControls).map(|c| glyphs::chord(c, false)).unwrap_or_default();
-                    if let Some(pad) = shortcuts::pad_in(Scope::Stream).find(|b| b.action == Action::StreamControls) {
-                        let press = style.stream_press_with(pad, quit, self.settings.back_opens_menu, self.settings.gamepad_menu_combo);
+                    let mut pieces = shortcuts::chord_for(Scope::Stream, Action::StreamControls)
+                        .filter(|_| source.names_keys())
+                        .map(|c| glyphs::chord(c, false))
+                        .unwrap_or_default();
+                    if let Some(pad) = shortcuts::pad_in(Scope::Stream)
+                        .find(|b| b.action == Action::StreamControls)
+                    {
+                        let press = style.stream_press_with(
+                            pad,
+                            quit,
+                            self.settings.back_opens_menu,
+                            self.settings.gamepad_menu_combo,
+                        );
                         // No controller way ("Off") goes unsaid beside the keyboard's.
                         let off = matches!(press.as_slice(), [Piece::Word(word)] if word == tr("Off"));
                         if !(off && !pieces.is_empty()) {
@@ -198,7 +252,11 @@ impl Launcher {
                         }
                     }
                     ui.horizontal_wrapped(|ui| {
-                        glyphs::show(ui, &pieces);
+                        if safe_area::duo(ui.ctx()).is_some() {
+                            glyphs::show_wrapped(ui, &pieces);
+                        } else {
+                            glyphs::show(ui, &pieces);
+                        }
                     });
                 }
             }
@@ -259,6 +317,10 @@ impl Launcher {
         let style_id = Id::unique("help-pad-style");
         let mut style = ctx.data(|d| d.get_temp::<Style>(style_id)).unwrap_or_else(|| Style::of(view.pads));
         ui.horizontal(|ui| {
+            if safe_area::duo(ui.ctx()).is_some() {
+                // iPhone Duo: the row fits the outer screen held upright.
+                ui.spacing_mut().item_spacing.x -= 2.0;
+            }
             ui.label(RichText::new(tr("Buttons as on")).font(regular(text::LABEL)).color(ON_SURFACE_VARIANT));
             ui.add_space(space::XS);
             for (n, (choice, name)) in [(Style::Xbox, en("Xbox")), (Style::PlayStation, en("PlayStation")), (Style::Nintendo, en("Nintendo"))].into_iter().enumerate() {
@@ -349,7 +411,13 @@ impl Launcher {
                     .scope(|ui| {
                         if wide {
                             ui.horizontal_top(|ui| {
-                                let symptom_w = (ui.available_width() * 0.32).max(200.0);
+                                // iPhone Duo held sideways: what is wrong left of the fold, what
+                                // helps right of it.
+                                let row = ui.available_rect_before_wrap();
+                                let symptom_w = match safe_area::duo_columns(ui.ctx(), row.left(), row.right()) {
+                                    Some([_, right]) => right.min - row.left() - ui.spacing().item_spacing.x,
+                                    None => (ui.available_width() * 0.32).max(200.0),
+                                };
                                 ui.allocate_ui(vec2(symptom_w, 0.0), |ui| {
                                     ui.set_width(symptom_w);
                                     ui.add(egui::Label::new(RichText::new(tr(symptom)).font(semibold(text::BODY)).color(ON_SURFACE)).wrap());
@@ -372,24 +440,55 @@ impl Launcher {
                 separator(ui);
                 ui.add_space(space::S);
             }
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() - 200.0).max(160.0));
-                    ui.label(RichText::new(tr("Anything else")).font(semibold(text::BODY)).color(ON_SURFACE));
-                    ui.label(RichText::new(tr("Attach nightjar.log from the log folder to a bug report.")).font(regular(text::LABEL)).color(ON_SURFACE_VARIANT));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if crate::device::HAS_FILES {
+                let words = |ui: &mut Ui| {
+                    ui.label(
+                        RichText::new(tr("Anything else"))
+                            .font(semibold(text::BODY))
+                            .color(ON_SURFACE),
+                    );
+                    ui.label(
+                        RichText::new(tr(
+                            "Attach nightjar.log from the log folder to a bug report.",
+                        ))
+                        .font(regular(text::LABEL))
+                        .color(ON_SURFACE_VARIANT),
+                    );
+                };
+                let mut button = |ui: &mut Ui| {
                     let logs = quiet_button(ui, "Open log folder");
                     self.focus_item(&logs, "help-logs", false);
                     if logs.clicked() {
                         commands.push(Command::OpenLogs);
                     }
+                };
+                if safe_area::duo_narrow(ui.ctx()) {
+                    words(ui);
+                    ui.add_space(space::XS);
+                    button(ui);
+                    return;
+                }
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width((ui.available_width() - 200.0).max(160.0));
+                        words(ui);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), button);
                 });
-            });
+            }
         });
     }
 
     fn help_links(&mut self, ui: &mut Ui, commands: &mut Vec<Command>) {
+        // The guides and release notes are web pages: none on an Apple TV, which has no browser.
+        if crate::device::HAS_BROWSER {
+            self.web_links(ui, commands);
+            ui.add_space(space::M);
+        }
+        ui.label(RichText::new(trf("Nightjar {}", &[&crate::VERSION])).font(regular(text::CAPTION)).color(ON_SURFACE_VARIANT));
+    }
+
+    fn web_links(&mut self, ui: &mut Ui, commands: &mut Vec<Command>) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(space::S, space::S);
             let links: [(&str, &'static str); 3] = [
@@ -410,8 +509,6 @@ impl Launcher {
                 commands.push(Command::OpenWebUi(RELEASES.into()));
             }
         });
-        ui.add_space(space::M);
-        ui.label(RichText::new(trf("Nightjar {}", &[&crate::VERSION])).font(regular(text::CAPTION)).color(ON_SURFACE_VARIANT));
     }
 
     /// One shortcut: what it does on the left, its keys or buttons on the right. The row takes
@@ -506,6 +603,10 @@ fn grid(ui: &mut Ui, id: &str, columns: usize, count: usize, mut cell: impl FnMu
     let gap = space::M;
     let width = ui.available_width();
     let cell_w = ((width - gap * (columns - 1) as f32) / columns as f32).floor();
+    // iPhone Duo held sideways: a column at each side of the fold, which is the gap between them.
+    let page = ui.available_rect_before_wrap();
+    let halves = (columns == 2).then(|| safe_area::duo_columns(ui.ctx(), page.left(), page.right())).flatten();
+    let between = halves.map_or(gap, |[left, right]| right.min - left.max);
     let key = Id::unique(("help-grid", id, columns));
     let heights: Vec<f32> = ui.ctx().data(|d| d.get_temp(key)).unwrap_or_default();
     let mut measured = Vec::new();
@@ -519,7 +620,10 @@ fn grid(ui: &mut Ui, id: &str, columns: usize, count: usize, mut cell: impl FnMu
                 if n >= count {
                     break;
                 }
-                tallest = tallest.max(card(ui, cell_w, min_height, |ui| cell(ui, n)));
+                if column > 0 {
+                    ui.add_space(between - gap);
+                }
+                tallest = tallest.max(card(ui, halves.map_or(cell_w, |halves| halves[column].span()), min_height, |ui| cell(ui, n)));
             }
         });
         ui.add_space(gap);

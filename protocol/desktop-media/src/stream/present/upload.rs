@@ -3,7 +3,7 @@
 
 use super::*;
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 #[path = "macos_cache.rs"]
 mod macos_cache;
 
@@ -212,12 +212,12 @@ impl VideoTexture {
         let (width, height) = size;
         // Each VideoToolbox picture has its own backing. A later CPU upload must also
         // replace an imported/pooled texture before writing to it.
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let reusable = pixel_buffer.is_null()
             && self.held.is_none()
             && self.held_vt.is_none()
             && self.importer.is_none();
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         let reusable = pixel_buffer.is_null();
         let headroom_reusable = self.texture_headroom == texture_headroom
             || (format == SDL_PIXELFORMAT_RGBA64_FLOAT
@@ -234,8 +234,8 @@ impl VideoTexture {
             && headroom_reusable
     }
 
-    // DMA-BUF NV12 texture import helpers (Linux V4L2/VA-API and Unix DMA-BUF imports).
-    #[cfg(unix)]
+    // Linux DMA-BUF NV12 texture import helper (V4L2, VA-API, and FFmpeg VA-API DMA-BUF imports).
+    #[cfg(target_os = "linux")]
     pub(super) fn ensure_imported_nv12(
         &mut self,
         renderer: *mut SDL_Renderer,
@@ -394,7 +394,7 @@ impl VideoTexture {
     }
 
     /// Pools Metal `SDL_Texture` wrappers per VideoToolbox `IOSurfaceID` (up to 16 entries).
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     #[allow(clippy::too_many_arguments)]
     unsafe fn ensure_videotoolbox(
         &mut self,
@@ -560,7 +560,7 @@ impl VideoTexture {
             }
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             media::Picture::GpuPlanes { .. } => false,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             media::Picture::VtPixelBuffer { buffer, meta } => {
                 this.upload_vt(renderer, buffer.clone_ref(), *meta)
             }
@@ -619,7 +619,7 @@ impl VideoTexture {
             }
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             media::Picture::GpuPlanes { .. } => false,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             media::Picture::VtPixelBuffer { .. } => decoded
                 .picture
                 .take_vt()
@@ -657,13 +657,23 @@ impl VideoTexture {
         if self.d3d12_cache.is_session_dead() {
             self.d3d12_cache.clear();
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        ))]
         let last_planes = {
             self.planes_invalidated = false;
             self.planes_pending.take()
         };
         let uploaded = upload(self);
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        ))]
         {
             let held = !self.planes_invalidated && self.planes.is_some() && !self.texture.is_null();
             self.planes_pending = planes_after_upload(
@@ -685,7 +695,7 @@ impl VideoTexture {
         uploaded
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     fn upload_vt(
         &mut self,
         renderer: *mut SDL_Renderer,
@@ -705,6 +715,7 @@ impl VideoTexture {
         let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, info.color_trc);
         self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && info.color_trc == TRC_HLG;
+        self.dolby_vision_frame = meta.dolby_vision.is_some();
         self.centred_chroma = info.centred_chroma;
         // The picture's dynamic HDR peaks, as the FFmpeg D3D11 branch reads them from side
         // data beside its hdr_pq_frame: Dolby Vision first (a profile-5 IPT picture's DV
@@ -870,7 +881,7 @@ impl VideoTexture {
     /// fallback presents on, so no renderer switch is needed (or safe) to use it.
     /// Any failure fails visibly here, which the decoder takes as `present_refused`
     /// and falls back from stickily.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     fn upload_vt444_gpu(
         &mut self,
         renderer: *mut SDL_Renderer,
@@ -907,7 +918,10 @@ impl VideoTexture {
         };
         if planes_mode_mismatch(self.planes_mode, PlanesMode::SemiPlanar) {
             self.planes = None;
-            self.vulkan = None;
+            #[cfg(target_os = "linux")]
+            {
+                self.vulkan = None;
+            }
             self.planes_mode = None;
             self.planes_invalidated = true;
         }
@@ -1039,15 +1053,10 @@ impl VideoTexture {
             return false;
         };
         let route = native_picture_route(NativePictureKind::Vk, meta.color_trc);
-        // PQ/SDR/unspecified pass 0 exactly as before; only HLG (18) enters
-        // `shows_hdr` by its transfer, so an HLG picture shows as HDR — or as
-        // SDR when the host's HDR mode is off, as on the FFmpeg paths.
-        let hdr = shows_hdr(
-            self.hdr_mode,
-            self.hdr_stream,
-            if route.is_hlg() { TRC_HLG } else { 0 },
-        );
+        let hdr = shows_hdr(self.hdr_mode, self.hdr_stream, meta.color_trc);
+        self.hdr_frame = hdr && !route.is_hlg();
         self.hlg_frame = route.is_hlg() && hdr;
+        self.dolby_vision_frame = meta.dolby_vision.is_some();
         // An HLG picture needs no HDR output (`planar_target`'s rule): on an
         // SDR output it is drawn for HLG's reference display below.
         if hdr && !route.is_hlg() && !crate::sdl::hdr_available(renderer) {
@@ -1141,7 +1150,7 @@ impl VideoTexture {
         ) {
             return false;
         }
-        if planes_mode_mismatch(self.planes_mode, PlanesMode::Vulkan) {
+        if planes_mode_mismatch(self.planes_mode, PlanesMode::VulkanSampled) {
             self.planes = None;
             self.planes_mode = None;
             self.vulkan = None;
@@ -1152,7 +1161,7 @@ impl VideoTexture {
                 crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER);
             // SAFETY: The renderer's live GPU device, which outlives the texture.
             match unsafe {
-                crate::vulkan_video::Planes::new(
+                crate::vulkan_video::Planes::sampled_only(
                     device.cast(),
                     coded_width,
                     coded_height,
@@ -1171,16 +1180,12 @@ impl VideoTexture {
             }
         }
         if self.planes.is_none() {
-            let textures = self
-                .vulkan
-                .as_ref()
-                .map_or([std::ptr::null_mut(); 2], |planes| planes.textures());
-            // SAFETY: The live renderer of the presenting thread; the textures live in `vulkan`,
-            // which is dropped after the pass.
-            match unsafe { super::super::planes_gpu::PlanesPass::for_vulkan(renderer, textures) } {
+            // SAFETY: The live renderer of the presenting thread; native Vulkan sampling binds
+            // each decoded picture's wrapped textures directly via `draw_sampled_textures`.
+            match unsafe { super::super::planes_gpu::PlanesPass::for_vulkan_sampled(renderer) } {
                 Ok(pass) => {
                     self.planes = Some(pass);
-                    self.planes_mode = Some(PlanesMode::Vulkan);
+                    self.planes_mode = Some(PlanesMode::VulkanSampled);
                     self.pyrowave_format = Some(parameters);
                 }
                 Err(error) => {
@@ -1320,6 +1325,7 @@ impl VideoTexture {
         let route = native_picture_route(NativePictureKind::D3d12, info.color_trc);
         self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && route.is_hlg();
+        self.dolby_vision_frame = meta.dolby_vision.is_some();
         self.centred_chroma = info.centred_chroma;
         self.hdr10_plus = meta.hdr10_plus_peak;
         self.dolby_vision = match meta.dolby_vision.map(|raw| {
@@ -1553,6 +1559,7 @@ impl VideoTexture {
         let space = colorspace_for(&info, hdr);
         self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && route.is_hlg();
+        self.dolby_vision_frame = meta.dolby_vision.is_some();
         self.centred_chroma = info.centred_chroma;
         // The dynamic HDR peaks ride in `meta` (as the other native rungs' do); the
         // peak fields this texture carries are Windows/D3D11-shaped, and the VA-API
@@ -1695,6 +1702,7 @@ impl VideoTexture {
         let space = colorspace_for(&info, hdr);
         self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && route.is_hlg();
+        self.dolby_vision_frame = meta.dolby_vision.is_some();
         self.centred_chroma = info.centred_chroma;
         let made = self.ensure_imported_nv12(
             renderer,
@@ -1767,12 +1775,16 @@ impl VideoTexture {
         setup: nightjar_core::session::VideoSetup,
         mut source: FrameSource<'_>,
     ) -> bool {
-        // A picture whose conversion never ran is not counted.
+        #[cfg(windows)]
+        let pending_dovi = self.pending_dovi.take();
+        #[cfg(not(windows))]
+        let pending_has_dovi = self.pending_has_dovi.take();
+        // Linux and macOS/iOS (unix): drop open PyroWave stage timing if conversion never ran.
         #[cfg(unix)]
         if std::mem::take(&mut self.pyrowave_stages_open) {
             self.pyrowave_stages.reset();
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.held_vt.is_some() {
             // Destroy `self.texture` before releasing the retained `CVPixelBuffer` backing its
             // IOSurface so early failures in `upload_frame` never leave a dangling Metal texture.
@@ -1797,6 +1809,9 @@ impl VideoTexture {
         if info.kind == media::FRAME_WAVELET {
             let ten = setup.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_10BIT != 0;
             let hdr = self.hdr_mode.unwrap_or(self.hdr_stream);
+            self.hdr_frame = hdr;
+            self.hlg_frame = false;
+            self.dolby_vision_frame = false;
             let flags = u32::from(setup.color_range != 0)
                 | (u32::from(hdr) << 1)
                 | ((setup.color_space as u32) << 2)
@@ -1901,6 +1916,24 @@ impl VideoTexture {
             {
                 self.destroy();
             }
+            self.hdr_frame = hdr && info.color_trc != TRC_HLG;
+            self.hlg_frame = hdr && info.color_trc == TRC_HLG;
+            #[cfg(windows)]
+            let cached_packed_dv = pending_dovi
+                .filter(|(ptr, pts, _)| {
+                    *pts == info.pts
+                        && source.frame().raw_ptr().is_some_and(|p| p as usize == *ptr)
+                })
+                .map(|(_, _, dovi)| dovi.is_some());
+            #[cfg(not(windows))]
+            let cached_packed_dv = pending_has_dovi
+                .filter(|(ptr, pts, _)| {
+                    *pts == info.pts
+                        && source.frame().raw_ptr().is_some_and(|p| p as usize == *ptr)
+                })
+                .map(|(_, _, has)| has);
+            self.dolby_vision_frame =
+                hdr && cached_packed_dv.unwrap_or_else(|| Self::frame_has_dolby_vision(source.frame()));
             #[cfg(windows)]
             if self.direct_packed
                 && (!hdr
@@ -1985,14 +2018,41 @@ impl VideoTexture {
         }
         self.hdr_frame = hdr_pq_frame(hdr, &info);
         self.hlg_frame = hdr && info.color_trc == TRC_HLG;
+        // On Windows `FRAME_D3D11`, `frame.dolby_vision()` is resolved once below (reusing any
+        // cached read from `incoming_hdr_and_transfer`) for both tone-mapping and LUT gating.
+        #[cfg(windows)]
+        let d3d11_reads_dovi = info.kind == media::FRAME_D3D11;
+        #[cfg(not(windows))]
+        let d3d11_reads_dovi = false;
+        if !d3d11_reads_dovi {
+            #[cfg(windows)]
+            let cached_dv = pending_dovi
+                .filter(|(ptr, pts, _)| {
+                    *pts == info.pts
+                        && source.frame().raw_ptr().is_some_and(|p| p as usize == *ptr)
+                })
+                .map(|(_, _, dovi)| dovi.is_some());
+            #[cfg(not(windows))]
+            let cached_dv = pending_has_dovi
+                .filter(|(ptr, pts, _)| {
+                    *pts == info.pts
+                        && source.frame().raw_ptr().is_some_and(|p| p as usize == *ptr)
+                })
+                .map(|(_, _, has)| has);
+            self.dolby_vision_frame =
+                hdr && cached_dv.unwrap_or_else(|| Self::frame_has_dolby_vision(source.frame()));
+        } else {
+            self.dolby_vision_frame = false;
+        }
         self.centred_chroma = source.frame().centred_chroma();
         if let Some(layout) = media::PlanarLayout::of(&info) {
             return self.upload_planar(renderer, &info, layout, white_level);
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if let Some(layout) = media::PlanarLayout::of_vulkan(&info) {
             return self.upload_vulkan(renderer, source.frame(), &info, layout, white_level);
         }
+        // Linux (VAAPI/NV12/P010) and macOS/iOS (VideoToolbox/NV12/P010) HLG plane-shader route.
         #[cfg(unix)]
         if hlg_through_planes(&info, crate::sdl::renderer_is(renderer, "gpu")) {
             return self.upload_hlg(renderer, source.frame(), &info, white_level);
@@ -2020,7 +2080,14 @@ impl VideoTexture {
                     self.d3d11_picture = true;
                     let frame = source.frame();
                     self.hdr10_plus = frame.hdr10_plus_peak();
-                    self.dolby_vision = match frame.dolby_vision() {
+                    let dovi = pending_dovi
+                        .filter(|(ptr, pts, _)| {
+                            *pts == info.pts
+                                && frame.raw_ptr().is_some_and(|p| p as usize == *ptr)
+                        })
+                        .map_or_else(|| frame.dolby_vision(), |(_, _, cached)| cached);
+                    self.dolby_vision_frame = dovi.is_some();
+                    self.dolby_vision = match dovi {
                         Some(rpu) if rpu.ipt => {
                             if !self.dolby_vision_ipt_said {
                                 eprintln!(
@@ -2067,7 +2134,7 @@ impl VideoTexture {
                     }
                     copied
                 }
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
                 media::FRAME_VIDEOTOOLBOX => {
                     if crate::sdl::renderer_is(renderer, "metal") {
                         let format = if info.ten_bit == 0 {
@@ -2106,7 +2173,7 @@ impl VideoTexture {
                 media::FRAME_NV12 | media::FRAME_P010 => {
                     self.upload_nv(renderer, &info, space, white_level)
                 }
-                #[cfg(unix)]
+                #[cfg(target_os = "linux")]
                 media::FRAME_DMABUF => {
                     self.upload_dmabuf(renderer, &mut source, &info, space, white_level)
                 }
@@ -2137,7 +2204,7 @@ impl VideoTexture {
         white_level: f32,
     ) -> bool {
         // A texture made for imports reads its chroma as red-green, uploads are luminance-alpha.
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if self.imported {
             self.destroy();
         }
@@ -2156,7 +2223,7 @@ impl VideoTexture {
     /// Imports a VAAPI picture's DMA-BUFs into the NV12 texture. When that cannot be done it says
     /// why once and maps the picture to memory instead, and the decoder maps the stream's next
     /// ones itself.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn upload_dmabuf(
         &mut self,
         renderer: *mut SDL_Renderer,
@@ -2208,6 +2275,7 @@ impl VideoTexture {
     /// Draws an HLG NV12, P010, VAAPI, or VideoToolbox picture with the plane shader
     /// (`hlg_through_planes`). Hardware surfaces are mapped to memory for this picture alone so a
     /// PQ or SDR picture after it keeps zero-copy import.
+    // Linux (VAAPI/NV12/P010) and macOS/iOS (VideoToolbox/NV12/P010) HLG plane-shader upload.
     #[cfg(unix)]
     fn upload_hlg(
         &mut self,
@@ -2250,7 +2318,7 @@ impl VideoTexture {
         self.upload_planar(renderer, &info, layout, white_level)
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(super) fn import(
         &mut self,
         renderer: *mut SDL_Renderer,

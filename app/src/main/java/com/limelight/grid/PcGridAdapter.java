@@ -41,6 +41,10 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 
+/**
+ * Grid adapter presenting paired and discovered PCs grouped by live status, with phone/card
+ * layouts, running-game labels, and primary actions.
+ */
 public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
     /** What a PC row says, in the order rows are listed. */
     public enum RowState {

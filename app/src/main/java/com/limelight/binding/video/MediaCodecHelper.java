@@ -18,6 +18,10 @@ import androidx.annotation.VisibleForTesting;
 import com.limelight.LimeLog;
 import com.limelight.preferences.PreferenceConfiguration;
 
+/**
+ * Android {@link MediaCodec} discovery, codec allowlists, vendor low-latency tuning keys, and
+ * device-specific decoder quirk checks.
+ */
 public class MediaCodecHelper {
     public static final boolean SHOULD_BYPASS_SOFTWARE_BLOCK = MediaCodecCapabilities.SHOULD_BYPASS_SOFTWARE_BLOCK;
 

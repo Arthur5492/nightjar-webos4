@@ -218,7 +218,7 @@ pub fn run() {
         assert!(!native.is_null(), "{}", crate::sdl::error());
         assert_eq!(crate::sdl::renderer_name(native), "metal");
         check_surfaces(native);
-        crate::sdl::destroy_renderer(native);
+        let _ = crate::sdl::destroy_renderer(native);
 
         let renderer = crate::sdl::create_renderer_with(window, true, false);
         assert!(!renderer.is_null(), "{}", crate::sdl::error());
@@ -232,7 +232,7 @@ pub fn run() {
         println!(
             "Metal readback passed for NV12/P010 imports and uploads, both scalers, PyroWave and packed modes {modes:#x}"
         );
-        crate::sdl::destroy_renderer(renderer);
+        let _ = crate::sdl::destroy_renderer(renderer);
         benchmark_fixture(window);
         SDL_DestroyWindow(window);
         SDL_Quit();
@@ -342,7 +342,7 @@ fn benchmark_fixture(window: *mut SDL_Window) {
             drop(native);
             drop(shader);
             video.destroy();
-            crate::sdl::destroy_renderer(renderer);
+            let _ = crate::sdl::destroy_renderer(renderer);
         }
     }
 }

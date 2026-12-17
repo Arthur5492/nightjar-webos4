@@ -2,6 +2,10 @@ package com.limelight.utils;
 
 import java.util.Arrays;
 
+/**
+ * Ring-buffer collector computing mean, p95, and p99 timings for frame intervals, Choreographer
+ * callbacks, input age, and timer jitter.
+ */
 public final class LatencyBenchmarkStats {
     public static final int FRAME_INTERVAL = 0;
     public static final int CALLBACK_DELAY = 1;

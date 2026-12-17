@@ -54,6 +54,10 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.content.ContextCompat;
 
+/**
+ * Activity for manually adding a host by IP/hostname or pairing via a scanned QR code or deep
+ * link.
+ */
 public class AddComputerManually extends NightjarActivity {
     private TextView hostText;
     private com.google.android.material.textfield.TextInputLayout hostInput;

@@ -50,6 +50,39 @@ fn source<'a>(id: u64, uid: &'a str, name: &'a str, online: bool, lib: &'a Libra
 }
 
 #[test]
+#[ignore = "release benchmark, run explicitly with --ignored --nocapture"]
+fn library_merge_benchmark() {
+    use std::time::{Duration, Instant};
+
+    let lib = Library {
+        revision: "r1".into(),
+        games: (1..=5000).map(|i| {
+            // Shuffle titles deterministically so the sort sees unsorted input.
+            game(&format!("uuid-{i}"), i, &format!("Game {:06} from a collection", i * 149 % 5000),
+                 Some(&format!("steam:{i}")), Some(("steam", "Steam")), Some(i % 4 != 0), false)
+        }).collect(),
+    };
+    let collections = lib.games.iter().map(|g| {
+        (g.install_id.clone(), vec![format!("Shelf {}", g.app_id % 16), "Favourite Games".into()])
+    }).collect();
+    let mut pc = source(1, "pc-a", "Living room", true, &lib);
+    pc.collections = Some(&collections);
+    let hidden: Vec<_> = lib.games.iter().step_by(10).map(|g| Favourite {
+        host: pc.unique_id.into(), install_id: g.install_id.clone(), app_id: g.app_id, title: String::new(),
+    }).collect();
+    let mut times = [Duration::ZERO; 11];
+    for elapsed in &mut times {
+        let start = Instant::now();
+        let (shown, away) = split_hidden(merge_library(&[pc]), &[pc], &hidden);
+        *elapsed = start.elapsed();
+        assert_eq!(away.len(), hidden.len());
+        assert_eq!(shown.len() + away.len(), lib.games.len());
+    }
+    times.sort_unstable();
+    println!("Merge {} games and hide {}, median {:?}", lib.games.len(), hidden.len(), times[times.len() / 2]);
+}
+
+#[test]
 fn merges_by_game_id_and_keeps_manual_apps_separate() {
     let lib_a = Library {
         revision: "r1".into(),
@@ -133,6 +166,127 @@ fn hidden_split_and_tracker_and_reconcile_work_end_to_end() {
     let repaired = reconcile_starred(&[stale_fav], &[src]).unwrap();
     assert_eq!(repaired[0].app_id, 101);
     assert_eq!(repaired[0].title, "Portal");
+}
+
+#[test]
+fn saved_games_keep_first_matches_and_only_repair_favourites_by_install_id() {
+    let lib = Library {
+        revision: "r1".into(),
+        games: [("", 7, "Bare"), ("A", 8, "First"), ("a", 9, "Second"),
+                ("B", 0, "Renamed"), ("c", 2, ""), ("d", 3, "Added"), ("", 3, "Later")]
+            .into_iter().map(|(id, app, name)| game(id, app, name, None, None, None, false)).collect(),
+    };
+    let src = source(1, "pc", "PC", true, &lib);
+    let saved = |id: &str, app_id| Favourite {
+        host: "pc".into(), install_id: id.into(), app_id, title: "Saved".into(),
+    };
+    let keys = [saved("a", 7), saved("A", 15), saved("b", 20), saved("c", 30),
+                saved("", 8), saved("d", 3), saved("other", 8)];
+    let repaired = reconcile_starred(&keys, &[src]).unwrap();
+    let values: Vec<_> = repaired.iter().map(|f| (f.app_id, f.title.as_str())).collect();
+    assert_eq!(values, [(8, "First"), (8, "First"), (20, "Renamed"), (2, "Saved"),
+                        (8, "Saved"), (3, "Added"), (8, "Saved")]);
+    assert_eq!(reconcile_starred(&repaired, &[src]), None);
+    let listings = build_hidden_listings(&keys, &[src]);
+    let names: Vec<_> = listings[0].games.iter().map(|g| g.title.as_str()).collect();
+    assert_eq!(names, ["Added", "Bare", "First", "First", "Renamed", "Saved", "Saved"]);
+    let missing = Source { library: None, ..src };
+    assert_eq!(reconcile_starred(&keys, &[missing, src]), None);
+    assert!(build_hidden_listings(&keys, &[missing, src])[0].games.iter().all(|g| g.title == "Saved"));
+}
+
+#[test]
+fn starred_rows_follow_the_first_paired_pc_and_keep_distinct_installs() {
+    let mut lib = Library {
+        revision: "r1".into(),
+        games: vec![
+            game("a", 9, "First", None, None, None, false),
+            game("b", 9, "Second", None, None, None, false),
+            game("", 0, "No app number", None, None, None, false),
+            game("c", 2, "Uninstalled", None, None, Some(false), false),
+        ],
+    };
+    lib.games.extend((10..=100).map(|i| game(&i.to_string(), i, "Game", None, None, None, false)));
+    let paired = source(1, "pc", "PC", true, &lib);
+    let unpaired = Source { id: 2, paired: false, library: None, ..paired };
+    let offline = Source { id: 3, unique_id: "away", online: false, library: None, ..paired };
+    let sources = [unpaired, paired, offline];
+    let saved = |id: &str, app_id| Favourite {
+        host: "pc".into(), install_id: id.into(), app_id, title: "Saved".into(),
+    };
+    let mut keys = vec![saved("A", 1), saved("b", 9), saved("", 9), saved("a", 7),
+                        saved("c", 2), saved("", 0), Favourite { host: "away".into(), ..saved("a", 9) }];
+    let first = favourite_games(&sources, &keys);
+    let labels: Vec<_> = first.iter().map(|s| (s.host, s.app_id, s.title.as_str())).collect();
+    assert_eq!(labels, [(1, 9, "First"), (1, 9, "Second"), (3, 9, "Saved")]);
+    assert_eq!(favourite_games(&sources, &keys[..4]), first[..2]);
+
+    keys.extend((10..=100).map(|i| saved(&i.to_string(), i)));
+    let hidden = [saved("a", 9), saved("20", 30), saved("", 40)];
+    for selected in [&keys[..7], &keys[..]] {
+        let all = favourite_games(&sources, selected);
+        assert_eq!(projections::favourites_shown(&sources, selected, &[]), all);
+        let expected: Vec<_> = all.into_iter()
+            .filter(|s| not_hidden(&sources, s.host, s.app_id, &hidden)).collect();
+        assert_eq!(projections::favourites_shown(&sources, selected, &hidden), expected);
+    }
+}
+
+#[test]
+fn indexed_hidden_games_agree_with_individual_lookups() {
+    let lib = Library {
+        revision: "r1".into(),
+        games: [("a", 1), ("b", 2), ("B", 3), ("c", 2), ("C", 2), ("", 4), ("Ä", 0)]
+            .into_iter().map(|(id, app)| game(id, app, id, None, None, None, false)).collect(),
+    };
+    let mut src = source(1, "pc", "PC", true, &lib);
+    let ids = ["", "A", "B", "c", "stale", "Ä", "ä"];
+    let saved = |host: &str, id: &str, app_id| Favourite {
+        host: host.into(), install_id: id.into(), app_id, title: String::new(),
+    };
+    for library in [Some(&lib), None] {
+        src.library = library;
+        for id in ids {
+            for app in 0..=4 {
+                let mut keys = vec![saved("other", "a", 1), saved("pc", id, app)];
+                for extra in [None, Some(saved("pc", "", app)), Some(saved("pc", "b", 2))] {
+                    keys.extend(extra);
+                    let lookup = hidden::HiddenGames::new(&src, &keys);
+                    for probe in ids {
+                        for number in 0..=4 {
+                            assert_eq!(lookup.contains(probe, number), is_hidden(&src, probe, number, &keys),
+                                "checking {probe:?}/{number} with {keys:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hidden_split_preserves_copy_order_and_drops_empty_entries() {
+    let lib = Library {
+        revision: "r".into(),
+        games: vec![game("a", 1, "A", Some("game"), None, None, false)],
+    };
+    let sources = [
+        source(1, "first", "First", true, &lib),
+        source(2, "second", "Second", true, &lib),
+        source(3, "third", "Third", true, &lib),
+    ];
+    let mut entries = merge_library(&sources);
+    entries.push(Entry { key: String::new(), title: String::new(), copies: Vec::new() });
+    let hidden = [Favourite { host: "second".into(), install_id: "A".into(), app_id: 1, title: "A".into() }];
+    for hosts in [&sources[..], &sources[..1]] {
+        let (shown, away) = split_hidden(entries.clone(), hosts, &hidden);
+        assert_eq!((shown.len(), away.len()), (1, 1));
+        assert_eq!(shown[0].copies.iter().map(|c| c.host).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(away[0].copies, entries[0].copies[1..2]);
+        assert_eq!(shown[0].key, away[0].key);
+        assert_eq!(shown[0].title, away[0].title);
+    }
+    assert_eq!(split_hidden(entries, &sources, &[]), (merge_library(&sources), vec![]));
 }
 
 #[test]
@@ -274,6 +428,50 @@ fn detail_identifies_other_device_and_classic_app_matching() {
 }
 
 #[test]
+fn filtering_cached_titles_before_sorting_preserves_the_order_and_counts() {
+    let lib = Library {
+        revision: "saved".into(),
+        games: vec![
+            game("i1", 1, "ÄBC", Some("steam:1"), Some(("steam", "Steam")), Some(true), false),
+            game("i2", 2, "äbc", Some("epic:2"), Some(("epic", "Epic")), Some(false), false),
+            game("i3", 3, "Gone", None, None, None, false),
+            game("i4", 4, "Arcade", None, None, None, false),
+            game("i5", 5, "Alias", None, None, None, false),
+        ],
+    };
+    let sources = [source(1, "pc", "PC", true, &lib)];
+    let mut entries = merge_library(&sources);
+    for (i, entry) in entries.iter_mut().enumerate() {
+        let copy = &mut entry.copies[0];
+        copy.added = entry.title != "Alias";
+        copy.last_played = (i % 2 == 0).then_some(123);
+        copy.playtime_minutes = (i % 3 == 0).then_some(17);
+        if i % 2 == 0 {
+            copy.collections = vec![" Coop ".into(), "cOOP".into(), "  ".into()];
+        }
+    }
+    let titles: Vec<_> = entries.iter().map(|e| e.title.to_lowercase()).collect();
+    let mut chips = library_filters(&entries);
+    let played = Played { sources: &sources, recents: &[] };
+    let matches = |e: &&Entry| e.title != "Gone";
+    filters::recount_filters(&mut chips, entries.iter().filter(matches), 0);
+    for chip in chips {
+        for by in HomeSort::ALL {
+            for order in HomeOrder::ALL {
+                let sort = Sort { by, order };
+                let expected: Vec<_> = filtered(&entries, &chip.filter, sort, played)
+                    .into_iter().filter(matches).map(|e| &e.key).collect();
+                let indices = filters::filtered_indices(&entries, &chip.filter, sort, played, |i| {
+                    (titles[i] != "gone").then_some(titles[i].as_str())
+                });
+                assert_eq!(chip.count, expected.len());
+                assert_eq!(indices.iter().map(|&i| &entries[i].key).collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn library_memo_invalidates_when_source_metadata_or_session_changes() {
     let lib = Library {
         revision: "r1".into(),
@@ -295,8 +493,10 @@ fn library_memo_invalidates_when_source_metadata_or_session_changes() {
     assert!(!first.shown()[0].running());
 
     // Identical inputs hit the cache without re-merging.
-    let _ = memo.get(&[src], &[]);
+    let hit = memo.get(&[src], &[]);
     assert_eq!(memo.merges(), 1);
+    assert!(std::ptr::eq(first.all(), first.shown()));
+    assert!(std::ptr::eq(first.shown(), hit.shown()));
 
     // Renaming the PC must invalidate the memo.
     let mut renamed = src;
@@ -394,6 +594,15 @@ fn zero_installed_chips_distinct_install_ids_and_newer_recents_follow_policy() {
         at: 250,
     }];
     assert_eq!(last_played(&entries[0], &[s1], &recents), Some(250));
+    let recent = |id: &str, host: &str, at| Recent {
+        install_id: id.into(), host: host.into(), at, ..recents[0].clone()
+    };
+    let history = [recent("ID-OLD", "pc-1", 50), recent("new", "pc-1", 500),
+                   recent("id-old", "other", 400), recent("", "pc-1", 150)];
+    assert_eq!(last_played(&entries[0], &[s1], &history[..3]), Some(100));
+    assert_eq!(last_played(&entries[0], &[], &history), Some(150));
+    let moved = Source { unique_id: "other", ..s1 };
+    assert_eq!(last_played(&entries[0], &[moved], &history), Some(400));
 }
 
 #[test]

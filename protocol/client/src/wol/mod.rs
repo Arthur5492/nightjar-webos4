@@ -28,6 +28,7 @@ pub struct WakeHost<'a> {
     pub fallback_http_port: u16,
 }
 
+// POSIX/Unix (Linux, Android, macOS, iOS): resolve IPv6 interface-name scope via if_nametoindex.
 #[cfg(unix)]
 fn scope_id_from_name(name: &str) -> u32 {
     let Ok(c_name) = std::ffi::CString::new(name) else {
@@ -37,6 +38,7 @@ fn scope_id_from_name(name: &str) -> u32 {
     unsafe { libc::if_nametoindex(c_name.as_ptr()) }
 }
 
+// Non-Unix platforms (Windows): fall back to scope_id = 0 for non-numeric IPv6 zone names.
 #[cfg(not(unix))]
 fn scope_id_from_name(_name: &str) -> u32 {
     0

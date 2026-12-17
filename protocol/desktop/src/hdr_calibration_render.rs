@@ -196,6 +196,14 @@ impl Painter {
     }
 }
 
+/// The pattern's SDR white (nits) and the headroom it claims. A headroom above the screen's makes
+/// SDL's Metal renderer tone map the pattern: both levels then land below the screen's limit and the
+/// inner square never disappears. iPhone Duo claims none, so the screen itself clips the pattern,
+/// and takes the stream's SDR white, so the step ends at the brightest level a stream can show.
+const fn pattern_reference(duo: bool) -> (f32, f32) {
+    if duo { (203.0, 1.0) } else { (80.0, 125.0) }
+}
+
 fn create_swatch_texture(renderer: *mut SDL_Renderer, mode: TextureMode) -> Option<*mut SDL_Texture> {
     let (format, space) = match mode {
         TextureMode::Pq10 => (SDL_PIXELFORMAT_ABGR2101010, SDL_COLORSPACE_HDR10),
@@ -218,8 +226,9 @@ fn create_swatch_texture(renderer: *mut SDL_Renderer, mode: TextureMode) -> Opti
             i64::from(space.0),
         );
         if mode == TextureMode::Pq10 {
-            SDL_SetFloatProperty(props, SDL_PROP_TEXTURE_CREATE_SDR_WHITE_POINT_FLOAT, 80.0);
-            SDL_SetFloatProperty(props, SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT, 125.0);
+            let (white, headroom) = pattern_reference(crate::ios_bridge::known_foldable());
+            SDL_SetFloatProperty(props, SDL_PROP_TEXTURE_CREATE_SDR_WHITE_POINT_FLOAT, white);
+            SDL_SetFloatProperty(props, SDL_PROP_TEXTURE_CREATE_HDR_HEADROOM_FLOAT, headroom);
         }
         let tex = SDL_CreateTextureWithProperties(renderer, props);
         SDL_DestroyProperties(props);
@@ -273,6 +282,14 @@ mod tests {
         assert_eq!(f32_to_f16(12.5), 0x4A40); // 1000 nits
         assert_eq!(f32_to_f16(50.0), 0x5240); // 4000 nits
         assert_eq!(f32_to_f16(-1.0), 0x0000);
+    }
+
+    #[test]
+    fn only_a_duo_shows_the_pattern_without_tone_mapping() {
+        assert_eq!(pattern_reference(false), (80.0, 125.0), "the author's, on every other device");
+        let (white, headroom) = pattern_reference(true);
+        assert!(headroom <= 1.0, "no screen has less, so SDL leaves the pattern as it is");
+        assert_eq!(white, 203.0, "the white a PQ stream is drawn with");
     }
 
     #[test]

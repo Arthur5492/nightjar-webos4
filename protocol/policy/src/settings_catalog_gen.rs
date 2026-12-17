@@ -4,9 +4,9 @@
 use std::ops::RangeInclusive;
 
 /// Total Android settings rows documented in `settings.toml`.
-pub const ANDROID_SETTING_COUNT: usize = 207;
+pub const ANDROID_SETTING_COUNT: usize = 211;
 /// Total Desktop `Settings` fields declared in `settings.toml`.
-pub const DESKTOP_SETTING_COUNT: usize = 162;
+pub const DESKTOP_SETTING_COUNT: usize = 166;
 
 /// Default Hold Guide to open the Control Center duration in milliseconds.
 pub const DEFAULT_GUIDE_MENU_HOLD_MS: u32 = 1000;
@@ -144,7 +144,6 @@ pub const DESKTOP_RETIRED_KEYS: &[RetiredKey] = &[
     RetiredKey { key: "drop_late_frames", replacement: "" },
     RetiredKey { key: "host_frame_times", replacement: "" },
     RetiredKey { key: "present_at_host_times", replacement: "vrr" },
-    RetiredKey { key: "vrr_tear_free", replacement: "vrr" },
     RetiredKey { key: "vrr_wait", replacement: "" },
     RetiredKey { key: "early_decode", replacement: "" },
     RetiredKey { key: "vulkan_video_first", replacement: "" },
@@ -290,6 +289,12 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "checkbox_fractional_vsync",
         desktop_key: "fractional_vsync",
+        tier: "more",
+        scope: "global",
+    },
+    SharedSetting {
+        android_key: "checkbox_phase_lock",
+        desktop_key: "phase_lock",
         tier: "more",
         scope: "global",
     },
@@ -687,6 +692,12 @@ pub const SHARED_SETTINGS: &[SharedSetting] = &[
     SharedSetting {
         android_key: "checkbox_small_icon_mode",
         desktop_key: "home_card_size",
+        tier: "more",
+        scope: "global",
+    },
+    SharedSetting {
+        android_key: "checkbox_home_artwork",
+        desktop_key: "home_artwork",
         tier: "more",
         scope: "global",
     },

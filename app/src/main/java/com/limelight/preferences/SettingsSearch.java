@@ -4,6 +4,10 @@ import java.text.Normalizer;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
+/**
+ * Diacritic-insensitive multi-word query matcher filtering preference rows by title, summary,
+ * and category.
+ */
 final class SettingsSearch {
     private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");

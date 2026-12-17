@@ -4,6 +4,10 @@ import com.limelight.LimeLog;
 
 import java.util.function.Consumer;
 
+/**
+ * Asynchronous USB audio playback and microphone capture worker driving DualSense waveform
+ * haptics, speaker, headphone audio, and mic streams.
+ */
 final class DualSenseHaptics implements AutoCloseable {
     private final DualSenseHapticsQueue queue = new DualSenseHapticsQueue();
     private final DualSenseUsbAudio audio;

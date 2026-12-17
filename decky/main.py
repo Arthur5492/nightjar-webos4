@@ -36,7 +36,11 @@ from nightjar_decky.flatpak import (  # noqa: E402
     detect_installation,
 )
 from nightjar_decky.host_probe import DEFAULT_PROBE_TIMEOUT_SECS, probe_host, probe_hosts  # noqa: E402
-from nightjar_decky.launcher import launch_flatpak  # noqa: E402
+from nightjar_decky.launcher import (  # noqa: E402
+    launch_flatpak,
+    prepare_steam_launch,
+    save_managed_shortcut_id,
+)
 from nightjar_decky.wol import send_wol  # noqa: E402
 
 
@@ -46,9 +50,16 @@ _INSTALL_CACHE_TTL_SECS = 60.0
 class Plugin:
     """Decky Loader backend methods invoked from the Quick Access Panel UI."""
 
-    def __init__(self, *, home: Path | None = None, env: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        home: Path | None = None,
+        env: dict[str, str] | None = None,
+        settings_dir: Path | None = None,
+    ) -> None:
         self._home = home
         self._env = env
+        self._settings_dir_override = settings_dir
         self._install_lock = threading.Lock()
         self._install_cache: tuple[float, FlatpakInstall] | None = None
 
@@ -60,6 +71,14 @@ class Plugin:
 
     async def _uninstall(self) -> None:
         decky.logger.info("Nightjar Decky plugin uninstalled")
+
+    def _effective_settings_dir(self) -> Path | None:
+        if self._settings_dir_override is not None:
+            return self._settings_dir_override
+        raw = getattr(decky, "DECKY_PLUGIN_SETTINGS_DIR", None)
+        if raw:
+            return Path(str(raw))
+        return None
 
     def _effective_home(self) -> Path:
         if self._home is not None:
@@ -267,6 +286,94 @@ class Plugin:
         )
         launched["resumed_directly"] = target_app is not None
         return launched
+
+    async def get_launch_spec(
+        self,
+        host_id: str | None = None,
+        app_name: str | None = None,
+        resume: bool = False,
+    ) -> dict[str, Any]:
+        """Return executable and arguments for a Steam-managed launch in Game Mode."""
+        return await asyncio.to_thread(self._get_launch_spec_sync, host_id, app_name, resume)
+
+    def _get_launch_spec_sync(
+        self,
+        host_id: str | None = None,
+        app_name: str | None = None,
+        resume: bool = False,
+    ) -> dict[str, Any]:
+        host_ref: str | None = None
+        target_app = app_name.strip() if app_name and app_name.strip() else None
+        if resume:
+            if not host_id or not host_id.strip():
+                return prepare_steam_launch(
+                    install=FlatpakInstall(installed=False, error="Paired host was not specified."),
+                    settings_dir=self._effective_settings_dir(),
+                )
+            snapshot = self._load_config()
+            host = self._find_host(snapshot, host_id)
+            if host is None:
+                return {
+                    **prepare_steam_launch(
+                        install=FlatpakInstall(
+                            installed=False,
+                            error=f"Paired host {host_id!r} was not found in Nightjar's config.",
+                        ),
+                        settings_dir=self._effective_settings_dir(),
+                    ),
+                    "resumed_directly": False,
+                }
+            if target_app is None:
+                result = probe_host(host, snapshot.identity, timeout=DEFAULT_PROBE_TIMEOUT_SECS)
+                if not result.online:
+                    return {
+                        **prepare_steam_launch(
+                            install=FlatpakInstall(
+                                installed=False,
+                                error=f"{host.display_name} is offline.",
+                            ),
+                            settings_dir=self._effective_settings_dir(),
+                        ),
+                        "resumed_directly": False,
+                    }
+                if result.running_app_id <= 0:
+                    return {
+                        **prepare_steam_launch(
+                            install=FlatpakInstall(
+                                installed=False,
+                                error=f"No game is currently running on {host.display_name}.",
+                            ),
+                            settings_dir=self._effective_settings_dir(),
+                        ),
+                        "resumed_directly": False,
+                    }
+                target_app = result.running_app_ref
+            host_ref = host.cli_ref
+        elif host_id and host_id.strip():
+            snapshot = self._load_config()
+            matched = self._find_host(snapshot, host_id)
+            host_ref = matched.cli_ref if matched is not None else host_id.strip()
+
+        env = self._effective_env()
+        install = self._detect_installation_cached(env)
+        spec = prepare_steam_launch(
+            host_ref=host_ref,
+            app_ref=target_app,
+            install=install,
+            settings_dir=self._effective_settings_dir(),
+        )
+        if resume:
+            spec["resumed_directly"] = target_app is not None
+        return spec
+
+    async def set_managed_shortcut_id(self, app_id: int | None = None) -> dict[str, Any]:
+        """Persist or clear the AppID of Nightjar Decky's own managed Steam shortcut."""
+        saved = await asyncio.to_thread(
+            save_managed_shortcut_id,
+            self._effective_settings_dir(),
+            app_id,
+        )
+        return {"ok": saved, "app_id": app_id}
 
     async def check_flatpak_update(self) -> dict[str, Any]:
         """Check whether an update is available for Nightjar's Flatpak."""

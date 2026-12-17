@@ -86,4 +86,6 @@
     <string name="host_hibernate_accepted">%1$s を休止状態にしています</string>
     <string name="host_hibernate_refused_title">%1$s を休止状態にできませんでした</string>
     <string name="host_hibernate_unconfirmed_title">%1$s は休止状態になる可能性があります</string>
+    <string name="title_home_artwork">ホームのアートワーク</string>
+    <string name="summary_home_artwork">ホームの背面に注目ゲームのアートワークを表示します。オフにすると無地の背景になりますが、タイルのカバーやゲームページはそのままです。</string>
 </resources>

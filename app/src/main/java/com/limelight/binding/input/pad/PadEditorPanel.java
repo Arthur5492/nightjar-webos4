@@ -55,12 +55,12 @@ final class PadEditorPanel {
     private final PadStudioInspector inspector;
     private PadCustomInspector customInspector;
     private final View panel, tray, sizeRow, opacityRow, controlSection, pointerMode, mouseCard, cameraCard, thisGame;
-    private final MaterialSwitch thisController, autoHideDesktop;
+    private final MaterialSwitch thisController, autoHideDesktop, dragAimSwitch;
     /** The Touch area row (#172): its slider in percent of the box, and the value at its end. */
     private final View reachRow;
     private final Slider reach;
     private final TextView reachText;
-    private boolean settingReach;
+    private boolean settingReach, settingDragAim;
     private final LinearLayout layoutSection, options, addSection;
     private final TextView selection, sizeText, opacityText, hint;
     private final MaterialButton hide, split, join, hapticsButton;
@@ -143,6 +143,10 @@ final class PadEditorPanel {
             if (sel == null) return;
             editor.showSubDialog(PadStylePickers.createHapticDialog(
                     context, editor.draft().spec(sel).haptic, editor::setSelectedControlHaptic));
+        });
+        dragAimSwitch = panel.findViewById(R.id.pad_editor_drag_aim);
+        dragAimSwitch.setOnCheckedChangeListener((button, checked) -> {
+            if (!settingDragAim) editor.setSelectedControlDragAim(checked);
         });
         hint = panel.findViewById(R.id.pad_editor_hint);
         opacity = panel.findViewById(R.id.pad_editor_opacity);
@@ -472,6 +476,13 @@ final class PadEditorPanel {
             hapticsButton.setText(hs == null || hs.isDefault()
                     ? context.getString(R.string.pad_haptic_title)
                     : context.getString(R.string.pad_haptic_title) + ": " + PadStylePickers.hapticSummary(context, hs));
+        }
+        boolean canDragAim = selected != null && selected.supportsDragAim();
+        dragAimSwitch.setVisibility(canDragAim ? View.VISIBLE : View.GONE);
+        if (canDragAim) {
+            settingDragAim = true;
+            dragAimSwitch.setChecked(spec.dragAim);
+            settingDragAim = false;
         }
         boolean pointerPad = selected == PadLayout.Control.POINTER_PAD;
         pointerMode.setVisibility(pointerPad ? View.VISIBLE : View.GONE);

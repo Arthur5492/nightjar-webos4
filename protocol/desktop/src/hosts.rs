@@ -146,10 +146,10 @@ pub struct Hosts {
     stun: bool,
     _mdns: Option<mdns_sd::ServiceDaemon>,
     /// Generation of the active mDNS browse (`MDNS_PROBE_GEN`), recorded even before `identity` lands.
-    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "tvos"), allow(dead_code))]
     mdns_discovery_gen: Option<u64>,
     /// Latest discovery generation for which the unicast fallback probe (`mdns-probe`) was spawned.
-    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "tvos"), allow(dead_code))]
     mdns_probe_spawned_gen: Option<u64>,
     /// Whether this network is being searched for PCs: the first run's orbit runs on it.
     pub(crate) discovering: bool,
@@ -429,7 +429,7 @@ impl Hosts {
 
     /// Starts polling every due host; returns `true` when at least one host started polling.
     pub fn poll_tracked(&mut self, shown: bool, waking: Option<u64>) -> bool {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         self.update_discovery_state();
         if self.identity.is_none() {
             return false;

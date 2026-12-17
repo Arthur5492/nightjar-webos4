@@ -95,7 +95,7 @@ mod imp {
 
     pub struct VideoDecoder(*mut c_void);
 
-    // The decoder is used from one thread at a time.
+    // SAFETY: the underlying libavcodec decoder is accessed from one thread at a time.
     unsafe impl Send for VideoDecoder {}
 
     impl VideoDecoder {
@@ -152,34 +152,42 @@ mod imp {
         }
 
         pub fn width(&self) -> i32 {
+            // SAFETY: `self.0` is a live decoder handle returned by `nj_decoder_open`.
             unsafe { ffi::nj_frame_width(self.0) }
         }
 
         pub fn height(&self) -> i32 {
+            // SAFETY: `self.0` is a live decoder handle returned by `nj_decoder_open`.
             unsafe { ffi::nj_frame_height(self.0) }
         }
 
         pub fn format(&self) -> i32 {
+            // SAFETY: `self.0` is a live decoder handle returned by `nj_decoder_open`.
             unsafe { ffi::nj_frame_format(self.0) }
         }
 
         pub fn primaries(&self) -> i32 {
+            // SAFETY: `self.0` is a live decoder handle returned by `nj_decoder_open`.
             unsafe { ffi::nj_frame_primaries(self.0) }
         }
 
         pub fn transfer(&self) -> i32 {
+            // SAFETY: `self.0` is a live decoder handle returned by `nj_decoder_open`.
             unsafe { ffi::nj_frame_transfer(self.0) }
         }
 
         pub fn pts(&self) -> i64 {
+            // SAFETY: `self.0` is a live decoder handle returned by `nj_decoder_open`.
             unsafe { ffi::nj_frame_pts(self.0) }
         }
 
         pub fn depth(&self) -> i32 {
+            // SAFETY: `self.0` is a live decoder handle returned by `nj_decoder_open`.
             unsafe { ffi::nj_frame_depth(self.0) }
         }
 
         pub fn crop(&mut self, width: i32, height: i32) {
+            // SAFETY: `self.0` is a live decoder handle returned by `nj_decoder_open`.
             unsafe { ffi::nj_frame_crop(self.0, width, height) }
         }
 
@@ -191,6 +199,7 @@ mod imp {
         }
 
         pub fn luma(&self, x: i32, y: i32) -> u32 {
+            // SAFETY: `self.0` is a live decoder handle returned by `nj_decoder_open`.
             unsafe { ffi::nj_frame_luma(self.0, x, y) }
         }
 
@@ -198,18 +207,21 @@ mod imp {
             let Ok(path) = CString::new(path) else {
                 return false;
             };
+            // SAFETY: `self.0` is a live decoder handle and `path` is a NUL-terminated C string.
             unsafe { ffi::nj_frame_dump(self.0, path.as_ptr()) == 0 }
         }
     }
 
     impl Drop for VideoDecoder {
         fn drop(&mut self) {
+            // SAFETY: `self.0` was opened by `nj_decoder_open` and is closed once on drop.
             unsafe { ffi::nj_decoder_close(self.0) }
         }
     }
 
     pub struct OpusDecoder(*mut c_void);
 
+    // SAFETY: the underlying libopus decoder is accessed from one thread at a time.
     unsafe impl Send for OpusDecoder {}
 
     impl OpusDecoder {
@@ -257,6 +269,7 @@ mod imp {
 
     impl Drop for OpusDecoder {
         fn drop(&mut self) {
+            // SAFETY: `self.0` was created by `opus_multistream_decoder_create` and is freed once.
             unsafe { ffi::opus_multistream_decoder_destroy(self.0) }
         }
     }

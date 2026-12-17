@@ -91,7 +91,7 @@ impl JniNativeTransport {
                 }
             }
         };
-        let envelope: Value =
+        let mut envelope: Value =
             serde_json::from_str(&text).map_err(|e| format!("malformed callback JSON: {e}"))?;
         if let Some(err) = envelope.get("error") {
             let kind = err
@@ -105,8 +105,8 @@ impl JniNativeTransport {
             return Err(format!("__nj_kind:{kind}__{msg}"));
         }
         envelope
-            .get("ok")
-            .cloned()
+            .get_mut("ok")
+            .map(Value::take)
             .ok_or_else(|| "missing ok field in transport reply".to_owned())
     }
 }
@@ -128,7 +128,7 @@ impl NativeTransport for JniNativeTransport {
             ""
         };
         let ok = self.invoke(&host.uuid, "library", arg)?;
-        serde_json::from_value::<NativeLibrary>(ok).map_err(|e| format!("malformed library: {e}"))
+        NativeLibrary::from_json(ok).map_err(|e| format!("malformed library: {e}"))
     }
 
     fn session(&self, host: &HostDescriptor) -> Result<Session, String> {
