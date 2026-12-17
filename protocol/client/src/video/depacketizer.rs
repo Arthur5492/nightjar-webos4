@@ -9,9 +9,9 @@ use std::ops::Range;
 
 use super::queue::RtpTimestampUnwrapper;
 use super::{
-    is_before24, is_before32, le32, BufferType, Codec, Frame, FrameBuffer, FrameType, Io, Packet,
-    VideoConfig, VideoSignal, VideoSink, COLORSPACE_REC_2020, FLAG_CONTAINS_PIC_DATA, FLAG_EOF,
-    FLAG_SOF, NV_VIDEO_PACKET_SIZE,
+    BufferType, COLORSPACE_REC_2020, Codec, FLAG_CONTAINS_PIC_DATA, FLAG_EOF, FLAG_SOF, Frame,
+    FrameBuffer, FrameType, Io, NV_VIDEO_PACKET_SIZE, Packet, VideoConfig, VideoSignal, VideoSink,
+    is_before24, is_before32, le32,
 };
 
 const CONSECUTIVE_DROP_LIMIT: u32 = 120;
@@ -68,6 +68,9 @@ pub(super) struct Depacketizer {
     first_packet_rtp_timestamp: u32,
     gf16_rtp_unwrap: RtpTimestampUnwrapper,
     frame_capture_start_host_us: u64,
+    /// The frame number (`start_frame_number`) at the moment `io.stats.frame_drops` last
+    /// incremented. Every intact frame already queued before that loss has `frame.number <` this.
+    last_drop_boundary: Option<u32>,
     drop_state_pending: bool,
     idr_frame_processed: bool,
     consecutive_frame_drops: u32,
@@ -162,6 +165,7 @@ impl Depacketizer {
             first_packet_rtp_timestamp: 0,
             gf16_rtp_unwrap: RtpTimestampUnwrapper::default(),
             frame_capture_start_host_us: 0,
+            last_drop_boundary: None,
             drop_state_pending: false,
             idr_frame_processed: false,
             consecutive_frame_drops: 0,
@@ -216,6 +220,11 @@ impl Depacketizer {
         self.idr_frame_processed
     }
 
+    /// The first lost/unconfirmed frame number recorded when `frame_drops` last incremented.
+    pub(super) fn last_drop_boundary(&self) -> Option<u32> {
+        self.last_drop_boundary
+    }
+
     fn cleanup_frame_state(&mut self) {
         self.data.clear();
         self.buffers.clear();
@@ -225,6 +234,7 @@ impl Depacketizer {
     /// Drops the frame in progress and decides whether recovery needs a key frame or RFI.
     fn drop_frame_state<S: VideoSink>(&mut self, io: &mut Io<S>) {
         self.decoder_overflow = false;
+        self.last_drop_boundary = Some(self.start_frame_number);
         io.stats.frame_drops += 1;
         self.reset_dropped_frame(io);
     }
@@ -747,7 +757,10 @@ impl Depacketizer {
                     cur.length += cur.offset - sei.start;
                     cur.offset = sei.start;
                 }
-                if !had_pps && cur.offset == 0 && cur.length == gf.data.len() && self.data.is_empty()
+                if !had_pps
+                    && cur.offset == 0
+                    && cur.length == gf.data.len()
+                    && self.data.is_empty()
                 {
                     self.queue_owned_fragment(&mut gf.data);
                 } else {

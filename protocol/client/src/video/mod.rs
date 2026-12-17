@@ -179,7 +179,9 @@ impl Frame {
     /// Each buffer's type and bytes, in order.
     pub fn buffer_slices(&self) -> impl Iterator<Item = (BufferType, &[u8])> {
         let data = self.data.as_slice();
-        self.buffers.iter().map(move |b| (b.kind, &data[b.range.clone()]))
+        self.buffers
+            .iter()
+            .map(move |b| (b.kind, &data[b.range.clone()]))
     }
 }
 
@@ -431,11 +433,7 @@ impl Packet {
 }
 
 fn rtp_data_offset(header: u8) -> usize {
-    if header & FLAG_EXTENSION != 0 {
-        16
-    } else {
-        12
-    }
+    if header & FLAG_EXTENSION != 0 { 16 } else { 12 }
 }
 
 const FLAG_EXTENSION: u8 = 0x10;
@@ -456,7 +454,7 @@ fn is_before24(x: u32, y: u32) -> bool {
     (x.wrapping_sub(y) & 0xFF_FFFF) > 0x7F_FFFF
 }
 
-fn is_before32(x: u32, y: u32) -> bool {
+pub(crate) fn is_before32(x: u32, y: u32) -> bool {
     x.wrapping_sub(y) > 0x7FFF_FFFF
 }
 
@@ -1214,6 +1212,13 @@ impl VideoReceiver {
             .as_ref()
             .and_then(|g| g.current_frame)
             .unwrap_or_else(|| self.queue.current_frame_number())
+    }
+
+    /// The first lost/unconfirmed frame number recorded when `stats.frame_drops` last incremented.
+    /// Every intact frame already handed to the decode queue before that loss is strictly before
+    /// this number (under [`is_before32`]).
+    pub(crate) fn last_drop_boundary(&self) -> Option<u32> {
+        self.depacketizer.last_drop_boundary()
     }
 
     pub fn stats(&self) -> VideoStats {

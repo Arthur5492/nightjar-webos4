@@ -190,6 +190,7 @@ impl Streaming {
         let host = self.doctor_v2.snapshot.as_ref().filter(|_| offered);
         let diagnosis = policy::diagnose(&report, host, &stream, &device, &can);
         let mut technical = doctor::report_text(&report);
+        let wlan_hint = self.doctor.wlan_streaming_hint();
         let hints = [
             doctor::packed_hint(&report, packed),
             self.doctor.receive_buffer_hint(),
@@ -199,7 +200,10 @@ impl Streaming {
             technical.push_str("\n\n");
             technical.push_str(&hint);
         }
-        let extra_advice: Vec<String> = steamos_vrr_hint.into_iter().collect();
+        let extra_advice: Vec<String> = [wlan_hint, steamos_vrr_hint]
+            .into_iter()
+            .flatten()
+            .collect();
         Look {
             diagnosis,
             // A guest only while the PC knows the stream and names another device its owner.

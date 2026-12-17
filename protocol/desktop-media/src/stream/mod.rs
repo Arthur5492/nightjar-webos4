@@ -592,9 +592,9 @@ pub struct Streaming {
     confined_rect: Option<(i32, i32, i32, i32)>,
     /// Captured motion sent from the thread that reads the mouse.
     pub direct_motion: direct_motion::DirectMotion,
-    /// Wi-Fi in media streaming mode for the stream.
+    /// Wi-Fi in media streaming mode for the stream, re-armed on WLAN roam/reconnect events.
     #[cfg(windows)]
-    _wlan: Option<wlan::StreamingMode>,
+    wlan: Option<wlan::StreamingMode>,
     offset: ClockOffset,
     /// Conservative clock-sync tracker unified over both Rubylight 0x5537 and Vibepollo 0x5510/0x5511.
     capture_clock: CaptureClockTracker,
