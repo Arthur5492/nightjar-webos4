@@ -102,6 +102,7 @@ fn feature_key(feature: Feature) -> &'static str {
         Feature::AckedLtr => "acked_ltr",
         Feature::HdrCalibration => "hdr_calibration",
         Feature::GamepadOverride => "gamepad_override",
+        Feature::WifiKeepAwake => "wifi_keep_awake",
     }
 }
 
@@ -251,6 +252,7 @@ mod tests {
         let xml = r#"<root status_code="200"><appversion>7.1.431.-1</appversion><PairStatus>1</PairStatus>
             <RustHostVersion>3.0.0</RustHostVersion><Permission>4294967295</Permission>
             <NativeApiVersion>1</NativeApiVersion><GamepadOverrideVersion>1</GamepadOverrideVersion>
+            <WifiKeepAwakeVersion>1</WifiKeepAwakeVersion>
         </root>"#;
         let out: Value = serde_json::from_str(&call(Some(
             &json!({"op": "from_xml", "xml": xml}).to_string(),
@@ -282,6 +284,7 @@ mod tests {
         assert_eq!(ok["features"]["host_update"]["state"], "supported");
         assert_eq!(ok["features"]["pairing_approve"]["state"], "supported");
         assert_eq!(ok["features"]["gamepad_override"]["state"], "supported");
+        assert_eq!(ok["features"]["wifi_keep_awake"]["state"], "supported");
 
         let round_json = ok["json"].as_str().unwrap();
         let round: Value = serde_json::from_str(&call(Some(
@@ -291,6 +294,10 @@ mod tests {
         assert_eq!(round["ok"]["features"]["pc_restart"]["state"], "supported");
         assert_eq!(
             round["ok"]["features"]["gamepad_override"]["state"],
+            "supported"
+        );
+        assert_eq!(
+            round["ok"]["features"]["wifi_keep_awake"]["state"],
             "supported"
         );
     }

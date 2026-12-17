@@ -749,4 +749,6 @@
     <string name="vulkan_front_buffer_unavailable">Buffer frontal indisponível para esta transmissão. Usando a apresentação padrão do Vulkan.</string>
     <string name="title_phase_lock">Bloqueio de fase da tela</string>
     <string name="summary_phase_lock">Informa o tempo de atualização da tela a um PC compatível para os quadros chegarem logo antes da exibição, reduzindo latência e engasgos sem atraso extra. Deixe ativado, a menos que a atualização da tela seja instável.</string>
+    <string name="title_wifi_keepawake">Manter Wi-Fi ativo</string>
+    <string name="summary_wifi_keepawake">Impede que a economia de energia do Wi-Fi agrupe quadros em engasgos, preenchendo pausas silenciosas com pacotes minúsculos. Aumenta levemente o consumo de bateria no Wi-Fi; requer suporte do PC.</string>
 </resources>

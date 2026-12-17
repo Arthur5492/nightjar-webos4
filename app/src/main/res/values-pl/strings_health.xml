@@ -76,4 +76,7 @@
     <string name="doctor_technical_show">Pokaż pomiary techniczne</string>
     <string name="doctor_technical_hide">Ukryj pomiary techniczne</string>
     <string name="doctor_technical_host">Komputer: %1$d z %2$d obrazów z opóźnieniem\nUtracony czas w ms: przechwytywanie %3$s, konwersja kolorów %4$s, kodowanie %5$s, pakietowanie %6$s, wysyłanie %7$s\nKoder: %8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">Utrzymuj Wi-Fi aktywne (ten strumień)</string>
+    <string name="doctor_undo_wifi_keepawake">Cofnij utrzymywanie aktywnego Wi-Fi</string>
+    <string name="doctor_advice_wifi_keepawake">Włącz „Utrzymuj Wi-Fi aktywne” w Ustawieniach, jeśli oszczędzanie energii Wi-Fi nadal grupuje klatki.</string>
 </resources>

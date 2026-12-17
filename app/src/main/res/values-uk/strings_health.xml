@@ -76,4 +76,7 @@
     <string name="doctor_technical_show">Показати технічні вимірювання</string>
     <string name="doctor_technical_hide">Приховати технічні вимірювання</string>
     <string name="doctor_technical_host">ПК: %1$d з %2$d зображень із запізненням\nВтрачений час, мс: захоплення %3$s, перетворення кольору %4$s, кодування %5$s, пакетизація %6$s, надсилання %7$s\nКодувальник: %8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">Не давати Wi-Fi засинати (цей стрім)</string>
+    <string name="doctor_undo_wifi_keepawake">Скасувати утримання Wi-Fi</string>
+    <string name="doctor_advice_wifi_keepawake">Увімкніть «Не давати Wi-Fi засинати» в налаштуваннях, якщо енергозбереження Wi-Fi далі групує кадри.</string>
 </resources>

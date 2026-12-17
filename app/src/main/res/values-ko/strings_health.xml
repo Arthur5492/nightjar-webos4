@@ -70,4 +70,7 @@
     <string name="doctor_technical_show">기술 측정값 표시</string>
     <string name="doctor_technical_hide">기술 측정값 숨기기</string>
     <string name="doctor_technical_host">PC: 이미지 %2$d개 중 %1$d개 지연\n손실 시간(ms): 캡처 %3$s, 색 변환 %4$s, 인코딩 %5$s, 패킷화 %6$s, 전송 %7$s\n인코더: %8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">Wi-Fi 절전 방지 (이 스트림)</string>
+    <string name="doctor_undo_wifi_keepawake">Wi-Fi 절전 방지 되돌리기</string>
+    <string name="doctor_advice_wifi_keepawake">Wi-Fi 절전 기능이 계속 프레임을 몰아서 보낸다면 설정에서 ‘Wi-Fi 절전 방지’를 켜세요.</string>
 </resources>

@@ -70,4 +70,7 @@
     <string name="doctor_technical_show">显示技术测量数据</string>
     <string name="doctor_technical_hide">隐藏技术测量数据</string>
     <string name="doctor_technical_host">电脑：%2$d 帧画面中有 %1$d 帧延迟\n损失时间（毫秒）：采集 %3$s，色彩转换 %4$s，编码 %5$s，打包 %6$s，发送 %7$s\n编码器：%8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">保持 Wi-Fi 唤醒（本次串流）</string>
+    <string name="doctor_undo_wifi_keepawake">撤销保持 Wi-Fi 唤醒</string>
+    <string name="doctor_advice_wifi_keepawake">如果 Wi-Fi 省电机制仍持续将画面攒批发送，请在设置中开启“保持 Wi-Fi 唤醒”。</string>
 </resources>

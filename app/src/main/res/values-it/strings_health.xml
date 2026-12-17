@@ -72,4 +72,7 @@
     <string name="doctor_technical_show">Mostra misurazioni tecniche</string>
     <string name="doctor_technical_hide">Nascondi misurazioni tecniche</string>
     <string name="doctor_technical_host">PC: %1$d immagini su %2$d in ritardo\nTempo perso in ms: acquisizione %3$s, conversione colore %4$s, codifica %5$s, pacchettizzazione %6$s, invio %7$s\nEncoder: %8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">Mantieni il Wi-Fi attivo (questo stream)</string>
+    <string name="doctor_undo_wifi_keepawake">Annulla mantieni Wi-Fi attivo</string>
+    <string name="doctor_advice_wifi_keepawake">Attiva «Mantieni il Wi-Fi attivo» nelle Impostazioni se il risparmio energetico Wi-Fi continua a raggruppare i fotogrammi.</string>
 </resources>

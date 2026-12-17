@@ -70,4 +70,7 @@
     <string name="doctor_technical_show">顯示技術測量數據</string>
     <string name="doctor_technical_hide">隱藏技術測量數據</string>
     <string name="doctor_technical_host">電腦：%2$d 張畫面中有 %1$d 張延遲\n損失時間（毫秒）：擷取 %3$s，色彩轉換 %4$s，編碼 %5$s，封包化 %6$s，傳送 %7$s\n編碼器：%8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">保持 Wi-Fi 喚醒（本次串流）</string>
+    <string name="doctor_undo_wifi_keepawake">復原保持 Wi-Fi 喚醒</string>
+    <string name="doctor_advice_wifi_keepawake">如果 Wi-Fi 省電機制仍持續將畫面批次傳送，請在設定中開啟「保持 Wi-Fi 喚醒」。</string>
 </resources>

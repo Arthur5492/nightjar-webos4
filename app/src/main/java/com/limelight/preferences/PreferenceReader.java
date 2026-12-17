@@ -462,6 +462,7 @@ final class PreferenceReader {
         config.clientRoaming = prefs.getBoolean(CLIENT_ROAMING_PREF_STRING, true);
         config.roamingMetered = prefs.getBoolean(ROAMING_METERED_PREF_STRING, false);
         config.jumboFrames = prefs.getBoolean(JUMBO_FRAMES_PREF_STRING, false);
+        config.wifiKeepAwake = prefs.getBoolean(WIFI_KEEPAWAKE_PREF_STRING, false);
         config.internetPlay = prefs.getBoolean(INTERNET_PLAY_PREF_STRING, true);
         config.wakeOnLan = prefs.getBoolean(WAKE_ON_LAN_PREF_STRING, true);
         config.virtualDisplay = prefs.getBoolean(VIRTUAL_DISPLAY_PREF_STRING, false);

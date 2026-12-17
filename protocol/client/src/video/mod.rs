@@ -736,6 +736,9 @@ impl VideoReceiver {
     }
 
     fn receive_packet(&mut self, datagram: &[u8], now_us: u64, sink: &mut impl VideoSink) {
+        if rubylight_protocol::wifi_keepawake::is_datagram(datagram) {
+            return;
+        }
         self.stats.packets_received += 1;
         let datagram = &datagram[..datagram.len().min(self.max_datagram_size())];
         let header = if self.decryptor.is_some() {

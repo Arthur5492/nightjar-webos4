@@ -1047,6 +1047,11 @@
             android:title="@string/title_jumbo_frames"
             android:dialogMessage="@string/summary_jumbo_frames"
             android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_wifi_keepawake"
+            android:title="@string/title_wifi_keepawake"
+            android:dialogMessage="@string/summary_wifi_keepawake"
+            android:defaultValue="false" />
         <!-- Last resort after the local network, IPv6 and a forwarded port (InternetPlay, nightjar-core internet.rs). -->
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_internet_play"

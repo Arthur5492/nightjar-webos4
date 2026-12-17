@@ -244,11 +244,14 @@ impl<'a> App<'a> {
                 metalfx: false,
                 upscaler: nightjar_policy::doctor_v2::ActiveUpscaler::Off,
                 receive_buffer: None,
+                wireless: false,
+                wifi_keepawake_active: false,
             };
             let can = nightjar_policy::doctor_v2::Abilities {
                 bitrate: runtime_bitrate,
                 live_kbps: self.overlay.bitrate_kbps,
                 resize: false,
+                wifi_keepawake: false,
             };
             let diagnosis = nightjar_policy::doctor_v2::diagnose(&report, None, &facts, &device, &can);
             let technical = self.overlay.stats.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n");
@@ -429,6 +432,7 @@ impl<'a> App<'a> {
                                     upscaler: nightjar_policy::doctor_v2::ActiveUpscaler::Off,
                                     busy: doctor_busy,
                                     undo_bitrate,
+                                    undo_wifi_keepawake: false,
                                     undo_resolution: false,
                                     replaced: false,
                                     technical: &technical,

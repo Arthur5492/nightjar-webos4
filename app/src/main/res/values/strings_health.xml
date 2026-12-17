@@ -72,4 +72,7 @@
     <string name="doctor_technical_show">Show technical measurements</string>
     <string name="doctor_technical_hide">Hide technical measurements</string>
     <string name="doctor_technical_host">PC: %1$d of %2$d pictures late\nTime lost in ms: capture %3$s, color conversion %4$s, encoding %5$s, packetizing %6$s, sending %7$s\nEncoder: %8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">Keep Wi-Fi awake (this stream)</string>
+    <string name="doctor_undo_wifi_keepawake">Undo keep Wi-Fi awake</string>
+    <string name="doctor_advice_wifi_keepawake">Turn on Keep Wi-Fi awake in Settings if Wi-Fi power saving keeps batching frames.</string>
 </resources>

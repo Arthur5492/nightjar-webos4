@@ -323,6 +323,7 @@ settings_fields!(
     bool client_roaming,
     bool roaming_metered,
     bool jumbo_frames,
+    bool wifi_keepawake,
     bool internet_play,
     bool wake_on_lan,
     bool usb_forwarding,

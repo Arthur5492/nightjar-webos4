@@ -176,6 +176,7 @@ public class SettingsCatalogGen {
     static final String CLIENT_ROAMING_PREF_STRING = "checkbox_client_roaming";
     static final String ROAMING_METERED_PREF_STRING = "checkbox_roaming_metered";
     static final String JUMBO_FRAMES_PREF_STRING = "jumbo_frames";
+    static final String WIFI_KEEPAWAKE_PREF_STRING = "checkbox_wifi_keepawake";
     static final int DEFAULT_DECODE_QUEUE_FRAMES = 15;
     public static final String INTERNET_PLAY_PREF_STRING = "checkbox_internet_play";
     public static final String WAKE_ON_LAN_PREF_STRING = "checkbox_wake_on_lan";

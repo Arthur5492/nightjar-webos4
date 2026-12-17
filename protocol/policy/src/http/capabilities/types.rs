@@ -168,10 +168,12 @@ pub enum Feature {
     HdrCalibration,
     /// Per-game emulated controller override (`GamepadOverrideVersion >= 1`, `rlGamepad`).
     GamepadOverride,
+    /// Opt-in Wi-Fi radio keep-awake (`WifiKeepAwakeVersion >= 1`, `x-rl-video.wifiKeepAwake`).
+    WifiKeepAwake,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 72] = [
+    pub const ALL: [Feature; 73] = [
         Feature::Permissions,
         Feature::OtpPairing,
         Feature::Clipboard,
@@ -244,6 +246,7 @@ impl Feature {
         Feature::AckedLtr,
         Feature::HdrCalibration,
         Feature::GamepadOverride,
+        Feature::WifiKeepAwake,
     ];
 }
 
@@ -451,4 +454,6 @@ pub struct Evidence {
     pub hdr_calibration_version: i32,
     /// -1 without `GamepadOverrideVersion`: the host does not accept the `rlGamepad` launch param.
     pub gamepad_override_version: i32,
+    /// -1 without `WifiKeepAwakeVersion`: the host does not offer opt-in Wi-Fi radio keep-awake.
+    pub wifi_keepawake_version: i32,
 }

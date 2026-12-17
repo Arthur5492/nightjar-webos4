@@ -521,7 +521,32 @@ fn receive_thread(
                 break;
             }
         };
-        session.received((0..count).map(|i| batch.length(i)).sum());
+        let mut real_bytes = 0usize;
+        let mut has_real = false;
+        for i in 0..count {
+            let datagram = batch.datagram(i);
+            if !rubylight_protocol::wifi_keepawake::is_datagram(datagram) {
+                real_bytes += datagram.len();
+                has_real = true;
+            }
+        }
+        if !has_real {
+            if reorder_deadline.is_some_and(|due| now_us() >= due) {
+                reorder_deadline = receive_batch_stamped(
+                    &shared,
+                    direct.as_mut(),
+                    &mut signals,
+                    0,
+                    |_| &[],
+                    |_| None,
+                    &mut trace,
+                    &mut staged,
+                    |signals| route(&control, signals),
+                );
+            }
+            continue;
+        }
+        session.received(real_bytes);
         let first = *first_data.get_or_insert_with(|| {
             session.log(&format!(
                 "Received first video packet after {} ms",

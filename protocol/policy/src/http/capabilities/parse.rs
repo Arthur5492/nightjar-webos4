@@ -116,6 +116,7 @@ impl Evidence {
             ltr_ack_version: -1,
             hdr_calibration_version: -1,
             gamepad_override_version: -1,
+            wifi_keepawake_version: -1,
             ..Default::default()
         };
         let (mut encoder, mut initial_encoder) = (false, false);
@@ -216,6 +217,9 @@ impl Evidence {
                 }
                 rubylight_protocol::gamepad_override::GAMEPAD_OVERRIDE_SERVERINFO_FIELD => {
                     e.gamepad_override_version = unsigned(&text, 0xFFFF) as i32
+                }
+                rubylight_protocol::wifi_keepawake::SERVERINFO_FIELD => {
+                    e.wifi_keepawake_version = unsigned(&text, 0xFFFF) as i32
                 }
                 "NativeApiVersion" => e.native_api_version = unsigned(&text, 0xFFFF) as i32,
                 "PowerActionVersion" => e.power_action_version = unsigned(&text, 0xFFFF) as i32,

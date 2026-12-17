@@ -72,4 +72,7 @@
     <string name="doctor_technical_show">Mostrar medições técnicas</string>
     <string name="doctor_technical_hide">Ocultar medições técnicas</string>
     <string name="doctor_technical_host">PC: %1$d de %2$d imagens com atraso\nTempo perdido em ms: captura %3$s, conversão de cores %4$s, codificação %5$s, empacotamento %6$s, envio %7$s\nCodificador: %8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">Manter Wi-Fi ativo (esta transmissão)</string>
+    <string name="doctor_undo_wifi_keepawake">Desfazer manter Wi-Fi ativo</string>
+    <string name="doctor_advice_wifi_keepawake">Ative “Manter Wi-Fi ativo” em Configurações se a economia de energia do Wi-Fi continuar agrupando quadros.</string>
 </resources>

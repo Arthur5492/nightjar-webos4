@@ -70,4 +70,7 @@
     <string name="doctor_technical_show">技術的な測定値を表示</string>
     <string name="doctor_technical_hide">技術的な測定値を隠す</string>
     <string name="doctor_technical_host">PC: %2$d 枚中 %1$d 枚が遅延\n損失時間 (ms): キャプチャ %3$s、色変換 %4$s、エンコード %5$s、パケット化 %6$s、送信 %7$s\nエンコーダー: %8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">Wi-Fiをスリープさせない（このストリーム）</string>
+    <string name="doctor_undo_wifi_keepawake">Wi-Fiスリープ防止を取り消す</string>
+    <string name="doctor_advice_wifi_keepawake">Wi-Fi の省電力機能によるフレームのまとめ送りが続く場合は、設定で「Wi-Fiをスリープさせない」を有効にしてください。</string>
 </resources>

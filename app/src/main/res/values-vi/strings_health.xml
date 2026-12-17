@@ -70,4 +70,7 @@
     <string name="doctor_technical_show">Hiện số đo kỹ thuật</string>
     <string name="doctor_technical_hide">Ẩn số đo kỹ thuật</string>
     <string name="doctor_technical_host">PC: %1$d trên %2$d hình ảnh trễ\nThời gian mất (ms): chụp %3$s, chuyển đổi màu %4$s, mã hóa %5$s, đóng gói %6$s, gửi %7$s\nBộ mã hóa: %8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">Giữ Wi-Fi luôn thức (luồng này)</string>
+    <string name="doctor_undo_wifi_keepawake">Hoàn tác giữ Wi-Fi luôn thức</string>
+    <string name="doctor_advice_wifi_keepawake">Hãy bật “Giữ Wi-Fi luôn thức” trong Cài đặt nếu chế độ tiết kiệm điện Wi-Fi vẫn tiếp tục gom khung hình.</string>
 </resources>

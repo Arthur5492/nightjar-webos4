@@ -749,4 +749,6 @@
     <string name="vulkan_front_buffer_unavailable">이 스트림에서는 전면 버퍼를 사용할 수 없어 기본 Vulkan 표시 방식을 사용합니다.</string>
     <string name="title_phase_lock">디스플레이 위상 고정</string>
     <string name="summary_phase_lock">호환 PC에 디스플레이 주사 타이밍을 전달해 스캔아웃 직전에 프레임이 도착하도록 하여 추가 지연 없이 지연 시간과 끊김을 줄입니다. 디스플레이 주사 타이밍이 불안정한 경우가 아니면 켜 두세요.</string>
+    <string name="title_wifi_keepawake">Wi-Fi 절전 방지</string>
+    <string name="summary_wifi_keepawake">영상이 조용한 구간에 아주 작은 패킷을 채워 Wi-Fi 절전 기능이 프레임을 몰아서 보내며 끊기는 현상을 방지합니다. Wi-Fi 배터리 사용량이 약간 늘어나며 PC 지원이 필요합니다.</string>
 </resources>

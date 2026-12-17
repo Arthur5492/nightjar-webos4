@@ -76,4 +76,7 @@
     <string name="doctor_technical_show">Показать технические измерения</string>
     <string name="doctor_technical_hide">Скрыть технические измерения</string>
     <string name="doctor_technical_host">ПК: %1$d из %2$d изображений с опозданием\nПотерянное время, мс: захват %3$s, преобразование цвета %4$s, кодирование %5$s, пакетизация %6$s, отправка %7$s\nКодировщик: %8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">Не давать Wi-Fi засыпать (этот стрим)</string>
+    <string name="doctor_undo_wifi_keepawake">Отменить удержание Wi-Fi</string>
+    <string name="doctor_advice_wifi_keepawake">Включите «Не давать Wi-Fi засыпать» в настройках, если энергосбережение Wi-Fi продолжает склеивать кадры.</string>
 </resources>

@@ -76,6 +76,7 @@ const HIDDEN: &[&str] = &[
     "client_roaming",
     "network_grace_ms",
     "jumbo_frames",
+    "wifi_keepawake",
     "internet_play",
     "wake_on_lan",
     "hide_connection_warnings",

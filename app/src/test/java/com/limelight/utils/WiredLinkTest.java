@@ -216,4 +216,18 @@ public class WiredLinkTest {
                 Collections.singletonList(new LocalSubnet("wlan1", apIp, 24)), false);
         assertEquals(1, alreadyPresent.size());
     }
+
+    @Test public void wifiTowardDistinguishesWifiFromEthernetAndCellular() {
+        List<Route> wifiOnly = Collections.singletonList(new Route("wlan0", false, false, true, 24, true, false));
+        assertTrue(WiredLink.wifiToward(wifiOnly));
+        assertTrue(WiredLink.wirelessToward(wifiOnly));
+
+        List<Route> cellularOnly = Collections.singletonList(new Route("rmnet0", false, false, true, 0, false, true));
+        assertFalse(WiredLink.wifiToward(cellularOnly));
+        assertTrue(WiredLink.wirelessToward(cellularOnly));
+
+        List<Route> ethernet = Collections.singletonList(new Route("eth0", true, false, true, 24, false, false));
+        assertFalse(WiredLink.wifiToward(ethernet));
+        assertFalse(WiredLink.wirelessToward(ethernet));
+    }
 }

@@ -72,4 +72,7 @@
     <string name="doctor_technical_show">Teknik ölçümleri göster</string>
     <string name="doctor_technical_hide">Teknik ölçümleri gizle</string>
     <string name="doctor_technical_host">Bilgisayar: %2$d görüntüden %1$d tanesi geç\nKaybedilen süre (ms): yakalama %3$s, renk dönüştürme %4$s, kodlama %5$s, paketleme %6$s, gönderme %7$s\nKodlayıcı: %8$s</string>
+    <string name="doctor_remedy_wifi_keepawake">Wi-Fi’yi uyanık tut (bu yayın)</string>
+    <string name="doctor_undo_wifi_keepawake">Wi-Fi’yi uyanık tutmayı geri al</string>
+    <string name="doctor_advice_wifi_keepawake">Wi-Fi güç tasarrufu kareleri biriktirmeye devam ederse Ayarlar’dan “Wi-Fi’yi uyanık tut” seçeneğini açın.</string>
 </resources>
