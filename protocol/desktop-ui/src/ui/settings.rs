@@ -504,7 +504,10 @@ impl Launcher {
         let keys = !matches!(self.input_source, crate::input_source::InputSource::None);
         column.data_mut(|d| d.insert_temp(Id::unique(KEYS_IN_HAND), keys));
         let screen = self.screen;
-        self.section_title(&mut column);
+        self.section_title(&mut column, commands);
+        if self.screen != screen {
+            return;
+        }
         // Android's Presets, under the section's title and above the rows they change; a PC's,
         // game's or profile's settings and a search have none.
         if !layered && !self.settings_view.searching() && preset_section(self.settings_view.section) {
@@ -528,6 +531,7 @@ impl Launcher {
             if !wide {
                 self.chips_to_rows(ui, rows_rect, &chips, &entries);
             }
+            self.up_to_title_link(ui, rows_rect);
         }
     }
 
@@ -568,6 +572,31 @@ impl Launcher {
             ui.ctx().request_repaint();
         } else if pressed(Key::ArrowUp) && rect(id).is_some_and(|r| rows.contains(r.center())) {
             self.settings_view.vertical_from = Some((id, false));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Up from the rows to what is above them stops at the capsule on the title's line first,
+    /// as it stands over them all: egui's search, which looks up within 45°, misses a control at
+    /// the line's right end from most rows and goes on to a chip or the search.
+    fn up_to_title_link(&mut self, ui: &Ui, rows: Rect) {
+        let link = Id::unique("pad-capsule");
+        let shown = self.bluetooth_link_shown() && ui.ctx().read_response(link).is_some();
+        if !shown || egui::Popup::is_any_open(ui.ctx()) {
+            self.settings_view.up_from = None;
+            return;
+        }
+        let focused = ui.memory(|m| m.focused());
+        let in_rows = |id: Id| ui.ctx().read_response(id).is_some_and(|r| rows.contains(r.rect.center()));
+        if let Some(from) = self.settings_view.up_from.take()
+            && focused.is_some_and(|id| id != from && id != link && !in_rows(id))
+        {
+            ui.memory_mut(|m| m.request_focus(link));
+            ui.ctx().request_repaint();
+        }
+        let up = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::ArrowUp, pressed: true, modifiers, .. } if !modifiers.any())));
+        if let Some(from) = focused.filter(|&id| up && id != link && in_rows(id)) {
+            self.settings_view.up_from = Some(from);
             ui.ctx().request_repaint();
         }
     }
@@ -723,7 +752,7 @@ impl Launcher {
     }
 
     /// The open section's name over its presets and rows, or what a search found.
-    fn section_title(&self, ui: &mut Ui) {
+    fn section_title(&mut self, ui: &mut Ui, commands: &mut Vec<Command>) {
         if self.settings_view.searching() {
             ui.label(
                 RichText::new(trf("Results for “{}”", &[&self.settings_view.query.trim()]))
@@ -737,11 +766,23 @@ impl Launcher {
             } else {
                 chrome::PAGE_TITLE
             };
-            ui.label(
-                RichText::new(tr(self.settings_view.section))
-                    .font(semibold(size))
-                    .color(PAPER),
-            );
+            let title = ui
+                .label(
+                    RichText::new(tr(self.settings_view.section))
+                        .font(semibold(size))
+                        .color(PAPER),
+                )
+                .rect;
+            if self.bluetooth_link_shown() {
+                // On the title's own line, so the rows stay where they are.
+                let right = title.left() + ui.available_width().min(SETTINGS_W);
+                let line = Rect::from_x_y_ranges(title.right() + space::L..=right, title.y_range());
+                // It stands over the rows: a move into them starts here.
+                let first = self.settings_view.focus_rows;
+                if self.bluetooth_link(ui, line, first, commands) {
+                    self.settings_view.focus_rows = false;
+                }
+            }
         }
         ui.add_space(space::M);
     }

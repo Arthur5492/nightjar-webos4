@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use nightjar_core::session::Interrupt;
 use nightjar_desktop_config::config::{MouseMode, Settings, Store};
 use nightjar_desktop_config::stream_types::Display;
+use nightjar_desktop_ui::bluetooth_page::BluetoothSource;
 use nightjar_desktop_ui::hosts_model::{
     Apps, Host as UiHost, Hosts as UiHosts, Reach, merge_native,
 };
@@ -69,6 +70,8 @@ pub enum Event {
     HostsChanged,
     /// What the TV says of its panel, which "native" streams follow.
     Panel(Display),
+    /// The TV pairs controllers: Settings offers it.
+    Bluetooth(Arc<dyn BluetoothSource>),
     Added { result: Result<String, String> },
     Paired { uuid: String, result: Result<(), String> },
     /// The PC's games and its server info (boxed: the info is large beside the other events).
@@ -250,6 +253,18 @@ impl<'a> App<'a> {
                 display.refresh_hz
             );
             send_event(&panel_tx, Event::Panel(display));
+        });
+        let bluetooth_tx = tx.clone();
+        let _ = std::thread::Builder::new().name("bluetooth".into()).spawn(move || {
+            match crate::luna::Luna::open() {
+                Ok(bus) => {
+                    if let Some(bluetooth) = crate::bluetooth::Bluetooth::open(bus) {
+                        logf!("bluetooth: this TV pairs controllers");
+                        send_event(&bluetooth_tx, Event::Bluetooth(Arc::new(bluetooth)));
+                    }
+                }
+                Err(e) => logf!("bluetooth: no system bus: {e}"),
+            }
         });
         let display = crate::settings::tv_display(None, None, webos_major);
         let dir = crate::paths::data_dir();

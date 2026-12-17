@@ -1,11 +1,11 @@
 # Nightjar on the LG 50UM7360PSA
 
-Setup notes and tools for one TV: LG 50UM7360PSA (2019), webOS 4.10, K5LP chip (Realtek), **rooted**, with SSH. The app's code is the same as on `main`; this branch only adds this folder. How the video path works is in [The webOS 4 media path](../../docs/webos4.md).
+Setup notes and tools for one TV: LG 50UM7360PSA (2019), webOS 4.10, K5LP chip (Realtek), **rooted**, with SSH. The app's code is `main`'s plus one addition, pairing Bluetooth controllers from Settings; the rest of this branch is this folder. How the video path works is in [The webOS 4 media path](../../docs/webos4.md).
 
 | File | Use |
 | --- | --- |
 | [install.sh](install.sh) | Installs an `.ipk` over SSH |
-| [btpad.py](btpad.py) | Pairs Bluetooth gamepads, which this webOS has no screen for |
+| [btpad.py](btpad.py) | Pairs Bluetooth gamepads over SSH, and shows what a gamepad sends |
 
 In the commands below, `root@tv` stands for your TV's SSH address.
 
@@ -47,6 +47,14 @@ This gives Nightjar, and no other app, direct access to the chip's video memory.
 
 ### 4. Pair a Bluetooth gamepad (optional)
 
+webOS has no screen for this, so Nightjar has one: **Settings → Controller**, then the button at the right of the title. Put the gamepad in pairing mode, choose **Search**, then **Pair**. With nothing paired yet, the button starts the search itself.
+
+To pair it again after using it with another device, choose **Forget** first.
+
+Tested with an 8BitDo Ultimate. It reconnects by itself when it is switched on again, and Nightjar picks it up even during a stream.
+
+The same over SSH, for a gamepad that the page does not list or that sends nothing:
+
 ```bash
 scp tv/lg-50um7360psa/btpad.py root@tv:/media/developer/btpad.py
 ```
@@ -58,8 +66,6 @@ python /media/developer/btpad.py scan             # shows each device's address
 python /media/developer/btpad.py pair <address>
 python /media/developer/btpad.py test             # press buttons; Ctrl+C stops
 ```
-
-Tested with an 8BitDo Ultimate. It reconnects by itself when it is switched on again, and Nightjar picks it up even during a stream.
 
 ## Stream settings
 

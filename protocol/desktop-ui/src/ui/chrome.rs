@@ -34,6 +34,8 @@ const SEARCH_W: f32 = 220.0;
 const SEARCH_FOLDS_BELOW: f32 = 1120.0;
 const WORDMARK_GOES_BELOW: f32 = 900.0;
 const PC_NAME_MAX: f32 = 170.0;
+/// The longest controller name before it is cut: a title's line has more room than the bar.
+const PAD_NAME_MAX: f32 = 300.0;
 const TAB_FONT: f32 = 15.0;
 
 /// The corner of iPhone Duo's side rail.
@@ -739,5 +741,5 @@ impl Launcher {
 mod capsules;
 pub(super) use capsules::{
     capsule_width, control_capsule, danger_capsule, icon_capsule, info_chip, info_chip_width,
-    pc_dot, play_button, play_width,
+    pad_capsule, pc_dot, play_button, play_width,
 };

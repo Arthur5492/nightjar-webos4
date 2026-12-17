@@ -51,6 +51,8 @@ pub enum Icon {
     Check,
     Backspace,
     Download,
+    /// A control that opens a page of its own.
+    Next,
 }
 
 /// Draws `icon` into the square `rect` in `color`.
@@ -152,6 +154,9 @@ pub fn shapes(icon: Icon, rect: Rect, color: Color32) -> Vec<Shape> {
         }
         Icon::Up => {
             heavy_line(vec![p(5.6, 14.8), p(12.0, 8.4), p(18.4, 14.8)]);
+        }
+        Icon::Next => {
+            heavy_line(vec![p(9.2, 5.6), p(15.6, 12.0), p(9.2, 18.4)]);
         }
         Icon::Gamepad => {
             painter.rect_stroke(
@@ -549,7 +554,7 @@ fn gear(p: &impl Fn(f32, f32) -> Pos2) -> Vec<Pos2> {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 42] = [
+    const ALL: [Icon; 43] = [
         Icon::Search,
         Icon::Down,
         Icon::Up,
@@ -592,6 +597,7 @@ mod tests {
         Icon::Check,
         Icon::Backspace,
         Icon::Download,
+        Icon::Next,
     ];
 
     #[test]

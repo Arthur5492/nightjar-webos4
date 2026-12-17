@@ -1,7 +1,7 @@
 //! Source inventories for the desktop localization table tests (`SOURCES` and `MARKED_ONLY`).
 
 /// The UI sources, up to their test modules.
-pub(super) const SOURCES: [(&str, &str); 107] = [
+pub(super) const SOURCES: [(&str, &str); 109] = [
     ("strings.rs", include_str!("../../strings.rs")),
     ("app_types.rs", include_str!("../../app_types.rs")),
     ("gamepad_types.rs", include_str!("../../gamepad_types.rs")),
@@ -49,6 +49,7 @@ pub(super) const SOURCES: [(&str, &str); 107] = [
     ("host_page.rs", include_str!("../../../../desktop-ui/src/host_page.rs")),
     ("folders_page.rs", include_str!("../../../../desktop-ui/src/folders_page.rs")),
     ("coop_page.rs", include_str!("../../../../desktop-ui/src/coop_page.rs")),
+    ("bluetooth_page.rs", include_str!("../../../../desktop-ui/src/bluetooth_page.rs")),
     ("neural_page.rs", include_str!("../../../../desktop-ui/src/neural_page.rs")),
     ("session_ui.rs", include_str!("../../../../desktop-ui/src/session_ui.rs")),
     ("session_page.rs", include_str!("../../../../desktop-ui/src/session_page.rs")),
@@ -95,6 +96,7 @@ pub(super) const SOURCES: [(&str, &str); 107] = [
     ("stream_menu.rs", include_str!("../../../../desktop-ui/src/stream_menu.rs")),
     ("stream_menu/dvr.rs", include_str!("../../../../desktop-ui/src/stream_menu/dvr.rs")),
     ("ui/about.rs", include_str!("../../../../desktop-ui/src/ui/about.rs")),
+    ("ui/bluetooth.rs", include_str!("../../../../desktop-ui/src/ui/bluetooth.rs")),
     ("ui/latency_bench.rs", include_str!("../../../../desktop-ui/src/ui/latency_bench.rs")),
     ("ui/hdr_calibration.rs", include_str!("../../../../desktop-ui/src/ui/hdr_calibration.rs")),
     ("ui/color_lut.rs", include_str!("../../../../desktop-ui/src/ui/color_lut.rs")),

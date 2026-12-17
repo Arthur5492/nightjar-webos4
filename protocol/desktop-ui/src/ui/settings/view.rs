@@ -38,6 +38,8 @@ pub(in crate::ui) struct SettingsView {
     /// On a narrow window, Down was pressed last frame on this section chip (true), or Up on this
     /// control in the rows (false).
     pub(super) vertical_from: Option<(Id, bool)>,
+    /// Up was pressed last frame on this control in the rows, under the title's capsule.
+    pub(super) up_from: Option<Id>,
     /// The rows the last frame drew, by id (a setting's first key, an action's name), each with
     /// whether it sits behind its section's fold.
     pub(in crate::ui) drawn: Vec<(&'static str, bool)>,

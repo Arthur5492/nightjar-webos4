@@ -241,6 +241,9 @@ pub enum Screen {
     /// Settings → Advanced → Latency benchmark: this device's display, input, timer and decoder
     /// timing without a PC (`latency_bench`).
     LatencyBenchmark,
+    /// Settings → Controller, the capsule beside its title: pairing Bluetooth controllers where
+    /// the platform offers it (`bluetooth`).
+    BluetoothControllers,
     /// Settings → Video → HDR display calibration: interactive 3-step PQ/HDR clip patterns.
     HdrCalibration,
 }
@@ -252,7 +255,7 @@ impl Screen {
             Self::Home | Self::AllGames | Self::Game { .. } => Self::Home,
             Self::Hosts | Self::Apps(_) | Self::HostDetails(_) | Self::Files(_) | Self::HostSettings(_) | Self::AppSettings(_) => Self::Hosts,
             Self::Settings | Self::Profiles | Self::ProfileSettings(_) | Self::Controllers | Self::Shortcuts | Self::StreamHotkeys
-            | Self::About | Self::LatencyBenchmark | Self::HdrCalibration => Self::Settings,
+            | Self::About | Self::LatencyBenchmark | Self::BluetoothControllers | Self::HdrCalibration => Self::Settings,
             Self::Help => Self::Help,
         }
     }
@@ -265,7 +268,7 @@ impl Screen {
             Self::Profiles | Self::HostSettings(_) => crate::network::Pace::Live,
             Self::Home | Self::AllGames | Self::Game { .. } | Self::Hosts | Self::Apps(_) | Self::HostDetails(_) | Self::Files(_)
             | Self::Settings | Self::AppSettings(_) | Self::ProfileSettings(_) | Self::Controllers | Self::Shortcuts
-            | Self::StreamHotkeys | Self::Help | Self::About | Self::LatencyBenchmark | Self::HdrCalibration => crate::network::Pace::Idle,
+            | Self::StreamHotkeys | Self::Help | Self::About | Self::LatencyBenchmark | Self::BluetoothControllers | Self::HdrCalibration => crate::network::Pace::Idle,
         }
     }
 

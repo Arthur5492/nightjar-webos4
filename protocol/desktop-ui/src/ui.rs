@@ -2,6 +2,7 @@
 
 mod about;
 mod backdrop;
+mod bluetooth;
 mod cards;
 mod chrome;
 mod color_lut;
@@ -261,6 +262,8 @@ pub struct Launcher {
     pub coop: crate::coop_page::CoopSessions,
     /// The game page's Neural Rendering.
     pub neural: crate::neural_page::NeuralPanel,
+    /// The Bluetooth controllers, where the platform offers to pair them.
+    pub bluetooth: crate::bluetooth_page::BluetoothPanel,
     /// The Files page and its transfers.
     pub files: files::Files,
     /// The latency benchmark page's test and results (`crate::latency_bench`); app/launcher.rs feeds it.
@@ -424,6 +427,7 @@ impl Launcher {
             folders: Default::default(),
             coop: Default::default(),
             neural: Default::default(),
+            bluetooth: Default::default(),
             files: Default::default(),
             latency_bench: Default::default(),
             hdr_calibration_store: Default::default(),
@@ -542,6 +546,10 @@ impl Launcher {
             _ => None,
         });
         self.neural.poll(game);
+        let bluetooth_page = self.screen == Screen::BluetoothControllers;
+        if let Some(next) = self.bluetooth.poll(bluetooth_page, bluetooth_page || self.bluetooth_link_shown()) {
+            ctx.request_repaint_after(next);
+        }
         // Likewise a Files page that was left goes, once its transfers are done and a failure among
         // them has been shown.
         let files = std::iter::once(&self.screen).chain(self.trail.iter().rev().map(|(screen, _)| screen)).find_map(|screen| match screen {
@@ -669,6 +677,7 @@ impl Launcher {
                             Screen::Help => self.help_page(ui, &view, &mut commands),
                             Screen::About => self.about_page(ui, &mut commands),
                             Screen::LatencyBenchmark => self.latency_benchmark_page(ui, &view, &mut commands),
+                            Screen::BluetoothControllers => self.bluetooth_page(ui),
                             Screen::Home | Screen::Settings | Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_) | Screen::HdrCalibration => {}
                         }
                     });
@@ -826,13 +835,14 @@ impl Launcher {
             Screen::StreamHotkeys => tr("Stream hotkeys").to_owned(),
             Screen::About => tr("About").to_owned(),
             Screen::LatencyBenchmark => tr("Latency benchmark").to_owned(),
+            Screen::BluetoothControllers => tr("Bluetooth controllers").to_owned(),
             Screen::HdrCalibration => tr("HDR display calibration").to_owned(),
         };
         // Back names where it leads when that is a destination's page, so a screen reader tells
         // it from the destination of the same name in the row above.
         let said = match self.screen {
             Screen::Apps(_) if self.trail.last().is_none_or(|(s, _)| *s == Screen::Hosts) => en("Back to PCs"),
-            Screen::Profiles | Screen::Controllers | Screen::Shortcuts | Screen::StreamHotkeys | Screen::About | Screen::LatencyBenchmark | Screen::HdrCalibration => en("Back to Settings"),
+            Screen::Profiles | Screen::Controllers | Screen::Shortcuts | Screen::StreamHotkeys | Screen::About | Screen::LatencyBenchmark | Screen::BluetoothControllers | Screen::HdrCalibration => en("Back to Settings"),
             _ => en("Back"),
         };
         // iPhone Duo's Back stands on the side rail: the row keeps no room for it, and a page with

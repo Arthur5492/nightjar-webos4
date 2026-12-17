@@ -210,9 +210,82 @@ impl Launcher {
     }
 }
 
+/// The controller capsule at the right end of a title's line, as the PC capsule stands in the bar:
+/// the controller and whether it is connected, or what to do with none (`connected` is None).
+pub(in crate::ui) fn pad_capsule(
+    ui: &mut Ui,
+    line: Rect,
+    words: &str,
+    connected: Option<bool>,
+) -> Response {
+    const ICON: f32 = 19.0;
+    const CHEVRON: f32 = 17.0;
+    const DOT: f32 = 9.0;
+    const GAP: f32 = 9.0;
+    let shown = if connected == Some(false) {
+        format!("{words} · {}", tr("Not connected"))
+    } else {
+        words.to_owned()
+    };
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(shown.clone(), semibold(TAB_FONT), *ON_SURFACE);
+    let dot_room = connected.map_or(0.0, |_| DOT + GAP);
+    let around = 16.0 + ICON + GAP + dot_room + GAP + CHEVRON + 14.0;
+    job.wrap = egui::text::TextWrapping::truncate_at_width(
+        PAD_NAME_MAX.min((line.width() - around).max(0.0)),
+    );
+    let name = ui.painter().layout_job(job);
+    let rect = Rect::from_center_size(
+        pos2(line.right() - (around + name.size().x) / 2.0, line.center().y),
+        vec2(around + name.size().x, BAR_H),
+    );
+    let ctx = ui.ctx().clone();
+    let r = BAR_H / 2.0;
+    let mut out = Vec::new();
+    glass::surface(&mut out, &ctx, rect, r, glass::Material::Chrome);
+    extend(ui, out);
+    let response = ui.interact(rect, Id::unique("pad-capsule"), Sense::click());
+    let said = match connected {
+        Some(true) => format!("{words}, {}", tr("Connected")),
+        Some(false) => format!("{words}, {}", tr("Not connected")),
+        None => shown,
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, said.clone()));
+    hover_lift(ui, rect, r, glass::feel(&ctx, &response, 1.0, 1.0));
+    let icon = Rect::from_min_size(
+        pos2(rect.left() + 16.0, rect.center().y - ICON / 2.0),
+        Vec2::splat(ICON),
+    );
+    icons::paint(ui.painter(), Icon::Gamepad, icon, *ON_SURFACE);
+    if let Some(up) = connected {
+        let mut out = Vec::new();
+        let at = pos2(icon.right() + GAP + DOT / 2.0, rect.center().y);
+        status_dot(&mut out, &ctx, at, up);
+        extend(ui, out);
+    }
+    ui.painter().galley(
+        pos2(
+            icon.right() + GAP + dot_room,
+            rect.center().y - name.size().y / 2.0,
+        ),
+        name,
+        *ON_SURFACE,
+    );
+    let chevron = Rect::from_min_size(
+        pos2(rect.right() - 14.0 - CHEVRON, rect.center().y - CHEVRON / 2.0),
+        Vec2::splat(CHEVRON),
+    );
+    icons::paint(ui.painter(), Icon::Next, chevron, *ON_SURFACE);
+    focus_ring(ui, rect, &response, r as u8);
+    response
+}
+
 /// A PC's status dot: lit with a glow when it is up and paired.
 pub(in crate::ui) fn pc_dot(out: &mut Vec<Shape>, ctx: &egui::Context, at: Pos2, host: &Host) {
-    let up = host.reach == Reach::Online && host.paired();
+    status_dot(out, ctx, at, host.reach == Reach::Online && host.paired());
+}
+
+fn status_dot(out: &mut Vec<Shape>, ctx: &egui::Context, at: Pos2, up: bool) {
     if up && !high_contrast() {
         glass::soft(
             out,

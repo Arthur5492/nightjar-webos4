@@ -6,6 +6,8 @@
 // program: the TV's libraries and the Linux calls it makes are not there.
 #[cfg(target_os = "linux")]
 mod app;
+#[cfg(any(target_os = "linux", test))]
+mod bluetooth;
 #[cfg(target_os = "linux")]
 mod extras;
 #[cfg(target_os = "linux")]
@@ -20,6 +22,8 @@ mod input;
 mod keyboard;
 #[cfg(target_os = "linux")]
 mod log;
+#[cfg(target_os = "linux")]
+mod luna;
 #[cfg(target_os = "linux")]
 mod media;
 #[cfg(target_os = "linux")]

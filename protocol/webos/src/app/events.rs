@@ -114,6 +114,7 @@ impl<'a> App<'a> {
         match event {
             Event::HostsChanged => self.sync_model(),
             Event::Panel(display) => self.launcher.display = display,
+            Event::Bluetooth(source) => self.launcher.bluetooth.offer(source, Arc::new(crate::sdl::wake)),
             Event::Added { result } => {
                 self.sync_model();
                 match result {
